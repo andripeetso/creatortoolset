@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FootageIndex, IndexSource, SongBeats } from "../../contracts/edit-plan";
+import { defaultPolicyFor } from "../../contracts/editor";
 
 vi.mock("../ai-complete", async (real) => {
   const m = await real<typeof import("../ai-complete")>();
@@ -29,7 +30,7 @@ const { saveTranscript } = await import("../library/transcribe");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta } = await import("../review");
 const { NO_SPEECH } = await import("./analyze");
-const { allBroll, APART_S, briefMaxS, byAction, draftPlan, isPlanned, lengthOf, MIN_SHOT_S, NO_SHOTS, openerOf, parsePlans, planPrompt, planStep, planTimeline, repairPlan, shotPool, snapCuts, sourceSpan, speechShare, UNDER_DB } = await import("./plan");
+const { allBroll, APART_S, briefMaxS, byAction, draftPlan, isPlanned, lengthOf, MIN_SHOT_S, NO_SHOTS, openerOf, parsePlans, planPrompt, planStep, planTimeline, poolSize, repairPlan, shotPool, snapCuts, sourceSpan, speechShare, UNDER_DB, WORDS_CHAR_BUDGET, wordsBySource } = await import("./plan");
 const { toOtio } = await import("./otio");
 const { toFcpxml } = await import("./fcpxml");
 const { qaOf } = await import("./qa");
@@ -609,5 +610,132 @@ describe("badly taken shots", () => {
     const allFlawed = planPrompt({ brief: "", versions: 1, targetS: 0, setup: "", index: { sources: [src(shots.slice(1, 2))] }, words: {}, gen: [] }).user;
     expect(allFlawed).toContain("motion 0.90 · too dark");
     expect(allFlawed).toContain("A shot marked blurry, too dark or shaky is badly taken");
+  });
+});
+
+describe("WS-08: explicit mode, still images, framingMode, and long-form scale", () => {
+  it("isPlanned honors explicit edit.mode over legacy heuristics", () => {
+    const spoken = [{ n: 1, src: "v1", text: "hello world this is a spoken sentence", s: 0, e: 4, w0: 0, w1: 6 }];
+    const mk = (patch: Partial<Parameters<typeof isPlanned>[0]>) =>
+      ({ id: "e", sources: ["v1"], ...patch }) as Parameters<typeof isPlanned>[0];
+    expect(isPlanned(mk({ mode: "plan" }), spoken)).toBe(true);
+    expect(isPlanned(mk({ mode: "script" }), [])).toBe(false);
+    expect(isPlanned(mk({ mode: "direct" }), [])).toBe(false);
+    expect(isPlanned(mk({ mode: "moments" }), [])).toBe(false);
+    expect(isPlanned(mk({ mode: "auto", plan: true }), spoken)).toBe(true);
+    expect(isPlanned(mk({ mode: "auto" }), [])).toBe(true);
+    expect(isPlanned(mk({ mode: "auto" }), spoken)).toBe(false);
+  });
+
+  it("handles still-image sources (dur: 0, mediaKind: image) cleanly across planPrompt, repairPlan, and planTimeline with zero NaN/speed bugs", () => {
+    const stillSrc: IndexSource = {
+      id: "ver_slide",
+      title: "Architecture Slide",
+      dur: 0,
+      fps: 30,
+      w: 1920,
+      h: 1080,
+      speech: false,
+      sound: false,
+      shots: [{ a: 0, b: 0, motion: 0, tags: ["static_shot"] }],
+    };
+    const index: FootageIndex = { sources: [stillSrc] };
+    const { user } = planPrompt({ brief: "Show the architecture slide for 4 seconds", versions: 1, targetS: 4, setup: "", index, words: {}, gen: [] });
+    expect(user).toContain("still image");
+    expect(user).toContain("1920x1080 still");
+
+    const { plan } = repairPlan(
+      {
+        kind: "explainer",
+        lead: "sources",
+        shots: [{ at: 0, dur: 4, src: { source: "S1", inS: 2 }, speed: 2, sound: "full" }],
+      },
+      {
+        index,
+        targetS: 4,
+        size: { w: 1920, h: 1080, fps: 30 },
+        fixedSize: true,
+        gen: [],
+        brief: "",
+        policy: defaultPolicyFor("screen_demo"),
+      },
+    );
+    expect(plan.shots).toHaveLength(1);
+    const shot = plan.shots[0]!;
+    expect(shot.src).toEqual({ source: "ver_slide", inS: 0 });
+    expect(shot.dur).toBe(4);
+    expect(shot.speed).toBeUndefined(); // speed stays 1, no div-by-0 / NaN
+    expect(shot.sound).toBe("off");
+    expect(shot.frame).toBe("fit"); // honors policy.framingMode
+
+    // planTimeline puts the still on V1 with in: 0, no speed/ramp, and NO A1 audio item
+    const tl = planTimeline(plan, { ver_slide: { versionId: "ver_slide", name: "Architecture Slide", fps: 30, tc: 0, dur: 0, w: 1920, h: 1080, sound: false, mediaKind: "image" } }, "Slide v1");
+    expect(tl.tracks.V1.items).toHaveLength(1);
+    expect(tl.tracks.V1.items[0]).toMatchObject({ src: "ver_slide", in: 0, len: 120, frame: "fit" });
+    expect(tl.tracks.V1.items[0]!.speed).toBeUndefined();
+    expect(tl.tracks.A1.items).toEqual([]);
+  });
+
+  it("wordsBySource preserves transcripts up to WORDS_CHAR_BUDGET and samples across beginning, middle, and end chapters when larger", () => {
+    // 6,000 chars (> old 3,000 cap, < 24,000 budget): kept 100% intact
+    const medium = Array.from({ length: 120 }, (_, i) => ({
+      n: i + 1,
+      src: "v1",
+      text: `Chapter line number ${i + 1} with enough words to pass three thousand characters.`,
+      s: i * 5,
+      e: i * 5 + 4,
+      w0: i * 10,
+      w1: i * 10 + 9,
+    }));
+    const medOut = wordsBySource(medium);
+    expect(medOut.v1!.length).toBeGreaterThan(5000);
+    expect(medOut.v1!.length).toBeLessThanOrEqual(WORDS_CHAR_BUDGET);
+    expect(medOut.v1).toContain("[0.0] Chapter line number 1");
+    expect(medOut.v1).toContain("[595.0] Chapter line number 120");
+
+    // Over budget (custom maxChars = 600): samples across chronological chapters (start, middle, end) with ellipsis
+    const sampled = wordsBySource(medium, 600);
+    expect(sampled.v1!.length).toBeLessThanOrEqual(620);
+    expect(sampled.v1).toContain(" … ");
+    expect(sampled.v1).toContain("[0.0]");
+    expect(sampled.v1).toContain("[595.0]");
+  });
+
+  it("scales beat list past 400 and shot pool past 150 for long-form multi-clip edits", () => {
+    // 600 beats across a 5-minute song: spread across full song, not truncated at beat 400
+    const beats: SongBeats = {
+      source: "s_song",
+      startS: 0,
+      bpm: 120,
+      beats: Array.from({ length: 600 }, (_, i) => i * 0.5),
+      downbeats: Array.from({ length: 150 }, (_, i) => i * 2),
+      strong: Array.from({ length: 150 }, (_, i) => i * 2),
+      sections: [{ a: 0, b: 300, energy: 0.7 }],
+    };
+    const longSources: IndexSource[] = Array.from({ length: 15 }, (_, k) => ({
+      id: `v${k}`,
+      title: `Clip ${k}`,
+      dur: 120,
+      fps: 30,
+      w: 1920,
+      h: 1080,
+      speech: false,
+      shots: Array.from({ length: 30 }, (_, j) => ({ a: j * 4, b: j * 4 + 4, motion: 0.5 })),
+    }));
+    const index: FootageIndex = { sources: longSources, song: beats };
+    // 15 clips * 120s = 1800s -> long-form pool scales up cleanly (40 per source = 600 total)
+    expect(poolSize(index, 600)).toBe(40);
+    const { user } = planPrompt({
+      brief: "10 minute recap",
+      versions: 1,
+      targetS: 600,
+      setup: "",
+      index,
+      song: { id: "s_song", key: "s_song", title: "Long Track", dur: 300, from: "sources" },
+      words: {},
+      gen: [],
+    });
+    // Beat list includes beats all the way near the end of the 300s song (e.g. 299.5)
+    expect(user).toContain("299.5");
   });
 });

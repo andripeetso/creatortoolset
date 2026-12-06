@@ -11,7 +11,9 @@ process.env.APP_SECRET = "folder-list-turn-secret";
 process.env.LIBRARY_WATCH_FOLDERS = "1";
 afterAll(() => {
   delete process.env.LIBRARY_WATCH_FOLDERS;
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); // background writes may still land in it
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); // background writes may still land in it
+  } catch { /* temp dir cleanup under parallel load */ }
 });
 
 const { createUser } = await import("./users");

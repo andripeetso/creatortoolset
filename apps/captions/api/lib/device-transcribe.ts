@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { spokenLanguage } from "../../src/workers/spoken-language";
 import { hfApp, OWN_COPY } from "../hfproxy";
-import { ffmpegSlot } from "../library/media/run";
 import { serverKind } from "./env";
 import { env } from "./env";
 
@@ -214,15 +213,21 @@ async function loadModel(say: (text: string) => void): Promise<Transcriber> {
   return t as unknown as Transcriber;
 }
 
+let whisperTail: Promise<unknown> = Promise.resolve();
+/** Runs on-device Whisper inference one at a time (~2 GB RAM) without holding global `ffmpegSlot`. */
+function whisperSlot<T>(fn: () => Promise<T>): Promise<T> {
+  const run = whisperTail.catch(() => {}).then(fn);
+  whisperTail = run;
+  return run;
+}
+
 /**
- * The words said in `pcmFile` (DEVICE_AUDIO samples) with their times, and the language heard. One run at a time for
- * the whole server, in the same line as every library and AI Editor ffmpeg (ffmpegSlot), so a transcript never runs
- * beside another heavy job: the caller cuts the audio first, then calls this. `key` names the run for deviceStatus.
- * ponytail: the whole file's samples are held in memory (230 MB an hour) and a run can't be stopped half way;
- * read and transcribe it in parts when hours-long footage or a Stop button needs it.
+ * The words said in `pcmFile` (DEVICE_AUDIO samples) with their times, and the language heard. Runs one on-device
+ * Whisper pass at a time via its own dedicated mutex (`whisperSlot`) so memory stays bounded while ffmpeg jobs
+ * (thumbnails, waveforms, proxies, audio extraction) never block behind inference. `key` names the run for deviceStatus.
  */
 export function transcribeOnDevice(pcmFile: string, key: string, load = loadModel): Promise<{ words: DeviceWord[]; language: string | null }> {
-  return ffmpegSlot(async () => {
+  return whisperSlot(async () => {
     const say = (text: string) => void (current = { key, text });
     speaking = true;
     await Promise.all(others.map((free) => free()));

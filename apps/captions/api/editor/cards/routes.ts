@@ -1,23 +1,28 @@
+import { randomUUID } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { Hono } from "hono";
-import { hasLocalSources, isVideoOverlayTrack, trackIdsOf, type VideoOverlayTrackId } from "../../../contracts/editor";
+import { defaultTrackName, hasLocalSources, isVideoOverlayTrack, trackIdsOf, type Timeline, type VideoOverlayTrackId } from "../../../contracts/editor";
+type VideoTrackId = "V1" | VideoOverlayTrackId;
 import type { AuthVars } from "../../auth";
 import { libraryDb } from "../../library/db";
 import { enqueueJob } from "../../library/jobs";
+import { probe } from "../../library/media/probe";
 import { addPicture, findAnimation } from "../animation-styles";
-import { rulesAt } from "../broll";
-import { previewSize } from "../preview";
+import { generateClip, MAX_VISUAL_SECONDS, MIN_VISUAL_SECONDS, styleFor } from "../generate";
 import { markPasses, passesDone } from "../passes";
-import { animationOf, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, seesEdit, viewOf } from "../store";
-import { anchorOf, cardWindow, cutEndOf, placeAt } from "./place";
+import { previewSize } from "../preview";
+import { AI_NOTE, animationOf, editDir, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, saveDraft, seesEdit, viewOf } from "../store";
+import { sourceOf } from "../timeline";
+import { anchorOf, cardWindow, cutEndOf, isCardSource, placeAt } from "./place";
 import { parseScript } from "./prompts";
 import {
   CARD_ID_RE,
   CARD_NOTE_MAX,
   CARD_TEXT_MAX,
+  cardAudioFile,
   cardClipFile,
   cardExtOf,
   cardFile,
@@ -26,6 +31,7 @@ import {
   clearCards,
   MAX_CARD_SECONDS,
   MAX_CARDS,
+  MIN_CARD_SECONDS,
   notesKeyOf,
   readCards,
   saveCards,
@@ -35,7 +41,7 @@ import {
   type CardMode,
   type PlannedCard,
 } from "./state";
-import { MAX_FPS, withdraw } from "./step";
+import { MAX_FPS, resolveTimelineAudio, withdraw } from "./step";
 
 /**
  * What the edit page does with a version's cards (contracts/editor.ts), inside /api/editor, for everyone who sees the
@@ -161,7 +167,7 @@ cardsApp.post("/:id/cards/:variant/:card/like", async (c) => {
     if (!r || !still) return c.json(notFound, 404);
     if (user !== ownerOf(r.e)) return c.json({ error: "This workspace's styles are its owner's to add", code: "forbidden" }, 403);
     if (!r.st.liked.includes(card)) {
-      const added = await addPicture(ownerOf(r.e), r.st.style, still, "made");
+      const added = await addPicture(ownerOf(r.e), r.st.style, still, "made", undefined, undefined, r.e.projectId);
       if (!added) return c.json({ error: "The animation style of these cards was deleted", code: "not_found" }, 404);
       if (typeof added === "string") return c.json({ error: added, code: "invalid" }, 400);
       // read again: the step may have written since
@@ -197,7 +203,6 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     if (!draft) return c.json(notFound, 404);
     const tl = draft.timeline;
     if (hasLocalSources(tl)) return bad("Process and ingest local clips to Media Library before making cards", "conflict");
-    if (tl.plan) return bad("This version's texts come from its plan: its cards are made from the plan", "conflict");
 
     if (!Array.isArray(raw.cards) || !raw.cards.length || raw.cards.length > MAX_CARDS) return bad(`Send from 1 to ${MAX_CARDS} cards`);
 
@@ -240,7 +245,7 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
     const cutEnd = cutEndOf(tl);
     const dur = cutEnd / tl.fps;
-    const shortest = rulesAt(tl.fps).min / tl.fps;
+    const shortest = MIN_CARD_SECONDS;
     const seenIds = new Set<string>();
     const asked: {
       id?: string;
@@ -266,16 +271,6 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
         cardId = k.id;
       }
       const prevCard = cardId ? existingById.get(cardId) : undefined;
-
-      const text = k.text === undefined && prevCard ? prevCard.text : typeof k.text === "string" ? k.text.trim() : "";
-      const from = num(k.from);
-      const rawTo = num(k.to);
-      if (!text || text.length > CARD_TEXT_MAX) return bad(`A card has 1 to ${CARD_TEXT_MAX} characters`);
-      if (!(from >= 0) || !(rawTo > from) || Math.round(rawTo * tl.fps) > cutEnd + 1) return bad(`The card “${text}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
-      const to = Math.min(rawTo, dur);
-      if (!(to > from)) return bad(`The card “${text}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
-      if (to - from > MAX_CARD_SECONDS) return bad(`A card shows ${MAX_CARD_SECONDS} seconds at most`);
-      if (to - from < shortest) return bad(`A card shows ${shortest.toFixed(2)} seconds at least`);
 
       let mode: CardMode;
       if (k.mode === undefined) {
@@ -320,6 +315,29 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
         if (sf && existsSync(sf)) keepCustomScript = true;
       }
 
+      let text: string;
+      if (k.text === undefined) {
+        text = prevCard ? prevCard.text : "";
+      } else if (typeof k.text === "string") {
+        text = k.text.trim();
+      } else {
+        return bad(`A card has 1 to ${CARD_TEXT_MAX} characters`);
+      }
+      const hasCustomScript = Boolean(script || keepCustomScript);
+      if (text.length > CARD_TEXT_MAX || (!text && !hasCustomScript)) {
+        return bad(`A card has 1 to ${CARD_TEXT_MAX} characters`);
+      }
+      const label = text || cardId || `card ${asked.length + 1}`;
+
+      const from = num(k.from);
+      const rawTo = num(k.to);
+      if (!(from >= 0) || !(rawTo > from) || Math.round(rawTo * tl.fps) > cutEnd + 1) return bad(`The card “${label}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
+      const to = Math.min(rawTo, dur);
+      if (!(to > from)) return bad(`The card “${label}” must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
+      const durS = Math.round((to - from) * 1000) / 1000;
+      if (durS > MAX_CARD_SECONDS) return bad(`A card shows ${MAX_CARD_SECONDS} seconds at most`);
+      if (durS < shortest) return bad(`A card shows ${shortest.toFixed(2)} seconds at least`);
+
       asked.push({
         ...(cardId ? { id: cardId } : {}),
         text,
@@ -342,7 +360,7 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
         const aj = asked[j]!;
         if (ai.track !== aj.track) continue;
         if (overlaps(ri, rangeOf(aj.from, aj.to))) {
-          return bad(`The cards “${ai.text}” (${ai.from}–${ai.to} s) and “${aj.text}” (${aj.from}–${aj.to} s) overlap on ${ai.track}`);
+          return bad(`The cards “${ai.text || ai.id || `card ${i + 1}`}” (${ai.from}–${ai.to} s) and “${aj.text || aj.id || `card ${j + 1}`}” (${aj.from}–${aj.to} s) overlap on ${ai.track}`);
         }
       }
     }
@@ -384,7 +402,7 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
         for (const a of asked) {
           if (a.track !== keptTrack) continue;
           if (overlaps(rangeOf(a.from, a.to), kr)) {
-            return bad(`The card “${a.text}” (${a.from}–${a.to} s) overlaps kept card “${kept.text}” (${(kr[0] / tl.fps).toFixed(2)}–${(kr[1] / tl.fps).toFixed(2)} s) on ${a.track}`);
+            return bad(`The card “${a.text || a.id || "card"}” (${a.from}–${a.to} s) overlaps kept card “${kept.text || kept.id}” (${(kr[0] / tl.fps).toFixed(2)}–${(kr[1] / tl.fps).toFixed(2)} s) on ${a.track}`);
           }
         }
       }
@@ -394,12 +412,12 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       if (a.track === "V2" && a.mode !== "overlay") continue;
       const ar = rangeOf(a.from, a.to);
       const conflict = (tl.tracks[a.track]?.items ?? []).find(
-        (it) => !tl.sources[it.src]?.file && !it.src.startsWith("card-") && overlaps(ar, [it.rec, it.rec + it.len]),
+        (it) => !isCardSource(it.src, tl.sources[it.src]) && overlaps(ar, [it.rec, it.rec + it.len]),
       );
       if (conflict) {
         const label = tl.sources[conflict.src]?.name || conflict.src;
         return bad(
-          `The card “${a.text}” (${a.from}–${a.to} s) overlaps existing item “${label}” (${(conflict.rec / tl.fps).toFixed(2)}–${((conflict.rec + conflict.len) / tl.fps).toFixed(2)} s) on ${a.track}: pick a free track (V3–V9)`,
+          `The card “${a.text || a.id || "card"}” (${a.from}–${a.to} s) overlaps existing item “${label}” (${(conflict.rec / tl.fps).toFixed(2)}–${((conflict.rec + conflict.len) / tl.fps).toFixed(2)} s) on ${a.track}: pick a free track (V3–V9)`,
         );
       }
     }
@@ -414,6 +432,8 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
         for (const s of STILLS) await rm(cardFile(id, variant, old.id, s)!, { force: true });
         const sf = cardScriptFile(id, variant, old.id);
         if (sf) await rm(sf, { force: true });
+        const af = cardAudioFile(id, variant, old.id);
+        if (af) await rm(af, { force: true });
       }
       await rm(scriptFile(id, variant), { force: true });
       await rm(sheetFile(id, variant), { force: true });
@@ -475,6 +495,179 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     });
     if (render) enqueueJob(db, e.workspaceId, vid, "cards", user, true, "edit_jobs");
     return c.json({ ...viewOf(e), ids: fresh.map((x) => x.id), ...(render ? { queued: true } : { staged: true }) });
+  });
+});
+
+/**
+ * Generates an audio-reactive procedural visualizer clip (alpha WebM VP9 by default, or opaque MP4) and places it
+ * directly onto a video track (default V2, layering cleanly over V1 footage) of the draft timeline.
+ * `{ style, from_s?, to_s?, from?, to?, track?, alpha?, palette?, seed?, audio_source?, render? }`.
+ */
+cardsApp.post("/:id/drafts/:variant/visual", async (c) => {
+  const { id, variant } = c.req.param();
+  const user = c.get("user").username;
+  const authEdit = readEdit(id);
+  if (!authEdit || !(await editRole(user, authEdit)) || !(await seesEdit(user, authEdit))) return c.json(notFound, 404);
+  const raw = ((await c.req.json().catch(() => null)) ?? {}) as {
+    style?: unknown;
+    from_s?: unknown;
+    to_s?: unknown;
+    from?: unknown;
+    to?: unknown;
+    track?: unknown;
+    alpha?: unknown;
+    palette?: unknown;
+    seed?: unknown;
+    audio_source?: unknown;
+    render?: unknown;
+  };
+  const render = raw.render !== false;
+  const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
+  const db = libraryDb();
+  const vid = `${id}:${variant}`;
+
+  return withVersionLock(vid, async () => {
+    const e = readEdit(id);
+    if (!e || e.trashedAt) return c.json(notFound, 404);
+    const draft = readDraft(id, variant);
+    if (!draft) return c.json(notFound, 404);
+    const tl = draft.timeline;
+    if (hasLocalSources(tl)) return bad("Process and ingest local clips to Media Library before generating visualizers", "conflict");
+    if (busy(id, variant)) return bad("This version is still being made", "conflict");
+
+    const styleName = typeof raw.style === "string" ? raw.style.trim() : "";
+    if (!styleName) return bad("Send style (e.g. spectrum, waveform, particles, nebula, tunnel, rings, plasma, ribbons, fractal, laser, grid)");
+
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : NaN);
+    const from = num(raw.from_s ?? raw.from);
+    const rawTo = num(raw.to_s ?? raw.to);
+    const cutEnd = cutEndOf(tl);
+    const dur = cutEnd / tl.fps;
+    if (!(from >= 0) || !(rawTo > from)) return bad("Send from_s and to_s (seconds on the cut) with 0 <= from_s < to_s");
+    if (cutEnd > 0 && Math.round(rawTo * tl.fps) > cutEnd + 1) {
+      return bad(`The visualizer must lie inside the cut (0 to ${dur.toFixed(2)} s)`);
+    }
+    const to = cutEnd > 0 ? Math.min(rawTo, dur) : rawTo;
+    const seconds = Math.round((to - from) * 1000) / 1000;
+    if (!(to > from) || seconds < MIN_VISUAL_SECONDS) return bad(`A visualizer shows ${MIN_VISUAL_SECONDS.toFixed(2)} seconds at least`);
+    if (seconds > MAX_VISUAL_SECONDS) return bad(`A visualizer shows ${MAX_VISUAL_SECONDS} seconds at most`);
+
+    let track: VideoTrackId = "V2";
+    if (raw.track !== undefined) {
+      if (typeof raw.track === "string" && /^V[1-9]$/.test(raw.track.trim())) {
+        track = raw.track.trim() as VideoTrackId;
+      } else {
+        return bad(`Invalid track “${String(raw.track)}”: use V1 through V9`);
+      }
+    }
+
+    const alpha = raw.alpha !== false;
+    let palette: string[] | undefined;
+    if (raw.palette !== undefined) {
+      if (!Array.isArray(raw.palette) || raw.palette.length > 8 || !raw.palette.every((x): x is string => typeof x === "string")) {
+        return bad("palette must be an array of up to 8 hex colour strings");
+      }
+      palette = raw.palette.map((x) => x.trim()).filter(Boolean);
+    }
+
+    let seed: number | undefined;
+    if (raw.seed !== undefined) {
+      if (typeof raw.seed !== "number" || !Number.isFinite(raw.seed)) return bad("seed must be a finite number");
+      seed = Math.floor(raw.seed);
+    }
+
+    const rec = Math.round(from * tl.fps);
+    const len = Math.max(1, Math.round(to * tl.fps) - rec);
+    const tlTracks = tl.tracks as Record<string, Timeline["tracks"]["V1"] | undefined>;
+    const conflict = (tlTracks[track]?.items ?? []).find((it) => it.rec < rec + len && rec < it.rec + it.len);
+    if (conflict) {
+      const label = tl.sources[conflict.src]?.name || conflict.src;
+      return bad(
+        `Visualizer (${from.toFixed(2)}–${to.toFixed(2)} s) overlaps existing item “${label}” (${(conflict.rec / tl.fps).toFixed(2)}–${((conflict.rec + conflict.len) / tl.fps).toFixed(2)} s) on ${track}: pick a free track (V2–V9)`,
+      );
+    }
+
+    const explicitAudio = typeof raw.audio_source === "string" && raw.audio_source.trim() ? raw.audio_source.trim() : undefined;
+    const resolvedAudio = await resolveTimelineAudio(tl, id, from, to, explicitAudio, user);
+    if (explicitAudio && !resolvedAudio) {
+      return bad(`Audio source “${explicitAudio}” could not be found or read on this server`);
+    }
+
+    const { w, h } = previewSize(tl);
+    const fps = Math.min(tl.fps, MAX_FPS);
+    const outDir = path.join(editDir(id), "visuals", variant);
+    const resolvedStyle = styleFor(styleName);
+    const clip = await generateClip(
+      {
+        style: styleName,
+        seconds,
+        ...(palette?.length ? { palette } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+        ...(resolvedAudio ? { audio: resolvedAudio.file, audioStartS: resolvedAudio.startS } : {}),
+        alpha,
+        params: { w, h, fps },
+      },
+      outDir,
+      c.req.raw.signal,
+    );
+
+    const probed = (await probe(clip.path).catch(() => null)) ?? {
+      duration: clip.seconds,
+      width: clip.w,
+      height: clip.h,
+      fps: clip.fps,
+      rotation: 0,
+      vcodec: alpha ? "vp9" : "h264",
+      acodec: "",
+      audioChannels: 0,
+      format: alpha ? "matroska,webm" : "mov,mp4",
+      pixFmt: alpha ? "yuva420p" : "yuv420p",
+    };
+    const key = `vis-${resolvedStyle.id}-${randomUUID().slice(0, 6)}`;
+    const relFile = `visuals/${variant}/${path.basename(clip.path)}`;
+    const nextTl: Timeline = structuredClone(tl);
+    nextTl.sources[key] = {
+      ...sourceOf(key, `${resolvedStyle.id} visualizer`, probed),
+      file: relFile,
+      sound: false,
+      ...(alpha ? { alpha: true as const } : {}),
+    };
+    const nextTracks = nextTl.tracks as Record<string, Timeline["tracks"]["V1"] | undefined>;
+    if (!nextTracks[track]) {
+      nextTracks[track] = { name: defaultTrackName(track), items: [] };
+    }
+    nextTracks[track]!.items.push({ src: key, in: 0, rec, len });
+    nextTracks[track]!.items.sort((a, b) => a.rec - b.rec);
+
+    const due = draft.due ?? (readStep(id, "review")?.[variant] ? undefined : 1);
+    const aiNote = `${AI_NOTE} (visualizer: ${resolvedStyle.id} on ${track})`;
+    await saveDraft(id, variant, {
+      timeline: nextTl,
+      notes: [...draft.notes.filter((n) => n !== aiNote), aiNote],
+      ...(due ? { due } : {}),
+    });
+
+    if (render) {
+      const cardSt = readCards(id, variant);
+      const hasUndrawnCards = Boolean(cardSt?.cards?.some((x) => !cardSt.drawn.includes(x.id)));
+      enqueueJob(db, e.workspaceId, vid, hasUndrawnCards ? "cards" : "post", user, true, "edit_jobs");
+    }
+
+    return c.json({
+      ...viewOf(e),
+      id,
+      draft: variant,
+      key,
+      style: resolvedStyle.id,
+      track,
+      from_s: from,
+      to_s: to,
+      seconds,
+      alpha,
+      file: relFile,
+      ...(resolvedAudio ? { audio_source: resolvedAudio.sourceLabel } : {}),
+      ...(render ? { queued: true } : { staged: true }),
+    });
   });
 });
 

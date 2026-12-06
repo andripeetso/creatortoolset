@@ -274,7 +274,7 @@ describe("a turn's edits", () => {
 describe("the post a session became", () => {
   it("a pasted link marks it published; 'not this post' unlinks it and remembers the post", async () => {
     const { id } = seed(["A slide"]);
-    const bad = await call("PATCH", `/api/workshop/sessions/${id}`, { posted: "https://example.com/x" });
+    const bad = await call("PATCH", `/api/workshop/sessions/${id}`, { posted: "https://example.com/" });
     expect(bad.status).toBe(400);
     const linked = (await (await call("PATCH", `/api/workshop/sessions/${id}`, { posted: "https://www.instagram.com/reel/DQx1abcDEF/?igsh=1" })).json()) as { status: string; posted: { shortcode: string; by: string } };
     expect(linked.status).toBe("published");
@@ -282,6 +282,11 @@ describe("the post a session became", () => {
     const unlinked = (await (await call("PATCH", `/api/workshop/sessions/${id}`, { posted: null })).json()) as { posted?: unknown; postedNot: string[] };
     expect(unlinked.posted).toBeUndefined();
     expect(unlinked.postedNot).toEqual(["DQx1abcDEF"]);
+    // Also supports non-Instagram platforms such as YouTube
+    const ytSession = seed(["YouTube script"]);
+    const ytLinked = (await (await call("PATCH", `/api/workshop/sessions/${ytSession.id}`, { posted: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" })).json()) as { status: string; posted: { shortcode: string; by: string } };
+    expect(ytLinked.status).toBe("published");
+    expect(ytLinked.posted).toMatchObject({ shortcode: "yt-dQw4w9WgXcQ", by: "you" });
   });
 });
 

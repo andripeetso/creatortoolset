@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Critique } from "../../contracts/edit-plan";
-import type { Timeline, TimelineSource } from "../../contracts/editor";
+import { defaultPolicyFor, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { DraftFile } from "./store";
 
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "talking-fix-"));
@@ -528,5 +528,130 @@ describe("talking-head pre-Review self-fix (talking-fix)", () => {
     // Fades on both trimmed V1 and A1 are clamped to fit within the shortened length
     expect((v1Trimmed.fade_in ?? 0) + (v1Trimmed.fade_out ?? 0)).toBeLessThanOrEqual(v1Trimmed.len);
     expect((a1Trimmed.fade_in ?? 0) + (a1Trimmed.fade_out ?? 0)).toBeLessThanOrEqual(a1Trimmed.len);
+  });
+
+  it("preserves non-fill framingMode (fit) on V2 and V1 without center-cropping UI, and fixes mixed-aspect V1 in fill mode", async () => {
+    createUser("fix_u12", "secret123", { role: "user" });
+    const screenEdit = {
+      ...(await createEdit("fix_u12", { sources: ["spk"], name: "Screen demo" }))!,
+      policy: defaultPolicyFor("screen_demo"),
+    };
+    const tracks = emptyTracks();
+    tracks.V1.items = [{ src: "spk", in: 0, len: 150, rec: 0, link: "c1", zoom: 1.8 }];
+    tracks.A1.items = [{ src: "spk", in: 0, len: 150, rec: 0, link: "c1" }];
+    // Landscape screen recording on V2 accidentally zoomed/cropped in a portrait frame
+    tracks.V2.items = [{ src: "ui_clip", in: 0, len: 60, rec: 40, zoom: 3.16 }];
+    const tl: Timeline = {
+      name: "Screen v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        spk: src("spk", "Webcam", 1920, 1080, 300, 25),
+        ui_clip: src("ui_clip", "Dashboard UI", 1920, 1080, 300, 25),
+      },
+      tracks,
+      markers: [],
+    };
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [
+        { n: 1, why: "cropped frame cuts off the UI edges", at: 0, dur: 1.6 },
+        { n: 2, why: "black bars or clipped aspect crop on dashboard", at: 1.6, dur: 2.4 },
+      ],
+    };
+    const fixed = await fixTalkingCut(screenEdit, "fix_u12", { timeline: tl, notes: [] }, verdict, {});
+    expect(fixed).not.toBeNull();
+    // Both V1 and V2 preserve full frame (frame: "fit", no forced crop zoom)
+    expect(fixed!.timeline.tracks.V1.items[0]!.frame).toBe("fit");
+    expect(fixed!.timeline.tracks.V1.items[0]!.zoom).toBeUndefined();
+    expect(fixed!.timeline.tracks.V2.items[0]!.frame).toBe("fit");
+    expect(fixed!.timeline.tracks.V2.items[0]!.zoom).toBeUndefined();
+
+    // Now test fill mode on mixed-aspect V1: letterboxed landscape speaker in portrait canvas gets fillZoom
+    const fillEdit = (await createEdit("fix_u12", { sources: ["spk"], name: "Talking fill" }))!;
+    const tracks2 = emptyTracks();
+    tracks2.V1.items = [{ src: "spk", in: 0, len: 100, rec: 0, link: "c1" }];
+    tracks2.A1.items = [{ src: "spk", in: 0, len: 100, rec: 0, link: "c1" }];
+    const tl2: Timeline = {
+      name: "Fill V1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: { spk: src("spk", "Landscape Speaker", 1920, 1080, 300, 25) },
+      tracks: tracks2,
+      markers: [],
+    };
+    const fillVerdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [{ n: 1, why: "letterboxed with black bars top and bottom", at: 0, dur: 4 }],
+    };
+    const fillFixed = await fixTalkingCut(fillEdit, "fix_u12", { timeline: tl2, notes: [] }, fillVerdict, {});
+    expect(fillFixed).not.toBeNull();
+    expect(fillFixed!.timeline.tracks.V1.items[0]!.zoom).toBeGreaterThan(3);
+  });
+
+  it("shifts V3+ and A4+ overlay tracks on duplicate-word trim and closes speaker slivers using still-image B-roll", async () => {
+    createUser("fix_u13", "secret123", { role: "user" });
+    const edit = (await createEdit("fix_u13", { sources: ["spk"], name: "Multi-track + Still" }))!;
+    const tracks = emptyTracks();
+    tracks.V1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    tracks.A1.items = [
+      { src: "spk", in: 0, len: 50, rec: 0, link: "c1" },
+      { src: "spk", in: 100, len: 75, rec: 50, link: "c2" },
+    ];
+    // Two still-image cutaways with a 0.4s (10-frame) speaker sliver between them on V2
+    tracks.V2.items = [
+      { src: "still_1", in: 0, len: 30, rec: 10 },
+      { src: "still_2", in: 0, len: 40, rec: 50 },
+    ];
+    tracks.V3 = { name: "Video 3", items: [{ src: "still_2", in: 0, len: 25, rec: 85 }] };
+    tracks.A4 = { name: "Audio 4", items: [{ src: "sfx1", in: 0, len: 10, rec: 90 }] };
+
+    const tl: Timeline = {
+      name: "Multi-track v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        spk: src("spk", "Speaker", 1080, 1920, 500, 25),
+        still_1: { versionId: "still_1", name: "Slide A", fps: 30, tc: 0, dur: 0, w: 1080, h: 1920, sound: false, mediaKind: "image" },
+        still_2: { versionId: "still_2", name: "Slide B", fps: 30, tc: 0, dur: 0, w: 1080, h: 1920, sound: false, mediaKind: "image" },
+        sfx1: src("sfx1", "Whoosh", 0, 0, 25, 25),
+      },
+      tracks,
+      markers: [],
+    };
+    const words = {
+      spk: [
+        { w: "Buy", s: 0.1, e: 0.5 },
+        { w: "now", s: 1.2, e: 1.7 },
+        { w: "now", s: 4.05, e: 4.45 },
+        { w: "today", s: 4.6, e: 5.0 },
+      ],
+    };
+    const verdict: Critique = {
+      ok: false,
+      round: 1,
+      fails: [
+        { n: 3, why: "brief 0.4s speaker flash sliver between slides", at: 1.6, dur: 0.4 },
+        { n: 4, why: "said twice across a cut: “now | now”", at: 2.0, dur: 3.0 },
+      ],
+    };
+    const fixed = await fixTalkingCut(edit, "fix_u13", { timeline: tl, notes: [] }, verdict, words);
+    expect(fixed).not.toBeNull();
+    const outTl = fixed!.timeline;
+    const trimF = 75 - outTl.tracks.V1.items[1]!.len;
+    expect(trimF).toBeGreaterThan(0);
+    // Still image slide A extended across the 10-frame sliver cleanly (even though dur === 0)
+    expect(outTl.tracks.V2.items[0]!.len).toBe(40);
+    // V3 and A4 shifted left by trimF
+    expect(outTl.tracks.V3!.items[0]!.rec).toBe(85 - trimF);
+    expect(outTl.tracks.A4!.items[0]!.rec).toBe(90 - trimF);
   });
 });

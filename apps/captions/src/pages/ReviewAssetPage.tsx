@@ -120,6 +120,8 @@ import { isPhoneHub } from "@/lib/mobile";
 import { webPlugins } from "@/plugins.gen";
 import { canReveal, revealReviewFile } from "./library/clip";
 import { usePlayFrom } from "@/lib/play-here";
+import { isLocalOnThisMac } from "@/lib/providers";
+export { isLocalOnThisMac };
 
 const COLORS = ["#ff3b30", "#ffcc00", "#34c759", "#0a84ff", "#ffffff"];
 const AVATARS = ["bg-violet-600", "bg-sky-600", "bg-emerald-600", "bg-amber-600", "bg-rose-600", "bg-fuchsia-600", "bg-teal-600"];
@@ -240,9 +242,18 @@ function Review({
   const fps = version.fps;
   const video = useRef<HTMLVideoElement>(null);
   // in the Mac app on the computer that rendered it, the version plays from that file (lib/play-here.ts)
-  const play = usePlayFrom(api.media(version, "play"), version.status === "ready" && version.local ? { path: version.local, bytes: version.bytes } : undefined);
+  const localVersion = version as typeof version & { localDeviceId?: string };
+  const play = usePlayFrom(
+    api.media(version, "play"),
+    version.status === "ready" && localVersion.local && isLocalOnThisMac(localVersion)
+      ? { path: localVersion.local, bytes: version.bytes }
+      : undefined,
+  );
   const player = useRef<HTMLDivElement>(null);
   const composerBox = useRef<HTMLTextAreaElement>(null);
+  const fillEl = useRef<HTMLDivElement>(null);
+  const headEl = useRef<HTMLDivElement>(null);
+  const timecodeEl = useRef<HTMLSpanElement>(null);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(version.duration);
   const [playing, setPlaying] = useState(false);
@@ -390,6 +401,16 @@ function Review({
       void el.play();
     } else el.pause();
   };
+  const clockMeta = useRef({ duration, fps, hasPlan: !!plan, liveRange: rangeIn !== null && rangeOut === null });
+  clockMeta.current = { duration, fps, hasPlan: !!plan, liveRange: rangeIn !== null && rangeOut === null };
+  const paintClock = useCallback((t: number) => {
+    const { duration: d, fps: f } = clockMeta.current;
+    const p = `${d ? Math.min(100, (t / d) * 100) : 0}%`;
+    if (fillEl.current) fillEl.current.style.width = p;
+    if (headEl.current) headEl.current.style.left = p;
+    if (timecodeEl.current) timecodeEl.current.textContent = timecode(t, f);
+  }, []);
+
   const seek = useCallback(
     (t: number) => {
       endHold();
@@ -397,10 +418,11 @@ function Review({
       if (!el) return;
       const clamped = Math.max(0, Math.min(t, (duration || el.duration || 0) - 0.001));
       el.currentTime = clamped;
+      paintClock(clamped);
       setTime(clamped);
       setShuttle((sh) => (sh < 0 ? 0 : sh)); // a seek stops playing backwards
     },
-    [duration],
+    [duration, paintClock],
   );
   const step = (frames: number) => {
     endHold();
@@ -413,25 +435,35 @@ function Review({
   useEffect(() => {
     if (!playing) return;
     const el = video.current;
+    let lastSync = 0;
+    const update = (t: number, now: number) => {
+      paintClock(t);
+      // Keep frame-accurate React updates when an edit play plan or live range drag is active;
+      // during normal review playback, throttle full-page React re-renders to ~4 Hz.
+      if (clockMeta.current.hasPlan || clockMeta.current.liveRange || now - lastSync >= 250) {
+        lastSync = now;
+        setTime(t);
+      }
+    };
     // the time of the frame on screen, not the video's clock (which runs up to a frame ahead):
     // the timeline edits drawn over the picture change exactly on its frames
     if (el && "requestVideoFrameCallback" in el) {
       let id = 0;
-      const onFrame = (_now: number, meta: VideoFrameCallbackMetadata) => {
-        setTime(meta.mediaTime);
+      const onFrame = (now: number, meta: VideoFrameCallbackMetadata) => {
+        update(meta.mediaTime, now);
         id = el.requestVideoFrameCallback(onFrame);
       };
       id = el.requestVideoFrameCallback(onFrame);
       return () => el.cancelVideoFrameCallback(id);
     }
     let raf = 0;
-    const tick = () => {
-      setTime(video.current?.currentTime ?? 0);
+    const tick = (now: number) => {
+      update(video.current?.currentTime ?? 0, now);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing]);
+  }, [playing, paintClock]);
 
   // a clicked button or slider never keeps the keys: after a press it lets go,
   // so Space, the arrows and Delete stay the player's and the timeline's. Text boxes keep theirs, and
@@ -449,53 +481,55 @@ function Review({
 
   // play, shuttle and step from the editor's keys (lib/nle/keys.ts, with the person's own changes): 2 / Space play, 1 / 3 and J / L shuttle
   const keys = useKeymap();
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyRef.current = (e: KeyboardEvent) => {
+    // a key the timeline took (EditTimeline, which listens first): C cuts there in Edit mode, not a comment
+    if (e.defaultPrevented || comparing || screenEditor || typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "Escape" && rangeIn !== null) {
+      clearRange();
+      return;
+    }
+    const k = e.key.toLowerCase();
+    const a = keyAction(e, keys);
+    const second = Math.max(1, Math.round(fps || 30));
+    if (a === "play") toggle();
+    else if (a === "stop") shuttleTo(0);
+    else if (a === "forward") shuttleTo(shuttle > 0 ? Math.min(shuttle * 2, 8) : 2);
+    else if (a === "reverse") shuttleTo(shuttle < 0 ? Math.max(shuttle * 2, -8) : -2);
+    else if (a === "frameBack" || a === "secondBack") step(a === "frameBack" ? -1 : -second);
+    else if (a === "frameOn" || a === "secondOn") step(a === "frameOn" ? 1 : second);
+    else if (k === "m") setMuted((m) => !m);
+    else if (k === "f") void fullscreen();
+    else if (k === "c" || k === "enter") {
+      if (!composerBox.current) useFeedback.setState({ on: true }); // beside the chats: the box opens in feedback mode, focused
+      composerBox.current?.focus();
+    }
+    // Tab = straight into the comment box; Shift+Tab, menus and dialogs keep Tab's own job
+    else if (k === "tab" && !e.shiftKey && composerBox.current
+      && !(e.target as HTMLElement | null)?.closest?.("[role=menu], [role=dialog], [role=alertdialog], [role=listbox]")) {
+      composerBox.current.focus();
+    }
+    else if (k === "i" || k === "o") { // in and out points: the comment's range (Resolve, Premiere)
+      const now = video.current?.currentTime ?? time;
+      setWithTime(true);
+      if (k === "i") {
+        setRangeIn(now);
+        if (rangeOut !== null && rangeOut <= now) setRangeOut(null);
+      } else if (rangeIn === null || rangeIn >= now) { // no start before here: the range starts here
+        setRangeIn(now);
+        setRangeOut(null);
+      } else {
+        setRangeOut(now);
+      }
+    }
+    else return;
+    e.preventDefault();
+  };
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // a key the timeline took (EditTimeline, which listens first): C cuts there in Edit mode, not a comment
-      if (e.defaultPrevented || comparing || screenEditor || typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "Escape" && rangeIn !== null) {
-        clearRange();
-        return;
-      }
-      const k = e.key.toLowerCase();
-      const a = keyAction(e, keys);
-      const second = Math.max(1, Math.round(fps || 30));
-      if (a === "play") toggle();
-      else if (a === "stop") shuttleTo(0);
-      else if (a === "forward") shuttleTo(shuttle > 0 ? Math.min(shuttle * 2, 8) : 2);
-      else if (a === "reverse") shuttleTo(shuttle < 0 ? Math.max(shuttle * 2, -8) : -2);
-      else if (a === "frameBack" || a === "secondBack") step(a === "frameBack" ? -1 : -second);
-      else if (a === "frameOn" || a === "secondOn") step(a === "frameOn" ? 1 : second);
-      else if (k === "m") setMuted((m) => !m);
-      else if (k === "f") void fullscreen();
-      else if (k === "c" || k === "enter") {
-        if (!composerBox.current) useFeedback.setState({ on: true }); // beside the chats: the box opens in feedback mode, focused
-        composerBox.current?.focus();
-      }
-      // Tab = straight into the comment box; Shift+Tab, menus and dialogs keep Tab's own job
-      else if (k === "tab" && !e.shiftKey && composerBox.current
-        && !(e.target as HTMLElement | null)?.closest?.("[role=menu], [role=dialog], [role=alertdialog], [role=listbox]")) {
-        composerBox.current.focus();
-      }
-      else if (k === "i" || k === "o") { // in and out points: the comment's range (Resolve, Premiere)
-        const now = video.current?.currentTime ?? time;
-        setWithTime(true);
-        if (k === "i") {
-          setRangeIn(now);
-          if (rangeOut !== null && rangeOut <= now) setRangeOut(null);
-        } else if (rangeIn === null || rangeIn >= now) { // no start before here: the range starts here
-          setRangeIn(now);
-          setRangeOut(null);
-        } else {
-          setRangeOut(now);
-        }
-      }
-      else return;
-      e.preventDefault();
-    };
+    const onKey = (e: KeyboardEvent) => onKeyRef.current(e);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
 
   // ⌘Z / ⇧⌘Z: a plug-in's own edits (its undo history registers on the bridge)
   useEffect(() => {
@@ -593,7 +627,8 @@ function Review({
     arrived.current = true;
     const c = threads.find((x) => x.id === focusId);
     if (c) focusComment(c);
-  });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once when play.src resolves
+  }, [play.src, focusId, view.comments]);
 
   const patchComments = (fn: (list: ReviewComment[]) => ReviewComment[]) =>
     setView((v) => (v ? { ...v, comments: fn(v.comments) } : v));
@@ -964,11 +999,30 @@ function Review({
                     if (Number.isFinite(el.duration)) setDuration(el.duration);
                     el.playbackRate = speed;
                   }}
-                  onTimeUpdate={(e) => !playing && setTime(e.currentTarget.currentTime)}
-                  onSeeked={(e) => setTime(e.currentTarget.currentTime)}
+                  onTimeUpdate={(e) => {
+                    if (playing) return;
+                    const t = e.currentTarget.currentTime;
+                    paintClock(t);
+                    setTime(t);
+                  }}
+                  onSeeked={(e) => {
+                    const t = e.currentTarget.currentTime;
+                    paintClock(t);
+                    setTime(t);
+                  }}
                   onPlay={() => setPlaying(true)}
-                  onPause={() => setPlaying(false)}
-                  onEnded={() => setPlaying(false)}
+                  onPause={(e) => {
+                    setPlaying(false);
+                    const t = e.currentTarget.currentTime;
+                    paintClock(t);
+                    setTime(t);
+                  }}
+                  onEnded={(e) => {
+                    setPlaying(false);
+                    const t = e.currentTarget.currentTime;
+                    paintClock(t);
+                    setTime(t);
+                  }}
                 />
                 {/* an edit's talent shots from their camera originals, when it plays from them */}
                 <OriginalsPicture video={video} plan={plan} holding={holding} filter={lookNow?.filter} />
@@ -1030,6 +1084,8 @@ function Review({
             selected={selected}
             rangeIn={rangeIn}
             rangeOut={rangeOut}
+            fillRef={fillEl}
+            headRef={headEl}
             onSeek={(t) => {
               setSelected(null);
               seek(t);
@@ -1048,7 +1104,7 @@ function Review({
               <SkipForward className="h-4 w-4" />
             </IconBtn>
             <span className="ml-1 whitespace-nowrap font-mono text-sm tabular-nums">
-              {timecode(time, fps)}
+              <span ref={timecodeEl}>{timecode(time, fps)}</span>
               <span className="hidden text-zinc-600 sm:inline"> / {timecode(duration, fps)}</span>
             </span>
             {fps > 0 && <span className="ml-2 hidden text-xs text-zinc-600 sm:inline">{fps} fps</span>}
@@ -1320,10 +1376,6 @@ function Review({
 
 // ---------- header: title, versions, approval, share ----------
 
-// ponytail: a file made on a Linux helper (/home/…) is never on this Mac, so it keeps Download; a cut made on another
-// Mac still gets Show in Finder, which downloads when the file is not here. Name the computer on the version if that bites.
-const MAC_PATH = /^\/(Users|Volumes)\//;
-
 function Header({
   view,
   setView,
@@ -1570,7 +1622,7 @@ function Header({
 
       <div className="ml-auto flex items-center gap-2">
         <ApprovalControl asset={asset} manage={manage} locked={locked} approve={(s) => approve(s).catch((e) => setError((e as Error).message))} />
-        {version.local && MAC_PATH.test(version.local) && canReveal() && version.status !== "error" ? (
+        {isLocalOnThisMac(version as typeof version & { localDeviceId?: string }) && canReveal() && version.status !== "error" ? (
           // made on a computer: its own file, shown in Finder when it is on this Mac (else Review's copy downloads)
           <button
             type="button"
@@ -1840,6 +1892,8 @@ function Timeline({
   rangeIn,
   rangeOut,
   inset,
+  fillRef,
+  headRef,
   onSeek,
   onPick,
 }: {
@@ -1851,6 +1905,8 @@ function Timeline({
   rangeOut?: number | null;
   /** px from each side where 0:00 and the end are: lines up with the edit timeline below */
   inset?: { left: number; right: number };
+  fillRef?: React.RefObject<HTMLDivElement | null>;
+  headRef?: React.RefObject<HTMLDivElement | null>;
   onSeek: (t: number) => void;
   onPick: (c: ReviewComment) => void;
 }) {
@@ -1910,9 +1966,9 @@ function Timeline({
         )}
         {/* track */}
         <div className="absolute inset-x-0 top-7 h-1 rounded-full bg-zinc-800 group-hover:h-1.5">
-          <div className="h-full rounded-full bg-violet-500" style={{ width: pct(time) }} />
+          <div ref={fillRef} className="h-full rounded-full bg-violet-500" style={{ width: pct(time) }} />
         </div>
-        <div className="absolute top-[22px] h-4 w-0.5 -translate-x-1/2 bg-white" style={{ left: pct(time) }} />
+        <div ref={headRef} className="absolute top-[22px] h-4 w-0.5 -translate-x-1/2 bg-white" style={{ left: pct(time) }} />
       </div>
     </div>
   );

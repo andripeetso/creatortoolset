@@ -231,4 +231,69 @@ describe("short videos from a long recording: the step", () => {
     expect(view.jobs.find((j) => j.kind === "script")!.error).toBe("No part of the recording stands on its own (Moment 1-1 is 5 s, outside 15-90 s: left out)");
     expect(view.plans).toEqual([]);
   });
+
+  it("chunks >400-sentence / >20-min recordings into overlapping windows with bounded concurrency and deduplicates overlap hits", async () => {
+    const {
+      MOMENTS_CHUNK_SENTENCES,
+      MOMENTS_CONCURRENCY,
+      MOMENTS_WINDOW_OVERLAP,
+      findMomentsChunked,
+      momentWindows,
+    } = await import("./moments");
+
+    // 650 sentences (~54 minutes, 5s each) in one recording
+    const longTalk: Sentence[] = Array.from({ length: 650 }, (_, k) => ({
+      n: k + 1,
+      src: "ver_talk",
+      text: `long talk sentence ${k + 1}.`,
+      s: k * 5,
+      e: k * 5 + 4.5,
+      w0: k * 4,
+      w1: k * 4 + 3,
+    }));
+    expect(longTalk.length).toBeGreaterThan(MOMENTS_CHUNK_SENTENCES);
+
+    const wins = momentWindows(longTalk);
+    expect(wins.length).toBeGreaterThanOrEqual(4);
+    // Adjacent windows overlap so boundary-straddling moments are never cut in half
+    for (let i = 1; i < wins.length; i++) {
+      const prevEnd = wins[i - 1]!.at(-1)!.n;
+      const curStart = wins[i]![0]!.n;
+      expect(prevEnd - curStart + 1).toBeGreaterThanOrEqual(MOMENTS_WINDOW_OVERLAP);
+    }
+    expect(wins[0]![0]!.n).toBe(1);
+    expect(wins.at(-1)!.at(-1)!.n).toBe(650);
+
+    // Bounded concurrency <= MOMENTS_CONCURRENCY (3), tolerates empty-moment windows, keeps highest score on overlap dupes
+    let active = 0;
+    let peak = 0;
+    let callNum = 0;
+    const found = await findMomentsChunked(
+      { sentences: longTalk, titles: { ver_talk: "Podcast" }, brief: "Best clips", count: 8, targetS: 30 },
+      async (_sys, user) => {
+        const idx = callNum++;
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 15));
+        active--;
+        const nums = [...user.matchAll(/^(\d+) S\d+ /gm)].map((m) => Number(m[1]));
+        const lo = nums[0]!;
+        const hi = nums.at(-1)!;
+        if (idx === 1) throw new Error("The AI's answer has no moments"); // empty window tolerated
+        // Window 0 and Window 2 emit an identical overlap hit with different scores to test deduplication
+        const out = [{ first: lo + 2, last: Math.min(hi, lo + 7), title: `Clip ${idx}`, score: 0.75 + idx * 0.02 }];
+        if (idx === 0) out.push({ first: 150, last: 155, title: "Shared hit low", score: 0.6 });
+        if (idx === 2) out.push({ first: 150, last: 155, title: "Shared hit high", score: 0.92 });
+        return out;
+      },
+    );
+
+    expect(callNum).toBe(wins.length);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(MOMENTS_CONCURRENCY);
+    // Overlap duplicate kept the higher-scored version
+    const shared = found.filter((m) => m.first === 150 && m.last === 155);
+    expect(shared).toEqual([{ first: 150, last: 155, title: "Shared hit high", score: 0.92 }]);
+  });
 });
+

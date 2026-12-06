@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type { DocKind, SessionStatus } from "./types";
 import { blocksFromMarkdown } from "./doc";
 import { okId } from "./validate";
@@ -28,7 +29,31 @@ export const BUILTIN_EXPORT: WorkshopExport = { id: "obsidian", name: "Obsidian 
 
 export const MAX_EXPORTS = 20;
 
+const VAULT_ROOT = path.posix.resolve("/vault");
+
 const str = (v: unknown, max: number): string => (typeof v === "string" ? v.trim().slice(0, max) : "");
+
+function assertInsideVault(relPath: string, allowRoot: boolean): void {
+  const normalized = relPath.replace(/\\/g, "/");
+  if (normalized.includes("\0") || /^[a-zA-Z]:/.test(normalized)) {
+    throw new Error("A folder stays inside the vault");
+  }
+  const resolved = path.posix.resolve(VAULT_ROOT, normalized);
+  const inside = allowRoot
+    ? resolved === VAULT_ROOT || resolved.startsWith(`${VAULT_ROOT}/`)
+    : resolved.startsWith(`${VAULT_ROOT}/`);
+  if (!inside) throw new Error("A folder stays inside the vault");
+}
+
+function sanitizeFileSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[/\\:\0]/g, "-")
+    .replace(/\.\.+/g, "-")
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === ".." || /^[-.\s]+$/.test(cleaned)) return "";
+  return cleaned;
+}
 
 /** What the account sees: the built-in, then its own. */
 export const listExports = (stored: WorkshopExport[]): WorkshopExport[] => [BUILTIN_EXPORT, ...stored.filter((e) => e.id !== BUILTIN_EXPORT.id)];
@@ -44,18 +69,28 @@ export function parseExports(raw: unknown): WorkshopExport[] {
     const name = str(r.name, 80);
     if (!name) throw new Error("Name each export");
     if (r.target !== "download" && r.target !== "plugin") throw new Error("An export is a download or a plugin");
-    const folder = str(r.folder, 200)
-      .split("/")
+    const rawFolder = str(r.folder, 200);
+    if (rawFolder.includes("\0") || /^[a-zA-Z]:/.test(rawFolder)) {
+      throw new Error("A folder stays inside the vault");
+    }
+    const folder = rawFolder
+      .split(/[/\\]/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (folder.some((s) => s === "." || s === "..")) throw new Error("A folder stays inside the vault");
+    if (folder.some((s) => s === "." || s === ".." || s.includes(":") || s.includes("\0"))) {
+      throw new Error("A folder stays inside the vault");
+    }
+    const joinedFolder = folder.join("/");
+    assertInsideVault(joinedFolder, true);
     const filename = str(r.filename, 200) || "{{title}}.md";
-    if (/[/\\]/.test(filename)) throw new Error("The file name cannot hold a folder: put the folder in Folder");
+    if (/[/\\\0]/.test(filename) || filename === "." || filename === "..") {
+      throw new Error("The file name cannot hold a folder: put the folder in Folder");
+    }
     let id = typeof r.id === "string" && okId(r.id) ? r.id : randomUUID();
     if (ids.has(id)) id = randomUUID();
     ids.add(id);
     const template = typeof r.template === "string" && r.template.trim() ? r.template.slice(0, 20_000) : OBSIDIAN_TEMPLATE;
-    return { id, name, target: r.target, folder: folder.join("/"), filename, template };
+    return { id, name, target: r.target, folder: joinedFolder, filename, template };
   });
 }
 
@@ -64,10 +99,14 @@ export function renderTemplate(template: string, vars: Record<string, string>): 
   return template.replace(/\{\{(\w+)\}\}/g, (all, key: string) => (Object.prototype.hasOwnProperty.call(vars, key) ? vars[key]! : all));
 }
 
-/** The file name an export gives a piece: its pattern filled in, `/ \ :` kept out, `.md` added. */
+/** The file name an export gives a piece: its pattern filled in, path/traversal characters kept out, `.md` added. */
 export function exportFile(exp: Pick<WorkshopExport, "filename">, vars: Record<string, string>): string {
-  const name = renderTemplate(exp.filename, vars).replace(/[/\\:]/g, "-").trim() || vars.title || "Untitled";
-  return /\.md$/i.test(name) ? name : `${name}.md`;
+  const rendered = sanitizeFileSegment(renderTemplate(exp.filename, vars));
+  const fallback = sanitizeFileSegment(vars.title ?? "");
+  const name = rendered || fallback || "Untitled";
+  const file = /\.md$/i.test(name) ? name : `${name}.md`;
+  assertInsideVault(file, false);
+  return file;
 }
 
 /** A queued plugin file: where it goes in the vault and what it says. */

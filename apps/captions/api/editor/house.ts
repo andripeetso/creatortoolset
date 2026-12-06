@@ -1,6 +1,81 @@
+import type { EditFormat, EditPolicy } from "../../contracts/editor-policy";
+
 /**
- * The house defaults for a cut, as the chat's tools and the director's pass both state them. Its own module so the chat
- * (chat.ts, which the assistant imports) and the editor tools (mcp-tools/editor-agent.ts) share one text without a cycle.
+ * Policy-driven house guidance for the AI Editor's chat tools and Director's pass.
+ * Its own module so chat.ts (imported by the assistant) and mcp-tools/editor-agent.ts share one source without a cycle.
  */
-export const HOUSE_RULES =
-  "House defaults, for the cut when the brief and the person's notes say nothing else: open with the face on camera in the first 1.5 s (when there is A-roll) and land the call to action on camera; edit for rhythm and contrast — vary cut pacing across the arc (snappy 0.8–1.6 s beats in the hook and rapid lists, expressive 3–5 s holds on core points, never flat identical-length cuts in a row) and cut cleanly on word or breath-pause boundaries, never mid-word; when animating with card_make, prefer cohesive multi-beat scenes (5–12 s) choreographed to exact word timestamps and transparent overlays (V3..V9) over disconnected 2 s slides; place sound effects intentionally on visual transitions, pop-ins, and emphasis beats (around -12 dB, pre-lapping whooshes ~0.12 s before cuts) rather than blindly on a timer. The person's notes override these, and these never block a note. When combining several timeline tools in one pass (editor_patch, sfx_add, card_make), pass render: false on the earlier calls to stage the edits, then finish with editor_render once. Use editor_history and editor_restore to inspect or roll back to an earlier saved revision or Review version.";
+
+const TOOL_STAGING_GUIDANCE =
+  "The user's brief and notes always override defaults and never get blocked by them. When combining several timeline tools in one pass (editor_patch, sfx_add, card_make), pass render: false on the earlier calls to stage the edits, then finish with editor_render once. Use editor_history and editor_restore to inspect or roll back to an earlier saved revision or Review version.";
+
+const TECHNICAL_CLEANLINESS =
+  "Always verify what the user actually asked for first, plus technical cleanliness: consistent canvas aspect ratio and framing (no unintended cropping or black bars), no flash frames, clean audible mix, and cuts landing cleanly on natural boundaries.";
+
+/**
+ * Format-neutral, brief-first baseline used when no explicit EditPolicy is attached.
+ * Never forces Reels/TikTok dogma unless the brief or active format asks for it.
+ */
+export const HOUSE_RULES = [
+  "Brief-first editing defaults (when the brief and the person's notes say nothing else):",
+  TECHNICAL_CLEANLINESS,
+  "Match the edit's format and the user's intent — do NOT force short-form Reels/TikTok conventions (first-1.5 s face hook, alternating punch-ins, dense B-roll, multi-beat motion cards, whoosh SFX, CTA, or end card) unless the brief or format calls for them.",
+  TOOL_STAGING_GUIDANCE,
+].join(" ");
+
+const FORMAT_RULES: Record<EditFormat, string> = {
+  short_talking:
+    "Format defaults (short_talking — short-form talking-head): open with the face on camera in the first 1.5 s (when there is A-roll) and land the call to action on camera; edit for rhythm and contrast — vary cut pacing across the arc (snappy 0.8–1.6 s beats in the hook and rapid lists, expressive 3–5 s holds on core points, never flat identical-length cuts in a row) and cut cleanly on word or breath-pause boundaries, never mid-word; use alternating punch-ins where helpful; when animating with card_make, prefer cohesive multi-beat scenes (5–12 s) choreographed to exact word timestamps and transparent overlays (V3..V9) over disconnected 2 s slides; place sound effects intentionally on visual transitions, pop-ins, and emphasis beats (around -12 dB, pre-lapping whooshes ~0.12 s before cuts) rather than blindly on a timer.",
+  vlog_pov:
+    "Format defaults (vlog_pov — POV / story vlog): preserve chronological story flow and natural or comedic pauses (do NOT chop out reactions, reveals, or visual beat pauses); keep primary POV footage uncovered instead of carpet-bombing with B-roll; add minimal meme/callout graphics and subtle SFX only where the brief or comedic moment asks for them; zero forced first-1.5 s face-hook, punch-ins, CTA, or end card.",
+  youtube_long:
+    "Format defaults (youtube_long — long-form YouTube): preserve narrative arc and chronological structure; trim only dead air while keeping natural breathing room and long expressive holds; place B-roll sparsely only where it adds genuine visual evidence (never cover visual reveals); use clean lower-thirds/chapter titles and subtle SFX where helpful; zero forced Reels/TikTok rapid jump-cuts, punch-ins, or hype CTA/end-card dogma unless asked.",
+  documentary:
+    "Format defaults (documentary): preserve chronological/narrative flow, reflective silences, and sustained emotional holds; use sparse, story-motivated B-roll and cinematic/atmospheric sound design (target ~-16 LUFS); keep graphics understated (simple lower-thirds only to identify subjects/places); zero forced face-hook, punch-ins, whoosh spam, CTA, or end card.",
+  podcast_interview:
+    "Format defaults (podcast_interview): preserve natural conversational flow and speaker turns; keep shots steady on the active speaker (no forced punch-ins and no B-roll carpet-bombing); maintain a clean, audible dialogue mix (target ~-16 LUFS); use simple speaker lower-thirds only if requested; zero forced face-hook, whoosh SFX, CTA, or end card.",
+  screen_demo:
+    "Format defaults (screen_demo — screen recording / product demo): preserve step-by-step chronological clarity; keep framing in fit mode so UI text, menus, and cursor actions are never cropped off; allow long holds while viewers read the interface; do NOT cover the screen with unsolicited B-roll; use crisp callouts/lower-thirds and subtle UI SFX only where helpful; zero forced face-hook, punch-ins, CTA, or end card.",
+  montage_music:
+    "Format defaults (montage_music — beat-synced montage / music piece): cut to musical beats and energy arc (regular beat-synced shot durations are intentional here); maintain full visual coverage with strong shot and motion variety plus cinematic transitions/SFX; zero forced talking-head face-hook, spoken CTA, or end card.",
+  visualizer_graphic:
+    "Format defaults (visualizer_graphic): keep focus on the audio-reactive or graphic canvas and clean audio track; sustained holds and regular rhythmic motion are intentional; zero forced B-roll, face-hook, punch-ins, CTA, or end card.",
+  slideshow:
+    "Format defaults (slideshow): preserve photo order and clean framing (blur_bg or clean fit with no awkward cropping); allow comfortable hold durations to view each photo; use subtle transitions and captions/lower-thirds only as requested; zero forced face-hook, B-roll, punch-ins, CTA, or end card.",
+  custom:
+    "Format defaults (custom): follow the user's brief and explicit policy settings strictly; do NOT impose short-form Reels/TikTok conventions unless the brief asks for them.",
+};
+
+const FORMAT_CHECKLIST: Record<EditFormat, string> = {
+  short_talking:
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean audible mix), pacing & rhythm (first-1.5 s face hook when A-roll is present, fix flat metronomic stretches or mid-word visual cuts, vary tempo across hook, lists, and holds, punch-ins where appropriate), cohesive multi-beat motion cards / transparent overlays synced to spoken beats (if requested or styled), fitting B-roll on visual lines, intentional transition/accent SFX (whooshes/pops via find_sound_effects / sfx_add), on-camera CTA, and end card (if asked).",
+  vlog_pov:
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, audible mix), chronological story flow & comedic/natural pauses preserved (no over-chopped gaps), primary POV footage left uncovered on visual jokes/reveals (no unsolicited B-roll), minimal meme/callout graphics and subtle SFX only if the brief or moment calls for them (do NOT force a face-hook, punch-ins, CTA, or end card).",
+  youtube_long:
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean audible mix), chronological/narrative pacing with natural breathing room, sparse B-roll only where it adds visual context (never covering visual reveals), clean lower-thirds/chapter titles and subtle SFX if asked (do NOT force TikTok jump-cuts, punch-ins, or short-form CTA/end-card).",
+  documentary:
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean ~-16 LUFS mix), narrative pacing and reflective holds preserved, story-motivated sparse B-roll, atmospheric/cinematic audio transitions, understated lower-thirds only when needed (do NOT force face-hook, punch-ins, CTA, or end card).",
+  podcast_interview:
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean ~-16 LUFS dialogue mix), natural conversational pacing and clean speaker turns, steady framing without unsolicited B-roll or punch-ins, speaker lower-thirds only if asked (do NOT force face-hook, whoosh SFX, CTA, or end card).",
+  screen_demo:
+    "brief requirements, technical cleanliness (aspect consistency, UI never cropped — fit framing, no flash frames, clear audible narration), step-by-step chronological clarity with comfortable reading holds, no unsolicited B-roll covering the UI, crisp callouts/lower-thirds and subtle SFX only if helpful (do NOT force face-hook, CTA, or end card).",
+  montage_music:
+    "brief requirements, technical cleanliness (aspect consistency, no flash frames, clean audio mix), beat alignment and energy arc across the music, full visual coverage with varied shots/motion, cinematic transitions & SFX if asked (do NOT force talking-head face-hook, spoken CTA, or end card).",
+  visualizer_graphic:
+    "brief requirements, technical cleanliness (aspect consistency, clean graphic rendering, clean audio mix), audio-visual sync and visual continuity (do NOT force B-roll, face-hook, punch-ins, CTA, or end card).",
+  slideshow:
+    "brief requirements, technical cleanliness (aspect consistency, clean photo framing with no awkward crops, clean audio mix), photo sequence and comfortable viewing holds, subtle transitions and titles/captions only if asked (do NOT force face-hook, B-roll, CTA, or end card).",
+  custom:
+    "every item the user's brief actually asked for, technical cleanliness (aspect consistency, no flash frames, clean audible mix, clean pacing on natural boundaries), and strict adherence to the edit's explicit policy (do NOT add unsolicited Reels/TikTok conventions).",
+};
+
+/** Policy-aware house rules text: brief-first and tailored to `policy.format` (only applying Reels/talking-head defaults for `short_talking`). */
+export function houseRulesFor(policy?: EditPolicy | null): string {
+  if (!policy) return HOUSE_RULES;
+  return [TECHNICAL_CLEANLINESS, FORMAT_RULES[policy.format] ?? FORMAT_RULES.custom, TOOL_STAGING_GUIDANCE].join(" ");
+}
+
+/** Policy-aware checklist for the Director's pass. */
+export function directorChecklistFor(policy?: EditPolicy | null): string {
+  if (!policy) return FORMAT_CHECKLIST.custom;
+  return FORMAT_CHECKLIST[policy.format] ?? FORMAT_CHECKLIST.custom;
+}

@@ -237,7 +237,53 @@ describe("lookPrompt", () => {
     expect(rated.system).toMatch(/floor/i);
     expect(rated.system).toMatch(/action:\s*0,\s*clear:\s*false/i);
     expect(rated.system).toMatch(/wide, medium, close-up, detail/i);
+    expect(rated.system).toMatch(/screen recordings.*never as junk/i);
     const unrated = lookPrompt(["Picture 1"], false, "", false);
     expect(unrated.system).not.toMatch(/putting the camera away/i);
+    expect(unrated.system).toMatch(/Never mark screen recordings, desktops, slides/i);
+    expect(unrated.system).not.toMatch(/"junk: ui"/i);
+  });
+
+  it("never marks screen recordings, slides, or static shots as junk; tags them neutrally while still catching dark/flat blackouts", async () => {
+    const { CX, CY, isScreenUi, junkOf, looks } = await import("./look");
+    // Desktop / slide frame with flat panels and crisp text lines
+    const page = new Float32Array(64 * 36).fill(230);
+    for (let x = 4; x < 50; x++) page[4 * 64 + x] = 30;
+    for (let y = 18; y < 36; y++) for (let x = 28; x < 64; x++) page[y * 64 + x] = (x * 37 + y * 91) % 255;
+    const stats = looks(page, 64, 36, new Float32Array(64 * 36).fill(8));
+    expect(junkOf(stats)).toBe("");
+    expect(isScreenUi(stats)).toBe(true);
+    // Truly dark/flat blackout frames are still caught
+    expect(junkOf({ luma: 0.02, detail: 0.05, panels: 0, tint: 0 })).toBe("dark");
+    expect(junkOf({ luma: 0.5, detail: 0.005, panels: 0, tint: 0 })).toBe("flat");
+
+    // Static screen recording stretch gets neutral tags, never junk
+    const n = 50;
+    const uiRead: PictureRead = {
+      fps: 25,
+      step: new Float32Array(n),
+      cut: new Float32Array(n),
+      lag: new Float32Array(n), // static
+      junk: Array(n).fill(""),
+      ui: Array(n).fill(true),
+      maps: new Uint8Array(n * CX * CY),
+    };
+    const [uiShot] = shotsOf(uiRead, 2);
+    expect(uiShot!.junk).toBeUndefined();
+    expect(uiShot!.tags).toEqual(["screen_ui", "static_shot"]);
+
+    // Dark lens-cap blackout stretch is still marked junk: "dark"
+    const darkRead: PictureRead = {
+      fps: 25,
+      step: new Float32Array(n),
+      cut: new Float32Array(n),
+      lag: new Float32Array(n),
+      junk: Array(n).fill("dark"),
+      ui: Array(n).fill(false),
+      maps: new Uint8Array(n * CX * CY),
+    };
+    const [darkShot] = shotsOf(darkRead, 2);
+    expect(darkShot!.junk).toBe("dark");
+    expect(darkShot!.tags).toBeUndefined();
   });
 });

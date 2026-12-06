@@ -4,13 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewPlayPlan, ReviewSlotContext, ReviewTimelineSlot } from "@/lib/plugin";
 import { ReviewSlotBridge } from "@/lib/review-slots";
-import { loudest, peaks } from "@/lib/waveform";
+import { loudest, peaks, wavePeaks } from "@/lib/waveform";
 import type { TimelineView } from "@contracts/edit-timeline";
 import ReviewEdits from "./ReviewEdits";
 
 // the lane peaks are decoded from the sound in the browser: a stand-in here (happy-dom has no audio decoder)
 vi.mock("@/lib/waveform", () => ({
   peaks: vi.fn(async () => new Float32Array([0.5])),
+  wavePeaks: vi.fn(async () => new Float32Array([0.5])),
   loudest: vi.fn(() => new Float32Array([0.7])),
 }));
 
@@ -301,6 +302,66 @@ describe("ReviewEdits panel", () => {
     expect(api.stem).not.toHaveBeenCalled();
     expect(peaks).toHaveBeenCalledWith("media:play");
     expect(host.querySelector('[data-testid="lanes"]')?.textContent).toBe("lanes:*");
+  });
+
+  it("prefers compact server /peaks JSON for non-stem review URLs and falls back to peaks() on failure", async () => {
+    const api = { timeline: async () => view, stem: vi.fn(), media: vi.fn(() => "/api/review/assets/a1/v/1/play?c=1") };
+    vi.mocked(peaks).mockClear();
+    vi.mocked(wavePeaks).mockClear();
+    vi.mocked(wavePeaks).mockResolvedValueOnce(new Float32Array([0.4, 0.8]));
+    await mount([], { n: 1, fps: 25, timeline: true, edit, status: "ready" }, api);
+    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(wavePeaks).toHaveBeenCalledWith("/api/review/assets/a1/v/1/peaks?c=1");
+    expect(peaks).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="lanes"]')?.textContent).toBe("lanes:*");
+
+    // when /peaks fails, falls back to peaks(playUrl)
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    vi.mocked(peaks).mockClear();
+    vi.mocked(wavePeaks).mockClear();
+    vi.mocked(wavePeaks).mockRejectedValueOnce(new Error("404"));
+    await mount([], { n: 1, fps: 25, timeline: true, edit, status: "ready" }, api);
+    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(wavePeaks).toHaveBeenCalledWith("/api/review/assets/a1/v/1/peaks?c=1");
+    expect(peaks).toHaveBeenCalledWith("/api/review/assets/a1/v/1/play?c=1");
+  });
+
+  it("only runs the 200ms playhead timer while the video is playing, never while paused", async () => {
+    const setIntSpy = vi.spyOn(window, "setInterval");
+    const clearIntSpy = vi.spyOn(window, "clearInterval");
+    const video = document.createElement("video");
+    Object.defineProperty(video, "paused", { value: true, configurable: true });
+    Object.defineProperty(video, "ended", { value: false, configurable: true });
+    const bridge = new ReviewSlotBridge();
+    const bound = bridge.bind("tl");
+    const ctx = {
+      asset: { id: "rev-1" },
+      reload: vi.fn(async () => {}),
+      version: { n: 1, fps: 25, timeline: true, edit, status: "ready" },
+      api: { timeline: async () => view, stem: vi.fn(), media: () => "media:play" },
+      player: { video: () => video, seek: () => {}, pause: () => {} },
+      manage: true,
+      sent: [],
+      ...bound,
+      preview: { setPlan: vi.fn(bound.preview.setPlan) },
+    } as unknown as ReviewSlotContext;
+    try {
+      await act(async () => root.render(<ReviewEdits {...ctx} />));
+      await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+      // paused on mount: no 200ms polling interval started
+      expect(setIntSpy.mock.calls.filter(([, ms]) => ms === 200)).toHaveLength(0);
+      // starts 200ms interval on play
+      await act(async () => { video.dispatchEvent(new Event("play")); });
+      expect(setIntSpy.mock.calls.filter(([, ms]) => ms === 200)).toHaveLength(1);
+      // clears it on pause
+      const clearsBefore = clearIntSpy.mock.calls.length;
+      await act(async () => { video.dispatchEvent(new Event("pause")); });
+      expect(clearIntSpy.mock.calls.length).toBeGreaterThan(clearsBefore);
+    } finally {
+      setIntSpy.mockRestore();
+      clearIntSpy.mockRestore();
+    }
   });
 
   it("Reframe needs the AI edit and a plug-in's camera frame; the camera frame shows under the window", async () => {

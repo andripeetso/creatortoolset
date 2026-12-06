@@ -1,10 +1,12 @@
+import type { EditPolicy } from "../../contracts/editor-policy";
 import type { TimedWord } from "../library/transcribe";
 import { ENERGY_PER_SECOND } from "./analyze";
 
 /**
  * The AI Editor's cut: one take of a script line → the source frames to use. Trims the take to the line's words (a
  * previous take's tail and junk after it go), cuts restarts ("so this is | so this is for", and the ones the line's
- * text shows), then tightens pauses by loudness. Pure: words, loudness and numbers in, segments out.
+ * text shows), then tightens pauses by loudness (unless policy.silenceCut.enabled is false, which preserves
+ * visual/comedic pauses). Pure: words, loudness and numbers in, segments out.
  */
 
 /**
@@ -32,6 +34,17 @@ export const CUT = {
   restartWords: 8,
 };
 export type CutSettings = typeof CUT;
+
+/** Resolves effective CutSettings from base settings and an optional EditPolicy's silenceCut config. */
+export function cutSettingsFor(base: CutSettings = CUT, policy?: Pick<EditPolicy, "silenceCut"> | null): CutSettings {
+  if (!policy?.silenceCut || !policy.silenceCut.enabled) return base;
+  return {
+    ...base,
+    minSilenceS: policy.silenceCut.minSilenceS,
+    keepHeadS: policy.silenceCut.keepHeadS,
+    keepTailS: policy.silenceCut.keepTailS,
+  };
+}
 
 /** Words as lower-case tokens without punctuation. */
 export const tokens = (text: string): string[] =>
@@ -180,10 +193,23 @@ function pause(e: Float32Array, lo: number, hi: number, step: 1 | -1, need: numb
 /** Margin inside a word span that a cut may not cross (tighter than checks.ts CLIP_S = 0.06). */
 const WORD_MARGIN_S = 0.04;
 
-/** Speech pieces of frames [a, b): silences of minSilence or more cut, keeping a little each side; never outside [a, b), and never through `words` when given. */
-export function speechPieces(e: Float32Array, a: number, b: number, fps: number, c: CutSettings = CUT, words?: TimedWord[]): [number, number][] {
+/**
+ * Speech pieces of frames [a, b): silences of minSilence or more cut, keeping a little each side; never outside [a, b),
+ * and never through `words` when given. When `policy?.silenceCut?.enabled === false`, internal visual/comedic pauses are
+ * preserved untouched (no silence chopping inside the take).
+ */
+export function speechPieces(
+  e: Float32Array,
+  a: number,
+  b: number,
+  fps: number,
+  c: CutSettings = CUT,
+  words?: TimedWord[],
+  policy?: Pick<EditPolicy, "silenceCut"> | null,
+): [number, number][] {
+  const eff = cutSettingsFor(c, policy);
   const fr = (s: number) => Math.max(1, Math.round(s * fps));
-  const loud = (f: number) => (e[f] ?? 0) >= c.threshold;
+  const loud = (f: number) => (e[f] ?? 0) >= eff.threshold;
   const hasWord = new Uint8Array(Math.max(0, b - a));
   if (words?.length) {
     for (const w of words) {
@@ -203,23 +229,29 @@ export function speechPieces(e: Float32Array, a: number, b: number, fps: number,
   let first = -1;
   let last = -1;
   for (let f = a; f < b; f++) if (voiced(f)) (first < 0 && (first = f), (last = f));
-  if (first < 0) return [];
-  let start = Math.max(first - fr(c.lineHeadS), a);
+  if (first < 0) return policy?.silenceCut?.enabled === false && b > a ? [[a, b]] : [];
+  let start = Math.max(first - fr(eff.lineHeadS), a);
   const ws = wordAt(start);
   if (ws) start = Math.max(a, Math.floor(ws.s * fps));
+  let stop = Math.min(last + 1 + fr(eff.lineTailS), b);
+  const we = wordAt(stop);
+  if (we) stop = Math.min(b, Math.ceil(we.e * fps));
+  // Silence cutting disabled (e.g. vlog_pov, documentary, montage_music): preserve visual & comedic pauses inside the take
+  if (policy?.silenceCut?.enabled === false) return stop > start ? [[start, stop]] : [];
+
   const pieces: [number, number][] = [[start, 0]];
-  const minGap = Math.max(1, fr(c.minSilenceS) - fr(c.keepTailS) - fr(c.keepHeadS));
+  const minGap = Math.max(1, fr(eff.minSilenceS) - fr(eff.keepTailS) - fr(eff.keepHeadS));
   let quiet = 0;
   for (let f = first; f <= last; f++) {
     if (!voiced(f)) {
       quiet++;
       continue;
     }
-    if (quiet >= fr(c.minSilenceS)) {
-      let tail = f - quiet + fr(c.keepTailS);
-      let head = f - fr(c.keepHeadS);
-      let ok = true;
-      if (words?.length) {
+    if (quiet >= fr(eff.minSilenceS)) {
+      let tail = f - quiet + fr(eff.keepTailS);
+      let head = f - fr(eff.keepHeadS);
+      let ok = head > tail && head - tail >= minGap && tail > pieces[pieces.length - 1]![0];
+      if (ok && words?.length) {
         const wt = wordAt(tail);
         if (wt) tail = Math.max(tail, Math.ceil(wt.e * fps));
         const wh = wordAt(head);
@@ -241,22 +273,19 @@ export function speechPieces(e: Float32Array, a: number, b: number, fps: number,
     }
     quiet = 0;
   }
-  let stop = Math.min(last + 1 + fr(c.lineTailS), b);
-  const we = wordAt(stop);
-  if (we) stop = Math.min(b, Math.ceil(we.e * fps));
   pieces[pieces.length - 1]![1] = stop;
   const len = (p: [number, number]) => p[1] - p[0];
   // a short edge piece with a word in it is speech ("I", then a pause), not a breath: it stays, joined to its neighbour below
-  const blip = (p: [number, number]) => len(p) < fr(c.minPieceS) && !words?.some((w) => ((w.s + w.e) / 2) * fps >= p[0] && ((w.s + w.e) / 2) * fps < p[1]);
+  const blip = (p: [number, number]) => len(p) < fr(eff.minPieceS) && !words?.some((w) => ((w.s + w.e) / 2) * fps >= p[0] && ((w.s + w.e) / 2) * fps < p[1]);
   while (pieces.length && blip(pieces[0]!)) pieces.shift();
   while (pieces.length && blip(pieces[pieces.length - 1]!)) pieces.pop();
   const out: [number, number][] = [];
   for (const p of pieces) {
     const prev = out[out.length - 1];
-    if (prev && len(p) < fr(c.minShotS)) prev[1] = p[1];
+    if (prev && len(p) < fr(eff.minShotS)) prev[1] = p[1];
     else out.push([...p]);
   }
-  if (out.length > 1 && len(out[0]!) < fr(c.minShotS)) out[1]![0] = out.shift()![0];
+  if (out.length > 1 && len(out[0]!) < fr(eff.minShotS)) out[1]![0] = out.shift()![0];
   return out;
 }
 
@@ -278,8 +307,20 @@ export interface CutResult {
 /**
  * One take → source frames. `words` are the take's words with one neighbour each side when the file has one (so the
  * cut before and after finds the real gap); `energy` is the source's loudness at ENERGY_PER_SECOND; `fps` its frame rate.
+ * When `policy` is supplied, honors `policy.silenceCut` (preserving pauses when `enabled === false`, or using its
+ * `minSilenceS`, `keepHeadS`, `keepTailS` when enabled).
  */
-export function cutTake(words: TimedWord[], from: number, to: number, text: string, energy: Float32Array, fps: number, c: CutSettings = CUT): CutResult {
+export function cutTake(
+  words: TimedWord[],
+  from: number,
+  to: number,
+  text: string,
+  energy: Float32Array,
+  fps: number,
+  c: CutSettings = CUT,
+  policy?: Pick<EditPolicy, "silenceCut"> | null,
+): CutResult {
+  const eff = cutSettingsFor(c, policy);
   const take = words.slice(from, to);
   const pairs = said(take, text);
   const [t0, t1] = pairs.length ? [pairs[0]![0], pairs[pairs.length - 1]![0] + 1] : [0, take.length];
@@ -302,7 +343,7 @@ export function cutTake(words: TimedWord[], from: number, to: number, text: stri
     if (!e.length) return Math.round((end + start) / 2);
     const a = stay === "before" ? end : Math.min(end, start) - 2;
     const b = stay === "after" ? start : Math.max(end, start) + 2;
-    return pause(e, a, b, stay === "before" ? 1 : -1, Math.max(1, Math.round(c.minSilenceS * fps)), c.threshold) ?? quietest(e, a, b);
+    return pause(e, a, b, stay === "before" ? 1 : -1, Math.max(1, Math.round(eff.minSilenceS * fps)), eff.threshold) ?? quietest(e, a, b);
   };
   const head = between(i0, "after");
   const tail = between(i1, "before");
@@ -311,8 +352,8 @@ export function cutTake(words: TimedWord[], from: number, to: number, text: stri
   if (i0 > from) removed.push(`before the line: ${quote(from, i0)}`);
   if (i1 < to) removed.push(`after the line: ${quote(i1, to)}`);
   let ranges: [number, number][] = [[head, tail]];
-  const gone = restarts(words.slice(i0, i1), c);
-  for (const [i, j] of strays(take, pairs, c)) if (!gone.some(([x, y]) => i - t0 < y && j - t0 > x)) gone.push([i - t0, j - t0]);
+  const gone = restarts(words.slice(i0, i1), eff);
+  for (const [i, j] of strays(take, pairs, eff)) if (!gone.some(([x, y]) => i - t0 < y && j - t0 > x)) gone.push([i - t0, j - t0]);
   const dropped = new Set<number>();
   for (const [i, j] of gone) {
     for (let k = i; k < j; k++) dropped.add(k);
@@ -321,6 +362,6 @@ export function cutTake(words: TimedWord[], from: number, to: number, text: stri
   }
   const kept = words.slice(i0, i1).filter((_, k) => !dropped.has(k));
   // no loudness read (a file with no sound frames): keep the word ranges as they are
-  const segments = e.length ? ranges.flatMap(([a, b]) => speechPieces(e, a, b, fps, c, kept)) : ranges;
+  const segments = e.length ? ranges.flatMap(([a, b]) => speechPieces(e, a, b, fps, eff, kept, policy)) : ranges;
   return { segments, removed };
 }

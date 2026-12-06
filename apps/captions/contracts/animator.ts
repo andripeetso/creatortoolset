@@ -1,8 +1,11 @@
 /**
- * Standalone Animator (api/animator.ts, src/pages/AnimatorPage.tsx): create animated cards and transparent overlays
- * using the same Mac sandbox (`cards-draw`) and Animation styles shared with the AI Editor.
+ * Animator (api/animator.ts, api/effectcraft.ts, src/pages/AnimatorPage.tsx):
+ * Layered motion graphics & transparent overlays backed by real EffectCraft `.ecproj` projects
+ * (editable by hand in EffectCraft GUI with live Dynamic Link re-render, and authored/patched by AI),
+ * with backward compatibility for legacy `kitFrame` cards.
  */
 
+export type AnimationEngine = "effectcraft" | "kit";
 export type AnimationMode = "cutaway" | "overlay";
 export type AnimationStatus = "draft" | "writing" | "queued" | "drawing" | "done" | "failed";
 export type MacDrawState = "ok" | "needs_update" | "offline";
@@ -27,8 +30,34 @@ export const ANIMATOR_MIN_SECONDS = 1.2;
 export const ANIMATOR_MAX_SECONDS = 30;
 export const ANIMATOR_FPS = [30, 60] as const;
 
+export interface AnimationLayerSummary {
+  id: number;
+  index: number;
+  name: string;
+  type: string;
+  in: number;
+  out: number;
+  parent?: number | null;
+  threeD?: boolean;
+  enabled?: boolean;
+}
+
+export interface AnimationLinkedEdit {
+  editId: string;
+  draft: string;
+  at?: number;
+  track?: string;
+}
+
+export interface EffectCraftStatus {
+  cli: boolean;
+  app: boolean;
+  version?: string;
+}
+
 export interface AnimationSummary {
   id: string;
+  engine: AnimationEngine;
   name: string;
   text: string;
   mode: AnimationMode;
@@ -39,10 +68,16 @@ export interface AnimationSummary {
   seconds: number;
   status: AnimationStatus;
   error?: string;
+  hasProject: boolean;
   hasClip: boolean;
   /** Mode of the finished clip currently on disk (`cutaway` = MP4, `overlay` = WebM); may differ from `mode` until redrawn. */
   clipMode?: AnimationMode;
   hasStill: boolean;
+  hasPreview: boolean;
+  layerCount?: number;
+  compName?: string;
+  linkedEdit?: AnimationLinkedEdit;
+  watching?: boolean;
   rev: number;
   createdAt: number;
   updatedAt: number;
@@ -53,6 +88,7 @@ export interface AnimationItem extends AnimationSummary {
   note: string;
   script: string;
   customScript: boolean;
+  layers?: AnimationLayerSummary[];
   projectId?: string;
 }
 
@@ -60,10 +96,12 @@ export interface AnimationListView {
   items: AnimationSummary[];
   mac: MacDrawState;
   macAlpha: MacDrawState;
+  effectcraft?: EffectCraftStatus;
 }
 
 export interface AnimationDetailView {
   item: AnimationItem;
   mac: MacDrawState;
   macAlpha: MacDrawState;
+  effectcraft?: EffectCraftStatus;
 }

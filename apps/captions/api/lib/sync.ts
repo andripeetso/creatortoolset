@@ -9,11 +9,10 @@ import { holdLine } from "./clients";
  * it which ones changed, so a screen never polls and never waits. A notice carries no data, only
  * { seq, topic, origin }: `seq` counts every change since this server started, `topic` is the first part of the
  * changed address after /api ("review", "workshop", "x/<plug-in>"), `origin` is the tab that made the write (its
- * X-CT-Client header), so that tab does not refetch what it just saved. Each account hears only its own changes.
+ * X-CT-Client header), so that tab does not refetch what it just saved. Workspace-scoped topics fan out to every member
+ * of the same team/workspace so teammates see each other's changes live without leaking across workspaces.
  * An "assistant" notice may also carry `chat`: the one assistant chat that changed (api/assistant.ts).
  * The browser derives the same topic from a saved list's address (topicOf, src/lib/sync.ts).
- * ponytail: per-account only. A change to a team's shared item reaches the member who made it, not the others;
- * add workspace fan-out when teams edit the same item at once.
  */
 
 export const bootId = randomUUID();
@@ -22,6 +21,118 @@ let seq = 0;
 const latest = new Map<string, Map<string, number>>();
 type Listener = (n: { seq: number; topic: string; origin: string | null; chat?: string }) => void;
 const listeners = new Map<string, Set<Listener>>();
+
+/** Topics whose data is shared across a workspace/team and should fan out to teammates. */
+const WORKSPACE_TOPICS = new Set([
+  "review",
+  "editor",
+  "workshop",
+  "workshop-share",
+  "library",
+  "folders",
+  "designs",
+  "stories",
+  "animator",
+  "documents",
+  "clips",
+  "projects",
+]);
+
+const isWorkspaceTopic = (topic: string) => WORKSPACE_TOPICS.has(topic) || topic.startsWith("x/");
+
+export interface SyncTeamMember {
+  username: string;
+  role: string;
+  workspaces?: string[];
+  workspaceRoles?: Record<string, unknown>;
+}
+
+export interface SyncTeam {
+  id: string;
+  members: SyncTeamMember[];
+}
+
+type TeamsLookup = (username: string) => SyncTeam[];
+let teamsLookup: TeamsLookup | null = null;
+
+/** Registers the in-memory teams lookup (called by lib/workspaces.ts at module init to avoid per-write disk reads). */
+export function registerTeamsLookup(fn: TeamsLookup): void {
+  teamsLookup = fn;
+}
+
+function readTeamsFor(username: string): SyncTeam[] {
+  if (!teamsLookup) return [];
+  try {
+    return teamsLookup(username);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Resolves every account that should receive live change notices for a write by `owner` in `workspaceId`.
+ * Always includes `owner`. Fans out only to teammates who share access to `workspaceId` (or the same team when
+ * no brand-level restrictions are configured), never leaking to unrelated teams or ungranted brand workspaces.
+ */
+const memberGrants = (m: SyncTeamMember): string[] => [
+  ...(m.workspaces ?? []),
+  ...Object.keys(m.workspaceRoles ?? {}),
+];
+
+const memberHasBrand = (m: SyncTeamMember, workspaceId: string): boolean =>
+  !!(m.workspaces?.includes(workspaceId) || m.workspaceRoles?.[workspaceId]);
+
+export function workspaceSubscribers(owner: string, workspaceId?: string): string[] {
+  const out = new Set<string>([owner]);
+  try {
+    const teams = readTeamsFor(owner);
+    for (const team of teams) {
+      if (team.members.length <= 1) continue;
+      const actor = team.members.find((m) => m.username === owner);
+      if (!actor) continue;
+      const members = team.members;
+      const hasScopedMembers = members.some((m) => m.role !== "owner" && memberGrants(m).length > 0);
+      if (workspaceId && workspaceId !== team.id) {
+        // Brand/client workspace: only fan out inside teams where actor is owner or explicitly granted this workspace
+        if (actor.role !== "owner" && !memberHasBrand(actor, workspaceId)) continue;
+        for (const m of members) {
+          if (m.role === "owner" || memberHasBrand(m, workspaceId) || !hasScopedMembers) out.add(m.username);
+        }
+        continue;
+      }
+      if (workspaceId === team.id) {
+        for (const m of members) out.add(m.username);
+        continue;
+      }
+      if (!hasScopedMembers) {
+        for (const m of members) out.add(m.username);
+        continue;
+      }
+      // No workspaceId provided on a team that uses per-brand grants:
+      if (actor.role === "owner") {
+        for (const m of members) {
+          if (m.role === "owner" || memberGrants(m).length > 0) out.add(m.username);
+        }
+      } else {
+        const mine = new Set(memberGrants(actor));
+        if (mine.size > 0) {
+          for (const m of members) {
+            if (m.role === "owner" || memberGrants(m).some((id) => mine.has(id))) out.add(m.username);
+          }
+        }
+      }
+    }
+  } catch {
+    /* corrupt or absent workspaces.json: fall back to owner-only */
+  }
+  return [...out];
+}
+
+/** Accounts notified for `(owner, topic, workspaceId)`. Personal topics always stay owner-only. */
+export function subscribersFor(owner: string, topic: string, workspaceId?: string): string[] {
+  if (!isWorkspaceTopic(topic)) return [owner];
+  return workspaceSubscribers(owner, workspaceId);
+}
 
 const leaveFns = new Set<() => void>();
 let left = false;
@@ -51,13 +162,15 @@ export function topicOf(path: string): string | null {
   return m ? m[1] : null;
 }
 
-/** Tell this account's open tabs that a topic changed. For writes outside a request (a background job's save). */
-export function announce(owner: string, topic: string, origin: string | null = null, chat?: string): void {
+/** Tell this account's (and workspace teammates' for workspace topics) open tabs that a topic changed. */
+export function announce(owner: string, topic: string, origin: string | null = null, chat?: string, workspaceId?: string): void {
   const n = { seq: ++seq, topic, origin, ...(chat ? { chat } : {}) };
-  let topics = latest.get(owner);
-  if (!topics) latest.set(owner, (topics = new Map()));
-  topics.set(topic, n.seq);
-  for (const l of listeners.get(owner) ?? []) l(n);
+  for (const user of subscribersFor(owner, topic, workspaceId)) {
+    let topics = latest.get(user);
+    if (!topics) latest.set(user, (topics = new Map()));
+    topics.set(topic, n.seq);
+    for (const l of listeners.get(user) ?? []) l(n);
+  }
 }
 
 export const currentSeq = () => seq;
@@ -68,7 +181,7 @@ export const streamsOpen = (owner: string): number => listeners.get(owner)?.size
 /** Writes that change nothing anyone sees: the stream itself, sign-in, upload chunks, read marks, worker heartbeats. */
 const QUIET = /^\/api\/(?:sync|auth|account|activity)(?:\/|$)|\/uploads?\/[^/]+(?:\/parts\/[^/]+)?$|\/(?:seen|heartbeat|ping|wait)$/;
 
-/** After a successful write (not a GET, not a 204 "nothing happened"), announce its topic to the writer's account. */
+/** After a successful write (not a GET, not a 204 "nothing happened"), announce its topic to the writer's account and workspace teammates. */
 export const announceWrites: MiddlewareHandler<{ Variables: AuthVars }> = async (c, next) => {
   await next();
   const m = c.req.method;
@@ -77,7 +190,8 @@ export const announceWrites: MiddlewareHandler<{ Variables: AuthVars }> = async 
   if (QUIET.test(c.req.path)) return;
   const owner = c.get("user")?.username;
   const topic = topicOf(c.req.path);
-  if (owner && topic) announce(owner, topic, c.req.header("x-ct-client") ?? null);
+  const workspaceId = c.req.header("x-ct-workspace")?.trim() || undefined;
+  if (owner && topic) announce(owner, topic, c.req.header("x-ct-client") ?? null, undefined, workspaceId);
 };
 
 /** GET /api/sync/events: a hello (boot id, seq, each topic's newest seq), then one "change" per change, a ping every 15 s. */

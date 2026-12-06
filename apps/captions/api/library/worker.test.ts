@@ -233,6 +233,8 @@ describe("a step is running only while it really runs", () => {
   const running = () => (d.prepare("SELECT version_id AS v FROM jobs WHERE state = 'running' ORDER BY version_id").all() as { v: string }[]).map((r) => r.v);
 
   it("this computer claims one search entry at a time too", async () => {
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    process.env.FFMPEG_CONCURRENCY = "1";
     process.env.CT_LOCAL = "1";
     delete process.env.OPENAI_API_KEY;
     const net = globalThis.fetch;
@@ -262,10 +264,14 @@ describe("a step is running only while it really runs", () => {
       free?.();
       globalThis.fetch = net;
       delete process.env.CT_LOCAL;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
     }
   });
 
   it("this computer claims one transcript at a time; a key's service takes several at once", async () => {
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    process.env.FFMPEG_CONCURRENCY = "1";
     process.env.CT_LOCAL = "1";
     let free!: () => void;
     const held = ffmpegSlot(() => new Promise<void>((r) => (free = r))); // a picture holds ffmpeg: the transcripts wait inside their run
@@ -285,6 +291,8 @@ describe("a step is running only while it really runs", () => {
       free?.();
       delete process.env.CT_LOCAL;
       delete process.env.DEEPGRAM_API_KEY;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
     }
   });
 });

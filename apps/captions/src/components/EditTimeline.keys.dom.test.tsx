@@ -92,3 +92,45 @@ it("R opens Change Clip Speed for the talent shot under the playhead: the shot a
   expect(document.querySelector("#nle-speed")).toBeNull();
   await act(async () => root.unmount());
 });
+
+it("draws clip waveforms on canvas without inline SVG paths, virtualizes off-screen words, and keeps one keydown listener across time updates", async () => {
+  useWorkPrefs.setState({ prefs: {} as never });
+  const addSpy = vi.spyOn(document, "addEventListener");
+  const removeSpy = vi.spyOn(document, "removeEventListener");
+  const longView = {
+    ...view,
+    duration: 2500,
+    words: Array.from({ length: 400 }, (_, i) => ({ t: `w${i}`, rs: i * 6, re: i * 6 + 5 })),
+  } as unknown as TimelineView;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const waves = { "*": new Float32Array(1000).fill(0.5) };
+  try {
+    await act(async () => root.render(<EditTimeline view={longView} waves={waves} time={0} onSeek={() => {}} onEdit={() => {}} nle />));
+    // Zoom in so pps >= 30 (Words row visible, even with happy-dom clientWidth=0 -> base=1 pps) and timeline width >> viewport width
+    for (let i = 0; i < 12; i++) {
+      act(() => void document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "=", code: "Equal", bubbles: true, cancelable: true })));
+    }
+    // Audio clip renders a <canvas> waveform and zero inline waveform <svg><path>
+    expect(host.querySelectorAll("canvas").length).toBeGreaterThan(0);
+    expect(host.querySelectorAll("svg path[fill='currentColor']").length).toBe(0);
+    // Words are virtualized to the visible viewport instead of mounting all 400 spans
+    const wordSpans = [...host.querySelectorAll("span")].filter((s) => /^w\d+$/.test(s.textContent ?? ""));
+    expect(wordSpans.length).toBeGreaterThan(0);
+    expect(wordSpans.length).toBeLessThan(400);
+
+    // Updating playhead time does NOT remove/re-add the document keydown listener
+    const keyAddsBefore = addSpy.mock.calls.filter(([t]) => t === "keydown").length;
+    const keyRemovesBefore = removeSpy.mock.calls.filter(([t]) => t === "keydown").length;
+    for (const t of [1, 2, 3, 4]) {
+      await act(async () => root.render(<EditTimeline view={longView} waves={waves} time={t} onSeek={() => {}} onEdit={() => {}} nle />));
+    }
+    expect(addSpy.mock.calls.filter(([t]) => t === "keydown").length).toBe(keyAddsBefore);
+    expect(removeSpy.mock.calls.filter(([t]) => t === "keydown").length).toBe(keyRemovesBefore);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  }
+});

@@ -4,12 +4,12 @@ import path from "node:path";
 import { env } from "../lib/env";
 import { pluginMainSource, pluginUploadsTo } from "../lib/plugin";
 import { announce } from "../lib/sync";
-import { inProjectOf } from "../lib/project-of";
-import { ownedProject, sharedHere, sharedProjects, workspaceScope } from "../lib/workshop/workspace";
+import { allSharedProjects, inProjectOf } from "../lib/project-of";
+import { ownedProject, sharedHere, workspaceScope } from "../lib/workshop/workspace";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { findUser, listUsers, LOCAL_USER, mayChange, mayUse, type SessionUser } from "../users";
 import { blobs, libraryDb, newLibrarySettings } from "./db";
-import { workspaceById } from "../lib/workspaces";
+import { memberIn, workspaceById, workspacePermissionsOf, workspacesOf } from "../lib/workspaces";
 import { actionCard, LIBRARY_WORDS, quickSetup, type ActionNeeded } from "../../contracts/library";
 import { libraryBase, THIS_COMPUTER } from "../../contracts/storage";
 import { isOnline, listDevices } from "../lib/devices";
@@ -81,29 +81,119 @@ export async function librariesHere(username: string, projectId?: string): Promi
 }
 
 /**
- * The workspace `projectId` names (else the one this request works in) when the team's owner gave it to this account:
+ * The workspace `projectId` names (else the one this request works in) when any team's owner gave it to this account:
  * whose it is. Its library is that owner's for every member, so a member opening it first never makes one of their own.
  * Null for a workspace of the account's own, or none.
  */
 async function givenIn(username: string, projectId?: string): Promise<{ owner: string; id: string } | null> {
-  if (projectId === undefined) return sharedHere({ username } as SessionUser);
-  const p = (await sharedProjects(username)).find((x) => x.id === projectId);
+  if (projectId === undefined) {
+    const scoped = workspaceScope.getStore()?.id;
+    if (scoped) {
+      const p = (await allSharedProjects(username)).find((x) => x.id === scoped);
+      if (p) return { owner: p.owner, id: p.id };
+    }
+    return sharedHere({ username } as SessionUser);
+  }
+  const p = (await allSharedProjects(username)).find((x) => x.id === projectId);
   return p ? { owner: p.owner, id: p.id } : null;
 }
 
-/**
- * Whether the library is the team owner's, in a workspace the owner gave this account (Settings → Team → Access): it may
- * look at it and download from it, never change it (libraryRole stays null, and every write asks libraryRole).
- */
-export async function givenLibrary(username: string, libraryId: string): Promise<boolean> {
+/** Resolves the granted client workspace id for a given library, or null if not granted. */
+async function givenLibraryProject(username: string, libraryId: string): Promise<string | null> {
   const account = findUser(username);
-  if (account && !mayUse(account, "media")) return false;
+  if (account && !mayUse(account, "media")) return null;
   const row = libraryDb().prepare("SELECT workspace_id, json_extract(settings, '$.projectId') AS ws FROM libraries WHERE id = ?").get(libraryId) as
     | { workspace_id: string; ws: string | null }
     | undefined;
+  if (!row) return null;
+  for (const p of await allSharedProjects(username)) {
+    if (homeOf(p.owner) === row.workspace_id && (await inProjectOf({ username: p.owner } as SessionUser, p.id))?.(row.ws ?? undefined)) return p.id;
+  }
+  return null;
+}
+
+/**
+ * Whether the library is a team owner's, in a workspace the owner gave this account (Settings → Team → Access).
+ */
+export async function givenLibrary(username: string, libraryId: string): Promise<boolean> {
+  return (await givenLibraryProject(username, libraryId)) !== null;
+}
+
+/**
+ * Whether `libraryId` is marked `sharedAcrossOrg: true` in its settings JSON (e.g. a central agency Stock B-roll /
+ * SFX / Music / Brand Kit library that any client workspace in the same org may reference).
+ */
+export function isOrgSharedLibrary(libraryId: string): boolean {
+  const row = libraryDb()
+    .prepare("SELECT json_extract(settings, '$.sharedAcrossOrg') AS shared FROM libraries WHERE id = ?")
+    .get(libraryId) as { shared: unknown } | undefined;
+  return row?.shared === 1 || row?.shared === true || row?.shared === "true";
+}
+
+/** Marks or unmarks a library as `sharedAcrossOrg` in its settings JSON. Returns true if the library exists. */
+export function setLibrarySharedAcrossOrg(libraryId: string, shared: boolean): boolean {
+  const res = shared
+    ? libraryDb()
+        .prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.sharedAcrossOrg', json('true')) WHERE id = ?")
+        .run(libraryId)
+    : libraryDb()
+        .prepare("UPDATE libraries SET settings = json_remove(COALESCE(settings, '{}'), '$.sharedAcrossOrg') WHERE id = ?")
+        .run(libraryId);
+  return Number(res.changes) > 0;
+}
+
+/**
+ * Whether `user` may reference clips/assets from `libraryId` while working in `targetWorkspaceId`:
+ * - If `libraryId` is `sharedAcrossOrg: true`: allowed for the library's owner and any member of the owner's org/teams,
+ *   from ANY client workspace (outsiders remain blocked).
+ * - If `libraryId` is private (not `sharedAcrossOrg`): allowed only if `user` owns or has access to it AND (when
+ *   `targetWorkspaceId` is specified) the library belongs to `targetWorkspaceId` (Client B's private library is blocked
+ *   from Client A even if the same agency/user has access to both).
+ */
+export function canReferenceLibraryFromWorkspace(
+  user: Pick<SessionUser, "username" | "role" | "off"> | string,
+  libraryId: string,
+  targetWorkspaceId?: string | null,
+): boolean {
+  const username = typeof user === "string" ? user : user.username;
+  if (!username) return false;
+  const account = typeof user === "string" ? findUser(username) : user;
+  if (account && !mayUse(account as SessionUser, "media")) return false;
+  const row = libraryDb()
+    .prepare("SELECT workspace_id, settings FROM libraries WHERE id = ?")
+    .get(libraryId) as { workspace_id: string; settings: string | null } | undefined;
   if (!row) return false;
-  for (const p of await sharedProjects(username)) {
-    if (homeOf(p.owner) === row.workspace_id && (await inProjectOf({ username: p.owner } as SessionUser, p.id))?.(row.ws ?? undefined)) return true;
+  let settings: { projectId?: string; sharedAcrossOrg?: boolean } = {};
+  try {
+    if (row.settings) settings = JSON.parse(row.settings) as { projectId?: string; sharedAcrossOrg?: boolean };
+  } catch {
+    /* ignore malformed settings */
+  }
+  const libOwner = accountOf(row.workspace_id) ?? row.workspace_id;
+  const owned = row.workspace_id === homeOf(username);
+
+  if (settings.sharedAcrossOrg === true) {
+    if (owned) return true;
+    return workspacesOf(username).some(
+      (w) => w.id === row.workspace_id || w.members.some((m) => m.username === libOwner && m.role === "owner"),
+    );
+  }
+
+  const libProject = typeof settings.projectId === "string" && settings.projectId ? settings.projectId : undefined;
+  // Cross-client private library block: if a target workspace is specified and this private library is tagged for a
+  // different workspace, refuse immediately.
+  if (targetWorkspaceId && libProject && libProject !== targetWorkspaceId) return false;
+
+  if (owned) return true;
+  if (!libProject) return false;
+
+  // Non-owner: must have explicit team/workspace access to this private library's workspace
+  for (const w of workspacesOf(username)) {
+    const sameOrg = w.id === row.workspace_id || w.members.some((m) => m.username === libOwner && m.role === "owner");
+    if (!sameOrg) continue;
+    const m = memberIn(w, username);
+    if (!m) continue;
+    if (m.workspaces?.includes(libProject) || !!m.workspaceRoles?.[libProject]) return true;
   }
   return false;
 }
@@ -144,9 +234,8 @@ export function libraryRole(username: string, libraryId: string): "owner" | null
 }
 
 /**
- * Whether the account may add footage to the library: its own, or the owner's in a workspace the owner gave it with the
- * Media Library on Read & write (Settings → Team → Access). Adding only: changing or deleting what is there stays with
- * libraryRole (the owner), and a member's upload is marked as theirs (created_by).
+ * Whether the account may add footage to the library: its own, or the owner's in a workspace the owner gave it with
+ * editor/admin/owner role and Media Library writable.
  */
 export async function mayAdd(user: SessionUser, libraryId: string): Promise<boolean> {
   const as = await addRole(user.username, libraryId, user);
@@ -155,15 +244,17 @@ export async function mayAdd(user: SessionUser, libraryId: string): Promise<bool
 
 /**
  * How the account may add to the library, the one check every add asks (an upload, Send to Finals, a Review video's
- * copy, a sound effect, a Finals folder): "owner" (its own), "member" (the owner's, in a workspace the owner gave it with
- * the Media Library on Read & write), "read" (given, on Read only: it may look, never add; READ_ONLY says so), else null.
- * `user`: the request's account; work outside a request (an export, a Review copy) reads the account's record.
+ * copy, a sound effect, a Finals folder): "owner" (its own), "member" (granted workspace with editor/admin role and
+ * Media Library writable), "read" (granted, read-only or viewer/reviewer role), else null.
  */
 export async function addRole(username: string, libraryId: string, user?: Pick<SessionUser, "role" | "off" | "read">): Promise<"owner" | "member" | "read" | null> {
   if (libraryRole(username, libraryId)) return "owner";
   const who = user ?? findUser(username);
-  if (!who || !(await givenLibrary(username, libraryId))) return null;
-  return mayChange(who, "media") ? "member" : "read";
+  if (!who) return null;
+  const projectId = await givenLibraryProject(username, libraryId);
+  if (!projectId) return null;
+  const wsPerms = workspacePermissionsOf(username, projectId);
+  return mayChange(who, "media", wsPerms) ? "member" : "read";
 }
 
 /** Why a member on Read only for the Media Library (Settings → Team → Access) adds nothing to the workspace's library. */
@@ -192,25 +283,40 @@ export async function inAskedWorkspace(user: SessionUser, libraryId: string): Pr
 }
 
 /**
- * Whether the account may change this version of the library: its library role, and the policies may see the asset
- * (sources.ts). Writes to assets, collection membership and pieces ask here, so a narrowing policy holds for writes too,
- * not only for reads. A share link's creation asks visibleCards instead (shares.ts).
+ * Whether the account may change this version/asset of the library:
+ * - Library owner (`libraryRole` === "owner"), OR
+ * - Workspace `editor` / `admin` / `owner` on their assigned client Media Library (when Media Library is writable in that
+ *   workspace — viewers and reviewers are refused),
+ * subject to source policies (`canSee`).
  */
 export async function mayWrite(username: string, libraryId: string, assetId: string, versionId: string): Promise<boolean> {
   const role = libraryRole(username, libraryId);
-  return !!role && (await canSee({ username, role }, assetRef(libraryId, assetId, versionId)));
+  if (role) return canSee({ username, role }, assetRef(libraryId, assetId, versionId));
+  const projectId = await givenLibraryProject(username, libraryId);
+  if (!projectId) return false;
+  const wsPerms = workspacePermissionsOf(username, projectId);
+  if (!wsPerms) return false;
+  const who = findUser(username);
+  if (!who || !mayChange(who, "media", wsPerms)) return false;
+  return canSee({ username, role: "member", given: true }, assetRef(libraryId, assetId, versionId));
 }
 
 /**
- * A version's original as a local file, for an account that may still read its library, while the asset is out of the
- * trash. Null otherwise. Caption Studio reads a clip's source through this when the clip came from the library.
+ * A version's original as a local file, for an account that may read its library (owner, granted workspace member, or
+ * org-shared library member), while the asset is out of the trash. Null otherwise.
  */
 export async function versionSource(username: string, versionId: string): Promise<string | null> {
   const v = libraryDb()
     .prepare("SELECT a.id AS asset_id, a.library_id, v.source_key FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
     .get(versionId) as { asset_id: string; library_id: string; source_key: string } | undefined;
-  const role = v ? libraryRole(username, v.library_id) : null;
-  if (!v || !role || !(await canSee({ username, role }, assetRef(v.library_id, v.asset_id, versionId)))) return null;
+  if (!v) return null;
+  const role = libraryRole(username, v.library_id);
+  const viewer = role
+    ? { username, role }
+    : (await givenLibrary(username, v.library_id)) || (isOrgSharedLibrary(v.library_id) && canReferenceLibraryFromWorkspace(username, v.library_id))
+      ? { username, role: "member" as const, given: true as const }
+      : null;
+  if (!viewer || !(await canSee(viewer, assetRef(v.library_id, v.asset_id, versionId)))) return null;
   return blobs.localCopy(v.source_key).catch(() => null);
 }
 
@@ -324,7 +430,7 @@ export async function setupNeeded(username: string, projectId?: string): Promise
       ? ""
       : workspaceById(projectId)?.name ||
         (await ownedProject(projectId, { username } as SessionUser))?.name ||
-        (await sharedProjects(username)).find((p) => p.id === projectId)?.name ||
+        (await allSharedProjects(username)).find((p) => p.id === projectId)?.name ||
         "";
   const libraryId = (m.owner && (m.libraryId ?? (await ensureLibrary(username, projectId)))) || m.libraryId || "";
   const d = listDevices((x) => x.owner === username).sort((a, b) => Number(isOnline(b.id)) - Number(isOnline(a.id)) || (b.lastSeen ?? 0) - (a.lastSeen ?? 0))[0];

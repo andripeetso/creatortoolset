@@ -1,29 +1,200 @@
 import type { FootageIndex } from "../../contracts/edit-plan";
-import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import {
+  defaultTrackName,
+  trackIdsOf,
+  type AnyTrackId,
+  type EditPolicy,
+  type Item,
+  type Key,
+  type KeyProp,
+  type Timeline,
+  type TimelineSource,
+  type Track,
+} from "../../contracts/editor";
 import type { ProbeSummary } from "../library/media/probe";
 import { libraryDb } from "../library/db";
 import { songFor } from "./plan";
-import { librarySounds, placeSfx, SFX_DB, type SfxMoment, type SfxSound } from "./sfx";
+import { librarySounds, placeSfx, SFX_TRACKS, type PlaceSfxOptions, type SfxMoment, type SfxSound } from "./sfx";
 import type { EditMeta } from "./store";
 import { sourceOf } from "./timeline";
 
 /**
- * The sound of a cut around speech (the sound step, voice-mix.ts): a music bed under the voice on A2 and sound effects on
- * the B-roll and the cards on A3, from the edit's own Media Library, as a planned edit gets them (plan.ts). Laid once per
- * draft: what the person changes on A2 or A3 by hand afterwards is theirs (the notes below mark what was laid).
+ * The sound of a cut around speech (the sound step, voice-mix.ts): a dynamically ducked music bed under the voice on
+ * A2 (`gain_db` keyframes ducking under speech across A1 + speech-tagged A* tracks and swelling in silence) and sound
+ * effects across A3..A9, from the edit's own Media Library, as a planned edit gets them (plan.ts). Laid once per draft:
+ * what the person changes on A2 or A3..A9 by hand afterwards is theirs (the notes below mark what was laid).
  */
 
 /** Notes this file writes start with these: a draft that has one got that part already. */
 export const MUSIC_NOTE = "Sound: music bed";
 export const SFX_NOTE = "Sound: sound effects";
 
-/**
- * The bed's level under the voice. shortcut: a fixed gain for a mastered song (about -9 LUFS, so the bed sits near
- * -31 LUFS, 15 LU under the voice); measure the song (work/tasks/loudness.ts) when a quiet song comes out too low.
- */
+/** The bed's ducked level under speech (base -10 dB + duck -12 dB = -22 dB). */
 export const BED_DB = -22;
+/** Default music bed level during silence / pauses (dB). */
+export const BED_BASE_DB = -10;
+/** Default attenuation under speech (dB, negative). */
+export const BED_DUCK_DB = -12;
+/** Default ramp-down time before speech starts (ms). */
+export const BED_ATTACK_MS = 150;
+/** Default ramp-up time after speech ends (ms). */
+export const BED_RELEASE_MS = 400;
 /** Seconds the bed fades out over at the cut's end. */
 const BED_FADE_S = 1.5;
+
+/** Timeline item carrying EDJ v2 property keyframes (e.g. `keys.gain_db`). */
+export type KeyedItem = Item & { keys?: Partial<Record<KeyProp, Key[]>> };
+
+/** Options for dynamic music-bed ducking. */
+export interface BedDuckOptions {
+  /** Base bed gain in dB during silence (default BED_BASE_DB = -10). */
+  baseDb?: number;
+  /** Duck amount in dB under speech, negative (default BED_DUCK_DB = -12). */
+  duckDb?: number;
+  /** Attack ramp time before speech in ms (default BED_ATTACK_MS = 150). */
+  attackMs?: number;
+  /** Release ramp time after speech in ms (default BED_RELEASE_MS = 400). */
+  releaseMs?: number;
+  /** Optional editing policy to tune ducking defaults by format. */
+  policy?: Partial<Pick<EditPolicy, "format" | "sfxStyle">>;
+  /** Optional explicit speech spans in timeline frames; when omitted, derived from active voice tracks. */
+  speechSpans?: [number, number][];
+  /** Optional explicit list of voice track IDs (in addition to A1 and speech-tagged A* tracks). */
+  voiceTracks?: readonly string[];
+}
+
+const SPEECH_TRACK_NAME = /\b(voice|speech|dialogue|dialog|vocals?|narration|voiceover|vo|host|guest|speaker|mic|interview)\b/i;
+
+/** Whether an audio track carries speech/dialogue (A1, explicitly listed, or speech-tagged by name/metadata). */
+function isSpeechTrack(id: string, track: Track & { role?: string; speech?: boolean; tags?: string[] }, extra?: ReadonlySet<string>): boolean {
+  if (track.mute) return false;
+  if (id === "A1") return true;
+  if (extra?.has(id)) return true;
+  if (track.speech === true) return true;
+  if (typeof track.role === "string" && /^(speech|voice|dialogue|narration)$/i.test(track.role)) return true;
+  if (Array.isArray(track.tags) && track.tags.some((t) => /^(speech|voice|dialogue|narration)$/i.test(t))) return true;
+  if (id !== "A2" && typeof track.name === "string" && SPEECH_TRACK_NAME.test(track.name)) return true;
+  return false;
+}
+
+/** Merges overlapping or nearby frame intervals whose gap is at most `gapFrames`. */
+function mergeSpans(spans: readonly [number, number][], gapFrames: number): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [a, b] of [...spans].filter(([s, e]) => e > s).sort((x, y) => x[0] - y[0])) {
+    const last = out.at(-1);
+    if (last && a <= last[1] + gapFrames) last[1] = Math.max(last[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+/**
+ * Collects active speech spans (in timeline frames) across ALL active voice tracks (`A1` plus any unmuted speech-tagged
+ * `A*` tracks such as guest mics, dialogue stems, or voiceover tracks).
+ */
+export function speechSpansOf(tl: Timeline, opts?: { voiceTracks?: readonly string[] }): [number, number][] {
+  const extra = opts?.voiceTracks ? new Set(opts.voiceTracks) : undefined;
+  const spans: [number, number][] = [];
+  for (const id of trackIdsOf(tl.tracks, "A")) {
+    const track = tl.tracks[id] as (Track & { role?: string; speech?: boolean; tags?: string[] }) | undefined;
+    if (!track || !isSpeechTrack(id, track, extra)) continue;
+    for (const item of track.items) {
+      if (item.enabled === false || item.len <= 0) continue;
+      spans.push([item.rec, item.rec + item.len]);
+    }
+  }
+  return mergeSpans(spans, 0);
+}
+
+const r3 = (x: number) => Math.round(x * 1000) / 1000;
+
+/** Resolves bed ducking parameters from explicit options and optional editing policy. */
+export function resolveDuckParams(opts?: BedDuckOptions): { baseDb: number; duckDb: number; attackMs: number; releaseMs: number } {
+  let baseDb = BED_BASE_DB;
+  let duckDb = BED_DUCK_DB;
+  let attackMs = BED_ATTACK_MS;
+  let releaseMs = BED_RELEASE_MS;
+  if (opts?.policy?.format === "podcast_interview") {
+    baseDb = -12;
+    duckDb = -14;
+  } else if (opts?.policy?.format === "documentary") {
+    baseDb = -10;
+    duckDb = -12;
+    attackMs = 200;
+    releaseMs = 500;
+  } else if (opts?.policy?.format === "montage_music") {
+    baseDb = -6;
+    duckDb = -8;
+  }
+  return {
+    baseDb: typeof opts?.baseDb === "number" && Number.isFinite(opts.baseDb) ? opts.baseDb : baseDb,
+    duckDb: typeof opts?.duckDb === "number" && Number.isFinite(opts.duckDb) ? (opts.duckDb > 0 ? -opts.duckDb : opts.duckDb) : duckDb,
+    attackMs: typeof opts?.attackMs === "number" && Number.isFinite(opts.attackMs) && opts.attackMs >= 0 ? opts.attackMs : attackMs,
+    releaseMs: typeof opts?.releaseMs === "number" && Number.isFinite(opts.releaseMs) && opts.releaseMs >= 0 ? opts.releaseMs : releaseMs,
+  };
+}
+
+/**
+ * Generates sorted, source-frame `gain_db` ducking keyframes for a music bed item over `spans` (timeline frames).
+ * Holds `baseDb` during silence, ramps down by `duckDb` over `attackMs` into speech, holds `baseDb + duckDb` while
+ * speech is active, and ramps back to `baseDb` over `releaseMs` after speech ends. Gaps shorter than `attack + release`
+ * stay ducked to prevent pumping.
+ */
+export function duckKeyframes(
+  spans: readonly [number, number][],
+  item: Pick<Item, "in" | "len" | "rec" | "speed">,
+  tlFps: number,
+  srcFps: number,
+  opts?: { baseDb?: number; duckDb?: number; attackMs?: number; releaseMs?: number },
+): Key[] {
+  if (!spans.length || item.len <= 0 || tlFps <= 0 || srcFps <= 0) return [];
+  const baseDb = r3(opts?.baseDb ?? BED_BASE_DB);
+  const duckDb = opts?.duckDb ?? BED_DUCK_DB;
+  const duckedDb = r3(baseDb + duckDb);
+  const att = Math.max(1, ((opts?.attackMs ?? BED_ATTACK_MS) / 1000) * tlFps);
+  const rel = Math.max(1, ((opts?.releaseMs ?? BED_RELEASE_MS) / 1000) * tlFps);
+  const ducks = mergeSpans(spans, att + rel);
+  const itemEnd = item.rec + item.len;
+  const speed = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+  const toSrc = (f: number) => r3(item.in + ((f - item.rec) * speed * srcFps) / tlFps);
+
+  const byFrame = new Map<number, number>();
+  const setPoint = (tlFrame: number, db: number, preferLower = false) => {
+    const sf = toSrc(tlFrame);
+    const prev = byFrame.get(sf);
+    if (prev === undefined || !preferLower || db < prev) byFrame.set(sf, r3(db));
+  };
+
+  for (const [a, b] of ducks) {
+    if (b + rel <= item.rec || a - att >= itemEnd) continue;
+    const attStart = a - att;
+    if (attStart >= item.rec) {
+      setPoint(attStart, baseDb, true);
+    } else if (a > item.rec) {
+      const u = (item.rec - attStart) / att;
+      setPoint(item.rec, baseDb + u * duckDb, true);
+    }
+    const sStart = Math.max(item.rec, a);
+    const sEnd = Math.min(itemEnd, b);
+    if (sStart <= sEnd) {
+      setPoint(sStart, duckedDb, true);
+      setPoint(sEnd, duckedDb, true);
+    }
+    if (b < itemEnd) {
+      const relEnd = b + rel;
+      if (relEnd <= itemEnd) {
+        setPoint(relEnd, baseDb, false);
+      } else {
+        const u = (itemEnd - b) / rel;
+        setPoint(itemEnd, duckedDb - u * duckDb, false);
+      }
+    }
+  }
+
+  return [...byFrame.entries()]
+    .sort((x, y) => x[0] - y[0])
+    .map(([frame, value]): Key => [frame, value, "linear"]);
+}
 
 /** The brief asks for music under the voice in so many words ("no music" is not asking). */
 export const asksMusic = (brief: string) => /\b(music|song|soundtrack|backing track)\b/i.test(brief) && !/\b(no|without|not? any)\s+(\w+\s+)?(music|song|soundtrack)/i.test(brief);
@@ -75,29 +246,61 @@ export function cutMoments(tl: Timeline): SfxMoment[] {
   return out.sort((a, b) => a.at - b.at);
 }
 
-/** The bed on A2 from the song's start, as long as the cut (or the song), fading out at the end. */
-export function layBed(tl: Timeline, song: TimelineSource): Timeline {
+/**
+ * Lays the music bed on A2 from the song's start, as long as the cut (or the song), fading out at the end, with
+ * dynamic `gain_db` ducking keyframes computed from ALL active voice tracks (A1 + speech-tagged A* tracks).
+ */
+export function layBed(tl: Timeline, song: TimelineSource, opts?: BedDuckOptions): Timeline {
   const end = cutEnd(tl);
   const len = Math.min(end, Math.floor((song.dur / song.fps) * tl.fps));
   if (len <= 0) return tl;
-  const bed: Item = { src: song.versionId, in: 0, len, rec: 0, gainDb: BED_DB, fade_out: Math.min(len, Math.round(BED_FADE_S * tl.fps)) };
+  const params = resolveDuckParams(opts);
+  const spans = opts?.speechSpans ?? speechSpansOf(tl, { voiceTracks: opts?.voiceTracks });
+  const bedBase: KeyedItem = {
+    src: song.versionId,
+    in: 0,
+    len,
+    rec: 0,
+    gainDb: params.baseDb,
+    fade_out: Math.min(len, Math.round(BED_FADE_S * tl.fps)),
+  };
+  const gainKeys = duckKeyframes(spans, bedBase, tl.fps, song.fps, params);
+  const bed: KeyedItem = gainKeys.length ? { ...bedBase, keys: { gain_db: gainKeys } } : bedBase;
   return { ...tl, sources: { ...tl.sources, [song.versionId]: song }, tracks: { ...tl.tracks, A2: { ...tl.tracks.A2, items: [bed] } } };
 }
 
-/** Sound effects on A3 at the cut's moments (placeSfx's spacing and variety), at SFX_DB under the voice. */
-export function laySfx(tl: Timeline, sounds: SfxSound[]): Timeline {
-  const placed = placeSfx(cutMoments(tl), sounds, tl.fps, cutEnd(tl));
+/**
+ * Sound effects across A3..A9 at the cut's moments (placeSfx's spacing, layering, per-cue maxS, and policy-aware gain).
+ */
+export function laySfx(tl: Timeline, sounds: SfxSound[], opts?: PlaceSfxOptions & { moments?: SfxMoment[] }): Timeline {
+  const moments = opts?.moments ?? cutMoments(tl);
+  const placed = placeSfx(moments, sounds, tl.fps, cutEnd(tl), opts);
   if (!placed.length) return tl;
   const sources = { ...tl.sources };
-  for (const p of placed) sources[p.sound.versionId] = p.sound;
-  const items = placed.map((p): Item => ({ src: p.sound.versionId, in: 0, len: p.len, rec: p.rec, gainDb: SFX_DB }));
-  return { ...tl, sources, tracks: { ...tl.tracks, A3: { ...tl.tracks.A3, items } } };
+  const tracks = { ...tl.tracks } as Record<AnyTrackId, Track | undefined>;
+  const byTrack = new Map<AnyTrackId, Item[]>();
+  for (const p of placed) {
+    sources[p.sound.versionId] = p.sound;
+    const list = byTrack.get(p.track) ?? [];
+    list.push({ src: p.sound.versionId, in: 0, len: p.len, rec: p.rec, gainDb: p.gainDb });
+    byTrack.set(p.track, list);
+  }
+  for (const [trackId, items] of byTrack) {
+    const existing = tracks[trackId];
+    tracks[trackId] = {
+      name: existing?.name ?? defaultTrackName(trackId),
+      ...(existing?.mute !== undefined ? { mute: existing.mute } : {}),
+      ...(existing?.hidden !== undefined ? { hidden: existing.hidden } : {}),
+      items,
+    };
+  }
+  return { ...tl, sources, tracks: tracks as Timeline["tracks"] };
 }
 
 /**
  * A draft's bed and sound effects, each laid once: music when the edit asks for it (bedSong) and A2 is empty, sound effects
- * when its set is the library's and there is B-roll or a card to mark and A3 is empty. Returns the draft unchanged when
- * nothing was laid. A planned cut has its own (plan.ts).
+ * when its set is the library's (and policy sfxStyle !== "none") and there is B-roll or a card to mark and A3 is empty.
+ * Returns the draft unchanged when nothing was laid. A planned cut has its own (plan.ts).
  */
 export function laySound(edit: EditMeta, d: { timeline: Timeline; notes: string[] }): { timeline: Timeline; notes: string[] } {
   if (d.timeline.plan || edit.plan) return d;
@@ -106,16 +309,24 @@ export function laySound(edit: EditMeta, d: { timeline: Timeline; notes: string[
   if (!timeline.tracks.A2.items.length && !notes.some((n) => n.startsWith(MUSIC_NOTE))) {
     const song = bedSong(edit);
     if (song) {
-      timeline = layBed(timeline, song.src);
+      timeline = layBed(timeline, song.src, edit.policy ? { policy: edit.policy } : undefined);
       if (timeline.tracks.A2.items.length) notes.push(`${MUSIC_NOTE}: ${song.title}, under the voice`);
     }
   }
-  if (edit.bundle.sfxSet === "library" && !timeline.tracks.A3.items.length && !notes.some((n) => n.startsWith(SFX_NOTE)) && cutMoments(timeline).length) {
+  const sfxStyle = edit.policy?.sfxStyle;
+  if (
+    sfxStyle !== "none" &&
+    edit.bundle.sfxSet === "library" &&
+    !timeline.tracks.A3.items.length &&
+    !notes.some((n) => n.startsWith(SFX_NOTE)) &&
+    cutMoments(timeline).length
+  ) {
     const lib = (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined)?.library_id;
-    const laid = lib ? laySfx(timeline, librarySounds(lib)) : timeline;
-    if (laid.tracks.A3.items.length) {
+    const laid = lib ? laySfx(timeline, librarySounds(lib), sfxStyle ? { style: sfxStyle } : undefined) : timeline;
+    const placedCount = SFX_TRACKS.reduce((n, tr) => n + (laid.tracks[tr]?.items.length ?? 0), 0);
+    if (placedCount > 0) {
       timeline = laid;
-      notes.push(`${SFX_NOTE}: ${laid.tracks.A3.items.length} on the B-roll and cards`);
+      notes.push(`${SFX_NOTE}: ${placedCount} on the B-roll and cards`);
     }
   }
   return timeline === d.timeline ? d : { timeline, notes };

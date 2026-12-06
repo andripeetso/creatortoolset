@@ -275,7 +275,7 @@ export const watchModelOf = (v: unknown): WatchModel => (WATCH_MODELS.some((m) =
  * The files the Library takes as pictures (photos): the web's own formats, HEIC, and camera RAW (11-19: RAW is read by
  * the Mac app's own decoder, Import.swift thumb). One list for the server's kinds, the page's index and the drop.
  */
-export const PICTURE_FILE = /\.(jpe?g|png|heic|heif|webp|gif|tiff?|dng|cr2|cr3|arw|nef|raf|rw2|orf)$/i;
+export const PICTURE_FILE = /\.(jpe?g|png|svg|heic|heif|webp|gif|tiff?|dng|cr2|cr3|arw|nef|raf|rw2|orf)$/i;
 
 // every kind the Mac app lists in a folder (its MediaFiles.swift) is one here too: a file it listed and this refused
 // (.mxf, .aiff, .caf) was asked for again on every pass, and never came in. The add sheet reads it too (what to ask)

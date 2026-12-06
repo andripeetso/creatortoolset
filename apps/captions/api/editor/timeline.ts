@@ -1,6 +1,22 @@
 import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { DEFAULT_EYELINE, MOMENT_SHAPES, TRACKS, type EditIntro, type Item, type Line, type Sentence, type Timeline, type TimelineSource, type TrackId, type VersionPlan } from "../../contracts/editor";
+import {
+  DEFAULT_EYELINE,
+  isStillSource,
+  MOMENT_SHAPES,
+  resolveEditPolicy,
+  TRACKS,
+  type EditIntro,
+  type EditPolicy,
+  type FramingMode,
+  type Item,
+  type Line,
+  type Sentence,
+  type Timeline,
+  type TimelineSource,
+  type TrackId,
+  type VersionPlan,
+} from "../../contracts/editor";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
@@ -21,7 +37,8 @@ import type { StepContext } from "./worker";
 
 /**
  * The AI Editor's draft step: one version's plan → a timeline. Each line's take is cut (cut.ts), its pieces laid end
- * to end on V1 (picture) and A1 (its own sound, linked), every other shot punched in (framing.ts), a marker per line.
+ * to end on V1 (picture) and A1 (its own sound, linked), framed according to the active EditPolicy (framing.ts), a
+ * marker per line.
  */
 
 /**
@@ -74,9 +91,13 @@ export function sourceOf(versionId: string, name: string, p: ProbeSummary, kind?
 function introduced(tl: Timeline, intro: EditIntro, k: number, count: number, notes: string[]): Timeline {
   const db = libraryDb();
   const read = (id: string) => {
-    const row = db.prepare("SELECT a.title, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as { title: string; probe: string | null } | undefined;
+    const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as
+      | { title: string; kind?: string | null; probe: string | null }
+      | undefined;
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
-    return row && probe?.duration ? sourceOf(id, row.title, probe) : null;
+    if (!row || !probe) return null;
+    const src = sourceOf(id, row.title, probe, row.kind ?? undefined);
+    return src.dur > 0 || isStillSource(src) ? src : null;
   };
   const src = read(intro.source);
   if (!src) {
@@ -84,7 +105,7 @@ function introduced(tl: Timeline, intro: EditIntro, k: number, count: number, no
     return tl;
   }
   const words = wordsOf(db, intro.source);
-  const sents = words?.length ? sentencesOf(words, intro.source, 0) : secondsOf(src.dur / src.fps);
+  const sents = words?.length ? sentencesOf(words, intro.source, 0) : secondsOf(isStillSource(src) ? intro.seconds ?? INTRO_SECONDS[0]! : src.dur / src.fps);
   const part = introParts(sents, Array.from({ length: count }, (_, i) => intro.seconds ?? INTRO_SECONDS[i % INTRO_SECONDS.length]!))[k];
   if (!part) {
     notes.push("Intro: the other versions use all of its video, so this version starts without it");
@@ -119,6 +140,10 @@ export interface BuildInput {
   cut?: CutSettings;
   /** the edit's working size (its style's); none = the first line's source's own size */
   size?: { w: number; h: number } | null;
+  /** active editing policy: controls framingMode and whether punch-in splitting/toggling runs */
+  policy?: EditPolicy;
+  /** explicit framing mode override (defaults to policy.framingMode ?? "fill") */
+  framingMode?: FramingMode;
 }
 
 /** Minimum time (s) a framing holds before an internal pause cut inside the same line toggles punch-in. */
@@ -131,18 +156,27 @@ const MIN_SPLIT_PIECE_S = 2.5;
  * Splits a long uncut speaker segment `[s, e]` (in `srcFps` frames) at natural word boundaries (sentence end, clause
  * punctuation, or breath pause) so long continuous takes still get punch-ins without cutting mid-word or breaking audio.
  */
-function splitLongSegment(s: number, e: number, words: TimedWord[], srcFps: number, tlFps: number): [number, number][] {
-  if ((e - s) / srcFps < PUNCH_SPLIT_S || words.length < 2) return [[s, e]];
+function splitLongSegment(
+  s: number,
+  e: number,
+  words: TimedWord[],
+  srcFps: number,
+  tlFps: number,
+  holdS = PUNCH_HOLD_S,
+  splitS = PUNCH_SPLIT_S,
+): [number, number][] {
+  if ((e - s) / srcFps < splitS || words.length < 2) return [[s, e]];
   const out: [number, number][] = [];
   let cur = s;
   const endS = e / srcFps;
-  while (endS - cur / srcFps >= PUNCH_SPLIT_S) {
+  const minPieceS = Math.min(MIN_SPLIT_PIECE_S, holdS);
+  while (endS - cur / srcFps >= splitS) {
     const curS = cur / srcFps;
     const rem = endS - curS;
-    const loS = curS + PUNCH_HOLD_S;
-    const hiS = Math.min(endS - MIN_SPLIT_PIECE_S, curS + PUNCH_SPLIT_S);
+    const loS = curS + holdS;
+    const hiS = Math.min(endS - minPieceS, curS + splitS);
     if (hiS < loS) break;
-    const target = Math.max(loS, Math.min(hiS, curS + rem / Math.max(2, Math.ceil(rem / PUNCH_SPLIT_S))));
+    const target = Math.max(loS, Math.min(hiS, curS + rem / Math.max(2, Math.ceil(rem / splitS))));
     let bestMid = -1;
     let bestScore = -Infinity;
     for (let j = 0; j < words.length - 1; j++) {
@@ -159,9 +193,9 @@ function splitLongSegment(s: number, e: number, words: TimedWord[], srcFps: numb
       }
     }
     if (bestMid < 0) break;
-    const tlFrames = Math.max(Math.ceil(PUNCH_HOLD_S * tlFps), Math.round((bestMid - curS) * tlFps));
+    const tlFrames = Math.max(Math.ceil(holdS * tlFps), Math.round((bestMid - curS) * tlFps));
     const midFrame = cur + Math.round((tlFrames * srcFps) / tlFps);
-    if (midFrame <= cur || midFrame >= e || (e - midFrame) / srcFps < MIN_SPLIT_PIECE_S - 0.15) break;
+    if (midFrame <= cur || midFrame >= e || (e - midFrame) / srcFps < minPieceS - 0.15) break;
     out.push([cur, midFrame]);
     cur = midFrame;
   }
@@ -178,6 +212,11 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
   const fps = lead?.fps || 30;
   const W = i.size?.w || lead?.w || 1080;
   const H = i.size?.h || lead?.h || 1920;
+  const framingMode: FramingMode = i.framingMode ?? i.policy?.framingMode ?? "fill";
+  const punchEnabled = i.policy ? i.policy.punchIn.enabled && i.punch > 1 : i.punch > 1;
+  const punchScale = punchEnabled ? i.punch : 1;
+  const punchHoldS = i.policy?.punchIn.minHoldS && i.policy.punchIn.minHoldS > 0 ? i.policy.punchIn.minHoldS : PUNCH_HOLD_S;
+  const punchSplitS = i.policy?.punchIn.splitS && i.policy.punchIn.splitS > 0 ? i.policy.punchIn.splitS : PUNCH_SPLIT_S;
   const tl: Timeline = { name: i.name, fps, width: W, height: H, sources: {}, tracks: emptyTracks(), markers: [] };
   const notes: string[] = [];
   let rec = 0;
@@ -194,7 +233,16 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
       continue;
     }
     const takeWords = i.words[a.src] ?? [];
-    const cut = cutTake(takeWords, a.w0, b.w1 + 1, text.get(line) ?? "", i.energy[a.src] ?? new Float32Array(), src.fps, i.cut);
+    const cut = cutTake(
+      takeWords,
+      a.w0,
+      b.w1 + 1,
+      text.get(line) ?? "",
+      i.energy[a.src] ?? new Float32Array(),
+      src.fps,
+      i.cut,
+      i.cut && i.policy?.silenceCut.enabled !== false ? undefined : i.policy,
+    );
     notes.push(...cut.removed.map((r) => `Line ${line}: cut ${r}`));
     if (!cut.segments.length) {
       notes.push(`Line ${line}: no speech found in take ${take.first}-${take.last}`);
@@ -220,14 +268,14 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
         (rawMic?.src ?? a.src) === last.audioSrc &&
         Math.abs(rawS - last.picEnd) <= Math.round(0.25 * src.fps);
       const segStart: number = segContinuous && last ? last.picEnd : rawS;
-      const pieces = i.punch > 1 && src.w > 0 ? splitLongSegment(segStart, rawE, takeWords.slice(a.w0, b.w1 + 1), src.fps, fps) : ([[segStart, rawE]] as [number, number][]);
+      const pieces = punchEnabled && src.w > 0 ? splitLongSegment(segStart, rawE, takeWords.slice(a.w0, b.w1 + 1), src.fps, fps, punchHoldS, punchSplitS) : ([[segStart, rawE]] as [number, number][]);
       for (let pi = 0; pi < pieces.length; pi++) {
         const [s, e] = pieces[pi]!;
         const len = Math.round(((e - s) * fps) / src.fps);
         if (len <= 0) continue;
         const continuous = pi === 0 && segContinuous;
-        // toggle punch-in on a new script line (unless continuing the same take seamlessly before PUNCH_HOLD_S), or on any cut once the current framing has held for PUNCH_HOLD_S
-        if (shot > 0 && ((firstInLine && !continuous) || (rec - heldSince) / fps >= PUNCH_HOLD_S)) {
+        // toggle punch-in only when policy enables punch-in
+        if (punchEnabled && shot > 0 && ((firstInLine && !continuous) || (rec - heldSince) / fps >= punchHoldS)) {
           punchState ^= 1;
           heldSince = rec;
         }
@@ -239,8 +287,14 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
         const ps = i.sources[pic.src]!;
         tl.sources[pic.src] = ps;
         if (mic) tl.sources[mic.src] = i.sources[mic.src]!;
-        // a take with no picture (a voice recording) has nothing to punch in on
-        tl.tracks.V1.items.push({ ...pic, len, rec, link, ...(ps.w ? framingOf(punchState, ps, W, H, i.punch, i.eyeline[pic.src] ?? DEFAULT_EYELINE) : {}) });
+        // a take with no picture (a voice recording) has nothing to frame or punch in on
+        tl.tracks.V1.items.push({
+          ...pic,
+          len,
+          rec,
+          link,
+          ...(ps.w ? framingOf(punchState, ps, W, H, punchScale, i.eyeline[pic.src] ?? DEFAULT_EYELINE, framingMode) : {}),
+        });
         tl.tracks.A1.items.push({ ...(mic ?? { src: a.src, in: s }), len, rec, link });
         prev = { picSrc: pic.src, picEnd: pic.src === a.src ? e : pic.in + Math.round((len / fps) * ps.fps), audioSrc: (mic ?? { src: a.src }).src };
         rec += len;
@@ -258,6 +312,7 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
 export function along(at: { id: string; offset_s: number } | undefined, s: number, len: number, src: TimelineSource, fps: number, sources: Record<string, TimelineSource>): { src: string; in: number } | null {
   const o = at && sources[at.id];
   if (!o) return null;
+  if (isStillSource(o)) return { src: at.id, in: 0 };
   const from = Math.round((s / src.fps + at.offset_s) * o.fps);
   return from >= 0 && from + Math.round((len / fps) * o.fps) <= o.dur ? { src: at.id, in: from } : null;
 }
@@ -265,6 +320,7 @@ export function along(at: { id: string; offset_s: number } | undefined, s: numbe
 interface SourceRow {
   id: string;
   title: string;
+  kind?: string | null;
   source_key: string;
   probe: string | null;
 }
@@ -316,13 +372,13 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   const keyOf: Record<string, string> = {};
   for (const id of used) {
     if (signal.aborted) return;
-    const row = db.prepare("SELECT v.id, a.title, v.source_key, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as
+    const row = db.prepare("SELECT v.id, a.title, a.kind, v.source_key, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as
       | SourceRow
       | undefined;
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
     const w = wordsOf(db, id);
     if (!row || !probe || !w) throw new Error("Some footage changed since it was analyzed: run the edit again");
-    sources[id] = sourceOf(id, row.title, probe);
+    sources[id] = sourceOf(id, row.title, probe, row.kind ?? undefined);
     words[id] = w;
     keyOf[id] = row.source_key;
     energy[id] = await energyOf(id, () => measurable(id, row.source_key), signal).catch((err) => {
@@ -334,12 +390,30 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   const rolls = analysis.rolls ?? {};
   for (const r of [...used].flatMap((id) => (rolls[id] ? [rolls[id]!] : []))) {
     for (const o of [r.mic, ...(r.angles ?? [])]) {
-      const row = o && (db.prepare("SELECT v.id, a.title, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(o.id) as SourceRow | undefined);
-      if (row?.probe) sources[row.id] = sourceOf(row.id, row.title, JSON.parse(row.probe) as ProbeSummary);
+      const row = o && (db.prepare("SELECT v.id, a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(o.id) as SourceRow | undefined);
+      if (row?.probe) sources[row.id] = sourceOf(row.id, row.title, JSON.parse(row.probe) as ProbeSummary, row.kind ?? undefined);
     }
   }
-  const shape = edit.moments && edit.shape && Object.values(sources).some((x) => x.w > 0) ? MOMENT_SHAPES[edit.shape] : null;
+  const hasPic = Object.values(sources).some((x) => x.w > 0);
+  const shape = edit.moments && edit.shape && hasPic ? MOMENT_SHAPES[edit.shape] : null;
   const span = shape && reframeSpan(edit, version, analysis.sentences);
+  const effSize = (edit.moments && hasPic ? shape : edit.size) ?? Object.values(sources).find((x) => x.w > 0);
+  const effW = effSize?.w ?? 1080;
+  const effH = effSize?.h ?? 1920;
+  const totalSourceDurationS = Object.values(sources).reduce((acc, s) => acc + (s.fps > 0 ? s.dur / s.fps : 0), 0);
+  const policy = resolveEditPolicy(edit, { portrait: effH > effW, totalSourceDurationS });
+  const punch =
+    span && sources[span.src]?.w
+      ? 1
+      : policy.punchIn.enabled
+        ? edit.policy?.punchIn?.scale !== undefined
+          ? policy.punchIn.scale
+          : edit.framing.punch > 1
+            ? edit.framing.punch
+            : edit.policy
+              ? policy.punchIn.scale
+              : 1
+        : 1;
   const built = buildTimeline({
     name: `${edit.name} ${version.name}`,
     plan: version,
@@ -348,13 +422,15 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
     sources,
     words,
     energy,
-    punch: span && sources[span.src]?.w ? 1 : edit.framing.punch,
+    punch,
     eyeline: { ...analysis.eyeline, ...edit.eyeline },
     rolls,
-    cut: edit.style?.pace === "natural" ? NATURAL_CUT : undefined,
+    cut: edit.style?.pace === "natural" ? NATURAL_CUT : !edit.policy && policy.format === "short_talking" ? CUT : undefined,
     // a moment of a long recording keeps the recording's own shape (fitted into another frame it would be a small picture
     // between bars), or is reframed to the shape asked for, the picture following who talks
-    size: edit.moments && Object.values(sources).some((x) => x.w > 0) ? shape : edit.size,
+    size: edit.moments && hasPic ? shape : edit.size,
+    policy,
+    framingMode: policy.framingMode,
   });
   const { notes } = built;
   let timeline = built.timeline;
@@ -386,7 +462,7 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
       const why = plainWhy((e as Error).message);
       notes.push(`The picture stays in the middle: who talks could not be found${why ? ` (${why})` : ""}`);
     }
-    timeline = reframeTimeline(timeline, follow);
+    timeline = reframeTimeline(timeline, follow, policy.framingMode);
   }
   if (!timeline.tracks.V1.items.length) throw new Error(`No speech found in ${version.title}'s takes`);
   if (edit.intro) timeline = introduced(timeline, edit.intro, plan.plans.indexOf(version), plan.plans.length, notes);

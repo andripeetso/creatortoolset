@@ -365,51 +365,56 @@ describe("projects are kept apart", () => {
   it("a fact said for one project is not in another project's prompt; a fact about the person is in both", async () => {
     const project = async (name: string) => ((await (await app.request("/api/workshop/projects", { method: "POST", ...json({ name }, { cookie }) })).json()) as { id: string }).id;
     const enter = async (id: string) => expect((await app.request("/api/workshop/workspace", { method: "PATCH", ...json({ currentProjectId: id }, { cookie }) })).status).toBe(200);
-    const tumbles = await project("Tiny Acrobatics");
-    const garden = await project("Tiny Gardens");
-    await enter(tumbles);
-    await newChat();
-    const t = await turn("Here we never show faces. And I only film on my phone.");
-    expect(JSON.parse((await tool(t.token, "remember", { quote: "we never show faces", project_only: true })).text)).toEqual({ kept: "we never show faces", for_project: "Tiny Acrobatics" });
-    expect(JSON.parse((await tool(t.token, "remember", { quote: "I only film on my phone" })).text)).toEqual({ kept: "I only film on my phone" });
-    // already kept about the person: asked again for this project only, it stays what it is
-    expect(JSON.parse((await tool(t.token, "remember", { quote: "I only film on my phone", project_only: true })).text)).toEqual({ kept: "I only film on my phone" });
-    await t.end();
-    expect(await kept()).toMatchObject([{ text: "I only film on my phone" }, { text: "we never show faces", project: { id: tumbles, name: "Tiny Acrobatics" } }]);
-    expect((await kept())[0]!.project).toBeUndefined();
+    // Opt into cross-workspace person facts to test mixed person + project-only facts
+    expect((await app.request("/api/memory/workspaces", { method: "PUT", ...json({ perWorkspace: false }, { cookie }) })).status).toBe(200);
+    try {
+      const tumbles = await project("Tiny Acrobatics");
+      const garden = await project("Tiny Gardens");
+      await enter(tumbles);
+      await newChat();
+      const t = await turn("Here we never show faces. And I only film on my phone.");
+      expect(JSON.parse((await tool(t.token, "remember", { quote: "we never show faces", project_only: true })).text)).toEqual({ kept: "we never show faces", for_project: "Tiny Acrobatics" });
+      expect(JSON.parse((await tool(t.token, "remember", { quote: "I only film on my phone" })).text)).toEqual({ kept: "I only film on my phone" });
+      // already kept about the person: asked again for this project only, it stays what it is
+      expect(JSON.parse((await tool(t.token, "remember", { quote: "I only film on my phone", project_only: true })).text)).toEqual({ kept: "I only film on my phone" });
+      await t.end();
+      expect(await kept()).toMatchObject([{ text: "I only film on my phone" }, { text: "we never show faces", project: { id: tumbles, name: "Tiny Acrobatics" } }]);
+      expect((await kept())[0]!.project).toBeUndefined();
 
-    await newChat();
-    const here = await turn("Hello");
-    expect(here.job.system.slice(UNCHANGED.length)).toBe(
-      `\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone\nOnly for their current workspace, "Tiny Acrobatics":\n- we never show faces` +
-        // the workspace's own context follows its facts (lib/workshop/context.ts)
-        "\n\nThis workspace's context. Use it for anything you write, describe or pick in it; read a file's whole text with workspace_files:\nWorkspace: Tiny Acrobatics",
-    );
-    await here.end();
+      await newChat();
+      const here = await turn("Hello");
+      expect(here.job.system.slice(UNCHANGED.length)).toContain(
+        `\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone\nOnly for their current workspace, "Tiny Acrobatics":\n- we never show faces`,
+      );
+      expect(here.job.system).toContain("Workspace: Tiny Acrobatics");
+      await here.end();
 
-    await enter(garden);
-    await newChat();
-    const there = await turn("Hello");
-    expect(there.job.system.slice(UNCHANGED.length)).toBe(
-      "\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone" +
-        "\n\nThis workspace's context. Use it for anything you write, describe or pick in it; read a file's whole text with workspace_files:\nWorkspace: Tiny Gardens",
-    );
-    expect(there.job.system).not.toContain("faces");
-    // forget reaches what this chat holds: the other project's fact is not named here and not removed from here
-    expect(await tool(there.token, "forget", { quote: "we never show faces" })).toEqual({ error: true, text: "Nothing kept says that." });
-    expect(await tool(there.token, "forget", { quote: "never show" })).toEqual({ error: true, text: "Nothing kept says that." });
-    await there.end();
-    // Settings → Memory in this workspace: the other workspace's fact is not listed, nor removed
-    expect((await kept()).map((f) => f.text)).toEqual(["I only film on my phone"]);
-    await enter(tumbles);
-    expect((await kept()).length).toBe(2);
-    // a chat keeps its workspace: this one is the garden's, so the faces fact is forgotten from a chat in the tumbles one
-    await newChat();
-    const back = await turn("Forget the faces thing");
-    expect(JSON.parse((await tool(back.token, "forget", { quote: "we never show faces" })).text)).toEqual({ forgot: "we never show faces" });
-    await back.end();
-    expect((await kept()).map((f) => f.text)).toEqual(["I only film on my phone"]);
-    await removeAll();
+      await enter(garden);
+      await newChat();
+      const there = await turn("Hello");
+      expect(there.job.system.slice(UNCHANGED.length)).toContain(
+        "\n\nStanding rules from the user's earlier chats; follow them (their list: Settings, Memory):\n- I only film on my phone",
+      );
+      expect(there.job.system).toContain("Workspace: Tiny Gardens");
+      expect(there.job.system).not.toContain("faces");
+      // forget reaches what this chat holds: the other project's fact is not named here and not removed from here
+      expect(await tool(there.token, "forget", { quote: "we never show faces" })).toEqual({ error: true, text: "Nothing kept says that." });
+      expect(await tool(there.token, "forget", { quote: "never show" })).toEqual({ error: true, text: "Nothing kept says that." });
+      await there.end();
+      // Settings → Memory in this workspace: the other workspace's fact is not listed, nor removed
+      expect((await kept()).map((f) => f.text)).toEqual(["I only film on my phone"]);
+      await enter(tumbles);
+      expect((await kept()).length).toBe(2);
+      // a chat keeps its workspace: this one is the garden's, so the faces fact is forgotten from a chat in the tumbles one
+      await newChat();
+      const back = await turn("Forget the faces thing");
+      expect(JSON.parse((await tool(back.token, "forget", { quote: "we never show faces" })).text)).toEqual({ forgot: "we never show faces" });
+      await back.end();
+      expect((await kept()).map((f) => f.text)).toEqual(["I only film on my phone"]);
+    } finally {
+      await removeAll();
+      expect((await app.request("/api/memory/workspaces", { method: "PUT", ...json({ perWorkspace: true }, { cookie }) })).status).toBe(200);
+    }
   });
 });
 
@@ -443,21 +448,26 @@ describe("Settings covers every workspace", () => {
 });
 
 describe("each workspace its own", () => {
-  it("the switch files every new fact to the chat's workspace, whatever the AI asks; facts kept before stay where they are", async () => {
+  it("the switch defaults on and files every new fact to the chat's workspace, whatever the AI asks; toggling off allows cross-workspace facts", async () => {
     const ws = (await (await app.request("/api/workshop/workspace", { headers: { cookie } })).json()) as { projects: { id: string; name: string }[] };
     const [tumbles, garden] = ["Tiny Acrobatics", "Tiny Gardens"].map((n) => ws.projects.find((p) => p.name === n)!.id) as [string, string];
     const enter = async (id: string) => expect((await app.request("/api/workshop/workspace", { method: "PATCH", ...json({ currentProjectId: id }, { cookie }) })).status).toBe(200);
     const setting = (perWorkspace: unknown, headers: Record<string, string> = { cookie }) => app.request("/api/memory/workspaces", { method: "PUT", ...json({ perWorkspace }, headers) });
     const shown = async () => ((await (await app.request("/api/memory", { headers: { cookie } })).json()) as { perWorkspace: boolean }).perWorkspace;
     await enter(tumbles);
+    // per-workspace isolation is on by default
+    expect(await shown()).toBe(true);
+    expect((await setting("yes")).status).toBe(400);
+
+    // opt out briefly to keep a cross-workspace person fact
+    expect((await setting(false)).status).toBe(200);
+    expect(await shown()).toBe(false);
     await newChat();
     const before = await turn("I only film on my phone.");
     await tool(before.token, "remember", { quote: "I only film on my phone" });
     // a reply's token cannot change it, and it is a yes or a no
     expect((await setting(true, { cookie, authorization: before.token })).status).toBe(403);
     await before.end();
-    expect((await setting("yes")).status).toBe(400);
-    expect(await shown()).toBe(false);
     expect((await setting(true)).status).toBe(200);
     expect(await shown()).toBe(true);
 
@@ -474,7 +484,7 @@ describe("each workspace its own", () => {
     expect(there.job.system).not.toContain("dawn");
     await there.end();
 
-    // shared by all workspaces again: a new fact is about the person, as before
+    // shared by all workspaces again: a new fact is about the person
     expect((await setting(false)).status).toBe(200);
     await newChat();
     const back = await turn("I edit on Sundays.");
@@ -482,6 +492,7 @@ describe("each workspace its own", () => {
     await back.end();
     await enter(tumbles);
     await removeAll();
+    expect((await setting(true)).status).toBe(200);
   });
 });
 

@@ -48,7 +48,7 @@ describe("settleSoundKind", () => {
     expect(tags("mine")).toEqual([{ tag: "music", source: "user" }]);
   });
 
-  it("listens only to what the rules leave unclear; with no listen the length decides", async () => {
+  it("listens only to what the rules leave unclear; with no listen, unconfirmed long audio stays untagged (never blindly music)", async () => {
     sound("pop", "/Users/tiny/Downloads/pop.wav", 2);
     sound("mid", "/Users/tiny/Downloads/mid.wav", 45);
     sound("mid2", "/Users/tiny/Downloads/mid2.wav", 45);
@@ -58,7 +58,9 @@ describe("settleSoundKind", () => {
     expect(await settleSoundKind(d, "v-mid", { song: false, seconds: 45, listen })).toBe("effect");
     expect(listen).toHaveBeenCalledTimes(1);
     expect(tags("mid")).toEqual([{ tag: "sound effect", source: "ai" }]);
-    expect(await settleSoundKind(d, "v-mid2", { song: false, seconds: 45 })).toBe("music");
+    // Without listen or music metadata/folder, 45s audio could be non-English speech or a voice memo -> stays null
+    expect(await settleSoundKind(d, "v-mid2", { song: false, seconds: 45 })).toBeNull();
+    expect(tags("mid2")).toEqual([]);
   });
 
   it("someone talking gets neither tag, and the backfill leaves it alone", async () => {
@@ -70,13 +72,14 @@ describe("settleSoundKind", () => {
     expect([tags("talk"), tags("old")]).toEqual([[], [{ tag: "sound effect", source: "ai" }]]);
   });
 
-  it("voiceover filenames, titles, and transcripts prevent music mistagging while songs with 'read' still tag as music", async () => {
+  it("speech filenames (including multilingual), transcripts, and unverified long clips never auto-tag as music; real songs do", async () => {
     const { saveTranscript } = await import("./transcribe");
     sound("vo-name", "/Users/tiny/Downloads/tiny-acrobatics-voiceover-take3.m4a", 52);
+    sound("et-speech", "/Users/tiny/Downloads/intervjuu-tallinn.m4a", 900);
     sound("rec-transcript", "/Users/tiny/Downloads/recording-03.m4a", 52);
-    sound("take-late", "/Users/tiny/Downloads/holiday-video-3.m4a", 52);
+    sound("take-late", "/Users/tiny/Downloads/holiday-video-3.m4a", 52, [["music", "ai"]]);
     sound("user-song", "/Users/tiny/Downloads/song-with-vocals.m4a", 52, [["music", "user"]]);
-    sound("read-song", "/Users/tiny/Downloads/Read My Mind.mp3", 180);
+    sound("read-song", "/Users/tiny/Music/Read My Mind.mp3", 180);
     // Browser upload with title "Voiceover 3" and no local path
     d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('vo-title', 'lib', 'audio', 'Voiceover 3', 'v-vo-title', 'local', 1)").run();
     d.prepare(
@@ -88,16 +91,18 @@ describe("settleSoundKind", () => {
       "Tiny Acrobatics builds real strength and balance every day.",
     );
     expect(await settleSoundKind(d, "v-vo-name", { song: false, seconds: 52 })).toBeNull();
+    expect(await settleSoundKind(d, "v-et-speech", { song: false, seconds: 900 })).toBeNull();
     expect(await settleSoundKind(d, "v-rec-transcript", { song: false, seconds: 52 })).toBeNull();
     expect(await settleSoundKind(d, "v-vo-title", { song: false, seconds: 52 })).toBeNull();
+    // In a Music folder (or confirmed via song metadata / listen) -> tagged music
     expect(await settleSoundKind(d, "v-read-song", { song: false, seconds: 180 })).toBe("music");
     expect(tags("vo-name")).toEqual([]);
+    expect(tags("et-speech")).toEqual([]);
     expect(tags("rec-transcript")).toEqual([]);
     expect(tags("vo-title")).toEqual([]);
     expect(tags("read-song")).toEqual([{ tag: "music", source: "ai" }]);
 
-    // Voiceover probed before transcription gets auto-tagged music, then saveTranscript clears the AI music tag (never user tags)
-    expect(await settleSoundKind(d, "v-take-late", { song: false, seconds: 52 })).toBe("music");
+    // Pre-existing AI music tag is still cleared once speech is transcribed, while user music tags are preserved
     expect(tags("take-late")).toEqual([{ tag: "music", source: "ai" }]);
     saveTranscript(d, "v-take-late", "whisper", "en", [{ start: 0, end: 3, text: "Tiny Acrobatics turns your living room into a playground." }]);
     saveTranscript(d, "v-user-song", "whisper", "en", [{ start: 0, end: 3, text: "Lyrics sung over a real backing music track." }]);

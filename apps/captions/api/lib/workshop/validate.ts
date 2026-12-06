@@ -292,7 +292,7 @@ export function parseSessionPatch(raw: unknown): SessionPatch {
     else {
       const raw = isRec(body.posted) ? body.posted.url : body.posted;
       const posted = typeof raw === "string" ? postedFromUrl(raw) : null;
-      if (!posted) throw new Error("Paste the post's Instagram link (instagram.com/p/… or /reel/…)");
+      if (!posted) throw new Error("Paste the post's link (Instagram, YouTube, TikTok, LinkedIn, X, Substack, or an https:// URL)");
       const version = isRec(body.posted) ? body.posted.version : undefined;
       if (version !== undefined && (typeof version !== "string" || !VERSION_KEY.test(version))) throw new Error("Unknown version");
       const pub = isRec(body.posted) ? body.posted.publication : undefined;
@@ -347,18 +347,19 @@ export function parseGenerateInput(raw: unknown): GenerateInput {
 
 export function slugFilename(title: string, ext = "md"): string {
   const slug = title
+    .normalize("NFC")
     .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
+    .slice(0, 60)
+    .replace(/-+$/, "");
   return `${slug || "workshop"}.${ext}`;
 }
 
 /* ---- co-writing ---- */
 
 const DOC_KINDS: DocKind[] = ["reel", "carousel", "ad", "free", "youtube", "newsletter", "thread", "article", "notes"];
+const LONG_BLOCK_KINDS = new Set<DocKind>(["notes", "reel", "youtube", "newsletter", "article", "free"]);
 const CONTEXT_FIELDS: ContextField[] = ["slides", "transcript", "caption", "comments", "description", "source"];
 
 export interface DocCreate {
@@ -417,8 +418,8 @@ export function parseDocPatch(raw: unknown, kind?: DocKind): DocPatch {
   }
   if ("frameworkIds" in body) out.frameworkIds = Array.isArray(body.frameworkIds) ? [...new Set(body.frameworkIds.filter(okId))].slice(0, LIMITS.frameworks) : [];
   if ("ruleIds" in body) out.ruleIds = body.ruleIds === null ? null : Array.isArray(body.ruleIds) ? [...new Set(body.ruleIds.filter(okId))].slice(0, LIMITS.rules) : null;
-  // a reel is one script page like notes: a save must not cut it to a slide's length
-  const maxText = kind === "notes" || kind === "reel" ? LIMITS.notes : LIMITS.blockText;
+  // single-page / long-form formats (notes, reel, youtube, newsletter, article, free) must not be cut to a slide's length
+  const maxText = kind && LONG_BLOCK_KINDS.has(kind) ? LIMITS.notes : LIMITS.blockText;
   const maxBlocks = kind === "notes" ? 1 : LIMITS.blocks;
   const blockList = (list: unknown[]) =>
     list

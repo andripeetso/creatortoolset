@@ -29,6 +29,12 @@ export const DESIGN_FORMATS = [
   { id: "square", kind: "carousel", name: "Square 1:1", w: 1080, h: 1080 },
   { id: "cover", kind: "cover", name: "Vertical cover 9:16", w: 1080, h: 1920 },
   { id: "thumbnail", kind: "thumbnail", name: "Wide thumbnail 16:9", w: 1280, h: 720 },
+  { id: "hd_slide", kind: "slide", name: "Slide / 16:9 HD", w: 1920, h: 1080 },
+  { id: "og_card", kind: "card", name: "Open Graph card", w: 1200, h: 630 },
+  { id: "linkedin_banner", kind: "banner", name: "LinkedIn banner", w: 1584, h: 396 },
+  { id: "ad_rect", kind: "ad", name: "Display / Ad 1200×1200", w: 1200, h: 1200 },
+  { id: "a4_doc", kind: "document", name: "A4 document", w: 1240, h: 1754 },
+  { id: "custom", kind: "custom", name: "Custom size", w: 1080, h: 1080 },
 ] as const;
 export type DesignFormat = (typeof DESIGN_FORMATS)[number]["id"];
 export type DesignKind = (typeof DESIGN_FORMATS)[number]["kind"];
@@ -268,9 +274,15 @@ export interface TextRun extends TextStyle {
   end: number;
 }
 
+/** Optional semantic role for decorative/chrome text layers (handles, slide counters, badges, CTAs, brand marks). */
+export const DESIGN_TEXT_ROLES = ["meta", "badge", "counter", "cta", "brand"] as const;
+export type DesignTextRole = (typeof DESIGN_TEXT_ROLES)[number];
+
 export interface TextLayer extends Box {
   type: "text";
   text: string;
+  /** Optional decorative/chrome role; layers with a chrome role are exempt from slide word-lock stripping. */
+  role?: DesignTextRole;
   /** one of the designer's font families (src/lib/design/fonts.ts DESIGN_FONTS) */
   font: string;
   /** font size in pixels */
@@ -528,13 +540,27 @@ export const DESIGN_AIDS = { guides: 40, grids: 6, count: 100 } as const;
  * as fractions of the frame's width (left, right) and height (top, bottom).
  * shortcut: insets follow the published 9:16 guidance (about 14 % top, 35 % bottom on a reel), not a measurement of every phone; re-measure when the apps change their layout.
  */
+export const DESIGN_SAFE_PLATFORMS = ["instagram", "youtube", "tiktok", "linkedin", "none"] as const;
+export type DesignSafePlatform = (typeof DESIGN_SAFE_PLATFORMS)[number];
+
 export const DESIGN_SAFE = [
-  { id: "feed", name: "Feed crop 4:5", crop: 4 / 5 },
-  { id: "grid", name: "Profile grid 3:4", crop: 3 / 4 },
-  { id: "reel", name: "Reel buttons and caption", inset: { top: 0.14, bottom: 0.35, left: 0.06, right: 0.14 } },
-  { id: "story", name: "Story bars", inset: { top: 0.14, bottom: 0.2, left: 0.06, right: 0.06 } },
+  { id: "feed", platform: "instagram", name: "Feed crop 4:5", crop: 4 / 5 },
+  { id: "grid", platform: "instagram", name: "Profile grid 3:4", crop: 3 / 4 },
+  { id: "reel", platform: "instagram", name: "Reel buttons and caption", inset: { top: 0.14, bottom: 0.35, left: 0.06, right: 0.14 } },
+  { id: "story", platform: "instagram", name: "Story bars", inset: { top: 0.14, bottom: 0.2, left: 0.06, right: 0.06 } },
+  { id: "youtube_thumb", platform: "youtube", name: "YouTube thumbnail duration badge", inset: { top: 0.04, bottom: 0.14, left: 0.04, right: 0.16 } },
+  { id: "youtube_shorts", platform: "youtube", name: "YouTube Shorts controls", inset: { top: 0.12, bottom: 0.28, left: 0.05, right: 0.16 } },
+  { id: "tiktok_video", platform: "tiktok", name: "TikTok video controls and caption", inset: { top: 0.12, bottom: 0.32, left: 0.05, right: 0.16 } },
+  { id: "linkedin_banner", platform: "linkedin", name: "LinkedIn banner avatar overlap", inset: { top: 0.05, bottom: 0.3, left: 0.24, right: 0.05 } },
+  { id: "linkedin_feed", platform: "linkedin", name: "LinkedIn feed crop 1.91:1", crop: 1.91 },
 ] as const;
 export type DesignSafe = (typeof DESIGN_SAFE)[number]["id"];
+
+/** Safe zones for a given platform ("none" returns no overlays). */
+export function safeZonesForPlatform(platform: DesignSafePlatform): readonly (typeof DESIGN_SAFE)[number][] {
+  if (platform === "none") return [];
+  return DESIGN_SAFE.filter((z) => z.platform === platform);
+}
 
 /** The part of a reel its buttons and caption leave clear, as fractions of the frame. */
 export const REEL_BAND = DESIGN_SAFE[2].inset;
@@ -612,8 +638,8 @@ export interface DesignPage {
   next?: number;
 }
 
-/** What a design was made from: a Workshop carousel piece (its slides are the pages' words) or a moment of a video. */
-export type DesignSource = { session: string; doc: string } | { version: string; t: number };
+/** What a design was made from: a Workshop piece (its blocks are the pages' words), a video moment, or a library photo. */
+export type DesignSource = { session: string; doc: string } | { version: string; t?: number };
 
 export interface DesignSummary {
   id: string;
@@ -658,13 +684,12 @@ export interface Design extends Omit<DesignSummary, "pages"> {
 }
 
 /**
- * A new design. From a carousel piece: `session` and `doc`, one page a slide, laid out plainly until the AI designs it.
- * From a video: `version` (a library version) and `t` (seconds): that frame is copied in as the picture, with `title`
- * as its words. `format` must be one of that kind's (a piece: a carousel format; a video: cover or thumbnail).
- * `blank`: of its own, with `pages` empty frames of the format's size (one when it does not say; 0 is an empty canvas,
- * whose frames are made on it and may be of any size).
+ * A new design. From a Workshop piece: `session` and `doc`, one page per block, laid out plainly until the AI designs it.
+ * From a library video: `version` and `t` (seconds): that frame is copied in as the picture, with `title` as its words.
+ * From a library photo: `version` (without `t`): the photo itself is copied in as the picture, with `title` as its words.
+ * `blank`: of its own, with `pages` empty frames of the format's size (or custom `w`/`h`; 0 is an empty canvas).
  */
-export type NewDesign = { format: DesignFormat; name?: string; /** the brand project it is made in (the window's current one); absent or not the person's: the account's current one. A piece's design is its script's. */ project?: string } & ({ session: string; doc: string } | { version: string; t: number; title?: string } | { blank: true; pages?: number });
+export type NewDesign = { format?: DesignFormat; w?: number; h?: number; name?: string; /** the brand project it is made in (the window's current one); absent or not the person's: the account's current one. A piece's design is its script's. */ project?: string } & ({ session: string; doc: string } | { version: string; t?: number; title?: string } | { blank: true; pages?: number });
 
 /** What the server's drawing browser is given to draw one page as a small picture (api/lib/design-picture.ts, src/lib/design/picture.ts). */
 /** A font of the person's own, added to their designs. `family` is what its face calls itself ("Superclarendon Black"), and what a text layer's `font` names. */

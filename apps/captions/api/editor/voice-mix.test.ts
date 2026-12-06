@@ -14,7 +14,23 @@ process.env.APP_SECRET = "editor-voice-mix-test-secret";
 process.env.CT_LOCAL = "1"; // This Mac: the stems task runs here at once, the server being the person's own computer
 const { cleanVoice, readDraft, saveDraft, saveStep } = await import("./store");
 const { emptyTracks } = await import("./timeline");
-const { pickOf, shareOf, soundDue, soundStep, stemKey, stemsFor, stemsKey, stemsPlan, voiceGroups, VOICE_NOTE } = await import("./voice-mix");
+const {
+  extractUsedAudioRanges,
+  mapSourceOffset,
+  pickOf,
+  RANGE_PAD_S,
+  rangesCover,
+  shareOf,
+  soundDue,
+  soundStep,
+  stemKey,
+  stemsFor,
+  stemsKey,
+  stemsPlan,
+  usedSourceRanges,
+  voiceGroups,
+  VOICE_NOTE,
+} = await import("./voice-mix");
 const { withMix } = await import("./preview");
 await import("../work/tasks/enhance"); // registers the stems task (work/task-kinds.ts loads it with the worker)
 type EditMeta = import("./store").EditMeta;
@@ -92,6 +108,95 @@ describe("an edit's voice, picked", () => {
   });
 });
 
+describe("range-only voice enhancement for long raw recordings", () => {
+  it("coalesces padded (+2 s) used ranges for a 60-minute recording with 3 minutes used, and keeps full-clip for short or high-coverage files", () => {
+    const tracks = emptyTracks();
+    // Two nearby clips at 100-160 s and 163-220 s (gap 3 s <= 2*2 s pad -> coalesced), plus a third clip at 1800-1860 s
+    tracks.A1.items = [
+      { src: "hour", in: 100 * FPS, rec: 0, len: 60 * FPS },
+      { src: "hour", in: 163 * FPS, rec: 60 * FPS, len: 57 * FPS },
+      { src: "hour", in: 1800 * FPS, rec: 117 * FPS, len: 60 * FPS },
+    ];
+    const tl: Timeline = {
+      name: "v1",
+      fps: FPS,
+      width: 1920,
+      height: 1080,
+      sources: { hour: { versionId: "hour", name: "Hour Raw", fps: FPS, tc: 0, dur: 3600 * FPS, w: 1920, h: 1080 } },
+      tracks,
+      markers: [],
+    };
+    const plan = usedSourceRanges(tl, "hour");
+    expect(plan.fullClip).toBe(false);
+    expect(plan.sourceS).toBe(3600);
+    expect(plan.ranges).toEqual([
+      { startS: 100 - RANGE_PAD_S, endS: 220 + RANGE_PAD_S, packedStartS: 0 },
+      { startS: 1800 - RANGE_PAD_S, endS: 1860 + RANGE_PAD_S, packedStartS: 124 },
+    ]);
+    expect(plan.totalS).toBe(188); // ~3.1 min instead of 60 min
+    expect(rangesCover(plan.ranges, [[100, 160], [1800, 1860]])).toBe(true);
+    expect(rangesCover(plan.ranges, [[2500, 2520]])).toBe(false);
+
+    // Offset mapping into packed audio file
+    expect(mapSourceOffset(100, plan.ranges)).toBeCloseTo(2, 4);
+    expect(mapSourceOffset(163, plan.ranges)).toBeCloseTo(65, 4);
+    expect(mapSourceOffset(1800, plan.ranges)).toBeCloseTo(126, 4);
+
+    // Short clip (<= 120 s) keeps fullClip: true
+    expect(usedSourceRanges(cut(), "rec").fullClip).toBe(true);
+
+    // Long file with >= 75% coverage keeps fullClip: true
+    const highCovTracks = emptyTracks();
+    highCovTracks.A1.items = [{ src: "long", in: 0, rec: 0, len: 250 * FPS }];
+    const highCovTl: Timeline = {
+      ...tl,
+      sources: { long: { versionId: "long", name: "Long", fps: FPS, tc: 0, dur: 300 * FPS, w: 1920, h: 1080 } },
+      tracks: highCovTracks,
+    };
+    expect(usedSourceRanges(highCovTl, "long").fullClip).toBe(true);
+  });
+
+  it("extracts coalesced used ranges via ffmpeg and maps clip source offsets transparently in stemsPlan", async () => {
+    // 14 s synthetic WAV; extract two non-contiguous ranges [1..3 s] and [10..12 s] -> 4 s packed WAV
+    const rawWav = path.join(dir, "long-raw.wav");
+    ff("-f", "lavfi", "-t", "14", "-i", "sine=f=440:r=48000", "-c:a", "pcm_s16le", rawWav);
+    const ranges = [
+      { startS: 1, endS: 3, packedStartS: 0 },
+      { startS: 10, endS: 12, packedStartS: 2 },
+    ];
+    const trimmed = path.join(dir, "trimmed-ranges.wav");
+    await extractUsedAudioRanges(rawWav, ranges, trimmed);
+    expect(await seconds(trimmed)).toBeCloseTo(4, 1);
+    expect(peak(trimmed)).toBeGreaterThan(-30);
+
+    // stemsPlan maps clip `in` offsets transparently through `made[src][fx].ranges`
+    const tracks = emptyTracks();
+    tracks.A1.items = [
+      { src: "rec", in: Math.round(1.5 * FPS), rec: 0, len: 1 * FPS },
+      { src: "rec", in: Math.round(10.5 * FPS), rec: 1 * FPS, len: 1 * FPS },
+    ];
+    const tl: Timeline = {
+      name: "v1",
+      fps: FPS,
+      width: 1080,
+      height: 1920,
+      sources: { rec: { versionId: "rec", name: "Raw", fps: FPS, tc: 0, dur: 14 * FPS, w: 1920, h: 1080 } },
+      tracks,
+      markers: [],
+    };
+    const made = { rec: { nvidia: { original: "/s/orig.m4a", enhanced: "/s/nv.m4a", ranges } } };
+    const plan = (await stemsPlan(edit({ fx: "nvidia" }), "v1", tl, ["rec"], made))!;
+    expect(plan.parts[0]!.clips.map((c) => [c.at, c.from, c.dur])).toEqual([
+      [0, 0.5, 1],
+      [1, 2.5, 1],
+    ]);
+    expect(plan.parts[1]!.clips.map((c) => [c.at, c.from, c.dur])).toEqual([
+      [0, 0.5, 1],
+      [1, 2.5, 1],
+    ]);
+  });
+});
+
 describe("the voice's parts, planned", () => {
   const made = { rec: { nvidia: { original: "/s/orig.m4a", enhanced: "/s/nv.m4a" }, elevenlabs: { original: "/s/orig2.m4a", enhanced: "/s/el.m4a" } } };
   it("lays each recording's clips at their place in seconds; the edit's slot plays the recording's own pick; the mix weighs the edit's", async () => {
@@ -154,5 +259,23 @@ describe("the sound step: a voice made through the Audio Enhancer, in parts for 
     await withMix(video, got.dir);
     expect(peak(video)).toBeGreaterThan(-30);
     expect(await seconds(video)).toBeCloseTo(2.5, 1);
+  });
+
+  it("clamps out-of-range mapSourceOffset and stemsPlan clip durations against packed audio bounds", async () => {
+    const { mapSourceOffset } = await import("./voice-mix");
+    const ranges = [{ startS: 100, endS: 110, packedStartS: 0 }];
+    // Inside range maps cleanly; outside range clamps to nearest packed boundary instead of returning raw 1800s
+    expect(mapSourceOffset(104, ranges)).toBe(4);
+    expect(mapSourceOffset(1800, ranges)).toBe(10);
+    expect(mapSourceOffset(5, ranges)).toBe(0);
+
+    const tl = cut();
+    // Request a clip starting near the end of the 10s packed range with 5s length -> clamped so from + dur <= 10
+    tl.tracks.A1.items = [{ src: "rec", in: Math.round(108 * 30), len: Math.round(5 * 30), rec: 0, link: "c1" }];
+    const made = { rec: { nvidia: { original: "/nonexistent/orig.wav", enhanced: "/nonexistent/enh.wav", ranges } } };
+    const plan = (await stemsPlan(edit({ fx: "nvidia" }), "v1", tl, ["rec"], made))!;
+    const enhPart = plan.parts.find((p) => p.name.endsWith(".nvidia.m4a"))!;
+    expect(enhPart.clips[0]!.from).toBe(8);
+    expect(enhPart.clips[0]!.dur).toBe(2);
   });
 });

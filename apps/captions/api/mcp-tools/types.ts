@@ -73,3 +73,142 @@ export const dateMs = (v: unknown): number => {
   return ms;
 };
 export const str = { type: "string" } as const;
+
+/** Tools where `session` (Workshop project) and `piece` (document / Finals piece) are distinct parameters on the same call. */
+const DISTINCT_SESSION_AND_PIECE = new Set([
+  "workshop_edit_piece",
+  "workshop_new_piece",
+  "workshop_chat",
+  "finals_link_session",
+  "design_make",
+]);
+
+/** Editor tools whose primary target parameter is `edit` (so `edit_id` or `id` should resolve to `edit`). */
+const EDIT_TARGET_TOOLS = new Set([
+  "editor_get",
+  "editor_run",
+  "editor_stop",
+  "editor_retry",
+  "editor_update",
+  "editor_delete",
+  "editor_feedback",
+  "editor_cut",
+  "editor_view",
+  "editor_takes",
+  "editor_patch",
+  "editor_render",
+  "editor_history",
+  "editor_restore",
+  "editor_look",
+  "editor_critique",
+  "editor_rebuild",
+  "editor_answer",
+  "editor_step_use",
+  "editor_pass_advance",
+  "editor_style_use",
+  "timeline_compose",
+  "card_make",
+  "visual_generate",
+  "sfx_add",
+  "broll_search",
+]);
+
+const hasAliasValue = (v: unknown): boolean => v !== undefined && v !== null && (typeof v !== "string" || v.trim().length > 0);
+
+/** Returns the first non-empty trimmed string found under any of `keys` in `args`, or `undefined`. */
+export function aliasStr(args: Args, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const val = args[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves common terminology aliases across MCP tools without clobbering explicitly supplied fields:
+ * - `workspace_id` <-> `project_id` <-> `project`
+ * - `session_id` <-> `session` and `piece_id` <-> `piece` (plus `piece_id` <-> `session_id` when unambiguous)
+ * - `draft` <-> `variant` <-> `version`
+ * - `edit_id` <-> `edit` <-> `id` (maps `id` -> `edit` for editor tools)
+ * - `query` <-> `q` and `count` <-> `limit` for search tools
+ */
+export function normalizeToolArgs(raw: Args | null | undefined, toolName?: string): Args {
+  const out: Args = raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
+
+  // 1. workspace_id <-> project_id <-> project (preserving explicit project: null for schedule_task)
+  const ws = hasAliasValue(out.workspace_id)
+    ? out.workspace_id
+    : hasAliasValue(out.project_id)
+      ? out.project_id
+      : hasAliasValue(out.project)
+        ? out.project
+        : hasAliasValue(out.workspace)
+          ? out.workspace
+          : undefined;
+  if (ws !== undefined) {
+    if (!hasAliasValue(out.workspace_id)) out.workspace_id = ws;
+    if (!hasAliasValue(out.project_id)) out.project_id = ws;
+    if (out.project === undefined) out.project = ws;
+  }
+
+  // 2. session_id <-> session, piece_id <-> piece, and unambiguous piece_id <-> session_id
+  if (hasAliasValue(out.session_id) && !hasAliasValue(out.session)) out.session = out.session_id;
+  else if (hasAliasValue(out.session) && !hasAliasValue(out.session_id)) out.session_id = out.session;
+
+  if (hasAliasValue(out.piece_id) && !hasAliasValue(out.piece)) out.piece = out.piece_id;
+  else if (hasAliasValue(out.piece) && !hasAliasValue(out.piece_id)) out.piece_id = out.piece;
+
+  if (!toolName || !DISTINCT_SESSION_AND_PIECE.has(toolName)) {
+    if (hasAliasValue(out.piece_id) && !hasAliasValue(out.session_id) && !hasAliasValue(out.session)) {
+      out.session_id = out.piece_id;
+      out.session = out.piece_id;
+    } else if (hasAliasValue(out.session_id) && !hasAliasValue(out.piece_id) && !hasAliasValue(out.piece)) {
+      out.piece_id = out.session_id;
+      out.piece = out.session_id;
+    }
+  }
+
+  // 3. edit_id <-> edit <-> id (must run before show_video's draft guard so edit_id unlocks draft)
+  if (hasAliasValue(out.edit_id)) {
+    if (!hasAliasValue(out.edit)) out.edit = out.edit_id;
+    if (!hasAliasValue(out.id)) out.id = out.edit_id;
+  } else if (hasAliasValue(out.edit)) {
+    if (!hasAliasValue(out.edit_id)) out.edit_id = out.edit;
+  }
+  if (hasAliasValue(out.id) && toolName && EDIT_TARGET_TOOLS.has(toolName)) {
+    if (!hasAliasValue(out.edit_id)) out.edit_id = out.id;
+    if (!hasAliasValue(out.edit)) out.edit = out.id;
+  }
+
+  // 4. draft <-> variant <-> version (guard show_video when called with Review { link, version } and no edit)
+  const skipReviewVideoDraft = toolName === "show_video" && !hasAliasValue(out.edit) && !hasAliasValue(out.edit_id);
+  if (!skipReviewVideoDraft) {
+    const ver = hasAliasValue(out.version)
+      ? out.version
+      : hasAliasValue(out.draft)
+        ? out.draft
+        : hasAliasValue(out.variant)
+          ? out.variant
+          : undefined;
+    if (ver !== undefined) {
+      if (!hasAliasValue(out.version)) out.version = ver;
+      if (!hasAliasValue(out.draft)) out.draft = ver;
+      if (!hasAliasValue(out.variant)) out.variant = ver;
+    }
+  }
+
+  // 5. Search query/limit aliases
+  if (toolName === "media_search") {
+    if (!hasAliasValue(out.q) && hasAliasValue(out.query)) out.q = out.query;
+    if (out.limit === undefined && out.count !== undefined) out.limit = out.count;
+  } else if (toolName === "broll_search") {
+    if (!hasAliasValue(out.query) && hasAliasValue(out.q)) out.query = out.q;
+    if (out.count === undefined && out.limit !== undefined) out.count = out.limit;
+  }
+
+  return out;
+}
+

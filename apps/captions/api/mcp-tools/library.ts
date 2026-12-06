@@ -1,13 +1,34 @@
-import type { AssetDetail, Collection, ShareCreated } from "../../contracts/library";
+import { existsSync } from "node:fs";
+import type { AssetDetail, AssetKind, Collection, ShareCreated } from "../../contracts/library";
 import { SFX_TYPES } from "../../contracts/sfx";
-import { pick, str, ToolError, when, type Args, type ToolContext, type ToolModule } from "./types";
 import { serverKind } from "../lib/env";
+import { blobs, libraryDb } from "../library/db";
+import { runMediaBuffer } from "../library/media/run";
+import { FINISHED, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
+import { readerOf } from "../library/reader";
+import { mediaFile, serveGate } from "../library/routes";
+import { FILE_DATE } from "../library/shoots";
+import { assetRef, canSee } from "../library/sources";
+import { stretchesOf } from "../library/stretches";
+import { segmentsOf } from "../library/transcribe";
+import { inReview } from "../library/trash";
+import { asTurn } from "../library/turn";
+import { pick, str, ToolError, when, type Args, type ToolContext, type ToolModule } from "./types";
 
-// The Media Library's tools for one clip: read it, change its words, file it in a folder, share it. Search, the folder
+// The Media Library's tools for reading, inspecting, looking at, updating, filing and sharing clips. Search, the folder
 // list and bringing a folder in are in api/mcp.ts (media_search, media_folders, media_import_folder).
 
-/** The most of a clip's spoken words media_get hands the AI at once (about 15 minutes of speech). */
+/** Default and max characters of a clip's spoken words media_get hands the AI per page. */
 const SAID_MAX = 12_000;
+const SAID_LIMIT_MAX = 40_000;
+const INSPECT_MAX_IDS = 100;
+const INSPECT_TRANSCRIPT_DEFAULT = 1_500;
+const INSPECT_TRANSCRIPT_MAX = 12_000;
+const LOOK_MAX_TIMESTAMPS = 12;
+const LOOK_DEFAULT_FRAMES = 6;
+const LOOK_MAX_EDGE = 768;
+const LOOK_FRAME_TIMEOUT_MS = 12_000;
+const LOOK_BUDGET_MS = 35_000;
 
 const enc = encodeURIComponent;
 /** A clip of a source a plug-in adds (an external ref, api/library/refs.ts): the library keeps no file, folder or link of it. */
@@ -17,12 +38,14 @@ const isFinals = (c: Collection) => c.kind === "manual" && c.parentId === null &
 const NOT_FINALS = "Finals is not a Media Library folder: a finished video goes there from Review or the Editor.";
 const LOCAL_ONLY = "This link opens only on this computer and its network. For other people the server needs an address on the internet (PUBLIC_ORIGIN: the name of a tunnel that points at it).";
 
-/** The account's own Media Library (the first one), the one media_search reads. */
-const home = async (ctx: ToolContext): Promise<string> => {
-  const lib = (await ctx.json<{ libraries: Array<{ id: string }> }>("/api/library")).libraries[0];
-  if (!lib) throw new ToolError("This account has no Media Library yet.");
-  return lib.id;
+/** The account's libraries in the current workspace, as GET /api/library returns them. */
+const workspaceLibraries = async (ctx: ToolContext): Promise<string[]> => {
+  const libs = (await ctx.json<{ libraries: Array<{ id: string }> }>("/api/library")).libraries.map((l) => l.id);
+  if (!libs.length) throw new ToolError("This account has no Media Library yet.");
+  return libs;
 };
+/** The account's own Media Library (the first one), the one media_search reads. */
+const home = async (ctx: ToolContext): Promise<string> => (await workspaceLibraries(ctx))[0]!;
 const foldersOf = async (ctx: ToolContext, lib: string) => (await ctx.json<{ collections: Collection[] }>(`/api/library/${enc(lib)}/collections`)).collections;
 const idOf = (v: unknown, what: string): string => {
   const id = typeof v === "string" ? v.trim() : "";
@@ -46,13 +69,166 @@ const clip = (ctx: ToolContext, lib: string, id: string, method = "GET", body?: 
 const shown = (d: Partial<AssetDetail>) => (d.description?.text ? { description: d.description.text, description_by: d.description.source === "user" ? "the user" : "AI" } : {});
 const appLink = (lib: string, id: string) => `/library?library=${enc(lib)}&asset=${enc(id)}`;
 
+/** Seconds formatted as `mm:ss` (e.g. `00:04`, `65:12`). */
+function fmtMmSs(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const mm = Math.floor(s / 60);
+  const ss = s % 60;
+  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+interface TranscriptPage {
+  text: string;
+  hasMore: boolean;
+  nextOffsetS?: number;
+}
+
+/** Formats transcript segments as timestamped `[mm:ss-mm:ss] text` lines, paginated by start offset and character budget. */
+function formatTimestampedTranscript(
+  segments: ReadonlyArray<{ start: number; end: number; text: string }>,
+  offsetS = 0,
+  limitChars = SAID_MAX,
+): TranscriptPage | null {
+  const cleaned = segments
+    .map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0, text: String(s.text ?? "").replace(/\s+/g, " ").trim() }))
+    .filter((s) => s.text.length > 0);
+  if (!cleaned.length) return null;
+  const remaining = offsetS > 0 ? cleaned.filter((s) => s.start >= offsetS) : cleaned;
+  if (!remaining.length) return { text: "", hasMore: false };
+  const lines: string[] = [];
+  let used = 0;
+  for (let i = 0; i < remaining.length; i++) {
+    const seg = remaining[i]!;
+    const line = `[${fmtMmSs(seg.start)}-${fmtMmSs(seg.end)}] ${seg.text}`;
+    const extra = lines.length ? 1 + line.length : line.length;
+    if (used + extra > limitChars) {
+      if (lines.length === 0) {
+        lines.push(line.slice(0, limitChars));
+        const next = remaining[i + 1];
+        if (next) {
+          const nextOffsetS = next.start > seg.start ? next.start : Math.max(next.start, seg.end);
+          return { text: lines.join("\n"), hasMore: true, nextOffsetS };
+        }
+        return { text: lines.join("\n"), hasMore: false };
+      }
+      return { text: lines.join("\n"), hasMore: true, nextOffsetS: seg.start };
+    }
+    lines.push(line);
+    used += extra;
+  }
+  return { text: lines.join("\n"), hasMore: false };
+}
+
+/** Computes fraction of clip duration covered by spoken transcript segments (0..1, merging overlaps). */
+function computeSpeechShare(segments: ReadonlyArray<{ start: number; end: number; text: string }>, durationS?: number): number {
+  const intervals = segments
+    .filter((s) => String(s.text ?? "").trim().length > 0 && Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
+    .map((s) => [Math.max(0, s.start), Math.max(0, s.end)] as [number, number])
+    .sort((a, b) => a[0] - b[0]);
+  if (!intervals.length) return 0;
+  let covered = 0;
+  let [curStart, curEnd] = intervals[0]!;
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i]!;
+    if (s <= curEnd) curEnd = Math.max(curEnd, e);
+    else {
+      covered += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  covered += curEnd - curStart;
+  if (!durationS || durationS <= 0) return covered > 0 ? 1 : 0;
+  return Math.round(Math.min(1, Math.max(0, covered / durationS)) * 1000) / 1000;
+}
+
+/** Resolves a version_id to its asset_id within a specific library (excluding left-hidden clips). */
+function resolveVersionToAsset(libraryId: string, versionId: string): string | null {
+  const row = libraryDb()
+    .prepare("SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.left_hidden_at IS NULL")
+    .get(versionId, libraryId) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+/** Extracts a single JPEG frame bounded to LOOK_MAX_EDGE on its long edge, respecting timeout and library turn. */
+function extractJpegFrame(filePath: string, opts: { atS?: number; still?: boolean; turn?: number; timeoutMs: number }): Promise<Buffer> {
+  const filters: string[] = [];
+  if (opts.turn === 90) filters.push("transpose=1");
+  else if (opts.turn === 180) filters.push("transpose=1,transpose=1");
+  else if (opts.turn === 270) filters.push("transpose=2");
+  filters.push(`scale=w='min(${LOOK_MAX_EDGE},iw)':h='min(${LOOK_MAX_EDGE},ih)':force_original_aspect_ratio=decrease`);
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-nostdin",
+    ...(!opts.still && opts.atS !== undefined && opts.atS > 0 ? ["-ss", opts.atS.toFixed(3)] : []),
+    "-i",
+    filePath,
+    "-frames:v",
+    "1",
+    "-vf",
+    filters.join(","),
+    "-q:v",
+    "4",
+    "-f",
+    "image2",
+    "-c:v",
+    "mjpeg",
+    "pipe:1",
+  ];
+  return runMediaBuffer(args, { soon: true, timeoutMs: opts.timeoutMs }).then((buf) => {
+    if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+      throw new Error("Frame extraction failed (invalid JPEG output)");
+    }
+    return buf;
+  });
+}
+
 export const libraryTools: ToolModule = {
   defs: [
     {
       name: "media_get",
       description:
-        "One Media Library clip by its id (media_search gives it): title, kind, length, when it was shot, roll (a or b, as the app sorted it) or finished, tags, its description in full, what is said in it (the first 12,000 characters), its folders and its link in the app. A clip from a plug-in's source comes with what that source has.",
-      inputSchema: { type: "object", properties: { id: str }, required: ["id"] },
+        "One Media Library clip by its id, asset_id, or version_id (media_search and media_import_folder give them): title, kind, length, technical probe metadata, when it was shot, roll (a or b, as the app sorted it) or finished, tags, its description in full, timestamped transcript segments ([mm:ss-mm:ss] text, paginated via transcript_offset_s / transcript_limit_chars up to 40,000 chars), its folders and its link in the app. A clip from a plug-in's source comes with what that source has.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: str,
+          asset_id: str,
+          version_id: str,
+          transcript_offset_s: { type: "number", description: "Start reading transcript segments at or after this second (default 0)." },
+          transcript_limit_chars: { type: "integer", description: "Max transcript characters to return (default 12000, max 40000)." },
+        },
+      },
+    },
+    {
+      name: "media_inspect",
+      description:
+        "Batch-inspect 1 to 100 Media Library clips by version_ids in one call: per-clip technical probe metadata, speechShare (0..1), description, tags, optional shots (stretches with flaws and descriptions), timestamped transcript preview, and an aggregate shootSummary (clipCount, totalDurationS, orientations, mixedOrientation, hasSpeech, speechClipCount, silentClipCount, stillCount, audioOnlyCount, dominantResolution).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          version_ids: { type: "array", items: str, minItems: 1, maxItems: INSPECT_MAX_IDS, description: "1 to 100 clip version_ids to inspect." },
+          include_transcripts: { type: "boolean", description: "Include timestamped transcript preview per clip (default true)." },
+          transcript_chars_per_clip: { type: "integer", description: "Max transcript preview characters per clip (default 1500, max 12000)." },
+          include_shots: { type: "boolean", description: "Include shot stretches, flaws, and descriptions from stretches table (default false)." },
+        },
+        required: ["version_ids"],
+      },
+    },
+    {
+      name: "media_look",
+      description:
+        "Visually inspect a raw Media Library video or image by version_id: returns JPEG frames directly (bounded to 768px long edge) so you can see framing, lighting, and subjects before editing. For videos, pass up to 12 timestamps in times_s (seconds) or omit to evenly sample up to 6 frames across the clip. For images, returns the still image directly.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          version_id: str,
+          times_s: { type: "array", items: { type: "number" }, maxItems: LOOK_MAX_TIMESTAMPS, description: "Optional up to 12 timestamps in seconds (videos only)." },
+        },
+        required: ["version_id"],
+      },
     },
     {
       name: "media_update",
@@ -92,21 +268,353 @@ export const libraryTools: ToolModule = {
       return ctx.json<Args>("/api/sfx/find", "POST", pick(a, ["type", "words", "count"]));
     },
     media_get: async (a, ctx) => {
-      const id = idOf(a.id, "the clip's id");
+      const rawId = typeof a.id === "string" ? a.id.trim() : "";
+      const explicitAsset = typeof a.asset_id === "string" ? a.asset_id.trim() : "";
+      const explicitVersion = typeof a.version_id === "string" ? a.version_id.trim() : "";
+      const given = rawId || explicitAsset || explicitVersion;
+      if (!given) throw new ToolError("Give the clip's id (media_search lists them).");
+      const offsetS = a.transcript_offset_s == null ? 0 : Number(a.transcript_offset_s);
+      if (!Number.isFinite(offsetS) || offsetS < 0) throw new ToolError("transcript_offset_s must be a non-negative number.");
+      const rawLimit = a.transcript_limit_chars == null ? SAID_MAX : Number(a.transcript_limit_chars);
+      if (!Number.isFinite(rawLimit) || rawLimit < 1) throw new ToolError("transcript_limit_chars must be a positive integer.");
+      const limitChars = Math.min(SAID_LIMIT_MAX, Math.floor(rawLimit));
+
       const lib = await home(ctx);
-      const d = await clip(ctx, lib, id);
-      const all = (d.transcript?.segments ?? []).map((s) => s.text).join(" ").replace(/\s+/g, " ").trim();
+      let assetId = given;
+      let d: Partial<AssetDetail> & Args;
+      if (explicitVersion && !rawId && !explicitAsset) {
+        const resolved = resolveVersionToAsset(lib, explicitVersion);
+        if (!resolved) throw new ToolError("Not found, or not this account's.");
+        assetId = resolved;
+        d = await clip(ctx, lib, assetId);
+      } else {
+        try {
+          d = await clip(ctx, lib, assetId);
+        } catch (e: unknown) {
+          if (!fromSource(assetId) && e instanceof ToolError && e.message.startsWith("Not found")) {
+            const resolved = resolveVersionToAsset(lib, assetId);
+            if (resolved) {
+              assetId = resolved;
+              d = await clip(ctx, lib, assetId);
+            } else {
+              throw e;
+            }
+          } else {
+            throw e;
+          }
+        }
+      }
+
+      const resolvedAssetId = typeof d.id === "string" && d.id ? d.id : assetId;
+      const probe = d.versionId && !fromSource(resolvedAssetId) ? probeMetaForVersions(libraryDb(), [d.versionId], lib).get(d.versionId) : undefined;
+      const page = formatTimestampedTranscript(d.transcript?.segments ?? [], offsetS, limitChars);
       const hearing = (d.jobs ?? []).find((j) => j.kind === "transcribe" && j.state !== "done");
       // a source's clip opens where its plug-in says (link in its answer), not on the library's page
-      const link = fromSource(id) ? (typeof d.link === "string" ? d.link : undefined) : appLink(lib, id);
+      const link = fromSource(resolvedAssetId) ? (typeof d.link === "string" ? d.link : undefined) : appLink(lib, resolvedAssetId);
       return {
         ...pick(d, ["id", "versionId", "title", "kind", "state", "durationS", "roll", "finished", "tags"]),
+        ...(probe ? { probe } : {}),
         ...(d.capturedAt ? { captured: when(d.capturedAt) } : {}),
         ...shown(d),
-        ...(all ? { transcript: all.length > SAID_MAX ? `${all.slice(0, SAID_MAX)} … (cut: ${all.length.toLocaleString("en-US")} characters in all; the page has the rest)` : all } : {}),
-        ...(!all && hearing ? { note: `No transcript yet: its transcript is ${hearing.state === "needs_key" ? "waiting" : hearing.state}${hearing.error ? ` (${hearing.error})` : ""}.` } : {}),
+        ...(page
+          ? {
+              transcript: page.text,
+              has_more: page.hasMore,
+              ...(page.hasMore && page.nextOffsetS !== undefined ? { next_offset_s: page.nextOffsetS } : {}),
+            }
+          : {}),
+        ...(!page && hearing ? { note: `No transcript yet: its transcript is ${hearing.state === "needs_key" ? "waiting" : hearing.state}${hearing.error ? ` (${hearing.error})` : ""}.` } : {}),
         ...(d.collections?.length ? { folders: d.collections.map((c) => ({ id: c.id, name: c.name })) } : {}),
         ...(link ? { link } : {}),
+      };
+    },
+    media_inspect: async (a, ctx) => {
+      if (!Array.isArray(a.version_ids)) throw new ToolError("Give version_ids: 1 to 100 clip version ids (from media_search or media_import_folder).");
+      const versionIds = [...new Set(a.version_ids.map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean))];
+      if (!versionIds.length) throw new ToolError("Give version_ids: 1 to 100 clip version ids (from media_search or media_import_folder).");
+      if (versionIds.length > INSPECT_MAX_IDS) throw new ToolError(`Give at most ${INSPECT_MAX_IDS} version_ids per media_inspect call.`);
+      const includeTranscripts = a.include_transcripts !== false;
+      const rawChars = a.transcript_chars_per_clip == null ? INSPECT_TRANSCRIPT_DEFAULT : Number(a.transcript_chars_per_clip);
+      if (!Number.isFinite(rawChars) || rawChars < 1) throw new ToolError("transcript_chars_per_clip must be a positive integer.");
+      const transcriptChars = Math.min(INSPECT_TRANSCRIPT_MAX, Math.floor(rawChars));
+      const includeShots = a.include_shots === true;
+
+      const allowedLibs = new Set(await workspaceLibraries(ctx));
+      const db = libraryDb();
+      const rows = db
+        .prepare(
+          `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind,
+                  CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll,
+                  v.state, v.probe, v.bytes, ${FILE_DATE} AS filmed_at,
+                  (SELECT text FROM descriptions dd WHERE dd.version_id = v.id ORDER BY dd.source = 'user' DESC LIMIT 1) AS description,
+                  (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags
+           FROM asset_versions v
+           JOIN assets a ON a.id = v.asset_id
+           WHERE v.id IN (SELECT value FROM json_each(?))
+             AND a.trashed_at IS NULL
+             AND a.left_hidden_at IS NULL`,
+        )
+        .all(JSON.stringify(versionIds)) as Array<{
+        version_id: string;
+        asset_id: string;
+        library_id: string;
+        title: string;
+        kind: AssetKind;
+        roll: "a" | "b" | null;
+        state: string;
+        probe: string | null;
+        bytes: number | null;
+        filmed_at: number | null;
+        description: string | null;
+        tags: string | null;
+      }>;
+
+      const byVersion = new Map(rows.map((r) => [r.version_id, r]));
+      const viewers = new Map<string, Awaited<ReturnType<typeof readerOf>>>();
+      const visible: typeof rows = [];
+      const missing: string[] = [];
+      for (const vid of versionIds) {
+        const r = byVersion.get(vid);
+        if (!r || !allowedLibs.has(r.library_id)) {
+          missing.push(vid);
+          continue;
+        }
+        if (!viewers.has(r.library_id)) viewers.set(r.library_id, await readerOf(ctx.user.username, r.library_id));
+        const viewer = viewers.get(r.library_id);
+        if (!viewer || !(await canSee(viewer, assetRef(r.library_id, r.asset_id, r.version_id)))) {
+          missing.push(vid);
+          continue;
+        }
+        visible.push(r);
+      }
+
+      const clips: Array<Args & { kind: AssetKind; probe?: ProbeMeta; speechShare: number }> = [];
+      for (const r of visible) {
+        const probe = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes });
+        const segs = segmentsOf(db, r.version_id);
+        const speechShare = computeSpeechShare(segs, probe?.durationS);
+        const transcriptPage = includeTranscripts ? formatTimestampedTranscript(segs, 0, transcriptChars) : null;
+        const shots = includeShots
+          ? stretchesOf(db, r.version_id).map((s) => ({
+              seg: s.seg,
+              startS: s.a,
+              endS: s.b,
+              clean: s.flaws.length === 0,
+              ...(s.flaws.length ? { flaws: s.flaws } : {}),
+              ...(s.text ? { description: s.text } : {}),
+              ...(s.quality !== null ? { quality: s.quality } : {}),
+              ...(s.camera ? { camera: s.camera } : {}),
+            }))
+          : undefined;
+        const roll = r.roll && !inReview(r.asset_id) ? r.roll : undefined;
+        const captured = r.filmed_at ? when(r.filmed_at) : undefined;
+        const tags = r.tags ? r.tags.split("\x1f").filter(Boolean) : [];
+        clips.push({
+          versionId: r.version_id,
+          assetId: r.asset_id,
+          title: r.title,
+          kind: r.kind,
+          ...(roll ? { roll } : {}),
+          state: r.state,
+          ...(captured ? { captured } : {}),
+          ...(probe ? { probe } : {}),
+          speechShare,
+          ...(r.description ? { description: r.description } : {}),
+          tags,
+          ...(includeShots ? { shots: shots ?? [] } : {}),
+          ...(transcriptPage ? { transcript: transcriptPage.text, ...(transcriptPage.hasMore ? { transcript_has_more: true } : {}) } : {}),
+        });
+      }
+
+      const orientations = { portrait: 0, landscape: 0, square: 0 };
+      const resCounts = new Map<string, { count: number; durationS: number }>();
+      let totalDurationS = 0;
+      let speechClipCount = 0;
+      let silentClipCount = 0;
+      let stillCount = 0;
+      let audioOnlyCount = 0;
+      for (const c of clips) {
+        const dur = c.probe?.durationS ?? 0;
+        totalDurationS += dur;
+        if (c.probe?.orientation) orientations[c.probe.orientation]++;
+        if (c.probe?.width && c.probe?.height) {
+          const res = `${c.probe.width}x${c.probe.height}`;
+          const prev = resCounts.get(res) ?? { count: 0, durationS: 0 };
+          resCounts.set(res, { count: prev.count + 1, durationS: prev.durationS + dur });
+        }
+        if (c.kind === "image") {
+          stillCount++;
+        } else {
+          if (c.kind === "audio" || (c.probe?.hasAudio === true && c.probe?.hasVideo === false)) audioOnlyCount++;
+          if (c.speechShare > 0) speechClipCount++;
+          else if (c.kind === "video" || c.kind === "audio") silentClipCount++;
+        }
+      }
+      const nonZeroOrientations = [orientations.portrait, orientations.landscape, orientations.square].filter((n) => n > 0).length;
+      const dominantResolution = [...resCounts.entries()].sort((a, b) => b[1].count - a[1].count || b[1].durationS - a[1].durationS)[0]?.[0] ?? null;
+
+      return {
+        clips,
+        ...(missing.length ? { missing } : {}),
+        shootSummary: {
+          clipCount: clips.length,
+          totalDurationS: Math.round(totalDurationS * 100) / 100,
+          orientations,
+          mixedOrientation: nonZeroOrientations >= 2,
+          hasSpeech: speechClipCount > 0,
+          speechClipCount,
+          silentClipCount,
+          stillCount,
+          audioOnlyCount,
+          dominantResolution,
+        },
+      };
+    },
+    media_look: async (a, ctx) => {
+      const requestedId = idOf(a.version_id, "version_id");
+      let requestedTimes: number[] | undefined;
+      if (a.times_s !== undefined && a.times_s !== null) {
+        if (!Array.isArray(a.times_s)) throw new ToolError("times_s must be a list of non-negative timestamps in seconds (at most 12).");
+        if (a.times_s.length > LOOK_MAX_TIMESTAMPS) throw new ToolError(`Give at most ${LOOK_MAX_TIMESTAMPS} timestamps in times_s.`);
+        requestedTimes = a.times_s.map((t) => Number(t));
+        if (requestedTimes.some((t) => !Number.isFinite(t) || t < 0)) {
+          throw new ToolError("times_s must be a list of non-negative timestamps in seconds (at most 12).");
+        }
+      }
+
+      const allowedLibs = new Set(await workspaceLibraries(ctx));
+      const db = libraryDb();
+      type LookRow = {
+        version_id: string;
+        asset_id: string;
+        library_id: string;
+        title: string;
+        kind: AssetKind;
+        probe: string | null;
+        bytes: number | null;
+        source_path: string | null;
+      };
+      const row = (db
+        .prepare(
+          `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind, v.probe, v.bytes, v.source_path
+           FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+           WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+        )
+        .get(requestedId) ??
+        db
+          .prepare(
+            `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind, v.probe, v.bytes, v.source_path
+             FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+             WHERE a.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+          )
+          .get(requestedId)) as LookRow | undefined;
+
+      if (!row || !allowedLibs.has(row.library_id)) throw new ToolError("Not found, or not this account's.");
+      const viewer = await readerOf(ctx.user.username, row.library_id);
+      if (!viewer || !(await canSee(viewer, assetRef(row.library_id, row.asset_id, row.version_id)))) {
+        throw new ToolError("Not found, or not this account's.");
+      }
+      if (row.kind !== "video" && row.kind !== "image") {
+        throw new ToolError("media_look only works on video and image clips.");
+      }
+
+      const probe = parseProbeMeta(row.probe, { kind: row.kind, fileSizeBytes: row.bytes });
+      let turn = 0;
+      if (row.probe) {
+        try {
+          turn = asTurn((JSON.parse(row.probe) as { turn?: unknown }).turn);
+        } catch {
+          turn = 0;
+        }
+      }
+
+      const play = mediaFile(row.version_id, "play");
+      const gate = play ? await serveGate(row.version_id, "play", play) : null;
+      let mediaPath: string | null = null;
+      let thumbFallback = false;
+      if (play?.key && gate?.ok) {
+        const p = await blobs.localCopy(play.key).catch(() => null);
+        if (p && existsSync(p)) mediaPath = p;
+      }
+      if (!mediaPath && serverKind() === "mac" && gate?.ok !== false && row.source_path && existsSync(row.source_path)) {
+        mediaPath = row.source_path;
+      }
+      if (!mediaPath) {
+        const thumb = mediaFile(row.version_id, "thumb");
+        if (thumb?.key) {
+          const p = await blobs.localCopy(thumb.key).catch(() => null);
+          if (p && existsSync(p)) {
+            mediaPath = p;
+            thumbFallback = true;
+          }
+        }
+      }
+      if (!mediaPath) {
+        if (gate && !gate.ok) {
+          throw new ToolError(String((gate.body as { error?: string } | undefined)?.error ?? "This clip's media cannot be served here."));
+        }
+        if (play?.onMac) {
+          throw new ToolError(`This clip's file is on ${play.onMac} and has no proxy or thumbnail on this server.`);
+        }
+        throw new ToolError("This clip's media file is not ready on this server.");
+      }
+
+      const isStill = row.kind === "image" || thumbFallback;
+      const durationS = probe?.durationS ?? 0;
+      const times: number[] = isStill
+        ? [0]
+        : requestedTimes && requestedTimes.length > 0
+          ? requestedTimes.map((t) => (durationS > 0 ? Math.min(t, Math.max(0, durationS - 0.05)) : t))
+          : durationS > 0
+            ? (() => {
+                const count = Math.min(LOOK_DEFAULT_FRAMES, Math.max(1, Math.ceil(durationS)));
+                return Array.from({ length: count }, (_, i) => Number((((i + 0.5) / count) * durationS).toFixed(2)));
+              })()
+            : [0];
+
+      const deadline = Date.now() + LOOK_BUDGET_MS;
+      const images: Array<{ text: string; jpeg: string; mimeType: string }> = [];
+      const frames: Array<{ atS?: number; label: string }> = [];
+      const notes: string[] = [];
+      if (thumbFallback) notes.push("Showing thumbnail preview because the full media file is not available on this server.");
+
+      let failed = 0;
+      for (const t of times) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 500) {
+          notes.push("Stopped early after hitting the frame extraction time budget.");
+          break;
+        }
+        try {
+          // Thumbnails are already stored upright; raw/proxy media may need library turn applied.
+          const buf = await extractJpegFrame(mediaPath, {
+            atS: isStill ? undefined : t,
+            still: isStill,
+            turn: thumbFallback ? 0 : turn,
+            timeoutMs: Math.min(LOOK_FRAME_TIMEOUT_MS, remainingMs),
+          });
+          const label = isStill ? (thumbFallback ? `${row.title} (thumbnail)` : `${row.title} (still image)`) : `${row.title} at ${fmtMmSs(t)} (${t.toFixed(2)}s)`;
+          frames.push({ ...(isStill ? {} : { atS: t }), label });
+          images.push({ text: label, jpeg: buf.toString("base64"), mimeType: "image/jpeg" });
+        } catch {
+          failed++;
+        }
+      }
+
+      if (!images.length) {
+        throw new ToolError("Could not extract any frames from this clip.");
+      }
+      if (failed > 0) notes.push(`${failed} of ${times.length} requested frame${times.length === 1 ? "" : "s"} could not be extracted.`);
+
+      return {
+        versionId: row.version_id,
+        assetId: row.asset_id,
+        title: row.title,
+        kind: row.kind,
+        ...(probe ? { probe } : {}),
+        frames,
+        ...(notes.length ? { note: notes.join(" ") } : {}),
+        _images: images,
       };
     },
     media_update: async (a, ctx) => {
@@ -210,9 +718,12 @@ export const libraryTools: ToolModule = {
   },
   steps: {
     media_get: "Reading the clip",
+    media_inspect: "Inspecting the footage",
+    media_look: "Looking at the footage",
     media_update: "Updating the clip",
     media_add_to_folder: "Filing clips in a folder",
     media_smart_folder: "Setting what goes in a folder",
     media_share: "Making a share link",
   },
 };
+

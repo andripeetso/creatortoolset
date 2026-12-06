@@ -3,7 +3,7 @@ import { carouselTypePrompt } from "../../../src/lib/carousel-visualize";
 import { FORMAT_RULE, INSTRUCTIONS_RULE, KEEP_PRIVATE, WEIGHTS_RULE, renderAccountContext, renderAccountIndex, renderInstructions, renderLoadedKnowledge, renderProjectStable } from "./prompt";
 import { attachedDir, sourceFile } from "./folder";
 import { type EditPair, renderPairs } from "./edit-log";
-import { PLAIN_VOICE } from "./plain-voice";
+import { neutralVoiceGuidance } from "./plain-voice";
 import type { AccountContext } from "../instagram/types";
 import { effectiveSavedFor } from "../instagram/research";
 import { askedOnlyForCaption } from "./chat-plans";
@@ -507,7 +507,17 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
         .join("\n")}\n---`,
     );
   }
-  if (input.plainVoice && !resumed) blocks.push(PLAIN_VOICE);
+  if (input.plainVoice && !resumed) {
+    blocks.push(
+      neutralVoiceGuidance({
+        workspaceName: input.project?.name,
+        voice: input.project?.voice,
+        audience: input.project?.audience,
+        languages: input.project?.languages,
+        kind: input.doc.kind,
+      }),
+    );
+  }
   // the author's own setting for this message: how much of the piece it may change
   if (input.scope === "slight") blocks.push("Slight changes (the author's setting for this message): change only what this message points at, as little as it takes. Every other block, the caption and the hooks stay exactly as they are.");
   if (input.scope === "rewrite") blocks.push("Rewrite (the author's setting for this message): the whole piece is open, its opening and its order included.");

@@ -103,6 +103,23 @@ export function applyRole(user: UserRecord, role: Role): UserRecord {
   return user;
 }
 
+/** Fine-grained per-workspace RBAC roles (stored on workspace membership, never mutating global users.json). */
+export type WorkspaceRbacRole = "owner" | "admin" | "editor" | "reviewer" | "viewer";
+export const WORKSPACE_RBAC_ROLES: readonly WorkspaceRbacRole[] = ["owner", "admin", "editor", "reviewer", "viewer"];
+export const isWorkspaceRbacRole = (r: unknown): r is WorkspaceRbacRole =>
+  typeof r === "string" && (WORKSPACE_RBAC_ROLES as readonly string[]).includes(r);
+
+/** Per-workspace role and tool permissions for an account inside one workspace. */
+export interface WorkspacePermissions {
+  role: WorkspaceRbacRole;
+  off?: (Tool | PluginGateId)[];
+  read?: Tool[];
+}
+
+/** Whether a workspace RBAC role may mutate content for `tool` (reviewers may comment/approve in review; viewers are read-only). */
+export const canWorkspaceRoleWrite = (role: WorkspaceRbacRole, tool?: Tool): boolean =>
+  role === "owner" || role === "admin" || role === "editor" || (role === "reviewer" && tool === "review");
+
 /** What request handlers see — never includes credentials. */
 export interface SessionUser {
   username: string;
@@ -113,28 +130,37 @@ export interface SessionUser {
   off: (Tool | PluginGateId)[];
   /** apps it may open but not change (UserRecord.read) */
   read?: Tool[];
-  /** a sign-in in a plain browser (viewOnlyIn): it reads and changes nothing, an admin's too */
+  /** explicit view-only session (e.g. admin view-as); plain web browsers are NOT forced view-only */
   viewOnly?: true;
 }
 
 /**
  * A plain browser, by what it says of itself: each one names Safari or Firefox (Chrome and Edge say "Safari/" too),
  * and the system web view the Mac app's window and the iPhone app's pages are drawn in names neither.
- * shortcut: told by the User-Agent, upgrade to a mark the apps send once a release of each carries one
  */
 export const plainBrowser = (userAgent: string | undefined): boolean => /(?:Safari|Firefox)\//.test(userAgent ?? "");
 
-/** The browser is for viewing (AGENTS.md): on a server that asks for a sign-in, an account in a plain browser is view-only. */
-export const viewOnlyIn = <U extends SessionUser | null>(user: U, userAgent: string | undefined): U =>
-  user && env.appSecret && plainBrowser(userAgent) ? { ...user, viewOnly: true as const } : user;
+/** An app or a plug-in gate is on unless switched off on the account (non-admin) or workspace membership. */
+export const mayUse = (user: SessionUser, tool: Tool | PluginGateId, ws?: WorkspacePermissions | null): boolean => {
+  if (user.role !== "admin" && user.off.includes(tool)) return false;
+  if (ws?.off?.includes(tool)) return false;
+  return true;
+};
 
-/** An app or a plug-in gate is on unless the account's `off` list has it; admins are never refused. */
-export const mayUse = (user: SessionUser, tool: Tool | PluginGateId): boolean =>
-  user.role === "admin" || !user.off.includes(tool);
-
-/** The app is on and not set to Read for this account: it may change things there. Admins always may. */
-export const mayChange = (user: Pick<SessionUser, "role" | "off" | "read" | "viewOnly">, tool: Tool): boolean =>
-  !user.viewOnly && (user.role === "admin" || (!user.off.includes(tool) && !user.read?.includes(tool)));
+/** The app is on and writable for this account (and workspace role/permissions when supplied). Explicit `viewOnly` (view-as) stays read-only. */
+export const mayChange = (
+  user: Pick<SessionUser, "role" | "off" | "read" | "viewOnly">,
+  tool: Tool,
+  ws?: WorkspacePermissions | null,
+): boolean => {
+  if (user.viewOnly) return false;
+  if (user.role !== "admin" && (user.off.includes(tool) || user.read?.includes(tool))) return false;
+  if (ws) {
+    if (!canWorkspaceRoleWrite(ws.role, tool)) return false;
+    if (ws.off?.includes(tool) || ws.read?.includes(tool)) return false;
+  }
+  return true;
+};
 
 /** A thing an account owns (a project, clip, document, export, post): its owner sees it, and so does an admin. */
 export const canSee = (thing: { owner?: string }, user: Pick<SessionUser, "username" | "role">): boolean =>

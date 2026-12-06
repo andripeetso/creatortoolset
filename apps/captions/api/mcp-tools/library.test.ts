@@ -81,9 +81,9 @@ await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "cl
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
 /** One tool call through POST /api/mcp, against the app's real routes. */
 const tool = async (authorization: string, name: string, args: Record<string, unknown> = {}) => {
-  const r = ((await (await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { authorization }) })).json()) as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+  const r = ((await (await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, { authorization }) })).json()) as { result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean } }).result;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return { error: !!r.isError, text: r.content[0]!.text, get value(): any { return JSON.parse(r.content[0]!.text); } };
+  return { error: !!r.isError, text: r.content[0]!.text ?? "", content: r.content, get value(): any { return JSON.parse(r.content[0]!.text!); } };
 };
 const get = async <T>(url: string, authorization = key) => (await (await app.request(url, { headers: { authorization } })).json()) as T;
 const cookieOf = async (username: string) => (await app.request("/api/auth/login", { method: "POST", ...json({ username, password: "password1" }) })).headers.get("set-cookie")!.split(";")[0]!;
@@ -129,7 +129,19 @@ describe("the media tools follow the install's library", () => {
       ["Beach cartwheel from the archive", "Tiny archive"],
       ["Beach photo from the archive", "Tiny archive"],
     ]);
+    expect(out.files[0].probe).toEqual({
+      width: 1920,
+      height: 1080,
+      orientation: "landscape",
+      durationS: 42,
+      hasVideo: true,
+      hasAudio: true,
+      vcodec: "h264",
+      acodec: "aac",
+      fileSizeBytes: 1,
+    });
     expect(out.files[2]).toMatchObject({ id: expect.stringMatching(/^ext_/), kind: "video", state: "ready", durationS: 12 });
+    expect(out.files[2].probe).toBeUndefined();
     expect(out.note).toBeUndefined();
     // the source is asked through the library's own route, as the caller: the AI key and no cookie
     expect(tiny.seen).toEqual([{ user: "ana", q: "beach", authorization: key, cookie: null }]);
@@ -217,10 +229,10 @@ describe("the media tools follow the install's library", () => {
 });
 
 describe("media_get", () => {
-  it("reads one clip in full: its roll, its whole description, what is said in it, its folders and its link", async () => {
+  it("reads one clip in full: probe metadata, roll, whole description, timestamped transcript, folders and link", async () => {
     await tool(key, "media_add_to_folder", { name: "Talks", clips: ["clip-talk"] });
     const talks = (await folders()).find((f) => f.name === "Talks")!;
-    expect((await tool(key, "media_get", { id: "clip-talk" })).value).toEqual({
+    const expected = {
       id: "clip-talk",
       versionId: "clip-talk-v1",
       title: "Beach talk to the camera",
@@ -229,28 +241,57 @@ describe("media_get", () => {
       durationS: 42,
       roll: "a",
       tags: ["beach", "talk"],
+      probe: {
+        width: 1920,
+        height: 1080,
+        orientation: "landscape",
+        durationS: 42,
+        hasVideo: true,
+        hasAudio: true,
+        vcodec: "h264",
+        acodec: "aac",
+        fileSizeBytes: 1,
+      },
       captured: "2026-11-09 15:30",
       description: LONG,
       description_by: "AI",
-      transcript: "Today we practise the forward roll. Tuck the chin before the mat.",
+      transcript: "[00:00-00:04] Today we practise the forward roll.\n[00:04-00:08] Tuck the chin before the mat.",
+      has_more: false,
       folders: [{ id: talks.id, name: "Talks" }],
       link: `/library?library=${LIB}&asset=clip-talk`,
-    });
+    };
+    expect((await tool(key, "media_get", { id: "clip-talk" })).value).toEqual(expected);
+    // accepts explicit asset_id, explicit version_id, or a version_id passed as id
+    expect((await tool(key, "media_get", { asset_id: "clip-talk" })).value).toEqual(expected);
+    expect((await tool(key, "media_get", { version_id: "clip-talk-v1" })).value).toEqual(expected);
+    expect((await tool(key, "media_get", { id: "clip-talk-v1" })).value).toEqual(expected);
     expect(LONG.length).toBeGreaterThan(300); // media_search cuts a description there; this one is whole
   });
 
-  it("finished work says finished and has no roll; a long recording is cut and says so", async () => {
+  it("finished work says finished and has no roll; a long recording paginates timestamped transcripts with has_more and next_offset_s", async () => {
     const done = (await tool(key, "media_get", { id: "clip-done" })).value;
     expect(done).toMatchObject({ id: "clip-done", finished: true });
     expect(done.roll).toBeUndefined();
     expect(done.transcript).toBeUndefined();
-    const long = (await tool(key, "media_get", { id: "clip-long" })).value.transcript as string;
-    expect(long.length).toBeLessThan(12_200);
-    expect(long).toContain("(cut: 20,999 characters in all; the page has the rest)");
+
+    const first = (await tool(key, "media_get", { id: "clip-long" })).value;
+    expect(first.transcript.length).toBeLessThanOrEqual(12_000);
+    expect(first.transcript.startsWith("[00:00-00:04] we tumble and we tumble again")).toBe(true);
+    expect(first.has_more).toBe(true);
+    expect(typeof first.next_offset_s).toBe("number");
+    expect(first.next_offset_s).toBeGreaterThan(0);
+
+    // paginate forward using next_offset_s and a larger limit (up to 40_000) to finish the recording cleanly
+    const second = (await tool(key, "media_get", { version_id: "clip-long-v1", transcript_offset_s: first.next_offset_s, transcript_limit_chars: 40_000 })).value;
+    expect(second.has_more).toBe(false);
+    expect(second.next_offset_s).toBeUndefined();
+    expect(second.transcript).not.toContain("[00:00-00:04]");
+    expect(second.transcript).toContain("[46:36-46:40]");
   });
 
-  it("someone else's clip is not found, and a missing id is asked for", async () => {
+  it("someone else's clip (by asset_id or version_id) is not found, and a missing id is asked for", async () => {
     expect(await tool(key, "media_get", { id: "clip-nico" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
+    expect(await tool(key, "media_get", { version_id: "clip-nico-v1" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
     expect(await tool(key, "media_get")).toMatchObject({ error: true, text: "Give the clip's id (media_search lists them)." });
   });
 
@@ -451,3 +492,149 @@ describe("media_share", () => {
     }
   });
 });
+
+describe("media_inspect", () => {
+  it("batch-inspects mixed orientations, speechShare, shots, transcripts, and shootSummary while enforcing workspace access", async () => {
+    const db = libraryDb();
+    const at = Date.parse("2026-11-11T12:00:00Z");
+    const addExtra = (id: string, kind: string, title: string, probe: object, opts: { roll?: "a" | "b"; bytes?: number } = {}) => {
+      db.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, roll) VALUES (?, ?, ?, ?, ?, 'ana', ?, ?)").run(
+        id,
+        LIB,
+        kind,
+        title,
+        `${id}-v1`,
+        at,
+        opts.roll ?? null,
+      );
+      db.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, probe, state, created_by, created_at) VALUES (?, ?, 1, 'k', ?, ?, 'video/mp4', ?, 'ready', 'ana', ?)").run(
+        `${id}-v1`,
+        id,
+        opts.bytes ?? 1000,
+        `h-${id}`,
+        JSON.stringify(probe),
+        at,
+      );
+    };
+    addExtra("clip-portrait", "video", "Phone vertical", { width: 1920, height: 1080, rotation: 90, duration: 10, fps: 30, vcodec: "hevc", hasAudio: false, colorTransfer: "arib-std-b67" }, { roll: "b", bytes: 5000 });
+    addExtra("clip-photo", "image", "Mat photo", { width: 1200, height: 1200 }, { bytes: 2000 });
+    addExtra("clip-audio", "audio", "Voiceover", { duration: 20, acodec: "aac", hasAudio: true, audioChannels: 1 }, { bytes: 3000 });
+    // Seed a stretch (shot) on clip-portrait-v1
+    db.prepare(
+      "INSERT INTO stretches (version_id, seg, a, b, motion, tags, text, quality, flaws, camera, source, created_at) VALUES ('clip-portrait-v1', 0, 0, 4.5, 0.2, '[]', 'Wide shot of the mat', 0.9, '[]', 'static', 'ai', 100), ('clip-portrait-v1', 1, 4.5, 10, 0.8, '[]', 'Shaky pan', 0.3, '[\"shaky\"]', 'pan-left', 'ai', 100)",
+    ).run();
+
+    const out = (
+      await tool(key, "media_inspect", {
+        version_ids: ["clip-talk-v1", "clip-portrait-v1", "clip-photo-v1", "clip-audio-v1", "clip-nico-v1"],
+        include_shots: true,
+        transcript_chars_per_clip: 200,
+      })
+    ).value;
+
+    // clip-nico-v1 belongs to another user's workspace and must be treated as missing
+    expect(out.missing).toEqual(["clip-nico-v1"]);
+    expect(out.clips.map((c: { versionId: string }) => c.versionId)).toEqual(["clip-talk-v1", "clip-portrait-v1", "clip-photo-v1", "clip-audio-v1"]);
+
+    const talk = out.clips[0];
+    expect(talk.speechShare).toBeCloseTo(8 / 42, 3);
+    expect(talk.transcript).toBe("[00:00-00:04] Today we practise the forward roll.\n[00:04-00:08] Tuck the chin before the mat.");
+    expect(talk.probe).toMatchObject({ width: 1920, height: 1080, orientation: "landscape", hasVideo: true, hasAudio: true });
+
+    const portrait = out.clips[1];
+    expect(portrait.probe).toMatchObject({ width: 1080, height: 1920, orientation: "portrait", isHdr: true, hasAudio: false });
+    expect(portrait.speechShare).toBe(0);
+    expect(portrait.shots).toEqual([
+      { seg: 0, startS: 0, endS: 4.5, clean: true, description: "Wide shot of the mat", quality: 0.9, camera: "static" },
+      { seg: 1, startS: 4.5, endS: 10, clean: false, flaws: ["shaky"], description: "Shaky pan", quality: 0.3, camera: "pan-left" },
+    ]);
+
+    expect(out.shootSummary).toEqual({
+      clipCount: 4,
+      totalDurationS: 72,
+      orientations: { portrait: 1, landscape: 1, square: 1 },
+      mixedOrientation: true,
+      hasSpeech: true,
+      speechClipCount: 1,
+      silentClipCount: 2,
+      stillCount: 1,
+      audioOnlyCount: 1,
+      dominantResolution: "1920x1080",
+    });
+
+    // include_transcripts: false omits transcripts; invalid counts rejected
+    const noText = (await tool(key, "media_inspect", { version_ids: ["clip-talk-v1"], include_transcripts: false })).value;
+    expect(noText.clips[0].transcript).toBeUndefined();
+    expect(noText.clips[0].shots).toBeUndefined();
+    expect((await tool(key, "media_inspect", { version_ids: [] })).error).toBe(true);
+    expect((await tool(key, "media_inspect", { version_ids: Array.from({ length: 101 }, (_, i) => `v_${i}`) })).error).toBe(true);
+  });
+});
+
+describe("media_look", () => {
+  it("extracts bounded JPEG frames for videos and still images, and enforces access and kind checks", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { blobs } = await import("../library/db");
+    const ff = ffmpegCommand();
+    const dir = mkdtempSync(path.join(tmpdir(), "media-look-"));
+    const vidFile = path.join(dir, "sample.mp4");
+    const imgFile = path.join(dir, "sample.png");
+    execFileSync(ff, ["-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=1280x720:rate=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", vidFile], { stdio: "pipe" });
+    execFileSync(ff, ["-y", "-f", "lavfi", "-i", "color=c=blue:s=1200x800", "-frames:v", "1", imgFile], { stdio: "pipe" });
+
+    const vidKey = `libraries/${LIB}/assets/clip-look-vid/v1/source.mp4`;
+    const imgKey = `libraries/${LIB}/assets/clip-look-img/v1/source.png`;
+    await blobs.put(vidKey, vidFile);
+    await blobs.put(imgKey, imgFile);
+
+    const db = libraryDb();
+    db.prepare("UPDATE libraries SET settings = json_set(COALESCE(settings, '{}'), '$.upload', 'all') WHERE id = ?").run(LIB);
+    db.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('clip-look-vid', ?, 'video', 'Test Bars', 'clip-look-vid-v1', 'ana', 100)").run(LIB);
+    db.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, probe, state, created_by, created_at) VALUES ('clip-look-vid-v1', 'clip-look-vid', 1, ?, 1000, 'h-lv', 'video/mp4', ?, 'ready', 'ana', 100)").run(
+      vidKey,
+      JSON.stringify({ width: 1280, height: 720, duration: 2, fps: 10, vcodec: "h264", hasAudio: false }),
+    );
+    db.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('clip-look-img', ?, 'image', 'Blue Frame', 'clip-look-img-v1', 'ana', 100)").run(LIB);
+    db.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, mime, probe, state, created_by, created_at) VALUES ('clip-look-img-v1', 'clip-look-img', 1, ?, 500, 'h-li', 'image/png', ?, 'ready', 'ana', 100)").run(
+      imgKey,
+      JSON.stringify({ width: 1200, height: 800 }),
+    );
+
+    // Default video sampling (2s clip -> 2 evenly spaced frames)
+    const defaultLook = await tool(key, "media_look", { version_id: "clip-look-vid-v1" });
+    expect(defaultLook.error).toBe(false);
+    expect(defaultLook.value.frames).toHaveLength(2);
+    const defaultImgs = defaultLook.content.filter((c) => c.type === "image");
+    expect(defaultImgs).toHaveLength(2);
+    for (const img of defaultImgs) {
+      expect(img.mimeType).toBe("image/jpeg");
+      const raw = Buffer.from(img.data!, "base64");
+      expect(raw[0]).toBe(0xff);
+      expect(raw[1]).toBe(0xd8);
+    }
+
+    // Explicit timestamps
+    const explicitLook = await tool(key, "media_look", { version_id: "clip-look-vid-v1", times_s: [0.25, 1.5] });
+    expect(explicitLook.error).toBe(false);
+    expect(explicitLook.value.frames.map((f: { atS: number }) => f.atS)).toEqual([0.25, 1.5]);
+    expect(explicitLook.content.filter((c) => c.type === "image")).toHaveLength(2);
+
+    // Still image returns a single JPEG frame directly
+    const imgLook = await tool(key, "media_look", { version_id: "clip-look-img-v1" });
+    expect(imgLook.error).toBe(false);
+    const stillImgs = imgLook.content.filter((c) => c.type === "image");
+    expect(stillImgs).toHaveLength(1);
+    expect(stillImgs[0]!.mimeType).toBe("image/jpeg");
+    const stillBuf = Buffer.from(stillImgs[0]!.data!, "base64");
+    expect(stillBuf[0]).toBe(0xff);
+    expect(stillBuf[1]).toBe(0xd8);
+
+    // Access isolation, audio rejection, and >12 timestamp cap
+    expect(await tool(key, "media_look", { version_id: "clip-nico-v1" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
+    expect(await tool(nicoKey, "media_look", { version_id: "clip-look-vid-v1" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
+    expect(await tool(key, "media_look", { version_id: "clip-audio-v1" })).toMatchObject({ error: true, text: "media_look only works on video and image clips." });
+    expect((await tool(key, "media_look", { version_id: "clip-look-vid-v1", times_s: Array.from({ length: 13 }, (_, i) => i * 0.1) })).error).toBe(true);
+  });
+});
+

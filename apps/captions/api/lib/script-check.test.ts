@@ -262,4 +262,13 @@ describe("scriptEdits", () => {
     expect(firsts).toEqual([0, 400]);
     expect(edits.map((e) => e.from)).toEqual([0, 400]);
   });
+
+  it("handles Latin diacritics and non-Latin scripts in soundsAlike and keeps prompt examples neutral", async () => {
+    expect(soundsAlike("cafe", "café")).toBeGreaterThan(0.8);
+    expect(soundsAlike("arimees", "Ärimees")).toBeGreaterThan(0.8);
+    expect(soundsAlike("привет", "превет")).toBeGreaterThan(0.7);
+    expect(soundsAlike("привет", "машина")).toBeLessThan(0.5);
+    const { SCRIPT_CHECK_SYSTEM } = await import("./script-check");
+    expect(SCRIPT_CHECK_SYSTEM).not.toMatch(/Montessori|Tiny Acrobatics|prawn/i);
+  });
 });

@@ -75,11 +75,11 @@ describe("which engine turns speech into text", () => {
     expect(readVoicePrefs("local").languages).toEqual([]);
   });
 
-  it("Deepgram is first asked in the person's language", () => {
+  it("Deepgram is first asked in the person's language (and language=multi for 2+ languages)", () => {
     expect(firstAsk([])).toBe("en");
     expect(firstAsk(["et"])).toBe("et");
-    expect(firstAsk(["et", "en"])).toBe("en");
-    expect(firstAsk(["et", "fi"])).toBe("detect");
+    expect(firstAsk(["et", "en"])).toBe("multi");
+    expect(firstAsk(["et", "fi"])).toBe("multi");
   });
 });
 

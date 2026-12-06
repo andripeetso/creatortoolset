@@ -5,6 +5,9 @@ import path from "node:path";
 import {
   ANIMATOR_MAX_SECONDS,
   ANIMATOR_MIN_SECONDS,
+  type AnimationEngine,
+  type AnimationLayerSummary,
+  type AnimationLinkedEdit,
   type AnimationMode,
   type AnimationStatus,
 } from "../contracts/animator";
@@ -27,6 +30,8 @@ const ANIMATOR_PREFIX = "animator:";
 export interface AnimatorMeta {
   id: string;
   owner: string;
+  /** Backing engine: `"effectcraft"` (layered `.ecproj`) or legacy `"kit"` (`kitFrame` JS card). */
+  engine?: AnimationEngine;
   projectId?: string;
   name: string;
   text: string;
@@ -42,6 +47,12 @@ export interface AnimatorMeta {
   /** Mode snapshotted when the active Mac draw was queued, so a mid-draw mode toggle cannot reject the upload. */
   drawMode?: AnimationMode;
   customScript: boolean;
+  /** Active EffectCraft composition name (when `engine === "effectcraft"`). */
+  compName?: string;
+  /** Latest inspected layer summaries from `project.ecproj`. */
+  layers?: AnimationLayerSummary[];
+  /** Optional link to an Editor draft where this animation is placed. */
+  linkedEdit?: AnimationLinkedEdit;
   status: AnimationStatus;
   error?: string;
   rev: number;
@@ -68,11 +79,19 @@ export const animatorOwnerDir = (owner: string) => path.join(env.dataDir, "anima
 export const animatorItemDir = (owner: string, id: string) => path.join(animatorOwnerDir(owner), id);
 export const animatorMetaFile = (owner: string, id: string) => path.join(animatorItemDir(owner, id), "meta.json");
 export const animatorScriptPath = (owner: string, id: string) => path.join(animatorItemDir(owner, id), "script.js");
+export const animatorEcScriptPath = (owner: string, id: string) => path.join(animatorItemDir(owner, id), "script.jsx");
+export const animatorProjectPath = (owner: string, id: string) => path.join(animatorItemDir(owner, id), "project.ecproj");
+export const animatorPreviewSheetPath = (owner: string, id: string) => path.join(animatorItemDir(owner, id), "preview.jpg");
 export const animatorExtOf = (mode: AnimationMode): "webm" | "mp4" => (mode === "overlay" ? "webm" : "mp4");
 export const animatorClipPath = (owner: string, id: string, mode: AnimationMode, draw = false) =>
   path.join(animatorItemDir(owner, id), ...(draw ? ["draw"] : []), `clip.${animatorExtOf(mode)}`);
 export const animatorStillPath = (owner: string, id: string, which: (typeof STILLS)[number], draw = false) =>
   path.join(animatorItemDir(owner, id), ...(draw ? ["draw"] : []), `${which}.png`);
+
+export function animatorEngineOf(meta: AnimatorMeta): AnimationEngine {
+  if (meta.engine === "effectcraft" || meta.engine === "kit") return meta.engine;
+  return existsSync(animatorProjectPath(meta.owner, meta.id)) ? "effectcraft" : "kit";
+}
 
 export const clampAnimatorSeconds = (n: number) =>
   Math.round(Math.max(ANIMATOR_MIN_SECONDS, Math.min(ANIMATOR_MAX_SECONDS, n)) * 10) / 10;
@@ -102,6 +121,14 @@ export function writeAnimatorMetaSync(meta: AnimatorMeta): void {
 export function readAnimatorScript(owner: string, id: string): string {
   try {
     return readFileSync(animatorScriptPath(owner, id), "utf8");
+  } catch {
+    return "";
+  }
+}
+
+export function readAnimatorEcScript(owner: string, id: string): string {
+  try {
+    return readFileSync(animatorEcScriptPath(owner, id), "utf8");
   } catch {
     return "";
   }

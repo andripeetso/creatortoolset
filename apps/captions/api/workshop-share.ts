@@ -13,6 +13,15 @@ import { env } from "./lib/env";
 import { annotateComments } from "./lib/instagram/comment-judge";
 import type { Comment } from "./lib/instagram/types";
 import type { MacUsage } from "./lib/mac-claude";
+import {
+  SHARE_PASSWORD_MAX,
+  checkShareUnlockRateLimit,
+  clearShareUnlockRateLimit,
+  hashSharePassword,
+  isShareCookieUnlocked,
+  setShareUnlockCookie,
+  verifySharePassword,
+} from "./lib/share-auth";
 import { announce } from "./lib/sync";
 import { freeBytes, shortOfReserve } from "./lib/uploads";
 import { buildAnswerPrompt, listComments, type AnswerMessage, type AnswersFile } from "./lib/workshop/answers";
@@ -27,9 +36,11 @@ import { kindOf } from "./library/routes";
 import { probe as probeMedia } from "./library/media/probe";
 import { keyFor } from "./my-keys";
 import { notifyWorkshopOwner, sendFile } from "./review";
-import { bumpUsage, findUser, type SessionUser } from "./users";
+import { bumpUsage, findUser, mayUse, type SessionUser } from "./users";
 
-/** token → the pieces it opens. Anyone with the link reads them live (no account) until it's stopped. */
+export type WorkshopShareScope = "view_only" | "deliver";
+
+/** token → the pieces it opens. Anyone with the link reads them live (no account) until it's stopped or expires. */
 export interface WorkshopShare {
   owner: string;
   sessionId: string;
@@ -38,6 +49,12 @@ export interface WorkshopShare {
   docIds: string[];
   title: string;
   createdAt: number;
+  /** Optional scrypt salt:hash password protecting this share link. */
+  passwordHash?: string;
+  /** Optional ISO timestamp or epoch ms after which the link returns 410 link_expired. */
+  expiresAt?: string | number;
+  /** Optional link permission scope ("view_only" blocks progress & delivery uploads; default "deliver"). */
+  scope?: WorkshopShareScope;
   /** The freelancer's own mark. */
   progress?: { state: ShareProgressState; by?: string; at: number };
   /** Finals the freelancer uploaded through the link: sessions/<id>/deliveries/<did>/<name>. */
@@ -54,6 +71,59 @@ export async function readShares(): Promise<Record<string, WorkshopShare>> {
   } catch {
     return {};
   }
+}
+
+/** Hashes a Workshop share password asynchronously with scrypt and a 16-byte random salt. */
+export function hashWorkshopSharePassword(password: string): Promise<string> {
+  return hashSharePassword(password);
+}
+
+/** Constant-time async verification of a Workshop share password against its stored hash (including legacy `scrypt:<salt>:<hex>`). */
+export function verifyWorkshopSharePassword(password: string, stored: string): Promise<boolean> {
+  const normalized = stored.startsWith("scrypt:") ? stored.slice("scrypt:".length) : stored;
+  return verifySharePassword(password, normalized);
+}
+
+const isExpiredAt = (expiresAt: string | number | undefined): boolean => {
+  if (expiresAt === undefined || expiresAt === null) return false;
+  const ms = typeof expiresAt === "number" ? expiresAt : Date.parse(expiresAt);
+  return Number.isFinite(ms) && ms <= Date.now();
+};
+
+const unlockCookieName = (token: string) => `ct_ws_share_${token.replace(/[^a-zA-Z0-9]/g, "").slice(0, 16)}`;
+const unlockScopeKey = (token: string) => `workshop-share:${token}`;
+const unlockCookiePath = (token: string) => `/api/workshop-share/${token}`;
+
+async function checkWorkshopShareAccess(
+  c: Context,
+  token: string,
+  share: WorkshopShare,
+  action: "view" | "write",
+): Promise<Response | null> {
+  if (isExpiredAt(share.expiresAt)) {
+    return c.json({ error: "This share link has expired", code: "link_expired" }, 410);
+  }
+  if (share.passwordHash) {
+    if (!isShareCookieUnlocked(c, unlockCookieName(token), unlockScopeKey(token), share.passwordHash)) {
+      const supplied = c.req.header("x-share-password");
+      if (!supplied) {
+        return c.json({ error: "Password required", code: "password_required", passwordRequired: true }, 401);
+      }
+      const rl = checkShareUnlockRateLimit(c, "workshop", token);
+      if (!rl.ok) {
+        c.header("Retry-After", String(rl.retryAfterS));
+        return c.json({ error: "Too many wrong passwords. Try again later.", code: "rate_limited" }, 429);
+      }
+      if (!(await verifyWorkshopSharePassword(supplied, share.passwordHash))) {
+        return c.json({ error: "Invalid password", code: "invalid_password", passwordRequired: true }, 401);
+      }
+      clearShareUnlockRateLimit(c, "workshop", token);
+    }
+  }
+  if (action === "write" && share.scope === "view_only") {
+    return c.json({ error: "This share link is view-only", code: "scope_forbidden" }, 403);
+  }
+  return null;
 }
 
 export interface WorkshopShareDeps {
@@ -130,10 +200,93 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
   const answersPath = (id: string) => path.join(sessionDir(id), "answers.json");
   const readAnswers = async (id: string): Promise<AnswersFile> => (await readJson<AnswersFile>(answersPath(id))) ?? { comments: [], thread: [] };
 
-  app.get("/:token", async (c) => {
-    const share = (await readShares())[c.req.param("token")];
+  /** Unlocks a password-protected Workshop share link and sets an HttpOnly unlock cookie. */
+  app.post("/:token/unlock", async (c) => {
+    const token = c.req.param("token");
+    const share = (await readShares())[token];
     const meta = share ? await readSession(share.sessionId) : null;
     if (!share || !meta) return c.json({ error: "Not found" }, 404);
+    if (isExpiredAt(share.expiresAt)) return c.json({ error: "This share link has expired", code: "link_expired" }, 410);
+    if (share.passwordHash) {
+      const body = (await c.req.json().catch(() => null)) as { password?: unknown } | null;
+      const password = typeof body?.password === "string" ? body.password : (c.req.header("x-share-password") ?? "");
+      if (!password) return c.json({ error: "Password required", code: "password_required", passwordRequired: true }, 401);
+      const rl = checkShareUnlockRateLimit(c, "workshop", token);
+      if (!rl.ok) {
+        c.header("Retry-After", String(rl.retryAfterS));
+        return c.json({ error: "Too many wrong passwords. Try again later.", code: "rate_limited" }, 429);
+      }
+      if (!(await verifyWorkshopSharePassword(password, share.passwordHash))) {
+        return c.json({ error: "Invalid password", code: "invalid_password", passwordRequired: true }, 401);
+      }
+      clearShareUnlockRateLimit(c, "workshop", token);
+      setShareUnlockCookie(c, unlockCookieName(token), unlockScopeKey(token), share.passwordHash, unlockCookiePath(token));
+    }
+    return c.json({
+      ok: true,
+      unlocked: true,
+      scope: share.scope ?? "deliver",
+      ...(share.expiresAt !== undefined ? { expiresAt: share.expiresAt } : {}),
+    });
+  });
+
+  /** Authenticated owner/teammate updates enterprise share controls (password, expiresAt, scope). */
+  app.patch("/:token", async (c) => {
+    const token = c.req.param("token");
+    const user = c.get("user");
+    const existing = (await readShares())[token];
+    const meta = existing && user ? await ownedSession(existing.sessionId, user) : null;
+    if (!existing || !meta) return c.json({ error: "Not found" }, 404);
+    const body = (await c.req.json().catch(() => null)) as { password?: unknown; expiresAt?: unknown; scope?: unknown } | null;
+    if (!body || typeof body !== "object") return c.json({ error: "Invalid body" }, 400);
+    if (body.scope !== undefined && body.scope !== null && body.scope !== "view_only" && body.scope !== "deliver") {
+      return c.json({ error: "scope must be 'view_only' or 'deliver'" }, 400);
+    }
+    if (typeof body.password === "string" && body.password.length > SHARE_PASSWORD_MAX) {
+      return c.json({ error: `Password must be at most ${SHARE_PASSWORD_MAX} characters` }, 400);
+    }
+    let nextExpiresAt: string | undefined | null = undefined;
+    if (body.expiresAt === null || body.expiresAt === "") {
+      nextExpiresAt = null;
+    } else if (typeof body.expiresAt === "string" || typeof body.expiresAt === "number") {
+      const ms = typeof body.expiresAt === "number" ? body.expiresAt : Date.parse(body.expiresAt);
+      if (!Number.isFinite(ms)) return c.json({ error: "Invalid expiresAt timestamp" }, 400);
+      nextExpiresAt = new Date(ms).toISOString();
+    }
+    const nextPasswordHash =
+      typeof body.password === "string" && body.password !== "" ? await hashWorkshopSharePassword(body.password) : undefined;
+    const updated = await chained("shares", async () => {
+      const shares = await readShares();
+      const live = shares[token];
+      if (!live) return null;
+      if (body.password === null || body.password === "") {
+        delete live.passwordHash;
+      } else if (nextPasswordHash) {
+        live.passwordHash = nextPasswordHash;
+      }
+      if (nextExpiresAt === null) delete live.expiresAt;
+      else if (nextExpiresAt !== undefined) live.expiresAt = nextExpiresAt;
+      if (body.scope === null) delete live.scope;
+      else if (body.scope === "view_only" || body.scope === "deliver") live.scope = body.scope;
+      await writeJsonAtomic(SHARES_FILE, shares);
+      return live;
+    });
+    if (!updated) return c.json({ error: "Not found" }, 404);
+    return c.json({
+      token,
+      hasPassword: !!updated.passwordHash,
+      expiresAt: updated.expiresAt ?? null,
+      scope: updated.scope ?? "deliver",
+    });
+  });
+
+  app.get("/:token", async (c) => {
+    const token = c.req.param("token");
+    const share = (await readShares())[token];
+    const meta = share ? await readSession(share.sessionId) : null;
+    if (!share || !meta) return c.json({ error: "Not found" }, 404);
+    const denied = await checkWorkshopShareAccess(c, token, share, "view");
+    if (denied) return denied;
     const ids = share.all ? (await listDocs(meta.id)).filter((d) => d.kind !== "notes" && d.blocks.some((b) => b.text.trim())).map((d) => d.id) : share.docIds;
     const pieces = await sharePieces(meta.id, ids);
     return c.json(
@@ -145,6 +298,9 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
         progress: share.progress,
         deliveries: inSlideOrder(share.deliveries ?? []),
         pieces,
+        scope: share.scope ?? "deliver",
+        hasPassword: !!share.passwordHash,
+        ...(share.expiresAt !== undefined ? { expiresAt: share.expiresAt } : {}),
       },
       200,
       { "Cache-Control": "no-store" },
@@ -272,9 +428,11 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
   /** The freelancer marks the work: "producing" (the session goes In Production) or "done". */
   app.post("/:token/progress", async (c) => {
     const token = c.req.param("token");
-    const sessionId = (await readShares())[token]?.sessionId;
-    const meta = sessionId ? await readSession(sessionId) : null;
-    if (!meta) return c.json({ error: "Not found" }, 404);
+    const initial = (await readShares())[token];
+    const meta = initial ? await readSession(initial.sessionId) : null;
+    if (!initial || !meta) return c.json({ error: "Not found" }, 404);
+    const denied = await checkWorkshopShareAccess(c, token, initial, "write");
+    if (denied) return denied;
     const body = (await c.req.json().catch(() => null)) as { state?: unknown; by?: unknown } | null;
     const state = body?.state === "producing" || body?.state === "done" ? body.state : null;
     if (!state) return c.json({ error: "producing or done?" }, 400);
@@ -293,7 +451,7 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
       if (!["published", "shelved"].includes(m.status ?? "draft")) setSessionStatus(m, state === "done" ? "toPost" : "editing", "freelancer progress");
     });
     await notifyWorkshopOwner(share.owner, { kind: state === "done" ? "delivered" : "producing", by: by || "A freelancer", name: meta.title || share.title, href: `/workshop/sessions/${meta.id}`, ref: meta.id, workspace: meta.projectId });
-    announce(share.owner, "workshop");
+    announce(share.owner, "workshop", null, undefined, meta.projectId);
     if (state === "done") sendDeliveriesToFinals(token);
     return c.json({ progress: share.progress });
   });
@@ -304,6 +462,8 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
     const share = (await readShares())[token];
     const meta = share ? await readSession(share.sessionId) : null;
     if (!share || !meta || !c.req.raw.body) return c.json({ error: "Not found" }, 404);
+    const denied = await checkWorkshopShareAccess(c, token, share, "write");
+    if (denied) return denied;
     const length = Number(c.req.header("content-length") ?? "0");
     if (!length) return c.json({ error: "Send the file as the request body" }, 411);
     if (length > DELIVERY_MAX) return c.json({ error: "A file can be up to 2 GB" }, 413);
@@ -345,14 +505,14 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
       return c.json({ error: "Not found" }, 404);
     }
     await notifyWorkshopOwner(share.owner, { kind: "delivered", by: by || "A freelancer", name: meta.title || share.title, text: name, href: `/workshop/sessions/${meta.id}`, ref: meta.id, workspace: meta.projectId });
-    announce(share.owner, "workshop");
+    announce(share.owner, "workshop", null, undefined, meta.projectId);
     if (live.progress?.state === "done") sendDeliveriesToFinals(token);
     return c.json(item);
   });
 
   /* ---- Deliveries into Finals (as Send to Finals does, the library's piece): once the freelancer says it is done, the files go
    *  into one Finals piece of the owner's library and that piece is linked to the session. Later files join it (found by its
-   *  title). Finals is the admins' own. ---- */
+   *  title). Available to workspace owners and members with Media Library access (addToFinals enforces addRole). ---- */
   const finalsSends = new Map<string, Promise<void>>();
   function sendDeliveriesToFinals(token: string): void {
     const run = (finalsSends.get(token) ?? Promise.resolve())
@@ -367,7 +527,8 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
   async function finalsOfShare(token: string): Promise<void> {
     const share = (await readShares())[token];
     if (!share || share.progress?.state !== "done" || !share.deliveries?.length) return;
-    if (findUser(share.owner)?.role !== "admin") return;
+    const ownerUser = findUser(share.owner);
+    if (!ownerUser || !mayUse(ownerUser, "media")) return;
     const meta = await readSession(share.sessionId);
     if (!meta) return;
     const sent = [...(share.finals?.sent ?? [])];
@@ -406,9 +567,12 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
 
   /** Every delivered file as one ZIP, in slide order: "Save all to phone" (the iPhone app puts each in Photos). */
   app.get("/:token/deliveries.zip", async (c) => {
-    const share = (await readShares())[c.req.param("token")];
+    const token = c.req.param("token");
+    const share = (await readShares())[token];
     const meta = share ? await readSession(share.sessionId) : null;
     if (!share || !meta || !share.deliveries?.length) return c.json({ error: "Not found" }, 404);
+    const denied = await checkWorkshopShareAccess(c, token, share, "view");
+    if (denied) return denied;
     try {
       const zip = await storedZip(inSlideOrder(share.deliveries).map((d) => ({ path: path.join(deliveryDir(meta.id, d.id), d.name), name: d.name })));
       const name = `${(meta.title || share.title).replace(/[^\w.-]+/g, "_").slice(0, 80) || "finals"}.zip`;
@@ -422,9 +586,12 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
 
   /** A delivered file, for the freelancer and the owner (both have the link): played in the page, `?download=1` saves it. */
   app.get("/:token/deliveries/:did", async (c) => {
-    const share = (await readShares())[c.req.param("token")];
+    const token = c.req.param("token");
+    const share = (await readShares())[token];
     const item = share?.deliveries?.find((d) => d.id === c.req.param("did"));
     if (!share || !item) return c.json({ error: "Not found" }, 404);
+    const denied = await checkWorkshopShareAccess(c, token, share, "view");
+    if (denied) return denied;
     const file = path.join(deliveryDir(share.sessionId, item.id), item.name);
     const info = await stat(file).catch(() => null);
     if (!info) return c.json({ error: "Not found" }, 404);

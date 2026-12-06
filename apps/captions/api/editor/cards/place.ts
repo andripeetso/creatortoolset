@@ -1,7 +1,11 @@
 import { defaultTrackName, trackIdsOf, type Item, type Timeline, type TimelineSource, type VideoOverlayTrackId } from "../../../contracts/editor";
 import { rulesAt } from "../broll";
 import { noPicture } from "../timeline";
-import { MAX_CARD_SECONDS, type CardMode } from "./state";
+import { MAX_CARD_SECONDS, MIN_CARD_SECONDS, type CardMode } from "./state";
+
+/** Whether a timeline source is owned by the cards step (`card-*` key or `cards/...` file), as opposed to visualizers (`visuals/...`) or plan-generated clips (`gen/...`). */
+export const isCardSource = (key: string, src?: Pick<TimelineSource, "file">): boolean =>
+  key.startsWith("card-") || Boolean(src?.file && src.file.startsWith("cards/"));
 
 /**
  * Where a card goes on the cut, in code: a full-frame cutaway on the B-roll track over the first shot of its line, by
@@ -132,13 +136,14 @@ function rangeWindow(tl: Timeline, at: { from: number; to: number }): Window | n
 export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timeline; notes: string[] } {
   const out = structuredClone(tl);
   const notes: string[] = [];
-  const own = new Set(Object.keys(out.sources).filter((k) => out.sources[k]!.file));
+  const own = new Set(Object.keys(out.sources).filter((k) => isCardSource(k, out.sources[k])));
   for (const k of own) delete out.sources[k];
   for (const tid of trackIdsOf(out.tracks, "V", true) as VideoOverlayTrackId[]) {
     const tr = out.tracks[tid];
     if (tr) tr.items = tr.items.filter((i) => !own.has(i.src));
   }
-  const min = rulesAt(out.fps).min;
+  const lineMin = rulesAt(out.fps).min;
+  const rangeMin = Math.max(1, Math.round(MIN_CARD_SECONDS * out.fps));
   const cover = noPicture(out);
   const laidByTrack = new Map<VideoOverlayTrackId, Window[]>();
   const touched = new Set<VideoOverlayTrackId>();
@@ -152,13 +157,14 @@ export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timelin
     const laid = laidByTrack.get(track) ?? [];
     const replacesV2 = track === "V2" && c.mode !== "overlay";
     const existing = replacesV2 ? [] : (out.tracks[track]?.items ?? []);
+    const min = c.at ? rangeMin : lineMin;
     if (
       !w ||
       len < min ||
       laid.some((p) => rec < p.rec + p.len && p.rec < rec + len) ||
       existing.some((i) => rec < i.rec + i.len && i.rec < rec + len)
     ) {
-      notes.push(`no room for “${c.text}” in this cut`);
+      notes.push(`no room for “${c.text || c.key}” in this cut`);
       continue;
     }
     laid.push({ rec, len });

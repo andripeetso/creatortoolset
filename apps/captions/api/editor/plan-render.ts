@@ -10,7 +10,18 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
 import { LETTERBOX, sourceSpan, speedAt } from "./plan";
-import { alphaDecoderArgs, fadeFilter, previewSize, shotFilter } from "./preview";
+import {
+  alphaDecoderArgs,
+  buildVisualChain,
+  fadeFilter,
+  gainFilter,
+  hasDynamicSpatialKeys,
+  isOpaqueFullFrame,
+  normalizeBlendMode,
+  previewSize,
+  shotFilter,
+  type RenderItem,
+} from "./preview";
 
 /**
  * The preview of a planned edit (plan.ts): each shot drawn with its speed, effects, entry and the texts over it, its
@@ -184,7 +195,12 @@ export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, 
     const amt = "amount" in f ? (f.amount ?? 0.5) : 0.5;
     if (f.type === "flash") {
       // white fades out over the flash; a colour is laid over it
-      out.push(f.color ? `drawbox=c=0x${f.color.slice(1)}@0.85:t=fill:${on}` : `eq=brightness='if(${inside(s.off, a, b)},1-(${T}-${n4(a)})/${n4(b - a)},0)':eval=frame`);
+      if (f.color) {
+        const hex = /^#[0-9a-fA-F]{6}$/.test(f.color) ? f.color.slice(1) : "ffffff";
+        out.push(`drawbox=c=0x${hex}@0.85:t=fill:${on}`);
+      } else {
+        out.push(`eq=brightness='if(${inside(s.off, a, b)},1-(${T}-${n4(a)})/${n4(b - a)},0)':eval=frame`);
+      }
     } else if (f.type === "glitch" || f.type === "rgb") {
       const px = Math.max(2, Math.round(amt * 0.04 * PW));
       out.push(`rgbashift=rh=${px}:bh=-${px}:gv=${f.type === "glitch" ? Math.round(px / 2) : 0}:${on}`);
@@ -250,12 +266,15 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
   const inputs: string[] = [];
   const chains: string[] = [];
   items.forEach((it, k) => {
-    inputs.push("-ss", (it.in / tl.sources[it.src]!.fps).toFixed(6), "-i", files[it.src]!);
+    const src = tl.sources[it.src]!;
+    inputs.push("-ss", (it.in / src.fps).toFixed(6), "-i", files[it.src]!);
     const fades = fadeFilter(it, 0, it.len, tl.fps, true).map((f) => `${f},`).join("");
-    const tempo = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? atempo(it.speed) : [];
+    const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
+    const tempo = spd !== 1 ? atempo(spd) : [];
     const speed = tempo.length ? `${tempo.join(",")},` : "";
+    const gain = gainFilter(it as RenderItem, it.in, src.fps * spd, it.len / tl.fps);
     chains.push(
-      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(it.len / tl.fps).toFixed(6)},${it.gainDb ? `volume=${it.gainDb}dB,` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
+      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(it.len / tl.fps).toFixed(6)},${gain ? `${gain},` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
     );
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
@@ -280,18 +299,56 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
   const inputs: string[] = [];
   // the joined shots on the timeline's own frame grid: at 23.976 their 90 kHz stamps fall a tick off it, and a cutaway lost its last frame
   const chains = [`[0:v]fps=${den}/${num}[v2b]`];
-  items.forEach((it, k) => {
+  items.forEach((rawIt, k) => {
+    const it = rawIt as RenderItem;
     const src = tl.sources[it.src]!;
     const still = isStillSource(src);
     const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
     // a frame more than the clip is read, then cut to the frame (trim): a source at another rate never ends one short
     inputs.push(...alphaDecoderArgs(src, files[it.src]!), ...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(Math.ceil((it.len + 1) * spd))]), "-i", files[it.src]!);
-    // smaller than the frame or carrying an alpha channel it sits over the shot; any other takes the shot's place, as in a draft's render
-    const clear = (it.zoom ?? 1) < 1 || !!src.alpha;
-    const hold = still ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : spd !== 1 ? `setpts=(PTS-STARTPTS)/${spd},` : "";
-    // it has frames only where it lies on the timeline (round: setpts cuts a fraction off, a frame early), and the overlay passes the shot elsewhere
-    chains.push(`[${first + k}:v]${hold}${shotFilter(tl, it, undefined, undefined, 0, clear, spd)},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")},setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2_${k}]`);
-    chains.push(`${k ? `[v2m_${k - 1}]` : "[v2b]"}[v2_${k}]overlay=eof_action=pass${k === items.length - 1 ? `,${TAIL}[v]` : `[v2m_${k}]`}`);
+    // truly opaque full-frame overlays replace what's under them; anything with alpha, fade, opacity, crop, rot, blend, keys or partial framing sits over
+    const clear = !isOpaqueFullFrame(tl, it);
+    const hold = still || it.freeze ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : spd !== 1 ? `setpts=(PTS-STARTPTS)/${spd}` : "";
+    const fades = fadeFilter(it, 0, it.len, tl.fps, false, clear);
+    const blendMode = normalizeBlendMode(it.blend_mode);
+    const baseLabel = k ? `v2m_${k - 1}` : "v2b";
+    const outSuffix = k === items.length - 1 ? `,${TAIL}[v]` : `[v2m_${k}]`;
+
+    if (hasDynamicSpatialKeys(it)) {
+      chains.push(
+        ...buildVisualChain(`${first + k}:v`, `v2k_${k}`, tl, it, {
+          prep: hold,
+          frames: it.len,
+          from: 0,
+          speed: spd,
+          clear,
+          prefix: `p2_${k}`,
+          fadeArgs: fades,
+        }),
+        `[v2k_${k}]trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")}${blendMode ? "" : `,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)`}[v2_${k}]`,
+      );
+    } else {
+      const head = hold ? `${hold},` : "";
+      const fadeStr = fades.length ? `,${fades.join(",")}` : "";
+      const ptsShift = blendMode ? ",setpts=PTS-STARTPTS" : `,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)`;
+      chains.push(
+        `[${first + k}:v]${head}${shotFilter(tl, it, undefined, undefined, 0, clear, spd)}${fadeStr},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")}${ptsShift}[v2_${k}]`,
+      );
+    }
+
+    if (blendMode) {
+      chains.push(
+        `[${baseLabel}]split[v2s1_${k}][v2s2_${k}]`,
+        `[v2s1_${k}]trim=start_frame=${it.rec}:end_frame=${it.rec + it.len},setpts=PTS-STARTPTS,format=rgba[v2bg_${k}]`,
+        `[v2_${k}]format=rgba,split[v2o1_${k}][v2o2_${k}]`,
+        `[v2bg_${k}][v2o1_${k}]blend=all_mode=${blendMode}:shortest=1[v2bl_${k}]`,
+        `[v2o2_${k}]alphaextract[v2oa_${k}]`,
+        `[v2bl_${k}][v2oa_${k}]alphamerge,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)[v2ba_${k}]`,
+        `[v2s2_${k}][v2ba_${k}]overlay=eof_action=pass${outSuffix}`,
+      );
+    } else {
+      chains.push(`[${baseLabel}][v2_${k}]overlay=eof_action=pass${outSuffix}`);
+    }
   });
   return { inputs, filter: chains.join(";") };
 }
@@ -316,6 +373,7 @@ export async function soundless(tl: Timeline, files: Record<string, string>): Pr
 export async function renderPlanPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
   const [num, den] = frameDuration(tl.fps);
   const secs = (frames: number) => (frames * num) / den;
+  const gop = Math.max(15, Math.round(tl.fps || 30));
   const parts = `${out}.parts`;
   await rm(parts, { recursive: true, force: true });
   await mkdir(parts, { recursive: true });
@@ -364,7 +422,19 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
               }),
             ]
           : [];
-        const af = [...(a ? atempo(s.speed) : []), ...(a?.gainDb ? [`volume=${a.gainDb}dB`] : []), "aresample=48000", "aformat=channel_layouts=stereo", "apad"];
+        const aSrcFps = a ? tl.sources[a.src]!.fps : tl.fps;
+        const aGain = a ? gainFilter(a as RenderItem, a.in + srcOff * aSrcFps, aSrcFps * s.speed, secs(s.frames)) : null;
+        const aDur = secs(s.frames).toFixed(6);
+        const af = [
+          "asetpts=PTS-STARTPTS",
+          ...(a ? atempo(s.speed) : []),
+          ...(aGain ? [aGain] : []),
+          "aresample=48000",
+          "aformat=channel_layouts=stereo",
+          `apad=whole_dur=${aDur}`,
+          `atrim=0:${aDur}`,
+          "asetpts=PTS-STARTPTS",
+        ];
         const stillPrep = vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : "";
         await ffmpeg([
           ...picture,
@@ -376,6 +446,9 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
           "-fps_mode", "cfr", "-video_track_timescale", "90000",
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+          "-g", String(gop),
+          "-keyint_min", String(gop),
+          "-sc_threshold", "0",
           "-c:a", "pcm_s16le",
           seg,
         ]);

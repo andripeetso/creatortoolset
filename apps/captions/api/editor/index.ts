@@ -20,7 +20,7 @@ import { lookFirst, lookStamp, queueLook } from "../library/shots";
 import { stretchesOf, stretchLevelOf } from "../library/stretches";
 import { timelineOf } from "../library/timeline";
 import { notifyWorkshopOwner } from "../review";
-import { clock, COLS, contactSheet, CX, CY, HUD_MAX, hudOf, junkOf, looks, lookPrompt, median, parseLooked, readPicture, ROWS, RULE, shotsOf } from "../library/look";
+import { clock, COLS, contactSheet, CX, CY, HUD_MAX, hudOf, isScreenUi, junkOf, looks, lookPrompt, median, parseLooked, readPicture, ROWS, RULE, shotsOf } from "../library/look";
 import type { ProbeSummary } from "../library/media/probe";
 import { NeedsKey, segmentsOf, wordsOf } from "../library/transcribe";
 import { Waiting } from "./analyze";
@@ -38,7 +38,7 @@ import { gateOf, onComputer } from "../work/on-computer";
 // ── the picture ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Bump when the shots a source gets would change: a cached index of another version is read again. */
-const INDEX_V = 3;
+const INDEX_V = 4;
 /** A phone game's skill buttons sit over a moving world and never stay put: in a very wide picture (a 9:16 window
  * under WIDE of its width, a phone's 2.2:1) a window at the outer EDGE of either side never fills either. */
 const WIDE = 0.3;
@@ -46,8 +46,18 @@ const EDGE = 0.15;
 /** A crop window off-centre must hold this much more of what moves: a game keeps its hero in the middle */
 const CENTRE = 0.25;
 
-/** A shot is no shot: measured junk, or the AI saw "junk: …" on the contact sheet. */
-export const isJunk = (x: Pick<IndexShot, "junk" | "desc">) => !!x.junk || /^junk\b/i.test(x.desc ?? "");
+/**
+ * A shot is unusable junk only for true blackouts, lens-cap/flat frames, severe blur/pocket shots, or explicit AI
+ * "junk: ..." marks. Clean screen UIs, slides, and static shots are classified neutrally via tags instead of junk.
+ */
+export const isJunk = (x: Pick<IndexShot, "junk" | "desc">) => {
+  if (x.junk && x.junk !== "ui" && x.junk !== "still") return true;
+  return /^junk\b/i.test(x.desc ?? "");
+};
+
+/** True when a shot is neutrally tagged as screen UI / slide / static shot (usable unless a high-motion policy excludes it). */
+export const isStaticUiShot = (x: Pick<IndexShot, "tags" | "junk">): boolean =>
+  !!x.tags?.some((t) => t === "screen_ui" || t === "static_shot") || x.junk === "ui" || x.junk === "still";
 
 /** A window `r` of a line of cells wide over shares `e`: the place holding the most, a centred one favoured by CENTRE
  * -> [place 0..1, share held, first and last edge as fractions]. */
@@ -154,11 +164,12 @@ interface Row {
   probe: string | null;
   state: string;
   title: string;
+  kind?: string | null;
 }
 
 const rowOf = (id: string) =>
   libraryDb()
-    .prepare("SELECT v.id, a.library_id, v.source_key, v.probe, v.state, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .prepare("SELECT v.id, a.library_id, v.source_key, v.probe, v.state, a.title, a.kind FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
     .get(id) as Row | undefined;
 
 /**
@@ -228,10 +239,35 @@ export async function indexSources(edit: IndexEdit, signal: AbortSignal, now = D
     if (signal.aborted) throw signal.reason ?? new Error("Stopped");
     const speech = !!(wordsOf(db, id)?.length || segmentsOf(db, id).length);
     const turned = probe.rotation === 90 || probe.rotation === 270;
-    const size = { dur: probe.duration, fps: probe.fps, w: turned ? probe.height : probe.width, h: turned ? probe.width : probe.height };
+    const isStill = row.kind === "image" || (probe.duration <= 0 && probe.width > 0 && probe.height > 0 && !probe.acodec);
+    const size = {
+      dur: isStill ? 0 : probe.duration,
+      fps: probe.fps || 30,
+      w: probe.cover ? 0 : turned ? probe.height : probe.width,
+      h: probe.cover ? 0 : turned ? probe.width : probe.height,
+    };
     // the library's shot descriptions are its shots: the same stretches this file's picture gives (library/look.ts)
-    const described = !!probe.vcodec && !probe.cover && lines.length > 0;
+    const described = (isStill || (!!probe.vcodec && !probe.cover)) && lines.length > 0;
     const lookLevel = level ?? "standard";
+    // still images are first-class visual sources with unbounded duration (dur: 0) and a neutral static_shot entry
+    if (isStill) {
+      const desc = (db.prepare("SELECT text FROM descriptions WHERE version_id = ? ORDER BY source = 'user' DESC LIMIT 1").get(id) as { text: string } | undefined)?.text;
+      const stillShots: IndexShot[] = described
+        ? lines.map((l) => lineShot(l, []))
+        : [{ a: 0, b: 0, motion: 0, tags: ["static_shot"], ...(desc ? { desc: desc.slice(0, 200) } : {}) }];
+      const capturedAt = typeof probe.capturedAt === "number" && Number.isFinite(probe.capturedAt) ? probe.capturedAt : undefined;
+      sources.push({
+        id,
+        title: row.title,
+        ...size,
+        speech: false,
+        sound: false,
+        shots: stillShots,
+        ...(timeline?.length ? { timeline } : {}),
+        ...(capturedAt !== undefined ? { capturedAt } : {}),
+      });
+      continue;
+    }
     // its picture is still read once per version (cached): the lines say what happens, the read where it moves and
     // what is junk
     let src = (await cached(id, described ? lookLevel : undefined))?.src;
@@ -358,29 +394,50 @@ export async function knownShots(versionId: string): Promise<IndexShot[]> {
 }
 
 /** One shot description as the plan reads a shot, with what the picture measured at its middle (`measured`, the same
- * finder's stretches): whether it is junk and where it moves, so its crop follows the action, and how well it is taken
- * (merging library measures with any newly detected flaws from this read, e.g. shakeBurst on already-analyzed clips). */
+ * finder's stretches): whether it is junk, neutral classification tags (`screen_ui`, `static_shot`), where it moves,
+ * and how well it is taken (merging library measures with any newly detected flaws from this read). */
 export const lineShot = (s: Stretch, measured: IndexShot[] = []): IndexShot => {
   const mid = (s.a + s.b) / 2;
   const m = measured.find((x) => x.a <= mid && mid < x.b);
   const quality = typeof s.quality === "number" && typeof m?.quality === "number" ? Math.min(s.quality, m.quality) : typeof s.quality === "number" ? s.quality : m?.quality;
   const flaws = [...new Set([...(s.flaws ?? []), ...(m?.flaws ?? [])])];
+  const tags = [...new Set([...(s.tags ?? []), ...(m?.tags ?? [])])];
   const camera = s.camera ?? m?.camera;
+  const junk = m?.junk && m.junk !== "ui" && m.junk !== "still" ? m.junk : undefined;
   const q = { ...(quality !== undefined ? { quality } : {}), ...(flaws.length ? { flaws } : {}), ...(camera ? { camera } : {}) };
-  return { a: s.a, b: s.b, motion: s.motion, ...(s.text ? { desc: s.text } : {}), action: s.action, clear: s.clear, tags: s.tags, ...(s.ph ? { ph: s.ph } : {}), ...(m?.junk ? { junk: m.junk } : {}), ...(m?.moves ? { moves: m.moves } : {}), ...q };
+  return {
+    a: s.a,
+    b: s.b,
+    motion: s.motion,
+    ...(s.text ? { desc: s.text } : {}),
+    action: s.action,
+    clear: s.clear,
+    tags,
+    ...(s.ph ? { ph: s.ph } : {}),
+    ...(junk ? { junk } : {}),
+    ...(m?.moves ? { moves: m.moves } : {}),
+    ...q,
+  };
 };
 
 /** A source whose shots are the library's shot descriptions (each carries its action): the AI doesn't look at it again. */
 export const logged = (s: IndexSource): boolean => s.shots.length > 0 && s.shots.every((x) => x.action !== undefined);
 
-export { contactSheet, cutsOf, hudOf, junkOf, looks, lookPrompt, parseLooked, readPicture, shotsOf, type Looked, type PictureRead } from "../library/look";
+export { contactSheet, cutsOf, hudOf, isScreenUi, junkOf, looks, lookPrompt, parseLooked, readPicture, shotsOf, type Looked, type PictureRead } from "../library/look";
 
 /**
- * The last look before a shot is used: its frame at `t` s as the shot shows it (a `shape` window at `focus`, else the
- * whole picture), at the index's scale -> why it is no shot (`junkOf`, or "ui" when more than UI_BRIGHT of it is bright
- * and colourless: an app window or a document; snow stays well under), "" when fine or unreadable.
+ * Classifies one decoded frame at `t` s as the shot shows it (a `shape` window at `focus`, else the whole picture):
+ * - `junk`: strictly unusable frames (`"dark"` blackout / `"flat"` lens-cap / `""` usable).
+ * - `tags`: neutral descriptors (`"screen_ui"` for clean app windows, slides, or light-mode documents).
  */
-export async function frameJunk(file: string, t: number, size: { w: number; h: number }, shape: [number, number] | null, focus?: { x: number; y: number }, signal?: AbortSignal): Promise<string> {
+export async function frameClassify(
+  file: string,
+  t: number,
+  size: { w: number; h: number },
+  shape: [number, number] | null,
+  focus?: { x: number; y: number },
+  signal?: AbortSignal,
+): Promise<{ junk: string; tags: string[] }> {
   const buf = await ffmpegSlot(
     () =>
       new Promise<Buffer>((resolve) => {
@@ -395,10 +452,10 @@ export async function frameJunk(file: string, t: number, size: { w: number; h: n
         p.on("close", () => resolve(Buffer.concat(parts)));
       }),
   );
-  if (!buf.length) return "";
+  if (!buf.length) return { junk: "", tags: [] };
   // the frame is 256 on its long side
   const [W, H] = size.w >= size.h ? [256, buf.length / 3 / 256] : [buf.length / 3 / 256, 256];
-  if (!Number.isInteger(W) || !Number.isInteger(H)) return "";
+  if (!Number.isInteger(W) || !Number.isInteger(H)) return { junk: "", tags: [] };
   let [x0, y0, cw, ch] = [0, 0, W, H];
   if (shape) {
     const r = shape[0] / shape[1] / (W / H);
@@ -420,11 +477,21 @@ export async function frameJunk(file: string, t: number, size: { w: number; h: n
       g[j] += (0.299 * r + 0.587 * gr + 0.114 * b) / 16;
       ch2[j] += Math.hypot(-0.1687 * r - 0.3313 * gr + 0.5 * b, 0.5 * r - 0.4187 * gr - 0.0813 * b) / 16;
     }
-  return junkOf(looks(g, gw, gh, ch2)) || (bright / (Math.min(ch, gh * 4) * Math.min(cw, gw * 4)) > UI_BRIGHT ? "ui" : "");
+  const look = looks(g, gw, gh, ch2);
+  const junk = junkOf(look);
+  const totalPx = Math.max(1, Math.min(ch, gh * 4) * Math.min(cw, gw * 4));
+  const tags = !junk && (isScreenUi(look) || bright / totalPx > 0.55) ? ["screen_ui"] : [];
+  return { junk, tags };
 }
 
-/** A window more than this share near-pure-white and colourless is a light-mode app window or document, not a sunlit room */
-const UI_BRIGHT = 0.55;
+/**
+ * The last look before a shot is used: its frame at `t` s as the shot shows it -> why it is unusable junk (`"dark"` or
+ * `"flat"`), or `""` when usable or unreadable. Clean screen UIs, slides, and light-mode documents return `""` (they
+ * are tagged neutrally via `frameClassify`, never discarded as junk).
+ */
+export async function frameJunk(file: string, t: number, size: { w: number; h: number }, shape: [number, number] | null, focus?: { x: number; y: number }, signal?: AbortSignal): Promise<string> {
+  return (await frameClassify(file, t, size, shape, focus, signal)).junk;
+}
 
 // ── contact sheets and the person's AI ──────────────────────────────────────────────────────────────────────────
 

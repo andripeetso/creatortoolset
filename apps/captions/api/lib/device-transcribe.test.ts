@@ -109,6 +109,34 @@ describe("transcripts made on this computer", () => {
     expect(fake.most()).toBe(1);
   });
 
+  it("never holds ffmpegSlot while Whisper inference runs", async () => {
+    const { ffmpegSlot } = await import("../library/media/run");
+    let release!: () => void;
+    let started!: () => void;
+    const ready = new Promise<void>((r) => (started = r));
+    const slowLoad = async () => {
+      const model = async () => {
+        started();
+        await new Promise<void>((r) => (release = r));
+        return { chunks: [{ text: "hello", timestamp: [0, 0.4] as [number, number] }] };
+      };
+      return Object.assign(model, {
+        dispose: async () => {},
+        model: { generation_config: {} },
+      });
+    };
+    const running = transcribeOnDevice(pcm, "slow-clip", slowLoad);
+    await ready;
+    // ffmpegSlot must execute immediately while Whisper is blocked in inference
+    const ffResult = await Promise.race([
+      ffmpegSlot(async () => "ran"),
+      new Promise<string>((r) => setTimeout(() => r("blocked"), 300)),
+    ]);
+    expect(ffResult).toBe("ran");
+    release();
+    await running;
+  });
+
   /** A tone wherever somebody speaks ([from, to) in seconds), silence between. */
   function sound(seconds: number, ...speech: [number, number][]): Float32Array {
     const out = new Float32Array(seconds * 16000);

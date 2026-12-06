@@ -38,6 +38,11 @@ import { backfillSoundKinds, listen, settleSoundKind } from "./sound-kind";
 import { copiesWake } from "./copies";
 import { libraryWorkspace, readServerWork, serverWeight, serverWorks } from "../work/server-work";
 import { isOnline, listDevices } from "../lib/devices";
+import { sha256File } from "../lib/uploads";
+import { pinCache, unpinCache } from "./storage/cache";
+import { onWorkerWake, wakeWorker } from "./wake";
+
+export { wakeWorker };
 
 /**
  * The library's worker (tasks/media-library-plan.md, section 5): the queue runs in lanes (LANES), several at once where
@@ -52,7 +57,8 @@ import { isOnline, listDevices } from "../lib/devices";
  * person opened (prepareFirst) goes before the others, its picture among the pictures and its slow steps after them.
  */
 
-const IDLE_MS = 2000;
+export const WORKER_IDLE_MS = 30_000;
+const IDLE_MS = WORKER_IDLE_MS;
 const LEASE_S = 300;
 
 /**
@@ -96,6 +102,7 @@ interface VersionRow {
   title: string;
   source_key: string;
   source_path: string | null;
+  sha256: string;
   probe: string | null;
   mac_path: string | null;
   from_path: string | null;
@@ -419,6 +426,8 @@ export async function tick(now = Date.now(), kinds: readonly string[] = LANES.fl
 /** Starts every lane's loops; the returned function stops them after their current jobs. */
 export function startLibraryWorker(): () => void {
   let stopped = false;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const loopWakers = new Set<() => void>();
   graceHeld(libraryDb(), LEASE_S); // before the first tick's requeueExpired: a restart costs a computer's job no try
   const stopCatchUp = startEmbedCatchUp();
   const stopPictures = startPictureCatchUp();
@@ -430,7 +439,16 @@ export function startLibraryWorker(): () => void {
   void placeUnplaced().then(() => rereadUploadedDates()).then(() => refileAllShoots()).catch((e) => console.error("[library] shoots:", e));
   for (const lane of LANES)
     for (let i = 0; i < lane.size; i++) {
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      let unwake: (() => void) | null = null;
       const loop = async () => {
+        if (stopped) return;
+        idleTimer = null;
+        if (unwake) {
+          unwake();
+          loopWakers.delete(unwake);
+          unwake = null;
+        }
         let busy = false;
         try {
           // an update waits for the jobs running here: no new one starts until it is done (server-update.ts)
@@ -444,12 +462,50 @@ export function startLibraryWorker(): () => void {
         } catch (e) {
           console.error("[library] worker:", e);
         }
-        if (!stopped) setTimeout(loop, busy ? 0 : IDLE_MS).unref();
+        if (stopped) return;
+        if (busy) {
+          const t = setTimeout(() => {
+            timers.delete(t);
+            void loop();
+          }, 0);
+          t.unref();
+          timers.add(t);
+          idleTimer = t;
+        } else {
+          const t = setTimeout(() => {
+            timers.delete(t);
+            void loop();
+          }, IDLE_MS);
+          t.unref();
+          timers.add(t);
+          idleTimer = t;
+          const wake = () => {
+            if (stopped) return;
+            if (unwake) {
+              unwake();
+              loopWakers.delete(unwake);
+              unwake = null;
+            }
+            if (idleTimer) {
+              clearTimeout(idleTimer);
+              timers.delete(idleTimer);
+              idleTimer = null;
+            }
+            void loop();
+          };
+          const off = onWorkerWake(wake);
+          unwake = off;
+          loopWakers.add(off);
+        }
       };
       void loop();
     }
   return () => {
     stopped = true;
+    for (const off of loopWakers) off();
+    loopWakers.clear();
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
     stopCatchUp();
     stopPictures();
   };
@@ -486,7 +542,8 @@ export async function backfillSprite(): Promise<boolean> {
            AND EXISTS (SELECT 1 FROM jobs f WHERE f.version_id = v.id AND f.kind = 'fingerprint')
            AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'sprite')
            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'sprite')
-         ORDER BY a.created_at DESC, a.id DESC`,
+         ORDER BY a.created_at DESC, a.id DESC
+         LIMIT 100`,
       )
       .all() as { id: string; library_id: string; created_by: string | null }[],
   );
@@ -521,7 +578,8 @@ export async function backfillThumb(): Promise<boolean> {
            AND l.storage_kind = 'local' AND v.source_key NOT LIKE 'mac:%'
            AND NOT EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'thumb')
            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'thumb' AND j.state <> 'done')
-         ORDER BY a.created_at DESC, a.id DESC`,
+         ORDER BY a.created_at DESC, a.id DESC
+         LIMIT 100`,
       )
       .all() as { id: string; library_id: string; created_by: string | null }[],
   );
@@ -556,7 +614,8 @@ async function backfillStrayStrip(): Promise<boolean> {
            JOIN derivatives s ON s.version_id = v.id AND s.kind = 'sprite' AND s.cell_w IS NULL
          WHERE a.kind = 'video' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND v.state = 'ready'
            AND ((l.storage_kind = 'local' AND v.source_key NOT LIKE 'mac:%') OR EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'proxy'))
-         ORDER BY a.created_at DESC, a.id DESC`,
+         ORDER BY a.created_at DESC, a.id DESC
+         LIMIT 100`,
       )
       .all() as { id: string; probe: string | null; library_id: string; created_by: string | null }[],
   );
@@ -671,6 +730,7 @@ export async function afterProbe(
   if (!music && actor) emitEvent("library.version.probed", { libraryId: v.library_id, versionId: v.id, owner: actor });
   // a library the AI organizes: a sound or a picture goes to its folder now (a video when it is described)
   organizeOnProbe(db, v.id, sound);
+  wakeWorker();
 }
 
 /** Whether the AI described the version before. */
@@ -680,7 +740,7 @@ async function run(job: JobRow): Promise<void> {
   const db = libraryDb();
   const v = db
     .prepare(
-      `SELECT v.id, a.library_id, a.kind, a.title, v.source_key, v.source_path, v.probe, v.mac_path, v.from_path FROM asset_versions v
+      `SELECT v.id, a.library_id, a.kind, a.title, v.source_key, v.source_path, v.sha256, v.probe, v.mac_path, v.from_path FROM asset_versions v
        JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
     )
     .get(job.version_id ?? "") as VersionRow | undefined;
@@ -697,7 +757,10 @@ async function run(job: JobRow): Promise<void> {
     if (job.kind === "transcribe") {
       if (keySound(job.actor, v.id)) throw new ComputerOff(WAITS_FOR_COMPUTER);
       await transcribeVersion(db, v.id, () => Promise.reject(new Error(`The file is on a Mac (${v.mac_path}), not on this server`)), job.actor, scratch());
-      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) {
+        enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+        wakeWorker();
+      }
       return;
     }
     // its picture is read on that Mac (mac-look.ts): the sheets it sent are looked at here once and dropped; until it
@@ -710,7 +773,10 @@ async function run(job: JobRow): Promise<void> {
     // descriptions, else the description it has and what is said)
     if (!frames.length) {
       if (!(await describeFromLines(db, v.id, job.actor))) throw new Error("The stills from the Mac were not found: add the file again in the Mac app");
-      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) {
+        enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+        wakeWorker();
+      }
     } else {
       await describeFromStills(db, v.library_id, v.id, job.actor, frames, p?.duration);
       await dropMacFrames(v.id);
@@ -724,107 +790,160 @@ async function run(job: JobRow): Promise<void> {
     if (job.kind === "look") return lookOnMac(db, v, job);
     if (job.kind === "describe" && described(v.id)) {
       if (!(await describeFromLines(db, v.id, job.actor))) throw new Error("This clip has no words to describe it from: turn on video work on this server or one of your computers");
-      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) {
+        enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+        wakeWorker();
+      }
       return;
     }
   }
-  // the original, fetched only by a step that reads it (from a bucket it is a download; a step with a lighter copy reads that)
-  let original: Promise<string> | undefined;
-  const src = () => (original ??= blobs.localCopy(v.source_key));
-  const dir = scratch();
-  await mkdir(dir, { recursive: true });
-  const out = (ext: string) => path.join(dir, `${job.kind}-${randomUUID()}.${ext}`);
-  const keep = async (kind: "thumb" | "wave" | "proxy" | "sprite", file: string, key: string) => {
-    const strip = kind === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
-    const { bytes } = await blobs.put(key, file);
-    db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, kind, key, bytes);
-    if (strip) noteStrip(db, v.id, strip);
-  };
-  const base = `libraries/${v.library_id}/v/${v.id}`;
-  // the version's lighter copy when it has one (a 4K original's 720p proxy), else the original; a proxy in the cloud of
-  // a clip that plays as it is would be a download of what is on this disk already, so that reads the original, and its
-  // proxy only when the original is not on this server (kept on the user's computer, a drive unplugged)
-  let p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;
-  const proxyKey = () => (db.prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(v.id) as { storage_key: string | null } | undefined)?.storage_key;
-  const lighter = async () => {
-    const k = proxyKey();
-    if (p && proxiesInCloud(v.library_id) && !needsProxy(p))
-      return src().catch((e: unknown) => {
-        if (!k) throw e;
-        return blobs.localCopy(k);
-      });
-    return k ? blobs.localCopy(k) : src();
-  };
-
-  if (job.kind === "probe") {
-    // a probe again (a rescan) keeps the clip's own turn: the file never says it
-    const turn = p?.turn;
-    p = { ...(await probe(await src())), ...(turn ? { turn } : {}) };
-    await fillQuick(v.id, await src()); // Locate finds the original by it once it moves (locate.ts)
-    db.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify(p), v.id);
-    await afterProbe(db, v, p, job.actor, src);
-  } else if (!p) {
-    throw new Error("Not probed yet");
-  } else if (job.kind === "thumb") {
-    const file = out("jpg");
-    await makeThumb(await src(), file, p.duration, !!p.cover, p.turn);
-    await keep("thumb", file, `${base}/thumb.jpg`);
-    wakePictures();
-  } else if (job.kind === "wave") {
-    const file = out("json");
-    await makeWave(await src(), file, mayHaveAudio(p));
-    await keep("wave", file, `${base}/wave.json`);
-  } else if (job.kind === "proxy") {
-    // no proxy kept when it would be no smaller than the file: the lighter copy is then the original (lighter above)
-    // except for browser-unplayable local files, which must keep their playable MP4 copy even when larger
-    // an Originals only library keeps none, whatever asked for one (a backfill queued before the setting changed)
-    const file = out("mp4");
-    const soundOnly = !!p.cover || !p.vcodec;
-    // a clip that plays as it is, asked for by an edit for its far-apart keyframes (places.ts ensureLibraryProxies): its
-    // proxy is for seeking, not for its size, so the source's rate does not cap it (a keyframe a second of a screen
-    // recording takes more than the recording did)
-    const far = farApart(p);
-    if ((serverKind() === "mac" || !keepsOnlyOriginals(v.library_id)) && (await makeProxy(await src(), file, soundOnly, libraryProxyQuality(v.library_id), far ? 0 : p.duration, far || isUnplayable(p)))) await keep("proxy", file, `${base}/proxy.mp4`);
-  } else if (job.kind === "sprite") {
-    // after the proxies in the lane: a 4K original's frames come from its 720p copy
-    const file = out("jpg");
-    await makeSprite(await lighter(), file, p.duration, p.turn);
-    await keep("sprite", file, `${base}/sprite.jpg`);
-  } else if (job.kind === "transcribe" || job.kind === "describe") {
-    // the lighter copy, as every reader that only measures a clip (editor/media.ts measurable): the proxy keeps every
-    // sound track and the decoder picks the same one from it as from the original (proxy.ts), at the same times; the original
-    // when there is no proxy yet. The frames from it too: the same pictures in 0.3 to 0.5 s where the original took 1 to 5.5 s
-    // a transcript on a computer's model reads nothing here: that computer cuts the sound from its own copy (transcribe.ts ownSound)
-    if (job.kind === "transcribe") await transcribeVersion(db, v.id, lighter, job.actor, dir);
-    else {
-      const fresh = !described(v.id);
-      await describeVersion(db, v.id, await lighter(), p.duration, job.actor, dir);
-      // a clip described for the first time gets its shot descriptions; one described before (Describe again, a whole
-      // library sorted into folders) gets them only when an edit or the person asks: never a sweep of a library
-      if (fresh && sortRoll(db, v.id)) queueLook(db, v.id, job.actor);
+  // Pin every blob key before localCopy so concurrent LRU eviction cannot unlink files between download and read.
+  const pinned = new Set<string>();
+  const pinLocalCopy = async (key: string): Promise<string> => {
+    if (!pinned.has(key)) {
+      pinCache(key);
+      pinned.add(key);
     }
-    // new words to search by meaning: embed (again) when the library has semantic search on and the actor a route for it
-    if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
-  } else if (job.kind === "fingerprint") {
-    // the lighter copy's frames hash as the original's do (within 6 bits of the 10 a match allows, fingerprint.test.ts)
-    // and decode many times faster: 0.3 to 2 s a 4K clip, where its original took 1.4 to 91 s
-    const f = JSON.stringify(await fingerprint(await lighter()));
-    db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, f, Buffer.byteLength(f));
-  } else if (job.kind === "embed") {
-    await embedVersion(db, v.id, job.actor);
-  } else if (job.kind === "look") {
-    needLookRoute(job.actor);
-    // the file the description read (the proxy when there is one), so it shows the AI nothing the description didn't
-    await lookVersion(db, v.id, lighter, p, job.actor, dir);
-    wakePictures(); // its kept sheets give its shots their picture vectors
-    // with a Gemini key: the timeline, from the same file (timeline.ts), beside the look lane so a busy Gemini holds no
-    // look up (it asks for the file at once); without a key nothing more happens
-    void watchAfter(db, v.id, lighter, job.actor);
-  } else {
-    throw new Error(`No worker for ${job.kind}`);
-  }
+    return blobs.localCopy(key);
+  };
+  try {
+    // the original, fetched only by a step that reads it (from a bucket it is a download; a step with a lighter copy reads that)
+    let original: Promise<string> | undefined;
+    const src = () => (original ??= pinLocalCopy(v.source_key));
+    const dir = scratch();
+    await mkdir(dir, { recursive: true });
+    const out = (ext: string) => path.join(dir, `${job.kind}-${randomUUID()}.${ext}`);
+    const keep = async (kind: "thumb" | "wave" | "proxy" | "sprite", file: string, key: string) => {
+      const strip = kind === "sprite" ? await readFile(file) : null; // read before the put, which may move the file
+      const { bytes } = await blobs.put(key, file);
+      db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, storage_key, bytes) VALUES (?, ?, ?, ?)").run(v.id, kind, key, bytes);
+      if (strip) noteStrip(db, v.id, strip);
+    };
+    const base = `libraries/${v.library_id}/v/${v.id}`;
+    // the version's lighter copy when it has one (a 4K original's 720p proxy), else the original; a proxy in the cloud of
+    // a clip that plays as it is would be a download of what is on this disk already, so that reads the original, and its
+    // proxy only when the original is not on this server (kept on the user's computer, a drive unplugged)
+    let p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;
+    const proxyKey = () => (db.prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'proxy'").get(v.id) as { storage_key: string | null } | undefined)?.storage_key;
+    const lighter = async () => {
+      const k = proxyKey();
+      if (p && proxiesInCloud(v.library_id) && !needsProxy(p))
+        return src().catch((e: unknown) => {
+          if (!k) throw e;
+          return pinLocalCopy(k);
+        });
+      return k ? pinLocalCopy(k) : src();
+    };
 
-  markReady(db, v.id, p);
+    if (job.kind === "probe") {
+      // a probe again (a rescan) keeps the clip's own turn: the file never says it
+      const turn = p?.turn;
+      const srcPath = await src();
+      const hasMadeProxyProbe = !!p && proxyKey() === v.source_key;
+      // Direct S3 uploads finish asynchronously with a provisional ETag-derived hash; backfill the true SHA-256 here.
+      if (v.sha256.startsWith("etag:")) {
+        const realSha = await sha256File(srcPath);
+        db.prepare("UPDATE asset_versions SET sha256 = ?, full_sha256 = COALESCE(full_sha256, ?) WHERE id = ?").run(realSha, realSha, v.id);
+      }
+      // When a phone-made 720p proxy already recorded the original's probe (recordMade), preserve it instead of overwriting with the 720p copy's probe.
+      if (!hasMadeProxyProbe) {
+        p = { ...(await probe(srcPath)), ...(turn ? { turn } : {}) };
+        await fillQuick(v.id, srcPath); // Locate finds the original by it once it moves (locate.ts)
+        db.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify(p), v.id);
+        await afterProbe(db, v, p, job.actor, src);
+      }
+    } else if (!p) {
+      throw new Error("Not probed yet");
+    } else if (job.kind === "thumb") {
+      const file = out("jpg");
+      await makeThumb(await src(), file, p.duration, !!p.cover, p.turn);
+      await keep("thumb", file, `${base}/thumb.jpg`);
+      wakePictures();
+    } else if (job.kind === "wave") {
+      const file = out("json");
+      await makeWave(await src(), file, mayHaveAudio(p));
+      await keep("wave", file, `${base}/wave.json`);
+    } else if (job.kind === "proxy") {
+      // no proxy kept when it would be no smaller than the file: the lighter copy is then the original (lighter above)
+      // except for browser-unplayable local files, which must keep their playable MP4 copy even when larger
+      // an Originals only library keeps none, whatever asked for one (a backfill queued before the setting changed)
+      const file = out("mp4");
+      const soundOnly = !!p.cover || !p.vcodec;
+      // a clip that plays as it is, asked for by an edit for its far-apart keyframes (places.ts ensureLibraryProxies): its
+      // proxy is for seeking, not for its size, so the source's rate does not cap it (a keyframe a second of a screen
+      // recording takes more than the recording did)
+      const far = farApart(p);
+      if ((serverKind() === "mac" || !keepsOnlyOriginals(v.library_id)) && (await makeProxy(await src(), file, soundOnly, libraryProxyQuality(v.library_id), far ? 0 : p.duration, far || isUnplayable(p)))) await keep("proxy", file, `${base}/proxy.mp4`);
+    } else if (job.kind === "sprite") {
+      // after the proxies in the lane: a 4K original's frames come from its 720p copy
+      const file = out("jpg");
+      await makeSprite(await lighter(), file, p.duration, p.turn);
+      await keep("sprite", file, `${base}/sprite.jpg`);
+    } else if (job.kind === "transcribe" || job.kind === "describe") {
+      // the lighter copy, as every reader that only measures a clip (editor/media.ts measurable): the proxy keeps every
+      // sound track and the decoder picks the same one from it as from the original (proxy.ts), at the same times; the original
+      // when there is no proxy yet. The frames from it too: the same pictures in 0.3 to 0.5 s where the original took 1 to 5.5 s
+      // a transcript on a computer's model reads nothing here: that computer cuts the sound from its own copy (transcribe.ts ownSound)
+      if (job.kind === "transcribe") await transcribeVersion(db, v.id, lighter, job.actor, dir);
+      else {
+        const fresh = !described(v.id);
+        await describeVersion(db, v.id, await lighter(), p.duration, job.actor, dir);
+        // a clip described for the first time gets its shot descriptions; one described before (Describe again, a whole
+        // library sorted into folders) gets them only when an edit or the person asks: never a sweep of a library
+        if (fresh && sortRoll(db, v.id)) {
+          queueLook(db, v.id, job.actor);
+          wakeWorker();
+        }
+      }
+      // new words to search by meaning: embed (again) when the library has semantic search on and the actor a route for it
+      if (librarySetting(v.library_id, "embed") && canEmbed(job.actor)) {
+        enqueueJob(db, v.library_id, v.id, "embed", job.actor, true);
+        wakeWorker();
+      }
+    } else if (job.kind === "fingerprint") {
+      // the lighter copy's frames hash as the original's do (within 6 bits of the 10 a match allows, fingerprint.test.ts)
+      // and decode many times faster: 0.3 to 2 s a 4K clip, where its original took 1.4 to 91 s
+      const f = JSON.stringify(await fingerprint(await lighter()));
+      db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, f, Buffer.byteLength(f));
+    } else if (job.kind === "embed") {
+      await embedVersion(db, v.id, job.actor);
+    } else if (job.kind === "look") {
+      needLookRoute(job.actor);
+      // the file the description read (the proxy when there is one), so it shows the AI nothing the description didn't
+      await lookVersion(db, v.id, lighter, p, job.actor, dir);
+      wakePictures(); // its kept sheets give its shots their picture vectors
+      // with a Gemini key: the timeline, from the same file (timeline.ts), beside the look lane so a busy Gemini holds no
+      // look up (it asks for the file at once); without a key nothing more happens
+      const watchPinned = new Set<string>();
+      const watchPinCopy = async (key: string): Promise<string> => {
+        if (!watchPinned.has(key)) {
+          pinCache(key);
+          watchPinned.add(key);
+        }
+        return blobs.localCopy(key);
+      };
+      const watchLighter = async () => {
+        const k = proxyKey();
+        if (p && proxiesInCloud(v.library_id) && !needsProxy(p))
+          return watchPinCopy(v.source_key).catch((e: unknown) => {
+            if (!k) throw e;
+            return watchPinCopy(k);
+          });
+        return k ? watchPinCopy(k) : watchPinCopy(v.source_key);
+      };
+      void watchAfter(db, v.id, watchLighter, job.actor)
+        .catch(() => {})
+        .finally(() => {
+          for (const key of watchPinned) unpinCache(key);
+        });
+    } else {
+      throw new Error(`No worker for ${job.kind}`);
+    }
+
+    if (p) markReady(db, v.id, p);
+  } finally {
+    for (const key of pinned) unpinCache(key);
+  }
 }
 
 /**
@@ -865,8 +984,14 @@ export async function describeFromStills(db: ReturnType<typeof libraryDb>, libra
   const fresh = !described(versionId);
   const p = JSON.parse((db.prepare("SELECT probe FROM asset_versions WHERE id = ?").get(versionId) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null;
   await describeVersion(db, versionId, "", duration ?? p?.duration ?? 0, actor, scratch(), stills);
-  if (fresh && sortRoll(db, versionId)) queueLook(db, versionId, actor);
-  if (librarySetting(libraryId, "embed") && canEmbed(actor)) enqueueJob(db, libraryId, versionId, "embed", actor, true);
+  if (fresh && sortRoll(db, versionId)) {
+    queueLook(db, versionId, actor);
+    wakeWorker();
+  }
+  if (librarySetting(libraryId, "embed") && canEmbed(actor)) {
+    enqueueJob(db, libraryId, versionId, "embed", actor, true);
+    wakeWorker();
+  }
   releaseLimit(db, actor);
 }
 

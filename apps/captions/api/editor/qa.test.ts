@@ -85,4 +85,43 @@ describe("AI Editor QA", () => {
     t.tracks.A2.items.push({ src: "A", in: 0, len: 50, rec: 0 });
     expect(qaOf(t).notes).toEqual(["The last 10 frames have sound over black"]);
   });
+
+  it("honors EditPolicy qaRules: fps-scaled minClipS, minOverlayS, allowAudioGaps, and targetLufs", async () => {
+    const { defaultPolicyFor } = await import("../../contracts/editor-policy");
+    const docPolicy = defaultPolicyFor("documentary"); // minClipS=0.8, minOverlayS=1.2, allowAudioGaps=true, targetLufs=-16
+    const montagePolicy = defaultPolicyFor("montage_music"); // minClipS=0.2, minOverlayS=0.2, allowAudioGaps=true
+
+    // At 60 fps, documentary minClipS 0.8s => 48 frames; montage_music minClipS 0.2s => 12 frames
+    const t60 = tl([["A", 0, 120], ["A", 120, 30]]);
+    t60.fps = 60;
+    expect(qaOf(t60, {}, docPolicy).notes).toEqual(["V1: a 30-frame speaker shot at 120 (under 48)"]);
+    expect(qaOf(t60, {}, montagePolicy)).toEqual({ ok: true, notes: [], shared: [] });
+
+    // allowAudioGaps suppresses A1 gap warnings (e.g. vlog/doc pauses) while still flagging overlaps
+    const gapTl = tl([["A", 0, 40], ["A", 100, 40, 40]]);
+    gapTl.tracks.A1.items = [
+      { src: "A", in: 0, len: 40, rec: 0 },
+      { src: "A", in: 100, len: 20, rec: 60 },
+    ];
+    expect(qaOf(gapTl, {}, docPolicy)).toEqual({ ok: true, notes: [], shared: [] });
+    expect(qaOf(gapTl, {}, defaultPolicyFor("short_talking")).notes).toEqual(["A1: a gap of 20 frames at 40"]);
+
+    // Overlaps on A1 are still flagged even when allowAudioGaps is true
+    gapTl.tracks.A1.items = [
+      { src: "A", in: 0, len: 40, rec: 0 },
+      { src: "A", in: 100, len: 20, rec: 30 },
+    ];
+    expect(qaOf(gapTl, {}, docPolicy).notes).toEqual(["A1: two clips overlap at 30"]);
+
+    // minOverlayS respected on V2 (e.g. vlog_pov 0.5s => 15f at 30fps)
+    const vlogPolicy = defaultPolicyFor("vlog_pov");
+    expect(brollMinFrames(30, vlogPolicy)).toBe(15);
+    const v2Tl = tl([["A", 0, 60]]);
+    v2Tl.tracks.V2.items.push({ src: "A", in: 0, len: 18, rec: 0 });
+    expect(qaOf(v2Tl, {}, vlogPolicy)).toEqual({ ok: true, notes: [], shared: [] });
+
+    // targetLufs honors documentary -16 LUFS
+    expect(loudnessNotes({ lufs: -16.5, truePeak: -2 }, docPolicy)).toEqual([]);
+    expect(loudnessNotes({ lufs: -14.2, truePeak: -2 }, docPolicy)).toEqual(["Voice is -14.2 LUFS (target -16 ± 1)"]);
+  });
 });

@@ -4,6 +4,10 @@
  * closest zoom, so each px column has its own value there; a 5 min song takes about 1.4 MB.
  */
 export const PEAKS_PER_SECOND = 600;
+/** Default ceiling for full-file WebAudio decodes (30 MB) so long videos never OOM WKWebView or browser tabs. */
+export const DEFAULT_MAX_BYTES = 30 * 1024 * 1024;
+/** Bounded LRU entry cap for decoded waveform levels. */
+export const MAX_CACHE_ENTRIES = 20;
 
 export interface Levels {
   peak: Float32Array;
@@ -13,51 +17,152 @@ export interface Levels {
 }
 
 const cache = new Map<string, Promise<Levels>>();
+const peakRates = new WeakMap<Float32Array, number>();
+/** Bounded permanent skip cache for URLs that already exceeded a byte cap (avoids repeated 30 MB re-fetches). */
+const MAX_TOO_BIG_ENTRIES = 200;
+const tooBigLimit = new Map<string, number>();
 
-/** A file's levels: fetched and decoded. `maxBytes`: a file bigger than this (or of no known size) isn't read whole. */
+class TooBigError extends Error {
+  constructor() {
+    super("too big");
+    this.name = "TooBigError";
+  }
+}
+
+function noteTooBig(url: string, limit: number): void {
+  const prev = tooBigLimit.get(url) ?? 0;
+  if (tooBigLimit.has(url)) tooBigLimit.delete(url);
+  tooBigLimit.set(url, Math.max(prev, limit));
+  while (tooBigLimit.size > MAX_TOO_BIG_ENTRIES) {
+    const oldest = tooBigLimit.keys().next().value;
+    if (oldest !== undefined) tooBigLimit.delete(oldest);
+  }
+}
+
+function isKnownTooBig(url: string, maxBytes?: number): boolean {
+  const limit = maxBytes ?? DEFAULT_MAX_BYTES;
+  const known = tooBigLimit.get(url);
+  return known !== undefined && known >= limit;
+}
+
+/** Sample rate (peaks/sec) of a Float32Array returned by peaks(), wavePeaks(), or loudest(). */
+export const peakRate = (data: Float32Array): number => peakRates.get(data) ?? PEAKS_PER_SECOND;
+
+function cacheGet(url: string): Promise<Levels> | undefined {
+  const hit = cache.get(url);
+  if (hit) {
+    cache.delete(url);
+    cache.set(url, hit);
+  }
+  return hit;
+}
+
+/** Reads a fetch response into an ArrayBuffer while enforcing a hard byte cap even when Content-Length is missing. */
+async function readCappedBuffer(res: Response, limit: number, stop: AbortController): Promise<ArrayBuffer> {
+  const declared = res.headers.get("content-length");
+  if (declared !== null) {
+    const len = Number(declared);
+    if (!Number.isFinite(len) || len > limit) {
+      stop.abort();
+      throw new TooBigError();
+    }
+  }
+  if (!res.body?.getReader) {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > limit) {
+      stop.abort();
+      throw new TooBigError();
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        void reader.cancel().catch(() => {});
+        stop.abort();
+        throw new TooBigError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out.buffer;
+}
+
+/** A file's levels: fetched and decoded. `maxBytes`: defaults to DEFAULT_MAX_BYTES so huge videos are never read whole. */
 async function read(url: string, maxBytes: number | undefined, stop: AbortController, low = false): Promise<Levels> {
+  const limit = maxBytes ?? DEFAULT_MAX_BYTES;
+  if (isKnownTooBig(url, limit)) throw new TooBigError();
   // the Mac app's local files answer any page (Access-Control-Allow-Origin *), which WebKit refuses with credentials
   const res = await fetch(url, { credentials: url.startsWith("ctlocal:") ? "omit" : "include", signal: stop.signal, ...(low ? { priority: "low" as const } : {}) });
   if (!res.ok) throw new Error(`${res.status}`);
-  if (maxBytes && !(Number(res.headers.get("content-length")) <= maxBytes)) {
-    stop.abort();
-    throw new Error("too big");
+  let buf: ArrayBuffer;
+  try {
+    buf = await readCappedBuffer(res, limit, stop);
+  } catch (e) {
+    if (e instanceof TooBigError) noteTooBig(url, limit);
+    throw e;
   }
-  const audio = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(await res.arrayBuffer());
+  const audio = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(buf);
   return levelsOf(Array.from({ length: audio.numberOfChannels }, (_, c) => audio.getChannelData(c)), audio.sampleRate);
 }
 
 const kept = (url: string, p: Promise<Levels>) => {
+  if (cache.has(url)) cache.delete(url);
   cache.set(url, p);
-  p.catch(() => cache.delete(url));
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  p.catch(() => {
+    if (cache.get(url) === p) cache.delete(url);
+  });
   return p;
 };
 
-/** `maxBytes`: a file bigger than this (or of no known size) is not fetched whole for its sound (a long camera file). */
+/** `maxBytes`: ceiling for full-file download/decode (defaults to DEFAULT_MAX_BYTES). */
 export function levels(url: string, maxBytes?: number): Promise<Levels> {
-  return cache.get(url) ?? kept(url, read(url, maxBytes, new AbortController()));
+  if (isKnownTooBig(url, maxBytes)) return Promise.reject(new TooBigError());
+  return cacheGet(url) ?? kept(url, read(url, maxBytes, new AbortController()));
 }
 
-/** Pre-computed waveform JSON ({ perSecond, peaks }) from the library: ~1 KB, instant, no full-file decode. */
+/** Pre-computed waveform JSON ({ perSecond, peaks }) from the server: ~2-16 KB, instant, no full-file decode. */
 export function waveLevels(url: string): Promise<Levels> {
-  return cache.get(url) ?? kept(url, (async () => {
+  return cacheGet(url) ?? kept(url, (async () => {
     const res = await fetch(url, { credentials: "include" });
     if (!res.ok) throw new Error(`${res.status}`);
     const data = (await res.json()) as { perSecond?: number; peaks?: number[] };
     const perSecond = Number(data?.perSecond);
     if (!(perSecond > 0) || !Array.isArray(data?.peaks) || !data.peaks.length) throw new Error("empty wave");
     const peak = Float32Array.from(data.peaks, (v) => (Number.isFinite(v) && v > 0 ? v : 0));
+    peakRates.set(peak, perSecond);
     const rms = Float32Array.from(peak, (v) => v * 0.7);
     return { peak, rms, perSecond };
   })());
 }
+
+/** Pre-computed waveform peaks alone (~2-16 KB JSON from /peaks or /wave, never decodes the full media file). */
+export const wavePeaks = (url: string): Promise<Float32Array> => waveLevels(url).then((l) => l.peak);
 
 // A video file's levels are read only while nothing plays: one file at a time, at low priority, stopped when playback
 // starts and read again after. Shared with levels() by URL, so a proxy URL from urlOf is simply what gets read.
 type Job = { url: string; maxBytes?: number; done: (l: Levels) => void; fail: (e: unknown) => void };
 const queue: Job[] = [];
 let holds = 0;
-let reading: AbortController | null = null;
+let reading: { stop: AbortController; held: boolean } | null = null;
 const waiting: (() => void)[] = [];
 const holdListeners = new Set<() => void>();
 /** While something plays or the playhead is scrubbed: a promise for when it stops (null: nothing does). The timeline's
@@ -72,20 +177,21 @@ const later = (f: () => void) => (typeof requestIdleCallback === "function" ? re
 
 function pump() {
   if (holds || reading || !queue.length) return;
-  const stop = (reading = new AbortController());
+  const current = (reading = { stop: new AbortController(), held: false });
   later(() => {
     const job = queue.shift();
-    if (holds || !job || stop.signal.aborted) {
+    if (holds || !job || current.held || current.stop.signal.aborted) {
       if (job) queue.unshift(job);
-      if (reading === stop) reading = null;
+      if (reading === current) reading = null;
+      if (!holds && queue.length) pump();
       return;
     }
-    read(job.url, job.maxBytes, stop, true).then(job.done, (e) => {
-      // stopped for playback: back to the front, read again once it stops
-      if (stop.signal.aborted && holds) queue.unshift(job);
+    read(job.url, job.maxBytes, current.stop, true).then(job.done, (e) => {
+      // stopped for playback/scrub (even if released before fetch rejected): back to the front, read again once idle
+      if (current.held && !(e instanceof TooBigError)) queue.unshift(job);
       else job.fail(e);
     }).finally(() => {
-      if (reading === stop) reading = null;
+      if (reading === current) reading = null;
       pump();
     });
   });
@@ -93,7 +199,8 @@ function pump() {
 
 /** A video file's levels, read when nothing plays (see above). */
 export function idleLevels(url: string, maxBytes?: number): Promise<Levels> {
-  return cache.get(url) ?? kept(url, new Promise<Levels>((done, fail) => {
+  if (isKnownTooBig(url, maxBytes)) return Promise.reject(new TooBigError());
+  return cacheGet(url) ?? kept(url, new Promise<Levels>((done, fail) => {
     queue.push({ url, maxBytes, done, fail });
     pump();
   }));
@@ -102,7 +209,10 @@ export function idleLevels(url: string, maxBytes?: number): Promise<Levels> {
 /** Playback running, or a scrub: the waveform reads stop until the returned function is called. */
 export function holdWaves(): () => void {
   holds++;
-  reading?.abort();
+  if (reading) {
+    reading.held = true;
+    reading.stop.abort();
+  }
   for (const fn of holdListeners) fn();
   let once = false;
   return () => {
@@ -145,6 +255,10 @@ export const peaksOf = (channels: Float32Array[], rate: number): Float32Array =>
 export function loudest(list: Float32Array[]): Float32Array {
   const out = new Float32Array(Math.max(0, ...list.map((l) => l.length)));
   for (const l of list) for (let i = 0; i < l.length; i++) if (l[i] > out[i]) out[i] = l[i];
+  if (list.length) {
+    const rate = peakRate(list[0]);
+    if (rate !== PEAKS_PER_SECOND) peakRates.set(out, rate);
+  }
   return out;
 }
 
@@ -154,8 +268,9 @@ export function loudest(list: Float32Array[]): Float32Array {
  * thinned to about 4000 points, each the loudest it stands for.
  */
 export function wavePath(data: Float32Array, from: number, to: number, peak: number): { d: string; n: number } {
-  const a = Math.max(0, Math.floor(from * PEAKS_PER_SECOND));
-  const b = Math.min(data.length, Math.ceil(to * PEAKS_PER_SECOND));
+  const rate = peakRate(data);
+  const a = Math.max(0, Math.floor(from * rate));
+  const b = Math.min(data.length, Math.ceil(to * rate));
   const n = Math.max(1, b - a);
   const per = Math.max(1, Math.ceil(n / 4000));
   const top: string[] = [];
@@ -174,17 +289,42 @@ export function wavePath(data: Float32Array, from: number, to: number, peak: num
  * The scale a file is drawn on, in dB: its loudest peak is the top (1) and its quiet floor (the loudness most of it is
  * louder than) the bottom, so a song mastered loud, whose peaks are all near the top, still shows its beats in the
  * loudness, and a talk with pauses keeps its quiet words. Kept per file.
+ * Computed in O(N) with a 512-bin log-dB histogram (-100..+28 dB, 0.25 dB/bin) instead of sorting a full Float32Array.
  */
+const HIST_BINS = 512;
+const HIST_MIN_DB = -100;
+const HIST_STEP_DB = 0.25;
 const scales = new WeakMap<Levels, { top: number; range: number }>();
 export function scaleOf(lv: Levels): { top: number; range: number } {
   let s = scales.get(lv);
   if (!s) {
     let top = 0;
-    for (const v of lv.peak) if (v > top) top = v;
-    const sorted = lv.rms.filter((v) => v > 1e-5).sort();
-    const floor = sorted.length ? sorted[Math.floor(sorted.length * 0.05)] : 0;
+    for (let i = 0; i < lv.peak.length; i++) if (lv.peak[i] > top) top = lv.peak[i];
+    const bins = new Uint32Array(HIST_BINS);
+    let count = 0;
+    for (let i = 0; i < lv.rms.length; i++) {
+      const v = lv.rms[i];
+      if (v > 1e-5) {
+        const db = 20 * Math.log10(v);
+        const b = Math.max(0, Math.min(HIST_BINS - 1, Math.floor((db - HIST_MIN_DB) / HIST_STEP_DB)));
+        bins[b]++;
+        count++;
+      }
+    }
+    let floorDb = -60; // 20 * log10(1e-3)
+    if (count > 0) {
+      const target = Math.floor(count * 0.05);
+      let acc = 0;
+      for (let b = 0; b < HIST_BINS; b++) {
+        acc += bins[b];
+        if (acc > target) {
+          floorDb = HIST_MIN_DB + (b + 0.5) * HIST_STEP_DB;
+          break;
+        }
+      }
+    }
     const topDb = 20 * Math.log10(top || 1);
-    const range = Math.max(18, Math.min(54, topDb - 20 * Math.log10(floor || 1e-3)));
+    const range = Math.max(18, Math.min(54, topDb - floorDb));
     scales.set(lv, (s = { top: topDb, range }));
   }
   return s;

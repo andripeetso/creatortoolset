@@ -894,3 +894,77 @@ fn mixed_fps_clip_exports_whole_source_in_frame() {
     assert_eq!(v1[1].in_frame, 1.0);
     assert_eq!(v1[2].in_frame, 11.0);
 }
+
+#[test]
+fn native_graphic_clip_layers_and_meta_roundtrip_losslessly() {
+    let mut tl: EdjTimeline = serde_json::from_str(EDJ_FIXTURE).expect("parse fixture");
+    let batch = vec![filmcraft_creator_toolset::NleRunCommand {
+        id: "addGraphic".to_string(),
+        params: serde_json::from_value(serde_json::json!({
+            "at": 1.0,
+            "len": 2.5,
+            "name": "Hook Callout",
+            "layers": [
+                {
+                    "kind": "shape",
+                    "name": "PillBg",
+                    "shape": "rectangle",
+                    "size": [720, 140],
+                    "cornerRadius": 36,
+                    "fill": "#14161FE6",
+                    "position": [540, 1180]
+                },
+                {
+                    "kind": "text",
+                    "name": "Headline",
+                    "text": "EDIT EVERY LAYER",
+                    "font": "Inter",
+                    "size": 72,
+                    "fill": "#FFFFFF",
+                    "shadow": { "color": "#000000", "opacity": 65, "blur": 24 },
+                    "position": [540, 1180],
+                    "keyframes": {
+                        "opacity": [
+                            { "t": 0.0, "v": 0.0, "ease": "ease_out" },
+                            { "t": 0.3, "v": 100.0 }
+                        ]
+                    }
+                }
+            ]
+        }))
+        .expect("params"),
+        clip_ref: None,
+    }];
+    let out = filmcraft_creator_toolset::run_commands(&tl, 0, &[], &batch).expect("addGraphic ok");
+    tl = out.edj;
+
+    // Convert EDJ -> FilmCraft Project and verify ItemKind::Graphic + EffectInstance layers
+    let (proj, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "GraphicRoundtrip").expect("to project");
+    let seq = proj.sequence(seq_id).expect("seq");
+    // V2 had an item at 40..90; our graphic is at 25..87 so auto_track placed it on V3 (index 2).
+    let graphic_clip = seq
+        .video_tracks
+        .iter()
+        .flat_map(|t| t.items.iter())
+        .find(|c| c.effects.iter().any(filmcraft_project::graphic::is_layer))
+        .expect("graphic clip in project");
+    let proj_item = proj.item(graphic_clip.item).expect("graphic project item");
+    assert!(matches!(proj_item.kind, filmcraft_project::ItemKind::Graphic { .. }), "expected ItemKind::Graphic");
+    let layer_count = graphic_clip.effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).count();
+    assert_eq!(layer_count, 2);
+
+    // Export Project -> EDJ and verify lossless round-trip of source kind, layers, and keyframes
+    let exported = project_to_edj(&proj, seq_id, Some(&tl)).expect("to edj");
+    let exp_clip = exported
+        .tracks
+        .values()
+        .flat_map(|t| t.items.iter())
+        .find(|i| !i.graphic_layers.is_empty())
+        .expect("exported graphic clip");
+    assert_eq!(exp_clip.graphic_layers.len(), 2);
+    assert!(exported.sources.get(&exp_clip.src).is_some_and(filmcraft_creator_toolset::EdjSource::is_graphic));
+    let headline = &exp_clip.graphic_layers[1];
+    assert_eq!(headline.effect, filmcraft_project::graphic::TEXT_LAYER);
+    assert_eq!(headline.params.get("opacity").map(|p| p.keyframes.len()), Some(2));
+}
+

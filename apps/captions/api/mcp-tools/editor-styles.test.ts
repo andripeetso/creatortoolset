@@ -138,9 +138,17 @@ describe.skipIf(rootReplaced)("making, changing and picking a style by asking", 
     // a change, by id or by name: only what is sent moves; a number is kept as the route keeps it
     expect((await tool(t.token, "editor_style_save", { id, versions: 9, pace: "tight" })).value).toMatchObject({ id, versions: 5, pace: "tight", target_s: 30 });
     expect((await tool(t.token, "editor_style_save", { id: "tiny FAST", name: "Tiny faster" })).value).toMatchObject({ id, name: "Tiny faster" });
-    // the working size: one of the offered ones, or the footage's own
-    expect((await tool(t.token, "editor_style_save", { id, size: "1080x1920" })).value).toMatchObject({ id, size: "1080x1920" });
-    expect((await styleOf(id)).size).toEqual({ w: 1080, h: 1920 });
+    // the working size: all offered aspect ratios, or the footage's own
+    for (const [key, expected] of [
+      ["1920x1080", { w: 1920, h: 1080 }],
+      ["3840x2160", { w: 3840, h: 2160 }],
+      ["1080x1080", { w: 1080, h: 1080 }],
+      ["1080x1350", { w: 1080, h: 1350 }],
+      ["1080x1920", { w: 1080, h: 1920 }],
+    ] as const) {
+      expect((await tool(t.token, "editor_style_save", { id, size: key })).value).toMatchObject({ id, size: key });
+      expect((await styleOf(id)).size).toEqual(expected);
+    }
     expect((await tool(t.token, "editor_style_save", { id, size: "footage" })).value).toMatchObject({ id, size: "footage" });
     expect((await styleOf(id)).size).toBeNull();
     expect((await styleOf(id)).notes).toBe("Cut it fast with no pauses, and keep the bloopers in");

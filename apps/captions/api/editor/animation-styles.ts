@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { readdirSync } from "node:fs";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import {
@@ -23,28 +23,33 @@ import { picturesInChat } from "../assistant";
 import { jobTurn, type AuthVars } from "../auth";
 import { env } from "../lib/env";
 import { libraryDb } from "../library/db";
-import { currentWorkspaceId, inCurrentWorkspace } from "../lib/workspace-scope";
+import { canReferenceLibraryFromWorkspace } from "../library/access";
+import { currentWorkspaceId, inCurrentWorkspace, workspaceScope } from "../lib/workspace-scope";
+import { workspaceOwnerFor, workspacePermissionsOf } from "../lib/workspaces";
 import { pictureMade } from "../lib/clip-frame";
+import { mayChange } from "../users";
 import { notTyped } from "./own-words";
 import { sourcesWorkspace } from "./store";
-import { change, read, type Saved } from "./styles";
+import { change, changeWorkspaceStyles, listedIn, ownedWorkspaceIds, read, type Saved } from "./styles";
 
 /**
- * Animation styles and carousel styles (contracts/editor-styles.ts): the `animation` and the `carousel` list in the
- * account's styles file (styles.ts), and each style's pictures as files,
- * $DATA_DIR/editor-styles/<username>/<styleId>/<pictureId>.jpg (a style's id is its own across both lists). A style is
- * what the person typed and the pictures they chose: nothing an AI wrote is saved here, and it holds no drawing code.
- * A picture is `made` only when addPicture is called with it, which the 👍 on an edit's card does with a still this
- * account's Mac drew. Every upload is an inspiration, and no route takes a picture's kind from its caller.
+ * Animation styles and carousel styles (contracts/editor-styles.ts):
+ * - Workspace-scoped styles live in $DATA_DIR/workspaces/<workspaceId>/animation-styles.json and their pictures in
+ *   $DATA_DIR/workspaces/<workspaceId>/animation-styles/<styleId>/<pictureId>.jpg, shared by all members of that
+ *   workspace with independent per-workspace caps.
+ * - Solo/legacy account styles live in $DATA_DIR/editor-styles/<username>.json and their pictures in
+ *   $DATA_DIR/editor-styles/<username>/<styleId>/<pictureId>.jpg.
  */
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const USER = /^[a-zA-Z0-9_-]{1,64}$/;
+const USER = /^[a-zA-Z0-9._-]{1,64}$/;
+const SAFE_WS = /^[a-zA-Z0-9._-]{1,128}$/;
+const isSafeWs = (ws: string | undefined): ws is string => !!ws && SAFE_WS.test(ws) && !ws.includes("..");
 /** The biggest file taken as a picture, before it is made small. */
 const UPLOAD_MAX = 20 * 1024 * 1024;
 
 export type StyleKind = "animation" | "carousel";
-/** What sets the two lists apart: how many an account keeps, the longest brief, and where the person finds them. */
+/** What sets the two lists apart: how many an account/workspace keeps, the longest brief, and where the person finds them. */
 const KIND = {
   animation: { most: MAX_ANIMATION_STYLES, brief: ANIMATION_BRIEF_MAX, many: "animation styles", place: "Editor, Animation styles" },
   carousel: { most: MAX_CAROUSEL_STYLES, brief: CAROUSEL_BRIEF_MAX, many: "carousel styles", place: "Designer, Carousel styles" },
@@ -56,19 +61,105 @@ export const briefNotTyped = (kind: StyleKind) =>
 export const BRIEF_NOT_TYPED = briefNotTyped("animation");
 const FULL = `A style keeps at most ${MAX_INSPIRATIONS} inspirations: remove one first`;
 
+interface WorkspaceAnimSaved {
+  animation?: AnimationStyle[];
+  carousel?: AnimationStyle[];
+}
+
+export const workspaceAnimationStylesFile = (workspaceId: string) => path.join(env.dataDir, "workspaces", workspaceId, "animation-styles.json");
+const wsDirOf = (workspaceId: string, styleId: string) => path.join(env.dataDir, "workspaces", workspaceId, "animation-styles", styleId);
 const dirOf = (username: string, styleId: string) => path.join(env.dataDir, "editor-styles", username, styleId);
 
-export const stylesOf = (username: string, kind: StyleKind): AnimationStyle[] => read(username)[kind] ?? [];
-export const animationStyles = (username: string): AnimationStyle[] => stylesOf(username, "animation");
-export const carouselStyles = (username: string): AnimationStyle[] => stylesOf(username, "carousel");
-export const findAnimation = (username: string, id: string): AnimationStyle | null => animationStyles(username).find((s) => s.id === id) ?? null;
-/** A style of either list, in a file read now or in hand. */
-const inFile = (f: Saved, id: string) => [...(f.animation ?? []), ...(f.carousel ?? [])].find((s) => s.id === id) ?? null;
+function readWorkspaceAnim(workspaceId: string): WorkspaceAnimSaved {
+  try {
+    if (!isSafeWs(workspaceId)) return {};
+    const f = JSON.parse(readFileSync(workspaceAnimationStylesFile(workspaceId), "utf8")) as WorkspaceAnimSaved;
+    return {
+      ...(Array.isArray(f.animation) ? { animation: f.animation } : {}),
+      ...(Array.isArray(f.carousel) ? { carousel: f.carousel } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
 
-/** A picture's file, or null when no style of the account has such a picture. */
-export function pictureFile(username: string, styleId: string, pictureId: string): string | null {
+function changeWorkspaceAnim<T>(workspaceId: string, fn: (f: WorkspaceAnimSaved) => T): T {
+  if (!isSafeWs(workspaceId)) throw new Error("Bad workspace id");
+  const f = readWorkspaceAnim(workspaceId);
+  const out = fn(f);
+  if (typeof out === "string") return out;
+  const file = workspaceAnimationStylesFile(workspaceId);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(`${file}.tmp`, JSON.stringify(f, null, 2));
+  renameSync(`${file}.tmp`, file);
+  return out;
+}
+
+/** A style of either list, in a file read now or in hand. */
+const inFile = (f: Pick<Saved, "animation" | "carousel">, id: string) => [...(f.animation ?? []), ...(f.carousel ?? [])].find((s) => s.id === id) ?? null;
+
+/** Workspace id holding `styleId`, or null when stored in legacy account file or absent. */
+function animWorkspaceFor(username: string, styleId: string, ws?: string): string | null {
+  if (isSafeWs(ws) && inFile(readWorkspaceAnim(ws), styleId)) return ws;
+  if (inFile(read(username), styleId)) return null;
+  for (const projId of ownedWorkspaceIds(username)) {
+    if (projId === ws) continue;
+    if (inFile(readWorkspaceAnim(projId), styleId)) return projId;
+  }
+  return null;
+}
+
+export function stylesOf(username: string, kind: StyleKind, workspaceId?: string): AnimationStyle[] {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  if (isSafeWs(ws)) {
+    const wsList = readWorkspaceAnim(ws)[kind] ?? [];
+    const owner = workspaceOwnerFor(username, ws) ?? username;
+    const legacyList = (read(owner)[kind] ?? []).filter(listedIn(ws));
+    if (!legacyList.length) return wsList;
+    const seen = new Set(wsList.map((s) => s.id));
+    const merged = [...wsList];
+    for (const s of legacyList) {
+      if (!seen.has(s.id)) {
+        seen.add(s.id);
+        merged.push(s);
+      }
+    }
+    return merged;
+  }
+  const byId = new Map<string, AnimationStyle>();
+  for (const s of read(username)[kind] ?? []) byId.set(s.id, s);
+  for (const projId of ownedWorkspaceIds(username)) {
+    for (const s of readWorkspaceAnim(projId)[kind] ?? []) byId.set(s.id, s);
+  }
+  return [...byId.values()];
+}
+export const animationStyles = (username: string, workspaceId?: string): AnimationStyle[] => stylesOf(username, "animation", workspaceId);
+export const carouselStyles = (username: string, workspaceId?: string): AnimationStyle[] => stylesOf(username, "carousel", workspaceId);
+export const findAnimation = (username: string, id: string, workspaceId?: string): AnimationStyle | null => animationStyles(username, workspaceId).find((s) => s.id === id) ?? null;
+
+/** A picture's file, or null when no style of the workspace/account has such a picture. */
+export function pictureFile(username: string, styleId: string, pictureId: string, workspaceId?: string): string | null {
   if (!USER.test(username) || !ID.test(styleId) || !ID.test(pictureId)) return null;
-  return inFile(read(username), styleId)?.pictures.some((p) => p.id === pictureId) ? path.join(dirOf(username, styleId), `${pictureId}.jpg`) : null;
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  if (isSafeWs(ws)) {
+    if (inFile(readWorkspaceAnim(ws), styleId)?.pictures.some((p) => p.id === pictureId)) {
+      return path.join(wsDirOf(ws, styleId), `${pictureId}.jpg`);
+    }
+    const owner = workspaceOwnerFor(username, ws);
+    if (owner && owner !== username && inFile(read(owner), styleId)?.pictures.some((p) => p.id === pictureId)) {
+      return path.join(dirOf(owner, styleId), `${pictureId}.jpg`);
+    }
+  }
+  if (inFile(read(username), styleId)?.pictures.some((p) => p.id === pictureId)) {
+    return path.join(dirOf(username, styleId), `${pictureId}.jpg`);
+  }
+  for (const projId of ownedWorkspaceIds(username)) {
+    if (projId === ws) continue;
+    if (inFile(readWorkspaceAnim(projId), styleId)?.pictures.some((p) => p.id === pictureId)) {
+      return path.join(wsDirOf(projId, styleId), `${pictureId}.jpg`);
+    }
+  }
+  return null;
 }
 
 /** The name and the brief a body carries, checked. A string is what is wrong with it. Nothing else of a style can be sent. */
@@ -89,12 +180,27 @@ function clean(body: Record<string, unknown>, kind: StyleKind): { name?: string;
   return out;
 }
 
-export function createAnimation(username: string, body: Record<string, unknown>, kind: StyleKind = "animation", projectId?: string): AnimationStyle | string {
+export function createAnimation(
+  username: string,
+  body: Record<string, unknown>,
+  kind: StyleKind = "animation",
+  projectId?: string,
+  workspaceId?: string,
+): AnimationStyle | string {
   const given = clean(body, kind);
   if (typeof given === "string") return given;
   if (!given.name) return "Give the style a name";
+  const ws = workspaceId ?? projectId;
   const now = Date.now();
-  const style: AnimationStyle = { id: randomUUID(), name: given.name, brief: given.brief ?? "", pictures: [], ...(projectId ? { projectId } : {}), createdAt: now, updatedAt: now };
+  const style: AnimationStyle = { id: randomUUID(), name: given.name, brief: given.brief ?? "", pictures: [], ...(ws ? { projectId: ws } : {}), createdAt: now, updatedAt: now };
+  if (isSafeWs(ws)) {
+    return changeWorkspaceAnim(ws, (f) => {
+      const list = (f[kind] ??= []);
+      if (list.length >= KIND[kind].most) return `A workspace keeps at most ${KIND[kind].most} ${KIND[kind].many}: delete one first`;
+      list.push(style);
+      return style;
+    });
+  }
   return change(username, (f) => {
     const list = (f[kind] ??= []);
     if (list.length >= KIND[kind].most) return `An account keeps at most ${KIND[kind].most} ${KIND[kind].many}: delete one first`;
@@ -104,10 +210,16 @@ export function createAnimation(username: string, body: Record<string, unknown>,
 }
 
 /** Changes the name or the brief. Null: no such style. A string is why it was refused. */
-export function updateAnimation(username: string, id: string, body: Record<string, unknown>, kind: StyleKind = "animation"): AnimationStyle | string | null {
+export function updateAnimation(
+  username: string,
+  id: string,
+  body: Record<string, unknown>,
+  kind: StyleKind = "animation",
+  workspaceId?: string,
+): AnimationStyle | string | null {
   const given = clean(body, kind);
   if (typeof given === "string") return given;
-  return change(username, (f) => {
+  const apply = (f: WorkspaceAnimSaved): AnimationStyle | null => {
     const list = f[kind] ?? [];
     const at = list.findIndex((s) => s.id === id);
     if (at < 0) return null;
@@ -118,26 +230,53 @@ export function updateAnimation(username: string, id: string, body: Record<strin
       ? { earlier: [{ brief: was.brief, at: Math.max(Date.now(), (was.earlier?.[0]?.at ?? 0) + 1) }, ...(was.earlier ?? [])].slice(0, MAX_EARLIER_BRIEFS) }
       : {};
     return (list[at] = { ...was, ...given, ...earlier, updatedAt: Date.now() });
-  });
+  };
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const targetWs = animWorkspaceFor(username, id, ws);
+  return targetWs ? changeWorkspaceAnim(targetWs, apply) : change(username, apply);
 }
 
 /** An earlier brief (by when it was replaced) as the brief again; the one it replaces is kept in its place. Null: no such style or brief. */
-export function restoreBrief(username: string, id: string, at: number, kind: StyleKind = "animation"): AnimationStyle | null {
-  const old = stylesOf(username, kind).find((s) => s.id === id)?.earlier?.find((e) => e.at === at);
+export function restoreBrief(username: string, id: string, at: number, kind: StyleKind = "animation", workspaceId?: string): AnimationStyle | null {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const old = stylesOf(username, kind, ws).find((s) => s.id === id)?.earlier?.find((e) => e.at === at);
   if (!old) return null;
-  const done = updateAnimation(username, id, { brief: old.brief }, kind);
+  const done = updateAnimation(username, id, { brief: old.brief }, kind, ws);
   if (!done || typeof done === "string") return null;
-  // the restored one leaves the list: it is the brief now
-  return change(username, (f) => {
+  const drop = (f: WorkspaceAnimSaved) => {
     const s = inFile(f, id);
     if (!s) return null;
     s.earlier = (s.earlier ?? []).filter((e) => !(e.at === at && e.brief === old.brief));
     return s;
-  });
+  };
+  const targetWs = animWorkspaceFor(username, id, ws);
+  // the restored one leaves the list: it is the brief now
+  return targetWs ? changeWorkspaceAnim(targetWs, drop) : change(username, drop);
 }
 
 /** The style goes with its pictures, and the editing styles that named an animation style name none. False: no such style. */
-export async function deleteAnimation(username: string, id: string, kind: StyleKind = "animation"): Promise<boolean> {
+export async function deleteAnimation(username: string, id: string, kind: StyleKind = "animation", workspaceId?: string): Promise<boolean> {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const targetWs = animWorkspaceFor(username, id, ws);
+  if (targetWs) {
+    const goneWs = changeWorkspaceAnim(targetWs, (f) => {
+      const n = f[kind]?.length ?? 0;
+      const left = (f[kind] = (f[kind] ?? []).filter((s) => s.id !== id));
+      return left.length < n;
+    });
+    if (goneWs) {
+      if (kind === "animation") {
+        changeWorkspaceStyles(targetWs, (f) => {
+          for (const s of f.editing) if (s.animation === id) s.animation = null;
+        });
+        change(username, (f) => {
+          for (const s of f.editing) if (s.animation === id) s.animation = null;
+        });
+      }
+      if (ID.test(id)) await rm(wsDirOf(targetWs, id), { recursive: true, force: true });
+      return true;
+    }
+  }
   const gone = change(username, (f) => {
     const n = f[kind]?.length ?? 0;
     const left = (f[kind] = (f[kind] ?? []).filter((s) => s.id !== id));
@@ -175,15 +314,25 @@ export const tilePictures = (actor: string, dir: string, out: string, h: number,
  * A string is why it was refused. `chat`: the assistant chat's picture it comes from; one the style already has from
  * there is not added again (the style comes back as it is).
  */
-export async function addPicture(username: string, styleId: string, src: string, kind: StylePicture["kind"], chat?: string, video?: string): Promise<AnimationStyle | string | null> {
+export async function addPicture(
+  username: string,
+  styleId: string,
+  src: string,
+  kind: StylePicture["kind"],
+  chat?: string,
+  video?: string,
+  workspaceId?: string,
+): Promise<AnimationStyle | string | null> {
   const full = FULL;
   if (!USER.test(username) || !ID.test(styleId)) return null;
-  const now = inFile(read(username), styleId);
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const targetWs = animWorkspaceFor(username, styleId, ws);
+  const now = targetWs ? inFile(readWorkspaceAnim(targetWs), styleId) : inFile(read(username), styleId);
   if (!now) return null;
   if (chat && now.pictures.some((p) => p.chat === chat)) return now;
   if (video && now.pictures.some((p) => p.video === video)) return now;
   if (kind === "inspiration" && now.pictures.filter((p) => p.kind === kind).length >= MAX_INSPIRATIONS) return full;
-  const dir = dirOf(username, styleId);
+  const dir = targetWs ? wsDirOf(targetWs, styleId) : dirOf(username, styleId);
   const pic: StylePicture = { id: randomUUID(), kind, at: Date.now(), ...(chat ? { chat } : {}), ...(video ? { video } : {}) };
   const file = path.join(dir, `${pic.id}.jpg`);
   await mkdir(dir, { recursive: true });
@@ -193,7 +342,7 @@ export async function addPicture(username: string, styleId: string, src: string,
     return made === "That picture could not be read" ? "That file is not a picture this app can read" : made;
   }
   const dropped: string[] = [];
-  const saved = change(username, (f) => {
+  const mutate = (f: WorkspaceAnimSaved) => {
     const s = inFile(f, styleId);
     if (!s) return null;
     const same = s.pictures.filter((p) => p.kind === kind);
@@ -203,7 +352,8 @@ export async function addPicture(username: string, styleId: string, src: string,
     s.pictures = [...s.pictures.filter((p) => !dropped.includes(p.id)), pic];
     s.updatedAt = Date.now();
     return s;
-  });
+  };
+  const saved = targetWs ? changeWorkspaceAnim(targetWs, mutate) : change(username, mutate);
   if (!saved || typeof saved === "string") await rm(file, { force: true });
   for (const id of dropped) await rm(path.join(dir, `${id}.jpg`), { force: true });
   return saved;
@@ -213,9 +363,12 @@ export async function addPicture(username: string, styleId: string, src: string,
  * Pictures already made small (a style suggestion's stills, style-proposals.ts) added to a style as inspirations, as
  * they are: copied in and recorded at once, with no computer asked. Null: no such style. A string: it holds too many.
  */
-export async function addFitted(username: string, styleId: string, files: string[]): Promise<AnimationStyle | string | null> {
-  if (!USER.test(username) || !ID.test(styleId) || !inFile(read(username), styleId)) return null;
-  const dir = dirOf(username, styleId);
+export async function addFitted(username: string, styleId: string, files: string[], workspaceId?: string): Promise<AnimationStyle | string | null> {
+  if (!USER.test(username) || !ID.test(styleId)) return null;
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const targetWs = animWorkspaceFor(username, styleId, ws);
+  if (!targetWs && !inFile(read(username), styleId)) return null;
+  const dir = targetWs ? wsDirOf(targetWs, styleId) : dirOf(username, styleId);
   await mkdir(dir, { recursive: true });
   const pics: StylePicture[] = [];
   for (const f of files) {
@@ -223,29 +376,33 @@ export async function addFitted(username: string, styleId: string, files: string
     await copyFile(f, path.join(dir, `${pic.id}.jpg`));
     pics.push(pic);
   }
-  const saved = change(username, (f) => {
+  const mutate = (f: WorkspaceAnimSaved) => {
     const s = inFile(f, styleId);
     if (!s) return null;
     if (s.pictures.filter((p) => p.kind === "inspiration").length + pics.length > MAX_INSPIRATIONS) return FULL;
     s.pictures = [...s.pictures, ...pics];
     s.updatedAt = Date.now();
     return s;
-  });
+  };
+  const saved = targetWs ? changeWorkspaceAnim(targetWs, mutate) : change(username, mutate);
   if (!saved || typeof saved === "string") for (const p of pics) await rm(path.join(dir, `${p.id}.jpg`), { force: true });
   return saved;
 }
 
 /** Takes a picture out of a style. Null: no such style or picture. */
-export async function removePicture(username: string, styleId: string, pictureId: string): Promise<AnimationStyle | null> {
-  const file = pictureFile(username, styleId, pictureId);
+export async function removePicture(username: string, styleId: string, pictureId: string, workspaceId?: string): Promise<AnimationStyle | null> {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const file = pictureFile(username, styleId, pictureId, ws);
   if (!file) return null;
-  const saved = change(username, (f) => {
+  const targetWs = animWorkspaceFor(username, styleId, ws);
+  const mutate = (f: WorkspaceAnimSaved) => {
     const s = inFile(f, styleId);
     if (!s) return null;
     s.pictures = s.pictures.filter((p) => p.id !== pictureId);
     s.updatedAt = Date.now();
     return s;
-  });
+  };
+  const saved = targetWs ? changeWorkspaceAnim(targetWs, mutate) : change(username, mutate);
   await rm(file, { force: true });
   return saved;
 }
@@ -259,40 +416,59 @@ const json = async (req: { json: () => Promise<unknown> }): Promise<Record<strin
 /** One list's routes: animation styles inside /api/editor at /animation-styles (routes.ts), carousel styles inside /api/designs at /styles (designs.ts), each before /:id. */
 function stylesApp(kind: StyleKind) {
   const app = new Hono<{ Variables: AuthVars }>();
-  const ofKind = (username: string, id: string) => stylesOf(username, kind).find((s) => s.id === id) ?? null;
+  const tool = kind === "carousel" ? "design" : "editor";
+  const ofKind = (username: string, id: string, ws?: string) => stylesOf(username, kind, ws).find((s) => s.id === id) ?? null;
   const unsaid = briefNotTyped(kind);
+  const forbidden = { error: "Viewers and reviewers cannot edit styles in this workspace", code: "forbidden" };
 
-  // a carousel style is a brand's: each workspace lists its own (one from before workspaces is the first brand's).
-  // An animation style is the account's. By its id either one still opens.
+  const canWrite = (user: AuthVars["user"], ws: string | undefined): boolean => {
+    const wsPerms = ws ? workspacePermissionsOf(user.username, ws) : undefined;
+    return mayChange(user, tool, wsPerms);
+  };
+
   app.get("/", async (c) => {
-    const keep = kind === "carousel" ? await inCurrentWorkspace(c.get("user")) : null;
-    return c.json({ styles: stylesOf(c.get("user").username, kind).filter((s) => !keep || keep(s.projectId)) } satisfies AnimationStylesView);
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    if (ws) return c.json({ styles: stylesOf(user.username, kind, ws) } satisfies AnimationStylesView);
+    const keep = kind === "carousel" ? await inCurrentWorkspace(user) : null;
+    return c.json({ styles: stylesOf(user.username, kind).filter((s) => !keep || keep(s.projectId)) } satisfies AnimationStylesView);
   });
 
   // the brief is the person's own words, also when the assistant saves it (own-words.ts)
   app.post("/", async (c) => {
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    if (!canWrite(user, ws)) return c.json(forbidden, 403);
     const b = await json(c.req);
     if (notTyped(c, b, ["brief"])) return c.json({ error: unsaid, code: "not_typed" }, 409);
-    const made = createAnimation(c.get("user").username, b, kind, kind === "carousel" ? await currentWorkspaceId(c.get("user")) : undefined);
+    const made = createAnimation(user.username, b, kind, ws, ws);
     return typeof made === "string" ? c.json({ error: made, code: "invalid" }, 400) : c.json(made);
   });
 
   // `addBrief` adds a line under the brief the style has (one it already holds is not added twice): what the person
   // wrote before stays, as with an editing style's notes
   app.put("/:id", async (c) => {
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    if (!canWrite(user, ws)) return c.json(forbidden, 403);
     const b = await json(c.req);
     if (notTyped(c, b, ["brief", "addBrief"])) return c.json({ error: unsaid, code: "not_typed" }, 409);
     if (typeof b.addBrief === "string" && b.addBrief.trim()) {
-      const had = ofKind(c.get("user").username, c.req.param("id"))?.brief ?? "";
+      const had = ofKind(user.username, c.req.param("id"), ws)?.brief ?? "";
       const add = b.addBrief.trim();
       b.brief = had.toLowerCase().includes(add.toLowerCase()) ? had : [had, add].filter(Boolean).join("\n");
     }
-    const changed = updateAnimation(c.get("user").username, c.req.param("id"), b, kind);
+    const changed = updateAnimation(user.username, c.req.param("id"), b, kind, ws);
     if (!changed) return c.json(notFound, 404);
     return typeof changed === "string" ? c.json({ error: changed, code: "invalid" }, 400) : c.json(changed);
   });
 
-  app.delete("/:id", async (c) => ((await deleteAnimation(c.get("user").username, c.req.param("id"), kind)) ? c.json({ ok: true }) : c.json(notFound, 404)));
+  app.delete("/:id", async (c) => {
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    if (!canWrite(user, ws)) return c.json(forbidden, 403);
+    return (await deleteAnimation(user.username, c.req.param("id"), kind, ws)) ? c.json({ ok: true }) : c.json(notFound, 404);
+  });
 
   /**
    * Pictures the person adds: each `file` of the form becomes an inspiration. A carousel style also takes `made`: the
@@ -300,21 +476,25 @@ function stylesApp(kind: StyleKind) {
    * from 👍 on a card, cards/routes.ts). Whatever else the form says is not read.
    */
   app.post("/:id/pictures", async (c) => {
-    const user = c.get("user").username;
+    const u = c.get("user");
+    const user = u.username;
+    const ws = await currentWorkspaceId(u);
+    if (!canWrite(u, ws)) return c.json(forbidden, 403);
     const id = c.req.param("id");
-    if (!ofKind(user, id) || !ID.test(id)) return c.json(notFound, 404);
+    if (!ofKind(user, id, ws) || !ID.test(id)) return c.json(notFound, 404);
     const form = await c.req.parseBody({ all: true }).catch(() => ({}) as Record<string, unknown>);
     const as = kind === "carousel" && form.made === "1" ? "made" : "inspiration";
     const files = [form.file].flat().filter((f): f is File => f instanceof File);
     if (!files.length) return c.json({ error: "Send the picture as file", code: "invalid" }, 400);
+    const inWs = isSafeWs(ws) && !!inFile(readWorkspaceAnim(ws), id);
     let style: AnimationStyle | null = null;
     for (const f of files) {
       if (f.size > UPLOAD_MAX) return c.json({ error: "A picture is at most 20 MB", code: "invalid" }, 400);
-      const dir = dirOf(user, id);
+      const dir = inWs ? wsDirOf(ws!, id) : dirOf(user, id);
       const tmp = path.join(dir, `${randomUUID()}.upload`);
       await mkdir(dir, { recursive: true });
       await writeFile(tmp, Buffer.from(await f.arrayBuffer()));
-      const added = await addPicture(user, id, tmp, as).finally(() => rm(tmp, { force: true }));
+      const added = await addPicture(user, id, tmp, as, undefined, undefined, ws).finally(() => rm(tmp, { force: true }));
       if (!added) return c.json(notFound, 404);
       if (typeof added === "string") return c.json({ error: added, code: "invalid" }, 400);
       style = added;
@@ -329,9 +509,12 @@ function stylesApp(kind: StyleKind) {
    * read is passed over too. `added` is how many went in, `full` that the style holds all it keeps.
    */
   app.post("/:id/pictures/chat", async (c) => {
-    const user = c.get("user").username;
+    const u = c.get("user");
+    const user = u.username;
+    const ws = await currentWorkspaceId(u);
+    if (!canWrite(u, ws)) return c.json(forbidden, 403);
     const id = c.req.param("id");
-    if (!ofKind(user, id) || !ID.test(id)) return c.json(notFound, 404);
+    if (!ofKind(user, id, ws) || !ID.test(id)) return c.json(notFound, 404);
     const auth = c.req.header("authorization");
     const sent = /^Bearer ctj_/.test(auth ?? "") ? picturesInChat(user, jobTurn(auth) ?? "") : null;
     if (!sent) return c.json({ error: `Pictures come from the app's own chat. Outside it the user adds them on the style's sheet (${KIND[kind].place}).`, code: "invalid" }, 400);
@@ -340,8 +523,8 @@ function stylesApp(kind: StyleKind) {
     let added = 0;
     let full = false;
     for (const p of sent.slice(-n)) {
-      const had = ofKind(user, id)?.pictures.length ?? 0;
-      const now = await addPicture(user, id, p.file, "inspiration", p.id);
+      const had = ofKind(user, id, ws)?.pictures.length ?? 0;
+      const now = await addPicture(user, id, p.file, "inspiration", p.id, undefined, ws);
       if (!now) return c.json(notFound, 404);
       if (now === FULL) {
         full = true;
@@ -349,7 +532,7 @@ function stylesApp(kind: StyleKind) {
       }
       if (typeof now !== "string" && now.pictures.length > had) added++;
     }
-    return c.json({ style: ofKind(user, id), added, ...(sent.length ? {} : { none: true }), ...(full ? { full: true } : {}) });
+    return c.json({ style: ofKind(user, id, ws), added, ...(sent.length ? {} : { none: true }), ...(full ? { full: true } : {}) });
   });
 
   /**
@@ -359,50 +542,64 @@ function stylesApp(kind: StyleKind) {
    * same request later adds them.
    */
   app.post("/:id/pictures/video", async (c) => {
-    const user = c.get("user").username;
+    const u = c.get("user");
+    const user = u.username;
+    const ws = await currentWorkspaceId(u);
+    if (!canWrite(u, ws)) return c.json(forbidden, 403);
     const id = c.req.param("id");
-    if (!ofKind(user, id) || !ID.test(id)) return c.json(notFound, 404);
+    if (!ofKind(user, id, ws) || !ID.test(id)) return c.json(notFound, 404);
     const b = await json(c.req);
     if (typeof b.clip !== "string" || !b.clip) return c.json({ error: "Give clip: the library video's version id", code: "invalid" }, 400);
-    if (!sourcesWorkspace(user, [b.clip])) return c.json(notFound, 404);
+    const clipLib = libraryDb()
+      .prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
+      .get(b.clip) as { library_id: string } | undefined;
+    if (!sourcesWorkspace(user, [b.clip]) && !(clipLib && canReferenceLibraryFromWorkspace(user, clipLib.library_id, ws))) {
+      return c.json(notFound, 404);
+    }
     const row = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?").get(b.clip) as { probe: string | null } | undefined;
     const dur = row?.probe ? Number((JSON.parse(row.probe) as { duration?: number }).duration) || 0 : 0;
     if (!dur) return c.json({ error: "That video is not ready yet", code: "conflict" }, 409);
     const count = Math.max(1, Math.min(MAX_INSPIRATIONS, Math.round(Number(b.count) || VIDEO_STILLS)));
     const { videoFrame, DesignError } = await import("../designs");
+    const inWs = isSafeWs(ws) && !!inFile(readWorkspaceAnim(ws), id);
     let added = 0;
     for (let k = 0; k < count; k++) {
       const ms = Math.round(((k + 0.5) / count) * dur * 1000);
-      const had = ofKind(user, id)?.pictures.length ?? 0;
+      const had = ofKind(user, id, ws)?.pictures.length ?? 0;
       let frame: Buffer;
       try {
         frame = (await videoFrame(user, b.clip, ms / 1000)).frame;
       } catch (e) {
         if (!(e instanceof DesignError)) throw e;
-        if (e.more?.code === "waiting") return c.json({ style: ofKind(user, id), added, waiting: e.message }, 202);
+        if (e.more?.code === "waiting") return c.json({ style: ofKind(user, id, ws), added, waiting: e.message }, 202);
         return c.json({ error: e.message, code: e.status === 404 ? "not_found" : "invalid" }, e.status === 404 ? 404 : e.status === 409 ? 409 : 400);
       }
-      const dir = dirOf(user, id);
+      const dir = inWs ? wsDirOf(ws!, id) : dirOf(user, id);
       const tmp = path.join(dir, `${randomUUID()}.upload`);
       await mkdir(dir, { recursive: true });
       await writeFile(tmp, frame);
-      const now = await addPicture(user, id, tmp, "inspiration", undefined, `${b.clip}@${ms}`).finally(() => rm(tmp, { force: true }));
+      const now = await addPicture(user, id, tmp, "inspiration", undefined, `${b.clip}@${ms}`, ws).finally(() => rm(tmp, { force: true }));
       if (!now) return c.json(notFound, 404);
-      if (now === FULL) return c.json({ style: ofKind(user, id), added, full: true });
+      if (now === FULL) return c.json({ style: ofKind(user, id, ws), added, full: true });
       if (typeof now === "string") return c.json({ error: now, code: "invalid" }, 400);
       if (now.pictures.length > had) added++;
     }
-    return c.json({ style: ofKind(user, id), added });
+    return c.json({ style: ofKind(user, id, ws), added });
   });
 
   app.post("/:id/restore", async (c) => {
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    if (!canWrite(user, ws)) return c.json(forbidden, 403);
     const at = Number((await json(c.req)).at);
-    const s = Number.isFinite(at) ? restoreBrief(c.get("user").username, c.req.param("id"), at, kind) : null;
+    const s = Number.isFinite(at) ? restoreBrief(user.username, c.req.param("id"), at, kind, ws) : null;
     return s ? c.json(s) : c.json(notFound, 404);
   });
 
-    app.get("/:id/pictures/:pid", async (c) => {
-    const file = ofKind(c.get("user").username, c.req.param("id")) && pictureFile(c.get("user").username, c.req.param("id"), c.req.param("pid"));
+  app.get("/:id/pictures/:pid", async (c) => {
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    const file = ofKind(user.username, c.req.param("id"), ws) && pictureFile(user.username, c.req.param("id"), c.req.param("pid"), ws);
     const bytes = file && (await readFile(file).catch(() => null));
     if (!bytes) return c.json(notFound, 404);
     // a picture never changes under its id
@@ -410,7 +607,10 @@ function stylesApp(kind: StyleKind) {
   });
 
   app.delete("/:id/pictures/:pid", async (c) => {
-    const style = ofKind(c.get("user").username, c.req.param("id")) && (await removePicture(c.get("user").username, c.req.param("id"), c.req.param("pid")));
+    const user = c.get("user");
+    const ws = await currentWorkspaceId(user);
+    if (!canWrite(user, ws)) return c.json(forbidden, 403);
+    const style = ofKind(user.username, c.req.param("id"), ws) && (await removePicture(user.username, c.req.param("id"), c.req.param("pid"), ws));
     return style ? c.json(style) : c.json(notFound, 404);
   });
 

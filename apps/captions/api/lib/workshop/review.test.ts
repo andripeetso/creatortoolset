@@ -117,3 +117,33 @@ describe("the personas' reads in one message", () => {
     expect(joinReads(personas, ["I'd save it.", "half a read"], [null, "Mac offline"])).toBe("Parent\nI'd save it.\n\n———\n\nStranger\nCould not read: Mac offline");
   });
 });
+
+describe("WS-10: configurable review model and format-aware review prompts", () => {
+  it("resolves review model from explicit override, env, or default", async () => {
+    const { DEFAULT_REVIEW_MODEL, reviewModel } = await import("./review");
+    const prev = process.env.WORKSHOP_REVIEW_MODEL;
+    delete process.env.WORKSHOP_REVIEW_MODEL;
+    try {
+      expect(reviewModel()).toBe(DEFAULT_REVIEW_MODEL);
+      expect(reviewModel("claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
+      process.env.WORKSHOP_REVIEW_MODEL = "gpt-5.4";
+      expect(reviewModel()).toBe("gpt-5.4");
+      expect(reviewModel("custom-model")).toBe("custom-model");
+    } finally {
+      if (prev === undefined) delete process.env.WORKSHOP_REVIEW_MODEL;
+      else process.env.WORKSHOP_REVIEW_MODEL = prev;
+    }
+  });
+
+  it("adapts review framing for youtube, newsletter, article, and thread pieces", async () => {
+    const { PERSONAS_SYSTEM } = await import("./review");
+    expect(PERSONAS_SYSTEM).not.toContain("Instagram");
+    const persona = { name: "Reader", about: "You read technical essays." };
+    const yt = newDocument("y1", "s1", "youtube", "YouTube", { text: "Intro\n\nMain body", now: 1 });
+    const nl = newDocument("n1", "s1", "newsletter", "Newsletter", { text: "Subject line\n\nBody paragraph", now: 1 });
+    const art = newDocument("a1", "s1", "article", "Article", { text: "Headline\n\nArgument", now: 1 });
+    expect(buildReviewPrompt({ doc: yt, persona, best: [] }).system).toContain("YouTube video");
+    expect(buildReviewPrompt({ doc: nl, persona, best: [] }).system).toContain("newsletter");
+    expect(buildReviewPrompt({ doc: art, persona, best: [] }).system).toContain("article");
+  });
+});

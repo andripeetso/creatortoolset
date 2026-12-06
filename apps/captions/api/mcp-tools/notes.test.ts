@@ -217,6 +217,22 @@ describe("Video Notes by their tools", () => {
     // someone else's note is not found
     expect(await tool(token, "notes_get", { id: (await tool(anaKey, "notes_list")).out.notes[0].id, add: ["takeaways"] })).toMatchObject({ error: true, text: "Not found, or not this account's." });
   });
+
+  it("notes_transcript paginates long transcripts in full for external MCP clients without truncation", async () => {
+    const id = "aaaaaaaa-4444-4444-8444-444444444444";
+    const dir = seedNote(id, "nico", "Long workshop recording", Date.UTC(2026, 10, 11));
+    const words = Array.from({ length: 3000 }, (_, i) => ({ text: `word${i}`, start: i * 0.5, end: i * 0.5 + 0.4 }));
+    writeFileSync(path.join(dir, "transcript.json"), JSON.stringify({ words }));
+    const first = (await tool(nicoKey, "notes_transcript", { id, offset: 0, limit: 1000 })).out;
+    expect(first.total).toBeGreaterThan(15_000);
+    expect(first.transcript).toHaveLength(1000);
+    expect(first.next_offset).toBe(1000);
+    const second = (await tool(nicoKey, "notes_transcript", { id, offset: first.next_offset, limit: 100_000 })).out;
+    expect(second.next_offset).toBeUndefined();
+    expect(String(first.transcript) + String(second.transcript)).toContain("word0");
+    expect(String(first.transcript) + String(second.transcript)).toContain("word2999");
+    expect(await tool(anaKey, "notes_transcript", { id })).toMatchObject({ error: true, text: "Not found, or not this account's." });
+  });
 });
 
 describe("a fix dropped in the chat", () => {

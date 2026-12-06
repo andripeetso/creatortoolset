@@ -651,4 +651,102 @@ describe("plug-in data and edit references", () => {
     expect(v1).not.toHaveProperty("local");
     expect(v2.local).toBe("/Users/tiny/Shoot/drafts/Main.preview.mp4");
   });
+
+  it("persists localDeviceId and resolves local: true to sourcePath for managers while hiding both on share links", async () => {
+    const place = async (dest: string) => writeFileSync(dest, "fake");
+    const added = await addVersion(undefined, {
+      owner: "owner", name: "MacCut.mp4", mime: "video/mp4", bytes: 4, local: true, localDeviceId: "dev-mac-1",
+    }, place);
+    const id = added!.meta.id;
+    const mine = (await read(app.request(`/assets/${id}`))).asset.versions[0];
+    expect(mine.local).toBe(path.join(dataDir, "review", id, "v1", "source"));
+    expect(mine.localDeviceId).toBe("dev-mac-1");
+
+    const token = (await read(app.request(`/assets/${id}`, patch({ share: { enabled: true } })))).share.token;
+    const shared = (await read(app.request(`/s/${token}`))).asset.versions[0];
+    expect(shared).not.toHaveProperty("local");
+    expect(shared).not.toHaveProperty("localDeviceId");
+  });
+
+  it.skipIf(!hasFfmpeg)("serves /peaks JSON at 25 peaks/sec with disk cache, share-link access, and wave.json fallback", async () => {
+    const { REVIEW_PEAKS_PER_SECOND, writeReviewPeaks } = await import("./review");
+    const av = path.join(dataDir, "peaks-av.mp4");
+    spawnSync("ffmpeg", [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=2",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", av,
+    ]);
+    const asset = await up("peaks-av.mp4", undefined, readFileSync(av));
+    const res = await app.request(`/assets/${asset.id}/v/1/peaks`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { perSecond: number; peaks: number[] };
+    expect(body.perSecond).toBe(REVIEW_PEAKS_PER_SECOND);
+    expect(body.peaks.length).toBeGreaterThanOrEqual(45);
+    expect(Math.max(...body.peaks)).toBeGreaterThan(0.08);
+    const cacheFile = path.join(dataDir, "review", asset.id, "v1", "peaks.json");
+    expect(existsSync(cacheFile)).toBe(true);
+
+    // share link serves the cached peaks too
+    const token = (await read(app.request(`/assets/${asset.id}`, patch({ share: { enabled: true } })))).share.token;
+    const sharedRes = await app.request(`/s/${token}/v/1/peaks`);
+    expect(sharedRes.status).toBe(200);
+    expect(await sharedRes.json()).toEqual(body);
+
+    // silent / audio-less video yields empty peaks without failing
+    const silent = path.join(dataDir, "peaks-silent.mp4");
+    h264(silent);
+    const silentOut = path.join(dataDir, "silent-peaks.json");
+    await writeReviewPeaks(silent, silentOut);
+    expect(existsSync(silentOut)).toBe(true);
+    expect(JSON.parse(readFileSync(silentOut, "utf-8"))).toEqual({ perSecond: REVIEW_PEAKS_PER_SECOND, peaks: [] });
+
+    // wave.json fallback when neither peaks.json nor source exists
+    const fb = await addVersion(undefined, { owner: "owner", name: "WaveFallback.mp4", mime: "video/mp4", bytes: 1 }, async () => {});
+    const fbMeta = await readMeta(fb!.meta.id);
+    fbMeta!.versions[0].status = "ready";
+    fbMeta!.versions[0].duration = 4;
+    writeFileSync(path.join(dataDir, "review", fb!.meta.id, "meta.json"), JSON.stringify(fbMeta));
+    writeFileSync(path.join(dataDir, "review", fb!.meta.id, "v1", "wave.json"), JSON.stringify({ perSecond: 10, peaks: [0.1, 0.5, 0.9, 0.2] }));
+    const fbRes = await app.request(`/assets/${fb!.meta.id}/v/1/peaks`);
+    expect(fbRes.status).toBe(200);
+    const fbJson = (await fbRes.json()) as { perSecond: number; peaks: number[] };
+    expect(fbJson.perSecond).toBe(10);
+    expect(fbJson.peaks).toEqual([0.1, 0.5, 0.9, 0.2]);
+  });
+
+  it("comment replies always inherit parent.version even when body.version is omitted or targets another version", async () => {
+    const { answerComments } = await import("./review");
+    const asset = await up("MultiVer.mp4");
+    // Stack a second version onto the asset
+    await addVersion(asset.id, { owner: "owner", name: "MultiVer-v2.mp4", mime: "video/mp4", bytes: 4 }, async (dest) => writeFileSync(dest, "fake"));
+
+    // Top-level comment on version 1
+    const parent = await read(app.request(`/assets/${asset.id}/comments`, json({ version: 1, t: 1.5, text: "Fix the intro" })));
+    expect(parent.version).toBe(1);
+
+    // Reply omitting `version` entirely succeeds and inherits parent.version === 1
+    const r1Res = await app.request(`/assets/${asset.id}/comments`, json({ parentId: parent.id, text: "On it" }));
+    expect(r1Res.status).toBe(200);
+    const r1 = (await r1Res.json()) as { version: number; parentId?: string };
+    expect(r1.version).toBe(1);
+    expect(r1.parentId).toBe(parent.id);
+
+    // Reply passing mismatched `version: 2` still inherits parent.version === 1 so it stays on V1's thread
+    const r2Res = await app.request(`/assets/${asset.id}/comments`, json({ version: 2, parentId: parent.id, text: "Done on V1" }));
+    expect(r2Res.status).toBe(200);
+    const r2 = (await r2Res.json()) as { version: number; parentId?: string };
+    expect(r2.version).toBe(1);
+
+    // Reply to a non-existent parent returns 400 "That comment is gone"
+    const missing = await app.request(`/assets/${asset.id}/comments`, json({ parentId: "no-such-parent", text: "Hello" }));
+    expect(missing.status).toBe(400);
+
+    // answerComments also inherits cm.version === 1 even if called with version = 2
+    await answerComments(asset.id, 2, "AI Editor", [{ id: parent.id, reply: "Resolved.", resolve: true }]);
+    const listed = (await read(app.request(`/assets/${asset.id}`))).comments as { id: string; parentId?: string; version: number; text: string }[];
+    const aiReply = listed.find((c) => c.parentId === parent.id && c.text === "Resolved.");
+    expect(aiReply?.version).toBe(1);
+  });
 });
+

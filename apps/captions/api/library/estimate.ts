@@ -525,7 +525,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
   // the ones the status classified, by step, class, reason, person and computer: "6 files · Mac Studio is offline"
   if (waitIds.length) {
     const byGroup = new Map<string, LibraryProgress["waiting"][number]>();
-    for (const { id, kind } of db.prepare(`SELECT id, kind FROM jobs j WHERE library_id = ? AND ${NOT_FINISHED_JOB} AND ${CW}`).all(ids, libraryId) as { id: number; kind: string }[]) {
+    for (const { id, kind } of db.prepare(`SELECT id, kind FROM jobs j WHERE library_id = ? AND ${NOT_FINISHED_JOB} AND ${CW} ORDER BY id`).all(ids, libraryId) as { id: number; kind: string }[]) {
       const c = snap!.byJob.get(id)!;
       if (c.wait === "queued") continue;
       const step = STEP_OF[kind] ?? "files";

@@ -226,10 +226,13 @@ describe("workshop_project_update", () => {
     const saved = (await page<Row[]>(cookie, "/api/workshop/projects")).find((p) => p.id === id)!;
     expect(saved).toMatchObject({ notes: "For new dog owners. Never promise results.", audience: "", color: "lime", languages: ["et"] });
 
+    expect((await tool(key, "workshop_project_update", { project: id, languages: ["en", "et"] })).value).toEqual({
+      project: { id, name: "Puppy school", instructions: "For new dog owners. Never promise results.", color: "lime", languages: ["en", "et"] },
+    });
     expect((await tool(key, "workshop_project_update", { project: id, name: "Puppy class", language: "" })).value).toEqual({
       project: { id, name: "Puppy class", instructions: "For new dog owners. Never promise results.", color: "lime" },
     });
-    expect((await tool(key, "workshop_project_update", { project: id })).error).toBe("Nothing to change: give name, instructions, draft_from, color or language.");
+    expect((await tool(key, "workshop_project_update", { project: id })).error).toBe("Nothing to change: give name, instructions, draft_from, color, language, or languages.");
     const nicos = String((await page(await cookieOf("nico"), "/api/workshop/projects", "POST", { name: "Nico's" })).id);
     expect((await tool(key, "workshop_project_update", { project: nicos, name: "Mine now" })).error).toBe("Not found, or not this account's.");
   });
@@ -339,8 +342,9 @@ describe("who writes a piece", () => {
     expect(String(material.project)).toContain(`[${guide}]`);
     expect(String(asked.answer)).toContain("workspace_files reads one");
     expect(String(material.their_rewrites)).toContain("AI wrote:\nUnlock your dog's recall potential today.\n--- The author made it:\nCall them once, then go quiet and wait.");
-    // no Instagram on this project, so no posts of hers: how people talk stands in for them
-    expect(String(material.plain_voice)).toContain("How people sound when they talk to one person.");
+    // no Instagram on this project, so no posts of hers: neutral guidance stands in for them
+    expect(String(material.plain_voice)).toContain("Derive the tone, register, pacing, and language directly from the workspace brief");
+    expect(String(material.plain_voice)).not.toMatch(/sourdough|cycling|Denmark/i);
     expect(String(asked.answer)).toContain("save them with workshop_edit_piece");
     // then its own words are saved
     await tool(key, "workshop_edit_piece", { session: s.id, piece: other.id, blocks: [{ text: "Call once. Then wait." }] });

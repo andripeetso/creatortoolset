@@ -13,18 +13,18 @@ import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { WORK_MIN, type WorkBeat } from "../../contracts/work";
 import { coreKinds, placeOf, type StepContext } from "../editor/engine";
-import { atFor, computers, editOf, either, foldersOf, jobFiles, lightKey, ONLINE_MS, rankOf, type FileRow } from "../editor/reach";
+import { atFor, computers, editOf, either, foldersForDevice, foldersOf, jobFiles, lightKey, ONLINE_MS, rankOf, type FileRow } from "../editor/reach";
 import { downloadsAllowFor } from "./offline";
 import { readEdit, readStep } from "../editor/store";
 import { claimsFresh, mayClaim, offOf, readBalance, type WorkerSeen } from "../lib/balance";
-import { deviceOf, isOnline, listDevices } from "../lib/devices";
+import { canClaimFor, deviceOf, devicesForActor, isOnline, isSharedDevice } from "../lib/devices";
 import { pluginEditorSteps } from "../lib/plugin";
 import { folderFor } from "../lib/storage";
 import { libraryDb } from "../library/db";
 import type { JobRow } from "../library/jobs";
 import { libraryWaits } from "./library-package";
 import { picturesWait } from "./pictures";
-import { serverPreferred, serverWeight, serverWorks, stepWorkspace } from "./server-work";
+import { serverPreferred, serverWeight, serverWorks, stepWorkspace, stepWorkspaceIds } from "./server-work";
 import { mayRunHere } from "./may-run";
 import { tasksWait } from "./tasks";
 
@@ -70,43 +70,57 @@ export function rankFor(d: Device, job: Pick<JobRow, "kind" | "version_id" | "ac
 }
 
 /**
- * Whether computer `d` may take each queued step now (claimStep's `fits`): a step placed on a computer, whose files it
- * gets at, that no free computer of its owner gets at a better way, and that load balancing gives to `d` among those
- * that get at them as well.
+ * Whether computer `d` may take each queued step now (claimStep's `fits`): a step placed on a computer, authorized by
+ * `canClaimFor`, whose files it gets at, that no free authorized computer gets at a better way, and that load balancing
+ * gives to `d` among those that get at them as well.
  */
 export async function fitsWork(d: Device, now = Date.now()): Promise<(job: JobRow) => boolean> {
-  const folders = foldersOf(d.owner);
-  const balance = await readBalance(d.owner);
+  const full = deviceOf(d.id) ?? d;
+  const shared = isSharedDevice(full);
+  const balance = await readBalance(full.owner);
   // the one asking has a free slot, whatever the list says
-  const off = offOf(d.owner);
+  const off = offOf(full.owner);
   // a peer that has not asked for work lately (its worker stopped) holds no step back
-  const peers = computers(d.owner).filter((c) => c.x.id === d.id || (c.free && claimsFresh(c.x, now))).map((c) => (c.x.id === d.id ? d : c.x)).filter((x) => works(x) && !off.has(x.id));
+  const ownPeers = computers(full.owner)
+    .filter((c) => c.x.id === full.id || (c.free && claimsFresh(c.x, now)))
+    .map((c) => (c.x.id === full.id ? full : c.x))
+    .filter((x) => works(x) && !off.has(x.id));
   const serverFree = !libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE state = 'running' AND device IS NULL").get();
   return (job) => {
     if (placeOf(job) !== "computer") return false;
+    const wsIds = stepWorkspaceIds(job.version_id);
+    if (!canClaimFor(full, { actor: job.actor, workspaceIds: wsIds })) return false;
     // the person prefers the server: it goes there first, and to a computer only while the server is busy
     const rows = jobFiles(job);
     if (serverFree && serverFirst(job, rows)) return false;
-    const ranked = peers.map((x) => ({ x, r: rankFor(x, job, rows, folders) }));
-    const mine = ranked.find((p) => p.x.id === d.id)?.r ?? 0;
+    const actor = job.actor ?? full.owner;
+    const peers =
+      shared && actor !== full.owner
+        ? computers(actor, wsIds)
+            .filter((c) => c.x.id === full.id || (c.free && claimsFresh(c.x, now)))
+            .map((c) => (c.x.id === full.id ? full : c.x))
+            .filter((x) => works(x) && !offOf(x.owner).has(x.id))
+        : ownPeers;
+    const ranked = peers.map((x) => ({ x, r: rankFor(x, job, rows, foldersForDevice(actor, x)) }));
+    const mine = ranked.find((p) => p.x.id === full.id)?.r ?? 0;
     const top = Math.max(0, ...ranked.map((p) => p.r));
     if (!mine || mine < top) return false;
     const workers: WorkerSeen[] = ranked
       .filter((p) => p.r === top && p.x.report?.machine)
-      .map(({ x }) => ({ host: x.id, at: x.id === d.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
-    return mayClaim(job.kind, d.id, workers, balance, now, ONLINE_MS);
+      .map(({ x }) => ({ host: x.id, at: x.id === full.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
+    return mayClaim(job.kind, full.id, workers, balance, now, ONLINE_MS);
   };
 }
 
-/** One of the asker's computers that can take this step is online (busy or not): the server's loop leaves it to that one. */
+/** One of the asker's personal or shared workspace/org computers that can take this step is online (busy or not): the server's loop leaves it to that one. */
 export function computerCanTake(job: JobRow): boolean {
   if (!job.actor) return false;
   const off = offOf(job.actor);
-  const own = listDevices((x) => x.owner === job.actor && isOnline(x.id) && works(x) && !off.has(x.id));
-  if (!own.length) return false;
+  const wsIds = stepWorkspaceIds(job.version_id);
+  const pool = devicesForActor(job.actor, wsIds, (x) => isOnline(x.id) && works(x) && !off.has(x.id) && !offOf(x.owner).has(x.id));
+  if (!pool.length) return false;
   const rows = jobFiles(job);
-  const folders = foldersOf(job.actor);
-  return own.some((x) => rankFor(x, job, rows, folders) > 0);
+  return pool.some((x) => rankFor(x, job, rows, foldersForDevice(job.actor!, x)) > 0);
 }
 
 /**
@@ -133,13 +147,21 @@ export const serverOpen = (job: Pick<JobRow, "version_id" | "actor">): boolean =
 /** Whether a step waits that computer `d` would be handed by a work claim now: what its device runner's long poll is told. */
 export async function workWaits(d: Device, now = Date.now()): Promise<boolean> {
   if (!works(d)) return false;
-  if ((await libraryWaits(d, now)) || picturesWait(d) || tasksWait(d, now)) return true;
+  const full = deviceOf(d.id) ?? d;
+  if ((await libraryWaits(full, now)) || picturesWait(full) || tasksWait(full, now)) return true;
   const k = coreKinds();
-  const fits = await fitsWork(d, now);
+  const fits = await fitsWork(full, now);
+  if (isSharedDevice(full)) {
+    return (
+      libraryDb()
+        .prepare(`SELECT * FROM edit_jobs WHERE state = 'queued' AND run_after <= ? AND kind IN (${k.map(() => "?").join(", ")}) ORDER BY id LIMIT 200`)
+        .all(now, ...k) as unknown as JobRow[]
+    ).some(fits);
+  }
   return (
     libraryDb()
       .prepare(`SELECT * FROM edit_jobs WHERE state = 'queued' AND run_after <= ? AND actor = ? AND kind IN (${k.map(() => "?").join(", ")}) ORDER BY id LIMIT 200`)
-      .all(now, d.owner, ...k) as unknown as JobRow[]
+      .all(now, full.owner, ...k) as unknown as JobRow[]
   ).some(fits);
 }
 
@@ -150,10 +172,11 @@ export async function workWaits(d: Device, now = Date.now()): Promise<boolean> {
 export function workWaitLine(owner: string, job: Pick<JobRow, "kind" | "version_id">): string | undefined {
   if (placeOf(job) !== "computer") return undefined;
   const off = offOf(owner);
-  const online = computers(owner).filter((c) => isOnline(c.x.id) && !off.has(c.x.id));
+  const wsIds = stepWorkspaceIds(job.version_id);
+  const online = computers(owner, wsIds).filter((c) => isOnline(c.x.id) && !off.has(c.x.id) && !offOf(c.x.owner).has(c.x.id));
   const rows = jobFiles(job);
   const folders = foldersOf(owner);
-  const can = online.filter((c) => rankFor(c.x, { ...job, actor: owner }, rows, folders) > 0);
+  const can = online.filter((c) => rankFor(c.x, { ...job, actor: owner }, rows, foldersForDevice(owner, c.x)) > 0);
   if (can.some((c) => c.free)) return undefined;
   if (can.length) return `Waits for ${either(can.map((c) => c.x.name))}`;
   const ready = online.filter((c) => works(c.x));
@@ -176,7 +199,7 @@ export function workWaitLine(owner: string, job: Pick<JobRow, "kind" | "version_
   if (ready.length && rows.length) {
     const serverRuns = serverOpen({ ...job, actor: owner });
     const allows = downloadsAllowFor(owner);
-    const missing = rows.find((r) => ready.some((c) => !atFor(r, c.x.id, folders, allows, serverRuns)));
+    const missing = rows.find((r) => ready.some((c) => !atFor(r, c.x.id, foldersForDevice(owner, c.x), allows, serverRuns)));
     if (missing && !serverRuns) {
       const at = missing.mac_path ?? missing.source_path;
       const what = (at && ((folderFor(at, folders, missing.mac_device ?? undefined) ?? folderFor(at, folders))?.folder.name ?? path.basename(at))) || "this footage";

@@ -402,4 +402,53 @@ describe("a cut whose takes have no picture: the B-roll is the whole picture", (
     expect(partialCover.length).toBeGreaterThan(2);
     expect(partialCover.every((i) => i.in >= 180)).toBe(true);
   });
+
+  it("placeBroll honors EditPolicy brollPolicy (none, full_cover, talking_head_cadence) and lookawayCover=false", async () => {
+    const { defaultPolicyFor, mergeEditPolicy } = await import("../../contracts/editor-policy");
+    const tl = fixture(shots, [0, 90, 180, 300]);
+    const pool = [src("clip_a", 1000), src("clip_b", 1000)];
+
+    // brollPolicy: "none" (e.g. vlog_pov) places zero B-roll even with a full pool and look-aways
+    const noneRes = placeBroll(tl, pool, [[100, 140]], () => ["clip_a"], undefined, { policy: defaultPolicyFor("vlog_pov") });
+    expect(noneRes.timeline.tracks.V2.items).toEqual([]);
+
+    // brollPolicy: "full_cover" (e.g. montage_music) covers the entire duration continuously
+    const fullRes = placeBroll(tl, pool, [], () => ["clip_a"], undefined, { policy: defaultPolicyFor("montage_music") });
+    const totalLen = tl.tracks.V1.items.reduce((n, i) => n + i.len, 0);
+    expect(fullRes.timeline.tracks.V2.items.reduce((n, i) => n + i.len, 0)).toBe(totalLen);
+
+    // Custom brollCadence + lookawayCover: false honors extended hookHoldS and ignores look-aways
+    const customCadence = mergeEditPolicy(defaultPolicyFor("short_talking"), {
+      lookawayCover: false,
+      brollCadence: { hookHoldS: 4, ctaHoldS: 3, minS: 1.0, maxS: 2.0, faceHoldS: 1.5 },
+    });
+    const customRes = placeBroll(tl, pool, [[50, 80]], () => ["clip_a"], undefined, { policy: customCadence });
+    expect(customRes.timeline.tracks.V2.items.every((i) => i.rec >= 120)).toBe(true); // 4s * 30fps
+    expect(customRes.notes.some((n) => n.includes("eyes leave"))).toBe(false);
+  });
+
+  it("placeBroll and placeCover preserve drawn .file cards on V2 even when pool is empty or B-roll reruns", () => {
+    const tl = fixture(shots, [0, 90, 180, 300]);
+    tl.sources["card-c1"] = { versionId: "card-c1", name: "Card 1", fps: 30, tc: 0, dur: 60, w: 1080, h: 1920, file: "cards/v1/c1.mp4" };
+    tl.tracks.V2.items = [{ src: "card-c1", in: 0, len: 60, rec: 90 }];
+    const pool = [src("clip_a", 1000), src("clip_b", 1000)];
+
+    // placeBroll with non-empty pool keeps card-c1 and does not overlap [90, 150)
+    const brollRes = placeBroll(tl, pool, [], () => ["clip_a"]);
+    expect(brollRes.timeline.tracks.V2.items.some((i) => i.src === "card-c1" && i.rec === 90)).toBe(true);
+    expect(brollRes.timeline.sources["card-c1"]?.file).toBe("cards/v1/c1.mp4");
+    for (const item of brollRes.timeline.tracks.V2.items) {
+      if (item.src !== "card-c1") expect(item.rec + item.len <= 90 || item.rec >= 150).toBe(true);
+    }
+
+    // placeBroll with empty pool still preserves card-c1
+    const emptyBroll = placeBroll(tl, []);
+    expect(emptyBroll.timeline.tracks.V2.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 90 }]);
+
+    // placeCover with non-empty and empty pool both preserve card-c1
+    const coverRes = placeCover(tl, pool);
+    expect(coverRes.timeline.tracks.V2.items.some((i) => i.src === "card-c1" && i.rec === 90)).toBe(true);
+    const emptyCover = placeCover(tl, []);
+    expect(emptyCover.timeline.tracks.V2.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 90 }]);
+  });
 });

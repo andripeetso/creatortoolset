@@ -79,3 +79,29 @@ describe("sameSiteWrites: auth logout and invite CSRF protection", () => {
     expect(inviteForm.status).toBe(403);
   });
 });
+
+describe("public workshop-share unlock & workspace RBAC enforcement (#4, #5)", () => {
+  it("allows unauthenticated POST /api/workshop-share/:uuid/unlock through the account gate", async () => {
+    const res = await app.request("http://app.example.com/api/workshop-share/11111111-1111-4111-8111-111111111111/unlock", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: "secret" }),
+    });
+    // Reaches the workshop-share route (404 for unknown share) instead of being blocked with 401
+    expect(res.status).toBe(404);
+  });
+
+  it("enforces workspace viewer/reviewer read-only in readOnlyFor and prevents workspace owner/admin from bypassing platform off/read", async () => {
+    const { mayChange, mayUse } = await import("./users");
+    expect(readOnlyFor(account(), "POST", "/api/workshop/sessions", { role: "viewer" })).toBe("workshop");
+    expect(readOnlyFor(account(), "POST", "/api/workshop/sessions", { role: "reviewer" })).toBe("workshop");
+    expect(readOnlyFor(account(), "POST", "/api/workshop/sessions", { role: "editor" })).toBeNull();
+
+    // Platform-level off/read cannot be bypassed by workspace owner/admin role
+    const platformRestricted: SessionUser = { username: "restricted", role: "user", cloud: true, off: ["captions"], read: ["workshop"] };
+    expect(mayUse(platformRestricted, "captions", { role: "owner" })).toBe(false);
+    expect(mayChange(platformRestricted, "workshop", { role: "owner" })).toBe(false);
+    expect(mayChange(platformRestricted, "workshop", { role: "admin" })).toBe(false);
+  });
+});
+

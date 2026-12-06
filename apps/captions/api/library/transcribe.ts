@@ -1,12 +1,12 @@
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
 import { SpeechFailure, providerReason, readVoicePrefs, speechFor } from "../lib/speech";
 import { promptOf, speechCorrector, termsOf } from "../lib/speech-words";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { recordService } from "../lib/service-usage";
-import { transcribeWav } from "../transcribe";
+import { transcribeWavFile } from "../transcribe";
 import { DEVICE_AUDIO, transcribeOnDevice } from "../lib/device-transcribe";
 import { MIC_LIMITS, needComputerOn, transcribeOnComputer, type OwnSound } from "../lib/computer-transcribe";
 import { isThisMachine } from "../lib/devices";
@@ -17,7 +17,8 @@ import { findUser } from "../users";
 import { accountOf } from "./access";
 import { libraryDb } from "./db";
 import { indexAsset } from "./query";
-import { ffmpegTo, NO_DECODER } from "./media/run";
+import { audioMixArgs, decodableAudioStreams, ffprobe, firstDecodableAudioMap } from "./media/probe";
+import { ffmpeg, ffmpegTo, NO_DECODER } from "./media/run";
 import { libraryWorkspace, serverWeight, serverWorks } from "../work/server-work";
 
 /**
@@ -136,7 +137,7 @@ export type Transcribed = { segments: Segment[]; words: TimedWord[]; language: s
 
 async function deepgram(file: string, actor: string, fillers: boolean, languages?: string[]): Promise<Transcribed> {
   const role = isAdminActor(actor) ? "admin" : (findUser(actor)?.role ?? "user");
-  const r = await transcribeWav(await readFile(file), { username: actor, role, cloud: true, off: [] }, { fillers, languages, label: "Media Library: transcripts" });
+  const r = await transcribeWavFile(file, { username: actor, role, cloud: true, off: [] }, { fillers, languages, label: "Media Library: transcripts" });
   if ("error" in r) throw new SpeechFailure(r.reason, "deepgram");
   const words = r.words.map((w) => ({ w: w.text, s: w.start, e: w.end, ...(w.confidence !== undefined ? { c: w.confidence } : {}) }));
   return fixed({ segments: wordsToSegments(r.words), words, language: r.language }, actor);
@@ -148,8 +149,17 @@ const fixed = (t: Transcribed, actor: string | null | undefined): Transcribed =>
   return { ...t, segments: t.segments.map((s) => ({ ...s, text: fix(s.text) })), words: t.words.map((w) => ({ ...w, w: fix(w.w) })) };
 };
 
-// ponytail: OpenAI's endpoint takes 25 MB, about 100 minutes of the 32 kbps audio sent here; longer files need chunks
-async function openai(file: string, key: string, languages?: string[], actor?: string | null): Promise<Transcribed> {
+/** Max single-request upload size for OpenAI's `/audio/transcriptions` (25 MB hard API cap; chunk cleanly above 20 MB). */
+export const OPENAI_CHUNK_MAX_BYTES = 20 * 1024 * 1024;
+
+type OpenAiResponse = {
+  duration?: number;
+  language?: string;
+  segments?: { start: number; end: number; text: string }[];
+  words?: { word: string; start: number; end: number }[];
+};
+
+async function openaiOne(file: string, key: string, languages?: string[], actor?: string | null): Promise<{ segments: Segment[]; words: TimedWord[]; language: string | null; duration: number }> {
   const form = new FormData();
   form.set("file", new Blob([await readFile(file)], { type: "audio/mp4" }), "audio.m4a");
   form.set("model", process.env.OPENAI_TRANSCRIBE_MODEL || "whisper-1");
@@ -173,17 +183,76 @@ async function openai(file: string, key: string, languages?: string[], actor?: s
     throw new SpeechFailure(providerReason(r.status, said), "openai");
   }
   creditBack("OPENAI_API_KEY", key);
-  const data = (await r.json()) as {
-    duration?: number;
-    language?: string;
-    segments?: { start: number; end: number; text: string }[];
-    words?: { word: string; start: number; end: number }[];
-  };
-  void recordService({ service: "OPENAI_API_KEY", key, actor, label: "Media Library: transcripts", units: (data.duration ?? 0) / 60, unit: "audio minutes" });
+  const data = (await r.json()) as OpenAiResponse;
   const segments = (data.segments ?? []).map((s) => ({ start: s.start, end: s.end, text: s.text.trim() })).filter((s) => s.text);
   const words = (data.words ?? []).map((w) => ({ w: w.word.trim(), s: w.start, e: w.end })).filter((w) => w.w);
-  return fixed({ segments, words, language: data.language ?? null }, actor);
+  const duration = Number(data.duration) || 0;
+  return { segments, words, language: data.language ?? null, duration };
 }
+
+/**
+ * Transcribes an `.m4a` file via OpenAI's `/audio/transcriptions`. Files exceeding `maxBytes` (20 MB default, well under
+ * OpenAI's 25 MB limit) are split into sequential segments via ffmpeg and stitched back with accumulated offsets.
+ */
+export async function openaiTranscribe(file: string, key: string, languages?: string[], actor?: string | null, maxBytes = OPENAI_CHUNK_MAX_BYTES): Promise<Transcribed> {
+  const bytes = (await stat(file)).size;
+  if (bytes <= maxBytes) {
+    const res = await openaiOne(file, key, languages, actor);
+    void recordService({ service: "OPENAI_API_KEY", key, actor, label: "Media Library: transcripts", units: res.duration / 60, unit: "audio minutes" });
+    return fixed({ segments: res.segments, words: res.words, language: res.language }, actor);
+  }
+  const chunkDir = `${file}.chunks-${randomUUID()}`;
+  await mkdir(chunkDir, { recursive: true });
+  try {
+    const totalDur = await ffprobe(file, ["-show_entries", "format=duration"])
+      .then((j) => Number(j.format?.duration) || 0)
+      .catch(() => 0);
+    const parts = Math.max(2, Math.ceil((bytes * 1.25) / maxBytes));
+    const segSeconds = totalDur > 0 ? Math.max(1, Math.floor(totalDur / parts)) : 600;
+    const pattern = path.join(chunkDir, "part-%03d.m4a");
+    try {
+      await ffmpeg(["-i", file, "-f", "segment", "-segment_time", String(segSeconds), "-reset_timestamps", "1", "-c", "copy", pattern]);
+    } catch {
+      // Clear any partial chunks written before `-c copy` failed so they aren't mixed into the re-encoded split.
+      await rm(chunkDir, { recursive: true, force: true });
+      await mkdir(chunkDir, { recursive: true });
+      await ffmpeg(["-i", file, "-f", "segment", "-segment_time", String(segSeconds), "-reset_timestamps", "1", "-c:a", "aac", "-b:a", "32k", pattern]);
+    }
+    const files = (await readdir(chunkDir))
+      .filter((n) => n.endsWith(".m4a"))
+      .sort()
+      .map((n) => path.join(chunkDir, n));
+    if (!files.length) throw new Error("Failed to split audio for OpenAI transcription");
+    const allSegments: Segment[] = [];
+    const allWords: TimedWord[] = [];
+    let language: string | null = null;
+    let offset = 0;
+    const r3 = (x: number) => Math.round(x * 1000) / 1000;
+    for (const part of files) {
+      const res = await openaiOne(part, key, languages, actor);
+      if (!language && res.language) language = res.language;
+      for (const s of res.segments) allSegments.push({ start: r3(s.start + offset), end: r3(s.end + offset), text: s.text });
+      for (const w of res.words) allWords.push({ w: w.w, s: r3(w.s + offset), e: r3(w.e + offset) });
+      const probedDur =
+        res.duration > 0
+          ? res.duration
+          : await ffprobe(part, ["-show_entries", "format=duration"])
+              .then((j) => Number(j.format?.duration) || 0)
+              .catch(() => 0);
+      const lastEnd = Math.max(res.segments.at(-1)?.end ?? 0, res.words.at(-1)?.e ?? 0);
+      const partDur = probedDur > 0 ? probedDur : Math.max(lastEnd, segSeconds);
+      if (!(partDur > 0)) break;
+      offset += partDur;
+    }
+    void recordService({ service: "OPENAI_API_KEY", key, actor, label: "Media Library: transcripts", units: offset / 60, unit: "audio minutes" });
+    return fixed({ segments: allSegments, words: allWords, language }, actor);
+  } finally {
+    await rm(chunkDir, { recursive: true, force: true });
+  }
+}
+
+const openai = (file: string, key: string, languages?: string[], actor?: string | null): Promise<Transcribed> =>
+  openaiTranscribe(file, key, languages, actor);
 
 /** On this computer: `status` names the run for whoever shows what it is doing (deviceStatus). */
 async function device(file: string, status: string, actor: string | null): Promise<Transcribed> {
@@ -206,13 +275,19 @@ async function computer(file: string | OwnSound, actor: string, model: string, l
  */
 export const soundArgs = (wav: boolean): string[] => ["-vn", "-ac", "1", "-ar", "16000", ...(wav ? ["-c:a", "pcm_s16le"] : ["-c:a", "aac", "-b:a", "32k"])];
 
-/** Extracts the sound for transcription; retries with `-map 0:a:0` when ffmpeg's default pick lands on an undecodable track (iPhone spatial `apac`). */
+/**
+ * Extracts the sound for transcription. Multi-track recordings (e.g. mic + desktop/guest tracks) mix all decodable
+ * audio streams via `amix` so no speaker track is silently dropped. Retries with the first decodable audio stream when
+ * ffmpeg hits an undecodable spatial track (iPhone `apac`).
+ */
 export async function cutSound(out: string, src: string, args: string[], soon?: boolean): Promise<void> {
+  const streams = await decodableAudioStreams(src);
+  const mix = audioMixArgs(streams);
   try {
-    await ffmpegTo(out, ["-i", src, ...args], soon);
+    await ffmpegTo(out, ["-i", src, ...mix, ...args], soon);
   } catch (err) {
     if (!NO_DECODER.test(String(err))) throw err;
-    await ffmpegTo(out, ["-i", src, "-map", "0:a:0", ...args], soon);
+    await ffmpegTo(out, ["-i", src, ...firstDecodableAudioMap(streams), ...args], soon);
   }
 }
 

@@ -32,18 +32,26 @@ const on = (tl: Timeline, t: AnyTrackId) => {
   return !tr || tr.hidden || tr.mute ? [] : tr.items.filter((i) => i.enabled !== false);
 };
 
-/** The picture tracks with anything on them: V1..V9 whenever they have enabled items. */
-export const edlTracks = (tl: Timeline): AnyTrackId[] => trackIdsOf(tl.tracks, "V").filter((t) => on(tl, t).length);
+/** All active EDL tracks: V1..V9 (with V1 carrying A1) plus active extra audio tracks A2..A9 (or A1 if V1 is empty). */
+export const edlTracks = (tl: Timeline): AnyTrackId[] => {
+  const video = trackIdsOf(tl.tracks, "V").filter((t) => on(tl, t).length);
+  const audio = trackIdsOf(tl.tracks, "A").filter((t) => (t !== "A1" || !video.includes("V1")) && on(tl, t).length);
+  return [...video, ...audio];
+};
 
-/** One picture track (`track`, V1 by default) as an EDL; `files` maps each source key to its media path. */
+/** One picture or audio track (`track`, V1 by default) as an EDL; `files` maps each source key to its media path. */
 export function toEdl(tl: Timeline, files: Record<string, string>, track: AnyTrackId = "V1"): string {
   const t0 = 3600 * Math.round(tl.fps);
-  const pics = on(tl, track);
+  const isAudio = track.startsWith("A");
+  const items = on(tl, track);
   const voice = track === "V1" ? on(tl, "A1") : [];
-  const events = [
-    ...pics.map((i) => ({ i, ch: voice.some((a) => same(a, i)) ? "AA/V" : "V" })),
-    ...voice.filter((a) => !pics.some((v) => same(a, v))).map((i) => ({ i, ch: "A" })),
-  ].sort((a, b) => a.i.rec - b.i.rec || (a.ch === "A" ? 1 : 0) - (b.ch === "A" ? 1 : 0));
+  const audioCh = track === "A1" ? "A" : track;
+  const events = isAudio
+    ? items.map((i) => ({ i, ch: audioCh })).sort((a, b) => a.i.rec - b.i.rec)
+    : [
+        ...items.map((i) => ({ i, ch: voice.some((a) => same(a, i)) ? "AA/V" : "V" })),
+        ...voice.filter((a) => !items.some((v) => same(a, v))).map((i) => ({ i, ch: "A" })),
+      ].sort((a, b) => a.i.rec - b.i.rec || (a.ch === "A" ? 1 : 0) - (b.ch === "A" ? 1 : 0));
   const out = [`TITLE: ${tl.name.replace(/[\r\n]+/g, " ")}${track === "V1" ? "" : ` ${track}`}`, "FCM: NON-DROP FRAME", ""];
   events.forEach(({ i, ch }, k) => {
     const s = tl.sources[i.src];

@@ -1,4 +1,4 @@
-import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_BOOLEANS, DESIGN_EFFECTS, DESIGN_MASKS, DESIGN_GAP, DESIGN_GRADIENTS, DESIGN_HEADS, DESIGN_LIMITS, DESIGN_PICTURE_MODES, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_SHAPES, EFFECTS_MAX, INSTANCE_FIXED, INSTANCE_FROM_MAIN, DESIGN_FLOW_ALIGNS, DESIGN_SIZINGS, type AutoLayout, type DesignPage, type Sizing, type Effect, type Pin, type Gradient, type GroupLayer, type ImageLayer, type Layer, type Paint, type PaintLook, type Radius, type Stroke, type TextLayer, type TextRun, type TextStyle, type DesignStyles, type DesignTextStyle, TEXT_STYLE_FIELDS } from "../../contracts/design";
+import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_BOOLEANS, DESIGN_EFFECTS, DESIGN_MASKS, DESIGN_GAP, DESIGN_GRADIENTS, DESIGN_HEADS, DESIGN_LIMITS, DESIGN_PICTURE_MODES, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_SHAPES, DESIGN_TEXT_ROLES, EFFECTS_MAX, INSTANCE_FIXED, INSTANCE_FROM_MAIN, DESIGN_FLOW_ALIGNS, DESIGN_SIZINGS, type AutoLayout, type DesignPage, type DesignTextRole, type Sizing, type Effect, type Pin, type Gradient, type GroupLayer, type ImageLayer, type Layer, type Paint, type PaintLook, type Radius, type Stroke, type TextLayer, type TextRun, type TextStyle, type DesignStyles, type DesignTextStyle, TEXT_STYLE_FIELDS } from "../../contracts/design";
 import { splitSlideAreas } from "../../src/lib/carousel-visualize";
 import { DESIGN_FONTS } from "../../src/lib/design/fonts";
 import { normalRuns, RUNS_MAX } from "../../src/lib/design/runs";
@@ -16,6 +16,15 @@ import { STYLE_ID, STYLE_KINDS, styled, unlinked } from "../../src/lib/design/st
  * colour or font the app does not have becomes one it has, and a layer that cannot be drawn is left out with a note.
  * Nothing here runs anything: a drawing is SVG shapes only (safeSvg).
  */
+
+const SLIDE_COUNTER_RE = /^(?:slide\s+)?\d{1,3}\s*[/|·–—-]\s*\d{1,3}$/i;
+const HANDLE_RE = /^@[\p{L}\p{N}._-]{1,60}$/u;
+/** Decorative chrome (explicit meta/badge/counter/cta/brand role, slide counter, or @handle) is exempt from word-lock. */
+export const isDecorativeChrome = (role: DesignTextRole | undefined, text: string): boolean => {
+  if (role !== undefined) return true;
+  const trimmed = text.trim();
+  return SLIDE_COUNTER_RE.test(trimmed) || HANDLE_RE.test(trimmed);
+};
 
 const FONTS = DESIGN_FONTS.map((f) => f.family);
 export const DEFAULT_FONT = "Inter";
@@ -528,8 +537,11 @@ function cleanLayer(raw: unknown, r: PageRules, say: (why: string) => void, own:
       say("a text with no words: left out");
       return null;
     }
-    // its words are a run of the page's own words, whole words: not a part of one, not letters out of two
-    if (own !== undefined && !inWords(own, text)) {
+    // its words are a run of the page's own words, whole words: not a part of one, not letters out of two.
+    // Decorative chrome (explicit meta/badge/counter/cta/brand role, slide counters like "1/6", or @handles)
+    // is allowed alongside the slide's script words so designers can add brand handles, badges, and counters.
+    const role = typeof raw.role === "string" && DESIGN_TEXT_ROLES.includes(raw.role as DesignTextRole) ? (raw.role as DesignTextRole) : undefined;
+    if (own !== undefined && !inWords(own, text) && !isDecorativeChrome(role, text)) {
       say(`“${text.replace(/\s+/g, " ").slice(0, 60)}” is not in its own words: left out`);
       return null;
     }
@@ -549,6 +561,7 @@ function cleanLayer(raw: unknown, r: PageRules, say: (why: string) => void, own:
       type: "text" as const,
       ...place,
       text,
+      ...(role ? { role } : {}),
       font: oneOf(raw.font, fonts, DEFAULT_FONT),
       size: round(num(raw.size, 8, 600, 48)),
       color: color(raw.color, "#111111"),

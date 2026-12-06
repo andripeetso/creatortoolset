@@ -166,7 +166,8 @@ describe.skipIf(rootReplaced)("AI Editor export", () => {
     const lane = (id: string) => view.tracks.find((t) => t.id === id)!.items.map((i) => [i.rec, i.len]);
     expect(lane("V1")).toEqual(lane("A1"));
     expect(Object.values(timelineSources("Tiny.xml", xml))).toEqual([files.ver_a, files.ver_b]);
-    expect(xml).toContain("<in>300</in><out>420</out>"); // 60 frames at 29.97 are 120 of Take B's 59.94
+    expect(xml).toContain("<in>150</in><out>210</out>"); // 59.94fps source in=300 (5.005s) expressed in 29.97fps clipitem frames (150..210)
+    expect(xml).toContain("<timebase>60</timebase><ntsc>TRUE</ntsc>"); // native 59.94fps preserved on <file>
     expect(view.markers.map((m) => [m.frame, m.name])).toEqual([[0, "L1"], [45, "L2"]]);
     expect(lane("V1")).toEqual([[0, 45], [45, 60]]);
   });
@@ -346,5 +347,119 @@ describe.skipIf(rootReplaced)("AI Editor export", () => {
     expect(otio).toContain(`"target_url": "${original}"`);
     // what Review reads back from either file: the original's path, which "Find the original files" looks for by name
     for (const [name, text] of [["Proxy edit.fcpxml", fcpxml], ["Proxy edit.otio", otio]]) expect(Object.values(timelineSources(name, text))).toEqual([original]);
+  });
+
+  it("multi-track export emits V1..V4 and A1..A4 with audio gain_db and markers across FCPXML, FCP 7 XML, OTIO, and EDL", () => {
+    const tl = twoCuts();
+    tl.tracks.V2.items = [{ src: "ver_b", in: 0, len: 20, rec: 10 }];
+    tl.tracks.V3 = { name: "Video 3", items: [{ src: "ver_a", in: 12, len: 15, rec: 50 }] };
+    tl.tracks.V4 = { name: "Video 4", items: [{ src: "ver_b", in: 10, len: 10, rec: 70 }] };
+    tl.tracks.A1.items[0] = { ...tl.tracks.A1.items[0]!, gainDb: -2.5 };
+    tl.tracks.A2.items = [{ src: "ver_a", in: 0, len: 90, rec: 0, gainDb: -14 }];
+    tl.tracks.A3.items = [{ src: "ver_b", in: 0, len: 15, rec: 45, gainDb: -6 }];
+    tl.tracks.A4 = { name: "Audio 4", items: [{ src: "ver_a", in: 0, len: 20, rec: 60, ...({ gain_db: -9 } as object) }] };
+
+    // FCPXML 1.10: V2..V4 on lanes +1..+3, A2..A4 on lanes -1..-3, <adjust-volume>, and <marker>
+    const fcpxml = toFcpxml(tl, files);
+    expect(fcpxml).toContain('lane="1"');
+    expect(fcpxml).toContain('lane="2"');
+    expect(fcpxml).toContain('lane="3"');
+    expect(fcpxml).toContain('lane="-1"');
+    expect(fcpxml).toContain('lane="-2"');
+    expect(fcpxml).toContain('lane="-3"');
+    expect(fcpxml).toContain('<adjust-volume amount="-2.5dB"/>');
+    expect(fcpxml).toContain('<adjust-volume amount="-14dB"/>');
+    expect(fcpxml).toContain('<adjust-volume amount="-6dB"/>');
+    expect(fcpxml).toContain('<adjust-volume amount="-9dB"/>');
+    expect(fcpxml).toContain('value="L1"');
+    expect(fcpxml).toContain('value="L2"');
+
+    // Premiere FCP 7 XML: 4 video tracks, 4 audio tracks, Audio Levels filter, sequence markers
+    const xml = toFcp7Xml(tl, files);
+    const videoSection = xml.match(/^ {6}<video>[\s\S]*?^ {6}<\/video>/m)![0];
+    const audioSection = xml.match(/^ {6}<audio>[\s\S]*?^ {6}<\/audio>/m)![0];
+    expect(videoSection.match(/<track>/g)).toHaveLength(4);
+    expect(audioSection.match(/<track>/g)).toHaveLength(4);
+    expect(audioSection).toContain("<effectid>audiolevels</effectid>");
+    expect(audioSection).toContain("<parameterid>gaindb</parameterid><name>Gain (dB)</name><value>-14</value>");
+    expect(xml).toContain("<marker><name>L1</name>");
+    expect(importTimeline("Multi.xml", xml).tracks.map((t) => t.id)).toEqual(["V4", "V3", "V2", "V1", "A1", "A2", "A3", "A4"]);
+
+    // OTIO: all 8 tracks, gain_db metadata + Fairlight volume effect, markers
+    const otio = JSON.parse(otioText(toOtio(tl, files)));
+    expect(otio.tracks.children).toHaveLength(8);
+    const a4 = otio.tracks.children.find((t: { name: string }) => t.name === "Audio 4");
+    expect(a4.children.find((c: { OTIO_SCHEMA: string }) => c.OTIO_SCHEMA === "Clip.2").metadata.gain_db).toBe(-9);
+    expect(otio.tracks.markers).toHaveLength(2);
+
+    // EDL: enumerates V1..V4 and A2..A4 cleanly
+    expect(edlTracks(tl)).toEqual(["V1", "V2", "V3", "V4", "A2", "A3", "A4"]);
+    const a2Edl = toEdl(tl, files, "A2");
+    expect(a2Edl).toContain("TITLE: Tiny Acrobatics v1 A2");
+    expect(a2Edl).toContain("001  AX       A2    C");
+  });
+
+  it("bundles post/ processed clips into export zip under media/post/ and supports renewable 7-30d manifest & relative paths", async () => {
+    const { saveStep } = await import("./store");
+    const e = (await createEdit("mem-a", { name: "Post Handover", sources: ["ver_4"] }))!;
+    const tl = twoCuts();
+    tl.sources = { ver_4: { ...tl.sources.ver_a!, versionId: "ver_4" } };
+    for (const t of ["V1", "A1"] as const) tl.tracks[t].items = tl.tracks[t].items.map((i) => ({ ...i, src: "ver_4" }));
+    await saveDraft(e.id, "v1", { timeline: tl, notes: [] });
+    // Simulate a finished post-processing clip on server disk
+    const postDir = path.join(editDir(e.id), "post", "v1", "denoise");
+    mkdirSync(postDir, { recursive: true });
+    const postClip = path.join(postDir, "Take A clean.mov");
+    writeFileSync(postClip, "fake-post-mov-bytes");
+    await saveStep(e.id, "post", { v1: { files: { ver_4: postClip }, notes: [] } });
+
+    const login = await app.request("/api/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "mem-a", password: "password1" }) });
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const get = (q: string) => app.request(`/api/editor/${e.id}/drafts/v1/export${q}`, { headers: { cookie } });
+
+    // Zip bundles media/post/Take A clean.mov and media/manifest.json without leaking server-disk paths
+    const zipBuf = Buffer.from(await (await get("?format=zip&ttlDays=14")).arrayBuffer());
+    const zipStr = zipBuf.toString("latin1");
+    expect(zipStr).toContain("Post Handover v1/media/post/Take A clean.mov");
+    expect(zipStr).toContain("Post Handover v1/media/manifest.json");
+    expect(zipStr).not.toContain(postDir);
+
+    // Renewable manifest endpoint clamps ttlDays to 7..30
+    const mDefault = (await (await get("?format=manifest&ttlDays=2")).json()) as {
+      ttlDays: number;
+      renewable: boolean;
+      renewPath: string;
+    };
+    expect(mDefault.ttlDays).toBe(7);
+    expect(mDefault.renewable).toBe(true);
+    expect(mDefault.renewPath).toContain("format=manifest");
+    const mClamped = (await (await get("?format=manifest&ttlDays=90")).json()) as { ttlDays: number };
+    expect(mClamped.ttlDays).toBe(30);
+
+    // Relative single-file export maps post/ clips to project-relative media/post/... for multi-machine agencies
+    const relOtio = await (await get("?format=otio&relative=1")).text();
+    expect(relOtio).toContain('"target_url": "media/post/Take A clean.mov"');
+    expect(relOtio).not.toContain(postDir);
+  });
+
+  it("toFcpxml handles fractional frames without infinite recursion and separates solo A1 (-1) from A2 (-2)", () => {
+    const tl: Timeline = {
+      name: "Audio Only",
+      fps: 29.97,
+      width: 1080,
+      height: 1920,
+      sources: {
+        ver_a: { versionId: "ver_a", name: "Voice", fps: 29.97, tc: 0, dur: 300, w: 0, h: 0 },
+        ver_b: { versionId: "ver_b", name: "Music", fps: 29.97, tc: 0, dur: 300, w: 0, h: 0 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    tl.tracks.A1.items = [{ src: "ver_a", in: 10.4, len: 45.6, rec: 0 }];
+    tl.tracks.A2.items = [{ src: "ver_b", in: 0, len: 45, rec: 0, gainDb: -12 }];
+    const xml = toFcpxml(tl, { ver_a: "/tmp/voice.wav", ver_b: "/tmp/music.wav" });
+    expect(xml).toContain('lane="-1"');
+    expect(xml).toContain('lane="-2"');
+    expect(xml).not.toContain("NaN");
   });
 });

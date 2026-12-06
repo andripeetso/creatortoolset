@@ -227,9 +227,9 @@ describe.skipIf(rootReplaced)("AI Editor: edits and who sees them", () => {
     // an older version's edits, no edits, and an edit that can't be made change nothing
     expect((await cut({ asset: "rev-1", n: 1, edits })).status).toBe(409);
     expect((await cut({ asset: "rev-1", n: 2, edits: [] })).status).toBe(400);
-    const refused = await cut({ asset: "rev-1", n: 2, edits: [...edits, { key: "A1:0", label: "First voice", move: 5 }] });
+    const refused = await cut({ asset: "rev-1", n: 2, edits: [...edits, { key: "V1:0", label: "First shot", head: 60 }] });
     expect(refused.status).toBe(400);
-    expect((await json(refused)).error).toBe("First voice: a voice stays with its picture, it can only be cut or removed");
+    expect((await json(refused)).error).toBe("First shot: no more footage there");
     expect(readDraft(id, "v1")!.timeline.tracks.V1.items).toHaveLength(3);
 
     const e = await json<Edit>(cut({ asset: "rev-1", n: 2, edits }));
@@ -517,7 +517,7 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect(await json(clip("ver_a1"))).toEqual({ source: { versionId: "ver_a1", name: "Take 1", fps: 25, tc: 0, dur: 50, w: 1920, h: 1080 }, sound: true });
   });
 
-  it("the editor's whole timeline: judged, kept with every field it doesn't know; version 2 and fields the renders don't draw refused", async () => {
+  it("the editor's whole timeline: judged, kept with every field it doesn't know; unsupported versions and tracks refused", async () => {
     const id = await made();
     const timeline = { ...cutOf(), speakers: [{ rec: 0, len: 30, speaker: 1 }] };
     // gain on a picture clip: not drawn, but the draft came with it, so it stays
@@ -529,7 +529,8 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     expect(gotDraft.size).toMatchObject({ w: 1080, h: 1920 });
     expect(typeof gotDraft.rhythm).toBe("string");
     expect(gotDraft.rhythm!.length).toBeGreaterThan(0);
-    expect(rendersOf(timeline).tracks.V1).not.toContain("rot");
+    expect(rendersOf(timeline).edj_version).toBe(2);
+    expect(rendersOf(timeline).tracks.V1).toContain("rot");
     const { toNle } = await import("../../src/lib/nle/draft");
     const nle = toNle(timeline as never);
     nle.tracks.V1.items[1]!.len = 20; // a trim
@@ -537,14 +538,8 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     const put = (tl: unknown, user = "maker") => call(user, "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: tl });
     expect((await put(nle, "other")).status).toBe(404);
     expect((await put({})).status).toBe(400);
-    // keys are version 2: refused, never saved down; the draft as it was
-    const keyed = structuredClone(nle);
-    keyed.tracks.V1.items[0]!.keys = { zoom: [[0, 1, "ease"], [20, 1.5, "ease"]] };
-    expect(await json(put(keyed))).toMatchObject({ code: "invalid", error: expect.stringContaining("Not in this server's renders yet") });
+    // unknown future edj_version and unrendered tracks are still refused, never saved down
     expect(await json(put({ ...nle, edj_version: 7 }))).toMatchObject({ error: expect.stringContaining("version 7") });
-    const turned = structuredClone(nle);
-    turned.tracks.V1.items[0]!.rot = 10;
-    expect(await json(put(turned))).toMatchObject({ error: expect.stringContaining("Not in this server's renders yet: V1 rot") });
     const v10 = structuredClone(nle);
     v10.tracks.V10 = { items: [{ src: "ver_a1", rec: 0, in: 0, len: 10 }] };
     expect((await json(put(v10))).error).toContain("Not in this server's renders yet: V10");
@@ -630,8 +625,17 @@ describe.skipIf(rootReplaced)("Editor: projects, versions and the timeline page"
     // clips still waiting for probe return 409 instead of opening an empty timeline
     libraryDb().prepare("UPDATE asset_versions SET probe = NULL WHERE id = 'ver_a2'").run();
     expect((await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a2"] })).status).toBe(409);
-    // one read with nothing to lay (a still has no length) never will be: 400, and beside a clip it is counted as skipped
+    // a still image (duration: 0, 1920x1080) is now placed on V1 with a 4s default duration (mediaKind: "image")
     libraryDb().prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a2'").run(JSON.stringify({ duration: 0, width: 1920, height: 1080, fps: 0, rotation: 0, format: "png", vcodec: "png", pixFmt: "rgb24" }));
+    const stillRes = await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a2"] });
+    expect(stillRes.status).toBe(201);
+    const stillMade = await json<{ id: string; placed: number }>(stillRes);
+    expect(stillMade.placed).toBe(1);
+    const stillTl = readDraft(stillMade.id, "v1")!.timeline;
+    expect(stillTl.sources.ver_a2?.mediaKind).toBe("image");
+    expect(stillTl.tracks.V1.items[0]?.len).toBe(stillTl.fps * 4);
+    // an empty/corrupt file with no duration and no dimensions still returns 400 alone, and skipped: 1 beside a valid clip
+    libraryDb().prepare("UPDATE asset_versions SET probe = ? WHERE id = 'ver_a2'").run(JSON.stringify({ duration: 0, width: 0, height: 0, fps: 0, rotation: 0, format: "bin", vcodec: "", pixFmt: "" }));
     expect((await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a2"] })).status).toBe(400);
     expect(await json(await call("maker", "POST", "/api/editor/empty", { sources: ["ver_a1", "ver_a2"] }))).toMatchObject({ placed: 1, skipped: 1 });
   });
@@ -1059,7 +1063,8 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     // Restore by rev (staged)
     const byRev = await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`, { rev: 1, render: false });
     expect(byRev.status).toBe(200);
-    expect(await json(byRev)).toMatchObject({ restored: true, rev: 1, staged: true, queued: false });
+    expect(byRev.headers.get("etag")).toBe('"rev-3"');
+    expect(await json(byRev)).toMatchObject({ restored: true, rev: 3, restoredFromRev: 1, staged: true, queued: false });
     expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(150);
 
     // Restore by reviewVersion (rendered)
@@ -1253,6 +1258,223 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(saved["ver_a1"]?.alpha).toBeUndefined();
     expect(saved["ver_a1"]?.rev).toBeUndefined();
     settle(id);
+  });
+
+  it("supports mode/policy persistence, direct mode auto-seeding + /run 409 guard, and 500-source cap (WS-07)", async () => {
+    const db = libraryDb();
+    // Create 55 ready library sources to prove the old 50-source cap is raised to 500
+    const manyIds: string[] = [];
+    for (let i = 0; i < 55; i++) {
+      const aid = `ast_many_${i}`;
+      const vid = `ver_many_${i}`;
+      manyIds.push(vid);
+      db.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES (?, 'lib_a', 'video', ?, ?, 'maker', 0, NULL)").run(aid, `Clip ${i}`, vid);
+      db.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES (?, ?, 1, ?, 100, ?, 'ready', 'maker', 0, ?)").run(
+        vid,
+        aid,
+        `k_${i}`,
+        `h_${i}`,
+        JSON.stringify({ duration: 2, width: 1920, height: 1080, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" }),
+      );
+    }
+    const bigRes = await call("maker", "POST", "/api/editor", { name: "Vlog 55", sources: manyIds, mode: "plan", policy: { format: "vlog_pov", chronology: "preserve" } });
+    expect(bigRes.status).toBe(200);
+    const { id: bigId } = await json<{ id: string }>(bigRes);
+    const bigEdit = await json<Edit>(call("maker", "GET", `/api/editor/${bigId}`));
+    expect(bigEdit.sources).toHaveLength(55);
+    expect(bigEdit.mode).toBe("plan");
+    expect(bigEdit.policy).toMatchObject({ format: "vlog_pov", chronology: "preserve" });
+
+    // > 500 sources is refused with 400
+    const tooMany = Array.from({ length: 501 }, (_, i) => `ver_x_${i}`);
+    expect((await call("maker", "POST", "/api/editor", { name: "Too many", sources: tooMany })).status).toBe(400);
+
+    // PATCH /:id merges and clears policy and updates mode
+    const patched = await json<Edit>(call("maker", "PATCH", `/api/editor/${bigEdit.id}`, { mode: "script", policy: { brollPolicy: "none" } }));
+    expect(patched.mode).toBe("script");
+    expect(patched.policy).toMatchObject({ format: "vlog_pov", brollPolicy: "none" });
+    const cleared = await json<Edit>(call("maker", "PATCH", `/api/editor/${bigEdit.id}`, { policy: null }));
+    expect(cleared.policy).toBeUndefined();
+
+    // Direct mode allows empty sources, seeds v1 draft immediately, and guards POST /:id/run for pipeline steps with 409
+    const directRes = await call("maker", "POST", "/api/editor", { name: "Direct cut", mode: "direct", policy: { format: "youtube_long" } });
+    expect(directRes.status).toBe(200);
+    const { id: directId } = await json<{ id: string }>(directRes);
+    const direct = await json<Edit>(call("maker", "GET", `/api/editor/${directId}`));
+    expect(direct.mode).toBe("direct");
+    expect(direct.drafts).toEqual(["v1"]);
+    expect(readDraft(direct.id, "v1")).toBeTruthy();
+    for (const step of ["analyze", "script", "draft"]) {
+      const r = await call("maker", "POST", `/api/editor/${direct.id}/run`, { from: step });
+      expect(r.status).toBe(409);
+    }
+  });
+
+  it("POST /empty places audio-only clips on A1 and PUT /timeline with compose: true normalizes, repairs, and stages (WS-07)", async () => {
+    const db = libraryDb();
+    db.exec(`
+      INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES
+        ('ast_vid16', 'lib_a', 'video', 'Intro 16:9', 'ver_vid16', 'maker', 0, NULL),
+        ('ast_img', 'lib_a', 'image', 'Logo PNG', 'ver_img', 'maker', 0, NULL),
+        ('ast_aud', 'lib_a', 'audio', 'Voiceover WAV', 'ver_aud', 'maker', 0, NULL),
+        ('ast_mus', 'lib_a', 'audio', 'Music Bed', 'ver_mus', 'maker', 0, NULL);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
+        ('ver_vid16', 'ast_vid16', 1, 'kv16', 1000, 'hv16', 'ready', 'maker', 0, '{"duration":5,"width":1920,"height":1080,"fps":30,"rotation":0,"format":"mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}'),
+        ('ver_img', 'ast_img', 1, 'kimg', 500, 'himg', 'ready', 'maker', 0, '{"duration":0,"width":1920,"height":1080,"fps":0,"rotation":0,"format":"png","vcodec":"png","pixFmt":"rgba"}'),
+        ('ver_aud', 'ast_aud', 1, 'kaud', 500, 'haud', 'ready', 'maker', 0, '{"duration":4,"width":0,"height":0,"fps":0,"rotation":0,"format":"wav","vcodec":"","pixFmt":"","acodec":"pcm_s16le"}'),
+        ('ver_mus', 'ast_mus', 1, 'kmus', 500, 'hmus', 'ready', 'maker', 0, '{"duration":10,"width":0,"height":0,"fps":0,"rotation":0,"format":"mp3","vcodec":"","pixFmt":"","acodec":"mp3"}');
+    `);
+
+    // Audio-only POST /empty places clip on A1
+    const audioEmpty = await call("maker", "POST", "/api/editor/empty", { name: "Audio only", sources: ["ver_aud"] });
+    expect(audioEmpty.status).toBe(201);
+    const ae = await json<{ id: string; placed: number }>(audioEmpty);
+    expect(ae.placed).toBe(1);
+    expect(readDraft(ae.id, "v1")!.timeline.tracks.A1.items).toHaveLength(1);
+    expect(readDraft(ae.id, "v1")!.timeline.tracks.V1.items).toHaveLength(0);
+
+    // Blank timeline -> compose: true shorthand PUT with auto source lookup, overlap/duration/fade repair, and render: false staging
+    const blankRes = await call("maker", "POST", "/api/editor/empty", { name: "Composed 16:9", mode: "direct" });
+    expect(blankRes.status).toBe(201);
+    const { id } = await json<{ id: string }>(blankRes);
+
+    const composeRes = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, {
+      compose: true,
+      render: false,
+      timeline: {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        tracks: {
+          V1: [
+            { src: "ver_vid16", in: 0, rec: 0, len: 9999, fade_in: 10 }, // exceeds 5s (150f) -> clamped to 150
+          ],
+          V2: [
+            { src: "ver_img", rec: 15, opacity: 0.75, fade_in: 80, fade_out: 80 }, // default 4s (120f) -> fades clamped to sum <= 120
+          ],
+          A1: [
+            { src: "ver_aud", rec: 10, len: 90 }, // L-cut voiceover
+          ],
+          A2: [
+            { src: "ver_mus", rec: 0, len: 150, gainDb: -16 },
+          ],
+        },
+      },
+    });
+    expect(composeRes.status).toBe(200);
+    const composedEdit = await json<Edit & { staged?: boolean }>(composeRes);
+    expect(composedEdit.staged).toBe(true);
+    expect(composedEdit.jobs.filter((j) => j.state === "queued")).toHaveLength(0);
+
+    const saved = readDraft(id, "v1")!.timeline;
+    expect(saved).toMatchObject({ width: 1920, height: 1080, fps: 30 });
+    expect(saved.tracks.V1.items[0]).toMatchObject({ src: "ver_vid16", rec: 0, len: 150, fade_in: 10 });
+    expect(saved.tracks.V2.items[0]).toMatchObject({ src: "ver_img", rec: 15, len: 120 });
+    expect((saved.tracks.V2.items[0] as { opacity?: number }).opacity).toBe(0.75);
+    expect((saved.tracks.V2.items[0]!.fade_in ?? 0) + (saved.tracks.V2.items[0]!.fade_out ?? 0)).toBeLessThanOrEqual(120);
+    expect(saved.tracks.A1.items[0]).toMatchObject({ src: "ver_aud", rec: 10, len: 90 });
+    expect(saved.tracks.A2.items[0]).toMatchObject({ src: "ver_mus", rec: 0, len: 150, gainDb: -16 });
+    expect(saved.sources.ver_img?.mediaKind).toBe("image");
+
+    // Legacy non-compose PUT /timeline still enforces strict handCheck validation (e.g. out-of-range duration)
+    const badNle = toNle(saved);
+    badNle.tracks.V1!.items[0]!.len = 9999;
+    const legacyBad = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: badNle });
+    expect(legacyBad.status).toBe(400);
+  });
+
+  it("end-to-end WS-07 flow: blank timeline -> timeline_compose -> editor_patch (V1 reorder + V2 framing + A1 L-cut) with zero 409s", async () => {
+    const { editorAgentTools } = await import("../mcp-tools/editor-agent");
+    const { ToolError } = await import("../mcp-tools/types");
+    const db = libraryDb();
+    db.exec(`
+      INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES
+        ('ast_e2e_v1a', 'lib_a', 'video', 'Shot A', 'ver_e2e_v1a', 'maker', 0, NULL),
+        ('ast_e2e_v1b', 'lib_a', 'video', 'Shot B', 'ver_e2e_v1b', 'maker', 0, NULL),
+        ('ast_e2e_png', 'lib_a', 'image', 'Graphic PNG', 'ver_e2e_png', 'maker', 0, NULL),
+        ('ast_e2e_vo',  'lib_a', 'audio', 'VO Clip', 'ver_e2e_vo', 'maker', 0, NULL),
+        ('ast_e2e_bgm', 'lib_a', 'audio', 'BGM Track', 'ver_e2e_bgm', 'maker', 0, NULL);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
+        ('ver_e2e_v1a', 'ast_e2e_v1a', 1, 'ke1', 1000, 'he1', 'ready', 'maker', 0, '{"duration":4,"width":1920,"height":1080,"fps":30,"rotation":0,"format":"mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}'),
+        ('ver_e2e_v1b', 'ast_e2e_v1b', 1, 'ke2', 1000, 'he2', 'ready', 'maker', 0, '{"duration":4,"width":1920,"height":1080,"fps":30,"rotation":0,"format":"mp4","vcodec":"h264","pixFmt":"yuv420p","acodec":"aac"}'),
+        ('ver_e2e_png', 'ast_e2e_png', 1, 'ke3', 500,  'he3', 'ready', 'maker', 0, '{"duration":0,"width":1920,"height":1080,"fps":0,"rotation":0,"format":"png","vcodec":"png","pixFmt":"rgba"}'),
+        ('ver_e2e_vo',  'ast_e2e_vo',  1, 'ke4', 500,  'he4', 'ready', 'maker', 0, '{"duration":4,"width":0,"height":0,"fps":0,"rotation":0,"format":"wav","vcodec":"","pixFmt":"","acodec":"pcm_s16le"}'),
+        ('ver_e2e_bgm', 'ast_e2e_bgm', 1, 'ke5', 500,  'he5', 'ready', 'maker', 0, '{"duration":10,"width":0,"height":0,"fps":0,"rotation":0,"format":"mp3","vcodec":"","pixFmt":"","acodec":"mp3"}');
+    `);
+
+    // 1. Create a blank direct-mode edit via POST /api/editor/empty
+    const blankRes = await call("maker", "POST", "/api/editor/empty", { name: "E2E Direct 16:9", mode: "direct" });
+    expect(blankRes.status).toBe(201);
+    const { id } = await json<{ id: string }>(blankRes);
+
+    // Wire a ToolContext directly to the real Hono app as "maker"
+    const ctx = {
+      user: { username: "maker", role: "user", off: [], read: [], cloud: false },
+      origin: "http://test",
+      api: (p: string, m = "GET", b?: unknown) => call("maker", m, p, b),
+      json: async <T = Record<string, unknown>>(p: string, m = "GET", b?: unknown): Promise<T> => {
+        const r = await call("maker", m, p, b);
+        const data = (await r.json().catch(() => ({}))) as { error?: string };
+        if (!r.ok) throw new ToolError(data.error ?? `HTTP ${r.status}`);
+        return data as T;
+      },
+      sure: async () => {},
+      notTheirs: async () => false,
+    };
+
+    // 2. Compose full multi-track 16:9 timeline (V1 video x2, V2 still PNG with opacity + fade_in, A1 L-cut VO, A2 music with gain_db)
+    const composed = (await editorAgentTools.handlers.timeline_compose!(
+      {
+        edit: id,
+        version: "v1",
+        render: false,
+        timeline: {
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          tracks: {
+            V1: [
+              { src: "ver_e2e_v1a", in: 0, rec: 0, len: 60 },
+              { src: "ver_e2e_v1b", in: 0, rec: 60, len: 60 },
+            ],
+            V2: [{ src: "ver_e2e_png", in: 0, rec: 15, len: 45, opacity: 0.7, fade_in: 10 }],
+            A1: [{ src: "ver_e2e_vo", in: 0, rec: 10, len: 80 }],
+            A2: [{ src: "ver_e2e_bgm", in: 0, rec: 0, len: 120, gain_db: -18 }],
+          },
+        },
+      },
+      ctx as never,
+    )) as { staged?: boolean; tracks?: Record<string, number> };
+    expect(composed.staged).toBe(true);
+
+    // 3. Patch with unified primitives: V1 reorder (move Shot B to slot 0), V2 zoom/pan/rot, and A1 L-cut shift
+    const patched = (await editorAgentTools.handlers.editor_patch!(
+      {
+        edit: id,
+        version: "v1",
+        render: false,
+        edits: [
+          { key: "V1:60", reorder: 0 },
+          { key: "V2:15", zoom: 1.4, pan: 80, rot: 5 },
+          { key: "A1:10", move: 10 },
+        ],
+      },
+      ctx as never,
+    )) as { staged?: boolean; changed?: string[] };
+    expect(patched.staged).toBe(true);
+    expect(patched.changed?.length).toBeGreaterThan(0);
+
+    // 4. Verify persisted draft timeline has expected tracks, V1 order, V2 framing/opacity/fade, A1 shift, and A2 music
+    const finalTl = readDraft(id, "v1")!.timeline;
+    expect(finalTl).toMatchObject({ width: 1920, height: 1080, fps: 30 });
+    expect(finalTl.tracks.V1.items.map((i) => [i.src, i.rec, i.len])).toEqual([
+      ["ver_e2e_v1b", 0, 60],
+      ["ver_e2e_v1a", 60, 60],
+    ]);
+    const v2 = finalTl.tracks.V2.items[0] as unknown as Record<string, unknown>;
+    expect(v2).toMatchObject({ src: "ver_e2e_png", rec: 15, len: 45, opacity: 0.7, fade_in: 10, zoom: 1.4, pan: 80, rot: 5 });
+    expect(finalTl.tracks.A1.items[0]).toMatchObject({ src: "ver_e2e_vo", rec: 20, len: 80 });
+    expect(finalTl.tracks.A2.items[0]).toMatchObject({ src: "ver_e2e_bgm", rec: 0, len: 120, gainDb: -18 });
   });
 });
 

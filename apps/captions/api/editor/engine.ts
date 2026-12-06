@@ -190,11 +190,18 @@ export function claimableBy(declared: string[]): string[] {
   return declared.filter((k) => all[k]?.source === "device");
 }
 
+const CLAIM_PAGE = 200;
+
 /**
- * Takes the oldest queued job whose kind is in `kinds` (or, with "server", any kind no device kind claims), leases it
- * and counts the attempt. Same contract as library/jobs claimJob, which takes any kind. A device passes `by`: only jobs
- * its owner's account queued are taken, and the job records the device, so its beats, done and fail can be checked.
- * `fits`: of the queued jobs, the oldest it accepts (a device takes only a step whose footage it can get at, reach.ts).
+ * Takes the next eligible queued job whose kind is in `kinds` (or, with "server", any kind no device kind claims),
+ * leases it and counts the attempt. Same contract as library/jobs claimJob, which takes any kind. A device passes `by`:
+ * only jobs its owner's account queued are taken, and the job records the device, so its beats, done and fail can be
+ * checked. `fits`: the first candidate it accepts (a device takes only a step whose footage it can get at, reach.ts;
+ * the server takes only steps allowed by concurrency + placement guards).
+ *
+ * Candidates on `edit_jobs` are ordered fairly round-robin by `(edit_id, actor)` (preserving FIFO `id` order within each
+ * edit) and scanned in pages of `CLAIM_PAGE` without a hard cap, so a backlog of 200+ blocked device-bound jobs from
+ * one offline Mac or tenant never starves eligible jobs behind them.
  */
 export function claimStep(
   db: DatabaseSync,
@@ -202,7 +209,7 @@ export function claimStep(
   leaseSeconds: number,
   now: number,
   table: JobTable,
-  by?: { actor: string; device: string },
+  by?: { actor?: string; device: string },
   fits?: (job: JobRow) => boolean,
 ): JobRow | null {
   let where: string;
@@ -216,23 +223,45 @@ export function claimStep(
     where = `AND kind IN (${kinds.map(() => "?").join(", ")})`;
     args = kinds;
   }
-  if (by) {
+  if (by?.actor !== undefined) {
     where += " AND actor = ?";
     args.push(by.actor);
   }
-  const queued = `SELECT * FROM ${table} WHERE state = 'queued' AND run_after <= ? ${where} ORDER BY id`;
-  // ponytail: the first 200 queued are looked at; a longer queue of steps nobody here can read waits its turn
-  const id = fits ? (db.prepare(`${queued} LIMIT 200`).all(now, ...args) as unknown as JobRow[]).find(fits)?.id : undefined;
-  if (fits && id === undefined) return null;
-  return (
-    (db
-      .prepare(
-        `UPDATE ${table} SET state = 'running', lease_until = ?, attempts = attempts + 1, device = ?
-         WHERE id = ${fits ? "? AND state = 'queued'" : `(SELECT id FROM (${queued} LIMIT 1))`}
-         RETURNING *`,
-      )
-      .get(now + leaseSeconds * 1000, by?.device ?? null, ...(fits ? [id!] : [now, ...args])) as JobRow | undefined) ?? null
+  const ordered =
+    table === "edit_jobs"
+      ? `WITH ranked AS (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY edit_id ORDER BY id) AS edit_rn
+           FROM ${table}
+           WHERE state = 'queued' AND run_after <= ? ${where}
+         ),
+         fair AS (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY COALESCE(actor, ''), edit_rn ORDER BY id) AS actor_rn
+           FROM ranked
+         )
+         SELECT * FROM fair ORDER BY edit_rn, actor_rn, id`
+      : `SELECT * FROM ${table} WHERE state = 'queued' AND run_after <= ? ${where} ORDER BY id`;
+
+  const claim = db.prepare(
+    `UPDATE ${table} SET state = 'running', lease_until = ?, attempts = attempts + 1, device = ?
+     WHERE id = ? AND state = 'queued'
+     RETURNING *`,
   );
+
+  if (fits) {
+    const stmt = db.prepare(`${ordered} LIMIT ${CLAIM_PAGE} OFFSET ?`);
+    for (let offset = 0; ; offset += CLAIM_PAGE) {
+      const batch = stmt.all(now, ...args, offset) as unknown as JobRow[];
+      for (const candidate of batch) {
+        if (!fits(candidate)) continue;
+        const got = claim.get(now + leaseSeconds * 1000, by?.device ?? null, candidate.id) as JobRow | undefined;
+        if (got) return got;
+      }
+      if (batch.length < CLAIM_PAGE) return null;
+    }
+  }
+  const first = db.prepare(`${ordered} LIMIT 1`).get(now, ...args) as { id: number } | undefined;
+  if (!first) return null;
+  return (claim.get(now + leaseSeconds * 1000, by?.device ?? null, first.id) as JobRow | undefined) ?? null;
 }
 
 /**

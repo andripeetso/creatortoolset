@@ -59,8 +59,11 @@ describe("a member", () => {
     });
   });
 
-  it("a Workshop turn never runs on a plain API key (it needs its own AI)", () => {
-    expect(aiFor({ username: "jordan", role: "team" }, "workshop", "Content Workshop").off).toMatch(/runs on your own AI/);
+  it("a Workshop turn can run on a saved Anthropic API key for cloud/browser-first users", () => {
+    expect(aiFor({ username: "jordan", role: "team" }, "workshop", "Content Workshop")).toMatchObject({
+      only: ["anthropic"],
+      apiKey: "sk-ant-test-1234",
+    });
   });
 
   it("gets its own provider on its own Mac, not the workspace's", async () => {

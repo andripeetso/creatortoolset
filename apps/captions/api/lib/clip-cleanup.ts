@@ -123,7 +123,7 @@ export function cleanupSlice(
 }
 
 /** Automatic post-ASR pass: fix nonsense, keep fillers and timing. */
-export const CORRECT_SYSTEM = `You correct automatic speech recognition errors in a screen-recording transcript. Return JSON only:
+export const CORRECT_SYSTEM = `You correct automatic speech recognition errors in a recording transcript. Return JSON only:
 {"drop":[wordIndex],"fixes":[{"i":wordIndex,"text":"replacement"}]}
 
 The numbered list is the ASR output. Confidence, when present, is 0-1 — treat low scores as more likely wrong.
@@ -131,12 +131,12 @@ The numbered list is the ASR output. Confidence, when present, is 0-1 — treat 
 Fix only:
 - Homophones and near-misses that don't fit the sentence
 - Garbled or nonsensical tokens given surrounding words
-- UI/product names that are clearly mangled in a screen recording
+- Proper names, product names, or technical terms that are clearly mangled
 - A fused/split token, by putting a short phrase on that index
 
 Do not drop filler (um, uh, like). Do not rewrite for style, brevity, or grammar. Do not invent words that were not said. Leave a word unchanged unless you are confident it is wrong. Drop a token only if it is noise or a duplicate hallucination. Indices match the numbered list. Empty arrays are fine. No markdown.`;
 
 /** On-demand polish: fillers plus leftover ASR mistakes. */
-export const CLEANUP_SYSTEM = `Clean this screen-recording transcript. Return JSON only:
+export const CLEANUP_SYSTEM = `Clean this recording transcript. Return JSON only:
 {"drop":[wordIndex],"fixes":[{"i":wordIndex,"text":"replacement"}]}
 Drop filler (um, uh, er, ah, you know, like-as-filler, false starts). Fix leftover ASR errors that make a sentence not make sense. Keep meaning and the speaker's words. Indices match the numbered list. Do not drop content words. No markdown.`;

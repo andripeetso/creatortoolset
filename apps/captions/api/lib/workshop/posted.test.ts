@@ -135,11 +135,22 @@ describe("matchPosted", () => {
 });
 
 describe("postedFromUrl", () => {
-  it("reads post, reel and profile-prefixed links, and refuses the rest", () => {
+  it("reads Instagram, YouTube, TikTok, X, LinkedIn, Substack, and generic HTTPS post links, and refuses profile roots and invalid links", () => {
     expect(postedFromUrl("https://www.instagram.com/reel/DQx1abcDEF/?igsh=xyz")).toEqual({ shortcode: "DQx1abcDEF", url: "https://www.instagram.com/p/DQx1abcDEF/" });
     expect(postedFromUrl("instagram.com/tinyacrobatics/p/DQx1abcDEF")?.shortcode).toBe("DQx1abcDEF");
-    expect(postedFromUrl("https://example.com/p/DQx1abcDEF")).toBeNull();
+    expect(postedFromUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5s")).toEqual({ shortcode: "yt-dQw4w9WgXcQ", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
+    expect(postedFromUrl("https://youtu.be/dQw4w9WgXcQ")).toEqual({ shortcode: "yt-dQw4w9WgXcQ", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
+    expect(postedFromUrl("https://www.tiktok.com/@creator/video/7345678901234567890")?.shortcode).toBe("tt-7345678901234567890");
+    expect(postedFromUrl("https://x.com/someone/status/1800000000000000001")?.shortcode).toBe("x-1800000000000000001");
+    expect(postedFromUrl("https://www.linkedin.com/posts/someone_topic-activity-7200000000000000000-abcd")?.shortcode).toMatch(/^li-/);
+    expect(postedFromUrl("https://writer.substack.com/p/why-sleep-matters")?.shortcode).toMatch(/^sub-/);
+    expect(postedFromUrl("https://example.com/articles/first-post")?.shortcode).toMatch(/^web-/);
+    // refuses profile roots, bare origins, non-HTTPS, and non-URLs
     expect(postedFromUrl("https://www.instagram.com/tinyacrobatics/")).toBeNull();
+    expect(postedFromUrl("https://www.youtube.com/@channel")).toBeNull();
+    expect(postedFromUrl("https://example.com/")).toBeNull();
+    expect(postedFromUrl("http://example.com/articles/first-post")).toBeNull();
+    expect(postedFromUrl("not-a-link")).toBeNull();
   });
 });
 

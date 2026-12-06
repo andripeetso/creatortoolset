@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { copyFile, link, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLanguage } from "../../contracts/voice";
 import { BUILT_IN_BUNDLE, EDIT_FEEDBACK_MAX, EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, MAX_MOMENTS, MAX_VERSIONS, MOMENT_SHAPES, PIP_CORNERS, type DraftHistoryEntry, type MomentShape, type PipCorner, type EditIntro, type Edit, type EditBundle, type EditItem, type EditorDefaults, type EditSlot, type Timeline, type EditBrief, type EditVoice, type EditFeedback, type EditFlag, type EditJob, type EditSummary, type Line, type ReviewPreview, type Sentence, type VersionMark, type VersionPlan } from "../../contracts/editor";
@@ -18,8 +18,10 @@ import { lineOf } from "./progress";
 import { progressOf } from "../work/place";
 import { deviceName } from "../lib/devices";
 import { findStyle, read as readStyles, rememberStyle, styleCopy } from "./styles";
+import { findAnimation } from "./animation-styles";
 import type { Cdl } from "./grade";
-import { accountOf, givenLibrary, homeOf, libraryRole } from "../library/access";
+import { accountOf, canReferenceLibraryFromWorkspace, givenLibrary, homeOf, libraryRole } from "../library/access";
+import { deleteEditIndex, listEditsFromIndex, rebuildEditsIndexIfEmpty, upsertEditIndex } from "./store-index";
 import { readerOf } from "../library/reader";
 import { assetRef, canSee } from "../library/sources";
 import { sharedTo } from "../lib/project-of";
@@ -79,6 +81,28 @@ export interface EditMeta extends EditBrief {
   directed?: boolean;
   /** set ONLY when a new edit is created from an in-app chat, never retroactively set on pre-deploy edits in readEdit() */
   directorPending?: true;
+  /** monotonic revision incremented on every saveEdit() for optimistic concurrency; legacy files default to 0 */
+  rev?: number;
+}
+
+/** Thrown when saveEdit/saveDraft is called with a stale expectedRev (HTTP 409 version_conflict). */
+export class VersionConflictError extends Error {
+  readonly code = "version_conflict" as const;
+  readonly currentRev: number;
+  constructor(currentRev: number, message = `Version conflict: current rev is ${currentRev}`) {
+    super(message);
+    this.name = "VersionConflictError";
+    this.currentRev = currentRev;
+  }
+}
+
+function rawFileRev(filePath: string): number {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { rev?: unknown };
+    return typeof parsed.rev === "number" && Number.isInteger(parsed.rev) && parsed.rev >= 0 ? parsed.rev : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** The per-edit flags the app has itself: director = the first cut's check against the brief (chat.ts directorDue), on by default. */
@@ -102,14 +126,32 @@ export function readEdit(id: string): EditMeta | null {
   if (!ID.test(id)) return null;
   try {
     const e = JSON.parse(readFileSync(fileOf(id), "utf8")) as EditMeta;
+    const rev = typeof e.rev === "number" && Number.isInteger(e.rev) && e.rev >= 0 ? e.rev : 0;
     // edits saved before the recorded set or the flags read as built-in, and with each flag at its default
-    return { ...e, bundle: { ...BUILT_IN_BUNDLE, ...e.bundle }, flags: { ...defaultFlags(), ...e.flags } };
+    return { ...e, rev, bundle: { ...BUILT_IN_BUNDLE, ...e.bundle }, flags: { ...defaultFlags(), ...e.flags } };
   } catch {
     return null;
   }
 }
 
-export const saveEdit = (e: EditMeta) => writeJsonAtomic(fileOf(e.id), { ...e, updatedAt: Date.now() });
+export const editRev = (id: string): number => (ID.test(id) ? rawFileRev(fileOf(id)) : 0);
+
+export async function saveEdit(e: EditMeta, opts?: { expectedRev?: number }): Promise<void> {
+  const file = fileOf(e.id);
+  const currentRev = rawFileRev(file);
+  if (opts?.expectedRev !== undefined && currentRev !== opts.expectedRev) {
+    throw new VersionConflictError(currentRev);
+  }
+  const next: EditMeta = { ...e, rev: currentRev + 1, updatedAt: Date.now() };
+  await writeJsonAtomic(file, next);
+  try {
+    upsertEditIndex(next as unknown as Parameters<typeof upsertEditIndex>[0]);
+  } catch {
+    /* index is an acceleration layer; disk JSON remains authoritative */
+  }
+}
+
+export const saveMeta = saveEdit;
 
 /**
  * Adds what the person said to the edit's notes, word for word (cut only at EDIT_FEEDBACK_TEXT_MAX), oldest first. A
@@ -252,15 +294,24 @@ export interface DraftFile {
   /** the look, or the fix after it, could not be made (a usage limit, no AI connected, a failure): the cut went to
    *  Review as it was, and this line says so on its Review version (critique.ts) */
   unchecked?: string;
+  /** monotonic revision incremented on every saveDraft() for optimistic concurrency; legacy files default to 0 */
+  rev?: number;
 }
 
 /** A draft's name: a version (v1…) or a moment of a long recording (m1…m20, moments.ts). Nothing else is a file name here. */
 const DRAFT = /^(v[1-9]|m[1-9]\d?)$/;
 
+export const draftRev = (id: string, name: string): number => (DRAFT.test(name) ? rawFileRev(path.join(editDir(id), "drafts", `${name}.json`)) : 0);
+
 export function readDraft(id: string, name: string): DraftFile | null {
   if (!DRAFT.test(name)) return null;
   try {
-    return JSON.parse(readFileSync(path.join(editDir(id), "drafts", `${name}.json`), "utf8")) as DraftFile;
+    const parsed = JSON.parse(readFileSync(path.join(editDir(id), "drafts", `${name}.json`), "utf8")) as DraftFile;
+    const rev = typeof parsed.rev === "number" && Number.isInteger(parsed.rev) && parsed.rev >= 0 ? parsed.rev : 0;
+    // Keep `rev` readable via `draft.rev` without perturbing enumerable own keys for callers comparing { timeline, notes }
+    delete parsed.rev;
+    Object.defineProperty(parsed, "rev", { value: rev, enumerable: false, configurable: true, writable: true });
+    return parsed;
   } catch {
     return null;
   }
@@ -273,11 +324,17 @@ const MAX_HISTORY_FILED = 20;
 /**
  * Saves a version's draft. A draft already there is kept, not overwritten: it moves to the next revision (`<name>.r<n>.json`,
  * which draftNames and readDraft do not list), so a re-run's result is a new revision and the one it replaced survives.
+ * When `opts.expectedRev` is provided, throws `VersionConflictError(currentRev)` if the draft on disk has moved on.
  */
-export async function saveDraft(id: string, name: string, d: DraftFile): Promise<void> {
+export async function saveDraft(id: string, name: string, d: DraftFile, opts?: { expectedRev?: number }): Promise<void> {
   const dir = path.join(editDir(id), "drafts");
   await mkdir(dir, { recursive: true });
   const cur = path.join(dir, `${name}.json`);
+  const currentRev = rawFileRev(cur);
+  if (opts?.expectedRev !== undefined && currentRev !== opts.expectedRev) {
+    throw new VersionConflictError(currentRev);
+  }
+  let backup: string | null = null;
   if (existsSync(cur)) {
     const revRe = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.r(\\d+)\\.json$`);
     let maxRev = 0;
@@ -287,9 +344,19 @@ export async function saveDraft(id: string, name: string, d: DraftFile): Promise
       const r = Number(m[1]);
       if (Number.isInteger(r) && r > maxRev) maxRev = r;
     }
-    await rename(cur, path.join(dir, `${name}.r${maxRev + 1}.json`));
+    backup = path.join(dir, `${name}.r${maxRev + 1}.json`);
+    try {
+      await link(cur, backup);
+    } catch {
+      await copyFile(cur, backup);
+    }
   }
-  await writeJsonAtomic(cur, d);
+  try {
+    await writeJsonAtomic(cur, { ...d, rev: currentRev + 1 });
+  } catch (err) {
+    if (backup) await rm(backup, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 /** A cut's note starts with one of these (routes.ts saveCutDraft, revise.ts): the person made the cut by hand, or an AI did. */
@@ -324,16 +391,20 @@ export function handCut(id: string, name: string, d: DraftFile): number | null {
  * (saveDraft). Transient pipeline flags (`due`, `critiqueOnly`) are stripped so restoring a pre-critique revision does
  * not silently trigger a critique/self-fix loop. False: no such revision.
  */
-export async function restoreRevision(id: string, name: string, n: number): Promise<boolean> {
+export async function restoreRevision(id: string, name: string, n: number, opts?: { expectedRev?: number }): Promise<boolean> {
   const d = DRAFT.test(name) && Number.isInteger(n) && n > 0 ? readRevision(id, name, n) : null;
   if (!d) return false;
-  const { due: _due, critiqueOnly: _critiqueOnly, ...rest } = d;
-  await saveDraft(id, name, rest);
+  const { due: _due, critiqueOnly: _critiqueOnly, rev: _rev, ...rest } = d;
+  await saveDraft(id, name, rest, opts);
   return true;
 }
 
 /** Writes what a step learned about a draft into it, with no new revision: the cut is the same (critique.ts). */
-export const markDraft = (id: string, name: string, d: DraftFile) => writeJsonAtomic(path.join(editDir(id), "drafts", `${name}.json`), d);
+export const markDraft = (id: string, name: string, d: DraftFile) => {
+  const cur = path.join(editDir(id), "drafts", `${name}.json`);
+  const currentRev = rawFileRev(cur);
+  return writeJsonAtomic(cur, { ...d, rev: currentRev });
+};
 
 /**
  * The timeline a Review version was rendered from (filed/<video>.<n>.json): what that version's timeline in Review
@@ -461,11 +532,11 @@ export function listDraftHistory(id: string, variant: string): DraftHistoryEntry
  * Saves via `saveDraft`, which archives the current draft as a new `.r<k>.json` revision so the restore is undoable.
  * Returns `false` if the filed version does not exist or belongs to a different variant.
  */
-export async function restoreFiledVersion(id: string, variant: string, assetId: string, n: number): Promise<boolean> {
+export async function restoreFiledVersion(id: string, variant: string, assetId: string, n: number, opts?: { expectedRev?: number }): Promise<boolean> {
   if (!DRAFT.test(variant)) return false;
   const filed = readFiled(id, assetId, n);
   if (!filed || filed.variant !== variant) return false;
-  await saveDraft(id, variant, { timeline: filed.timeline, notes: [`Restored from Review version ${n}`] });
+  await saveDraft(id, variant, { timeline: filed.timeline, notes: [`Restored from Review version ${n}`] }, opts);
   return true;
 }
 
@@ -528,8 +599,12 @@ export function draftNames(id: string): string[] {
   }
 }
 
-/** Every edit on the server, trashed ones too. */
-export function allEdits(): EditMeta[] {
+function normalizeEditMeta(e: EditMeta): EditMeta {
+  const rev = typeof e.rev === "number" && Number.isInteger(e.rev) && e.rev >= 0 ? e.rev : 0;
+  return { ...e, rev, bundle: { ...BUILT_IN_BUNDLE, ...e.bundle }, flags: { ...defaultFlags(), ...e.flags } };
+}
+
+function scanEditsFromDisk(): EditMeta[] {
   let ids: string[] = [];
   try {
     ids = readdirSync(root());
@@ -537,6 +612,17 @@ export function allEdits(): EditMeta[] {
     /* no edit yet */
   }
   return ids.map(readEdit).filter((e): e is EditMeta => !!e);
+}
+
+/** Every edit on the server, trashed ones too (served from SQLite `edits_index` with O(1) lookup). */
+export function allEdits(): EditMeta[] {
+  try {
+    rebuildEditsIndexIfEmpty(() => scanEditsFromDisk() as unknown as Parameters<typeof upsertEditIndex>[0][]);
+    const rows = listEditsFromIndex({ includeTrashed: true }) as unknown as EditMeta[];
+    return rows.map(normalizeEditMeta);
+  } catch {
+    return scanEditsFromDisk();
+  }
 }
 
 /**
@@ -595,15 +681,28 @@ export function sourcesWorkspace(username: string, versionIds: string[]): string
   return ws;
 }
 
-/** sourcesWorkspace, also for footage in a workspace the team's owner gave `username` (givenLibrary): what an edit is made from. */
+/**
+ * sourcesWorkspace, also for footage in a workspace the team's owner gave `username` (givenLibrary) and
+ * org-shared agency Stock/SFX/Music/Brand Kit libraries (`sharedAcrossOrg`): what an edit is made from.
+ */
 export async function editSources(username: string, versionIds: string[]): Promise<string | null> {
-  let ws: string | null = null;
+  const rows: { id: string; row: NonNullable<ReturnType<typeof libraryOf>> }[] = [];
   for (const id of versionIds) {
     const row = libraryOf(id);
-    if (!row || (ws && ws !== row.workspace_id) || !(await seesClip(username, id, row))) return null;
-    ws = row.workspace_id;
+    if (!row) return null;
+    rows.push({ id, row });
   }
-  return ws;
+  if (!rows.length) return null;
+  const seen = await Promise.all(rows.map(({ id, row }) => seesClip(username, id, row)));
+  const candidates = [...new Set(rows.filter((_, idx) => seen[idx]).map(({ row }) => row.workspace_id))];
+  const valid = candidates.filter((ws) =>
+    rows.every(({ row }, idx) => (row.workspace_id === ws ? seen[idx]! : canReferenceLibraryFromWorkspace(username, row.library_id, ws))),
+  );
+  if (!valid.length) return null;
+  if (valid.length === 1) return valid[0]!;
+  const home = homeOf(username);
+  if (home && valid.includes(home)) return home;
+  return [...valid].sort()[0]!;
 }
 
 /** Every library clip the edit uses: its footage, its song, its intro and each draft's B-roll (a timeline's sources except edit-own cards and uningested local clips). */
@@ -768,7 +867,12 @@ export async function cleanBrief(body: Record<string, unknown>, username: string
   if (body.animation === null) out.animation = null;
   else if (typeof body.animation === "string" && body.animation.trim()) {
     const id = body.animation.trim();
-    if (!readStyles(owner).animation?.some((a) => a.id === id)) throw new NoStyle("Animation style not found");
+    const activeWs = (await currentWorkspaceId({ username } as SessionUser)) ?? undefined;
+    const foundAnim =
+      (activeWs && findAnimation(owner, id, activeWs)) ||
+      findAnimation(owner, id, ws) ||
+      readStyles(owner).animation?.some((a) => a.id === id);
+    if (!foundAnim) throw new NoStyle("Animation style not found");
     out.animation = id;
   }
   // null or [] = its workspace's language again (none there: the person's own list); anything not a list of codes is ignored
@@ -842,7 +946,7 @@ export class NoStyle extends Error {}
  * names no folder or grade, that edit keeps its own. `workspace`: the one a new edit is made in (its defaults).
  */
 export async function styleFields(username: string, ws: string, id: string, on?: Pick<EditMeta, "bundle" | "brollCollectionId">, workspace?: string): Promise<Partial<EditMeta>> {
-  const s = findStyle(username, id);
+  const s = findStyle(username, id, workspace);
   if (!s) throw new NoStyle("Editing style not found");
   const d = await editorDefaults(username, workspace);
   return {
@@ -872,14 +976,27 @@ async function uploadsWorkspace(username: string, uploadIds: string[]): Promise<
   return ws;
 }
 
-// ponytail: one chain for every waiting edit (edit.json is read, changed and written); per-edit chains if phones ever queue many at once
-let waiting = Promise.resolve();
+/** Per-edit serialization chains so concurrent saves to different edits run in parallel while writes to the same edit never race. */
+const editChains = new Map<string, Promise<void>>();
 
-/** Runs `fn` on that chain: a read, change and write of edit.json there never crosses an upload finishing (PATCH). */
-export function serial<T>(fn: () => Promise<T>): Promise<T> {
-  const run = waiting.then(fn);
-  waiting = run.then(() => undefined, () => undefined);
+/** Runs `fn` serialized per `editId`: concurrent writes on the same edit never cross, while different edits execute in parallel. */
+export function serialFor<T>(editId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = editChains.get(editId) ?? Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  editChains.set(editId, tail);
+  void tail.then(() => {
+    if (editChains.get(editId) === tail) editChains.delete(editId);
+  });
   return run;
+}
+
+/** Backwards-compatible global serialization helper for callers without a per-edit key. */
+export function serial<T>(fn: () => Promise<T>): Promise<T> {
+  return serialFor("__global__", fn);
 }
 
 /**
@@ -887,17 +1004,18 @@ export function serial<T>(fn: () => Promise<T>): Promise<T> {
  * its sources and it starts (the phone that picked them need not be open). Edits are found by a scan of all of them.
  */
 export function uploadFinished(uploadId: string, versionId: string): Promise<void> {
-  waiting = waiting.then(async () => {
-    const e = allEdits().find((x) => !x.trashedAt && x.uploads?.some((u) => u.id === uploadId));
-    if (!e) return;
-    const uploads = e.uploads!.map((u) => (u.id === uploadId ? { ...u, version: versionId } : u));
+  const found = allEdits().find((x) => !x.trashedAt && x.uploads?.some((u) => u.id === uploadId));
+  if (!found) return Promise.all([...editChains.values()]).then(() => undefined);
+  return serialFor(found.id, async () => {
+    const e = readEdit(found.id);
+    if (!e || e.trashedAt || !e.uploads?.some((u) => u.id === uploadId)) return;
+    const uploads = e.uploads.map((u) => (u.id === uploadId ? { ...u, version: versionId } : u));
     if (uploads.some((u) => !u.version)) return void (await saveEdit({ ...e, uploads }));
     const { uploads: _, ...rest } = e;
     // footage added while it waited (PATCH addSources) stays with the uploads'
     await saveEdit({ ...rest, sources: [...new Set([...uploads.map((u) => u.version!), ...e.sources])] });
     enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, "analyze", e.createdBy, true, "edit_jobs");
   }).catch((err) => console.error("editor: an edit waiting on uploads", err));
-  return waiting;
 }
 
 /** The plug-ins off in the workspace a new edit is made in (its own, else the one the request works in): their steps are left out. `owner`: whose workspace it is. */
@@ -953,15 +1071,15 @@ export async function createEdit(username: string, body: Record<string, unknown>
   };
   mkdirSync(path.dirname(fileOf(e.id)), { recursive: true });
   await saveEdit(e);
+  e.rev = 1;
   // New edit opens on the style used last; an explicit null (None picked there) forgets it
   if (e.style || body.style === null) rememberStyle(username, e.style?.id ?? null);
   return e;
 }
 
-let usageChain: Promise<unknown> = Promise.resolve();
 /**
  * Runs one step of an edit with its AI calls added to its job's spend (usage.json beside the edit), also when it fails or
- * waits. Written on one chain: an edit's versions run their steps side by side.
+ * waits. Written on a per-edit chain: an edit's versions run their steps side by side without blocking other edits.
  */
 export async function spending<T>(job: { id: number; version_id: string | null }, fn: () => Promise<T>): Promise<T> {
   const used: Tally = { calls: 0, tokens: 0, costUsd: 0 };
@@ -970,13 +1088,12 @@ export async function spending<T>(job: { id: number; version_id: string | null }
   } finally {
     const id = (job.version_id ?? "").split(":")[0]!;
     if (used.calls && readEdit(id)) {
-      usageChain = usageChain.then(async () => {
+      await serialFor(`usage:${id}`, async () => {
         const all = readStep(id, "usage") ?? {};
         const had = all[job.id] ?? { calls: 0, tokens: 0, costUsd: 0 };
         all[job.id] = { calls: had.calls + used.calls, tokens: had.tokens + used.tokens, costUsd: had.costUsd + used.costUsd };
         await saveStep(id, "usage", all);
       }).catch((e) => console.warn(`[editor] usage ${id}: ${e}`));
-      await usageChain;
     }
   }
 }
@@ -1097,4 +1214,9 @@ export async function purgeEdits(before: number): Promise<number> {
 export async function purgeEdit(id: string): Promise<void> {
   libraryDb().prepare("DELETE FROM edit_jobs WHERE edit_id = ?").run(id);
   await rm(path.dirname(fileOf(id)), { recursive: true, force: true });
+  try {
+    deleteEditIndex(id);
+  } catch {
+    /* ignore index cleanup errors */
+  }
 }

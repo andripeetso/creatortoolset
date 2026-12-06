@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { GenSpec } from "../../contracts/edit-plan";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { generateClip, styleFor, styles } from "./generate";
+import { extractAudioEnvelope, generateClip, renderCardsOnServer, styleFor, styles } from "./generate";
 
 const W = 90;
 const H = 160;
@@ -151,5 +151,131 @@ describe("generated clips", () => {
     setTimeout(() => ac.abort(), 400);
     await expect(generateClip({ style: "plasma", seconds: 30, params: { w: 1080, h: 1920 } }, out, ac.signal)).rejects.toThrow();
     expect(readdirSync(out)).toEqual([]);
+  }, 60_000);
+
+  it("generates an alpha WebM VP9 (yuva420p) audio-reactive visualizer with transparent background and opaque bars (WS-11)", async () => {
+    const r = await generateClip(
+      { style: "spectrum", seconds: 0.6, seed: 9, audio: loudQuiet, audioStartS: 0.1, alpha: true, params: { w: W, h: H, fps: 15 } },
+      dir,
+    );
+    expect(r.path.endsWith(".webm")).toBe(true);
+    expect(r.alpha).toBe(true);
+    const ffprobe = ffmpegCommand().replace(/ffmpeg$/, "ffprobe");
+    const info = execFileSync(ffprobe, [
+      "-v", "error", "-select_streams", "v:0",
+      "-show_entries", "stream=codec_name:stream_tags=alpha_mode", "-of", "csv=p=0", r.path,
+    ], { encoding: "utf8" }).trim();
+    expect(info).toContain("vp9");
+    expect(info).toContain(",1");
+
+    // Decode with libvpx-vp9 to verify alpha channel has both transparent background and opaque active visualizer pixels
+    const rgba = execFileSync(ffmpegCommand(), [
+      "-v", "error", "-c:v", "libvpx-vp9", "-i", r.path,
+      "-vf", "select=eq(n\\,4)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+    ], { maxBuffer: 1 << 24 });
+    expect(rgba.length).toBe(W * H * 4);
+    let transparent = 0;
+    let opaque = 0;
+    for (let i = 3; i < rgba.length; i += 4) {
+      if (rgba[i]! < 16) transparent++;
+      if (rgba[i]! > 128) opaque++;
+    }
+    expect(transparent).toBeGreaterThan(W * H * 0.1);
+    expect(opaque).toBeGreaterThan(20);
+  }, 60_000);
+
+  it("extractAudioEnvelope returns normalized rms/bass/beats arrays matching loud vs quiet sections (WS-11)", async () => {
+    const env = await extractAudioEnvelope(loudQuiet, 30, 0, 2);
+    expect(env).not.toBeNull();
+    expect(env!.fps).toBe(30);
+    expect(env!.rms.length).toBeGreaterThanOrEqual(55);
+    expect(env!.bass.length).toBe(env!.rms.length);
+    expect(env!.beats.length).toBe(env!.rms.length);
+    for (let i = 0; i < env!.rms.length; i++) {
+      expect(env!.rms[i]).toBeGreaterThanOrEqual(0);
+      expect(env!.rms[i]).toBeLessThanOrEqual(1);
+      expect(env!.bass[i]).toBeGreaterThanOrEqual(0);
+      expect(env!.bass[i]).toBeLessThanOrEqual(1);
+      expect(env!.beats[i]).toBeGreaterThanOrEqual(0);
+      expect(env!.beats[i]).toBeLessThanOrEqual(1);
+    }
+    const avg = (arr: number[], a: number, b: number) => arr.slice(a, b).reduce((s, x) => s + x, 0) / Math.max(1, b - a);
+    expect(avg(env!.rms, 3, 25)).toBeGreaterThan(avg(env!.rms, 35, 55) * 3);
+    expect(avg(env!.bass, 3, 25)).toBeGreaterThan(avg(env!.bass, 35, 55) * 3);
+  }, 30_000);
+
+  it("renderCardsOnServer renders transparent WebM + 3 PNG stills in both canvas fallback and headless browser modes (WS-11)", async () => {
+    const env = await extractAudioEnvelope(loudQuiet, 15, 0, 0.4);
+    const script = `function kitFrame(t, card) {
+      const s = document.getElementById("stage");
+      const rms = (card.audio && card.audio.rms && card.audio.rms[Math.min(card.audio.rms.length - 1, Math.floor(t * card.audio.fps))]) || 0.5;
+      const barH = Math.round(20 + rms * 80);
+      s.innerHTML = '<svg width="' + card.width + '" height="' + card.height + '" viewBox="0 0 ' + card.width + ' ' + card.height + '">'
+        + '<rect x="15" y="' + (card.height - barH - 10) + '" width="60" height="' + barH + '" rx="8" fill="#ff2e63"/>'
+        + '</svg>';
+    }`;
+    const draw = {
+      width: 90,
+      height: 160,
+      fps: 15,
+      script,
+      cards: [
+        {
+          id: "c1",
+          seconds: 0.2,
+          transparent: true,
+          content: {
+            id: "c1",
+            text: "",
+            line: "",
+            mode: "overlay" as const,
+            seconds: 0.2,
+            width: 90,
+            height: 160,
+            fps: 15,
+            words: [],
+            ...(env ? { audio: env } : {}),
+          },
+        },
+      ],
+    };
+
+    // 1. Force pure-Node @napi-rs/canvas + ffmpeg fallback
+    const fbDir = mkdtempSync(path.join(dir, "srv-fb-"));
+    const fb = await renderCardsOnServer(draw, fbDir, undefined, { forceFallback: true });
+    expect(fb.error).toBeUndefined();
+    expect(fb.engine).toBe("canvas-fallback");
+    expect(fb.arrived).toEqual(["c1"]);
+    const fbWebm = path.join(fbDir, "c1.webm");
+    expect(existsSync(fbWebm)).toBe(true);
+    expect(readFileSync(fbWebm).subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))).toBe(true);
+    for (const k of ["first", "middle", "last"]) {
+      const p = path.join(fbDir, `c1.${k}.png`);
+      expect(existsSync(p)).toBe(true);
+      expect(readFileSync(p).subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+    }
+
+    // 2. Default mode (Playwright headless Chromium when installed, or graceful fallback)
+    const pwDir = mkdtempSync(path.join(dir, "srv-pw-"));
+    const pw = await renderCardsOnServer(draw, pwDir);
+    expect(pw.error).toBeUndefined();
+    expect(["playwright", "canvas-fallback"]).toContain(pw.engine);
+    expect(pw.arrived).toEqual(["c1"]);
+    const pwWebm = path.join(pwDir, "c1.webm");
+    expect(existsSync(pwWebm)).toBe(true);
+    expect(readFileSync(pwWebm).subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))).toBe(true);
+    // Verify alpha channel has both transparent background and opaque SVG bar
+    const rgba = execFileSync(ffmpegCommand(), [
+      "-v", "error", "-c:v", "libvpx-vp9", "-i", pwWebm,
+      "-vf", "select=eq(n\\,1)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-",
+    ], { maxBuffer: 1 << 24 });
+    let transparent = 0;
+    let opaque = 0;
+    for (let i = 3; i < rgba.length; i += 4) {
+      if (rgba[i]! < 16) transparent++;
+      if (rgba[i]! > 128) opaque++;
+    }
+    expect(transparent).toBeGreaterThan(90 * 160 * 0.2);
+    expect(opaque).toBeGreaterThan(50);
   }, 60_000);
 });

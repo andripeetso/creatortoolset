@@ -96,7 +96,7 @@ describe("what Video Notes writes about a recording", () => {
     writeFileSync(path.join(dataDir, "workshop", "projects", "p-ember.json"), JSON.stringify(ember));
     sent.length = 0;
     const { id } = await process1();
-    expect(titled()).toMatch(/^The workspace this recording belongs to\.[^\n]*\nWorkspace: Ember Realm[\s\S]*A free online fantasy RPG server\.\n\nDuration: 1s\nTranscript:\n/);
+    expect(titled()).toMatch(/^The workspace this (audio )?recording belongs to\.[^\n]*\nWorkspace: Ember Realm[\s\S]*A free online fantasy RPG server\.\n\nDuration: 1s\nTranscript:\n/);
     // the pass that only corrects misheard words adds nothing of its own, so it is told nothing more
     expect(sent.find((s) => s.system.startsWith("You correct"))!.user).not.toContain("Ember Realm");
 

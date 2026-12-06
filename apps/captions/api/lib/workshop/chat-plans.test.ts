@@ -100,6 +100,8 @@ describe("gateCompanionEdits", () => {
     expect(askedOnlyForCaption("Write a caption for this reel")).toBe(true);
     expect(askedOnlyForCaption("Write the post description for this carousel")).toBe(true);
     expect(askedOnlyForCaption("Write a caption for this video")).toBe(true);
+    expect(askedOnlyForCaption("Write a caption for this ad")).toBe(true);
+    expect(askedOnlyForCaption("Write a caption for these carousels")).toBe(true);
 
     expect(askedOnlyForCaption("Fix the description of the morning routine in paragraph 2")).toBe(false);
     expect(askedOnlyForCaption("write the description and tighten the hook")).toBe(false);
@@ -107,6 +109,12 @@ describe("gateCompanionEdits", () => {
     expect(askedOnlyForCaption("Write a caption for this reel and tighten slide 2")).toBe(false);
     expect(askedOnlyForCaption("Write a new carousel and the post description for it.")).toBe(false);
     expect(askedOnlyForCaption("Write the caption and the pinned comment")).toBe(false);
+    expect(askedOnlyForCaption("Write the caption and tighten the body")).toBe(false);
+    expect(askedOnlyForCaption("Write a caption and fix the intro")).toBe(false);
+    expect(askedOnlyForCaption("Write a caption and rewrite paragraph 2")).toBe(false);
+    expect(askedOnlyForCaption("Write a caption and update the scripts")).toBe(false);
+    expect(askedOnlyForCaption("Write a caption and polish the headline")).toBe(false);
+    expect(askedOnlyForCaption("Write a caption and shorten the opening")).toBe(false);
   });
 
   it("preserves captions and pinned comments containing question marks instead of dropping or wiping them", () => {
@@ -122,13 +130,13 @@ describe("gateCompanionEdits", () => {
       })),
     ).toEqual([pin("How old was yours when they first got in the water?")]);
 
-    // An unsolicited pin edit is simply dropped — it never silently wipes an existing question pin
+    // Companion edits are trusted without English-only keyword gating (supports non-English prompts too)
     expect(
       gateCompanionEdits([slide, pin("How old was yours when they first got in the water?")], ctx({
-        message: "tighten slide 1",
+        message: "Kirjuta pealkiri ja kinnitatud kommentaar",
         pinned: "What age did your dog first get in the water?",
       })),
-    ).toEqual([slide]);
+    ).toEqual([slide, pin("How old was yours when they first got in the water?")]);
   });
 
   it("does not drop piece edits on prose mentioning 'description of ...'", () => {
@@ -155,8 +163,13 @@ describe("gateCompanionEdits", () => {
     ).toEqual([cap("The swimmers were ahead in all four socio-economic groups.")]);
   });
 
-  it("drops unsolicited caption and pin when drafting the piece", () => {
-    expect(gateCompanionEdits([slide, cap("Merrow also split by income."), pin("The study also split by income.")], ctx())).toEqual([slide]);
+  it("preserves caption and pin edits regardless of prompt language", () => {
+    expect(
+      gateCompanionEdits([slide, cap("Merrow also split by income."), pin("The study also split by income.")], ctx({ message: "Écris la légende et le commentaire épinglé" })),
+    ).toEqual([slide, cap("Merrow also split by income."), pin("The study also split by income.")]);
+    expect(
+      gateCompanionEdits([pin("キャプションの補足")], ctx({ message: "ピン留めコメントを追加して" })),
+    ).toEqual([pin("キャプションの補足")]);
   });
 
   it("writes one caption when asked, and another take without a briefing", () => {
@@ -188,23 +201,23 @@ describe("gateCompanionEdits", () => {
     ).toEqual([cap(next)]);
   });
 
-  it("drops an unsolicited pin without touching an existing pin", () => {
-    expect(gateCompanionEdits([pin("The study also split by income.")], ctx())).toEqual([]);
-    expect(
-      gateCompanionEdits([pin("How old was yours?")], ctx({
-        message: "tighten slide 3",
-        pinned: "Book the first lesson: https://x.test/a?ref=1",
-      })),
-    ).toEqual([]);
-  });
-
-  it("keeps a pin when this turn asked for one, and always allows an explicit clear", () => {
+  it("keeps a pin when this turn emits one, and always allows an explicit clear", () => {
     expect(
       gateCompanionEdits([pin("The swimmers were ahead in all four socio-economic groups.")], ctx({
         message: "put the breakdown in the pinned comment",
       })),
     ).toEqual([pin("The swimmers were ahead in all four socio-economic groups.")]);
     expect(gateCompanionEdits([pin("")], ctx({ pinned: "How old was yours?" }))).toEqual([pin("")]);
+  });
+});
+
+describe("parseTurn long-form support", () => {
+  it("does not truncate long-form edit bodies or replies at 4000 chars", () => {
+    const longBody = "A".repeat(12_000);
+    const longReply = "R".repeat(8_000);
+    const parsed = parseTurn(JSON.stringify({ reply: longReply, edits: [{ op: "replace", id: "b1", text: longBody }] }));
+    expect(parsed.reply).toHaveLength(8_000);
+    expect(parsed.edits).toEqual([{ op: "replace", id: "b1", text: longBody }]);
   });
 });
 

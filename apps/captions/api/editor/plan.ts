@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import path from "node:path";
 import type { Coverage, EditPlan, Focus, FootageIndex, GenSpec, IndexShot, IndexSource, PlanEffect, PlanFrame, PlanShot, PlanText, SongBeats } from "../../contracts/edit-plan";
-import type { EditFeedback, Item, Sentence, Timeline, TimelineSource } from "../../contracts/editor";
+import { isStillSource, resolveEditPolicy, type EditFeedback, type EditPolicy, type Item, type Sentence, type Timeline, type TimelineSource } from "../../contracts/editor";
 import { SOUNDS } from "../../contracts/library";
 import { READING, readS } from "../../contracts/reading";
 import { languageCode } from "../../contracts/voice";
@@ -22,7 +22,7 @@ import type { StepContext } from "./engine";
 import { fitted } from "./framing";
 import { clearPasses } from "./passes";
 import { macAway } from "./script";
-import { cachedBeats, describeShots, focusOf, frameJunk, indexSources, isJunk, keepBeats, logged, songBeats, type LeftOut } from "./index";
+import { cachedBeats, describeShots, focusOf, frameJunk, indexSources, isJunk, isStaticUiShot, keepBeats, logged, songBeats, type LeftOut } from "./index";
 import { measurable, readable } from "./media";
 import { generateClip, styles } from "./generate";
 import { editDir, ownerOf, readEdit, readStep, saveDraft, saveEdit, saveStep, sourcesWorkspace, UNNAMED, type EditMeta, type PlannedVersion } from "./store";
@@ -66,8 +66,23 @@ const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 const r3 = (x: number) => Math.round(x * 1000) / 1000;
 const HEX = /^#[0-9a-f]{6}$/i;
-/** A source with a picture to cut (a song's cover art is none). */
-const pictured = (s: IndexSource) => s.w > 0 && s.shots.length > 0;
+/** True when an indexed picture source is a still image (unbounded duration, stored as `dur === 0`). */
+const isStill = (s: Pick<IndexSource, "w" | "dur">) => s.w > 0 && s.dur === 0;
+/** A source with a picture to cut (a song's cover art is none; still images with `w > 0, dur === 0` always count). */
+const pictured = (s: IndexSource) => s.w > 0 && (s.shots.length > 0 || isStill(s));
+/** Only high-motion camera B-roll policies exclude neutral `screen_ui` / `static_shot` stretches. */
+export const excludesStaticUi = (policy?: Pick<EditPolicy, "format" | "brollPolicy">): boolean =>
+  policy?.format === "montage_music" || policy?.brollPolicy === "full_cover";
+/** True when a shot should be excluded under `policy` (always true for real junk; excludes static/UI only on montage/full-cover policies). */
+const isExcludedShot = (x: Pick<IndexShot, "junk" | "desc" | "tags">, policy?: Pick<EditPolicy, "format" | "brollPolicy">): boolean =>
+  isJunk(x) || (excludesStaticUi(policy) && isStaticUiShot(x));
+/** Default PlanFrame derived from policy.framingMode when the AI omits an explicit frame. */
+const policyPlanFrame = (policy?: Pick<EditPolicy, "framingMode">): PlanFrame | undefined => {
+  if (policy?.framingMode === "fit") return "fit";
+  if (policy?.framingMode === "blur_bg") return "blur";
+  if (policy?.framingMode === "letterbox") return "letterbox";
+  return undefined;
+};
 /** A shot measured as badly taken (blurry, too dark, shaky: look.ts qualityOf) is picked only when nothing else is left */
 const flawless = (x: IndexShot) => (x.flaws?.length ? 0 : 1);
 /** Its flaws as a line's tail: ` · blurry, shaky` */
@@ -128,11 +143,13 @@ export function speechShare(sentences: Pick<Sentence, "s" | "e">[], soundS: numb
 }
 
 /**
- * Whether this edit is planned rather than cut around speech: asked for, all its footage is B-roll, or nobody speaks in
- * it. Each source is judged on its own: one take where someone talks keeps a folder of takes and wordless clips cut
- * around what is said.
+ * Whether this edit is planned rather than cut around speech:
+ * - Honors explicit `edit.mode` (`"plan"` forces planned; `"script" | "direct" | "moments"` are never hijacked by `SPEECH_SHARE`).
+ * - Otherwise planned when `edit.plan` is set, all footage is B-roll, or no non-song source reaches `SPEECH_SHARE`.
  */
 export function isPlanned(edit: EditMeta, sentences: Sentence[]): boolean {
+  if (edit.mode === "plan") return true;
+  if (edit.mode === "script" || edit.mode === "direct" || edit.mode === "moments") return false;
   if (edit.plan || allBroll(edit)) return true;
   const probe = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
   return !edit.sources.some((id) => {
@@ -279,10 +296,14 @@ export function openerOf(brief: string, index: FootageIndex): { source: IndexSou
   return any && any.n >= Math.min(2, words.length) ? { source: any.s, shot: any.x } : null;
 }
 
-/** Shots handed to the AI per source: enough in all for a long edit, never a source's every shot. */
+/** Shots handed to the AI per source: compact for short social edits, scaled up dynamically for long-form shoots. */
 const POOL_MAX = 120;
+const POOL_MAX_LONG = 600;
 const POOL_PER_SOURCE = { min: 4, max: 16 };
+const POOL_PER_SOURCE_LONG = { min: 6, max: 60 };
 const POOL_GAP_S = 3;
+/** Beat timestamps included in one prompt before even downsampling across the full duration. */
+export const BEAT_LIST_MAX = 1200;
 
 /** How much a shot is worth showing: its motion, and how much it differs from the shots beside it (a scene change). */
 function worth(shots: IndexShot[], k: number): number {
@@ -293,17 +314,22 @@ function worth(shots: IndexShot[], k: number): number {
 
 /**
  * Up to `n` of a source's shots, spread over its whole length: the best of each stretch first, then the best left,
- * never two closer than POOL_GAP_S (or a 40th of the source). A shot the brief's words describe counts more, and one
- * whose picture matches the brief (its `pic`, matchPictures).
+ * never two closer than POOL_GAP_S (or a 40th of the source; scaled for larger long-form pools). Still images
+ * (`dur === 0`) return their neutral static shot directly. Static/UI shots are excluded only when `policy` requests
+ * high-motion camera B-roll (`excludesStaticUi`).
  */
-export function shotPool(s: IndexSource, n: number, brief = ""): IndexShot[] {
-  const shots = eligibleShots(s);
-  if (shots.length <= n) return shots.filter((x) => !isJunk(x));
+export function shotPool(s: IndexSource, n: number, brief = "", policy?: Pick<EditPolicy, "format" | "brollPolicy">): IndexShot[] {
+  if (isStill(s)) {
+    const base = s.shots.length ? s.shots : [{ a: 0, b: 0, motion: 0, tags: ["static_shot"] }];
+    return base.filter((x) => !isExcludedShot(x, policy)).slice(0, Math.max(1, n));
+  }
+  const shots = eligibleShots(s, policy);
+  if (shots.length <= n) return shots.filter((x) => !isExcludedShot(x, policy));
   const words = wordsOf(brief);
-  // junk (a map, a menu, loading, dark, a desktop) is never offered: its change is no action
+  // real junk (dark, flat/lens-cap) is never offered; static/UI shots are excluded only when policy asks for high-motion B-roll
   // a badly taken shot goes behind every well taken one; of two takes, the better taken counts a little more
-  const score = shots.map((x, k) => (isJunk(x) ? -Infinity : worth(shots, k) + hits(words, x.desc) - 2 * (1 - flawless(x)) + 0.2 * ((x.quality ?? 1) - 1) + PIC_WEIGHT * (x.pic ?? 0)));
-  const gap = Math.max(POOL_GAP_S, s.dur / 40);
+  const score = shots.map((x, k) => (isExcludedShot(x, policy) ? -Infinity : worth(shots, k) + hits(words, x.desc) - 2 * (1 - flawless(x)) + 0.2 * ((x.quality ?? 1) - 1) + PIC_WEIGHT * (x.pic ?? 0)));
+  const gap = Math.max(POOL_GAP_S, s.dur / Math.max(40, n > POOL_PER_SOURCE.max ? n * 2 : 40));
   const picked: number[] = [];
   const free = (k: number) => !picked.includes(k) && picked.every((j) => Math.abs(shots[j]!.a - shots[k]!.a) >= gap);
   const byScore = shots.map((_, k) => k).sort((a, b) => score[b]! - score[a]!);
@@ -343,7 +369,13 @@ export async function matchPictures(index: FootageIndex, brief: string, actor: s
   }
 }
 
-const poolSize = (index: FootageIndex) => clamp(Math.floor(POOL_MAX / Math.max(1, index.sources.filter(pictured).length)), POOL_PER_SOURCE.min, POOL_PER_SOURCE.max);
+export function poolSize(index: FootageIndex, lenMax = 0): number {
+  const pics = index.sources.filter(pictured);
+  const totalDurS = pics.reduce((acc, s) => acc + s.dur, 0);
+  const longForm = (lenMax === 0 || lenMax > 90) && (totalDurS >= 900 || pics.length > 12 || lenMax > 90);
+  if (longForm) return clamp(Math.floor(POOL_MAX_LONG / Math.max(1, pics.length)), POOL_PER_SOURCE_LONG.min, POOL_PER_SOURCE_LONG.max);
+  return clamp(Math.floor(POOL_MAX / Math.max(1, pics.length)), POOL_PER_SOURCE.min, POOL_PER_SOURCE.max);
+}
 
 /* ---------------- the prompt ---------------- */
 
@@ -377,7 +409,7 @@ export interface PlanInput {
   /** the workspace's instructions and the editing style's notes */
   setup: string;
   index: FootageIndex;
-  /** source id → what is said in it, with times (cut short) */
+  /** source id → what is said in it, with times (chronologically windowed for long-form) */
   words: Record<string, string>;
   song?: Song;
   /** the generated clips' styles, each with a line saying what it looks like */
@@ -385,6 +417,8 @@ export interface PlanInput {
   packText?: string;
   /** a version after the first: what the person said, and the last version of each plan (by name, v1 first) */
   revise?: Revise;
+  /** active editing policy: controls whether static/UI shots are excluded and framing defaults */
+  policy?: EditPolicy;
 }
 
 /** What a revise reads: the person's notes, oldest first, and each version's last plan with the shots a note sits on. */
@@ -396,13 +430,11 @@ export interface Revise {
 /** S1, S2, … for the sources in index order. */
 export const tagOf = (index: FootageIndex, id: string) => `S${index.sources.findIndex((s) => s.id === id) + 1}`;
 
-const list = (xs: number[], from: number, to: number) =>
-  xs
-    .map((b) => b - from)
-    .filter((b) => b >= 0 && b <= to)
-    .slice(0, 400)
-    .map((b) => b.toFixed(2))
-    .join(" ");
+const list = (xs: number[], from: number, to: number) => {
+  const filtered = xs.map((b) => b - from).filter((b) => b >= 0 && b <= to);
+  const kept = filtered.length <= BEAT_LIST_MAX ? filtered : spread(filtered, BEAT_LIST_MAX);
+  return kept.map((b) => b.toFixed(2)).join(" ");
+};
 
 /** Shot lines the plan reads in all: past this, clean moments with balanced action peaks and clear establishing/story shots (never by motion). */
 export const LINES_MAX = 1500;
@@ -462,12 +494,12 @@ export function songPromptBlock(song: Pick<Song, "title" | "dur">, b: SongBeats,
   ].join("\n");
 }
 
-/** Non-junk stretches whenever a source has any, and clean (non-flawed) stretches whenever any exist; falls back only when none are left. */
-function eligibleShots(s: IndexSource): IndexShot[] {
-  const nonJunk = s.shots.filter((x) => !isJunk(x));
-  if (!nonJunk.length) return s.shots;
-  const clean = nonJunk.filter((x) => !x.flaws?.length);
-  return clean.length ? clean : nonJunk;
+/** Non-excluded stretches whenever a source has any, and clean (non-flawed) stretches whenever any exist; falls back only when none are left. */
+function eligibleShots(s: IndexSource, policy?: Pick<EditPolicy, "format" | "brollPolicy">): IndexShot[] {
+  const usable = s.shots.filter((x) => !isExcludedShot(x, policy));
+  if (!usable.length) return s.shots;
+  const clean = usable.filter((x) => !x.flaws?.length);
+  return clean.length ? clean : usable;
 }
 
 /** Picks `m` items spread evenly from start to end of `items`, preserving order. */
@@ -479,9 +511,9 @@ function spread<T>(items: T[], m: number): T[] {
 }
 
 /** Selects each logged source's shot stretches for the plan prompt, filtering junk/flaws and keeping balanced action + clear quiet moments within LINES_MAX. */
-function selectShotLines(index: FootageIndex): Map<string, IndexShot[]> {
+function selectShotLines(index: FootageIndex, policy?: Pick<EditPolicy, "format" | "brollPolicy">): Map<string, IndexShot[]> {
   type Entry = { s: IndexSource; x: IndexShot };
-  const all: Entry[] = index.sources.filter((s) => pictured(s) && logged(s)).flatMap((s) => eligibleShots(s).map((x) => ({ s, x })));
+  const all: Entry[] = index.sources.filter((s) => pictured(s) && logged(s)).flatMap((s) => eligibleShots(s, policy).map((x) => ({ s, x })));
   const keep = new Set<Entry>();
   if (all.length <= LINES_MAX) {
     for (const l of all) keep.add(l);
@@ -547,9 +579,9 @@ const formatShotLine = (tag: string, x: IndexShot) => {
  * happens`), by source id; a source without them has none here. Junk and flawed stretches are excluded whenever cleaner
  * stretches exist. Past LINES_MAX in all, balanced action peaks and clear establishing/story moments stay, in order.
  */
-export function shotLines(index: FootageIndex): Map<string, string[]> {
+export function shotLines(index: FootageIndex, policy?: Pick<EditPolicy, "format" | "brollPolicy">): Map<string, string[]> {
   const out = new Map<string, string[]>();
-  for (const [id, shots] of selectShotLines(index)) {
+  for (const [id, shots] of selectShotLines(index, policy)) {
     const tag = tagOf(index, id);
     out.set(
       id,
@@ -604,11 +636,11 @@ export function planPrompt(i: PlanInput): { system: string; user: string } {
   if (len.max) parts.push(len.about ? `Length: about ${len.max} seconds, never longer` : `Length: ${len.min ? `${len.min} to ` : "at most "}${len.max} seconds${len.min ? ", never longer, ending on a downbeat" : ""}`);
   const open = openerOf(i.brief, i.index);
   if (open) parts.push(`Open with: ${tagOf(i.index, open.source.id)}${open.shot ? ` at ${open.shot.a.toFixed(1)}-${open.shot.b.toFixed(1)}${open.shot.desc ? ` (${open.shot.desc})` : ""}` : ""}`);
-  const n = poolSize(i.index);
-  const selected = selectShotLines(i.index);
+  const n = poolSize(i.index, len.max);
+  const selected = selectShotLines(i.index, i.policy);
   const pools = new Map<string, IndexShot[]>();
   for (const s of i.index.sources) {
-    if (!selected.has(s.id) && pictured(s)) pools.set(s.id, shotPool(s, n, i.brief));
+    if (!selected.has(s.id) && pictured(s)) pools.set(s.id, shotPool(s, n, i.brief, i.policy));
   }
   const offeredFlaws = [...selected.values(), ...pools.values()].some((xs) => xs.some((x) => x.flaws?.length));
   // only when an offered shot carries flaws: a prompt without flawed lines stays word for word as it was
@@ -618,13 +650,20 @@ export function planPrompt(i: PlanInput): { system: string; user: string } {
   const chrono = filmingInfo(i.index, i.song?.id);
   const src = i.index.sources.map((s) => {
     const tag = tagOf(i.index, s.id);
-    const head = `${tag} ${JSON.stringify(s.title)}: ${s.dur.toFixed(1)} s, ${pictured(s) ? `${s.w}x${s.h} at ${Math.round(s.fps)} fps` : "sound only (no picture: not a shot)"}, ${s.sound === false ? "no sound" : "sound"}${s.speech ? ", someone speaks" : ""}${chrono.tagFor(s.id)}`;
+    const still = isStill(s);
+    const head = `${tag} ${JSON.stringify(s.title)}: ${still ? "still image" : `${s.dur.toFixed(1)} s`}, ${
+      pictured(s) ? (still ? `${s.w}x${s.h} still` : `${s.w}x${s.h} at ${Math.round(s.fps)} fps`) : "sound only (no picture: not a shot)"
+    }, ${still || s.sound === false ? "no sound" : "sound"}${s.speech ? ", someone speaks" : ""}${chrono.tagFor(s.id)}`;
     // the library's shot descriptions: clean lines (LINES_MAX in all, balanced action + clear quiet moments); else the strongest shots, spread out
     const own = selected.get(s.id)?.map((x) => formatShotLine(tag, x));
     const pool = pools.get(s.id) ?? [];
-    const shots = own ?? pool.map((x) => `  ${x.a.toFixed(1)}-${x.b.toFixed(1)} motion ${x.motion.toFixed(2)}${looksLike(x)}${cameraTail(x)}${flawTail(x)}${x.desc ? `: ${x.desc}` : ""}`);
+    const shots =
+      own ??
+      (still
+        ? pool.map((x) => `  still image (any duration)${x.desc ? `: ${x.desc}` : ""}`)
+        : pool.map((x) => `  ${x.a.toFixed(1)}-${x.b.toFixed(1)} motion ${x.motion.toFixed(2)}${looksLike(x)}${cameraTail(x)}${flawTail(x)}${x.desc ? `: ${x.desc}` : ""}`));
     if (own && own.length < s.shots.length) shots.unshift(`  ${own.length} of its ${s.shots.length} shot lines:`);
-    else if (!own && pool.length < s.shots.length) shots.unshift(`  ${pool.length} of its ${s.shots.length} shots:`);
+    else if (!own && !still && pool.length < s.shots.length) shots.unshift(`  ${pool.length} of its ${s.shots.length} shots:`);
     const said = i.words[s.id] ? [`  said: ${i.words[s.id]}`] : [];
     const t = timed.get(s.id) ?? [];
     if (t.length && t.length < s.timeline!.length) t.unshift(`  ${t.length} of its ${s.timeline!.length} timeline lines:`);
@@ -673,6 +712,8 @@ export interface RepairContext {
   brief?: string;
   /** a revise: this version's last plan, whose shots the answer keeps by number ({"keep": n}) */
   last?: EditPlan;
+  /** active editing policy: controls static/UI exclusion and default framing mode */
+  policy?: EditPolicy;
 }
 
 /** The speed at `t` of a ramp (straight between its points, flat before the first and after the last). */
@@ -802,13 +843,20 @@ const inWindow = (x: number, w: { after?: number; before?: number }) => x >= (w.
  * moment `want` in its own source (keeping `[after, before]` order and preferring forward on ties), else with the most
  * action, then clear, then long enough on its own. Only sources with shot descriptions.
  */
-export function nextBest(index: FootageIndex, used: Map<string, Array<[number, number]>>, shown: string[], span: number, want: { id: string; inS: number; after?: number; before?: number }): { source: IndexSource; inS: number } | undefined {
+export function nextBest(
+  index: FootageIndex,
+  used: Map<string, Array<[number, number]>>,
+  shown: string[],
+  span: number,
+  want: { id: string; inS: number; after?: number; before?: number },
+  policy?: Pick<EditPolicy, "format" | "brollPolicy">,
+): { source: IndexSource; inS: number } | undefined {
   let best: { source: IndexSource; inS: number; key: number[] } | undefined;
   const ahead = (p: number[], q: number[]) => { const k = p.findIndex((v, j) => v !== q[j]); return k >= 0 && p[k]! > q[k]!; };
   for (const s of index.sources) {
-    if (!pictured(s) || !logged(s)) continue;
+    if (!pictured(s) || !logged(s) || isStill(s)) continue;
     for (const x of s.shots) {
-      if (x.a + span > s.dur + 1e-6 || !clearOf(used.get(s.id) ?? [], x.a, span, 0) || junkAt(s, x.a, span) || shownAlready(picturesAt(s, x.a, span), shown)) continue;
+      if (x.a + span > s.dur + 1e-6 || !clearOf(used.get(s.id) ?? [], x.a, span, 0) || junkAt(s, x.a, span, policy) || shownAlready(picturesAt(s, x.a, span), shown)) continue;
       const own = s.id === want.id;
       const key = [
         flawless(x),
@@ -848,9 +896,10 @@ export function spare(
   shown: string[],
   near?: { id: string; inS: number; after?: number; before?: number },
   strict = false,
+  policy?: Pick<EditPolicy, "format" | "brollPolicy">,
 ): { source: IndexSource; inS: number } | undefined {
   const own = near && index.sources.find((s) => s.id === near.id);
-  if (own && pictured(own)) {
+  if (own && pictured(own) && !isStill(own)) {
     const taken = used.get(own.id) ?? [];
     const apart = logged(own) ? 0 : APART_S;
     const ats = [near.inS, ...taken.flatMap(([a, b]) => [b + apart, a - apart - span]), ...own.shots.map((x) => x.a), 0, own.dur - span];
@@ -860,7 +909,7 @@ export function spare(
           x >= -1e-9 &&
           x + span <= own.dur + 1e-6 &&
           clearOf(taken, x, span, apart) &&
-          !junkAt(own, x, span) &&
+          !junkAt(own, x, span, policy) &&
           (!strict || (!flawedAt(own, x, span) && inWindow(x, near))) &&
           !shownAlready(picturesAt(own, x, span), shown),
       )
@@ -875,11 +924,16 @@ export function spare(
   }
   if (strict) return undefined;
   const pics = index.sources.filter(pictured).sort((a, b) => (used.get(a.id)?.length ?? 0) - (used.get(b.id)?.length ?? 0));
-  for (const s of pics)
-    for (const x of logged(s) ? byAction(s) : shotPool(s, poolSize(index))) {
-      const at = freeIn(used.get(s.id) ?? [], span, x.a, s.dur, logged(s) ? 0 : APART_S);
-      if (at !== undefined && !junkAt(s, at, span) && !shownAlready(picturesAt(s, at, span), shown)) return { source: s, inS: at };
+  for (const s of pics) {
+    if (isStill(s)) {
+      if (!(used.get(s.id)?.length) && !junkAt(s, 0, span, policy)) return { source: s, inS: 0 };
+      continue;
     }
+    for (const x of logged(s) ? byAction(s) : shotPool(s, poolSize(index), "", policy)) {
+      const at = freeIn(used.get(s.id) ?? [], span, x.a, s.dur, logged(s) ? 0 : APART_S);
+      if (at !== undefined && !junkAt(s, at, span, policy) && !shownAlready(picturesAt(s, at, span), shown)) return { source: s, inS: at };
+    }
+  }
   return undefined;
 }
 
@@ -887,10 +941,13 @@ export function spare(
 const flawedAt = (s: IndexSource, inS: number, span: number) =>
   s.shots.some((x) => !!x.flaws?.length && Math.min(inS + span, x.b) - Math.max(inS, x.a) >= Math.max(0.2 * span, 1e-3));
 
-/** The stretch inS..inS+span of a source shows junk: an index shot it overlaps by a fifth of its length or more is
- * junk (`isJunk`: measured, or the AI saw it on the sheet). */
-export function junkAt(s: IndexSource, inS: number, span: number): boolean {
-  return s.shots.some((x) => isJunk(x) && Math.min(inS + span, x.b) - Math.max(inS, x.a) >= Math.max(0.2 * span, 1e-3));
+/**
+ * The stretch inS..inS+span of a source is excluded: an index shot it overlaps by a fifth of its length or more is
+ * unusable junk (`isJunk`), or neutral static/UI when `policy` requests high-motion camera B-roll (`excludesStaticUi`).
+ */
+export function junkAt(s: IndexSource, inS: number, span: number, policy?: Pick<EditPolicy, "format" | "brollPolicy">): boolean {
+  if (isStill(s)) return s.shots.length > 0 && s.shots.every((x) => isExcludedShot(x, policy));
+  return s.shots.some((x) => isExcludedShot(x, policy) && Math.min(inS + span, x.b) - Math.max(inS, x.a) >= Math.max(0.2 * span, 1e-3));
 }
 
 /** The window a shot's picture is cropped to, as its frame shows it: the frame (fill), a letterbox band, a split's row;
@@ -1036,27 +1093,28 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     const sound = (["off", "under", "full"] as const).find((x) => x === s.sound) ?? (song ? "off" : "full");
     const enter = (["cut", "flash", "whip", "dissolve"] as const).find((x) => x === s.enter);
     const why = str(s.why, 120);
-    // a generated clip is made as long as its shot: it plays as made
+    // a generated clip or still image plays at speed 1 with no ramp
     const made = "generate" in src;
+    const still = "source" in src && isStill(src.source);
     const fx = cleanFx(s.fx, d);
     // a reversed shot plays its stretch backwards at one speed
-    const ramp = made || fx.some((f) => f.type === "reverse") ? undefined : cleanRamp(s.ramp, d);
+    const ramp = made || still || fx.some((f) => f.type === "reverse") ? undefined : cleanRamp(s.ramp, d);
     const split = made ? [] : (Array.isArray(s.split) ? s.split : []).filter(obj).slice(0, 2).flatMap((x) => {
       const r = srcOf(x, c.index);
       return typeof r === "string" || "generate" in r ? [] : [r];
     });
-    const frame = made || split.length ? undefined : FRAMES.find((x) => x === s.frame);
+    const frame = made || split.length ? undefined : (FRAMES.find((x) => x === s.frame) ?? policyPlanFrame(c.policy));
     shots.push({
       src,
       dur: d,
-      speed: made ? 1 : r3(clamp(num(s.speed) ?? 1, SPEED.min, SPEED.max)),
+      speed: made || still ? 1 : r3(clamp(num(s.speed) ?? 1, SPEED.min, SPEED.max)),
       ...(ramp ? { ramp } : {}),
       fx,
       ...(enter && enter !== "cut" ? { enter } : {}),
       ...(frame && frame !== "fill" ? { frame } : {}),
       ...(frame === "inset" ? { scale: r3(clamp(num(s.scale) ?? INSET.default, INSET.min, INSET.max)) } : {}),
       ...(split.length ? { split } : {}),
-      sound: "source" in src && src.source.sound === false ? "off" : sound,
+      sound: still || ("source" in src && src.source.sound === false) ? "off" : sound,
       ...(why ? { why } : {}),
     });
   }
@@ -1075,9 +1133,11 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     if (k < 0) k = shots.findIndex(from);
     if (k !== 0 || !at(shots[0]!)) {
       const d: Draft = k >= 0 ? shots.splice(k, 1)[0]! : { src: { source: open.source, inS: 0 }, dur: shots[0]?.dur ?? 1, speed: 1, fx: [], sound: song ? "off" : "full", why: "the opener the brief asks for" };
-      const inS = open.shot?.a ?? (k >= 0 && "source" in d.src ? d.src.inS : ((logged(open.source) ? byAction(open.source) : shotPool(open.source, 1))[0]?.a ?? 0));
+      const inS = isStill(open.source)
+        ? 0
+        : (open.shot?.a ?? (k >= 0 && "source" in d.src ? d.src.inS : ((logged(open.source) ? byAction(open.source) : shotPool(open.source, 1, "", c.policy))[0]?.a ?? 0)));
       d.src = { source: open.source, inS };
-      if (open.source.sound === false) d.sound = "off";
+      if (isStill(open.source) || open.source.sound === false) d.sound = "off";
       shots.unshift(d);
       notes.push(`The edit opens on ${tagOf(c.index, open.source.id)} at ${inS.toFixed(1)} s, as the brief asks`);
     }
@@ -1162,59 +1222,89 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     let split: PlanShot["split"];
     if ("source" in s.src) {
       let { source } = s.src;
-      let span = sourceSpan(dur, speed, ramp);
-      if (span > source.dur) {
-        // the source is shorter than the shot at its speed: slowed until it fits
-        const k2 = (source.dur / span) * 0.999;
-        speed = r3(speed * k2);
-        ramp = ramp?.map((p) => ({ ...p, speed: r3(p.speed * k2) }));
-        span = sourceSpan(dur, speed, ramp);
-        slowed++;
-      }
-      let inS = clamp(s.src.inS, 0, Math.max(0, source.dur - span - 0.001));
-      let free = freeIn(used.get(source.id) ?? [], span, inS, source.dur, logged(source) ? 0 : APART_S);
-      // a map, a menu, loading or a dark stretch is never shown: another moment instead
-      const junk = free !== undefined && junkAt(source, free, span);
-      if (junk) {
-        free = undefined;
-        junked++;
-      }
-      const after = out.reduce((t, p) => ("source" in p.src && p.src.source === source.id ? Math.max(t, p.src.inS) : t), -Infinity);
-      const before = shots.slice(k + 1, n).reduce((t, p) => (p.kept && "source" in p.kept.src && p.kept.src.source === source.id ? Math.min(t, p.kept.src.inS) : t), Infinity);
-      const near = { id: source.id, inS, after, before };
-      if (logged(source) && (free === undefined || shownAlready(picturesAt(source, free, span), shown))) {
-        // a picture the cut shows already, junk, or no room left in this source: the next best stretch not shown yet
-        const other = nextBest(c.index, used, shown, span, near);
-        if (!other) {
-          gone++;
-          continue;
+      if (isStill(source)) {
+        // still images have unbounded duration: speed stays 1, inS stays 0, sound stays off (zero division-by-0 risk)
+        speed = 1;
+        ramp = undefined;
+        sound = "off";
+        let inS = 0;
+        if (junkAt(source, 0, dur, c.policy)) {
+          junked++;
+          const other = spare(c.index, used, dur, shown, undefined, false, c.policy);
+          if (!other) {
+            gone++;
+            continue;
+          }
+          ({ source, inS } = other);
+          if (isStill(source) || source.sound === false) sound = "off";
         }
-        ({ source, inS } = other);
-        if (source.sound === false) sound = "off";
-        if (!junk) repeats++;
-      } else if (free === undefined) {
-        // the source has no stretch this long left unshown (or only junk): nearest clean moment in this source, else least used
-        const other = spare(c.index, used, span, shown, near);
-        if (!other) {
-          gone++;
-          continue;
+        const inR = r3(inS);
+        take(source.id, inR, dur);
+        src = { source: source.id, inS: inR };
+      } else {
+        let span = sourceSpan(dur, speed, ramp);
+        if (span > source.dur && source.dur > 0) {
+          // the source is shorter than the shot at its speed: slowed until it fits
+          const k2 = (source.dur / span) * 0.999;
+          speed = r3(speed * k2);
+          ramp = ramp?.map((p) => ({ ...p, speed: r3(p.speed * k2) }));
+          span = sourceSpan(dur, speed, ramp);
+          slowed++;
         }
-        ({ source, inS } = other);
-        if (source.sound === false) sound = "off";
-        if (!junk) moved++;
-      } else if (Math.abs(free - inS) > 1e-6) {
-        inS = free;
-        moved++;
+        let inS = clamp(s.src.inS, 0, Math.max(0, source.dur - span - 0.001));
+        let free = freeIn(used.get(source.id) ?? [], span, inS, source.dur, logged(source) ? 0 : APART_S);
+        // unusable junk (or static/UI under montage policies): another moment instead
+        const junk = free !== undefined && junkAt(source, free, span, c.policy);
+        if (junk) {
+          free = undefined;
+          junked++;
+        }
+        const after = out.reduce((t, p) => ("source" in p.src && p.src.source === source.id ? Math.max(t, p.src.inS) : t), -Infinity);
+        const before = shots.slice(k + 1, n).reduce((t, p) => (p.kept && "source" in p.kept.src && p.kept.src.source === source.id ? Math.min(t, p.kept.src.inS) : t), Infinity);
+        const near = { id: source.id, inS, after, before };
+        if (logged(source) && (free === undefined || shownAlready(picturesAt(source, free, span), shown))) {
+          // a picture the cut shows already, junk, or no room left in this source: the next best stretch not shown yet
+          const other = nextBest(c.index, used, shown, span, near, c.policy);
+          if (!other) {
+            gone++;
+            continue;
+          }
+          ({ source, inS } = other);
+          if (isStill(source) || source.sound === false) sound = "off";
+          if (!junk) repeats++;
+        } else if (free === undefined) {
+          // the source has no stretch this long left unshown (or only junk): nearest clean moment in this source, else least used
+          const other = spare(c.index, used, span, shown, near, false, c.policy);
+          if (!other) {
+            gone++;
+            continue;
+          }
+          ({ source, inS } = other);
+          if (isStill(source)) {
+            speed = 1;
+            ramp = undefined;
+            sound = "off";
+          } else if (source.sound === false) sound = "off";
+          if (!junk) moved++;
+        } else if (Math.abs(free - inS) > 1e-6) {
+          inS = free;
+          moved++;
+        }
+        const inR = r3(inS);
+        take(source.id, inR, span);
+        shown.push(...picturesAt(source, inR, span));
+        src = { source: source.id, inS: inR };
       }
-      const inR = r3(inS);
-      take(source.id, inR, span);
-      shown.push(...picturesAt(source, inR, span));
-      src = { source: source.id, inS: inR };
+      const splitSpan = sourceSpan(dur, speed, ramp);
       const pics = (s.split ?? []).flatMap((p) => {
-        const at = freeIn(used.get(p.source.id) ?? [], span, clamp(p.inS, 0, Math.max(0, p.source.dur - span - 0.001)), p.source.dur, logged(p.source) ? 0 : APART_S);
+        if (isStill(p.source)) {
+          take(p.source.id, 0, splitSpan);
+          return [{ source: p.source.id, inS: 0 }];
+        }
+        const at = freeIn(used.get(p.source.id) ?? [], splitSpan, clamp(p.inS, 0, Math.max(0, p.source.dur - splitSpan - 0.001)), p.source.dur, logged(p.source) ? 0 : APART_S);
         if (at === undefined) return [];
         const atR = r3(at);
-        take(p.source.id, atR, span);
+        take(p.source.id, atR, splitSpan);
         return [{ source: p.source.id, inS: atR }];
       });
       if (pics.length) split = pics;
@@ -1341,8 +1431,13 @@ function fallbackShots(c: RepairContext, upTo: number): (Omit<PlanShot, "src" | 
       continue;
     }
     const s = pics[k % pics.length]!;
+    const still = isStill(s);
     const turn = Math.floor(k / pics.length);
-    out.push({ src: { source: s, inS: s.dur > step ? (turn * step * 3) % (s.dur - step) : 0 }, dur: step, sound: c.index.song ? "off" : "full" });
+    out.push({
+      src: { source: s, inS: !still && s.dur > step ? (turn * step * 3) % (s.dur - step) : 0 },
+      dur: step,
+      sound: still || s.sound === false || c.index.song ? "off" : "full",
+    });
   }
   return out;
 }
@@ -1399,10 +1494,11 @@ export function planTimeline(plan: EditPlan, sources: Record<string, TimelineSou
     const rec = fr(s.at);
     const len = fr(s.at + s.dur) - rec;
     if (len <= 0) return;
+    const still = isStillSource(src);
     tl.sources[key] = src;
     const f = fitted(src, W, H);
     const zoom = src.w ? frameZoom(s, f, W, H) : 1;
-    const inF = "source" in s.src ? Math.round(s.src.inS * src.fps) : 0;
+    const inF = !still && "source" in s.src ? Math.round(s.src.inS * src.fps) : 0;
     const link = `c${k + 1}`;
     // the cut opens on its picture (Review shows the first frame before Play): the first shot has no entry and no white
     // flash or negative on its first frame
@@ -1415,8 +1511,8 @@ export function planTimeline(plan: EditPlan, sources: Record<string, TimelineSou
       rec,
       link,
       ...(Math.abs(zoom - 1) > 0.0005 ? { zoom: r3(zoom) } : {}),
-      ...(s.speed && s.speed !== 1 ? { speed: s.speed } : {}),
-      ...(s.ramp ? { ramp: s.ramp } : {}),
+      ...(!still && s.speed && s.speed !== 1 ? { speed: s.speed } : {}),
+      ...(!still && s.ramp ? { ramp: s.ramp } : {}),
       ...(fx?.length ? { fx } : {}),
       ...(enter && enter !== "cut" ? { enter } : {}),
       ...(s.frame && s.frame !== "fill" ? { frame: s.frame } : {}),
@@ -1425,10 +1521,14 @@ export function planTimeline(plan: EditPlan, sources: Record<string, TimelineSou
     const split = (s.split ?? []).filter((p) => sources[p.source]);
     if (split.length) {
       for (const p of split) tl.sources[p.source] = sources[p.source]!;
-      item.split = split.map((p) => ({ src: p.source, in: Math.round(p.inS * sources[p.source]!.fps), ...(p.focus ? { focus: p.focus } : {}) }));
+      item.split = split.map((p) => ({
+        src: p.source,
+        in: isStillSource(sources[p.source]!) ? 0 : Math.round(p.inS * sources[p.source]!.fps),
+        ...(p.focus ? { focus: p.focus } : {}),
+      }));
     }
     tl.tracks.V1.items.push(item);
-    if (s.sound && s.sound !== "off") tl.tracks.A1.items.push({ src: key, in: inF, len, rec, link, ...(s.sound === "under" ? { gainDb: UNDER_DB } : {}), ...(item.speed ? { speed: item.speed } : {}), ...(item.ramp ? { ramp: item.ramp } : {}) });
+    if (!still && s.sound && s.sound !== "off") tl.tracks.A1.items.push({ src: key, in: inF, len, rec, link, ...(s.sound === "under" ? { gainDb: UNDER_DB } : {}), ...(item.speed ? { speed: item.speed } : {}), ...(item.ramp ? { ramp: item.ramp } : {}) });
     tl.markers.push({ rec, name: `Shot ${k + 1}`, color: "BLUE", note: describe(s) });
     end = rec + len;
   });
@@ -1451,12 +1551,66 @@ export function planTimeline(plan: EditPlan, sources: Record<string, TimelineSou
 
 /* ---------------- the steps ---------------- */
 
-/** What is said in each source, with times, cut short: for a plan that may use words (a recap of a talk). */
-function wordsBySource(sentences: Sentence[]): Record<string, string> {
-  const out: Record<string, string> = {};
+/** Per-source transcript character budget for planned cuts: large enough for long-form talks without blind tail truncation. */
+export const WORDS_CHAR_BUDGET = 24_000;
+
+/**
+ * What is said in each source, with times: for a plan that may use words (a recap or long-form talk).
+ * Keeps the full transcript up to `maxChars` (default 24,000); beyond that, samples evenly across chronological
+ * chapter windows (beginning, evenly spaced middle windows, and ending) instead of cutting off the tail.
+ */
+export function wordsBySource(sentences: Sentence[], maxChars = WORDS_CHAR_BUDGET): Record<string, string> {
+  const bySrc = new Map<string, string[]>();
   for (const s of sentences) {
     const line = `[${s.s.toFixed(1)}] ${s.text}`;
-    if ((out[s.src]?.length ?? 0) + line.length < 3000) out[s.src] = out[s.src] ? `${out[s.src]} ${line}` : line;
+    const list = bySrc.get(s.src);
+    if (list) list.push(line);
+    else bySrc.set(s.src, [line]);
+  }
+  const out: Record<string, string> = {};
+  for (const [src, lines] of bySrc) {
+    const full = lines.join(" ");
+    if (full.length <= maxChars) {
+      out[src] = full;
+      continue;
+    }
+    const windows = Math.min(8, Math.max(3, Math.floor(maxChars / 600)));
+    const sep = " … ";
+    const perWindow = Math.max(40, Math.floor((maxChars - (windows - 1) * sep.length) / windows));
+    const chunks: string[] = [];
+    for (let w = 0; w < windows; w++) {
+      const startIdx = Math.floor((w * lines.length) / windows);
+      const endIdx = Math.max(startIdx + 1, Math.floor(((w + 1) * lines.length) / windows));
+      const slice = lines.slice(startIdx, endIdx);
+      if (!slice.length) continue;
+      if (w === windows - 1) {
+        // Closing window: take from the end so the conclusion is never dropped
+        const picked: string[] = [];
+        let len = 0;
+        for (let i = slice.length - 1; i >= 0; i--) {
+          const line = slice[i]!;
+          const add = (picked.length ? 1 : 0) + line.length;
+          if (picked.length && len + add > perWindow) break;
+          picked.push(line);
+          len += add;
+        }
+        picked.reverse();
+        const chunk = picked.join(" ");
+        chunks.push(chunk.length > perWindow ? chunk.slice(0, perWindow) : chunk);
+      } else {
+        const picked: string[] = [];
+        let len = 0;
+        for (const line of slice) {
+          const add = (picked.length ? 1 : 0) + line.length;
+          if (picked.length && len + add > perWindow) break;
+          picked.push(line);
+          len += add;
+        }
+        const chunk = picked.join(" ");
+        chunks.push(chunk.length > perWindow ? chunk.slice(0, perWindow) : chunk);
+      }
+    }
+    out[src] = chunks.filter(Boolean).join(sep);
   }
   return out;
 }
@@ -1512,7 +1666,7 @@ export async function planStep({ edit, job, signal }: StepContext, sentences: Se
     // a revise's answer may leave out what stays: the kind, the variation and the words on screen of the last version
     const answer = last ? { kind: last.kind, ...(last.variation ? { variation: last.variation } : {}), ...(last.texts ? { texts: last.texts } : {}), ...raw } : raw;
     shots[name] = repairPlan(answer, { ...repair, ...(last ? { last } : {}) });
-    const swapped = await lastLook(shots[name]!.plan, repair.index, signal, last?.shots);
+    const swapped = await lastLook(shots[name]!.plan, repair.index, signal, last?.shots, repair.policy);
     if (swapped) shots[name]!.notes.push(lookedNote(swapped));
     const p = shots[name]!.plan;
     plans.push({ name, title: p.variation || `${p.kind.charAt(0).toUpperCase()}${p.kind.slice(1)}`, lines: [] });
@@ -1536,8 +1690,9 @@ async function planContext(edit: EditMeta, actor: string, sentences: Sentence[],
   // speech as the script step judged it (a few words made up over music are nobody speaking), and which have sound
   const probe = libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?");
   for (const s of index.sources) {
-    s.speech = s.dur > 0 && speechShare(sentences.filter((x) => x.src === s.id), s.dur) >= SPEECH_SHARE;
-    s.sound = mayHaveAudio(JSON.parse((probe.get(s.id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null);
+    const still = isStill(s);
+    s.speech = !still && s.dur > 0 && speechShare(sentences.filter((x) => x.src === s.id), s.dur) >= SPEECH_SHARE;
+    s.sound = !still && mayHaveAudio(JSON.parse((probe.get(s.id) as { probe: string | null } | undefined)?.probe ?? "null") as ProbeSummary | null);
   }
   const song = songFor(edit, index);
   if (song) {
@@ -1558,8 +1713,14 @@ async function planContext(edit: EditMeta, actor: string, sentences: Sentence[],
   const profile = [await footageProfile(edit.projectId), await finishedProfile(ownerOf(edit), edit.projectId ?? "")].filter(Boolean).join("\n");
   const setup = [await workspaceSetup(edit, CONTEXT_MAX), profile, await styleBlock(edit.style, edit)].filter(Boolean).join("\n\n");
   const packText = [await packInstructions(actor, "editor.script", null, { ai: route }), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n");
-  const input: PlanInput = { brief: edit.brief, versions: edit.versions, targetS: edit.targetS, setup, index, words: wordsBySource(sentences), ...(song ? { song } : {}), gen, packText };
-  const repair: RepairContext = { index, ...(song ? { song } : {}), targetS: edit.targetS, size: frameOf(edit, index), fixedSize: !!edit.size?.w, gen: gen.map((g) => g.id), brief: edit.brief };
+  const size = frameOf(edit, index);
+  const totalSourceDurationS = index.sources.reduce((sum, s) => sum + (s.dur > 0 ? s.dur : 0), 0);
+  const policy = resolveEditPolicy(edit, {
+    portrait: size.h > size.w,
+    totalSourceDurationS,
+  });
+  const input: PlanInput = { brief: edit.brief, versions: edit.versions, targetS: edit.targetS, setup, index, words: wordsBySource(sentences), ...(song ? { song } : {}), gen, packText, policy };
+  const repair: RepairContext = { index, ...(song ? { song } : {}), targetS: edit.targetS, size, fixedSize: !!edit.size?.w, gen: gen.map((g) => g.id), brief: edit.brief, policy };
   return { route, left, song, input, repair };
 }
 
@@ -1605,13 +1766,19 @@ export function coverageOf(edit: Pick<EditMeta, "sources">, index: FootageIndex,
 
 /**
  * The last look before a plan is drawn, so no shot is a frame of nothing: each shot's middle frame
- * as it will show (its crop, frameJunk). One that is dark, flat or a screen of menus is moved to the nearest clean,
+ * as it will show (its crop, frameJunk). One that is dark or flat is moved to the nearest clean,
  * non-flawed, non-junk, in-order moment in the same source no shot shows yet (spare with strict=true), its crop placed
  * again; up to LOOKS tries a shot. Counts the shots moved. If no clean same-source moment exists, it keeps the planned
  * shot (never jumping to an unrelated clip) so Critique's self-fix can replace or drop it cleanly; one showing a moment
  * of `before` (the last version, whose kept shots were looked at then) is left as it is.
  */
-export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: AbortSignal, before: PlanShot[] = []): Promise<number> {
+export async function lastLook(
+  plan: EditPlan,
+  index: FootageIndex,
+  signal?: AbortSignal,
+  before: PlanShot[] = [],
+  policy?: Pick<EditPolicy, "format" | "brollPolicy">,
+): Promise<number> {
   const db = libraryDb();
   const files = new Map<string, string>();
   const file = async (id: string) => {
@@ -1638,7 +1805,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
     const n = span(s);
     const orig = { src: { ...s.src }, frame: s.frame, focus: s.focus, sound: s.sound };
     const at0 = byId.get(orig.src.source);
-    if (!at0?.w) continue;
+    if (!at0?.w || isStill(at0)) continue;
     // a file this server can't read keeps its picture, as an unreadable frame does (frameJunk)
     const f0 = await file(orig.src.source).catch(() => "");
     const shape0 = cropShape(s, plan.w, plan.h);
@@ -1648,7 +1815,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
     const planned = { id: orig.src.source, inS: orig.src.inS, after, before: beforeIn };
     let clean = false;
     for (let k = 0; k < LOOKS && !signal?.aborted; k++) {
-      const other = spare(index, used, n, pictures, planned, true);
+      const other = spare(index, used, n, pictures, planned, true, policy);
       if (!other) break;
       used.set(other.source.id, [...(used.get(other.source.id) ?? []), [other.inS, other.inS + n]]);
       s.src = { source: other.source.id, inS: r3(other.inS) };
@@ -1682,7 +1849,7 @@ export async function lastLook(plan: EditPlan, index: FootageIndex, signal?: Abo
 const LOOKS = 4;
 
 /** What the last look moved, as the plan's notes say it. */
-const lookedNote = (n: number) => `${n} ${n === 1 ? "shot's picture was" : "shots' pictures were"} dark, empty or a menu screen as cropped: a nearby moment instead`;
+const lookedNote = (n: number) => `${n} ${n === 1 ? "shot's picture was" : "shots' pictures were"} dark or flat as cropped: a nearby moment instead`;
 
 /** The draft of a planned version: its sources and generated clips, laid as a timeline. */
 export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedVersion, signal: AbortSignal): Promise<void> {
@@ -1692,9 +1859,9 @@ export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedV
   const ids = new Set(plan.shots.flatMap((s) => ["source" in s.src ? s.src.source : "", ...(s.split ?? []).map((p) => p.source)].filter(Boolean)));
   if (plan.lead.type === "song") ids.add(plan.lead.source);
   for (const id of ids) {
-    const row = db.prepare("SELECT a.title, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as { title: string; probe: string | null } | undefined;
+    const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as { title: string; kind?: string | null; probe: string | null } | undefined;
     if (!row?.probe) throw new Error("Some footage changed since the edit was planned: run it again from analyze");
-    sources[id] = sourceOf(id, row.title, JSON.parse(row.probe) as ProbeSummary);
+    sources[id] = sourceOf(id, row.title, JSON.parse(row.probe) as ProbeSummary, row.kind ?? undefined);
   }
   const size = { w: plan.w, h: plan.h, fps: plan.fps };
   // a generated clip moves to the song where it plays under it; with no song it makes up its own beat (generate.ts)

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { DEFAULT_EYELINE, type Line, type Sentence, type TimelineSource, type VersionPlan } from "../../contracts/editor";
+import { DEFAULT_EYELINE, defaultPolicyFor, type Line, type Sentence, type TimelineSource, type VersionPlan } from "../../contracts/editor";
 import type { TimedWord } from "../library/transcribe";
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
@@ -18,7 +18,7 @@ const { ENERGY_PER_SECOND, energyFile } = await import("./analyze");
 const { createEdit, editDir, readDraft, readStep, saveDraft, saveEdit, saveStep, viewOf, readEdit } = await import("./store");
 const { along, buildTimeline, sourceOf, timecodeFrames } = await import("./timeline");
 const { tick } = await import("./worker");
-const { tiltFor } = await import("./framing");
+const { fillZoom, tiltFor } = await import("./framing");
 
 /** Two sentences per file, each two 0.25 s words with a 0.1 s gap, sentences 1 s apart. */
 const words: TimedWord[] = [
@@ -387,5 +387,73 @@ describe("AI Editor timeline", () => {
       eyeline: {},
     }).timeline;
     expect(flatTl.tracks.V1.items).toHaveLength(1);
+  });
+
+  it("gates punch-ins on policy.punchIn.enabled, honors policy.framingMode on V1 (including mixed-aspect fillZoom), and supports still images in sourceOf", () => {
+    const srcPortrait = sourceOf("ver_a", "Take A", { ...probe, rotation: 0, width: 1080, height: 1920, duration: 20, fps: 25 });
+    const srcLandscape = sourceOf("ver_b", "Screen", { ...probe, rotation: 0, width: 1920, height: 1080, duration: 20, fps: 25 });
+    const srcStill = sourceOf("ver_img", "Slide 1", { ...probe, rotation: 0, width: 1920, height: 1080, duration: 0, fps: 0, acodec: "" }, "image");
+    expect(srcStill).toMatchObject({ versionId: "ver_img", dur: 0, mediaKind: "image", sound: false, w: 1920, h: 1080 });
+
+    const twoWords: TimedWord[] = [
+      { w: "first", s: 0.5, e: 0.9 },
+      { w: "shot", s: 1.0, e: 1.4 },
+      { w: "second", s: 2.0, e: 2.4 },
+      { w: "shot", s: 2.5, e: 2.9 },
+    ];
+    const eBuf = new Float32Array(5 * ENERGY_PER_SECOND);
+    for (const w of twoWords) eBuf.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    const sents: Sentence[] = [
+      { n: 1, src: "ver_a", text: "first shot", s: 0.5, e: 1.4, w0: 0, w1: 1 },
+      { n: 2, src: "ver_b", text: "second shot", s: 2.0, e: 2.9, w0: 0, w1: 1 },
+    ];
+    const ls: Line[] = [
+      { id: "L1", text: "first shot", takes: [{ first: 1, last: 1, score: 1 }] },
+      { id: "L2", text: "second shot", takes: [{ first: 2, last: 2, score: 1 }] },
+    ];
+    const vp: VersionPlan = {
+      name: "v1",
+      title: "Mixed",
+      lines: [
+        { line: "L1", take: { first: 1, last: 1, score: 1 } },
+        { line: "L2", take: { first: 2, last: 2, score: 1 } },
+      ],
+    };
+
+    // Screen demo policy: framingMode = "fit", punchIn.enabled = false -> no punch-in zoom, preserves full frame on V1
+    const screenPolicy = defaultPolicyFor("screen_demo");
+    const fitTl = buildTimeline({
+      name: "ScreenDemo",
+      plan: vp,
+      lines: ls,
+      sentences: sents,
+      sources: { ver_a: srcPortrait, ver_b: srcLandscape },
+      words: { ver_a: twoWords.slice(0, 2), ver_b: twoWords.slice(2) },
+      energy: { ver_a: eBuf, ver_b: eBuf },
+      punch: 1.2,
+      eyeline: {},
+      size: { w: 1080, h: 1920 },
+      policy: screenPolicy,
+    }).timeline;
+    expect(fitTl.tracks.V1.items.every((i) => i.frame === "fit" && i.zoom === undefined)).toBe(true);
+
+    // Fill policy with punchIn disabled: portrait matches canvas (no zoom), landscape V1 gets fillZoom so no black bars flash
+    const baseTalking = defaultPolicyFor("short_talking");
+    const fillNoPunchPolicy = { ...baseTalking, framingMode: "fill" as const, punchIn: { ...baseTalking.punchIn, enabled: false, scale: 1 } };
+    const fillTl = buildTimeline({
+      name: "FillMixed",
+      plan: vp,
+      lines: ls,
+      sentences: sents,
+      sources: { ver_a: srcPortrait, ver_b: srcLandscape },
+      words: { ver_a: twoWords.slice(0, 2), ver_b: twoWords.slice(2) },
+      energy: { ver_a: eBuf, ver_b: eBuf },
+      punch: 1.2,
+      eyeline: {},
+      size: { w: 1080, h: 1920 },
+      policy: fillNoPunchPolicy,
+    }).timeline;
+    expect(fillTl.tracks.V1.items[0]!.zoom).toBeUndefined();
+    expect(fillTl.tracks.V1.items[1]!.zoom).toBeCloseTo(fillZoom(srcLandscape, 1080, 1920), 3);
   });
 });

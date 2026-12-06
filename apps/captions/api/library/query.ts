@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { asTurn } from "./turn";
 import { proxySize, type AssetCard, type AssetKind, type Blur, type AssetPage, type LibrarySort, type SearchQuery } from "../../contracts/library";
-import type { ProbeSummary } from "./media/probe";
+import { isMacPlaceholderProbe, type ProbeSummary } from "./media/probe";
 import { inReview } from "./trash";
 import { facetClauses } from "./sources";
 import { deviceOf } from "../lib/devices";
@@ -453,3 +453,128 @@ export function pageOf(rows: CardRow[], limit: number): AssetPage {
   const last = rows[limit - 1];
   return rows.length > limit && last ? { items, next: cursorFor(last) } : { items };
 }
+
+/** Technical probe metadata exposed to MCP media tools (read field-by-field; GPS, paths and raw tags never leave the server). */
+export interface ProbeMeta {
+  width?: number;
+  height?: number;
+  orientation?: "portrait" | "landscape" | "square";
+  fps?: number;
+  durationS?: number;
+  hasVideo?: boolean;
+  hasAudio?: boolean;
+  audioChannels?: number;
+  vcodec?: string;
+  acodec?: string;
+  colorTransfer?: string;
+  isHdr?: boolean;
+  fileSizeBytes?: number;
+}
+
+const HDR_TRANSFERS = /^(smpte2084|arib-std-b67|pq|hlg)$/i;
+
+/** Parses `asset_versions.probe` (JSON string or object) into clean technical metadata, omitting null/unknown fields. */
+export function parseProbeMeta(
+  rawProbe: string | Record<string, unknown> | null | undefined,
+  opts?: { kind?: AssetKind | string; fileSizeBytes?: number | null },
+): ProbeMeta | undefined {
+  let p: Record<string, unknown> | null = null;
+  if (typeof rawProbe === "string") {
+    try {
+      const parsed = JSON.parse(rawProbe) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) p = parsed as Record<string, unknown>;
+    } catch {
+      p = null;
+    }
+  } else if (rawProbe && typeof rawProbe === "object" && !Array.isArray(rawProbe)) {
+    p = rawProbe;
+  }
+
+  const posNum = (v: unknown): number | undefined => {
+    const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+  const out: ProbeMeta = {};
+  const kind = opts?.kind;
+
+  if (p) {
+    const turn = asTurn(p.turn);
+    const rot = typeof p.rotation === "number" && Number.isFinite(p.rotation) ? p.rotation : 0;
+    const quarter = Math.round((rot + turn) / 90);
+    const side = ((quarter % 2) + 2) % 2 === 1;
+    const rawW = posNum(p.width);
+    const rawH = posNum(p.height);
+    const width = side ? rawH : rawW;
+    const height = side ? rawW : rawH;
+    if (width && height) {
+      out.width = width;
+      out.height = height;
+      out.orientation = height > width ? "portrait" : width > height ? "landscape" : "square";
+    } else if (width) {
+      out.width = width;
+    } else if (height) {
+      out.height = height;
+    }
+
+    const fps = posNum(p.fps);
+    if (fps !== undefined) out.fps = fps;
+    const durationS = posNum(p.duration ?? p.durationS);
+    if (durationS !== undefined) out.durationS = durationS;
+
+    const rawVcodec = typeof p.vcodec === "string" ? p.vcodec.trim() : "";
+    const rawAcodec = typeof p.acodec === "string" ? p.acodec.trim() : "";
+    const rawFormat = typeof p.format === "string" ? p.format.trim() : "";
+    const placeholder = isMacPlaceholderProbe({ vcodec: rawVcodec, acodec: rawAcodec, format: rawFormat });
+    const vcodec = rawVcodec && rawVcodec !== "mac" ? rawVcodec : undefined;
+    const acodec = rawAcodec || undefined;
+    const rawCh = posNum(p.audioChannels ?? p.channels);
+    const audioChannels = rawCh !== undefined ? Math.round(rawCh) : undefined;
+    const hasProbeSignal = !placeholder && (Boolean(rawFormat) || Boolean(vcodec) || Boolean(acodec) || p.vcodec === "" || p.acodec === "" || p.cover === true);
+
+    if (typeof p.hasVideo === "boolean") out.hasVideo = p.hasVideo;
+    else if (kind === "image" || p.cover === true) out.hasVideo = false;
+    else if (vcodec || (kind === "video" && width && height)) out.hasVideo = true;
+    else if (kind === "audio" && !placeholder) out.hasVideo = false;
+    else if (hasProbeSignal) out.hasVideo = false;
+
+    if (typeof p.hasAudio === "boolean" && (!placeholder || p.hasAudio)) out.hasAudio = p.hasAudio;
+    else if (acodec || audioChannels !== undefined) out.hasAudio = true;
+    else if (kind === "image") out.hasAudio = false;
+    else if (hasProbeSignal) out.hasAudio = false;
+
+    if (audioChannels !== undefined) out.audioChannels = audioChannels;
+    if (vcodec) out.vcodec = vcodec;
+    if (acodec) out.acodec = acodec;
+
+    const ct = typeof p.colorTransfer === "string" ? p.colorTransfer.trim() : typeof p.color_transfer === "string" ? p.color_transfer.trim() : "";
+    if (ct) out.colorTransfer = ct;
+
+    if (typeof p.isHdr === "boolean") out.isHdr = p.isHdr;
+    else if (ct) out.isHdr = HDR_TRANSFERS.test(ct);
+  }
+
+  const fileSizeBytes = posNum(opts?.fileSizeBytes);
+  if (fileSizeBytes !== undefined) out.fileSizeBytes = Math.round(fileSizeBytes);
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Batch-reads technical probe metadata for a set of version ids (optionally scoped to one library). */
+export function probeMetaForVersions(db: DatabaseSync, versionIds: string[], libraryId?: string): Map<string, ProbeMeta> {
+  const unique = [...new Set(versionIds.filter(Boolean))];
+  const out = new Map<string, ProbeMeta>();
+  if (!unique.length) return out;
+  const sql = `SELECT v.id, v.probe, v.bytes, a.kind FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?))${libraryId ? " AND a.library_id = ?" : ""}`;
+  const rows = (libraryId ? db.prepare(sql).all(JSON.stringify(unique), libraryId) : db.prepare(sql).all(JSON.stringify(unique))) as {
+    id: string;
+    probe: string | null;
+    bytes: number | null;
+    kind: AssetKind;
+  }[];
+  for (const r of rows) {
+    const meta = parseProbeMeta(r.probe, { kind: r.kind, fileSizeBytes: r.bytes });
+    if (meta) out.set(r.id, meta);
+  }
+  return out;
+}
+

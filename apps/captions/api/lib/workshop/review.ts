@@ -11,7 +11,15 @@ import { jsonObject } from "./plans";
  * the chat as one message, where the writer sees them next turn.
  */
 
-export const REVIEW_MODEL = "claude-fable-5-1";
+export const DEFAULT_REVIEW_MODEL = "claude-fable-5-1";
+
+/** Model used for "Read as a follower": configurable via override or WORKSHOP_REVIEW_MODEL env var. */
+export function reviewModel(override?: string): string {
+  const configured = (override ?? process.env.WORKSHOP_REVIEW_MODEL ?? "").trim();
+  return configured || DEFAULT_REVIEW_MODEL;
+}
+
+export const REVIEW_MODEL = reviewModel();
 
 export interface ReviewPost {
   date: string;
@@ -20,12 +28,21 @@ export interface ReviewPost {
   text: string;
 }
 
-const KIND_WORD: Partial<Record<Document["kind"], string>> = { reel: "reel", carousel: "carousel", ad: "ad" };
+const KIND_WORD: Partial<Record<Document["kind"], string>> = {
+  reel: "reel",
+  carousel: "carousel",
+  ad: "ad",
+  youtube: "YouTube video",
+  newsletter: "newsletter",
+  thread: "thread",
+  article: "article",
+  free: "piece",
+};
 
-/** The piece the way it reaches a phone: slides (or the script), nothing else. */
+/** The piece the way it reaches the audience: slides, script, or sections, nothing else. */
 export function pieceAsPosted(doc: Document): string {
   if (doc.kind === "carousel") return doc.blocks.map((b, i) => `Slide ${i + 1}\n${b.text.trim()}`).join("\n\n");
-  if (doc.kind === "reel") {
+  if (doc.kind === "reel" || doc.kind === "youtube") {
     const hooks = (doc.hooks ?? []).map((h, i) => `Opening ${i + 1}: ${h.text.trim()}`).join("\n");
     return [hooks, doc.blocks.map((b) => b.text.trim()).join("\n\n")].filter(Boolean).join("\n\n");
   }
@@ -78,19 +95,19 @@ export function renderAudienceComments(byPost: Array<{ post: string; comments: A
   return { text: blocks.length ? `What viewers wrote under its most-viewed posts:\n\n${blocks.join("\n\n")}` : "", count };
 }
 
-export const PERSONAS_SYSTEM = `A creator wants each draft read, before posting, by the people who actually watch their account. From the material on the workspace, write ${MAX_PERSONAS - 1} to ${MAX_PERSONAS} personas of those people.
+export const PERSONAS_SYSTEM = `A creator wants each draft read, before publishing, by the people who actually follow or find their work. From the material on the workspace, write ${MAX_PERSONAS - 1} to ${MAX_PERSONAS} personas of those people.
 
 Weigh the evidence in this order, and say which you used:
 1. The audience numbers (ages, countries, followers against non-followers): who is really there, in what share.
-2. The comments: the viewers' own words. What they ask, struggle with, praise, tag others for, and the words they use.
-3. The posts: which got the most views, and which were saved and shared most, tell what each kind of viewer comes for.
-4. The account's bio, the workspace's instructions, its files and what the creator wrote: what it offers and who it means to reach. Where the creator says who watches, that corrects the data; where they only say who they want, keep the personas to who is there.
+2. The comments: the audience's own words. What they ask, struggle with, praise, share with others, and the words they use.
+3. The posts: which got the most views, and which were saved and shared most, tell what each kind of viewer or reader comes for.
+4. The account's bio, the workspace's instructions, its files and what the creator wrote: what it offers and who it means to reach. Where the creator says who follows, that corrects the data; where they only say who they want, keep the personas to who is there.
 
-- Split by what people want and how much they already know and trust the account, not by age alone. Bigger groups first.
-- One persona is someone who doesn't follow the account yet, seeing it among strangers' posts; base them on the non-follower share where there is one.
-- "name": a short label a person would say, like "New parent, follows for tips" (no first names).
-- "about": one paragraph in the second person ("You…"): your situation, what you scroll for, what you already know, what makes you stop, save or send, what makes you swipe away, and whether you follow the account. Use words the comments use.
-- "basis": one line on the evidence behind it ("Ages 25–34 are 41%; comments ask about sleep"). Where the material says little, say so and keep the persona plain rather than invent detail.
+- Split by what people want and how much they already know and trust the creator, not by age alone. Bigger groups first.
+- One persona is someone who doesn't follow the creator yet, encountering the piece cold; base them on the non-follower share where there is one.
+- "name": a short label a person would say, like "First-time reader, came from search" (no first names).
+- "about": one paragraph in the second person ("You…"): your situation, what you look for, what you already know, what makes you stay, save or share, what makes you leave, and whether you already follow the creator. Use words the comments use.
+- "basis": one line on the evidence behind it ("Ages 25–34 are 41%; comments ask about beginner setups"). Where the material says little, say so and keep the persona plain rather than invent detail.
 
 Answer with JSON only: {"personas":[{"name":"…","about":"…","basis":"…"}]}`;
 
@@ -111,14 +128,69 @@ export function joinReads(personas: Persona[], reads: string[], failed: Array<st
   return personas.map((p, i) => `${p.name}\n${failed[i] ? `Could not read: ${failed[i]!.slice(0, 200)}` : reads[i]?.trim() || "…"}`).join("\n\n———\n\n");
 }
 
+function reviewContextFor(docKind: Document["kind"], kindLabel: string): {
+  encounter: string;
+  dropOff: string;
+  extra?: string;
+  action: string;
+} {
+  switch (docKind) {
+    case "youtube":
+      return {
+        encounter: `You just clicked on a new ${kindLabel} from them on YouTube. Watch/read it the way a viewer would, and be honest about how it lands.`,
+        dropOff: "Where you'd click away or stop watching, and the line that lost you. If you'd watch to the end, say so and why.",
+        action: "Would you subscribe, save it to watch again, or send it to someone? Who, and why or why not.",
+      };
+    case "newsletter":
+      return {
+        encounter: `A new ${kindLabel} from them just landed in your inbox. Read it the way you skim and read email, and be honest about how it lands.`,
+        dropOff: "Where you'd stop reading or archive the email, and the line that lost you. If you'd read to the end, say so and why.",
+        action: "Would you reply, save it, or forward it to someone? Who, and why or why not.",
+      };
+    case "thread":
+      return {
+        encounter: `A new ${kindLabel} from them just came up in your timeline. Read it the way you scroll a thread, and be honest about how it lands.`,
+        dropOff: "Where you'd stop scrolling, and the line that lost you. If you'd read to the end, say so and why.",
+        action: "Would you bookmark it, repost it, or send it to someone? Who, and why or why not.",
+      };
+    case "article":
+    case "free":
+      return {
+        encounter: `You just opened a new ${kindLabel} from them. Read it the way you normally read online, and be honest about how it lands.`,
+        dropOff: "Where you'd stop reading, and the line that lost you. If you'd read to the end, say so and why.",
+        action: "Would you bookmark it or send it to someone? Who, and why or why not.",
+      };
+    case "carousel":
+      return {
+        encounter: `A new ${kindLabel} from them just came up in your feed. Read it the way you would on your phone, one slide at a time, and be honest about how it lands.`,
+        dropOff: "Where you'd stop swiping, and the line that lost you. If you'd get to the end, say so and why.",
+        extra: "Instagram shows a carousel a second time opening on slide 2. Would slide 1 stop your thumb? Would slide 2, seen first?",
+        action: "Would you save it, or send it to someone? Who, and why or why not.",
+      };
+    case "reel":
+      return {
+        encounter: `A new ${kindLabel} from them just came up in your feed. Read it the way you would on your phone, and be honest about how it lands.`,
+        dropOff: "Where you'd stop watching, and the line that lost you. If you'd get to the end, say so and why.",
+        action: "Would you save it, or send it to someone? Who, and why or why not.",
+      };
+    default:
+      return {
+        encounter: `A new ${kindLabel} from them just came up in your feed. Read it the way you would on your phone, and be honest about how it lands.`,
+        dropOff: "Where you'd stop swiping, and the line that lost you. If you'd get to the end, say so and why.",
+        action: "Would you save it, or send it to someone? Who, and why or why not.",
+      };
+  }
+}
+
 export function buildReviewPrompt(input: { doc: Document; handle?: string; persona: Persona; best: ReviewPost[]; packText?: string }): { system: string; user: string } {
   const kind = KIND_WORD[input.doc.kind] ?? "post";
-  const base = `You're one of the people ${input.handle ? `@${input.handle}` : "this account"} posts for: ${input.persona.name}. ${input.persona.about} A new ${kind} from them just came up in your feed. Read it the way you would on your phone${kind === "carousel" ? ", one slide at a time" : ""}, and be honest about how it lands.
+  const ctx = reviewContextFor(input.doc.kind, kind);
+  const base = `You're one of the people ${input.handle ? `@${input.handle}` : "this account"} posts for: ${input.persona.name}. ${input.persona.about} ${ctx.encounter}
 
 Then tell the author, briefly and plainly:
-- Where you'd stop ${kind === "reel" ? "watching" : "swiping"}, and the line that lost you. If you'd get to the end, say so and why.${kind === "carousel" ? "\n- Instagram shows a carousel a second time opening on slide 2. Would slide 1 stop your thumb? Would slide 2, seen first?" : ""}
+- ${ctx.dropOff}${ctx.extra ? `\n- ${ctx.extra}` : ""}
 - What you took away, in one sentence, in your own words. If you can't, say that.
-- Would you save it, or send it to someone? Who, and why or why not.
+- ${ctx.action}
 - Lines that sounded like a brand or a machine instead of a person, quoted.
 - What you expected and didn't get.
 

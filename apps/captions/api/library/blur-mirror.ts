@@ -46,6 +46,13 @@ const PARTS: { table: string; where?: string; ai?: string; keep?: true; fts?: { 
 
 const colsOf = (db: DatabaseSync, table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
 
+let onEmbeddingsMirrored: ((versionId: string) => void) | null = null;
+
+/** Registers a synchronous cache invalidator invoked whenever embeddings are mirrored to a version (embed.ts). */
+export function registerEmbedInvalidator(fn: (versionId: string) => void): void {
+  onEmbeddingsMirrored = fn;
+}
+
 /**
  * Copies `from`'s analysis to the blurred copy `to`: each part the copy has none of, or every part when `replace` (a
  * result made again on the original). The copy's jobs for what it now has read done. True when its description changed.
@@ -53,6 +60,7 @@ const colsOf = (db: DatabaseSync, table: string) => (db.prepare(`PRAGMA table_in
 export function mirrorTo(db: DatabaseSync, from: string, to: string, replace = false, now = Date.now()): boolean {
   let described = false;
   let shots = false;
+  let embedded = false;
   const owner = db.prepare("SELECT a.library_id, v.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(to) as
     | { library_id: string; created_by: string | null }
     | undefined;
@@ -82,6 +90,7 @@ export function mirrorTo(db: DatabaseSync, from: string, to: string, replace = f
       if (p.fts) db.prepare(`INSERT INTO ${p.fts.table} (version_id, ${p.fts.cols.join(", ")}) SELECT ?, ${p.fts.cols.join(", ")} FROM ${p.fts.table} WHERE version_id = ?`).run(to, from);
       if (p.table === "descriptions") described = true;
       if (p.table === "stretches") shots = true;
+      if (p.table === "embeddings") embedded = true;
     }
     // the level and cut finder the shots were read at, so no sweep reads them again for a level that differs
     db.prepare(
@@ -93,6 +102,7 @@ export function mirrorTo(db: DatabaseSync, from: string, to: string, replace = f
     db.exec("RELEASE blur_mirror");
     throw e;
   }
+  if (embedded) onEmbeddingsMirrored?.(to);
   if (described || shots) reindex(db, to, described, shots);
   return described;
 }

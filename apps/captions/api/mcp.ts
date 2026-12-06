@@ -1,5 +1,16 @@
-import { MODULES } from "./mcp-tools";
-import { ToolError, type ToolContext, type ToolDef, type ToolHandler, type WorkCard } from "./mcp-tools/types";
+import { createHash } from "node:crypto";
+import {
+  MODULES,
+  RETIRED_TOOL_ALIASES,
+  SPECIALIZED_DOMAINS,
+  TOOL_DOMAINS,
+  applyUnifiedDef,
+  domainOfTool,
+  domainsForPage,
+  normalizeDomain,
+  type ToolDomain,
+} from "./mcp-tools";
+import { ToolError, normalizeToolArgs, type ToolContext, type ToolDef, type ToolHandler, type WorkCard } from "./mcp-tools/types";
 import { reviewOf } from "./mcp-tools/review";
 import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
@@ -13,7 +24,7 @@ import { dockSkills } from "./lib/skills";
 import { readConnectors } from "./lib/connectors/store";
 import { myKeys } from "./my-keys";
 import { aiScope } from "./ai-complete";
-import { aiOfTurn, askConfirm, askFolder, chatBefore, askSend, noteAction, askSecret, foundIn, navigateTo, noteChoices, noteMedia, noteStep, noteWork, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
+import { aiOfTurn, askConfirm, askFolder, chatBefore, chatOfTurn, askSend, noteAction, askSecret, foundIn, navigateTo, noteChoices, noteMedia, noteStep, noteWork, pageOfTurn, pastedInChat, saidInChat, setConfirmRunner, setInstallGuide, unattended, workspaceOfTurn } from "./assistant";
 import { getWorkspace, workspaceScope } from "./lib/workshop/workspace";
 import { FILE_USES, type AssistantFileUse, type AssistantMedia, type AssistantWork } from "../contracts/assistant";
 import { mimeOf, uploadLink } from "./assistant-files";
@@ -28,10 +39,13 @@ import { editorAgentTools } from "./mcp-tools/editor-agent";
 import { one } from "./mcp-tools/editor-styles";
 import type { AnimationStylesView, EditingStylesView } from "../contracts/editor-styles";
 import { finalsTools } from "./mcp-tools/finals";
+import { libraryTools } from "./mcp-tools/library";
 import { NLE_TOOLS } from "./mcp-tools/nle";
 import { nleHere } from "./editor/nle-bridge";
 import { mainSourceFor } from "./library/access";
 import { setupNeeded } from "./library/access";
+import { libraryDb } from "./library/db";
+import { parseProbeMeta, probeMetaForVersions } from "./library/query";
 import { ACTION_NEEDED, actionCard, SOUNDS, type ActionNeeded, type AssetCard, type Sound } from "../contracts/library";
 import { rollCount, rollLine } from "./library/roll";
 import { cardFor, cardResource, cardResourceList, cardToolMeta, hasCard, mediaLinks } from "./mcp-cards";
@@ -61,7 +75,7 @@ function setupView(v: SetupView) {
 }
 
 /** The tools only the assistant's job token may call (the dock, assistant.ts). */
-const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "notes_get", "offer_choices", "ask_folder", "report_bug"]);
+const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "offer_choices", "ask_folder", "report_bug"]);
 /** Assistant tools a Full key gets too: use_file takes a file its own AI sent with upload_file. */
 const KEY_TOO = new Set(["use_file"]);
 const isJob = (auth: Headers) => /^Bearer ctj_/.test(auth.get("authorization") ?? "");
@@ -130,6 +144,12 @@ Designer: the user's designs, each a canvas of frames (carousel slides, covers, 
 edit by hand. You do the designing: design_get lists the designs and reads one (every frame with its layers, a picture
 of it, and how a design is written and changed), design_make starts one, design_update changes whole frames or
 single layers and shows you the result. Look at what you made and fix it before you say it is done.
+
+Animator: real layered motion graphics backed by EffectCraft (.ecproj) so both you and the user can edit layers by hand.
+For quick simple titles/callouts on an open timeline, prefer FilmCraft nle_run addGraphic/editGraphic. For full kinetic
+typography, Bezier easing, glow/3D/expressions, or transparent WebM overlays, use anim_build (ExtendScript), anim_inspect,
+anim_patch (preserves hand edits), anim_preview (fast GPU frames over real footage or dark checkerboard), and anim_render.
+Always inspect the preview frames before calling anim_render.
 
 Review: his videos waiting for feedback, their versions and timed comments (with the frame each points at).
 Resolve a comment only once the change it asks for is made. review_set_approval marks a video approved or sent back.
@@ -291,8 +311,22 @@ export const TOOLS = [
   {
     name: "media_search",
     description:
-      "Search the user's Media Library: q matches titles, tags, AI descriptions and what is said in the clips (best match first; said = where it is said); leave it out for the newest. kind = video, image, audio or doc; roll = a (A-roll) or b (B-roll); folder = a folder id (media_folders); since = only files added on or after this date; versions = version ids just added: said then counts how they were sorted, waiting up to 50 s for it. Each hit: id, version_id (for editor_create), title, kind, roll, state (ready once processed), length, description, tags.",
-    inputSchema: { type: "object", properties: { q: str, kind: { type: "string", enum: ["video", "image", "audio", "doc"] }, roll: { type: "string", enum: ["a", "b"] }, folder: str, since: str, versions: { type: "array", items: str }, limit: { type: "integer" } } },
+      "Search the user's Media Library (and B-roll candidates for an edit when edit is given, replacing broll_search): q (or query) matches titles, tags, AI descriptions and what is said in the clips (best match first; said = where it is said); leave it out for the newest. kind = video, image, audio or doc; roll = a (A-roll) or b (B-roll); folder = a folder id (media_folders); since = only files added on or after this date; versions = version ids just added: said then counts how they were sorted, waiting up to 50 s for it; edit = optional edit id to search B-roll footage ranked for that edit's folder/library (supports count/limit). Each hit: id, version_id (for editor_create/editor_patch), title, kind, roll, state (ready once processed), length, description, tags, and probe (width, height, orientation, fps, hasAudio, codecs, HDR, file size when probed).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        q: str,
+        query: str,
+        kind: { type: "string", enum: ["video", "image", "audio", "doc"] },
+        roll: { type: "string", enum: ["a", "b"] },
+        folder: str,
+        since: str,
+        versions: { type: "array", items: str },
+        limit: { type: "integer" },
+        count: { type: "integer" },
+        edit: str,
+      },
+    },
   },
   { name: "media_folders", description: "The Media Library's folders: id, name, how many files. A folder id goes into media_search and editor_create's broll_folder; media_import_folder files into a plain folder (kind manual), not a smart one.", inputSchema: { type: "object", properties: {} } },
   {
@@ -329,6 +363,25 @@ export const TOOLS = [
     name: "upload_file",
     description: "Send a video or recording on your computer to this server when it runs elsewhere: path = the file there, size = its bytes. Run the answer's command, then use_file with its file id.",
     inputSchema: { type: "object", properties: { path: str, size: { type: "integer" } }, required: ["path", "size"] },
+  },
+  {
+    name: "tools_enable",
+    description: `Dynamically enable one or more specialized MCP tool domains for the current session so their schemas are loaded. Available domains: ${SPECIALIZED_DOMAINS.join(", ")} (or "all" to load every specialized domain). Returns the newly unlocked tool descriptors.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        domain: {
+          type: "string",
+          enum: [...SPECIALIZED_DOMAINS, "core", "all"],
+          description: "Single specialized tool domain to enable (e.g. 'designs', 'workshop', 'captions', 'nle', 'analyzer', 'finals', 'notes', 'animator', 'library_admin', 'editor_admin', 'assistant', or 'all').",
+        },
+        domains: {
+          type: "array",
+          items: { type: "string", enum: [...SPECIALIZED_DOMAINS, "core", "all"] },
+          description: "Multiple specialized tool domains to enable in one call.",
+        },
+      },
+    },
   },
 ];
 
@@ -414,7 +467,12 @@ const DOCK_ONLY = new Set(MODULE_DEFS.filter((d) => d.dockOnly).map((d) => d.nam
  * answers /api/editor they would act on that plug-in's routes by accident (its stop is a 404, its delete is not a
  * trash), so they are left out there unless the plug-in serves a tool of the same name.
  */
-const BUILT_IN_EDITOR = new Set([...editorTools.defs, ...editorAgentTools.defs].map((d) => d.name));
+const BUILT_IN_EDITOR = new Set([
+  ...editorTools.defs.map((d) => d.name),
+  ...Object.keys(editorTools.handlers),
+  ...editorAgentTools.defs.map((d) => d.name),
+  ...Object.keys(editorAgentTools.handlers),
+]);
 /**
  * The built-in Finals tools (mcp-tools/finals.ts) work on the pieces of the app's own library. In a workspace whose
  * Media Library is a plug-in's (mainSourceFor) the person never sees that library, so the tools would list and change
@@ -422,6 +480,178 @@ const BUILT_IN_EDITOR = new Set([...editorTools.defs, ...editorAgentTools.defs].
  */
 const BUILT_IN_FINALS = new Set(finalsTools.defs.map((d) => d.name));
 const notHere = (name: string, finalsOff: boolean) => (BUILT_IN_EDITOR.has(name) && pluginReplaces("/api/editor")) || (BUILT_IN_FINALS.has(name) && finalsOff);
+
+export { RETIRED_TOOL_ALIASES, SPECIALIZED_DOMAINS, TOOL_DOMAINS, domainOfTool, domainsForPage, normalizeDomain, type ToolDomain };
+
+/** Session-scoped dynamically enabled specialized domains (unlocked via `tools_enable`). */
+const DOMAIN_SESSION_TTL_MS = 4 * 3_600_000;
+const DOMAIN_SESSION_MAX = 512;
+const sessionEnabledDomains = new Map<string, { domains: Set<ToolDomain>; updatedAt: number }>();
+
+function pruneSessionDomains(now = Date.now()) {
+  for (const [k, entry] of sessionEnabledDomains) {
+    if (now - entry.updatedAt >= DOMAIN_SESSION_TTL_MS) sessionEnabledDomains.delete(k);
+  }
+  while (sessionEnabledDomains.size > DOMAIN_SESSION_MAX) {
+    const oldest = sessionEnabledDomains.keys().next().value;
+    if (!oldest) break;
+    sessionEnabledDomains.delete(oldest);
+  }
+}
+
+/** Derives a stable per-session key from the user and auth/turn context for dynamic domain activation. */
+function sessionKeyOf(username: string, auth?: Headers | null, explicitKey?: string): string {
+  if (explicitKey?.trim()) return `${username}:${explicitKey.trim()}`;
+  const header = auth?.get("authorization") ?? "";
+  const turn = jobTurn(header || undefined);
+  if (turn) {
+    const chatId = chatOfTurn(username, turn);
+    return chatId ? `${username}:chat:${chatId}` : `${username}:turn:${turn}`;
+  }
+  const sessionHeader = auth?.get("mcp-session-id") ?? auth?.get("x-mcp-session-id") ?? "";
+  if (sessionHeader.trim()) return `${username}:sid:${sessionHeader.trim()}`;
+  if (header) {
+    const hash = createHash("sha256").update(header).digest("hex").slice(0, 16);
+    return `${username}:auth:${hash}`;
+  }
+  return `${username}:default`;
+}
+
+function parseRequestedDomains(raw: unknown): { domains: ToolDomain[]; invalid: string[]; all: boolean } {
+  const items: string[] = [];
+  const push = (v: string) => {
+    for (const part of v.split(/[,\s]+/)) if (part.trim()) items.push(part.trim());
+  };
+  if (typeof raw === "string") push(raw);
+  else if (Array.isArray(raw)) {
+    for (const entry of raw) if (typeof entry === "string") push(entry);
+  } else if (raw && typeof raw === "object" && Symbol.iterator in raw) {
+    for (const entry of raw as Iterable<unknown>) if (typeof entry === "string") push(entry);
+  }
+  const domains: ToolDomain[] = [];
+  const invalid: string[] = [];
+  let all = false;
+  for (const item of items) {
+    const low = item.toLowerCase();
+    if (low === "all" || low === "*") {
+      all = true;
+      for (const d of SPECIALIZED_DOMAINS) if (!domains.includes(d)) domains.push(d);
+      continue;
+    }
+    const resolved = normalizeDomain(item);
+    if (!resolved) invalid.push(item);
+    else if (!domains.includes(resolved)) domains.push(resolved);
+  }
+  return { domains, invalid, all };
+}
+
+/** Enables one or more specialized tool domains for `sessionKey` and returns the active specialized domains. */
+export function enableSessionDomains(sessionKey: string, domains: Iterable<ToolDomain>): ToolDomain[] {
+  pruneSessionDomains();
+  const existing = sessionEnabledDomains.get(sessionKey) ?? { domains: new Set<ToolDomain>(), updatedAt: Date.now() };
+  for (const d of domains) if (d !== "core") existing.domains.add(d);
+  existing.updatedAt = Date.now();
+  sessionEnabledDomains.set(sessionKey, existing);
+  return [...existing.domains];
+}
+
+/** Returns the specialized tool domains dynamically enabled for `sessionKey`. */
+export function getEnabledDomains(sessionKey: string): ToolDomain[] {
+  pruneSessionDomains();
+  const entry = sessionEnabledDomains.get(sessionKey);
+  return entry ? [...entry.domains] : [];
+}
+
+/** Clears dynamically enabled domains for one `sessionKey` or all sessions (useful in tests). */
+export function clearEnabledDomains(sessionKey?: string): void {
+  if (sessionKey) sessionEnabledDomains.delete(sessionKey);
+  else sessionEnabledDomains.clear();
+}
+
+export type ToolSessionOptions = {
+  /** Active UI page or route (e.g. "designer", "/workshop", "/editor/e1/v1") for auto-enabling relevant domain(s). */
+  page?: string | null;
+  /** Explicit specialized domain(s) to include alongside core (accepts canonical names or friendly aliases). */
+  domains?: Iterable<string> | string;
+  /** Include all non-retired domains instead of scoping to core + page/domains (default false). */
+  includeAll?: boolean;
+  /** Optional session key to merge domains previously unlocked via `tools_enable`. */
+  sessionKey?: string;
+  /** Whether this listing is for the in-app dock assistant (includes dock-only tools when true; excludes when false). */
+  dock?: boolean;
+  /** Whether Finals tools are suppressed in this workspace. */
+  finalsOff?: boolean;
+  /** Whether `skill_read` is active for this session. */
+  skills?: boolean;
+  /** Whether live timeline NLE tools are active for this turn (overrides page-based NLE gating when set). */
+  nle?: boolean;
+  /** Whether `editor_style_use` is available for this user (default true when omitted). */
+  hasEditorStyle?: boolean;
+  /** Plugin tools registered on the server. */
+  plugged?: PluginTools;
+};
+
+/**
+ * Returns the consolidated MCP tool definitions for a session.
+ * - Retired overlapping aliases (`editor_cut`, `broll_search`, `find_sound_effects`) are omitted from advertised schemas
+ *   while remaining transparently callable via `tools/call`.
+ * - Unified canonical tools (`editor_patch`, `sfx_add`, `media_search`) expose their consolidated schemas.
+ * - By default (`includeAll: false`), only `core` (~30 tools) plus any domains inferred from `page`, requested via
+ *   `domains`, or unlocked in `sessionKey` via `tools_enable` are returned, cutting per-turn schema size by ~50-65%.
+ */
+export function listToolsForSession(opts: ToolSessionOptions = {}): ToolDef[] {
+  const dock = opts.dock === true;
+  const explicitDock = opts.dock !== undefined;
+  const includeAll = opts.includeAll === true;
+  const finalsOff = opts.finalsOff === true;
+  const skills = opts.skills === true;
+  const hasEditorStyle = opts.hasEditorStyle !== false;
+  const plugged = opts.plugged;
+
+  const parsedExplicit = opts.domains ? parseRequestedDomains(opts.domains) : { domains: [], invalid: [], all: false };
+  const pageDomains = domainsForPage(opts.page);
+  const sessionDomains = opts.sessionKey ? getEnabledDomains(opts.sessionKey) : [];
+  const loadAll = includeAll || parsedExplicit.all;
+
+  const activeDomains = new Set<ToolDomain>(["core", ...pageDomains, ...parsedExplicit.domains, ...sessionDomains]);
+  const allowNle =
+    opts.dock === false
+      ? false
+      : opts.nle !== undefined
+        ? opts.nle
+        : !loadAll && activeDomains.has("nle");
+
+  const rawListed: ToolDef[] = [
+    ...TOOLS,
+    ...MODULE_DEFS.filter((d) => {
+      if (!d.dockOnly) return true;
+      if (explicitDock) return dock;
+      return NLE_TOOLS.has(d.name) && allowNle;
+    }),
+    ...(dock ? ASSISTANT_DEFS : ASSISTANT_DEFS.filter((d) => KEY_TOO.has(d.name))),
+  ];
+
+  const builtIn = rawListed
+    .filter((t) => {
+      const replacedBy = RETIRED_TOOL_ALIASES.get(t.name);
+      if (replacedBy && (!notHere(replacedBy, finalsOff) || plugged?.handlers.has(replacedBy))) return false;
+      if (plugged?.replaced.has(t.name)) return false;
+      if (notHere(t.name, finalsOff)) return false;
+      if (!skills && t.name === "skill_read") return false;
+      if (!allowNle && NLE_TOOLS.has(t.name)) return false;
+      if (dock && t.name === "upload_file") return false;
+      if (t.name === "editor_style_use" && !hasEditorStyle) return false;
+      if (!loadAll && !activeDomains.has(domainOfTool(t.name))) return false;
+      return true;
+    })
+    .map((t) => {
+      const unified = applyUnifiedDef(t);
+      return { name: unified.name, description: unified.description, inputSchema: unified.inputSchema };
+    });
+
+  const pluginDefs = (plugged?.defs ?? []).map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  return [...builtIn, ...pluginDefs];
+}
 
 /**
  * The plug-ins' MCP tools (a plugin's `tools: { defs, handlers, replaces }`), gathered once when the server boots. A tool whose name a
@@ -850,15 +1080,32 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const out: Content[] = [{ type: "text", text: JSON.stringify(shaped, null, 1) }];
       const timed = threads.filter((t) => "start" in t && !t.resolved && !versions.get(t.version as number)?.removed);
       for (const t of timed.slice(0, Math.max(0, Math.min(Number(a.frames ?? 4), 12)))) {
-        const r = await api(`${path}/v/${t.version}/frame?c=${encodeURIComponent(String(t.id))}`).catch(() => null);
-        if (!r) continue;
+        const headers = new Headers();
+        for (const h of ["authorization", "cookie"]) if (auth.get(h)) headers.set(h, auth.get(h)!);
+        const r = await call(`${path}/v/${t.version}/frame?c=${encodeURIComponent(String(t.id))}`, { method: "GET", headers }).catch(() => null);
+        if (!r) {
+          out.push({ type: "text", text: `Comment ${t.id} (v${t.version}, ${t.at}): ${t.text}` });
+          out.push({ type: "text", text: `Frame at ${t.at} unavailable (request failed)` });
+          continue;
+        }
         out.push({ type: "text", text: `Comment ${t.id} (v${t.version}, ${t.at}): ${t.text}` });
         // its frame is being made on one of the owner's computers: the line says so, no picture yet
         if (r.status === 202) {
           out.push({ type: "text", text: `Its frame: ${((await r.json().catch(() => null)) as { line?: string } | null)?.line ?? "being made, ask again in a moment"}` });
           continue;
         }
-        out.push({ type: "image", mimeType: "image/jpeg", data: Buffer.from(await r.arrayBuffer()).toString("base64") });
+        if (!r.ok) {
+          out.push({ type: "text", text: `Frame at ${t.at} unavailable (HTTP ${r.status})` });
+          continue;
+        }
+        const ct = (r.headers.get("content-type") ?? "").toLowerCase();
+        const buf = Buffer.from(await r.arrayBuffer());
+        // Never base64-encode JSON/HTML error payloads or empty bodies as a fake JPEG
+        if (!buf.length || (ct && !ct.startsWith("image/") && /json|text|html|xml/.test(ct))) {
+          out.push({ type: "text", text: `Frame at ${t.at} unavailable (HTTP ${r.status})` });
+          continue;
+        }
+        out.push({ type: "image", mimeType: "image/jpeg", data: buf.toString("base64") });
       }
       return out;
     },
@@ -878,11 +1125,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         const ws = w.projects.find((p) => p.id === (a.workspace ?? w.currentProjectId));
         if (a.workspace && !ws) throw new ToolError("That workspace isn't this account's.");
         if (ws && w.projects.length > 1) {
-          if (!a.workspace) {
-            a.workspace = ws.id;
-            const n = (Array.isArray(a.files) ? a.files.length : 0) + (a.file || a.path ? 1 : 0);
-            await sure(`Add ${n === 1 ? "this clip" : "these clips"} to ${ws.name}${/s$/i.test(ws.name) ? "'" : "'s"} Media Library?`, { yes: "Add", no: "Not now" });
-          }
+          a.workspace = ws.id;
+          const n = (Array.isArray(a.files) ? a.files.length : 0) + (a.file || a.path ? 1 : 0);
+          await sure(`Add ${n === 1 ? "this clip" : "these clips"} to ${ws.name}${/s$/i.test(ws.name) ? "'" : "'s"} Media Library?`, { yes: "Add", no: "Not now" });
           return workspaceScope.run({ id: ws.id }, () => useFileHere(a));
         }
       }
@@ -1106,14 +1351,28 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         }
         page = { items: [...byClip.values()].slice(0, limit) };
       } else page = await json<{ items: Args[] }>(`/api/library/${lib}/assets?${q}`);
+      // batch-read technical probe metadata for returned Library versions (keeps search single-query)
+      const versionIds = page.items.map((f) => f.versionId).filter((v): v is string => typeof v === "string");
+      const probes = versionIds.length ? probeMetaForVersions(libraryDb(), versionIds, lib) : new Map();
       // with more than one source, each hit says which it is from
-      const hit = (f: Args, source?: string) => ({
-        ...pick(f, ["id", "versionId", "title", "kind", "roll", "state", "durationS", "tags"]),
-        ...(f.description ? { description: String((f.description as Args).text).slice(0, 300) } : {}),
-        ...(f.capturedAt ? { captured: when(f.capturedAt) } : {}),
-        ...(moments.has(String(f.id)) ? { said: moments.get(String(f.id)) } : {}),
-        ...(source ? { source } : {}),
-      });
+      const hit = (f: Args, source?: string) => {
+        const probe =
+          (typeof f.versionId === "string" ? probes.get(f.versionId) : undefined) ??
+          (f.probe != null
+            ? parseProbeMeta(f.probe as string | Record<string, unknown>, {
+                kind: typeof f.kind === "string" ? f.kind : undefined,
+                fileSizeBytes: typeof f.sizeBytes === "number" ? f.sizeBytes : null,
+              })
+            : undefined);
+        return {
+          ...pick(f, ["id", "versionId", "title", "kind", "roll", "state", "durationS", "tags"]),
+          ...(probe ? { probe } : {}),
+          ...(f.description ? { description: String((f.description as Args).text).slice(0, 300) } : {}),
+          ...(f.capturedAt ? { captured: when(f.capturedAt) } : {}),
+          ...(moments.has(String(f.id)) ? { said: moments.get(String(f.id)) } : {}),
+          ...(source ? { source } : {}),
+        };
+      };
       const files = page.items.map((f) => hit(f, others.length ? "Library" : undefined));
       const named = (label: string) => (main ? undefined : label);
       // a filter a source could not take is said, never dropped in silence
@@ -1396,6 +1655,7 @@ const STEPS: Record<string, string> = {
   media_folders: "Looking at the Media Library's folders",
   instagram_add_account: "Adding the Instagram account",
   instagram_comments: "Reading the comments",
+  tools_enable: "Enabling tool domain",
 };
 const PAGES: Record<string, string> = { review: "Review", workshop: "the Workshop", editor: "the Editor", settings: "Settings", instagram: "the Analyzer", analyzer: "the Analyzer" };
 export const stepFor = (name: string, args: Args, plugged: Record<string, string> = {}): string =>
@@ -1514,9 +1774,42 @@ const ACTION_STOP: Record<ActionNeeded["kind"], string> = {
   exports: "The edit waits for this workspace's Final exports folder. Say one line and end your reply: the card under it sets the folder, and the edit carries on by itself.",
 };
 
+/** Edit keys exclusive to unified `editor_patch` (forwarded transparently when passed via legacy `editor_cut`). */
+const PATCH_ONLY_EDIT_KEYS = ["add", "take", "slip", "split", "track", "copy_of", "copyOf", "speed", "rot", "opacity", "fade_in", "fade_out", "trans", "reorder", "gainDb", "edgeCrop"];
+function usesPatchFeatures(a: Args): boolean {
+  if (a.edits == null) return false;
+  if (a.render === false || Array.isArray(a.sources)) return true;
+  if (!Array.isArray(a.edits)) return false;
+  return a.edits.some((ed) => !!ed && typeof ed === "object" && PATCH_ONLY_EDIT_KEYS.some((k) => k in (ed as Args)));
+}
+
+/** True when unified `sfx_add` is invoked in CC0 library-discovery mode (absorbed from `find_sound_effects`). */
+function isSfxFindCall(a: Args): boolean {
+  if (a.mode === "find" || a.action === "find") return true;
+  if (a.edit || Array.isArray(a.sounds)) return false;
+  return a.type !== undefined || a.words !== undefined || a.count !== undefined;
+}
+
+const hasFilterValue = (v: unknown): boolean => v !== undefined && v !== null && (typeof v !== "string" || v.trim().length > 0);
+
+/** True when unified `media_search` is invoked in edit-scoped B-roll search mode (absorbed from `broll_search`). */
+function isBrollMediaSearch(a: Args): boolean {
+  return (
+    typeof a.edit === "string" &&
+    a.edit.trim().length > 0 &&
+    typeof a.q === "string" &&
+    a.q.trim().length > 0 &&
+    !Array.isArray(a.versions) &&
+    a.since === undefined &&
+    !hasFilterValue(a.roll) &&
+    !hasFilterValue(a.folder)
+  );
+}
+
 async function callTool(call: Call, auth: Headers, origin: string, user: SessionUser, name: string, args: Args, plugged: PluginTools, confirmed = false) {
   const api = apiOf(call, auth);
   const turn = jobTurn(auth.get("authorization") ?? undefined);
+  const normArgs = name === "tools_enable" ? { ...(args ?? {}) } : normalizeToolArgs(args ?? {}, name);
   const ctx: ToolContext = {
     user,
     origin,
@@ -1525,16 +1818,84 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
     sure: async (question, labels) => {
       // outside the dock the caller's own AI app asks its own way; in the dock the question waits on a card
       if (confirmed || !turn) return;
-      if (!askConfirm(user.username, turn, question, { tool: name, args }, labels)) throw new ToolError("Too many questions are waiting for the user under this reply: end it and let them answer.");
+      if (!askConfirm(user.username, turn, question, { tool: name, args: normArgs }, labels)) throw new ToolError("Too many questions are waiting for the user under this reply: end it and let them answer.");
       throw new Asked(question);
     },
     ...(turn ? { open: async (p: string) => void (await navigateTo(user.username, p, turn)) } : {}),
     notTheirs: (texts, theirs) => notTheirs(call, auth, user, texts, theirs),
   };
+  const finalsOff = BUILT_IN_FINALS.has(name) && !!(await mainSourceFor(user.username));
   const plug = plugged.handlers.get(name);
-  const own = notHere(name, BUILT_IN_FINALS.has(name) && !!(await mainSourceFor(user.username))) ? undefined : MODULE_HANDLERS.get(name);
-  const handler = plug ? (a: Args) => plug(a, ctx) : own ? (a: Args) => own(a, ctx) : tools(call, auth, origin, user, ctx.sure)[name];
-  if (turn) noteStep(user.username, turn, stepFor(name, args ?? {}, plugged.steps));
+  const own = notHere(name, finalsOff) ? undefined : MODULE_HANDLERS.get(name);
+  let workName = name;
+  let handler: ((a: Args) => Promise<unknown>) | undefined;
+  if (plug) {
+    handler = (a: Args) => plug(a, ctx);
+  } else if (name === "tools_enable") {
+    handler = async (a: Args) => {
+      const requested = [
+        ...(typeof a.domain === "string" ? [a.domain] : []),
+        ...(Array.isArray(a.domains) ? a.domains : typeof a.domains === "string" ? [a.domains] : []),
+      ];
+      if (!requested.length) {
+        throw new ToolError(`Specify domain or domains to enable. Available specialized domains: ${SPECIALIZED_DOMAINS.join(", ")} (or "all").`);
+      }
+      const { domains, invalid } = parseRequestedDomains(requested);
+      if (invalid.length) {
+        throw new ToolError(`Unknown tool domain${invalid.length > 1 ? "s" : ""}: ${invalid.join(", ")}. Available domains: ${TOOL_DOMAINS.join(", ")} (or "all").`);
+      }
+      const sessionKey = sessionKeyOf(user.username, auth, typeof a.session_key === "string" ? a.session_key : undefined);
+      const active = enableSessionDomains(sessionKey, domains);
+      const dock = isJob(auth);
+      const finalsHidden = !!(await mainSourceFor(user.username));
+      const skills = dock && !unattended(user.username, turn ?? "") && (await dockSkills(user.username)).length > 0;
+      const nle = dock && nleHere(auth.get("authorization") ?? undefined);
+      const enabledSet = new Set<ToolDomain>(domains);
+      const unlocked = listToolsForSession({
+        domains,
+        dock,
+        finalsOff: finalsHidden,
+        skills,
+        nle,
+        hasEditorStyle: hasStyle(user.username),
+        plugged,
+      }).filter((t) => enabledSet.has(domainOfTool(t.name)));
+      return {
+        enabled: domains,
+        active_domains: ["core", ...active],
+        count: unlocked.length,
+        tool_names: unlocked.map((t) => t.name),
+        tools: unlocked,
+        note: `Enabled domain${domains.length > 1 ? "s" : ""} ${domains.join(", ")} for this session. Subsequent tools/list calls include these tools, and all tools are immediately callable.`,
+      };
+    };
+  } else if (name === "editor_cut" && !notHere("editor_cut", finalsOff) && usesPatchFeatures(normArgs)) {
+    // Transparent dispatch alias: route extended editor_cut calls (render: false, sources, V1..V9/A1..A9 patch ops) to unified editor_patch.
+    workName = "editor_patch";
+    handler = (a: Args) => editorAgentTools.handlers.editor_patch(a, ctx);
+  } else if (name === "sfx_add" && isSfxFindCall(normArgs)) {
+    // Unified sfx_add in CC0 discovery mode dispatches to libraryTools.handlers.find_sound_effects.
+    workName = "find_sound_effects";
+    handler = (a: Args) => libraryTools.handlers.find_sound_effects(a, ctx);
+  } else if (name === "media_search" && !pluginReplaces("/api/editor") && isBrollMediaSearch(normArgs)) {
+    // Unified media_search with edit + q dispatches to edit-scoped broll_search.
+    workName = "broll_search";
+    handler = (a: Args) =>
+      editorAgentTools.handlers.broll_search(
+        {
+          edit: a.edit,
+          query: a.q,
+          ...(a.limit !== undefined ? { count: a.limit } : {}),
+          ...(a.kind !== undefined ? { kind: a.kind } : {}),
+        },
+        ctx,
+      );
+  } else if (own) {
+    handler = (a: Args) => own(a, ctx);
+  } else {
+    handler = tools(call, auth, origin, user, ctx.sure)[name];
+  }
+  if (turn) noteStep(user.username, turn, stepFor(name, normArgs, plugged.steps), name);
   try {
     if (!handler) throw new ToolError(`Unknown tool ${name}.`);
     const off = plug ? await offHere(user, plugged.from.get(name)!) : null;
@@ -1543,8 +1904,8 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
     // voice_make saves its voice into the Media Library: the same setup gate as use_file, editor_create and media_import_folder.
     // Only a call with no text is answered first (a mistake in the words); a voice left out is still gated, since the
     // route saves the take with the last voice used.
-    const gate = name === "voice_make" && typeof args?.text === "string" && args.text.trim() ? await libraryGate(user, turn) : null;
-    const result = gate ? { [ACTION_NEEDED]: gate } : await handler(args ?? {});
+    const gate = name === "voice_make" && typeof normArgs.text === "string" && normArgs.text.trim() ? await libraryGate(user, turn) : null;
+    const result = gate ? { [ACTION_NEEDED]: gate } : await handler(normArgs);
     // a tool that needs the person first answers ACTION_NEEDED (library gate, downloads): the card shows it, the reply stops
     const action = result && typeof result === "object" && ACTION_NEEDED in result ? ((result as Args)[ACTION_NEEDED] as ActionNeeded) : null;
     if (action) {
@@ -1552,8 +1913,8 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
       return { content: [{ type: "text", text: JSON.stringify({ [ACTION_NEEDED]: action, stop: ACTION_STOP[action.kind] }) }] };
     }
     if (turn && result && typeof result === "object" && !Array.isArray(result)) {
-      const cards = plug ? plugged.work : MODULES.filter((m) => name in m.handlers).map((m) => m.work).filter((w) => !!w);
-      const work = cards.map((w) => w(name, args ?? {}, result as Args)).find((c) => !!c) ?? workFor(name, args ?? {}, result as Args);
+      const cards = plug ? plugged.work : MODULES.filter((m) => workName in m.handlers).map((m) => m.work).filter((w) => !!w);
+      const work = cards.map((w) => w(workName, normArgs, result as Args)).find((c) => !!c) ?? workFor(workName, normArgs, result as Args);
       if (work) noteWork(user.username, turn, work.card, work.only, work.resume);
     }
     // a tool's pictures for the AI to look at (`_images`: a line saying what each is, and its image data): after its answer, each as a picture
@@ -1565,7 +1926,7 @@ async function callTool(call: Call, auth: Headers, origin: string, user: Session
         : [{ type: "text", text: JSON.stringify(result, null, 1) }];
     // an AI app outside the dock draws some answers as a card (mcp-cards.ts): its data rides beside the text, for the card alone
     // (never for a plug-in's answer to a tool of the same name: its answer is its own shape)
-    const card = !turn && !confirmed && !plug && !isJob(auth) && hasCard(name) ? cardFor(name, args ?? {}, answerOf(result, content), origin, mediaLinks(auth.get("authorization"), user.username, origin)) : null;
+    const card = !turn && !confirmed && !plug && !isJob(auth) && hasCard(name) ? cardFor(name, normArgs, answerOf(result, content), origin, mediaLinks(auth.get("authorization"), user.username, origin)) : null;
     return card ? { content, _meta: { card } } : { content };
   } catch (e) {
     if (e instanceof Asked)
@@ -1690,17 +2051,57 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
       return ok({});
     case "tools/list": {
       const dock = isJob(auth);
-      const listed = [...TOOLS, ...MODULE_DEFS.filter((d) => dock || !d.dockOnly), ...(dock ? ASSISTANT_DEFS : ASSISTANT_DEFS.filter((d) => KEY_TOO.has(d.name)))];
+      const turn = jobTurn(auth.get("authorization") ?? undefined);
+      const turnPage = pageOfTurn(turn)?.path;
       // skill_read (mcp-tools/skills.ts): only while the account has a skill on, in a reply someone is there for
       const finalsOff = !!(await mainSourceFor(user.username));
-      const skills = dock && !unattended(user.username, jobTurn(auth.get("authorization") ?? undefined) ?? "") && (await dockSkills(user.username)).length > 0;
+      const skills = dock && !unattended(user.username, turn ?? "") && (await dockSkills(user.username)).length > 0;
       // the editor commands (mcp-tools/nle.ts): only on a turn sent from a timeline page, so no other chat carries them
       const nle = dock && nleHere(auth.get("authorization") ?? undefined);
-      // dockOnly says who gets a tool; it is not part of the listing
-      return ok({ tools: [...listed.filter((t) => !plugged.replaced.has(t.name) && !notHere(t.name, finalsOff) && (skills || t.name !== "skill_read") && (nle || !NLE_TOOLS.has(t.name)) && (!dock || t.name !== "upload_file") && (t.name !== "editor_style_use" || hasStyle(user.username))), ...plugged.defs].map(({ name, description, inputSchema }) =>
+      const sessionKey = sessionKeyOf(user.username, auth, typeof params.session_key === "string" ? params.session_key : undefined);
+
+      const paramPage = typeof params.page === "string" ? params.page : undefined;
+      const paramDomains =
+        params.domains !== undefined
+          ? (params.domains as string | string[])
+          : typeof params.domain === "string"
+            ? params.domain
+            : undefined;
+      const hasExplicitScope =
+        params.scoped === true ||
+        params.includeAll === false ||
+        paramPage !== undefined ||
+        paramDomains !== undefined ||
+        (turnPage !== undefined && params.includeAll !== true);
+
+      const listed = listToolsForSession({
+        page: paramPage ?? turnPage,
+        domains: paramDomains,
+        includeAll: !hasExplicitScope,
+        sessionKey,
+        dock,
+        finalsOff,
+        skills,
+        nle,
+        hasEditorStyle: hasStyle(user.username),
+        plugged,
+      });
+
+      return ok({
+        tools: listed.map(({ name, description, inputSchema }) =>
           // the labels are for an AI app outside (it asks before a tool that can remove); the dock's list stays as it was
-          dock ? { name, description, inputSchema } : { name, title: annotationsOf(name).title, description, inputSchema, annotations: annotationsOf(name), ...(cardToolMeta(name) && !plugged.handlers.has(name) ? { _meta: cardToolMeta(name) } : {}) },
-        ) });
+          dock
+            ? { name, description, inputSchema }
+            : {
+                name,
+                title: annotationsOf(name).title,
+                description,
+                inputSchema,
+                annotations: annotationsOf(name),
+                ...(cardToolMeta(name) && !plugged.handlers.has(name) ? { _meta: cardToolMeta(name) } : {}),
+              },
+        ),
+      });
     }
     // the card's page (mcp-cards.ts): one resource, read once by the AI app and kept
     case "resources/list":
@@ -1726,9 +2127,9 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  * past this account (a link for other people, a pull from Instagram). A tool in none of them (a plug-in's) is labelled
  * as one that can remove, so an AI app asks before it runs.
  */
-const READS = new Set("editor_view editor_takes editor_history broll_search editor_look captions_get captions_list chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_search notes_list setup_status skill_read workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
-const REPLACES = new Set("delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("report_bug channel_posts editor_critique editor_answer editor_render sfx_add find_sound_effects instagram_comments review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs upload_file use_file workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const READS = new Set("anim_inspect anim_preview editor_view editor_takes editor_history broll_search editor_look captions_get captions_list chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
+const REPLACES = new Set("anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
+const ADDS = new Set("anim_build anim_render report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({

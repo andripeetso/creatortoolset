@@ -9,7 +9,7 @@ import { Hono, type Context } from "hono";
 import type { Device } from "../../contracts/providers";
 import { WORK_MIN, WORK_V, type TaskPackage } from "../../contracts/work";
 import { offOf } from "../lib/balance";
-import { deviceForToken, isOnline, listDevices, touchDevice } from "../lib/devices";
+import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSharedDevice, listDevices, touchDevice } from "../lib/devices";
 import { env, serverKind } from "../lib/env";
 import { inside, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
 import { homeOf } from "../library/access";
@@ -136,11 +136,15 @@ export const startsForTask = (d: Pick<Device, "id" | "work">, now = Date.now()):
 export const canTakeTask = (d: Pick<Device, "id" | "work">, kind: string, now = Date.now()): boolean =>
   !d.work?.libraryOnly && (!!d.work?.tasks?.includes(kind) || startsForTask(d, now));
 
-/** The asker's online computers that may take task `t` now. */
+/** The asker's personal or shared workspace/org online computers that may take task `t` now. */
 function takers(t: TaskRow): Device[] {
   const def = kinds.get(t.kind);
   const off = offOf(t.actor);
-  return listDevices((d) => d.owner === t.actor && isOnline(d.id) && !off.has(d.id) && canTakeTask(d, t.kind) && (def?.can?.(d, t) ?? true));
+  return devicesForActor(
+    t.actor,
+    t.workspace,
+    (d) => isOnline(d.id) && !off.has(d.id) && !offOf(d.owner).has(d.id) && canTakeTask(d, t.kind) && (def?.can?.(d, t) ?? true),
+  );
 }
 
 /** Where task `t` runs now (the one rule, place.ts mayRunHere). This Mac is the person's own computer: always here, except tasks that write to a named computer's folder (`onComputer`) or cannot run on this server (`canRunOnServer`). */
@@ -303,20 +307,27 @@ function* queuedTasks(where: string, params: (string | number)[]): Generator<Tas
   }
 }
 
-/** The task computer `d` takes now, with its package, or null: its owner's oldest queued one of a kind it runs. */
+/** The task computer `d` takes now, with its package, or null: the oldest queued task authorized by `canClaimFor` of a kind it runs. */
 export function claimTask(d: Device, now = Date.now()): TaskPackage | null {
-  const mine = d.work?.tasks?.filter((k) => kinds.has(k)) ?? [];
-  if (!mine.length || d.work?.libraryOnly || offOf(d.owner).has(d.id)) return null;
+  const full = deviceOf(d.id) ?? d;
+  const me = full === d ? d : { ...full, ...(d.work ? { work: d.work } : {}) };
+  const mine = me.work?.tasks?.filter((k) => kinds.has(k)) ?? [];
+  if (!mine.length || me.work?.libraryOnly || offOf(me.owner).has(me.id)) return null;
   expire(now);
-  for (const t of queuedTasks(`run_after <= ? AND actor = ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, d.owner, ...mine])) {
-    if (!(kinds.get(t.kind)!.can?.(d, t) ?? true)) continue;
+  const shared = isSharedDevice(me);
+  const iter = shared
+    ? queuedTasks(`run_after <= ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, ...mine])
+    : queuedTasks(`run_after <= ? AND actor = ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, me.owner, ...mine]);
+  for (const t of iter) {
+    if (shared && !canClaimFor(me, { actor: t.actor, workspaceId: t.workspace })) continue;
+    if (!(kinds.get(t.kind)!.can?.(me, t) ?? true)) continue;
     const claim = randomUUID();
     const got = db()
       .prepare(
         `UPDATE computer_tasks SET state = 'running', held_by = ?, claim_id = ?, lease_until = ?, attempts = attempts + 1, line = NULL
          WHERE id = ? AND state = 'queued' RETURNING id`,
       )
-      .get(d.id, claim, now + LEASE_MS, t.id);
+      .get(me.id, claim, now + LEASE_MS, t.id);
     if (got) {
       const localRoots = actorStorageRoots(t.actor, { keepTilde: true });
       const localAllowed: Record<string, string> = {};
@@ -349,10 +360,19 @@ export function claimTask(d: Device, now = Date.now()): TaskPackage | null {
 
 /** Whether a task waits that computer `d` would be handed now: its device runner's long poll starts the worker. */
 export function tasksWait(d: Device, now = Date.now()): boolean {
-  if (d.work?.libraryOnly || offOf(d.owner).has(d.id)) return false;
-  const mine = startsForTask(d, now) ? [...kinds.keys()] : (d.work?.tasks?.filter((k) => kinds.has(k)) ?? []);
+  const full = deviceOf(d.id) ?? d;
+  const me = full === d ? d : { ...full, ...(d.work ? { work: d.work } : {}) };
+  if (me.work?.libraryOnly || offOf(me.owner).has(me.id)) return false;
+  const mine = startsForTask(me, now) ? [...kinds.keys()] : (me.work?.tasks?.filter((k) => kinds.has(k)) ?? []);
   if (!mine.length) return false;
-  for (const t of queuedTasks(`run_after <= ? AND actor = ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, d.owner, ...mine])) if (kinds.get(t.kind)!.can?.(d, t) ?? true) return true;
+  const shared = isSharedDevice(me);
+  const iter = shared
+    ? queuedTasks(`run_after <= ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, ...mine])
+    : queuedTasks(`run_after <= ? AND actor = ? AND kind IN (${mine.map(() => "?").join(", ")})`, [now, me.owner, ...mine]);
+  for (const t of iter) {
+    if (shared && !canClaimFor(me, { actor: t.actor, workspaceId: t.workspace })) continue;
+    if (kinds.get(t.kind)!.can?.(me, t) ?? true) return true;
+  }
   return false;
 }
 

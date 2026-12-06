@@ -4,6 +4,7 @@ import { HomeLink } from "@/components/HomeLink";
 import { frameAt, frameTime, timecode, versionLabel, type ReviewVersion } from "@/lib/review";
 import { cn } from "@/lib/utils";
 import { usePlayFrom } from "@/lib/play-here";
+import { isLocalOnThisMac } from "@/lib/providers";
 
 type Mode = "side" | "wipe" | "diff";
 const MODES: [Mode, string][] = [
@@ -47,31 +48,45 @@ export function ReviewCompare({
   const fps = versions.find((v) => v.n === left)?.fps || 0;
   // each side plays from this computer when it has the version's file (lib/play-here.ts)
   const fileOf = (n: number) => {
-    const v = versions.find((x) => x.n === n);
-    return v?.local ? { path: v.local, bytes: v.bytes } : undefined;
+    const v = versions.find((x) => x.n === n) as (ReviewVersion & { localDeviceId?: string }) | undefined;
+    return isLocalOnThisMac(v) && v?.local ? { path: v.local, bytes: v.bytes } : undefined;
   };
   const playA = usePlayFrom(media(left), fileOf(left));
   const playB = usePlayFrom(media(right), fileOf(right));
 
-  // the right player follows the left one's clock
+  // the right player follows the left one's clock; run rAF only while playing so paused compare sits idle
   useEffect(() => {
-    let raf = 0;
-    const tick = () => {
+    if (!playing) {
       const x = a.current;
       const y = b.current;
-      if (x && y) {
-        setTime(x.currentTime);
-        // ponytail: seek-to-correct drifts > 80 ms while playing; rate nudging if it stutters
-        const drift = Math.abs(y.currentTime - x.currentTime);
-        if ((x.paused ? drift > 0.001 : drift > 0.08) && x.currentTime <= y.duration) {
-          y.currentTime = x.currentTime;
+      if (x && y && Math.abs(y.currentTime - x.currentTime) > 0.001 && (!y.duration || x.currentTime <= y.duration)) {
+        y.currentTime = x.currentTime;
+      }
+      return;
+    }
+    let raf = 0;
+    let lastUi = 0;
+    const tick = (now: number) => {
+      const x = a.current;
+      const y = b.current;
+      if (x) {
+        if (now - lastUi >= 66) {
+          lastUi = now;
+          setTime(x.currentTime);
+        }
+        if (y) {
+          // ponytail: seek-to-correct drifts > 80 ms while playing; rate nudging if it stutters
+          const drift = Math.abs(y.currentTime - x.currentTime);
+          if (drift > 0.08 && (!y.duration || x.currentTime <= y.duration)) {
+            y.currentTime = x.currentTime;
+          }
         }
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [playing]);
 
   const toggle = () => {
     const x = a.current;
@@ -97,20 +112,22 @@ export function ReviewCompare({
     seek(fps ? frameTime(frameAt(t, fps) + frames, fps) : t + frames / 30);
   };
 
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyRef.current = (e: KeyboardEvent) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement)?.tagName === "SELECT") return;
+    const k = e.key.toLowerCase();
+    if (k === "escape") onClose();
+    else if (k === " " || k === "k") toggle();
+    else if (k === "arrowleft") step(e.shiftKey ? -Math.max(1, Math.round(fps || 30)) : -1);
+    else if (k === "arrowright") step(e.shiftKey ? Math.max(1, Math.round(fps || 30)) : 1);
+    else return;
+    e.preventDefault();
+  };
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement)?.tagName === "SELECT") return;
-      const k = e.key.toLowerCase();
-      if (k === "escape") onClose();
-      else if (k === " " || k === "k") toggle();
-      else if (k === "arrowleft") step(e.shiftKey ? -Math.max(1, Math.round(fps || 30)) : -1);
-      else if (k === "arrowright") step(e.shiftKey ? Math.max(1, Math.round(fps || 30)) : 1);
-      else return;
-      e.preventDefault();
-    };
+    const onKey = (e: KeyboardEvent) => onKeyRef.current(e);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
 
   const stacked = mode !== "side";
   const say = (n: number) => { const v = versions.find((x) => x.n === n); return v ? versionLabel(v, versions) : `V${n}`; };
@@ -188,9 +205,13 @@ export function ReviewCompare({
               if (playing) void e.currentTarget.play();
             }}
             onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onEnded={() => {
+            onPause={(e) => {
+              setTime(e.currentTarget.currentTime);
+              setPlaying(false);
+            }}
+            onEnded={(e) => {
               b.current?.pause();
+              setTime(e.currentTarget.currentTime);
               setPlaying(false);
             }}
           />

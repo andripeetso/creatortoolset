@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { alignFace, follow, frontal, mouthPatch, runsOf, samePeople, turnsOf, type SeenFrame } from "./speakers";
+import {
+  alignFace,
+  angleForSpeaker,
+  angleSwitches,
+  diarizedTurns,
+  follow,
+  frontal,
+  mapSpeakersToAngles,
+  mouthPatch,
+  runsOf,
+  samePeople,
+  turnsOf,
+  type SeenFrame,
+  type SpeakerWord,
+} from "./speakers";
 
 /** Frames 10 a second with two faces; in each run of words [start, end, face] that face's mouth moves (0: neither's). */
 function scene(to: number, runs: [number, number, number][]): SeenFrame[] {
@@ -67,6 +81,84 @@ describe("who talks when", () => {
     const q = mouthPatch(bright, w, h, kps);
     expect(Math.max(...p.map((v, i) => Math.abs(v - q[i]!)))).toBeLessThan(0.05);
     expect(p.reduce((n, v) => n + v, 0) / p.length).toBeCloseTo(0, 5);
+  });
+});
+
+describe("audio diarization as primary signal and 3+ camera angle mapping", () => {
+  it("uses word.speaker diarization turns as the primary signal even without video frames, and returns null when absent", () => {
+    expect(diarizedTurns([{ s: 0, e: 1 }, { s: 1.5, e: 2.5 }])).toBeNull();
+    const words: SpeakerWord[] = [
+      { s: 0, e: 1.2, speaker: 2 },
+      { s: 1.3, e: 2.4, speaker: 2 },
+      { s: 2.6, e: 4.1, speaker: 0 },
+      { s: 4.3, e: 5.5, speaker: 1 },
+      { s: 5.8, e: 7.0, speaker: 2 },
+    ];
+    // Numbered in order of first speech: raw 2 -> speaker 1, raw 0 -> speaker 2, raw 1 -> speaker 3
+    const { turns, tracks } = turnsOf([], words);
+    expect(turns).toEqual([
+      { s: 0, e: 2.4, speaker: 1 },
+      { s: 2.6, e: 4.1, speaker: 2 },
+      { s: 4.3, e: 5.5, speaker: 3 },
+      { s: 5.8, e: 7.0, speaker: 1 },
+    ]);
+    expect(tracks).toEqual({});
+  });
+
+  it("associates diarized speakers with visual face tracks when frames are available", () => {
+    const runs: [number, number, number][] = [[0, 3.8, 2], [4.3, 8.2, 1], [8.8, 12, 2]];
+    const words: SpeakerWord[] = [
+      ...said([[0, 3.8, 2]]).map((w) => ({ ...w, speaker: "host" })),
+      ...said([[4.3, 8.2, 1]]).map((w) => ({ ...w, speaker: "guest" })),
+      ...said([[8.8, 12, 2]]).map((w) => ({ ...w, speaker: "host" })),
+    ];
+    const { turns, tracks } = turnsOf(scene(12, runs), words);
+    expect(turns.map((t) => t.speaker)).toEqual([1, 2, 1]);
+    expect(tracks).toEqual({ 1: [2], 2: [1] });
+  });
+
+  it("maps 3+ distinct speakers cleanly onto 3+ camera angles instead of 2-angle alternation", () => {
+    const turns = [
+      { s: 0, e: 5, speaker: 1 },
+      { s: 5, e: 10, speaker: 2 },
+      { s: 10, e: 15, speaker: 3 },
+      { s: 15, e: 20, speaker: 1 },
+      { s: 20, e: 23, speaker: 0 },
+    ];
+    const mapping3 = mapSpeakersToAngles(turns, ["camA", "camB", "camC"]);
+    expect(mapping3[1]).toBe("camA");
+    expect(mapping3[2]).toBe("camB");
+    expect(mapping3[3]).toBe("camC");
+
+    // 4-angle podcast setup with dedicated wide shot reserved for speaker 0 / group moments
+    const angles4 = ["wide", "camHost", "camGuest1", "camGuest2"];
+    const mapping4 = mapSpeakersToAngles(turns, angles4, { wideAngle: "wide" });
+    expect(mapping4).toEqual({ 1: "camHost", 2: "camGuest1", 3: "camGuest2", 0: "wide" });
+
+    const switches = angleSwitches(turns, angles4, { wideAngle: "wide" });
+    expect(switches.map((sw) => [sw.speaker, sw.angle, sw.angleIndex])).toEqual([
+      [1, "camHost", 1],
+      [2, "camGuest1", 2],
+      [3, "camGuest2", 3],
+      [1, "camHost", 1],
+      [0, "wide", 0],
+    ]);
+
+    // Anti-whiplash minHoldS absorbs brief interjections (< 1.5 s) into the current angle
+    const withMicro = [
+      { s: 0, e: 5, speaker: 1 },
+      { s: 5, e: 5.6, speaker: 2 },
+      { s: 5.6, e: 10, speaker: 3 },
+    ];
+    const smooth = angleSwitches(withMicro, ["camA", "camB", "camC"], { minHoldS: 1.5 });
+    expect(smooth).toEqual([
+      { s: 0, e: 5.6, speaker: 1, angle: "camA", angleIndex: 0 },
+      { s: 5.6, e: 10, speaker: 3, angle: "camC", angleIndex: 2 },
+    ]);
+
+    // angleForSpeaker supports explicit mapping and 3-angle modulo without collapsing to % 2
+    expect(angleForSpeaker(3, ["camA", "camB", "camC"])).toBe("camC");
+    expect(angleForSpeaker(0, angles4, undefined, "wide")).toBe("wide");
   });
 });
 

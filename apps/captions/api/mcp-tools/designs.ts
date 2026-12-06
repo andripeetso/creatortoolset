@@ -63,12 +63,12 @@ export const designTools: ToolModule = {
     },
     {
       name: "design_make",
-      description: "Start a design: blank frames (format, name, pages), a Workshop carousel piece's slides as frames (session: the Workshop project's id, and doc: the piece's id; a piece that has a design gets that one back), or a cover or thumbnail from a library video's frame (version: its version id, t in seconds, title). A frame for a design that exists: design_update.",
-      inputSchema: { type: "object", properties: { format: { type: "string", enum: DESIGN_FORMATS.map((f) => f.id) }, name: str, pages: { type: "integer" }, session: str, doc: str, version: str, t: { type: "number" }, title: str } },
+      description: "Start a design: blank frames (format or custom w/h, name, pages), any Workshop piece's blocks as frames (session: the Workshop project's id, and doc: the piece's id; a piece that has a design gets that one back), a cover/thumbnail from a library video frame (version: its version id, t in seconds, title), or directly from a library photo (version without t, title). A frame for a design that exists: design_update.",
+      inputSchema: { type: "object", properties: { format: { type: "string", enum: DESIGN_FORMATS.map((f) => f.id) }, w: { type: "integer" }, h: { type: "integer" }, name: str, pages: { type: "integer" }, session: str, doc: str, version: str, t: { type: "number" }, title: str } },
     },
     {
       name: "design_update",
-      description: "Change a design, as design_get says: frames replaces whole frames or adds new ones of any size, changes sets, adds, removes or reorders single layers (as names a new frame or layer for the changes after it), sizes copies frames into other sizes, fill copies a frame once per row of words, picture copies a library video's moment in, styles makes or changes the design's colour, text and effect styles (its brand colours and type, which layers name), name renames it (one still Untitled gets a name in the call that designs it). A part that repeats on several frames (a handle, a slide number, a badge) is one main component placed as instances, with properties for what differs: design_get says how. The answer shows the changed frames as pictures and names each change left out (changes[2]) and why.",
+      description: "Change a design, as design_get says: frames replaces whole frames or adds new ones of any size, changes sets, adds, removes or reorders single layers (as names a new frame or layer for the changes after it; text layers may set role: meta|badge|counter|cta|brand for handles, slide counters, badges, or CTAs), sizes copies frames into other sizes, fill copies a frame once per row of words, picture copies a library photo ({ version }) or video moment ({ version, t }) in, styles makes or changes the design's colour, text and effect styles (its brand colours and type, which layers name), name renames it (one still Untitled gets a name in the call that designs it). A part that repeats on several frames (a handle, a slide number, a badge) is one main component placed as instances, with properties for what differs: design_get says how. The answer shows the changed frames as pictures and names each change left out (changes[2]) and why.",
       inputSchema: { type: "object", properties: { id: str, frames: { type: "array", items: { type: "object" } }, changes: { type: "array", items: { type: "object" } }, sizes: { type: "object" }, fill: { type: "object" }, picture: { type: "object" }, styles: { type: "object" }, name: str }, required: ["id"] },
     },
     {
@@ -82,8 +82,9 @@ export const designTools: ToolModule = {
     design_get: async (a, ctx) => {
       if (!a.id) {
         const all = await ctx.json<DesignListed[]>("/api/designs");
-        // what each was made from, by its title when that piece or video is still there, and the brand project it is in
-        const from = (d: DesignListed) => (!d.from ? "" : `${"session" in d.from ? "a Workshop carousel" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`);
+        // what each was made from, by its title when that piece or library item is still there, and the brand project it is in
+        const from = (d: DesignListed) =>
+          !d.from ? "" : `${"session" in d.from ? "a Workshop piece" : d.from.t === undefined ? "a library photo" : "a video"}${d.madeFrom ? `: ${d.madeFrom}` : ""}`;
         return { designs: all.map((d) => ({ ...about(ctx.origin, d, d.pages), ...pick({ from: from(d), project: d.projectName ?? "", changed: when(d.updatedAt) }, ["from", "project", "changed"]) })) };
       }
       const at = `/api/designs/${enc(a.id)}`;
@@ -106,16 +107,25 @@ export const designTools: ToolModule = {
     },
     design_make: async (a, ctx) => {
       const piece = !!a.session && !!a.doc;
-      if (!piece && !a.version && !a.format) throw new ToolError("Say what to design: blank frames (format, and a name), a carousel piece (its project as session, and doc), or a library video's frame (version, and t in seconds).");
+      const hasCustomSize = typeof a.w === "number" && Number.isFinite(a.w) && typeof a.h === "number" && Number.isFinite(a.h);
+      if (!piece && !a.version && !a.format && !hasCustomSize) {
+        throw new ToolError("Say what to design: blank frames (format or custom w/h, and a name), a Workshop piece (session and doc), a library video frame (version and t in seconds), or a library photo (version).");
+      }
       if (piece) {
         // the piece's own design, with whatever the person has done on it by hand: never a second one
         const had = (await ctx.json<DesignListed[]>(`/api/designs?session=${enc(a.session)}&doc=${enc(a.doc)}`))[0];
         if (had) return { ...about(ctx.origin, had, had.pages), existed: true };
       }
+      const size = hasCustomSize ? { w: a.w, h: a.h } : {};
+      const hasT = typeof a.t === "number" && Number.isFinite(a.t);
       const d = await ctx.json<Design>(
         "/api/designs",
         "POST",
-        piece ? { format: a.format ?? "portrait", session: a.session, doc: a.doc } : a.version ? { format: a.format ?? "cover", version: a.version, t: Number(a.t) || 0, title: a.title } : { format: a.format, blank: true, name: a.name, pages: a.pages },
+        piece
+          ? { format: a.format ?? (hasCustomSize ? "custom" : "portrait"), ...size, session: a.session, doc: a.doc, ...(a.name ? { name: a.name } : {}) }
+          : a.version
+            ? { format: a.format ?? (hasCustomSize ? "custom" : "cover"), ...size, version: a.version, ...(hasT ? { t: a.t } : {}), ...(a.title ? { title: a.title } : {}), ...(a.name ? { name: a.name } : {}) }
+            : { format: a.format ?? "custom", ...size, blank: true, name: a.name, pages: a.pages },
       );
       return about(ctx.origin, d, d.pages.length);
     },

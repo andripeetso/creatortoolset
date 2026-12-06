@@ -124,3 +124,46 @@ describe("ownFile", () => {
     expect(ownFile(99_999, "cards/c1.mp4")).toBeNull();
   });
 });
+
+describe("decide per-peer folder & balance evaluation (#36)", () => {
+  it("evaluates each peer against its own folders and balance rather than caller's", async () => {
+    const { decide } = await import("./library-package");
+    const now = Date.now();
+    const machine = { cores: 8, ramGb: 16, gpu: "Apple M2", load: 0, memFreePct: 80 };
+    const work = { v: 99, library: true, libraryAt: now, at: now };
+    const peerA = { id: "dev_a", owner: "alice", name: "A", lastSeen: now, work, report: { drivers: [], homes: [], at: now, machine } } as never;
+    const peerB = { id: "dev_b", owner: "bob", name: "B", lastSeen: now, work, report: { drivers: [], homes: [], at: now, machine } } as never;
+    const row = {
+      id: "ver_x",
+      asset_id: "ast_x",
+      library_id: "lib_x",
+      title: "Clip",
+      kind: "video",
+      source_key: "mac:dev_b:/Volumes/Shared/clip.mov",
+      mac_device: "dev_b",
+      mac_path: "/Volumes/Shared/clip.mov",
+      proxy: "libraries/lib_x/proxy.mp4",
+      bytes: 100,
+    } as never;
+    const emptyFolders = [] as never;
+    const peerBFolders = [
+      { id: "f1", role: "footage", name: "Shared", origin: { host: "dev_b", path: "/Volumes/Shared" }, make: false, createdAt: 1, reach: {} },
+    ] as never;
+    const defaultBal = { on: true, weights: {} } as never;
+
+    // Without per-peer folders, dev_a (proxy rank 2) would take; with per-peer folders, dev_b has the disk locally (rank 4) and outranks dev_a
+    const res = decide(
+      peerA,
+      { kind: "wave", actor: "alice" },
+      row,
+      [peerA, peerB],
+      emptyFolders,
+      defaultBal,
+      now,
+      (p) => (p.id === "dev_b" ? peerBFolders : emptyFolders),
+      () => defaultBal,
+    );
+    expect(res).toMatchObject({ skip: "rank", by: peerB });
+  });
+});
+

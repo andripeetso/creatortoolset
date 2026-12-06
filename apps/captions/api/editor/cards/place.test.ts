@@ -263,21 +263,48 @@ describe("multi-track overlay placement", () => {
 });
 
 describe("cardWindow with whole: true", () => {
-  it("spans all split V1 items of a line up to the next marker, caps at 30 s, and floors at 1.2 s", () => {
+  it("spans all split V1 items of a line up to the next marker, caps at 300 s, and floors at 1.2 s", () => {
     const tl = cut([
-      { rec: 0, in: 0, len: 24 },       // L1: 0.8 s (< 1.2 s min)
-      { rec: 24, in: 24, len: 150 },    // L2 part 1: 5 s
-      { rec: 174, in: 174, len: 150 },  // L2 part 2: 5 s (split long segment -> 10 s total)
-      { rec: 324, in: 324, len: 500 },  // L3 part 1: ~16.7 s
-      { rec: 824, in: 824, len: 600 },  // L3 part 2: 20 s (36.7 s total -> capped at 30 s = 900 frames)
+      { rec: 0, in: 0, len: 24 },        // L1: 0.8 s (< 1.2 s min)
+      { rec: 24, in: 24, len: 150 },     // L2 part 1: 5 s
+      { rec: 174, in: 174, len: 150 },   // L2 part 2: 5 s (split long segment -> 10 s total)
+      { rec: 324, in: 324, len: 500 },   // L3 part 1: ~16.7 s
+      { rec: 824, in: 824, len: 600 },   // L3 part 2: 20 s (36.7 s total -> full 1100 frames, under 300 s cap)
+      { rec: 1424, in: 1424, len: 9600 }, // L4: 320 s -> capped at 300 s = 9000 frames
     ], 30);
     tl.markers = [
       { rec: 0, name: "L1", color: "BLUE", note: "" },
       { rec: 24, name: "L2", color: "BLUE", note: "" },
       { rec: 324, name: "L3", color: "BLUE", note: "" },
+      { rec: 1424, name: "L4", color: "BLUE", note: "" },
     ];
     expect(cardWindow(tl, "L1", true)).toBeNull();
     expect(cardWindow(tl, "L2", true)).toEqual({ rec: 24, len: 300 });
-    expect(cardWindow(tl, "L3", true)).toEqual({ rec: 324, len: 900 });
+    expect(cardWindow(tl, "L3", true)).toEqual({ rec: 324, len: 1100 });
+    expect(cardWindow(tl, "L4", true)).toEqual({ rec: 1424, len: 9000 });
+  });
+});
+
+describe("universal motion graphics placement (WS-11)", () => {
+  it("places a 0.2 s text-free range overlay and rejects < 0.2 s, while preserving non-card visuals/... sources", () => {
+    const tl = cut([{ rec: 0, in: 0, len: 300 }], 30);
+    tl.sources["vis_abc"] = { versionId: "vis_abc", name: "Spectrum visual", file: "visuals/v1/vis_abc.webm", fps: 30, tc: 0, dur: 180, w: 1080, h: 1920, alpha: true };
+    tl.tracks.V2.items = [{ src: "vis_abc", in: 0, len: 180, rec: 0 }];
+    tl.sources["card-old"] = { versionId: "card-old", name: "Old card", file: "cards/v1/old.webm", fps: 30, tc: 0, dur: 60, w: 1080, h: 1920, alpha: true };
+    tl.tracks.V3 = { name: defaultTrackName("V3"), items: [{ src: "card-old", in: 0, len: 60, rec: 0 }] };
+
+    const laid = placeCards(tl, [
+      cardClip("card-c1", { from: 1.0, to: 1.2 }, 30, { mode: "overlay", track: "V3" }),
+      cardClip("card-c2", { from: 2.0, to: 2.1 }, 30, { mode: "overlay", track: "V3" }),
+    ]);
+
+    expect(laid.notes).toEqual(["no room for “card-c2” in this cut"]);
+    // Non-card visuals/... source and V2 item preserved untouched
+    expect(laid.timeline.sources["vis_abc"]).toMatchObject({ file: "visuals/v1/vis_abc.webm", alpha: true });
+    expect(laid.timeline.tracks.V2.items).toEqual([{ src: "vis_abc", in: 0, len: 180, rec: 0 }]);
+    // Previous card stripped, new 0.2s (6 frames) card placed on V3
+    expect(laid.timeline.sources["card-old"]).toBeUndefined();
+    expect(laid.timeline.sources["card-c1"]).toMatchObject({ file: "cards/v1/card-c1.webm", alpha: true });
+    expect(laid.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 6, rec: 30 }]);
   });
 });

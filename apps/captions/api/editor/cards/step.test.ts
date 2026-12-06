@@ -44,7 +44,7 @@ const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR
 const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
 const { cardsDraw, scriptThrew, scriptTimedOut } = await import("./device");
-const { clock, LOOK_PICTURES, macStatus, MAKE_PICTURES, resetCardsForReplan, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
+const { clock, LOOK_PICTURES, macStatus, MAKE_PICTURES, resetCardsForReplan, serverDraw, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -309,8 +309,8 @@ describe.skipIf(rootReplaced)("the card step", () => {
     expect(sheet).toEqual({
       width: 360, height: 640, fps: 30, script: SCRIPT,
       cards: [
-        { id: "c1", seconds: 2.4, content: { id: "c1", text: "Tuck your chin", line: "First, tuck your chin all the way.", seconds: 2.4, width: 360, height: 640, fps: 30, words: [] } },
-        { id: "c2", seconds: 1.2, content: { id: "c2", text: "Push both hands", line: "Then push with both hands.", seconds: 1.2, width: 360, height: 640, fps: 30, words: [] } },
+        { id: "c1", seconds: 2.4, content: { id: "c1", text: "Tuck your chin", line: "First, tuck your chin all the way.", seconds: 2.4, width: 360, height: 640, fps: 30, words: [], audio: expect.objectContaining({ fps: 30, rms: expect.any(Array), bass: expect.any(Array), beats: expect.any(Array) }) } },
+        { id: "c2", seconds: 1.2, content: { id: "c2", text: "Push both hands", line: "Then push with both hands.", seconds: 1.2, width: 360, height: 640, fps: 30, words: [], audio: expect.objectContaining({ fps: 30, rms: expect.any(Array), bass: expect.any(Array), beats: expect.any(Array) }) } },
       ],
     });
 
@@ -513,7 +513,7 @@ describe.skipIf(rootReplaced)("a script that throws on the Mac", () => {
     const fix = asked[2]!;
     expect(fix.images).toEqual([]);
     expect(fix.keys).toEqual(["max_tokens", "messages", "model", "output_config", "system"]);
-    expect(fix.system).toContain("The script threw an error on the Mac that draws them");
+    expect(fix.system).toContain("The script threw an error while drawing");
     expect(fix.system).toContain('the id "stage", a <div> (not a canvas');
     expect(fix.system).toContain("Answer with the script only");
     expect(fix.text).toContain("The look, in the author's own words:\nBig white words on deep red. Nothing bounces.");
@@ -666,24 +666,30 @@ describe.skipIf(rootReplaced)("cards never hold an edit up", () => {
   };
 
   it("no Mac of the account is on: a note, no AI call, the preview's turn; the next cut tries again", async () => {
-    const theirs = await json<AnimationStyle>(call("nomac", "POST", "/api/editor/animation-styles", { name: "Mine" }));
-    const s = await json<EditingStyle>(call("nomac", "POST", "/api/editor/styles", { name: "With cards", animation: theirs.id }));
-    const { id } = await json<{ id: string }>(call("nomac", "POST", "/api/editor", { name: "Rolling", sources: ["ver_n"], style: s.id }));
-    const tl = timeline();
-    tl.sources = { ver_n: { ...tl.sources.ver_a!, versionId: "ver_n" } };
-    for (const t of ["V1", "A1"] as const) tl.tracks[t].items = tl.tracks[t].items.map((i) => ({ ...i, src: "ver_n" }));
-    tl.tracks.V2.items = [];
-    await saveStep(id, "analysis", { sentences: sentences.map((x) => ({ ...x, src: "ver_n" })), notes: [] });
-    await saveStep(id, "plan", plan());
-    await saveDraft(id, "v1", { timeline: tl, notes: [] });
-    enqueueJob(libraryDb(), "nomac", `${id}:v1`, "broll", "nomac", true, "edit_jobs");
-    await toCards(id);
-    expect(asked).toEqual([]);
-    expect(jobs(id).map((j) => [j.kind, j.state])).toEqual([["broll", "done"], ["cards", "done"], ["post", "queued"]]);
-    expect((await view(id, "nomac")).cards).toEqual({ v1: { cards: [], note: "Cards: no Mac with the Mac app is online" } });
-    expect(readCards(id, "v1")).toMatchObject({ calls: 0, done: false });
-    expect(readDraft(id, "v1")!.timeline).toEqual(tl);
-    await call("nomac", "POST", `/api/editor/${id}/stop`);
+    const prevServerDraw = serverDraw.enabled;
+    serverDraw.enabled = false;
+    try {
+      const theirs = await json<AnimationStyle>(call("nomac", "POST", "/api/editor/animation-styles", { name: "Mine" }));
+      const s = await json<EditingStyle>(call("nomac", "POST", "/api/editor/styles", { name: "With cards", animation: theirs.id }));
+      const { id } = await json<{ id: string }>(call("nomac", "POST", "/api/editor", { name: "Rolling", sources: ["ver_n"], style: s.id }));
+      const tl = timeline();
+      tl.sources = { ver_n: { ...tl.sources.ver_a!, versionId: "ver_n" } };
+      for (const t of ["V1", "A1"] as const) tl.tracks[t].items = tl.tracks[t].items.map((i) => ({ ...i, src: "ver_n" }));
+      tl.tracks.V2.items = [];
+      await saveStep(id, "analysis", { sentences: sentences.map((x) => ({ ...x, src: "ver_n" })), notes: [] });
+      await saveStep(id, "plan", plan());
+      await saveDraft(id, "v1", { timeline: tl, notes: [] });
+      enqueueJob(libraryDb(), "nomac", `${id}:v1`, "broll", "nomac", true, "edit_jobs");
+      await toCards(id);
+      expect(asked).toEqual([]);
+      expect(jobs(id).map((j) => [j.kind, j.state])).toEqual([["broll", "done"], ["cards", "done"], ["post", "queued"]]);
+      expect((await view(id, "nomac")).cards).toEqual({ v1: { cards: [], note: "Cards: no Mac with the Mac app is online" } });
+      expect(readCards(id, "v1")).toMatchObject({ calls: 0, done: false });
+      expect(readDraft(id, "v1")!.timeline).toEqual(tl);
+      await call("nomac", "POST", `/api/editor/${id}/stop`);
+    } finally {
+      serverDraw.enabled = prevServerDraw;
+    }
   });
 
   it("a draw nobody takes in 10 minutes is taken back: a note, and the preview's turn", async () => {
@@ -866,6 +872,8 @@ describe.skipIf(rootReplaced)("how the Mac learns that a step waits", () => {
   });
 
   it("a Mac that says it can draw nothing (an empty list) is no longer a Mac that draws cards: the version gets its note", async () => {
+    const prevServerDraw = serverDraw.enabled;
+    serverDraw.enabled = false;
     try {
       expect(await held(mac.token, { blobs: true, editor: [] })).toBe(204);
       expect(deviceOf(mac.device.id)?.kinds).toEqual([]);
@@ -875,6 +883,7 @@ describe.skipIf(rootReplaced)("how the Mac learns that a step waits", () => {
       expect((await view(id)).cards).toEqual({ v1: { cards: [], note: "Cards: no Mac with the Mac app is online" } });
       await call("maker", "POST", `/api/editor/${id}/stop`);
     } finally {
+      serverDraw.enabled = prevServerDraw;
       await held(); // it lists the kind again
     }
     expect(deviceOf(mac.device.id)?.kinds).toEqual([CARDS_DRAW_KIND]);
@@ -1071,7 +1080,7 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
       { cards: [card({ text: "x".repeat(CARD_TEXT_MAX + 1) })] },
       { cards: [card({ from: 5, to: 4 })] },
       { cards: [card({ from: 10, to: 13 })] }, // the cut is 12 s
-      { cards: [card({ to: 0.5 })] }, // under the 1.2 s a card needs
+      { cards: [card({ to: 0.1 })] }, // under the 0.2 s a card needs
       { cards: Array.from({ length: MAX_CARDS + 1 }, () => card({})) },
     ];
     for (const b of bodies) expect((await askCards(id, b)).status, JSON.stringify(b)).toBe(400);
@@ -1097,7 +1106,7 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
     expect(asked[0]!.text).not.toContain("The lines");
     expect(asked[0]!.text).toContain('c1 (4.0 s): "Tuck your chin"');
     const sheet = await drawOnMac();
-    expect(sheet.cards).toEqual([{ id: "c1", seconds: 4, content: { id: "c1", text: "Tuck your chin", line: "", seconds: 4, width: 360, height: 640, fps: 30, words: [] } }]);
+    expect(sheet.cards).toEqual([{ id: "c1", seconds: 4, content: { id: "c1", text: "Tuck your chin", line: "", seconds: 4, width: 360, height: 640, fps: 30, words: [], audio: expect.objectContaining({ fps: 30, rms: expect.any(Array), bass: expect.any(Array), beats: expect.any(Array) }) } }]);
     await step(); // the look
     expect(asked).toHaveLength(2);
     expect(jobOf(rangeId, "cards")).toMatchObject({ state: "done" });
@@ -1548,7 +1557,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
         id: "c1",
         seconds: 2,
         transparent: true,
-        content: { id: "c1", text: "Alpha pill", line: "", mode: "overlay", note: "bottom-left amber pill", seconds: 2, width: 360, height: 640, fps: 30, words: [] },
+        content: { id: "c1", text: "Alpha pill", line: "", mode: "overlay", note: "bottom-left amber pill", seconds: 2, width: 360, height: 640, fps: 30, words: [], audio: expect.objectContaining({ fps: 30, rms: expect.any(Array), bass: expect.any(Array), beats: expect.any(Array) }) },
       },
     ]);
 
@@ -1649,7 +1658,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
         seconds: 2,
         transparent: true,
         script: CUSTOM_SCRIPT,
-        content: { id: "c1", text: "Direct overlay", line: "", mode: "overlay", seconds: 2, width: 360, height: 640, fps: 30, words: [] },
+        content: { id: "c1", text: "Direct overlay", line: "", mode: "overlay", seconds: 2, width: 360, height: 640, fps: 30, words: [], audio: expect.objectContaining({ fps: 30, rms: expect.any(Array), bass: expect.any(Array), beats: expect.any(Array) }) },
       },
     ]);
 
@@ -1849,6 +1858,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
           { w: "beat", at: 0.6, end: 1 },
           { w: "second", at: 2, end: 2.6 },
         ],
+        audio: expect.objectContaining({ fps: 30, rms: expect.any(Array), bass: expect.any(Array), beats: expect.any(Array) }),
       });
       await relay(mac.token, "POST", `/job/${job!.id}/fail`, JSON.stringify({ error: "Stopped" }));
       settle(id);
@@ -2175,4 +2185,72 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     expect(cardsMissNote({ ...edit, animation: null, style: undefined }, "v1")).toBeUndefined();
     await call("maker", "POST", `/api/editor/${e}/stop`);
   });
+
+  it("populates real non-zero card.audio (rms/bass/beats/fps) from active timeline audio and renders 0.2 s text-free overlays on tl.plan edits offline via headless server fallback (WS-11)", async () => {
+    const prevEnabled = serverDraw.enabled;
+    serverDraw.enabled = true;
+    try {
+      const { id } = await json<{ id: string }>(call("nomac", "POST", "/api/editor", { name: "Offline Graphic", sources: ["ver_n"] }));
+      const tl = timeline();
+      tl.width = 160;
+      tl.height = 90;
+      tl.fps = 15;
+      tl.sources = { ver_n: { ...tl.sources.ver_a!, versionId: "ver_n", fps: 15 } };
+      for (const t of ["V1", "A1"] as const) tl.tracks[t].items = tl.tracks[t].items.map((i) => ({ ...i, src: "ver_n" }));
+      tl.tracks.V2.items = [];
+      // Attach a director plan (previously skipped by cardsStep)
+      tl.plan = { version: 1, shots: [{ id: "s1", duration: 12, clip: { src: "ver_n", in: 0 } }] } as unknown as Timeline["plan"];
+      await saveDraft(id, "v1", { timeline: tl, notes: [] });
+
+      const squiggleScript = `function kitFrame(t, card) {
+        const s = document.getElementById("stage");
+        const rms = (card.audio && card.audio.rms && card.audio.rms[0]) || 0.3;
+        s.innerHTML = '<svg width="' + card.width + '" height="' + card.height + '">'
+          + '<path d="M10 45 Q80 ' + Math.round(10 + rms * 50) + ' 150 45" stroke="#ff2e63" stroke-width="8" fill="none"/></svg>';
+      }`;
+
+      const req = await call("nomac", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+        cards: [{ text: "", from: 1.0, to: 1.2, mode: "overlay", track: "V3", note: "meme squiggle", script: squiggleScript }],
+        render: true,
+      });
+      expect(req.status).toBe(200);
+
+      // Run worker step for nomac (zero online Macs, zero AI calls!)
+      let observedDraw: CardsDraw | null = null;
+      const origRender = serverDraw.render;
+      serverDraw.render = async (draw, outDir, signal) => {
+        observedDraw = draw;
+        return origRender(draw, outDir, signal);
+      };
+      try {
+        only(id);
+        await step();
+      } finally {
+        serverDraw.render = origRender;
+      }
+
+      expect(asked).toEqual([]);
+      expect(observedDraw).not.toBeNull();
+      const audio = observedDraw!.cards[0]?.content.audio;
+      expect(audio).toBeDefined();
+      expect(audio!.fps).toBe(15);
+      expect(audio!.rms.length).toBeGreaterThanOrEqual(3);
+      expect(Math.max(...audio!.rms)).toBeGreaterThan(0.05);
+
+      expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+      expect(jobOf(id, CARDS_DRAW_KIND)).toBeUndefined();
+      expect(jobOf(id, "post")).toMatchObject({ state: "queued" });
+      expect(readCards(id, "v1")).toMatchObject({ style: "custom", drawn: ["c1"], placed: ["c1"], done: true });
+
+      const clipPath = cardClipFile(id, "v1", { id: "c1", mode: "overlay" })!;
+      expect(existsSync(clipPath)).toBe(true);
+      expect(readFileSync(clipPath).subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))).toBe(true);
+      const placedTl = readDraft(id, "v1")!.timeline;
+      expect(placedTl.sources["card-c1"]).toMatchObject({ file: "cards/v1/c1.webm", alpha: true });
+      expect(placedTl.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 3, rec: 15 }]);
+      await call("nomac", "POST", `/api/editor/${id}/stop`);
+    } finally {
+      serverDraw.enabled = prevEnabled;
+    }
+  }, 60_000);
 });

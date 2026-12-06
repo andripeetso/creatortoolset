@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import type { AssistantImage } from "../../contracts/assistant";
 import type { Timeline } from "../../contracts/editor";
 import { describeEdits } from "../../contracts/edit-summary";
-import { cleanEdits, splitView, stackEdits, type ItemEdit, type TimelineView } from "../../contracts/edit-timeline";
+import { cleanEdits, playPlan, splitView, type ItemEdit, type TakeSwap, type TimelineView } from "../../contracts/edit-timeline";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
 import { parseJsonObject } from "../lib/instagram/vision";
@@ -29,7 +30,12 @@ const LABEL = "AI Editor revise";
 export const AUTHOR = "AI Editor";
 /** Review's own key for the timeline edits a comment carries (src/components/ReviewEdits.tsx REVIEW_TIMELINE_ID). */
 const TIMELINE_EDITS = "timeline-edits";
-const MAX_WORDS = 2500;
+/** Radius (seconds) on each side of a comment timestamp/anchor when windowing transcript words. */
+export const WORD_WINDOW_RADIUS_S = 30;
+/** Full-transcript word count ceiling when general comments are present; localized comments always get their exact ±30s windows. */
+const FULL_WORDS_BUDGET = 1500;
+/** Default maximum reference attachments included per comment so one comment cannot starve later drawings/comments. */
+export const MAX_REFS_PER_COMMENT = 2;
 /** The notes routes.ts saveCutDraft starts a cut's note with. */
 const HAND_NOTE = "Cut by hand";
 const AI_NOTE = "Cut by the AI";
@@ -58,6 +64,117 @@ export interface Reply {
   id: string;
   reply: string;
   resolve: boolean;
+}
+
+/** Deterministic canonical JSON stringification with lexicographically sorted object keys. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "number" && !Number.isFinite(value)) return "null";
+    if (typeof value === "number" && Object.is(value, -0)) return "0";
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined || typeof v === "function" || typeof v === "symbol" ? "null" : canonicalJson(v))).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const entries: string[] = [];
+  for (const k of keys) {
+    const v = obj[k];
+    if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+    entries.push(`${JSON.stringify(k)}:${canonicalJson(v)}`);
+  }
+  return `{${entries.join(",")}}`;
+}
+
+/** Deterministic SHA-256 hash of `payload` using canonical key-sorted JSON so retries never deadlock on key ordering. */
+export function canonicalReviseHash(payload: unknown): string {
+  return createHash("sha256").update(canonicalJson(payload)).digest("hex");
+}
+
+/** Coordinate transform mapping pre-edit timeline frames & seconds onto the post-edit timeline. */
+export interface TimelineRemap {
+  fps: number;
+  /** Maps a pre-edit record frame to the post-edit record frame. */
+  frame: (r: number) => number;
+  /** Maps a pre-edit timestamp in seconds to the post-edit timestamp in seconds. */
+  time: (s: number) => number;
+  /** True when no V1 ripple shift (skips or holds) occurred. */
+  identity: boolean;
+}
+
+const IDENTITY_REMAP = (fps: number): TimelineRemap => ({
+  fps,
+  frame: (r) => Math.max(0, Math.round(r)),
+  time: (s) => Math.max(0, s),
+  identity: true,
+});
+
+/** Computes the exact pre-edit -> post-edit frame/time remapping induced by `edits` on `tl` (mirrors edits.ts applyEdits). */
+export function computeTimelineRemap(tl: Timeline, edits: ItemEdit[]): TimelineRemap {
+  if (!edits.length) return IDENTITY_REMAP(tl.fps);
+  const cut = splitView(draftView(tl), edits);
+  const items = cut.tracks.flatMap((t) => t.items);
+  const sfps = (src: string) => tl.sources[src]?.fps || tl.fps;
+  const recFrames = (n: number, s: number, fps: number) => Math.floor((n * fps) / s);
+  const takeFrames = (t: TakeSwap) => {
+    const fps = sfps(t.src);
+    return t.cuts?.length
+      ? t.cuts.reduce((n, [a, b]) => n + recFrames(b - a, fps, tl.fps), 0)
+      : recFrames(t.len, fps, tl.fps);
+  };
+  const made = edits.map((e): ItemEdit => {
+    if (!e.take) return e;
+    const it = items.find((i) => i.key === e.key);
+    return it ? { ...e, tail: takeFrames(e.take) - it.len } : e;
+  });
+  const plan = playPlan(cut, made);
+  const skips: [number, number][] = [];
+  for (const [a, b] of [...plan.skips].sort((x, y) => x[0] - y[0])) {
+    const last = skips.at(-1);
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else skips.push([a, b]);
+  }
+  const holds = plan.holds;
+  if (!skips.length && !holds.length) return IDENTITY_REMAP(tl.fps);
+  const at = (r: number) =>
+    Math.max(
+      0,
+      r +
+        holds.reduce((n, h) => n + (h.at < r ? h.frames : 0), 0) -
+        skips.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, r) - a), 0),
+    );
+  return {
+    fps: tl.fps,
+    frame: (r) => Math.round(at(r)),
+    time: (s) => at(s * tl.fps) / tl.fps,
+    identity: false,
+  };
+}
+
+/**
+ * Shifts pending comments' `t`, `tEnd`, and `anchors` through `remap` before building the AI revise prompt so
+ * text comments remain accurately aligned after earlier hand timeline edits rippled the timeline.
+ */
+export function remapPendingComments(comments: ReviseComment[], remap: TimelineRemap): ReviseComment[] {
+  if (remap.identity) return comments;
+  const roundMs = (s: number) => Math.round(Math.max(0, s) * 1000) / 1000;
+  return comments.map((c) => {
+    const t = c.t !== undefined ? roundMs(remap.time(c.t)) : undefined;
+    const rawEnd = c.tEnd !== undefined ? roundMs(remap.time(c.tEnd)) : undefined;
+    const tEnd = rawEnd !== undefined && (t === undefined || rawEnd > t) ? rawEnd : undefined;
+    const anchors = c.anchors.map((a) => {
+      const rec = remap.frame(a.rec);
+      const end = remap.frame(a.rec + Math.max(1, a.len));
+      return { ...a, rec, len: Math.max(1, end - rec) };
+    });
+    const out: ReviseComment = { ...c, anchors };
+    if (t !== undefined) out.t = t;
+    else delete out.t;
+    if (tEnd !== undefined) out.tEnd = tEnd;
+    else delete out.tEnd;
+    return out;
+  });
 }
 
 /** Each library source's transcript, for the words lane and the shots' labels (as preview.ts files them). */
@@ -97,6 +214,67 @@ Answer with JSON only:
 
 const s2 = (f: number, fps: number) => (f / fps).toFixed(2);
 
+/** Merges overlapping or adjacent [a, b] frame intervals in ascending order. */
+function mergeIntervals(raw: [number, number][]): [number, number][] {
+  const valid = raw.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const out: [number, number][] = [];
+  for (const [a, b] of valid) {
+    const prev = out.at(-1);
+    if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+/**
+ * Selects transcript words windowed around each comment's timestamp/anchors (±radiusS, merged intervals) so comments
+ * late in a 20-60 minute video always see their exact surrounding words instead of being silently truncated.
+ */
+export function windowWordsForComments(
+  view: TimelineView,
+  comments: ReviseComment[],
+  radiusS = WORD_WINDOW_RADIUS_S,
+): { intervals: [number, number][]; words: TimelineView["words"]; windowed: boolean } {
+  if (!view.words.length) return { intervals: [], words: [], windowed: false };
+  const fps = view.fps || 30;
+  const pad = Math.round(radiusS * fps);
+  const dur = Math.max(view.duration, view.words.at(-1)?.re ?? 0);
+
+  const rawIntervals: [number, number][] = [];
+  let hasGeneral = comments.length === 0;
+  for (const c of comments) {
+    let localized = false;
+    for (const a of c.anchors) {
+      rawIntervals.push([Math.max(0, a.rec - pad), Math.min(dur, a.rec + Math.max(1, a.len) + pad)]);
+      localized = true;
+    }
+    if (c.t !== undefined) {
+      const startF = Math.round(c.t * fps);
+      const endF = Math.round((c.tEnd ?? c.t) * fps);
+      rawIntervals.push([Math.max(0, startF - pad), Math.min(dur, endF + pad)]);
+      localized = true;
+    }
+    if (!localized) hasGeneral = true;
+  }
+
+  // Short videos with general/no comments keep the full word lane verbatim
+  if (hasGeneral && view.words.length <= FULL_WORDS_BUDGET) {
+    return { intervals: [[0, dur]], words: view.words, windowed: false };
+  }
+
+  // Long video with general comment(s): keep all localized comment windows plus opening & closing anchors
+  if (hasGeneral) {
+    rawIntervals.push([0, Math.min(dur, pad)]);
+    rawIntervals.push([Math.max(0, dur - pad), dur]);
+  }
+
+  const intervals = mergeIntervals(rawIntervals);
+  if (!intervals.length) return { intervals: [[0, dur]], words: view.words, windowed: false };
+  const words = view.words.filter((w) => intervals.some(([a, b]) => w.re > a && w.rs < b));
+  const coversAll = words.length === view.words.length;
+  return { intervals, words, windowed: !coversAll };
+}
+
 /** The cut and the comments, for the AI. */
 export function reviseText(view: TimelineView, comments: ReviseComment[]): string {
   const fps = view.fps;
@@ -108,7 +286,20 @@ export function reviseText(view: TimelineView, comments: ReviseComment[]): strin
       rows.push(`${i.key} frames ${i.rec}-${i.rec + i.len} (${s2(i.rec, fps)}-${s2(i.rec + i.len, fps)} s) ${i.detail ? `${i.detail}: "${i.label}…"` : i.label}${zoom}${room}`);
     }
   }
-  if (view.words.length) rows.push("", `Words (word@frame): ${view.words.slice(0, MAX_WORDS).map((w) => `${w.t}@${w.rs}`).join(" ")}`);
+  const win = windowWordsForComments(view, comments);
+  if (win.words.length) {
+    if (!win.windowed || win.intervals.length <= 1) {
+      rows.push("", `Words (word@frame): ${win.words.map((w) => `${w.t}@${w.rs}`).join(" ")}`);
+    } else {
+      const chunks = win.intervals
+        .map(([a, b]) => {
+          const slice = win.words.filter((w) => w.re > a && w.rs < b);
+          return slice.length ? `[${s2(a, fps)}-${s2(b, fps)} s] ${slice.map((w) => `${w.t}@${w.rs}`).join(" ")}` : "";
+        })
+        .filter(Boolean);
+      if (chunks.length) rows.push("", `Words (word@frame, ±${WORD_WINDOW_RADIUS_S}s around comments):`, ...chunks);
+    }
+  }
   rows.push("", "Open comments:");
   for (const c of comments) {
     const where = c.anchors.length
@@ -125,6 +316,16 @@ export function reviseText(view: TimelineView, comments: ReviseComment[]): strin
   return rows.join("\n");
 }
 
+/** Drops a V1 `move` (Revise only moves overlays; V1 clips stay on the speech rail) and omits now-empty edits. */
+function cleanReviseEdits(raw: unknown): ItemEdit[] {
+  return cleanEdits(raw).flatMap((e) => {
+    if (!e.key.startsWith("V1:") || !e.move) return [e];
+    const { move: _drop, ...rest } = e;
+    const keys = Object.keys(rest).filter((k) => k !== "key" && k !== "label");
+    return keys.length ? [rest] : [];
+  });
+}
+
 /** The AI's answers, each edit kept only as Review would keep it. */
 export function parseAnswers(text: string): Answer[] {
   const list = parseJsonObject(text).answers;
@@ -132,14 +333,88 @@ export function parseAnswers(text: string): Answer[] {
   return list.flatMap((a) => {
     const x = a as Record<string, unknown> | null;
     if (!x || typeof x.comment !== "string") return [];
-    return [{ comment: x.comment, reply: typeof x.reply === "string" ? x.reply.trim().slice(0, 600) : "", edits: cleanEdits(x.edits) }];
+    return [{ comment: x.comment, reply: typeof x.reply === "string" ? x.reply.trim().slice(0, 600) : "", edits: cleanReviseEdits(x.edits) }];
   });
+}
+
+/** Active property groups of an ItemEdit, used to detect whether two edits on the same clip conflict or can be merged. */
+function editGroups(e: ItemEdit): Set<string> {
+  const g = new Set<string>();
+  if (e.remove) g.add("whole");
+  if (e.take) g.add("whole");
+  if (e.off) g.add("whole");
+  if (e.add) g.add("whole");
+  if (e.copyOf) g.add("whole");
+  if (e.reorder !== undefined) g.add("reorder");
+  if (e.zoom !== undefined || e.pan !== undefined || e.tilt !== undefined || e.rot !== undefined) g.add("framing");
+  if (e.opacity !== undefined) g.add("opacity");
+  if (e.crop !== undefined) g.add("crop");
+  if (e.grade !== undefined) g.add("grade");
+  if (e.head) g.add("head");
+  if (e.tail) g.add("tail");
+  if (e.move) g.add("move");
+  if (e.slip) g.add("slip");
+  if (e.track !== undefined) g.add("track");
+  if (e.gain !== undefined) g.add("gain");
+  if (e.fade_in !== undefined) g.add("fade_in");
+  if (e.fade_out !== undefined) g.add("fade_out");
+  if (e.trans !== undefined) g.add("trans");
+  if (e.speed !== undefined) g.add("speed");
+  if (e.split?.length) g.add("split");
+  return g;
+}
+
+/**
+ * True when two edits on the same clip key touch conflicting properties (e.g. remove + move, or two zoom edits).
+ * Non-conflicting multi-property edits (e.g. `{ zoom }` + `{ tail }`) return false and can be cleanly merged.
+ */
+export function editsConflict(a: ItemEdit, b: ItemEdit): boolean {
+  const ga = editGroups(a);
+  const gb = editGroups(b);
+  if (ga.has("whole") || gb.has("whole")) return true;
+  for (const k of ga) if (gb.has(k)) return true;
+  return false;
+}
+
+/** Merges two edits on the same clip key, preserving non-conflicting properties from both. */
+export function mergeItemEdits(a: ItemEdit, b: ItemEdit): ItemEdit {
+  const split = [...new Set([...(a.split ?? []), ...(b.split ?? [])])].sort((x, y) => x - y);
+  const copyOf = b.copyOf ?? a.copyOf;
+  return {
+    ...a,
+    ...b,
+    label: a.label || b.label,
+    ...(split.length ? { split } : {}),
+    ...(copyOf ? { copyOf } : {}),
+  };
+}
+
+/** Stacks `incoming` onto `base`, merging non-conflicting properties on matching keys instead of clobbering earlier ones. */
+export function mergeEditLists(base: ItemEdit[], incoming: ItemEdit[]): ItemEdit[] {
+  const out = new Map<string, ItemEdit>();
+  const uniqueAddKey = (track: string, key: string): string => {
+    if (!out.has(key)) return key;
+    let n = 1;
+    while (out.has(`${track}:new${n}`)) n++;
+    return `${track}:new${n}`;
+  };
+  for (const e of [...base, ...incoming]) {
+    if (e.add !== undefined) {
+      const key = uniqueAddKey(e.add.track, e.key);
+      out.set(key, key === e.key ? { ...e } : { ...e, key });
+      continue;
+    }
+    const was = out.get(e.key);
+    out.set(e.key, was ? mergeItemEdits(was, e) : { ...e });
+  }
+  return [...out.values()];
 }
 
 /**
  * The revision, comment by comment (oldest first): each one's own edits and its answer's edits inside its zones, made
- * whole on top of the ones before or refused whole. An AI edit on an item an earlier comment changed is left out (that
- * comment's change stands). `timeline` is null when nothing changed.
+ * whole on top of the ones before or refused whole. Non-conflicting multi-property edits on the same clip (e.g. zoom +
+ * tail trim) merge cleanly; conflicting edits on a clip an earlier comment changed are left out. `timeline` is null when
+ * nothing changed.
  */
 export function planRevision(tl: Timeline, view: TimelineView, comments: ReviseComment[], answers: Answer[]): { timeline: Timeline | null; edits: ItemEdit[]; replies: Reply[] } {
   let kept: ItemEdit[] = [];
@@ -148,11 +423,16 @@ export function planRevision(tl: Timeline, view: TimelineView, comments: ReviseC
   for (const c of comments) {
     const a = answers.find((x) => x.comment === c.id);
     const zs = zonesOf(c, view.fps);
-    const taken = new Set(kept.map((e) => e.key));
-    const asked = (a?.edits ?? []).filter((e) => !c.edits.some((h) => h.key === e.key));
+    const keptByKey = new Map(kept.map((e) => [e.key, e]));
+    const ownByKey = new Map(c.edits.map((e) => [e.key, e]));
+    // Only skip AI edits that conflict with the comment's own hand edits; allow complementary properties to merge
+    const asked = (a?.edits ?? []).filter((e) => {
+      const h = ownByKey.get(e.key);
+      return !h || !editsConflict(h, e);
+    });
     // each edit's clip as the cuts leave it (a split's first piece keeps the key and only its own frames), so a split
     // can't carry a removal out of the zone; a split-only edit passes when any piece it creates overlaps the zone
-    const pieces = new Map(splitView(view, stackEdits([kept, c.edits, asked])).tracks.flatMap((t) => t.items).map((i) => [i.key, i]));
+    const pieces = new Map(splitView(view, mergeEditLists(mergeEditLists(kept, c.edits), asked)).tracks.flatMap((t) => t.items).map((i) => [i.key, i]));
     const touches = (it: { rec: number; len: number } | undefined, zs: [number, number][]) =>
       !!it && zs.some(([x, y]) => it.rec < y && x < it.rec + it.len);
     const splitOnly = (e: ItemEdit) =>
@@ -169,9 +449,13 @@ export function planRevision(tl: Timeline, view: TimelineView, comments: ReviseC
         return asked.some((o) => o.key === k) && touches(pieces.get(k), zs);
       });
     };
+    const clashesEarlier = (e: ItemEdit) => {
+      const prev = keptByKey.get(e.key);
+      return !!prev && editsConflict(prev, e);
+    };
     const out = asked.filter((e) => !inside(e, zs));
-    const clash = asked.filter((e) => inside(e, zs) && taken.has(e.key));
-    const mine = [...c.edits, ...asked.filter((e) => inside(e, zs) && !taken.has(e.key))];
+    const clash = asked.filter((e) => inside(e, zs) && clashesEarlier(e));
+    const mine = mergeEditLists(c.edits, asked.filter((e) => inside(e, zs) && !clashesEarlier(e)));
     const left = [
       out.length ? ` Left alone, as the comment isn't about ${out.length === 1 ? "it" : "them"}: ${out.map((e) => e.label).join(", ")}.` : "",
       clash.length ? ` Kept as an earlier comment changed ${clash.length === 1 ? "it" : "them"}: ${clash.map((e) => e.label).join(", ")}.` : "",
@@ -180,7 +464,7 @@ export function planRevision(tl: Timeline, view: TimelineView, comments: ReviseC
       replies.push({ id: c.id, reply: `${a?.reply || "Nothing on the timeline was changed for this."}${left}`.trim(), resolve: false });
       continue;
     }
-    const next = stackEdits([kept, mine]);
+    const next = mergeEditLists(kept, mine);
     try {
       timeline = applyEdits(tl, next);
       kept = next;
@@ -203,6 +487,8 @@ export interface AppliedCommentEdits {
   appliedCount: number;
   appliedComments: string[];
   unapplied: Array<{ comment: string; error: string }>;
+  /** Frame & timestamp remapping from pre-edit `tl` to post-edit `timeline` for shifting pending text comments. */
+  remap: TimelineRemap;
 }
 
 /**
@@ -218,7 +504,7 @@ export function applyCommentEdits(tl: Timeline, comments: ReviseComment[]): Appl
   const unapplied: Array<{ comment: string; error: string }> = [];
   for (const c of comments) {
     if (!c.edits.length) continue;
-    const next = stackEdits([kept, c.edits]);
+    const next = mergeEditLists(kept, c.edits);
     try {
       timeline = applyEdits(tl, next);
       kept = next;
@@ -229,7 +515,8 @@ export function applyCommentEdits(tl: Timeline, comments: ReviseComment[]): Appl
       unapplied.push({ comment: c.id, error: e.message });
     }
   }
-  return { timeline: timeline ?? tl, changed: timeline !== null, edits: kept, appliedCount, appliedComments, unapplied };
+  const remap = timeline ? computeTimelineRemap(tl, kept) : IDENTITY_REMAP(tl.fps);
+  return { timeline: timeline ?? tl, changed: timeline !== null, edits: kept, appliedCount, appliedComments, unapplied, remap };
 }
 
 export interface ReviseAttachments {
@@ -239,16 +526,21 @@ export interface ReviseAttachments {
 
 /**
  * Extracts reviewer drawings (rendered onto their frame) and reference attachments as JPEG AssistantImages compatible
- * with `startEditTurn` (`opts.images`) and `reviseStep`.
+ * with `startEditTurn` (`opts.images`) and `reviseStep`. Allocates fairly: all comments' drawings are included first
+ * before reference attachments, and references are round-robin capped to `maxRefsPerComment` (default 2) per comment so
+ * one comment cannot starve later drawings or references.
  */
 export async function reviseImages(
   at: { assetId: string; n: number },
   comments: ReviewComment[],
   actor = "",
   maxImages = 12,
+  maxRefsPerComment = MAX_REFS_PER_COMMENT,
 ): Promise<ReviseAttachments> {
   const images: AssistantImage[] = [];
   const shown: string[] = [];
+
+  // Pass 1: reviewer frame drawings across all comments first (highest signal, never starved by refs)
   for (const x of comments) {
     if (images.length >= maxImages) break;
     if (x.drawing?.length && x.t !== undefined) {
@@ -256,15 +548,29 @@ export async function reviseImages(
       if (jpeg) {
         images.push({ name: `comment-${x.id}-drawing.jpg`, type: "image/jpeg", data: jpeg.toString("base64") });
         shown.push(`Picture ${images.length}: what comment ${x.id} drew on its frame.`);
-        if (images.length >= maxImages) break;
       }
     }
-    for (const r of await refLooks(at.assetId, at.n, x.refs)) {
-      if (images.length >= maxImages) break;
-      images.push({ name: `comment-${x.id}-${r.name || "ref"}.jpg`, type: "image/jpeg", data: r.image });
-      shown.push(`Picture ${images.length}: a reference comment ${x.id} attached, ${JSON.stringify(r.name)}${r.kind === "video" ? " (a video: frames across it)" : ""}.`);
+  }
+
+  // Pass 2: reference attachments, capped at maxRefsPerComment per comment and allocated round-robin across comments
+  if (images.length < maxImages && maxRefsPerComment > 0) {
+    const perCommentRefs = await Promise.all(
+      comments.map(async (x) => ({
+        id: x.id,
+        looks: x.refs?.length ? (await refLooks(at.assetId, at.n, x.refs)).slice(0, maxRefsPerComment) : [],
+      })),
+    );
+    for (let slot = 0; slot < maxRefsPerComment && images.length < maxImages; slot++) {
+      for (const entry of perCommentRefs) {
+        if (images.length >= maxImages) break;
+        const r = entry.looks[slot];
+        if (!r) continue;
+        images.push({ name: `comment-${entry.id}-${r.name || "ref"}.jpg`, type: "image/jpeg", data: r.image });
+        shown.push(`Picture ${images.length}: a reference comment ${entry.id} attached, ${JSON.stringify(r.name)}${r.kind === "video" ? " (a video: frames across it)" : ""}.`);
+      }
     }
   }
+
   return { images, shown };
 }
 
@@ -284,13 +590,18 @@ export function reviseComment(x: ReviewComment, all: ReviewComment[]): ReviseCom
   };
 }
 
-/** The newest Review version of a draft whose cut is the one filed, and its open comments; a line for the person when there is none. */
-export async function openComments(id: string, variant: string, draft: Timeline): Promise<{ at: { assetId: string; n: number }; tl: Timeline; open: ReviewComment[]; all: ReviewComment[] } | string> {
+/**
+ * The newest Review version of a draft whose cut matches the filed timeline (canonical key-sorted hash so retries never
+ * deadlock on key ordering or half-applied hand edits), and its open comments; a line for the person when there is none.
+ */
+export async function openComments(
+  id: string,
+  variant: string,
+  draft: Timeline,
+): Promise<{ at: { assetId: string; n: number }; tl: Timeline; open: ReviewComment[]; all: ReviewComment[]; handAlreadyApplied?: boolean } | string> {
   const at = readStep(id, "review")?.[variant];
   const filed = at && readFiled(id, at.assetId, at.n);
   if (!at || !filed || filed.variant !== variant) return "File this version in Review first";
-  // changed since (by hand, a render that failed): its comments are about another cut, and revising would drop the change
-  if (JSON.stringify(filed.timeline) !== JSON.stringify(draft)) return "This version changed since it was filed in Review: file it in Review again first";
   const all = await readComments(at.assetId);
   const hasReply = new Set(all.filter((r) => r.parentId && r.text.trim()).map((r) => r.parentId!));
   const open = all.filter(
@@ -304,8 +615,22 @@ export async function openComments(id: string, variant: string, draft: Timeline)
         hasReply.has(x.id) ||
         cleanEdits((x.plugins?.[TIMELINE_EDITS] as { edits?: unknown } | undefined)?.edits).length),
   );
+  // Compare with canonical key-sorted hash; if different, also check whether draft holds the exact hand edits from a
+  // previously interrupted /revise attempt so retries never deadlock
+  const filedHash = canonicalReviseHash(filed.timeline);
+  const draftHash = canonicalReviseHash(draft);
+  let handAlreadyApplied = false;
+  if (filedHash !== draftHash) {
+    const openSorted = [...open].sort((a, b) => a.createdAt - b.createdAt).map((x) => reviseComment(x, all));
+    const hand = openSorted.length ? applyCommentEdits(filed.timeline, openSorted) : null;
+    if (hand?.changed && canonicalReviseHash(hand.timeline) === draftHash) {
+      handAlreadyApplied = true;
+    } else {
+      return "This version changed since it was filed in Review: file it in Review again first";
+    }
+  }
   if (!open.length) return `There are no open comments on version ${at.n} in Review`;
-  return { at, tl: filed.timeline, open, all };
+  return { at, tl: filed.timeline, open, all, ...(handAlreadyApplied ? { handAlreadyApplied: true } : {}) };
 }
 
 /** The revise step (one version): the AI reads the comments, the cut is made, each comment is answered (planRevision). */

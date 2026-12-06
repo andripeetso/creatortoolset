@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Timeline } from "../../contracts/editor";
 import { BROLL_NOTE, placeBroll } from "./broll";
-import { baseline, onScreen, parseGaze, stretches, subtract, type GazeSample } from "./lookaway";
+import { away, baseline, facePresenceRatio, gazeWanted, MIN_FACE_PRESENCE, onScreen, parseGaze, stretches, subtract, type GazeSample } from "./lookaway";
 import { emptyTracks } from "./timeline";
 
 const ahead: GazeSample = [2, -3, 0.5];
@@ -49,6 +49,35 @@ describe("look-aways", () => {
     expect(parseGaze({ fps: 0, step: 6, samples: [] })).toBeNull();
     expect(parseGaze({ fps: 25, step: 1.5, samples: [] })).toBeNull();
     expect(parseGaze(null)).toBeNull();
+  });
+
+  it("never flags POV, walking, or screen-demo footage with low face presence (< 0.6) as look-away", () => {
+    // 4 face samples + 16 null (POV / hands / scenery): 20% face presence (< 0.6)
+    const povSamples: (GazeSample | null)[] = [...Array(4).fill(ahead), ...Array(16).fill(null)];
+    expect(facePresenceRatio(povSamples)).toBeLessThan(MIN_FACE_PRESENCE);
+    expect(stretches({ fps: 25, step: 6, samples: povSamples })).toEqual([]);
+
+    // Even 55% face presence (11 face, 9 null) is below MIN_FACE_PRESENCE and returns []
+    const borderline: (GazeSample | null)[] = [...Array(11).fill(ahead), ...Array(9).fill(null)];
+    expect(facePresenceRatio(borderline)).toBeCloseTo(0.55, 2);
+    expect(stretches({ fps: 25, step: 6, samples: borderline })).toEqual([]);
+
+    // away() explicitly supports treatMissingAsAway: false for non-talking-head shots
+    expect(away(null, ahead, { treatMissingAsAway: false })).toBe(false);
+    expect(away(null, ahead)).toBe(true);
+  });
+
+  it("disables look-away detection completely when policy.lookawayCover is false (e.g. off-axis interview / podcast)", () => {
+    const down: GazeSample = [2, -24, 0.5];
+    const samples = Array(12).fill(down);
+    expect(stretches({ fps: 25, step: 6, samples })).toEqual([[0, 67]]);
+    expect(stretches({ fps: 25, step: 6, samples }, { lookawayCover: false })).toEqual([]);
+
+    const tracks = emptyTracks();
+    tracks.V1.items = [{ src: "a", in: 0, len: 100, rec: 0 }];
+    const tl: Timeline = { name: "interview", fps: 25, width: 1920, height: 1080, sources: { a: { versionId: "a", name: "Interview", fps: 25, tc: 0, dur: 500, w: 1920, h: 1080 } }, tracks, markers: [] };
+    expect(onScreen(tl, { a: [[10, 60]] }, { lookawayCover: false })).toEqual([]);
+    expect(gazeWanted(tl, { lookawayCover: false })).toEqual([]);
   });
 });
 

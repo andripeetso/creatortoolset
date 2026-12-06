@@ -77,4 +77,29 @@ describe("mergeOverlappingWindows", () => {
     expect(text).toContain("Pi dob onilrsu, bob zfaz sa'lo in loda,");
     expect(text).toContain("bocatvi in. Coh bob dob blo fojnm szumc,");
   });
+
+  it("partitions by word midpoint (start+end)/2 and rescues a straddling word whose midpoint drifted to opposite sides of the cut", () => {
+    // Seam cut between window 0 (0..45) and window 1 (43..88) is 44.0 s.
+    // "bridge" spans 43.85..44.25 in window 0 (mid 44.05 >= 44.0 -> skipped by win 0)
+    // and abs 43.75..44.15 in window 1 (mid 43.95 < 44.0 -> skipped by win 1).
+    // Naive midpoint partitioning drops "bridge"; seam rescue preserves it once.
+    const merged = mergeOverlappingWindows([
+      {
+        offsetS: 0,
+        words: [
+          { text: "before", start: 43.3, end: 43.7 },
+          { text: "bridge", start: 43.85, end: 44.25 },
+        ],
+      },
+      {
+        offsetS: 43,
+        words: [
+          { text: "before", start: 0.3, end: 0.7 },
+          { text: "bridge", start: 0.75, end: 1.15 },
+          { text: "after", start: 1.35, end: 1.75 },
+        ],
+      },
+    ]);
+    expect(merged.map((w) => w.text)).toEqual(["before", "bridge", "after"]);
+  });
 });

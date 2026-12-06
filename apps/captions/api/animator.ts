@@ -1,5 +1,5 @@
 import { existsSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { Hono } from "hono";
@@ -9,7 +9,9 @@ import {
   ANIMATOR_NOTE_MAX,
   ANIMATOR_TEXT_MAX,
   type AnimationDetailView,
+  type AnimationEngine,
   type AnimationItem,
+  type AnimationLinkedEdit,
   type AnimationListView,
   type AnimationMode,
   type AnimationStatus,
@@ -19,13 +21,18 @@ import { CARDS_DRAW_KIND } from "../contracts/devices";
 import {
   ANIMATOR_USER,
   animatorClipPath,
+  animatorEcScriptPath,
+  animatorEngineOf,
   animatorExtOf,
   animatorItemDir,
   animatorOwnerDir,
+  animatorPreviewSheetPath,
+  animatorProjectPath,
   animatorScriptPath,
   animatorStillPath,
   animatorVersionId,
   clampAnimatorSeconds,
+  readAnimatorEcScript,
   readAnimatorMeta,
   readAnimatorScript,
   removeAnimatorFolder,
@@ -33,6 +40,22 @@ import {
   type AnimatorMeta,
 } from "./animator-store";
 import type { AuthVars } from "./auth";
+import { videoFrame } from "./designs";
+import {
+  ecBuild,
+  ecInspect,
+  ecOpenAndWatch,
+  ecPatch,
+  ecPreview,
+  ecRender,
+  effectcraftStatus,
+  isWatchingProject,
+  starterExtendScript,
+  stopWatchingProject,
+  type EcPatchCommand,
+  type EcPatchEdit,
+  type EcProjectInfo,
+} from "./effectcraft";
 import { addPicture, animationApp, findAnimation } from "./editor/animation-styles";
 import { fixPrompt, makePrompt, parseScript } from "./editor/cards/prompts";
 import { SCRIPT_MAX, STILLS, type PlannedCard } from "./editor/cards/state";
@@ -42,20 +65,28 @@ import { wakeEditorPolls } from "./lib/mac-claude";
 import { FILE_HEADERS, sendFile } from "./lib/send-file";
 import { announce } from "./lib/sync";
 import { resolveProjectId } from "./lib/workshop/workspace";
-import { inCurrentWorkspace } from "./lib/workspace-scope";
+import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
+import { workspacePermissionsOf } from "./lib/workspaces";
 import { libraryDb } from "./library/db";
 import { enqueueJob } from "./library/jobs";
+import { mayChange } from "./users";
 
 /**
- * Standalone Animator HTTP routes (`/api/animator`): CRUD, AI script generation or custom JS validation,
- * Mac `cards-draw` queueing, Range-aware clip playback/download, stills, and Animation styles (`/api/animator/styles`).
+ * Standalone Animator HTTP routes (`/api/animator`):
+ * - EffectCraft layered motion graphics (`.ecproj`, ExtendScript build/patch, fast GPU preview over footage,
+ *   VP9+RGBA WebM / H.264 MP4 GPU render, and Dynamic Link desktop GUI watcher).
+ * - Backward-compatible legacy `kitFrame` card rendering via Mac `cards-draw`.
+ * - Shared Animation styles (`/api/animator/styles`).
  */
 
 const MIN_SIDE = 320;
 const MAX_SIDE = 3840;
+const EC_SCRIPT_MAX = 120_000;
 
 /** In-flight AI script generations, keyed by `<owner>:<id>` so Delete / Stop / re-draw aborts the previous call. */
 const writing = new Map<string, AbortController>();
+/** Active EffectCraft local GPU renders or Dynamic Link syncs, keyed by `<owner>:<id>`. */
+const renderingEc = new Set<string>();
 const keyOf = (owner: string, id: string) => `${owner}:${id}`;
 
 /** Count of AI script calls currently in flight (for `/api/health` deploy-wait checks). */
@@ -73,13 +104,56 @@ function hasFinalClip(meta: AnimatorMeta): boolean {
   return existsSync(animatorClipPath(meta.owner, meta.id, meta.clipMode ?? meta.mode));
 }
 
+function syncMetaFromEcInfo(meta: AnimatorMeta, info: EcProjectInfo): void {
+  meta.engine = "effectcraft";
+  meta.compName = info.compName;
+  meta.width = clampEven(info.width, MIN_SIDE, MAX_SIDE);
+  meta.height = clampEven(info.height, MIN_SIDE, MAX_SIDE);
+  meta.fps = info.fps >= 50 ? 60 : 30;
+  meta.seconds = clampAnimatorSeconds(info.duration);
+  meta.layers = info.layers;
+}
+
+function parseLinkedEdit(raw: unknown): AnimationLinkedEdit | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.editId !== "string" || !o.editId.trim() || typeof o.draft !== "string" || !o.draft.trim()) return undefined;
+  return {
+    editId: o.editId.trim().slice(0, 120),
+    draft: o.draft.trim().slice(0, 120),
+    ...(typeof o.at === "number" && Number.isFinite(o.at) && o.at >= 0 ? { at: o.at } : {}),
+    ...(typeof o.track === "string" && o.track.trim() ? { track: o.track.trim().slice(0, 16) } : {}),
+  };
+}
+
 function toSummary(meta: AnimatorMeta): AnimationSummary {
+  const key = keyOf(meta.owner, meta.id);
+  const engine = animatorEngineOf(meta);
   let status: AnimationStatus = meta.status;
   let error = meta.error;
-  if (writing.has(keyOf(meta.owner, meta.id))) {
+  if (renderingEc.has(key)) {
+    status = "drawing";
+    error = undefined;
+  } else if (writing.has(key)) {
     status = "writing";
     error = undefined;
+  } else if (engine === "kit") {
+    const job = liveJob(meta.owner, meta.id);
+    if (job?.state === "queued") {
+      status = "queued";
+      error = undefined;
+    } else if (job?.state === "running") {
+      status = "drawing";
+      error = undefined;
+    } else if (job?.state === "failed" && (status === "queued" || status === "drawing")) {
+      status = "failed";
+      error = job.error ?? "The draw failed";
+    } else if (status === "writing") {
+      status = "failed";
+      error = "Interrupted by a server restart. Try again.";
+    }
   } else {
+    // Also check legacy kit job if an animation was created without an explicit engine and drawn via Mac cards-draw
     const job = liveJob(meta.owner, meta.id);
     if (job?.state === "queued") {
       status = "queued";
@@ -96,8 +170,11 @@ function toSummary(meta: AnimatorMeta): AnimationSummary {
     }
   }
   const hasClip = hasFinalClip(meta);
+  const hasProject = existsSync(animatorProjectPath(meta.owner, meta.id));
+  const hasPreview = existsSync(animatorPreviewSheetPath(meta.owner, meta.id));
   return {
     id: meta.id,
+    engine,
     name: meta.name,
     text: meta.text,
     mode: meta.mode,
@@ -109,8 +186,14 @@ function toSummary(meta: AnimatorMeta): AnimationSummary {
     seconds: meta.seconds,
     status,
     ...(error ? { error } : {}),
+    hasProject,
     hasClip,
     hasStill: existsSync(animatorStillPath(meta.owner, meta.id, "middle")),
+    hasPreview,
+    ...(meta.layers ? { layerCount: meta.layers.length } : {}),
+    ...(meta.compName ? { compName: meta.compName } : {}),
+    ...(meta.linkedEdit ? { linkedEdit: meta.linkedEdit } : {}),
+    ...(isWatchingProject(key) ? { watching: true } : {}),
     rev: meta.rev,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
@@ -119,13 +202,35 @@ function toSummary(meta: AnimatorMeta): AnimationSummary {
 }
 
 function toItem(meta: AnimatorMeta): AnimationItem {
+  const engine = animatorEngineOf(meta);
   return {
     ...toSummary(meta),
     note: meta.note,
-    script: readAnimatorScript(meta.owner, meta.id),
+    script: engine === "effectcraft" ? readAnimatorEcScript(meta.owner, meta.id) : readAnimatorScript(meta.owner, meta.id),
     customScript: meta.customScript,
+    ...(meta.layers ? { layers: meta.layers } : {}),
     ...(meta.projectId ? { projectId: meta.projectId } : {}),
   };
+}
+
+function detailView(owner: string, meta: AnimatorMeta): AnimationDetailView {
+  return {
+    item: toItem(meta),
+    mac: macStatus(owner, false),
+    macAlpha: macStatus(owner, true),
+    effectcraft: effectcraftStatus(),
+  };
+}
+
+async function resolveBackdropFile(owner: string, itemDir: string, backdropVersion?: unknown, backdropTime?: unknown): Promise<string | undefined> {
+  if (typeof backdropVersion !== "string" || !backdropVersion.trim()) return undefined;
+  const t = typeof backdropTime === "number" && Number.isFinite(backdropTime) && backdropTime >= 0 ? backdropTime : 0;
+  const { frame } = await videoFrame(owner, backdropVersion.trim(), t);
+  const previewDir = path.join(itemDir, "preview");
+  await mkdir(previewDir, { recursive: true });
+  const backdropPath = path.join(previewDir, "backdrop.jpg");
+  await writeFile(backdropPath, frame);
+  return backdropPath;
 }
 
 function macProblem(owner: string, mode: AnimationMode): string | null {
@@ -166,13 +271,34 @@ export async function dropAnimation(owner: string, id: string): Promise<void> {
   const key = keyOf(owner, id);
   writing.get(key)?.abort();
   writing.delete(key);
+  renderingEc.delete(key);
+  stopWatchingProject(key);
   await removeAnimatorFolder(owner, id);
 }
 
 export const animatorApp = new Hono<{ Variables: AuthVars }>();
 
 // Shared Animation styles store, gated under /api/animator so Animator works even if Editor is turned off
-animatorApp.route("/styles", animationApp);
+const animatorStylesApp = new Hono<{ Variables: AuthVars }>();
+animatorStylesApp.use("*", async (c, next) => {
+  const user = c.get("user");
+  const ws = await currentWorkspaceId(user);
+  const wsPerms = ws ? workspacePermissionsOf(user.username, ws) : undefined;
+  if (c.req.method !== "GET" && c.req.method !== "HEAD" && !mayChange(user, "animator", wsPerms)) {
+    return c.json({ error: "Viewers and reviewers cannot edit styles in this workspace", code: "forbidden" }, 403);
+  }
+  // animationApp checks tool="editor"; under /api/animator the animator gate above applies instead.
+  if (user.off.includes("editor") || user.read?.includes("editor")) {
+    c.set("user", {
+      ...user,
+      off: user.off.filter((t) => t !== "editor"),
+      ...(user.read ? { read: user.read.filter((t) => t !== "editor") } : {}),
+    });
+  }
+  return next();
+});
+animatorStylesApp.route("/", animationApp);
+animatorApp.route("/styles", animatorStylesApp);
 
 animatorApp.get("/", async (c) => {
   const user = c.get("user");
@@ -191,6 +317,7 @@ animatorApp.get("/", async (c) => {
     items,
     mac: macStatus(owner, false),
     macAlpha: macStatus(owner, true),
+    effectcraft: effectcraftStatus(),
   };
   return c.json(view);
 });
@@ -202,7 +329,16 @@ animatorApp.post("/", async (c) => {
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const now = Date.now();
   const id = randomUUID();
-  const mode: AnimationMode = b.mode === "overlay" ? "overlay" : "cutaway";
+  const rawScript = typeof b.script === "string" ? b.script : undefined;
+  const engine: AnimationEngine =
+    b.engine === "kit"
+      ? "kit"
+      : b.engine === "effectcraft"
+        ? "effectcraft"
+        : rawScript && rawScript.includes("kitFrame")
+          ? "kit"
+          : "effectcraft";
+  const mode: AnimationMode = b.mode === "overlay" ? "overlay" : b.mode === "cutaway" ? "cutaway" : engine === "effectcraft" ? "overlay" : "cutaway";
   const width = typeof b.width === "number" && Number.isFinite(b.width) ? clampEven(b.width, MIN_SIDE, MAX_SIDE) : 1080;
   const height = typeof b.height === "number" && Number.isFinite(b.height) ? clampEven(b.height, MIN_SIDE, MAX_SIDE) : 1920;
   const fps = b.fps === 60 ? 60 : 30;
@@ -211,15 +347,18 @@ animatorApp.post("/", async (c) => {
   const text = (typeof b.text === "string" ? b.text.trim() : "").slice(0, ANIMATOR_TEXT_MAX);
   const note = (typeof b.note === "string" ? b.note.trim() : "").slice(0, ANIMATOR_NOTE_MAX);
   const styleId = typeof b.styleId === "string" && findAnimation(owner, b.styleId) ? b.styleId : undefined;
+  const linkedEdit = parseLinkedEdit(b.linkedEdit);
   const projectId = await resolveProjectId(user, typeof b.projectId === "string" ? b.projectId : undefined);
   const meta: AnimatorMeta = {
     id,
     owner,
+    engine,
     ...(projectId ? { projectId } : {}),
     name,
     text,
     note,
     ...(styleId ? { styleId } : {}),
+    ...(linkedEdit ? { linkedEdit } : {}),
     width,
     height,
     fps,
@@ -232,33 +371,50 @@ animatorApp.post("/", async (c) => {
     updatedAt: now,
   };
   writeAnimatorMetaSync(meta);
-  if (typeof b.script === "string" && b.script.length <= SCRIPT_MAX) {
-    await writeFile(animatorScriptPath(owner, id), b.script);
+  if (rawScript !== undefined) {
+    const maxLen = engine === "effectcraft" ? EC_SCRIPT_MAX : SCRIPT_MAX;
+    if (rawScript.length <= maxLen) {
+      await writeFile(engine === "effectcraft" ? animatorEcScriptPath(owner, id) : animatorScriptPath(owner, id), rawScript);
+    }
   }
-  const view: AnimationDetailView = {
-    item: toItem(meta),
-    mac: macStatus(owner, false),
-    macAlpha: macStatus(owner, true),
-  };
-  return c.json(view, 201);
+  if (engine === "effectcraft" && b.build === true && effectcraftStatus().cli) {
+    try {
+      const itemDir = animatorItemDir(owner, id);
+      const projPath = animatorProjectPath(owner, id);
+      const scriptPath = animatorEcScriptPath(owner, id);
+      const jsx = rawScript?.trim() || starterExtendScript({ name, text, width, height, fps, seconds });
+      const built = await ecBuild(itemDir, projPath, scriptPath, jsx);
+      syncMetaFromEcInfo(meta, built.info);
+      await ecPreview(itemDir, projPath, {
+        maxSide: 640,
+        transparent: mode === "overlay",
+        sheetPath: animatorPreviewSheetPath(owner, id),
+        updateStills: true,
+      });
+      meta.rev += 1;
+      meta.updatedAt = Date.now();
+      writeAnimatorMetaSync(meta);
+    } catch (e) {
+      meta.error = e instanceof Error ? e.message.slice(0, 400) : String(e);
+      meta.updatedAt = Date.now();
+      writeAnimatorMetaSync(meta);
+    }
+  }
+  return c.json(detailView(owner, meta), 201);
 });
 
 animatorApp.get("/:id", (c) => {
   const owner = c.get("user").username;
   const meta = readAnimatorMeta(owner, c.req.param("id"));
   if (!meta) return c.json({ error: "Not found" }, 404);
-  const view: AnimationDetailView = {
-    item: toItem(meta),
-    mac: macStatus(owner, false),
-    macAlpha: macStatus(owner, true),
-  };
-  return c.json(view);
+  return c.json(detailView(owner, meta));
 });
 
 animatorApp.patch("/:id", async (c) => {
   const owner = c.get("user").username;
   const id = c.req.param("id");
-  if (!readAnimatorMeta(owner, id)) return c.json({ error: "Not found" }, 404);
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) return c.json({ error: "Not found" }, 404);
   const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!b) return c.json({ error: "Expected JSON body" }, 400);
 
@@ -270,10 +426,12 @@ animatorApp.patch("/:id", async (c) => {
   if (typeof b.styleId === "string" && b.styleId && !findAnimation(owner, b.styleId)) {
     return c.json({ error: "Animation style not found" }, 400);
   }
+  const engine = animatorEngineOf(initial);
   if (typeof b.script === "string") {
-    if (b.script.length > SCRIPT_MAX) return c.json({ error: `Script is over ${SCRIPT_MAX.toLocaleString("en-US")} characters` }, 400);
+    const maxLen = engine === "effectcraft" ? EC_SCRIPT_MAX : SCRIPT_MAX;
+    if (b.script.length > maxLen) return c.json({ error: `Script is over ${maxLen.toLocaleString("en-US")} characters` }, 400);
     await mkdir(animatorItemDir(owner, id), { recursive: true });
-    await writeFile(animatorScriptPath(owner, id), b.script);
+    await writeFile(engine === "effectcraft" ? animatorEcScriptPath(owner, id) : animatorScriptPath(owner, id), b.script);
   }
 
   // Re-read after awaits so we never overwrite a Mac draw completion, rev bump, or concurrent update.
@@ -287,6 +445,12 @@ animatorApp.patch("/:id", async (c) => {
   } else if (typeof b.styleId === "string") {
     meta.styleId = b.styleId;
   }
+  if (b.linkedEdit === null) {
+    delete meta.linkedEdit;
+  } else if (b.linkedEdit !== undefined) {
+    const parsedLink = parseLinkedEdit(b.linkedEdit);
+    if (parsedLink) meta.linkedEdit = parsedLink;
+  }
   if (typeof b.width === "number" && Number.isFinite(b.width)) meta.width = clampEven(b.width, MIN_SIDE, MAX_SIDE);
   if (typeof b.height === "number" && Number.isFinite(b.height)) meta.height = clampEven(b.height, MIN_SIDE, MAX_SIDE);
   if (typeof b.fps === "number" && (ANIMATOR_FPS as readonly number[]).includes(b.fps)) meta.fps = b.fps;
@@ -295,7 +459,7 @@ animatorApp.patch("/:id", async (c) => {
   if (typeof b.customScript === "boolean") meta.customScript = b.customScript;
   meta.updatedAt = Date.now();
   writeAnimatorMetaSync(meta);
-  return c.json({ item: toItem(meta), mac: macStatus(owner, false), macAlpha: macStatus(owner, true) } satisfies AnimationDetailView);
+  return c.json(detailView(owner, meta));
 });
 
 animatorApp.delete("/:id", async (c) => {
@@ -314,6 +478,7 @@ animatorApp.post("/:id/draw", async (c) => {
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const meta = readAnimatorMeta(owner, id);
   if (!meta) return c.json({ error: "Not found" }, 404);
+  meta.engine = "kit";
 
   const useScript = b.mode === "script" || (b.mode !== "ai" && meta.customScript);
   const fix = b.fix === true;
@@ -477,3 +642,408 @@ animatorApp.get("/:id/clip", async (c) => {
   const download = c.req.query("download") === "1" ? `${baseName}.${ext}` : undefined;
   return sendFile(c, file, contentType, download, "no-store");
 });
+
+/* ---- EffectCraft layered project endpoints (.ecproj) ---- */
+
+animatorApp.post("/:id/build", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) return c.json({ error: "Not found" }, 404);
+  if (!effectcraftStatus().cli) {
+    return c.json({ error: "EffectCraft CLI is not installed on this machine." }, 409);
+  }
+  const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const rawScript = typeof b.script === "string" ? b.script : readAnimatorEcScript(owner, id);
+  if (rawScript.length > EC_SCRIPT_MAX) {
+    return c.json({ error: `ExtendScript exceeds ${EC_SCRIPT_MAX.toLocaleString("en-US")} characters.` }, 400);
+  }
+  const jsx = rawScript.trim() || starterExtendScript({
+    name: initial.name,
+    text: initial.text,
+    width: initial.width,
+    height: initial.height,
+    fps: initial.fps,
+    seconds: initial.seconds,
+  });
+
+  const itemDir = animatorItemDir(owner, id);
+  const projPath = animatorProjectPath(owner, id);
+  const scriptPath = animatorEcScriptPath(owner, id);
+  let backdropPath: string | undefined;
+
+  try {
+    const built = await ecBuild(itemDir, projPath, scriptPath, jsx, {
+      modifyExisting: b.modifyExisting === true,
+    });
+    const meta = readAnimatorMeta(owner, id);
+    if (!meta) return c.json({ error: "Not found" }, 404);
+    syncMetaFromEcInfo(meta, built.info);
+    meta.error = undefined;
+    meta.rev += 1;
+    meta.updatedAt = Date.now();
+    writeAnimatorMetaSync(meta);
+
+    let frames: Array<{ time: number; label: string; jpeg: string }> = [];
+    if (b.preview !== false) {
+      backdropPath = await resolveBackdropFile(owner, itemDir, b.backdropVersion, b.backdropTime).catch(() => undefined);
+      const times = Array.isArray(b.times) ? (b.times as unknown[]).filter((n): n is number => typeof n === "number" && Number.isFinite(n)) : undefined;
+      const maxSide = typeof b.maxSide === "number" && Number.isFinite(b.maxSide) ? b.maxSide : 768;
+      const pv = await ecPreview(itemDir, projPath, {
+        times,
+        maxSide,
+        transparent: meta.mode === "overlay",
+        backdropPath,
+        sheetPath: animatorPreviewSheetPath(owner, id),
+        updateStills: true,
+      });
+      frames = pv.frames.map((f) => ({ time: f.time, label: f.label, jpeg: f.jpegBase64 }));
+    }
+    announce(owner, "animator");
+    return c.json({
+      ...detailView(owner, meta),
+      output: built.output,
+      durationMs: built.durationMs,
+      frames,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const meta = readAnimatorMeta(owner, id);
+    if (meta) {
+      meta.error = msg.slice(0, 500);
+      meta.updatedAt = Date.now();
+      writeAnimatorMetaSync(meta);
+    }
+    return c.json({ error: msg }, 400);
+  } finally {
+    if (backdropPath) await rm(backdropPath, { force: true }).catch(() => {});
+  }
+});
+
+animatorApp.get("/:id/inspect", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) return c.json({ error: "Not found" }, 404);
+  if (!effectcraftStatus().cli) {
+    return c.json({ error: "EffectCraft CLI is not installed on this machine." }, 409);
+  }
+  const projPath = animatorProjectPath(owner, id);
+  if (!existsSync(projPath)) {
+    return c.json({ error: "No EffectCraft project built yet for this animation." }, 404);
+  }
+  const layersParam = c.req.query("layers");
+  const layers = layersParam ? layersParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+  const timeRaw = c.req.query("time");
+  const time = timeRaw !== undefined && Number.isFinite(Number(timeRaw)) ? Number(timeRaw) : undefined;
+  try {
+    const inspected = await ecInspect(animatorItemDir(owner, id), projPath, { layers, time });
+    const meta = readAnimatorMeta(owner, id);
+    if (meta) {
+      syncMetaFromEcInfo(meta, inspected.info);
+      writeAnimatorMetaSync(meta);
+    }
+    return c.json({
+      ...(meta ? detailView(owner, meta) : {}),
+      comp: {
+        name: inspected.info.compName,
+        width: inspected.info.width,
+        height: inspected.info.height,
+        fps: inspected.info.fps,
+        duration: inspected.info.duration,
+        layers: inspected.info.layers,
+      },
+      ...(inspected.layerProps ? { layerProps: inspected.layerProps } : {}),
+      diagnostics: inspected.diagnostics,
+    });
+  } catch (e) {
+    return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  }
+});
+
+animatorApp.post("/:id/patch", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) return c.json({ error: "Not found" }, 404);
+  if (!effectcraftStatus().cli) {
+    return c.json({ error: "EffectCraft CLI is not installed on this machine." }, 409);
+  }
+  const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!b) return c.json({ error: "Expected JSON body" }, 400);
+
+  const edits = Array.isArray(b.edits)
+    ? (b.edits as unknown[]).filter((e): e is EcPatchEdit => !!e && typeof e === "object" && typeof (e as EcPatchEdit).layer === "string" && typeof (e as EcPatchEdit).prop === "string")
+    : undefined;
+  const commands = Array.isArray(b.commands)
+    ? (b.commands as unknown[]).filter((cmd): cmd is EcPatchCommand => !!cmd && typeof cmd === "object" && typeof (cmd as EcPatchCommand).command === "string")
+    : undefined;
+  const script = typeof b.script === "string" && b.script.trim() ? b.script : undefined;
+  if (!edits?.length && !commands?.length && !script) {
+    return c.json({ error: "Provide at least one of edits, commands, or script." }, 400);
+  }
+  if (script && script.length > EC_SCRIPT_MAX) {
+    return c.json({ error: `Patch script exceeds ${EC_SCRIPT_MAX.toLocaleString("en-US")} characters.` }, 400);
+  }
+
+  const itemDir = animatorItemDir(owner, id);
+  const projPath = animatorProjectPath(owner, id);
+  let backdropPath: string | undefined;
+
+  try {
+    const patched = await ecPatch(itemDir, projPath, { edits, commands, script });
+    const meta = readAnimatorMeta(owner, id);
+    if (!meta) return c.json({ error: "Not found" }, 404);
+    syncMetaFromEcInfo(meta, patched.info);
+    meta.error = undefined;
+    meta.rev += 1;
+    meta.updatedAt = Date.now();
+    writeAnimatorMetaSync(meta);
+
+    let frames: Array<{ time: number; label: string; jpeg: string }> = [];
+    if (b.preview !== false) {
+      backdropPath = await resolveBackdropFile(owner, itemDir, b.backdropVersion, b.backdropTime).catch(() => undefined);
+      const times = Array.isArray(b.times) ? (b.times as unknown[]).filter((n): n is number => typeof n === "number" && Number.isFinite(n)) : undefined;
+      const maxSide = typeof b.maxSide === "number" && Number.isFinite(b.maxSide) ? b.maxSide : 768;
+      const pv = await ecPreview(itemDir, projPath, {
+        times,
+        maxSide,
+        transparent: meta.mode === "overlay",
+        backdropPath,
+        sheetPath: animatorPreviewSheetPath(owner, id),
+        updateStills: true,
+      });
+      frames = pv.frames.map((f) => ({ time: f.time, label: f.label, jpeg: f.jpegBase64 }));
+    }
+    announce(owner, "animator");
+    return c.json({
+      ...detailView(owner, meta),
+      applied: patched.applied,
+      durationMs: patched.durationMs,
+      frames,
+    });
+  } catch (e) {
+    return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  } finally {
+    if (backdropPath) await rm(backdropPath, { force: true }).catch(() => {});
+  }
+});
+
+animatorApp.post("/:id/preview", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  const meta = readAnimatorMeta(owner, id);
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  if (!effectcraftStatus().cli) {
+    return c.json({ error: "EffectCraft CLI is not installed on this machine." }, 409);
+  }
+  const projPath = animatorProjectPath(owner, id);
+  if (!existsSync(projPath)) {
+    return c.json({ error: "No EffectCraft project built yet for this animation." }, 404);
+  }
+  const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const times = Array.isArray(b.times) ? (b.times as unknown[]).filter((n): n is number => typeof n === "number" && Number.isFinite(n)) : undefined;
+  const maxSide = typeof b.maxSide === "number" && Number.isFinite(b.maxSide) ? b.maxSide : 768;
+  const transparent = typeof b.transparent === "boolean" ? b.transparent : meta.mode === "overlay";
+  const itemDir = animatorItemDir(owner, id);
+  let backdropPath: string | undefined;
+
+  try {
+    if (b.backdropVersion) {
+      backdropPath = await resolveBackdropFile(owner, itemDir, b.backdropVersion, b.backdropTime);
+    }
+    const pv = await ecPreview(itemDir, projPath, {
+      times,
+      maxSide,
+      transparent,
+      backdropPath,
+      sheetPath: animatorPreviewSheetPath(owner, id),
+      updateStills: true,
+    });
+    const fresh = readAnimatorMeta(owner, id);
+    if (fresh) {
+      syncMetaFromEcInfo(fresh, pv.info);
+      fresh.rev += 1;
+      fresh.updatedAt = Date.now();
+      writeAnimatorMetaSync(fresh);
+      announce(owner, "animator");
+    }
+    return c.json({
+      ...(fresh ? detailView(owner, fresh) : detailView(owner, meta)),
+      frames: pv.frames.map((f) => ({ time: f.time, label: f.label, jpeg: f.jpegBase64 })),
+      backdropUsed: !!backdropPath,
+      durationMs: pv.durationMs,
+    });
+  } catch (e) {
+    return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  } finally {
+    if (backdropPath) await rm(backdropPath, { force: true }).catch(() => {});
+  }
+});
+
+async function runEffectCraftRender(owner: string, id: string, modeOverride?: AnimationMode): Promise<{ meta: AnimatorMeta; bytes: number; durationMs: number }> {
+  const key = keyOf(owner, id);
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) throw new Error("Not found");
+  const mode: AnimationMode = modeOverride ?? initial.mode;
+  const itemDir = animatorItemDir(owner, id);
+  const projPath = animatorProjectPath(owner, id);
+  const outClip = animatorClipPath(owner, id, mode, false);
+  const staleClip = animatorClipPath(owner, id, mode === "overlay" ? "cutaway" : "overlay", false);
+
+  renderingEc.add(key);
+  initial.status = "drawing";
+  initial.error = undefined;
+  initial.updatedAt = Date.now();
+  writeAnimatorMetaSync(initial);
+  announce(owner, "animator");
+
+  try {
+    const rendered = await ecRender(itemDir, projPath, outClip, {
+      mode,
+      sheetPath: animatorPreviewSheetPath(owner, id),
+    });
+    rmSync(staleClip, { force: true });
+    const fresh = readAnimatorMeta(owner, id);
+    if (!fresh) throw new Error("Animation was deleted during render.");
+    syncMetaFromEcInfo(fresh, rendered.info);
+    fresh.mode = mode;
+    fresh.clipMode = mode;
+    fresh.status = "done";
+    fresh.error = undefined;
+    fresh.rev += 1;
+    fresh.updatedAt = Date.now();
+    writeAnimatorMetaSync(fresh);
+    return { meta: fresh, bytes: rendered.bytes, durationMs: rendered.durationMs };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const fresh = readAnimatorMeta(owner, id);
+    if (fresh) {
+      fresh.status = "failed";
+      fresh.error = msg.slice(0, 500);
+      fresh.updatedAt = Date.now();
+      writeAnimatorMetaSync(fresh);
+    }
+    throw e;
+  } finally {
+    renderingEc.delete(key);
+    announce(owner, "animator");
+  }
+}
+
+animatorApp.post("/:id/render", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  const meta = readAnimatorMeta(owner, id);
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  if (!effectcraftStatus().cli) {
+    return c.json({ error: "EffectCraft CLI is not installed on this machine." }, 409);
+  }
+  const projPath = animatorProjectPath(owner, id);
+  if (!existsSync(projPath)) {
+    return c.json({ error: "No EffectCraft project built yet for this animation." }, 404);
+  }
+  const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const modeOverride: AnimationMode | undefined = b.mode === "overlay" ? "overlay" : b.mode === "cutaway" ? "cutaway" : undefined;
+  try {
+    const res = await runEffectCraftRender(owner, id, modeOverride);
+    return c.json({
+      ...detailView(owner, res.meta),
+      bytes: res.bytes,
+      durationMs: res.durationMs,
+    });
+  } catch (e) {
+    return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  }
+});
+
+animatorApp.post("/:id/open", async (c) => {
+  const owner = c.get("user").username;
+  const id = c.req.param("id");
+  const initial = readAnimatorMeta(owner, id);
+  if (!initial) return c.json({ error: "Not found" }, 404);
+  const itemDir = animatorItemDir(owner, id);
+  const projPath = animatorProjectPath(owner, id);
+  const scriptPath = animatorEcScriptPath(owner, id);
+
+  // If the user clicks "Open in EffectCraft" on a fresh draft, build starter .ecproj automatically
+  if (!existsSync(projPath)) {
+    if (!effectcraftStatus().cli) {
+      return c.json({ error: "EffectCraft CLI is not installed on this machine." }, 409);
+    }
+    const jsx = readAnimatorEcScript(owner, id).trim() || starterExtendScript({
+      name: initial.name,
+      text: initial.text,
+      width: initial.width,
+      height: initial.height,
+      fps: initial.fps,
+      seconds: initial.seconds,
+    });
+    const built = await ecBuild(itemDir, projPath, scriptPath, jsx);
+    syncMetaFromEcInfo(initial, built.info);
+    initial.rev += 1;
+    initial.updatedAt = Date.now();
+    writeAnimatorMetaSync(initial);
+  }
+
+  const key = keyOf(owner, id);
+  try {
+    const opened = ecOpenAndWatch(key, itemDir, projPath, () => {
+      if (renderingEc.has(key)) return;
+      void (async () => {
+        try {
+          const cur = readAnimatorMeta(owner, id);
+          if (!cur) {
+            stopWatchingProject(key);
+            return;
+          }
+          // Always refresh layer tree + preview sheet immediately on Cmd+S
+          const pv = await ecPreview(itemDir, projPath, {
+            maxSide: 720,
+            transparent: cur.mode === "overlay",
+            sheetPath: animatorPreviewSheetPath(owner, id),
+            updateStills: true,
+          });
+          const fresh = readAnimatorMeta(owner, id);
+          if (!fresh) return;
+          syncMetaFromEcInfo(fresh, pv.info);
+          fresh.rev += 1;
+          fresh.updatedAt = Date.now();
+          writeAnimatorMetaSync(fresh);
+          announce(owner, "animator");
+          // If this animation already had a rendered clip or is linked to an edit, re-render automatically
+          if (hasFinalClip(fresh) || fresh.linkedEdit) {
+            await runEffectCraftRender(owner, id);
+          }
+        } catch {
+          // Keep watcher alive even if user saved an intermediate state
+        }
+      })();
+    });
+    const fresh = readAnimatorMeta(owner, id) ?? initial;
+    announce(owner, "animator");
+    return c.json({ ...detailView(owner, fresh), ...opened });
+  } catch (e) {
+    return c.json({ error: e instanceof Error ? e.message : String(e) }, 409);
+  }
+});
+
+animatorApp.get("/:id/project", async (c) => {
+  const owner = c.get("user").username;
+  const meta = readAnimatorMeta(owner, c.req.param("id"));
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  const file = animatorProjectPath(owner, meta.id);
+  if (!existsSync(file)) return c.json({ error: "Not found" }, 404);
+  const baseName = meta.name.replace(/[\\/\x00-\x1f]+/g, " ").trim().slice(0, 64) || "animation";
+  return sendFile(c, file, "application/json", `${baseName}.ecproj`, "no-store");
+});
+
+animatorApp.get("/:id/preview.jpg", async (c) => {
+  const owner = c.get("user").username;
+  const meta = readAnimatorMeta(owner, c.req.param("id"));
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  const bytes = await readFile(animatorPreviewSheetPath(owner, meta.id)).catch(() => null);
+  if (!bytes) return c.json({ error: "Not found" }, 404);
+  return new Response(bytes, { headers: { ...FILE_HEADERS, "Content-Type": "image/jpeg", "Cache-Control": "no-store" } });
+});
+

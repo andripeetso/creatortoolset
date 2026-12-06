@@ -44,7 +44,7 @@ import {
   plainWords,
 } from "./lib/clip-cleanup";
 import { announceSoon } from "./lib/announce-soon";
-import { capChapters, chapterCountRange, timedTranscript } from "./lib/timed-transcript";
+import { capChapters, chapterCountRange, chunkTimedTranscript } from "./lib/timed-transcript";
 import { canSee, findUser, LOCAL_USER, type SessionUser } from "./users";
 import { okId } from "./lib/ids";
 import {
@@ -520,13 +520,18 @@ export const clipOwner = async (id: string): Promise<string> => (await published
 
 export { loadWords, okId };
 
-function chapterSystem(durationSec: number): string {
+/** Media-type-aware phrasing for prompts: never assumes every note is a screen recording. */
+export function mediaLabel(mime?: string): string {
+  return typeof mime === "string" && mime.toLowerCase().startsWith("audio/") ? "audio recording" : "recording";
+}
+
+function chapterSystem(durationSec: number, mime?: string): string {
   const { min, max } = chapterCountRange(durationSec);
   const span =
     durationSec < 120
       ? `At most ${max} chapters, or none if it is one thought.`
       : `At most ${max} chapters (hard cap). Prefer ${min}–${max} major topic shifts spanning the full recording — do not add extra beats to fill the cap.`;
-  return `Chapter-mark this screen recording. Return JSON only:
+  return `Chapter-mark this ${mediaLabel(mime)}. Return JSON only:
 {"chapters":[{"t":seconds,"title":"short chapter"}]}
 ${span} First chapter near 0:00. t must match a [mm:ss] in the transcript. No markdown.`;
 }
@@ -575,14 +580,41 @@ const WORKSPACE_MAX = 6000;
 /**
  * What a call that writes about a note reads: the workspace the note is in (lib/workshop/context.ts: its own, or the
  * first brand's for one from before workspaces), so the product, the game or the people are named as the workspace
- * names them, then its length and what was said. A note in no workspace reads as it always did.
+ * names them, then its length and what was said. When the full timed transcript exceeds a single prompt window,
+ * runs a map pass over every contiguous chunk (preserving [mm:ss] timestamps) so no middle sections are dropped.
  */
-async function noteMaterial(meta: Meta, words: Word[]): Promise<string> {
+async function noteMaterial(
+  meta: Meta,
+  words: Word[],
+  signal?: AbortSignal,
+  ai?: ReturnType<typeof aiFor>,
+): Promise<string> {
   const workspace = meta.owner ? await workspaceContext(await workspaceOf(meta.owner, meta.projectId), WORKSPACE_MAX) : "";
   const about = workspace
-    ? `The workspace this recording belongs to. Use it to name what is seen and said (the product, the game, its places and features, the people); never add what the transcript doesn't say:\n${workspace}\n\n`
+    ? `The workspace this ${mediaLabel(meta.mime)} belongs to. Use it to name what is discussed (the product, concepts, places, features, people); never add what the transcript doesn't say:\n${workspace}\n\n`
     : "";
-  return `${about}Duration: ${Math.round(meta.duration)}s\nTranscript:\n${timedTranscript(words)}`;
+  const chunks = chunkTimedTranscript(words);
+  if (chunks.length <= 1) {
+    return `${about}Duration: ${Math.round(meta.duration)}s\nTranscript:\n${chunks[0] ?? ""}`;
+  }
+  const provider = ai ?? aiFor(meta.owner, "notes", "Video Notes", aiScope.getStore() ?? meta.ai);
+  const digests: string[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    signal?.throwIfAborted();
+    const part = await completeWithFallback(
+      `Condense part ${i + 1} of ${chunks.length} of this ${mediaLabel(meta.mime)} transcript into dense, factual notes preserving every key point, topic shift, action item, and notable quote with its exact [mm:ss] timestamp. Return plain text only.`,
+      `${about}Part ${i + 1}/${chunks.length}:\n${chunks[i]}`,
+      signal,
+      (t) => {
+        const cleaned = t.trim();
+        if (!cleaned) throw new Error("empty chunk digest");
+        return cleaned;
+      },
+      provider,
+    );
+    digests.push(`--- Part ${i + 1}/${chunks.length} ---\n${part}`);
+  }
+  return `${about}Duration: ${Math.round(meta.duration)}s\nTranscript (condensed across all ${chunks.length} parts, preserving timestamps):\n${digests.join("\n\n")}`;
 }
 
 async function generateBlock(
@@ -603,11 +635,11 @@ async function generateBlock(
   const words = await loadWords(meta.id);
   if (!words.length) throw new Error("Needs a transcript");
   const ai = aiFor(meta.owner, "notes", "Video Notes", aiScope.getStore() ?? meta.ai);
-  const user = await noteMaterial(meta, words);
+  const user = await noteMaterial(meta, words, signal, ai);
 
   if (kind === "summary") {
     const out = await completeWithFallback(
-      `Summarize this screen recording. Return JSON only: {"text":"2-4 sentences covering the whole recording"}. Ground every claim in the transcript. No markdown.`,
+      `Summarize this ${mediaLabel(meta.mime)}. Return JSON only: {"text":"2-4 sentences covering the whole recording"}. Ground every claim in the transcript. No markdown.`,
       user,
       signal,
       (t) => {
@@ -626,7 +658,7 @@ async function generateBlock(
 
   if (kind === "chapters") {
     const chapters = await completeWithFallback(
-      chapterSystem(meta.duration),
+      chapterSystem(meta.duration, meta.mime),
       user,
       signal,
       parseChaptersPayload,
@@ -639,7 +671,7 @@ async function generateBlock(
   const long = meta.duration >= 10 * 60;
   if (kind === "takeaways") {
     const items = await completeWithFallback(
-      `Extract the main takeaways a viewer should remember from the full recording, not just the opening. Return JSON only:
+      `Extract the main takeaways a listener or viewer should remember from the full recording, not just the opening. Return JSON only:
 {"items":[{"text":"one sentence","t":seconds}]}
 ${long ? "6-10" : "3-6"} items spanning the whole talk. Each item is a real point from the transcript, not generic advice. t is optional, seconds from start, only if it maps to a [mm:ss] in the transcript. No markdown.`,
       user,
@@ -652,7 +684,7 @@ ${long ? "6-10" : "3-6"} items spanning the whole talk. Each item is a real poin
 
   if (kind === "actions") {
     const items = await completeWithFallback(
-      `Turn this recording into an action plan for the person it was made for, covering the full recording. Return JSON only:
+      `Turn this ${mediaLabel(meta.mime)} into an action plan for the person it was made for, covering the full recording. Return JSON only:
 {"items":[{"text":"imperative next step","t":seconds}]}
 ${long ? "6-12" : "3-8"} concrete todos (fix X, change Y, add Z). Skip fluff. t optional. No markdown.`,
       user,
@@ -768,13 +800,13 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean): Promise<
       // sense. Timestamps stay put so captions stay in sync.
       if (words.length && anyAiConfigured(user)) {
         try {
-          words = await rewriteTranscriptWords(words, CORRECT_SYSTEM, user.username);
+          words = await rewriteTranscriptWords(words, CORRECT_SYSTEM, user.username, signal);
         } catch (e) {
           if (!(e instanceof AiProviderError)) throw e;
           console.warn(`[clips] transcript correct skipped: ${e.message}`);
         }
       }
-      signal.throwIfAborted(); // the transcription and its correction take no signal
+      signal.throwIfAborted();
       if (words.length) {
         await writeFile(
           transcriptPath(id),
@@ -794,14 +826,15 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean): Promise<
           ? `At most ${chMax} chapters, or none if it is one thought.`
           : `At most ${chMax} chapters (hard cap). Prefer ${chMin}–${chMax} major topic shifts spanning the full recording — do not add extra beats to fill the cap.`;
       try {
+        const ai = aiFor(meta.owner, "notes", "Video Notes");
         const out = await completeWithFallback(
-          `You title, summarize, and chapter-mark a screen recording from its transcript. Return JSON only:
+          `You title, summarize, and chapter-mark a ${mediaLabel(meta.mime)} from its transcript. Return JSON only:
 {"title":"short title, max 8 words","summary":"2-4 sentences covering the whole recording","chapters":[{"t":seconds,"title":"short chapter"}]}
 ${chapterHint} First chapter near 0:00. t matches [mm:ss] in the transcript. No markdown.`,
-          await noteMaterial(meta, words),
+          await noteMaterial(meta, words, signal, ai),
           signal,
           parseSummary,
-          aiFor(meta.owner, "notes", "Video Notes"),
+          ai,
         );
         if (out.title) meta.name = out.title;
         if (out.summary) meta.summary = out.summary;
@@ -1269,15 +1302,17 @@ async function rewriteTranscriptWords(
   words: Word[],
   system: string,
   owner: string,
+  signal?: AbortSignal,
 ): Promise<Word[]> {
   const drop: number[] = [];
   const fixes: { i: number; text: string }[] = [];
   for (let start = 0; start < words.length; start += CLEANUP_CHUNK) {
+    signal?.throwIfAborted();
     const { slice, previous } = cleanupSlice(words, start);
     const payload = await completeWithFallback(
       system,
       cleanupUserPrompt(slice, start, previous),
-      undefined,
+      signal,
       parseCleanupPayload,
       aiFor(owner, "notes", "Transcript cleanup", undefined, { maxEffort: "low" }),
     );
@@ -1288,8 +1323,12 @@ async function rewriteTranscriptWords(
   return applyTranscriptCleanup(words, { drop, fixes });
 }
 
-async function cleanupTranscriptWords(words: Word[], owner: string): Promise<Word[]> {
-  return rewriteTranscriptWords(words, CLEANUP_SYSTEM, owner);
+async function cleanupTranscriptWords(
+  words: Word[],
+  owner: string,
+  signal?: AbortSignal,
+): Promise<Word[]> {
+  return rewriteTranscriptWords(words, CLEANUP_SYSTEM, owner, signal);
 }
 
 clipsApp.post("/:id/cleanup", async (c) => {
@@ -1305,7 +1344,7 @@ clipsApp.post("/:id/cleanup", async (c) => {
   }
   try {
     const cleaned = await aiScope.run(aiScope.getStore() ?? meta.ai, () =>
-      cleanupTranscriptWords(file.words, meta.owner ?? user.username),
+      cleanupTranscriptWords(file.words, meta.owner ?? user.username, c.req.raw.signal),
     );
     const original = file.originalWords ?? file.words;
     const changed =
@@ -1350,6 +1389,27 @@ clipsApp.post("/:id/transcript/restore", async (c) => {
   return c.json({ words: file.originalWords, cleaned: false });
 });
 
+const KNOWN_CLIP_EXT = /\.(mp4|m4v|mov|webm|mkv|avi|m4a|mp3|wav|ogg|opus|flac|aac)$/i;
+
+/** Determine download file extension from original filename or MIME type instead of assuming only mp4/webm. */
+export function extensionForClip(name: string, mime: string): string {
+  const fromName = KNOWN_CLIP_EXT.exec(name.trim());
+  if (fromName) return fromName[1]!.toLowerCase();
+  const m = mime.toLowerCase().split(";")[0]!.trim();
+  if (m === "audio/mp4" || m === "audio/x-m4a" || m === "audio/m4a") return "m4a";
+  if (m === "audio/mpeg" || m === "audio/mp3") return "mp3";
+  if (m === "audio/wav" || m === "audio/x-wav" || m === "audio/wave") return "wav";
+  if (m === "audio/ogg" || m === "application/ogg") return "ogg";
+  if (m === "audio/opus") return "opus";
+  if (m === "audio/flac" || m === "audio/x-flac") return "flac";
+  if (m === "audio/aac") return "aac";
+  if (m === "video/quicktime") return "mov";
+  if (m === "video/x-matroska") return "mkv";
+  if (m === "video/x-msvideo") return "avi";
+  if (m.includes("mp4")) return "mp4";
+  return "webm";
+}
+
 clipsApp.get("/:id/download", async (c) => {
   const id = c.req.param("id");
   const meta = await ownedMeta(id, c.get("user"));
@@ -1357,9 +1417,9 @@ clipsApp.get("/:id/download", async (c) => {
   const p = recordingPath(id);
   if (!existsSync(p)) return c.json({ error: "Not ready" }, 409);
   const st = await stat(p);
-  const ext = meta.mime.includes("mp4") ? "mp4" : "webm";
-  const base =
-    meta.name.replace(/[^\w.\- ]+/g, "").trim() || "clip";
+  const ext = extensionForClip(meta.name, meta.mime);
+  const cleanName = meta.name.replace(KNOWN_CLIP_EXT, "").replace(/[^\w.\- ]+/g, "").trim();
+  const base = cleanName || "clip";
   return new Response(
     Readable.toWeb(createReadStream(p)) as unknown as ReadableStream,
     {

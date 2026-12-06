@@ -16,6 +16,7 @@ const { enqueueJob } = await import("../library/jobs");
 const { askVersionIn, saveTranscript } = await import("../library/transcribe");
 const { createEdit, readStep } = await import("./store");
 const { ENERGY_PER_SECOND, energyFile, readEnergy, sentencesOf } = await import("./analyze");
+const { PAIRS_VERSION } = await import("./sync");
 const { tick } = await import("./worker");
 const { makeProxy } = await import("../library/media/proxy");
 const { deviceStatus, LISTENING, transcribeOnDevice } = await import("../lib/device-transcribe");
@@ -344,33 +345,71 @@ describe("AI Editor analyze", () => {
 
   it("keeps a take that already has transcribed words even if its probe lacks acodec, and accepts audio-only Mac placeholders", async () => {
     const d = libraryDb();
-    await seed("ver_badprobe", "Read off phone", { duration: 3, width: 1080, height: 1920, fps: 25, rotation: 0, format: "mov", vcodec: "h264", pixFmt: "yuv420p", acodec: "" });
-    await seed("ver_macaudio", "Mac mic", { duration: 3, width: 0, height: 0, fps: 0, rotation: 0, format: "", vcodec: "", pixFmt: "", acodec: "" });
-    saveTranscript(d, "ver_badprobe", "deepgram", "en", [], [word("passenger", 0, 0.5), word("line.", 0.6, 0.9)]);
-    saveTranscript(d, "ver_macaudio", "deepgram", "en", [], [word("extra", 0, 0.4), word("mic.", 0.5, 0.8)]);
-    const { id, job } = await analyze(["ver_badprobe", "ver_macaudio"], Date.now());
-    expect(job()).toMatchObject({ state: "done" });
-    const a = readStep(id, "analysis")!;
-    expect(a.notes.filter((n) => n.includes("has no sound"))).toEqual([]);
-    expect(a.sentences.map((s) => s.text)).toEqual(expect.arrayContaining(["passenger line.", "extra mic."]));
-    expect(a.sources).toEqual(["ver_badprobe", "ver_macaudio"]);
-    expect(a.pairsV).toBe(2);
+    try {
+      await seed("ver_badprobe", "Read off phone", { duration: 3, width: 1080, height: 1920, fps: 25, rotation: 0, format: "mov", vcodec: "h264", pixFmt: "yuv420p", acodec: "" });
+      await seed("ver_macaudio", "Mac mic", { duration: 3, width: 0, height: 0, fps: 0, rotation: 0, format: "", vcodec: "", pixFmt: "", acodec: "" });
+      saveTranscript(d, "ver_badprobe", "deepgram", "en", [], [word("passenger", 0, 0.5), word("line.", 0.6, 0.9)]);
+      saveTranscript(d, "ver_macaudio", "deepgram", "en", [], [word("extra", 0, 0.4), word("mic.", 0.5, 0.8)]);
+      const { id, job } = await analyze(["ver_badprobe", "ver_macaudio"], Date.now());
+      expect(job()).toMatchObject({ state: "done" });
+      const a = readStep(id, "analysis")!;
+      expect(a.notes.filter((n) => n.includes("has no sound"))).toEqual([]);
+      expect(a.sentences.map((s) => s.text)).toEqual(expect.arrayContaining(["passenger line.", "extra mic."]));
+      expect(a.sources).toEqual(["ver_badprobe", "ver_macaudio"]);
+      expect(a.pairsV).toBe(PAIRS_VERSION);
+      d.prepare("DELETE FROM edit_jobs").run();
+
+      // truly audio-less video file that still has saved transcript words: analyze finishes without crashing in energyOf
+      const silentMp4 = path.join(dir, "silent-only.mp4");
+      execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1:r=25", "-c:v", "mpeg4", "-an", "-y", silentMp4]);
+      const key = "libraries/lib_a/v/ver_noaudio/source";
+      await blobs.put(key, silentMp4);
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a-ver_noaudio', 'lib_a', 'video', 'Muted video', 'mem-a', 0)").run();
+      d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_noaudio', 'a-ver_noaudio', 1, ?, 1, 'sha-noaudio', ?, 'ready', 'mem-a', 0)").run(
+        key,
+        JSON.stringify({ duration: 1, width: 64, height: 64, fps: 25, rotation: 0, format: "mp4", vcodec: "mpeg4", pixFmt: "yuv420p", acodec: "" }),
+      );
+      saveTranscript(d, "ver_noaudio", "deepgram", "en", [], [word("saved", 0, 0.4), word("words.", 0.5, 0.9)]);
+      const muted = await analyze(["ver_noaudio"], Date.now());
+      expect(muted.job()).toMatchObject({ state: "done" });
+      expect(readStep(muted.id, "analysis")!.sentences.map((s) => s.text)).toEqual(["saved words."]);
+    } finally {
+      d.prepare("DELETE FROM edit_jobs").run();
+    }
+  });
+
+  it("preserves silent video clips and still images as first-class visualSources instead of dropping them", async () => {
+    const d = libraryDb();
+    // Seed a silent video clip (e.g., B-roll or silent screen recording with picture but no audio)
+    d.prepare("INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a-ver_silent_vid', 'lib_a', 'video', 'Silent B-roll', 'mem-a', 0)").run();
+    d.prepare("INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_silent_vid', 'a-ver_silent_vid', 1, 'libraries/lib_a/v/ver_silent_vid/source', 1, 'sha-sv', ?, 'ready', 'mem-a', 0)").run(
+      JSON.stringify({ duration: 5, width: 1920, height: 1080, fps: 30, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "" }),
+    );
+    // Seed a still image (kind = 'image', duration = 0)
+    d.prepare("INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a-ver_still_img', 'lib_a', 'image', 'Slide 1', 'mem-a', 0)").run();
+    d.prepare("INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_still_img', 'a-ver_still_img', 1, 'libraries/lib_a/v/ver_still_img/source', 1, 'sha-img', ?, 'ready', 'mem-a', 0)").run(
+      JSON.stringify({ duration: 0, width: 1920, height: 1080, fps: 0, rotation: 0, format: "png", vcodec: "png", pixFmt: "rgba", acodec: "" }),
+    );
+    saveTranscript(d, "ver_late", "deepgram", "en", [], [word("talking", 0, 0.5), word("line.", 0.6, 0.9)]);
+    d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = 'ver_late' AND kind = 'transcribe'").run();
+
+    // Mixed speech + silent video + still image: neither silent video nor still image is dropped
+    const mixed = await analyze(["ver_late", "ver_silent_vid", "ver_still_img"], Date.now());
+    expect(mixed.job()).toMatchObject({ state: "done" });
+    const mixedAnalysis = readStep(mixed.id, "analysis")! as { notes: string[]; sentences: unknown[]; visualSources?: unknown[] };
+    expect(mixedAnalysis.notes.some((n) => n.includes("Silent B-roll") || n.includes("Slide 1"))).toBe(false);
+    expect(mixedAnalysis.visualSources).toEqual([
+      { id: "ver_silent_vid", title: "Silent B-roll", mediaKind: "video", w: 1920, h: 1080, duration: 5 },
+      { id: "ver_still_img", title: "Slide 1", mediaKind: "image", w: 1920, h: 1080, duration: 0 },
+    ]);
     d.prepare("DELETE FROM edit_jobs").run();
 
-    // truly audio-less video file that still has saved transcript words: analyze finishes without crashing in energyOf
-    const silentMp4 = path.join(dir, "silent-only.mp4");
-    execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1:r=25", "-c:v", "mpeg4", "-an", "-y", silentMp4]);
-    const key = "libraries/lib_a/v/ver_noaudio/source";
-    await blobs.put(key, silentMp4);
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a-ver_noaudio', 'lib_a', 'video', 'Muted video', 'mem-a', 0)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_noaudio', 'a-ver_noaudio', 1, ?, 1, 'sha-noaudio', ?, 'ready', 'mem-a', 0)").run(
-      key,
-      JSON.stringify({ duration: 1, width: 64, height: 64, fps: 25, rotation: 0, format: "mp4", vcodec: "mpeg4", pixFmt: "yuv420p", acodec: "" }),
-    );
-    saveTranscript(d, "ver_noaudio", "deepgram", "en", [], [word("saved", 0, 0.4), word("words.", 0.5, 0.9)]);
-    const muted = await analyze(["ver_noaudio"], Date.now());
-    expect(muted.job()).toMatchObject({ state: "done" });
-    expect(readStep(muted.id, "analysis")!.sentences.map((s) => s.text)).toEqual(["saved words."]);
+    // Visual-only edit (only silent video + still image, zero audio sources): succeeds cleanly with visualSources
+    const visualOnly = await analyze(["ver_silent_vid", "ver_still_img"], Date.now());
+    expect(visualOnly.job()).toMatchObject({ state: "done" });
+    const visualAnalysis = readStep(visualOnly.id, "analysis")! as { sentences: unknown[]; visualSources?: unknown[] };
+    expect(visualAnalysis.sentences).toEqual([]);
+    expect(visualAnalysis.visualSources).toHaveLength(2);
     d.prepare("DELETE FROM edit_jobs").run();
   });
 });

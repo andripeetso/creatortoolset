@@ -1,5 +1,5 @@
 import type { Critique } from "../../contracts/edit-plan";
-import { isStillSource, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { isStillSource, resolveEditPolicy, trackIdsOf, type AnyTrackId, type FramingMode, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { ProbeSummary } from "../library/media/probe";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
@@ -7,10 +7,10 @@ import { libraryDb } from "../library/db";
 import { whoFor } from "../library/describe";
 import { ask, onComputer } from "../work/on-computer";
 import { wordSlips } from "./checks";
-import { coverZoom, freeMoment, loadBrollCandidates, loadBrollQuality, pruneUnusedSources, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
+import { freeMoment, loadBrollCandidates, loadBrollQuality, pruneUnusedSources, rankByWords, roomOf, saidUnder, type ClipQuality } from "./broll";
 import { pictureShots, type PictureShot } from "./critique";
 import { clampFades } from "./edits";
-import { pathIn } from "./framing";
+import { frameForMode, pathIn } from "./framing";
 import { introLength } from "./intro";
 import { noPicture, sourceOf } from "./timeline";
 import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
@@ -18,10 +18,11 @@ import { AI_NOTE, type DraftFile, type EditMeta } from "./store";
 /**
  * Round-1 pre-Review self-fix for speech-led / talking-head cuts (critique.ts).
  * Mirrors plan-fix.ts for planned cuts: when round-1 critique or render checks catch fixable
- * issues (contradictory/irrelevant/letterboxed V2 B-roll cutaways, tiny flash slivers, or a
- * duplicated word across a V1/A1 cut), fixes the timeline in place and lets critiqueStep
+ * issues (contradictory/irrelevant/letterboxed cutaways or V1 mixed-aspect framing, tiny flash slivers,
+ * or a duplicated word across a V1/A1 cut), fixes the timeline in place and lets critiqueStep
  * re-render once (round 2) before filing a single clean version in Review.
- * Never mutates drawn animated cards (sources with `.file`) or intro reaction PIPs (`rec < introLength`)
+ * Honors policy.framingMode consistently across V1 and V2..V9 (never cropping readable UI in fit/blur_bg/letterbox),
+ * never mutates drawn animated cards (sources with `.file`) or intro reaction PIPs (`rec < introLength`),
  * and returns null when nothing fixable changed so unfixable cuts are filed immediately without wasting a re-render.
  */
 
@@ -34,8 +35,9 @@ const FILLERS = new Set(["uh", "um", "uhm", "mm", "mhm", "hmm", "ah", "er", "erm
 const token = (w: string) => w.toLowerCase().replace(/[^\p{L}\p{N}']/gu, "");
 const isCard = (tl: Timeline, item: Item): boolean => !!tl.sources[item.src]?.file;
 const isProtectedV2 = (tl: Timeline, item: Item, introEnd: number): boolean => isCard(tl, item) || item.rec < introEnd;
+const roomFor = (s: TimelineSource, fps: number): number => (isStillSource(s) ? Infinity : roomOf(s, fps));
 
-const FRAMING_ONLY_RE = /\b(letterbox|pillarbox|black bar|bars|uncropped|aspect|crop|zoom|border|frame)\b/i;
+const FRAMING_ONLY_RE = /\b(letterbox|pillarbox|black bar|bars|uncropped|aspect|crop(?:ped|ping)?|zoom(?:ed)?|border|frame)\b/i;
 const CONTENT_BAD_RE = /\b(contradict|mismatch|irrelevant|off[- ]?topic|unrelated|wrong|doesn'?t match|does not match|blur|shaky|dark|junk|menu|black screen|frozen|repeat|duplicate|older|wrong age|wrong subject)\b/i;
 const SLIVER_RE = /\b(flash|brief|sliver|blink|flicker|split[- ]?second|tiny|too short|micro)\b/i;
 
@@ -52,6 +54,7 @@ export interface ReplacementPoolPayload {
 }
 
 interface ReplaceRequest {
+  trackId: AnyTrackId;
   itemIndex: number;
   shot: PictureShot;
   said: string;
@@ -106,7 +109,7 @@ export async function brollReplacementCandidates(
     if (!r.probe) continue;
     try {
       const src = sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary);
-      if (src.w > 0 && src.dur > 0) byId.set(r.id, src);
+      if (src.w > 0 && (src.dur > 0 || isStillSource(src))) byId.set(r.id, src);
     } catch {
       // ignore malformed probe JSON
     }
@@ -184,11 +187,11 @@ async function loadReplacementPool(
   };
 }
 
-/** Asks the creator's AI to choose replacement clips (or null to return to speaker) for failed V2 cutaways. */
+/** Asks the creator's AI to choose replacement clips (or null to return to speaker) for failed overlay cutaways. */
 async function chooseReplacements(
   edit: EditMeta,
   actor: string,
-  tl: Timeline,
+  _tl: Timeline,
   cover: boolean,
   requests: ReplaceRequest[],
   pool: TimelineSource[],
@@ -217,7 +220,7 @@ async function chooseReplacements(
     });
     const clipLines = candidates.map((c) => {
       const orient = c.src.w > 0 && c.src.h > 0 ? `${c.src.w}x${c.src.h}` : "unknown";
-      const dur = c.src.fps > 0 ? `${(c.src.dur / c.src.fps).toFixed(1)}s` : "?s";
+      const dur = isStillSource(c.src) ? "still" : c.src.fps > 0 ? `${(c.src.dur / c.src.fps).toFixed(1)}s` : "?s";
       return `${c.tag} [${orient}, ${dur}${c.clean ? "" : ", flaws"}] ${JSON.stringify(c.src.name)}${c.desc ? ` — ${c.desc}` : ""}`;
     });
     const user = [
@@ -249,16 +252,15 @@ async function chooseReplacements(
       );
       const used = new Set<string>();
       for (let i = 0; i < requests.length; i++) {
-        const req = requests[i]!;
         const picked = parsed.get(i + 1);
         if (picked && !used.has(picked.versionId)) {
-          out.set(req.itemIndex, picked);
+          out.set(i, picked);
           used.add(picked.versionId);
         } else if (!cover) {
-          out.set(req.itemIndex, null);
+          out.set(i, null);
         }
       }
-      if (!cover || requests.every((r) => out.get(r.itemIndex))) return out;
+      if (!cover || requests.every((_, i) => out.get(i))) return out;
     } catch (e) {
       if (signal?.aborted) throw e;
       // fall through: deterministic fallback for cover mode, drop to speaker for talking-head
@@ -269,32 +271,57 @@ async function chooseReplacements(
   if (cover) {
     const rank = rankByWords(sorted.map((s) => ({ id: s.versionId })));
     const used = new Set<string>([...out.values()].filter((s): s is TimelineSource => !!s).map((s) => s.versionId));
-    for (const req of requests) {
-      if (out.get(req.itemIndex)) continue;
+    for (let i = 0; i < requests.length; i++) {
+      if (out.get(i)) continue;
+      const req = requests[i]!;
       const ranked = rank(`${req.want ?? ""} ${req.said}`.trim());
       const pick =
         ranked.map((id) => sorted.find((s) => s.versionId === id)).find((s) => s && !used.has(s.versionId)) ??
         sorted.find((s) => !used.has(s.versionId));
       if (pick) {
-        out.set(req.itemIndex, pick);
+        out.set(i, pick);
         used.add(pick.versionId);
       }
     }
   } else {
-    for (const req of requests) {
-      if (!out.has(req.itemIndex)) out.set(req.itemIndex, null);
+    for (let i = 0; i < requests.length; i++) {
+      if (!out.has(i)) out.set(i, null);
     }
   }
   return out;
 }
 
-/** Finds the V2 item index that renders a given cutaway PictureShot. */
-function findV2ItemIndex(tl: Timeline, shot: PictureShot): number {
+/** Finds the overlay track (`V2..V9`, topmost first) and item index that renders a given cutaway PictureShot. */
+function findOverlayItem(tl: Timeline, shot: PictureShot): { trackId: AnyTrackId; idx: number } | null {
   const startF = Math.round(shot.at * tl.fps);
   const midF = Math.round((shot.at + shot.dur / 2) * tl.fps);
-  return tl.tracks.V2.items.findIndex(
+  const overlays = trackIdsOf(tl.tracks, "V", true).reverse();
+  for (const trackId of overlays) {
+    const items = tl.tracks[trackId]?.items ?? [];
+    const idx = items.findIndex(
+      (item) => item.src === shot.src && ((item.rec <= midF && midF < item.rec + item.len) || Math.abs(item.rec - startF) <= 1),
+    );
+    if (idx >= 0) return { trackId, idx };
+  }
+  return null;
+}
+
+/** Finds the V1 item index that renders a given non-cutaway PictureShot. */
+function findV1ItemIndex(tl: Timeline, shot: PictureShot): number {
+  const startF = Math.round(shot.at * tl.fps);
+  const midF = Math.round((shot.at + shot.dur / 2) * tl.fps);
+  return tl.tracks.V1.items.findIndex(
     (item) => item.src === shot.src && ((item.rec <= midF && midF < item.rec + item.len) || Math.abs(item.rec - startF) <= 1),
   );
+}
+
+/** Applies policy framing mode consistently to an item on V1 or V2..V9. */
+function applyFrameMode(item: Item, src: TimelineSource, tl: Timeline, mode: FramingMode): void {
+  const framed = frameForMode(src, tl.width, tl.height, mode);
+  if (framed.zoom) item.zoom = framed.zoom;
+  else delete item.zoom;
+  if (framed.frame) item.frame = framed.frame;
+  else delete item.frame;
 }
 
 /**
@@ -333,7 +360,7 @@ function fixDuplicateWordSlips(
     const trimF = Math.round((nextInS - aInS) * cur.fps);
     if (trimF < 2 || aItem.len - trimF < Math.round(0.4 * cur.fps)) continue;
     const aSrcTrimF = Math.round((trimF * aSrc.fps) / cur.fps);
-    const vSrcTrimF = Math.round((trimF * vSrc.fps) / cur.fps);
+    const vSrcTrimF = isStillSource(vSrc) ? 0 : Math.round((trimF * vSrc.fps) / cur.fps);
 
     const cand = structuredClone(cur);
     const cA = cand.tracks.A1.items.find((i) => i.rec === aItem.rec && i.len === aItem.len && i.src === aItem.src);
@@ -350,12 +377,12 @@ function fixDuplicateWordSlips(
     for (const item of cand.tracks.A1.items) if (item !== cA && item.rec > cutRec) item.rec -= trimF;
     for (const item of cand.tracks.V1.items) if (item !== cV && item.rec > cutRec) item.rec -= trimF;
 
-    // Keep V2/A2/A3 aligned without damaging drawn cards (sources with `.file`)
+    // Keep all overlay tracks (V2..V9, A2..A9) aligned without damaging drawn cards (sources with `.file`)
     const minCutF = Math.round(MIN_CUTAWAY_S * cand.fps);
     const newV1End = Math.max(0, ...cand.tracks.V1.items.map((i) => i.rec + i.len));
-    const shiftOverlay = (items: Item[], isV2: boolean): Item[] => {
+    const shiftOverlay = (items: Item[], isVideoOverlay: boolean): Item[] => {
       const next: Item[] = [];
-      const minLen = isV2 ? minCutF : 1;
+      const minLen = isVideoOverlay ? minCutF : 1;
       for (const item of items) {
         if (item.rec >= cutRec + trimF) {
           item.rec -= trimF;
@@ -391,8 +418,8 @@ function fixDuplicateWordSlips(
           next.push(item);
         }
       }
-      if (!isV2) return next;
-      // Resolve any V2 overlap (card/B-roll or card/card) so V2 items stay strictly non-overlapping
+      if (!isVideoOverlay) return next;
+      // Resolve any overlap (card/B-roll or card/card) so overlay track items stay strictly non-overlapping
       next.sort((a, b) => a.rec - b.rec);
       const resolved: Item[] = [];
       for (const item of next) {
@@ -455,9 +482,14 @@ function fixDuplicateWordSlips(
       }
       return resolved;
     };
-    cand.tracks.V2.items = shiftOverlay(cand.tracks.V2.items, true);
-    if (cand.tracks.A2?.items.length) cand.tracks.A2.items = shiftOverlay(cand.tracks.A2.items, false);
-    if (cand.tracks.A3?.items.length) cand.tracks.A3.items = shiftOverlay(cand.tracks.A3.items, false);
+    for (const tid of trackIdsOf(cand.tracks, "V", true)) {
+      const tr = cand.tracks[tid];
+      if (tr?.items.length) tr.items = shiftOverlay(tr.items, true);
+    }
+    for (const tid of trackIdsOf(cand.tracks, "A", true)) {
+      const tr = cand.tracks[tid];
+      if (tr?.items.length) tr.items = shiftOverlay(tr.items, false);
+    }
     for (const m of cand.markers) if (m.rec > cutRec) m.rec = Math.max(cutRec, m.rec - trimF);
     if (cand.speakers?.length) {
       const mapRec = (f: number) => (f <= cutRec ? f : Math.max(cutRec, f - trimF));
@@ -498,42 +530,66 @@ export async function fixTalkingCut(
   const shots = pictureShots(tl);
   const cover = noPicture(tl);
   const said = saidUnder(tl, words);
+  const totalSourceDurationS = Object.values(tl.sources).reduce((sum, s) => sum + (!isStillSource(s) && s.fps > 0 && s.dur > 0 ? s.dur / s.fps : 0), 0);
+  const policy = resolveEditPolicy(edit, {
+    portrait: tl.height > tl.width,
+    totalSourceDurationS,
+  });
+  const framingMode: FramingMode = policy.framingMode;
   const summary: string[] = [];
 
-  const toDrop = new Set<number>();
+  const toDropByTrack = new Map<AnyTrackId, Set<number>>();
+  const markDrop = (trackId: AnyTrackId, idx: number) => {
+    const set = toDropByTrack.get(trackId) ?? new Set<number>();
+    set.add(idx);
+    toDropByTrack.set(trackId, set);
+  };
   const toReplace: ReplaceRequest[] = [];
   const failedSrcIds = new Set<string>();
   let zoomFixed = 0;
+  let v1ZoomFixed = 0;
+  let nonFillFixed = 0;
 
   for (const fail of verdict.fails) {
+    if (fail.why.includes("said twice across a cut")) continue;
     const shot = shots[fail.n - 1];
     if (!shot) continue;
 
     if (shot.cutaway) {
-      const idx = findV2ItemIndex(tl, shot);
-      if (idx < 0) continue;
-      const item = tl.tracks.V2.items[idx]!;
+      const found = findOverlayItem(tl, shot);
+      if (!found) continue;
+      const { trackId, idx } = found;
+      const item = tl.tracks[trackId]!.items[idx]!;
       if (isProtectedV2(tl, item, introEnd)) continue; // never drop/mutate drawn animated cards or intro reaction PIPs
 
       const src = tl.sources[item.src];
-      const neededZoom = src ? coverZoom(src, tl).zoom : undefined;
-      const framingOnly =
-        !!neededZoom &&
-        (item.zoom ?? 1) < neededZoom - 0.01 &&
-        fail.fix !== "drop" &&
-        FRAMING_ONLY_RE.test(fail.why) &&
-        !CONTENT_BAD_RE.test(fail.why);
+      const isFramingOnly = fail.fix !== "drop" && FRAMING_ONLY_RE.test(fail.why) && !CONTENT_BAD_RE.test(fail.why);
 
-      if (framingOnly) {
-        item.zoom = neededZoom;
-        zoomFixed++;
-        continue;
+      if (isFramingOnly && src) {
+        if (framingMode === "fill") {
+          const neededZoom = frameForMode(src, tl.width, tl.height, "fill").zoom;
+          if (neededZoom && (item.zoom ?? 1) < neededZoom - 0.01) {
+            item.zoom = neededZoom;
+            delete item.frame;
+            zoomFixed++;
+            continue;
+          }
+        } else {
+          // Non-fill framingMode ("fit" | "blur_bg" | "letterbox"): preserve full frame and never center-crop UI
+          const framed = frameForMode(src, tl.width, tl.height, framingMode);
+          if (item.frame !== framed.frame || (item.zoom ?? 1) > 1.001) {
+            applyFrameMode(item, src, tl, framingMode);
+            nonFillFixed++;
+          }
+          continue;
+        }
       }
 
       failedSrcIds.add(item.src);
       if (cover || fail.fix === "replace") {
-        if (!toReplace.some((r) => r.itemIndex === idx)) {
+        if (!toReplace.some((r) => r.trackId === trackId && r.itemIndex === idx)) {
           toReplace.push({
+            trackId,
             itemIndex: idx,
             shot,
             said: said(Math.round(shot.at * tl.fps), Math.round(shot.dur * tl.fps)),
@@ -544,7 +600,28 @@ export async function fixTalkingCut(
           });
         }
       } else {
-        toDrop.add(idx);
+        markDrop(trackId, idx);
+      }
+    } else if (fail.fix !== "drop" && FRAMING_ONLY_RE.test(fail.why) && !CONTENT_BAD_RE.test(fail.why)) {
+      // V1 framing fix: apply policy.framingMode consistently to V1 as well as V2..V9
+      const v1Idx = findV1ItemIndex(tl, shot);
+      if (v1Idx < 0) continue;
+      const item = tl.tracks.V1.items[v1Idx]!;
+      const src = tl.sources[item.src];
+      if (!src) continue;
+      if (framingMode === "fill") {
+        const neededZoom = frameForMode(src, tl.width, tl.height, "fill").zoom;
+        if (neededZoom && (item.zoom ?? 1) < neededZoom - 0.01) {
+          item.zoom = neededZoom;
+          delete item.frame;
+          v1ZoomFixed++;
+        }
+      } else {
+        const framed = frameForMode(src, tl.width, tl.height, framingMode);
+        if (item.frame !== framed.frame || (item.zoom ?? 1) > 1.001) {
+          applyFrameMode(item, src, tl, framingMode);
+          nonFillFixed++;
+        }
       }
     }
   }
@@ -552,10 +629,18 @@ export async function fixTalkingCut(
   if (zoomFixed > 0) {
     summary.push(`cropped ${zoomFixed} letterboxed B-roll ${zoomFixed === 1 ? "cutaway" : "cutaways"} to fill frame`);
   }
+  if (v1ZoomFixed > 0) {
+    summary.push(`framed ${v1ZoomFixed} mixed-aspect V1 ${v1ZoomFixed === 1 ? "shot" : "shots"} to fill frame`);
+  }
+  if (nonFillFixed > 0) {
+    summary.push(`preserved ${framingMode} framing on ${nonFillFixed} ${nonFillFixed === 1 ? "shot" : "shots"}`);
+  }
 
   // Handle requested replacements (cover mode or explicit fix: "replace")
   if (toReplace.length) {
-    const exclude = new Set<string>([...failedSrcIds, ...tl.tracks.V2.items.map((i) => i.src)]);
+    const overlaySrcIds = trackIdsOf(tl.tracks, "V", true)
+      .flatMap((id) => tl.tracks[id]?.items.map((i) => i.src) ?? []);
+    const exclude = new Set<string>([...failedSrcIds, ...overlaySrcIds]);
     const queries = [
       ...toReplace.map((r) => `${r.want ?? ""} ${r.said}`.trim()),
       (edit.brief ?? "").trim(),
@@ -563,61 +648,78 @@ export async function fixTalkingCut(
     const { pool, quality, descs } = await loadReplacementPool(edit, actor, cover, exclude, queries, tl.height > tl.width);
     const picks = await chooseReplacements(edit, actor, tl, cover, toReplace, pool, quality, descs, signal);
     const taken = new Map<string, [number, number][]>();
-    const extraV2: Item[] = [];
+    const extraByTrack = new Map<AnyTrackId, Item[]>();
 
-    for (const req of toReplace) {
-      const item = tl.tracks.V2.items[req.itemIndex]!;
-      const rep = picks.get(req.itemIndex);
+    for (let i = 0; i < toReplace.length; i++) {
+      const req = toReplace[i]!;
+      const item = tl.tracks[req.trackId]!.items[req.itemIndex]!;
+      const rep = picks.get(i);
       if (rep) {
         const origLen = item.len;
+        const still = isStillSource(rep);
         const frames = Math.round((origLen * rep.fps) / tl.fps);
-        const start = freeMoment(taken.get(rep.versionId) ?? [], frames, rep, undefined, quality.get(rep.versionId)) ?? 0;
-        const maxLen = Math.min(origLen, roomOf(rep, tl.fps));
+        const start = still ? 0 : (freeMoment(taken.get(rep.versionId) ?? [], frames, rep, undefined, quality.get(rep.versionId)) ?? 0);
+        const maxLen = still ? origLen : Math.min(origLen, roomOf(rep, tl.fps));
         if (maxLen >= Math.round(MIN_CUTAWAY_S * tl.fps) || cover) {
           tl.sources[rep.versionId] = rep;
           item.src = rep.versionId;
           item.in = start;
           item.len = Math.max(1, maxLen);
           clampFades(item, item.len);
-          const z = coverZoom(rep, tl);
-          if (z.zoom) item.zoom = z.zoom;
-          else delete item.zoom;
-          const usedFrames = Math.round((item.len * rep.fps) / tl.fps);
-          taken.set(rep.versionId, [...(taken.get(rep.versionId) ?? []), [start, start + usedFrames]]);
+          applyFrameMode(item, rep, tl, framingMode);
+          if (!still) {
+            const usedFrames = Math.round((item.len * rep.fps) / tl.fps);
+            taken.set(rep.versionId, [...(taken.get(rep.versionId) ?? []), [start, start + usedFrames]]);
+          }
           // In voice-only cover mode, fill any tail left by a shorter replacement clip so no frame goes black
           if (cover && item.len < origLen) {
             let cursor = item.rec + item.len;
             let remain = origLen - item.len;
+            const extra = extraByTrack.get(req.trackId) ?? [];
             while (remain > 0) {
               const filler =
-                pool.find((s) => s.versionId !== rep.versionId && roomOf(s, tl.fps) >= remain && (quality.get(s.versionId)?.clean ?? true)) ??
-                pool.find((s) => s.versionId !== rep.versionId && roomOf(s, tl.fps) > 0) ??
+                pool.find((s) => s.versionId !== rep.versionId && roomFor(s, tl.fps) >= remain && (quality.get(s.versionId)?.clean ?? true)) ??
+                pool.find((s) => s.versionId !== rep.versionId && roomFor(s, tl.fps) > 0) ??
                 rep;
-              const fLen = Math.max(1, Math.min(remain, roomOf(filler, tl.fps)));
+              const fStill = isStillSource(filler);
+              const fLen = Math.max(1, fStill ? remain : Math.min(remain, roomOf(filler, tl.fps)));
               const fFrames = Math.round((fLen * filler.fps) / tl.fps);
-              const fStart = freeMoment(taken.get(filler.versionId) ?? [], fFrames, filler, undefined, quality.get(filler.versionId)) ?? 0;
+              const fStart = fStill ? 0 : (freeMoment(taken.get(filler.versionId) ?? [], fFrames, filler, undefined, quality.get(filler.versionId)) ?? 0);
               tl.sources[filler.versionId] = filler;
-              extraV2.push({ src: filler.versionId, in: fStart, len: fLen, rec: cursor, ...coverZoom(filler, tl) });
-              taken.set(filler.versionId, [...(taken.get(filler.versionId) ?? []), [fStart, fStart + fFrames]]);
+              extra.push({ src: filler.versionId, in: fStart, len: fLen, rec: cursor, ...frameForMode(filler, tl.width, tl.height, framingMode) });
+              if (!fStill) {
+                taken.set(filler.versionId, [...(taken.get(filler.versionId) ?? []), [fStart, fStart + fFrames]]);
+              }
               cursor += fLen;
               remain -= fLen;
             }
+            extraByTrack.set(req.trackId, extra);
           }
           summary.push(`replaced failed cutaway at ${req.shot.at.toFixed(1)}s with "${rep.name}"`);
           continue;
         }
       }
-      if (!cover) toDrop.add(req.itemIndex);
+      if (!cover) markDrop(req.trackId, req.itemIndex);
     }
-    if (extraV2.length) {
-      tl.tracks.V2.items = [...tl.tracks.V2.items, ...extraV2].sort((a, b) => a.rec - b.rec);
+    for (const [trackId, extra] of extraByTrack) {
+      if (extra.length) {
+        tl.tracks[trackId]!.items = [...tl.tracks[trackId]!.items, ...extra].sort((a, b) => a.rec - b.rec);
+      }
     }
   }
 
-  // Drop failed V2 cutaways in talking-head mode (returning cleanly to speaker)
-  if (toDrop.size && !cover) {
-    tl.tracks.V2.items = tl.tracks.V2.items.filter((_, idx) => !toDrop.has(idx));
-    summary.push(`dropped ${toDrop.size} mismatched B-roll ${toDrop.size === 1 ? "cutaway" : "cutaways"} back to speaker`);
+  // Drop failed overlay cutaways in talking-head mode (returning cleanly to speaker)
+  let totalDropped = 0;
+  if (!cover) {
+    for (const [trackId, dropSet] of toDropByTrack) {
+      const tr = tl.tracks[trackId];
+      if (!tr || !dropSet.size) continue;
+      tr.items = tr.items.filter((_, idx) => !dropSet.has(idx));
+      totalDropped += dropSet.size;
+    }
+  }
+  if (totalDropped > 0) {
+    summary.push(`dropped ${totalDropped} mismatched B-roll ${totalDropped === 1 ? "cutaway" : "cutaways"} back to speaker`);
   }
 
   // Close flagged tiny speaker slivers (< 0.8s) squeezed between two non-card V2 cutaways
@@ -635,14 +737,14 @@ export async function fixTalkingCut(
       if (gapLen <= 0) continue;
       const prevSrc = tl.sources[prev.src];
       const prevEndIn = prev.in + Math.round(((prev.len + gapLen) * (prevSrc?.fps ?? tl.fps)) / tl.fps);
-      if (prevSrc && prevEndIn <= prevSrc.dur) {
+      if (prevSrc && (isStillSource(prevSrc) || prevEndIn <= prevSrc.dur)) {
         prev.len += gapLen;
         summary.push(`closed ${shot.dur.toFixed(2)}s speaker flash at ${shot.at.toFixed(1)}s`);
       } else {
         const nextSrc = tl.sources[next.src];
         const pullIn = Math.round((gapLen * (nextSrc?.fps ?? tl.fps)) / tl.fps);
-        if (nextSrc && next.in >= pullIn) {
-          next.in -= pullIn;
+        if (nextSrc && (isStillSource(nextSrc) || next.in >= pullIn)) {
+          if (!isStillSource(nextSrc)) next.in -= pullIn;
           next.rec -= gapLen;
           next.len += gapLen;
           summary.push(`closed ${shot.dur.toFixed(2)}s speaker flash at ${shot.at.toFixed(1)}s`);
@@ -650,12 +752,17 @@ export async function fixTalkingCut(
       }
     }
 
-    // Remove any sub-second non-card V2 flashes if we already touched V2
+    // Remove any sub-second non-card overlay flashes if we already touched overlays
     if (summary.length) {
       const minF = Math.round(MIN_CUTAWAY_S * tl.fps);
-      const before = tl.tracks.V2.items.length;
-      tl.tracks.V2.items = tl.tracks.V2.items.filter((i) => isProtectedV2(tl, i, introEnd) || i.len >= minF);
-      const pruned = before - tl.tracks.V2.items.length;
+      let pruned = 0;
+      for (const tid of trackIdsOf(tl.tracks, "V", true)) {
+        const tr = tl.tracks[tid];
+        if (!tr?.items.length) continue;
+        const before = tr.items.length;
+        tr.items = tr.items.filter((i) => isProtectedV2(tl, i, introEnd) || i.len >= minF);
+        pruned += before - tr.items.length;
+      }
       if (pruned > 0) summary.push(`removed ${pruned} sub-second B-roll ${pruned === 1 ? "flash" : "flashes"}`);
     }
   }

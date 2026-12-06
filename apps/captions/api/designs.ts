@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
-import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, formatOf, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type Layer, type SplitAnswer, type TextLayer } from "../contracts/design";
+import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type SplitAnswer, type TextLayer } from "../contracts/design";
 import { DESIGN_FONTS, weightsOf } from "../src/lib/design/fonts";
 import { fillRow, fitContents, placeLayers, sizedCopy, type Placed } from "../src/lib/design/resize";
 import { carrySettled, flows, settleAt, settledBoxes } from "../src/lib/design/layout";
@@ -16,7 +16,7 @@ import { stylePictures } from "./editor/cards/step";
 import { sourcesWorkspace } from "./editor/store";
 import { frameAt, pictureInto } from "./lib/clip-frame";
 import { cutOut, NoMac, splitPicture } from "./lib/cutouts";
-import { cleanPages, cleanStyles, coverPage, inWords, plainPages, slideWords, withFrames } from "./lib/design-check";
+import { cleanPages, cleanStyles, coverPage, inWords, isDecorativeChrome, plainPages, slideWords, withFrames } from "./lib/design-check";
 import { STYLE_KINDS, styled } from "../src/lib/design/styles";
 import { pagePictures } from "./lib/design-picture";
 import { smallJpeg } from "./lib/small-jpeg";
@@ -27,7 +27,7 @@ import { PICTURE_EXT, parsePictureUpload } from "./lib/workshop/pictures";
 import { blobs, libraryDb } from "./library/db";
 import { KEEP_PRIVATE } from "./lib/workshop/prompt";
 import { ownedProjects, resolveProjectId } from "./lib/workshop/workspace";
-import { inCurrentWorkspace } from "./lib/workspace-scope";
+import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { ownedSession, readDoc } from "./workshop";
 
 /**
@@ -289,6 +289,38 @@ export async function videoFrame(owner: string, version: string, t: number): Pro
   return { frame: got.jpeg, title: row.title };
 }
 
+function photoExt(mime: string | null, bytes: Buffer): "jpg" | "png" | "webp" | null {
+  if (mime === "image/png") return "png";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/jpeg" || mime === "image/jpg") return "jpg";
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "png";
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) return "jpg";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "webp";
+  return null;
+}
+
+/** A library photo this account may read, copied directly into the design without video frame extraction. */
+export async function libraryPhoto(owner: string, version: string): Promise<{ bytes: Buffer; ext: "jpg" | "png" | "webp"; title: string }> {
+  const ws = sourcesWorkspace(owner, [version]);
+  if (!ws) throw new DesignError("Not found", 404);
+  const row = libraryDb()
+    .prepare("SELECT v.source_key, v.mime, a.kind, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+    .get(version) as { source_key: string; mime: string | null; kind: string; title: string } | undefined;
+  if (!row) throw new DesignError("Not found", 404);
+  if (row.kind !== "image") throw new DesignError("That library item is not a photo: give t (seconds) to cut a frame from a video");
+  let bytes: Buffer;
+  try {
+    const src = await blobs.localCopy(row.source_key);
+    bytes = await readFile(src);
+  } catch (e) {
+    throw new DesignError(`That library photo could not be read (${e instanceof Error ? e.message : String(e)})`, 502);
+  }
+  if (bytes.length > DESIGN_LIMITS.pictureBytes) throw new DesignError(`That photo is larger than ${Math.round(DESIGN_LIMITS.pictureBytes / 1_000_000)} MB`);
+  const ext = photoExt(row.mime, bytes);
+  if (!ext) throw new DesignError("Only JPEG, PNG, or WebP library photos can be added to a design");
+  return { bytes, ext, title: row.title };
+}
+
 /** What cannot be done, as the person (or their AI) reads it; `status` is the answer's. */
 export class DesignError extends Error {
   constructor(
@@ -314,14 +346,14 @@ interface Slide {
   words: string;
 }
 
-/** The slides of a Workshop carousel piece the caller may see, as words (picture tokens out), with the piece's title. */
+/** The blocks of a Workshop piece the caller may see, as words (picture tokens out), with the piece's title. */
 async function slidesOf(user: AuthVars["user"], session: string, doc: string): Promise<{ title: string; slides: Slide[]; project?: string }> {
   const meta = await ownedSession(session, user);
   const piece = meta ? await readDoc(meta.id, doc) : null;
   if (!piece) throw new DesignError("Not found", 404);
-  if (piece.kind !== "carousel") throw new DesignError("Only a carousel piece has slides to design");
+  if (piece.kind === "notes") throw new DesignError("Notes cannot be turned directly into design frames");
   const slides = piece.blocks.map((b) => ({ id: b.id, words: slideWords(b.text) })).filter((s) => s.words);
-  if (!slides.length) throw new DesignError("This carousel has no words yet: write its slides first");
+  if (!slides.length) throw new DesignError("This piece has no words yet: write its blocks first");
   return { title: piece.title, slides: slides.slice(0, DESIGN_LIMITS.pages), project: meta!.projectId };
 }
 
@@ -375,13 +407,13 @@ STYLES: "styles" are this design's brand colours, type and effects, each by its 
 
 To change a design, give either or both of:
 - "frames": [{"id":"<frame id>","background":"#rrggbb","gradient":{…},"layers":[…]}]: that frame's layers are replaced whole (leave "layers" out to change only its background, "gradient", "grain", "vignette", "name", "w" or "h"; "grain" (0 to 100) lays a film grain over the whole frame and "vignette" darkens its edges (1 to 100) or lightens them (-1 to -100): a little of both, with soft shadows and a blurred shape or two, is what gives a flat picture depth; light falling across it from one side is a big blurred ellipse of a warm light colour off that side). Without an "id" it is a new frame of any size: give its "w", "h" and "name" (usual sizes: ${DESIGN_FORMATS.map((f) => `${f.name} ${f.w} × ${f.h}`).join(", ")}). It is laid beside the others (the user moves frames, you do not), and the answer names it with its new id; give it "as":"<a name of yours>" and the changes in the same call use that name as its "frame".
-- A frame's aids, set like its background (shown to the user on the canvas, never in the PNG): "guides":[{"axis":"x|y","at":<pixels from the frame's left (x: an up-and-down line) or top (y)>}], "grids":[{"kind":"columns|rows","count":4,"gutter":24,"margin":80,"color":"#ff0000"} or {"kind":"grid","size":8,"color":"#ff0000"}] (layout grids) and "safe":[${DESIGN_SAFE.map((z) => `"${z.id}"`).join(",")}] (where Instagram cuts or covers the frame: ${DESIGN_SAFE.map((z) => `${z.id} = ${z.name.toLowerCase()}`).join(", ")}). Layers the user moves catch on guides and grids. Keep words and faces out of a frame's covered parts; [] takes a list off.
+- A frame's aids, set like its background (shown to the user on the canvas, never in the PNG): "guides":[{"axis":"x|y","at":<pixels from the frame's left (x: an up-and-down line) or top (y)>}], "grids":[{"kind":"columns|rows","count":4,"gutter":24,"margin":80,"color":"#ff0000"} or {"kind":"grid","size":8,"color":"#ff0000"}] (layout grids) and "safe":[${DESIGN_SAFE.map((z) => `"${z.id}"`).join(",")}] (where platforms cut or cover the frame: ${DESIGN_SAFE.map((z) => `${z.id} = ${z.name.toLowerCase()}`).join(", ")}). Layers the user moves catch on guides and grids. Keep words and faces out of a frame's covered parts; [] takes a list off.
 - "changes": for one layer at a time, without sending the rest: {"frame":"<id>","layer":"<layer id>","set":{…the fields to change…}}, {"frame":"<id>","layer":"<layer id>","remove":true}, {"frame":"<id>","layer":"<layer id>","order":"front|back"}, or {"frame":"<id>","add":{…a new layer…},"as":"<a name of yours>"} (on top; with "at":"back", under the others; a later change in the same call names it by "as" as its "layer", and "named" in the answer gives the id a name became when it is another). A layer inside a group is named by its id as any other ("layer" finds it however deep). An "add" with "in":"<group id>" goes into that group, its "x" and "y" then counted from the group's top left corner. {"frame":"<id>","layer":"<layer id>","in":"<group id>"} moves a layer into a group and "in":"frame" out to the frame's own layers, staying where it is on the frame (a "set" in the same change then places it in its new home's pixels). {"frame":"<id>","layer":"<group id>","ungroup":true} takes a group apart: its layers stay where they are on the frame. A plain group left with no layer is gone. The layers already there keep their ids whatever is added, removed or reordered. Whatever a change does not name stays as it is, inside "adjust", "shadow" and the like too: {"set":{"adjust":{"warmth":20}}} leaves the other adjustments, and null takes a field off. A list ("effects", "marks", "points") is replaced whole.
 - "canvas" (in this answer when there is any): layers lying on the canvas outside every frame, where the user keeps things aside. Their "x" and "y" are in the canvas's own pixels, as each frame's "x" and "y" are; they are in no PNG and in no picture of a frame you are shown. A change with "frame":"canvas" sets, adds (give "x", "y", "w" and "h"), removes or reorders one of them as on a frame. {"frame":"<a frame's id or canvas>","layer":"<layer id>","to":"<another frame's id or canvas>"} moves that layer there, staying where it is on the canvas (it leaves its group); a "set" in the same change then places it, its "x" and "y" counted from that frame's top left corner (on the canvas: in the canvas's pixels). A frame with "clip":false shows the parts of its layers past its edges on the canvas (never in its PNG); without it they are hidden.
 - A change {"frame":"<id>","layer":"<a picture layer's id>","cutout":true} takes the picture's background away (the user's own Mac cuts it out, which takes some seconds; the answer says so when no Mac of theirs is on). {"set":{"picture":"<its 'uncut' id>","uncut":null}} puts the background back.
 - "sizes": {"frames":["<frame id>",…],"to":["square","cover",{"name":"Feed","w":1080,"h":1350}]}: a copy of each frame (all of them without "frames") in each size, its layers placed by their pins and words set again to fit (a text with "fit":"shrink" fits itself). "to" takes ${DESIGN_FORMATS.map((f) => `"${f.id}" (${f.w} × ${f.h})`).join(", ")} or any {"w","h"}. The copies go under the frames, a row a size. One call turns a carousel into its feed, story and square sizes.
 - "fill": {"frame":"<frame id>","rows":[{"name":"02 Proof","Headline":"…","Badge":{"visible":false}},…],"sizes":[…as in "sizes"…]}: one copy of that frame a row, in a row to its right (with "sizes": one a size, under each other). Each key of a row names layers by their "name" and gives a text's words, or {"text":"…","visible":true|false,"color":"#rrggbb"}; "name" names the copy. Name the layers to fill first.
-- "picture": {"version":"<a library video's version id, as media_search gives it>","t":<seconds>}: that moment of the video is copied into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
+- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, or {"version":"<id>","t":<seconds>} for a video moment: copied into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
 
 Changes are made in the order given: "frames", then "changes", then "sizes" and "fill" (which may name a frame made in the same call by its "as"). One that cannot be made is left out and the rest are made: "notes" names each by where it was given ("changes[3]", "frames[0].layers[2]", "sizes.to[1]", "fill.rows"), its frame and layer, and why, so send that one again fixed, never the whole call.
 
@@ -777,7 +809,11 @@ async function writeForAi(user: AuthVars["user"], d: Design, body: Raw): Promise
     }
     const own = goes && goes !== "canvas" ? words[next.indexOf(goes)] : undefined;
     const moving = own !== undefined && c.remove !== true ? setOn(raw(list[k])!, c.set) : null;
-    if (moving?.type === "text" && typeof moving.text === "string" && !inWords(own!, moving.text)) {
+    const movingRole =
+      typeof moving?.role === "string" && (DESIGN_TEXT_ROLES as readonly string[]).includes(moving.role)
+        ? (moving.role as DesignTextRole)
+        : undefined;
+    if (moving?.type === "text" && typeof moving.text === "string" && !isDecorativeChrome(movingRole, moving.text) && !inWords(own!, moving.text)) {
       notes.push(`${here}, layer ${String(lid)}: “${moving.text.replace(/\s+/g, " ").slice(0, 60)}” is not in frame ${(goes as DesignPage).id}'s own words: it stays where it is`);
       continue;
     }
@@ -1101,6 +1137,13 @@ const mine = async (c: C): Promise<Design> => {
 };
 
 // The person's carousel styles, kept as their animation styles are (before the routes of one design, as the fonts).
+// Legacy styles without projectId belong only to the oldest brand workspace (inCurrentWorkspace), never leaking into newer ones.
+designsApp.get("/styles", async (c) => {
+  const user = c.get("user");
+  const ws = await currentWorkspaceId(user);
+  const keep = await inCurrentWorkspace(user);
+  return c.json({ styles: carouselStyles(user.username, ws).filter((s) => !keep || keep(s.projectId)) });
+});
 designsApp.route("/styles", carouselApp);
 
 // The person's own fonts (before the routes of one design: "fonts" is no design's id).
@@ -1193,15 +1236,19 @@ designsApp.post("/", (c) =>
   answer(c, async () => {
     const user = c.get("user");
     const b = await body(c);
-    const format = formatOf(b.format);
-    if (!format) throw new DesignError("Pick one of the picture sizes");
+    const customW = typeof b.w === "number" && Number.isFinite(b.w) ? Math.round(Math.min(DESIGN_LIMITS.frameMax, Math.max(DESIGN_LIMITS.frameMin, b.w))) : null;
+    const customH = typeof b.h === "number" && Number.isFinite(b.h) ? Math.round(Math.min(DESIGN_LIMITS.frameMax, Math.max(DESIGN_LIMITS.frameMin, b.h))) : null;
+    const hasCustomSize = customW !== null && customH !== null;
+    const format = b.format !== undefined ? formatOf(b.format) : hasCustomSize ? formatOf("custom") : null;
+    if (!format) throw new DesignError("Pick one of the picture sizes or give custom w and h");
+    const width = customW ?? format.w;
+    const height = customH ?? format.h;
     const have = (await readdir(dirOf(user.username)).catch(() => [] as string[])).filter((n) => n.endsWith(".json")).length;
     if (have >= DESIGN_LIMITS.designs) throw new DesignError(`An account holds up to ${DESIGN_LIMITS.designs} designs: delete one first`);
     const now = Date.now();
-    const d: Design = { id: randomUUID(), owner: user.username, name: "Untitled design", kind: format.kind, format: format.id, width: format.w, height: format.h, pages: [], pictures: [], createdAt: now, updatedAt: now };
+    const d: Design = { id: randomUUID(), owner: user.username, name: "Untitled design", kind: format.kind, format: format.id, width, height, pages: [], pictures: [], createdAt: now, updatedAt: now };
     const named = typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, DESIGN_LIMITS.name) : "";
     if (typeof b.session === "string" && typeof b.doc === "string") {
-      if (format.kind !== "carousel") throw new DesignError("A carousel's slides take a carousel size");
       const { title, slides, project } = await slidesOf(user, b.session, b.doc);
       d.name = named || title.slice(0, DESIGN_LIMITS.name) || d.name;
       d.from = { session: b.session, doc: b.doc };
@@ -1209,19 +1256,24 @@ designsApp.post("/", (c) =>
       if (project) d.project = project;
       d.pages = plainPages(slides.map((s) => s.words), d.width, d.height, slides.map((s) => s.id));
     } else if (typeof b.version === "string" && typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0) {
-      if (format.kind === "carousel") throw new DesignError("A video's frame takes the cover or the thumbnail size");
       const { frame, title: videoTitle } = await videoFrame(user.username, b.version, b.t);
       const title = typeof b.title === "string" ? b.title : "";
       d.name = named || (title.trim() || videoTitle).slice(0, DESIGN_LIMITS.name);
       d.from = { version: b.version, t: b.t };
       d.pages = [coverPage(await addPicture(d, frame, "jpg"), title, d.width, d.height)];
+    } else if (typeof b.version === "string" && b.t === undefined) {
+      const photo = await libraryPhoto(user.username, b.version);
+      const title = typeof b.title === "string" ? b.title : "";
+      d.name = named || (title.trim() || photo.title).slice(0, DESIGN_LIMITS.name);
+      d.from = { version: b.version };
+      d.pages = [coverPage(await addPicture(d, photo.bytes, photo.ext), title, d.width, d.height)];
     } else if (b.blank === true) {
       // a design of its own: empty frames to draw on (one when it does not say; `pages: 0` is an empty canvas, its frames made on it)
       const count = Number.isInteger(b.pages) ? Math.min(DESIGN_LIMITS.pages, Math.max(0, b.pages as number)) : 1;
       d.name = named || d.name;
       d.pages = withFrames(Array.from({ length: count }, (_, k) => ({ id: `p${k + 1}`, background: "#ffffff", layers: [] })), d.width, d.height);
-    } else throw new DesignError("Say what the design is of: a carousel piece (its project as session, and doc), a video's moment (version and t), or blank: true");
-    // made on its own, or from a video: in the brand project the window is in when that is the person's own, else the
+    } else throw new DesignError("Say what the design is of: a Workshop piece (session and doc), a library video moment (version and t), a library photo (version), or blank: true");
+    // made on its own, or from a video/photo: in the brand project the window is in when that is the person's own, else the
     // account's current one (the way a Workshop session gets its project)
     if (!pieceOf(d)) {
       const project = await resolveProjectId(user, typeof b.project === "string" ? b.project : null).catch(() => undefined);
@@ -1315,14 +1367,36 @@ designsApp.post("/:id/pages", (c) =>
     });
   }),
 );
-// what it made, to look at: the frames named in ?frames=<id>,<id> (else the first ones) as small pictures, with the words that do not fit
+// what it made, to look at: the frames named in ?frames=<id>,<id> (else the first ones) as small pictures, with the words that do not fit.
+// Per-frame-range cache avoids thrashing a single .look.json file when alternating between e.g. frames 1–6 and frames 7–12.
 designsApp.get("/:id/look", (c) =>
   answer(c, async () => {
     const d = await mine(c);
     const { pages } = await framesForAi(c.get("user"), d);
     const asked = (c.req.query("frames") ?? "").split(",").map((id) => pages.findIndex((p) => p.id === id && !p.loose) + 1).filter((n) => n > 0);
+    const which = [...new Set(asked.length ? asked : pages.flatMap((p, k) => (p.loose ? [] : [k + 1])))].slice(0, LOOK_FRAMES);
     const fonts = Object.fromEntries((await fontsOf(d.owner)).map((f) => [f.family, fontFile(d.owner, f)]));
-    return pagePictures(d, pages, [...new Set(asked.length ? asked : pages.flatMap((p, k) => (p.loose ? [] : [k + 1])))].slice(0, LOOK_FRAMES), picturesOf(d.owner, d.id), fonts);
+    const dir = picturesOf(d.owner, d.id);
+    const rangeKey = createHash("sha256")
+      .update(JSON.stringify({ which, pages: which.map((n) => pages[n - 1]), width: d.width, height: d.height, fonts: Object.entries(fonts).sort(), pictures: d.pictures }))
+      .digest("hex")
+      .slice(0, 24);
+    const cacheFile = path.join(dir, `.look-${which.join("-") || "none"}.json`);
+    try {
+      const cached = JSON.parse(await readFile(cacheFile, "utf8")) as { key?: string; result?: Awaited<ReturnType<typeof pagePictures>> };
+      if (cached.key === rangeKey && cached.result && Array.isArray(cached.result.pictures)) return cached.result;
+    } catch {
+      // cache miss or unreadable
+    }
+    const result = await pagePictures(d, pages, which, dir, fonts);
+    if (result.pictures.length) {
+      await mkdir(dir, { recursive: true }).catch(() => {});
+      const tmp = `${cacheFile}.${randomBytes(4).toString("hex")}.tmp`;
+      await writeFile(tmp, JSON.stringify({ key: rangeKey, result }))
+        .then(() => rename(tmp, cacheFile))
+        .catch(() => rm(tmp, { force: true }).catch(() => {}));
+    }
+    return result;
   }),
 );
 
@@ -1331,11 +1405,15 @@ designsApp.post("/:id/pictures", (c) =>
     const first = await mine(c);
     if (first.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
     const b = await body(c);
-    // the picture first (a video's moment is cut, an upload read): then, in the design's turn, onto it as it is now
+    // the picture first (a video's moment is cut, a library photo or upload read): then, in the design's turn, onto it as it is now
     let picture: { bytes: Buffer; ext: string; asked?: unknown };
     if (typeof b.version === "string" && typeof b.t === "number" && Number.isFinite(b.t) && b.t >= 0) {
       // a moment of a library video (an AI that designs has no file to send): copied in like any other picture
       picture = { bytes: (await videoFrame(first.owner, b.version, b.t)).frame, ext: "jpg" };
+    } else if (typeof b.version === "string" && b.t === undefined) {
+      // a library photo copied directly without video frame extraction
+      const photo = await libraryPhoto(first.owner, b.version);
+      picture = { bytes: photo.bytes, ext: photo.ext };
     } else {
       let sent: ReturnType<typeof parsePictureUpload>;
       try {

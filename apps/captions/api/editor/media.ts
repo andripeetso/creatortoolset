@@ -48,8 +48,18 @@ export function safeEditFile(editId: string, file: string): string {
   return resolved;
 }
 
-/** How long a download link in a bucket export works. */
-export const LINK_TTL_S = 86_400;
+/** Configurable download manifest TTL bounds (7–30 days) and default (7 days). */
+export const LINK_TTL_MIN_DAYS = 7;
+export const LINK_TTL_MAX_DAYS = 30;
+export const LINK_TTL_DEFAULT_DAYS = 7;
+export const LINK_TTL_S = LINK_TTL_DEFAULT_DAYS * 86_400;
+
+/** Clamps a requested manifest TTL in days to [7, 30], defaulting to 7 days. */
+export function clampManifestTtlDays(days?: number | string | null): number {
+  const n = typeof days === "string" ? Number(days) : days;
+  if (typeof n !== "number" || !Number.isFinite(n)) return LINK_TTL_DEFAULT_DAYS;
+  return Math.min(LINK_TTL_MAX_DAYS, Math.max(LINK_TTL_MIN_DAYS, Math.round(n)));
+}
 
 interface Row {
   id: string;
@@ -141,30 +151,57 @@ export async function measurable(versionId: string, sourceKey: string): Promise<
   return readable(versionId, sourceKey);
 }
 
+export interface RelativePathEntry {
+  relative: string;
+  original: string;
+  bundled?: boolean;
+}
+
 export interface MediaPaths {
-  /** source key → the path the timeline names: absolute on this server's disk, media/<name> (relative to the timeline) from a bucket */
+  /** source key → the path the timeline names: absolute on this server's disk, media/<name> (relative to the timeline) from a bucket or relative handover */
   files: Record<string, string>;
-  /** for a bucket library: each file's name and a download link (LINK_TTL_S) */
-  downloads: { name: string; url: string }[];
-  /** the edit's own clips (cards) a zip carries: the name under media/ and the file on this server */
+  /** for a bucket library: each file's name and a signed download link */
+  downloads: { name: string; url: string; expiresAt?: string }[];
+  /** the edit's own clips (cards, visuals, post-processed clips) a zip carries: the relative path under media/ and the file on this server */
   own: { name: string; file: string }[];
+  /** project-relative path map for multi-machine agency relinking */
+  relativeMap?: Record<string, RelativePathEntry>;
+  /** effective manifest TTL in days (clamped 7..30) */
+  ttlDays?: number;
   /** the first original the library's Upload refuses the server to hand out (decision 6): the export is refused with it */
   refused?: Received;
+}
+
+export interface MediaPathOptions {
+  /** Signed download manifest TTL in days (clamped 7..30, default 7). */
+  ttlDays?: number | string | null;
+  /** Emit project-relative `media/...` paths for every source (multi-machine agency handover). */
+  relative?: boolean;
 }
 
 /**
  * Paths for the sources `keys` of `edit`, making the media/ links they need: its footage, and whatever else the cut
  * plays from the library (B-roll). With `sources` (the timeline's), a clip that is the edit's own file (a card) gets its
- * place in the edit's folder, or, for a `zip`, a media/ path and a line in `own` so the zip carries the file itself.
+ * place in the edit's folder, or, for a `zip`/`relative`, a media/ path and a line in `own` so the zip carries the file itself.
  */
-export async function mediaPaths(edit: EditMeta, keys: string[], sources?: Record<string, TimelineSource>, zip = false, device?: string): Promise<MediaPaths> {
+export async function mediaPaths(
+  edit: EditMeta,
+  keys: string[],
+  sources?: Record<string, TimelineSource>,
+  zip = false,
+  device?: string,
+  opts?: MediaPathOptions,
+): Promise<MediaPaths> {
   // the asker's own computer (`device`): a file it has a place row for (whereis.ts), not gone there, is named where it is there
   const own = libraryDb().prepare(`SELECT ${OWN} AS path FROM asset_versions v WHERE v.id = ?`);
   const q = libraryDb().prepare(
     `SELECT v.id, a.title, a.library_id, v.source_key, v.source_path, v.mac_path, v.mime, l.storage_kind FROM asset_versions v
      JOIN assets a ON a.id = v.asset_id JOIN libraries l ON l.id = a.library_id WHERE v.id = ?`,
   );
-  const out: MediaPaths = { files: {}, downloads: [], own: [] };
+  const ttlDays = clampManifestTtlDays(opts?.ttlDays);
+  const ttlS = ttlDays * 86_400;
+  const useRelative = !!opts?.relative;
+  const out: MediaPaths = { files: {}, downloads: [], own: [], relativeMap: {}, ttlDays };
   const ids = [...new Set([...edit.sources, ...keys])];
   // the edit's footage first, in the order picked, so its names never change; then the clips only the cut names. A file
   // marked Blur faces is named by its blurred render, under its own id
@@ -178,17 +215,23 @@ export async function mediaPaths(edit: EditMeta, keys: string[], sources?: Recor
     if (!file) continue;
     const at = safeEditFile(edit.id, file);
     const name = `${k}${path.extname(file)}`;
-    out.files[k] = zip ? `media/${name}` : at;
-    if (zip && existsSync(at)) out.own.push({ name, file: at });
+    const rel = `media/${name}`;
+    const bundled = zip && existsSync(at);
+    out.files[k] = zip || useRelative ? rel : at;
+    if (bundled) out.own.push({ name, file: at });
+    out.relativeMap![k] = { relative: rel, original: at, bundled };
   }
   const dir = path.join(editDir(edit.id), "media");
   for (const r of rows.filter((x) => keys.includes(x.id))) {
     const name = names[r.id]!;
+    const rel = `media/${name}`;
     // a bucket or Bunny zone that signs links: the worker downloads the file itself
     // a file indexed on a Mac: the timeline names it where it is there, for the editor on that Mac
     const there = device ? (own.get(device, r.play ?? r.id) as { path: string | null } | undefined)?.path : null;
     if (there || r.mac_path) {
-      out.files[r.id] = there || r.mac_path!;
+      const orig = there || r.mac_path!;
+      out.files[r.id] = useRelative ? rel : orig;
+      out.relativeMap![r.id] = { relative: rel, original: orig };
       continue;
     }
     // under Upload none (or a setting that keeps no original) the server hands out no copy of it, except to the owner's
@@ -196,22 +239,73 @@ export async function mediaPaths(edit: EditMeta, keys: string[], sources?: Recor
     // indexed in place) is only named, never sent; anything else is refused
     const gate = await mayServe({ id: r.library_id, versionId: r.play ?? r.id }, "original", { toComputer: true });
     if (!gate.ok) {
-      if (r.source_path) out.files[r.id] = r.source_path;
-      else out.refused ??= gate;
+      if (r.source_path) {
+        out.files[r.id] = useRelative ? rel : r.source_path;
+        out.relativeMap![r.id] = { relative: rel, original: r.source_path };
+      } else out.refused ??= gate;
       continue;
     }
-    const at = r.storage_kind === "local" ? null : await blobs.locate(r.source_key, LINK_TTL_S, { download: name });
+    // AWS S3 SigV4 presigned URLs cap X-Amz-Expires at 7 days (604800s); Bunny and manifest metadata honor up to 30 days
+    const urlTtlS = r.storage_kind === "s3" ? Math.min(ttlS, 7 * 86_400) : ttlS;
+    const at = r.storage_kind === "local" ? null : await blobs.locate(r.source_key, urlTtlS, { download: name });
     if (at?.kind === "url") {
-      out.files[r.id] = `media/${name}`;
-      out.downloads.push({ name, url: at.url });
+      out.files[r.id] = rel;
+      out.downloads.push({ name, url: at.url, expiresAt: new Date(Date.now() + urlTtlS * 1000).toISOString() });
+      out.relativeMap![r.id] = { relative: rel, original: r.source_path ?? rel };
     } else if (r.source_path) {
-      out.files[r.id] = r.source_path;
+      out.files[r.id] = useRelative ? rel : r.source_path;
+      out.relativeMap![r.id] = { relative: rel, original: r.source_path };
     } else {
       await mkdir(dir, { recursive: true });
-      const at = path.join(dir, name);
-      await place(await blobs.localCopy(r.source_key), at);
-      out.files[r.id] = at;
+      const localPath = path.join(dir, name);
+      await place(await blobs.localCopy(r.source_key), localPath);
+      out.files[r.id] = useRelative ? rel : localPath;
+      out.relativeMap![r.id] = { relative: rel, original: localPath };
     }
   }
   return out;
+}
+
+/**
+ * Applies post-processing clip files (`postFiles(editId, variant)`) onto `m`.
+ * In zip/relative handovers, post-processed clips are rewritten to project-relative `media/post/<file>`
+ * and queued into `m.own` for zip bundling instead of leaking broken server-disk absolute paths.
+ */
+export function applyPostFiles(m: MediaPaths, post: Record<string, string>, opts: { zip?: boolean; relative?: boolean } = {}): void {
+  const entries = Object.entries(post);
+  if (!entries.length) return;
+  const seen = new Set(m.own.map((o) => o.name.toLowerCase()));
+  m.relativeMap ??= {};
+  for (const [k, file] of entries) {
+    if (!file) continue;
+    const ext = path.extname(file) || path.extname(m.files[k] ?? "");
+    const base = safe(path.basename(file, path.extname(file)));
+    let relName = `post/${base}${ext}`;
+    for (let n = 2; seen.has(relName.toLowerCase()); n++) relName = `post/${base} ${n}${ext}`;
+    seen.add(relName.toLowerCase());
+    const rel = `media/${relName}`;
+    const prev = m.files[k];
+    if (opts.zip || opts.relative) {
+      m.files[k] = rel;
+      const bundled = !!opts.zip && existsSync(file);
+      if (bundled) {
+        // Drop any earlier own entry replaced by this post-processed clip
+        if (prev?.startsWith("media/")) {
+          const prevRel = prev.slice("media/".length);
+          const idx = m.own.findIndex((o) => o.name === prevRel);
+          if (idx >= 0) m.own.splice(idx, 1);
+        }
+        m.own.push({ name: relName, file });
+      }
+      if (prev?.startsWith("media/")) {
+        const prevRel = prev.slice("media/".length);
+        const dlIdx = m.downloads.findIndex((d) => d.name === prevRel);
+        if (dlIdx >= 0) m.downloads.splice(dlIdx, 1);
+      }
+      m.relativeMap[k] = { relative: rel, original: prev ?? file, bundled };
+    } else {
+      m.files[k] = file;
+      m.relativeMap[k] = { relative: rel, original: file, bundled: false };
+    }
+  }
 }

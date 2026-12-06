@@ -52,17 +52,52 @@ export const PUNCHES = [
 ] as const;
 
 /**
- * The working sizes a style can name: the frame the cut's sources are fitted into. None named = the footage's own size,
- * as before styles had one. Vertical only: the OTIO export carries no frame size (Resolve makes the timeline at its
- * project's), and only these two are what the sources' framing, the preview and both exports were checked at.
+ * The working sizes a style can name: the frame the cut's sources are fitted into. None named (null / "footage") =
+ * match the primary source footage's own size. Supports landscape (16:9), vertical (9:16), square (1:1), and 4:5 portrait.
  */
 export const WORKING_SIZES = [
-  { w: 1080, h: 1920, name: "1080×1920 (vertical HD)" },
-  { w: 2160, h: 3840, name: "2160×3840 (vertical 4K)" },
+  { w: 1080, h: 1920, name: "1080×1920 (9:16 HD)" },
+  { w: 2160, h: 3840, name: "2160×3840 (9:16 4K)" },
+  { w: 1920, h: 1080, name: "1920×1080 (16:9 HD)" },
+  { w: 3840, h: 2160, name: "3840×2160 (16:9 4K)" },
+  { w: 1080, h: 1080, name: "1080×1080 (1:1 square)" },
+  { w: 1080, h: 1350, name: "1080×1350 (4:5 portrait)" },
 ] as const;
+
+export const WORKING_SIZE_KEYS = [
+  "footage",
+  "1080x1920",
+  "2160x3840",
+  "1920x1080",
+  "3840x2160",
+  "1080x1080",
+  "1080x1350",
+] as const;
+export type WorkingSizeKey = (typeof WORKING_SIZE_KEYS)[number];
+export const DEFAULT_WORKING_SIZE_KEY: WorkingSizeKey = "footage";
+
 export interface WorkingSize {
   w: number;
   h: number;
+}
+
+/** Matches a WorkingSize object or "WxH" / "footage" key against WORKING_SIZES. Returns null for "footage"/null, undefined if invalid. */
+export function matchWorkingSize(raw: unknown): WorkingSize | null | undefined {
+  if (raw === null || raw === "footage") return null;
+  if (typeof raw === "string") {
+    const m = /^(\d+)x(\d+)$/i.exec(raw.trim());
+    if (!m) return undefined;
+    const w = Number(m[1]);
+    const h = Number(m[2]);
+    const hit = WORKING_SIZES.find((s) => s.w === w && s.h === h);
+    return hit ? { w: hit.w, h: hit.h } : undefined;
+  }
+  if (raw && typeof raw === "object") {
+    const z = raw as { w?: unknown; h?: unknown };
+    const hit = WORKING_SIZES.find((s) => s.w === z.w && s.h === z.h);
+    return hit ? { w: hit.w, h: hit.h } : undefined;
+  }
+  return undefined;
 }
 
 export interface EditingStyle {
@@ -132,7 +167,7 @@ export interface StyleProposal {
   /** what the AI saw, a few plain sentences */
   seen: string;
   /** the settings it would use; the notes are its words until the person keeps them */
-  style: Pick<EditingStyle, "name" | "notes" | "pace" | "punch" | "versions" | "targetS">;
+  style: Pick<EditingStyle, "name" | "notes" | "pace" | "punch" | "versions" | "targetS"> & { size?: WorkingSize | null };
   /** the look of the cards it read in the stills: a brief, and how many stills it keeps (GET …/stills/:n). Absent: no pictures read */
   animation?: { brief: string; stills: number };
   /** the workspace it was made in; listed there only */

@@ -25,34 +25,63 @@ export const passesDone = (id: string, variant: string): string[] => readStep(id
 /** The version's next pass; null when it has had them all, or the edit is not in passes. */
 export const nextPass = (e: EditMeta, variant: string): Pass | null => passesOf(e).find((p) => !passesDone(e.id, variant).includes(p)) ?? null;
 
-/** Records each version's pass as done (Carry on queued it). */
-export async function markPasses(id: string, queued: Record<string, Pass>): Promise<void> {
+const passLocks = new Map<string, Promise<void>>();
+async function withPassLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = passLocks.get(id) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const tail = prev.then(() => gate);
+  passLocks.set(id, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (passLocks.get(id) === tail) passLocks.delete(id);
+  }
+}
+
+async function writePasses(id: string, queued: Record<string, Pass>): Promise<void> {
   const all = readStep(id, "passes") ?? {};
-  for (const [v, p] of Object.entries(queued)) all[v] = [...(all[v] ?? []), p];
+  for (const [v, p] of Object.entries(queued)) {
+    const cur = all[v] ?? [];
+    all[v] = cur.includes(p) ? cur : [...cur, p];
+  }
   await saveStep(id, "passes", all);
+}
+
+/** Records each version's pass as done (Carry on queued it). */
+export function markPasses(id: string, queued: Record<string, Pass>): Promise<void> {
+  return withPassLock(id, () => writePasses(id, queued));
 }
 
 /**
  * Its cut `n` was approved in Review: the version's next pass is queued, once. Only for the cut filed last, while that cut
  * still names this pass as next (a second press, or one on an older cut, finds the pass recorded already) and nothing of
- * the version runs. True when it queued one.
+ * the version runs. True when it queued one. Serialized per edit so concurrent approvals cannot TOCTOU-race passes.json.
  */
-export async function approvePass(e: EditMeta, variant: string, next: string | undefined, actor: string | null): Promise<boolean> {
-  const p = nextPass(e, variant);
-  if (!p || next !== PASS_WORD[p]) return false;
-  const db = libraryDb();
-  if (db.prepare("SELECT 1 FROM edit_jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(`${e.id}:${variant}`)) return false;
-  await markPasses(e.id, { [variant]: p });
-  enqueueJob(db, e.workspaceId, `${e.id}:${variant}`, p, actor, true, "edit_jobs");
-  return true;
+export function approvePass(e: EditMeta, variant: string, next: string | undefined, actor: string | null): Promise<boolean> {
+  return withPassLock(e.id, async () => {
+    const p = nextPass(e, variant);
+    if (!p || next !== PASS_WORD[p]) return false;
+    const db = libraryDb();
+    if (db.prepare("SELECT 1 FROM edit_jobs WHERE (version_id = ? OR version_id = ?) AND state IN ('queued', 'running')").get(`${e.id}:${variant}`, `${e.id}:`)) return false;
+    await writePasses(e.id, { [variant]: p });
+    enqueueJob(db, e.workspaceId, `${e.id}:${variant}`, p, actor, true, "edit_jobs");
+    return true;
+  });
 }
 
 /** A version cut again starts its passes over. Nothing is written for a version with no record. */
-export async function clearPasses(id: string, variant: string): Promise<void> {
-  const all = readStep(id, "passes");
-  if (!all?.[variant]) return;
-  delete all[variant];
-  await saveStep(id, "passes", all);
+export function clearPasses(id: string, variant: string): Promise<void> {
+  return withPassLock(id, async () => {
+    const all = readStep(id, "passes");
+    if (!all?.[variant]) return;
+    delete all[variant];
+    await saveStep(id, "passes", all);
+  });
 }
 
 /** The edit page's line: the earliest pass a drafted version still has, and whether the edit waits for Carry on. */

@@ -1,7 +1,10 @@
 import type { MiddlewareHandler } from "hono";
 import type { SessionUser } from "../users";
-import { inProjectOf } from "./project-of";
-import { getWorkspace, workspaceScope } from "./workshop/workspace";
+import { allSharedProjects, inProjectOf } from "./project-of";
+import { workspacesOf } from "./workspaces";
+import { getWorkspace, ownedProjects, workspaceScope } from "./workshop/workspace";
+
+export { workspaceScope };
 
 /**
  * Each workspace is kept apart, every tool alike. The app sends the workspace its window is in with every request
@@ -17,9 +20,30 @@ export const inRequestWorkspace: MiddlewareHandler = (c, next) => {
   return workspaceScope.run({ id }, next);
 };
 
-/** The workspace this request works in; undefined for a person with no workspace. */
-export const currentWorkspaceId = async (user: SessionUser): Promise<string | undefined> =>
-  (await getWorkspace(user)).currentProjectId ?? undefined;
+/** Checks whether `id` is a valid workspace (owned project, shared project across any team, or team workspace) for `user`. */
+async function canAccessWorkspace(user: SessionUser, id: string): Promise<boolean> {
+  const [own, shared] = await Promise.all([ownedProjects(user.username), allSharedProjects(user.username)]);
+  if (own.some((p) => p.id === id) || shared.some((p) => p.id === id)) return true;
+  return workspacesOf(user.username).some((w) => w.id === id);
+}
+
+/**
+ * Explicitly named workspace (`asked` or X-CT-Workspace / workspaceScope), verified against the user's owned &
+ * multi-team shared workspaces. Returns undefined when no explicit workspace was supplied or it is unauthorized
+ * (never silently guesses a shared client workspace).
+ */
+export async function explicitWorkspaceId(user: SessionUser, asked?: string): Promise<string | undefined> {
+  const id = asked ?? workspaceScope.getStore()?.id;
+  if (!id) return undefined;
+  return (await canAccessWorkspace(user, id)) ? id : undefined;
+}
+
+/** The workspace this request works in; undefined for a person with no workspace. Honors explicit X-CT-Workspace across all teams. */
+export const currentWorkspaceId = async (user: SessionUser): Promise<string | undefined> => {
+  const scoped = workspaceScope.getStore()?.id;
+  if (scoped && (await canAccessWorkspace(user, scoped))) return scoped;
+  return (await getWorkspace(user)).currentProjectId ?? undefined;
+};
 
 /**
  * The workspace a list answers for when its caller names none: the one this request works in (the app's header, a

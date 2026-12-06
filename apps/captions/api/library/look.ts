@@ -69,8 +69,10 @@ export interface PictureRead {
   cut: Float32Array;
   /** change from LAG_S before (0 until then) */
   lag: Float32Array;
-  /** each frame's junk ("" when it is a picture), from `looks` */
+  /** each frame's junk ("" when it is a picture), from `looks`: only "dark" or "flat" blackout/obstructed frames */
   junk?: string[];
+  /** each frame's neutral screen/UI detection (desktop, slide, web page, app interface) */
+  ui?: boolean[];
   /** where each frame changed from LAG_S before: CX×CY cells (row by row), mean |Δ| × 4, frames one after another */
   maps?: Uint8Array;
   /** how the picture is taken (qualityOf): each frame's bright end (its HI_PCT grey, 0..1), its move from the frame
@@ -144,10 +146,16 @@ export function looks(g: ArrayLike<number>, w: number, h: number, chroma?: Array
   return { luma: sum / (w * h) / 255, detail, panels: bw * bh ? flat / (bw * bh) : 0, tint: flat ? tint / flat : 0 };
 }
 
-/** Why a picture is no shot: "dark", "flat" (black, a fade, a loading screen) or "ui" (a desktop, page or menu: grey
- * flat panels); "" when it is one. */
-export const junkOf = ({ luma, detail, panels, tint = 0 }: { luma: number; detail: number; panels: number; tint?: number }) =>
-  luma < DARK ? "dark" : detail < FLAT ? "flat" : panels >= UI_PANELS && tint < UI_TINT ? "ui" : "";
+/**
+ * Why a picture is unusable footage: strictly "dark" (lens cap, pocket, dark blackout) or "flat" (solid-color blackout,
+ * fade-to-black, blank frame); "" otherwise. Screen recordings, slides, and UI panels are NEVER classified as junk.
+ */
+export const junkOf = ({ luma, detail }: { luma: number; detail: number; panels?: number; tint?: number }) =>
+  luma < DARK ? "dark" : detail < FLAT ? "flat" : "";
+
+/** Neutral detector for clean screen/UI frames (desktop, slides, app interface, web page) — never treated as junk. */
+export const isScreenUi = ({ luma, detail, panels, tint = 0 }: { luma: number; detail: number; panels: number; tint?: number }): boolean =>
+  luma >= DARK && detail >= FLAT && panels >= UI_PANELS && tint < UI_TINT;
 
 /**
  * Every frame of `src` (or of its stretch a..b s) at up to MAX_READ_FPS, FW×FH grey, compared with the one before and
@@ -242,6 +250,7 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
         };
         const lag: number[] = [];
         const junk: string[] = [];
+        const ui: boolean[] = [];
         const maps: Uint8Array[] = [];
         const diff = (x: Buffer, y: Buffer) => {
           let s = 0;
@@ -263,7 +272,9 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
             spreadBefore = sp;
             const back = ring.length > L ? ring[ring.length - 1 - L]! : undefined;
             lag.push(back ? diff(f, back) : 0);
-            junk.push(junkOf(looks(f, FW, FH, tint)));
+            const stats = looks(f, FW, FH, tint);
+            junk.push(junkOf(stats));
+            ui.push(isScreenUi(stats));
             hi.push(brightEnd(f));
             // where it moves: change in a cell with texture (a flat panel flipping from white to black is no action)
             const flat = flatCells(f);
@@ -304,6 +315,7 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
             cut: Float32Array.from(cut),
             lag: Float32Array.from(lag),
             junk,
+            ui,
             maps: all,
             hi: Float32Array.from(hi),
             shift: Float32Array.from(shift),
@@ -728,17 +740,22 @@ export function hudOf(read: PictureRead): number[] {
   return out;
 }
 
-/** A shot's frames [a, b) as a picture: why it is junk (JUNK_SHARE of its LAG_S samples junk, or it sits still) and
- * where it moves, the HUD left out. */
-function pictureOf(read: PictureRead, a: number, b: number, hud: number[]): Pick<IndexShot, "junk" | "moves"> {
+/**
+ * A shot's frames [a, b) as a picture: only truly unusable frames ("dark" / "flat" blackout/obstructed frames)
+ * become `junk`. Clean screen recordings, slides, and steady/static shots are tagged neutrally (`screen_ui`, `static_shot`)
+ * instead of being rejected as junk. Also computes where it moves, the HUD left out.
+ */
+function pictureOf(read: PictureRead, a: number, b: number, hud: number[]): Pick<IndexShot, "junk" | "moves" | "tags"> {
   if (!read.junk?.length || !read.maps) return {};
   const L = Math.max(1, Math.round(LAG_S * read.fps));
   const codes: string[] = [];
+  const uiFlags: boolean[] = [];
   const lags: number[] = [];
   const cols = new Array<number>(CX).fill(0);
   const rows = new Array<number>(CY).fill(0);
   for (let i = a; i < Math.max(a + 1, b) && i < read.junk.length; i += L) {
     codes.push(read.junk[i]!);
+    uiFlags.push(!!read.ui?.[i] || read.junk[i] === "ui");
     if (i < L) continue;
     lags.push(read.lag[i]!);
     for (let c = 0; c < CX * CY; c++) {
@@ -748,11 +765,20 @@ function pictureOf(read: PictureRead, a: number, b: number, hud: number[]): Pick
       rows[Math.floor(c / CX)] += v;
     }
   }
-  const bad = codes.filter(Boolean);
-  const junk = codes.length && bad.length / codes.length >= JUNK_SHARE ? bad.sort((x, y) => bad.filter((z) => z === y).length - bad.filter((z) => z === x).length)[0] : lags.length && median(lags) < STILL / 255 ? "still" : "";
+  const bad = codes.filter((c) => c === "dark" || c === "flat");
+  const junk = codes.length && bad.length / codes.length >= JUNK_SHARE ? bad.sort((x, y) => bad.filter((z) => z === y).length - bad.filter((z) => z === x).length)[0] : "";
+  const tags: string[] = [];
+  if (!junk) {
+    if (uiFlags.length && uiFlags.filter(Boolean).length / uiFlags.length >= JUNK_SHARE) tags.push("screen_ui");
+    if (lags.length && median(lags) < STILL / 255) tags.push("static_shot");
+  }
   const tot = cols.reduce((x, y) => x + y, 0);
   const r3 = (x: number) => Math.round(x * 1000) / 1000;
-  return { ...(junk ? { junk } : {}), ...(tot > 0 ? { moves: { cols: cols.map((x) => r3(x / tot)), rows: rows.map((x) => r3(x / tot)) } } : {}) };
+  return {
+    ...(junk ? { junk } : {}),
+    ...(tags.length ? { tags } : {}),
+    ...(tot > 0 ? { moves: { cols: cols.map((x) => r3(x / tot)), rows: rows.map((x) => r3(x / tot)) } } : {}),
+  };
 }
 
 /** Tiles a sheet: COLS across, up to ROWS down, one frame (the middle) per shot */
@@ -876,10 +902,10 @@ export function lookPrompt(lines: string[], story: boolean, workspace = "", rate
     system:
       "You look at contact sheets of footage for a video editor, so it can pick shots without watching them. For each numbered " +
       "shot say in a few words what is seen: the subject, the action, the setting and the kind of shot (wide, close, screen, text). " +
-      // a rated look's action 0 is its junk; the AI Editor's own look marks junk in words (isJunk)
+      // a rated look's action 0 + clear: false marks unusable frames; the unrated look marks truly unusable frames with "junk:"
       (rated
         ? `${RATE_RUBRIC} `
-        : 'A shot that shows no action, only a map, an inventory, a menu, character select, a loading screen, a chat window, a desktop, a dark or empty frame, or mostly a game\'s buttons and bars, begins with "junk:" and that kind ("junk: map", "junk: menu", "junk: loading", "junk: dark", "junk: ui"). ') +
+        : 'Reserve "junk:" strictly for unusable footage — lens cap, pocket, dark blackout, severe unreadable blur, or accidental floor/obstructed-lens frames ("junk: dark", "junk: blur", "junk: floor", "junk: obstructed"). Never mark screen recordings, desktops, slides, code, app UIs, or steady static shots as junk; describe them plainly instead. ') +
       `${RULE} Answer with JSON only.`,
     user: [
       ...(workspace
@@ -894,15 +920,15 @@ export function lookPrompt(lines: string[], story: boolean, workspace = "", rate
 }
 
 /**
- * How a rated look scores each shot (lookPrompt `rated`): the opening sentence is word for word as measured on
- * 2026-11-15 (tasks/flywheel stage 1.0, where three frames a stretch scored 97% of dull stretches 2 or lower and 95% of
- * action ones 3 or higher; only 0 and 5 are named, since steps between were not measured), followed by guidance to
- * flag camera-handling/accidental frames and note framing when helpful.
+ * How a rated look scores each shot (lookPrompt `rated`): action 0..5, clear boolean, and up to three tags.
+ * Reserves `action: 0, clear: false` strictly for unusable camera-handling / lens-cap / pocket / blackout /
+ * severe-blur / floor footage, and describes clean screen recordings, slides, and steady shots neutrally.
  */
 export const RATE_RUBRIC =
-  "For each shot also give action from 0 to 5: 0 nothing changes (a menu, loading, standing), 5 a peak; clear: the main subject " +
+  "For each shot also give action from 0 to 5: 0 static/minimal movement, 5 a peak of motion; clear: the main subject " +
   "is easy to see; and up to three tags, free words. " +
-  "Camera handling, putting the camera away, aiming at the floor, ceiling, pocket, or an obstructed lens, and accidental " +
+  "Treat clean screen recordings, desktop UIs, slides, and steady/static shots as valid footage (clear: true, tagged neutrally e.g. screen_ui or static_shot), never as junk. " +
+  "Camera handling, putting the camera away, lens cap, pocket, dark blackout, severe unreadable blur, aiming at the floor, ceiling, or an obstructed lens, and accidental " +
   'start-stop frames must be rated action: 0, clear: false and described plainly (e.g. "camera pointed at floor, putting camera away"). ' +
   "Note shot framing/scale (wide, medium, close-up, detail) and any visible camera move or framing flow across the frames (e.g. pulling out, pushing in, panning, close → wide) naturally in the short description or tags.";
 

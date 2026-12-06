@@ -24,8 +24,10 @@ export const PLAN_MAX_CARDS = 12;
 export const CARD_TEXT_MAX = 160;
 /** Characters in a card's per-card creative direction note at most. */
 export const CARD_NOTE_MAX = 1000;
-/** Seconds a card lasts at most: the Mac refuses a longer one (CardJobs.swift maxSeconds). */
-export const MAX_CARD_SECONDS = 30;
+/** Shortest card duration in seconds (supports snappy meme squiggles, reaction pop-ups, stingers). */
+export const MIN_CARD_SECONDS = 0.2;
+/** Seconds a card lasts at most (supports long continuous overlays, lower-thirds, and visualizers). */
+export const MAX_CARD_SECONDS = 300;
 /** The longest script taken from the AI, in characters. A longer answer is refused, never cut. */
 export const SCRIPT_MAX = 60_000;
 /** A version's cards are sent to be drawn at most this many times: the script as made, its fix when it threw on the Mac, and once more when the look at the stills corrects it. */
@@ -146,10 +148,15 @@ export const cardsFolder = (variant: string) => `cards/${variant}`;
 const stateFile = (editId: string, variant: string) => path.join(editDir(editId), "cards", `${variant}.json`);
 export const cardsDir = (editId: string, variant: string) => path.join(editDir(editId), cardsFolder(variant));
 export const scriptFile = (editId: string, variant: string) => path.join(cardsDir(editId, variant), "script.txt");
-/** Optional per-card script file (inert text on server; runs only inside the Mac sandbox). */
+/** Optional per-card script file (inert text on server; runs only inside the Mac/server sandbox). */
 export function cardScriptFile(editId: string, variant: string, id: string): string | null {
   if (!VARIANT.test(variant) || !CARD_ID_RE.test(id)) return null;
   return path.join(cardsDir(editId, variant), "scripts", `${id}.js`);
+}
+/** Optional precomputed per-card audio envelope JSON ({ rms, bass, beats, fps }). */
+export function cardAudioFile(editId: string, variant: string, id: string): string | null {
+  if (!VARIANT.test(variant) || !CARD_ID_RE.test(id)) return null;
+  return path.join(cardsDir(editId, variant), "audio", `${id}.json`);
 }
 /** The notes on one version's look sheets that make the cards again; then the go, or Make cards again. */
 export const MAX_SHEET_NOTES = 5;

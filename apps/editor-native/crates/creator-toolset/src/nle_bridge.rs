@@ -214,6 +214,9 @@ fn has_audio_ext(s: &str) -> bool {
 }
 
 pub fn source_kind_label(src: &crate::edj::EdjSource) -> &'static str {
+    if src.is_graphic() {
+        return "graphic";
+    }
     if src.is_still() || src.media_kind.as_deref() == Some("image") || src.kind.as_deref() == Some("image") {
         return "image";
     }
@@ -234,7 +237,8 @@ pub fn source_kind_label(src: &crate::edj::EdjSource) -> &'static str {
 }
 
 fn source_has_audio(src: &crate::edj::EdjSource) -> bool {
-    if source_kind_label(src) == "image" {
+    let kind = source_kind_label(src);
+    if kind == "image" || kind == "graphic" {
         return false;
     }
     if let Some(b) = src.extra.get("sound").and_then(Value::as_bool) {
@@ -354,6 +358,13 @@ pub fn state_view_with_options(
             }
             if let Some(link) = &it.link {
                 obj.insert("link".to_string(), Value::String(link.as_canonical_string()));
+            }
+            if !it.graphic_layers.is_empty() {
+                let tl_size = (edj.timeline.width.unwrap_or(1920).max(1), edj.timeline.height.unwrap_or(1080).max(1));
+                obj.insert(
+                    "graphic_layers".to_string(),
+                    Value::Array(crate::graphic_cmd::summarize_graphic_layers(&it.graphic_layers, tl_size, opts.include_details)),
+                );
             }
 
             if opts.include_details {
@@ -732,6 +743,8 @@ fn allowed_params(id: &str) -> Option<&'static [&'static str]> {
         "closeGap" | "lock" => &["track"],
         "move" => &["frames", "seconds"],
         "placeClip" => &["src", "track", "at", "in", "len", "mode", "withAudio", "gainDb", "coverZoom"],
+        "addGraphic" => &["at", "len", "track", "mode", "name", "text", "layers"],
+        "editGraphic" => &["name", "text", "layers", "replaceLayers", "removeLayers"],
         "swapTake" => &["src", "in", "len", "cuts"],
         "trimClip" => &["head", "tail", "ripple"],
         "slipClip" => &["delta"],
@@ -767,6 +780,16 @@ fn dispatch_command(s: &mut RunState, cmd: &NleRunCommand) -> Result<(), String>
         "split" | "delete" | "rippleDelete" | "rippleStart" | "rippleEnd" | "closeGap" | "move" | "setLength" | "enable" | "freezeFrame" | "nudgeBack"
         | "nudgeOn" | "nudgeBack5" | "nudgeOn5" | "lock" | "copy" | "cut" | "paste" | "duplicate" => exec_timeline_edit(s, cmd),
         "placeClip" | "swapTake" | "trimClip" | "slipClip" | "moveClip" | "setSpeed" | "setAudio" | "setFraming" => exec_surgical_cmd(s, cmd),
+        "addGraphic" => {
+            let (next_tl, key) = crate::graphic_cmd::exec_add_graphic(&s.tl, s.playhead, cmd)?;
+            s.tl = next_tl;
+            s.sel = vec![key];
+            Ok(())
+        }
+        "editGraphic" => {
+            s.tl = crate::graphic_cmd::exec_edit_graphic(&s.tl, &s.sel, cmd)?;
+            Ok(())
+        }
         "addMarker" | "editMarker" | "deleteMarker" | "prevMarker" | "nextMarker" => exec_marker_cmd(s, cmd),
         "addDissolve" | "addDipToBlack" | "addDipToWhite" | "transition" => exec_transition_cmd(s, cmd),
         "key" | "deleteKey" | "prevKey" | "nextKey" | "burnCaptions" => exec_inspector_cmd(s, cmd),

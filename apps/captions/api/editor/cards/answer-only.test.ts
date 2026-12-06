@@ -191,8 +191,8 @@ describe("what the questions are made of", () => {
   it("the plan, make and look questions are the ones origin/main asked before the fix call came, character for character", () => {
     const [plan, make, withPictures, look] = CALLS;
     const sent = [plan, make, withPictures, look].map((c) => c.prompt);
-    // re-pinned 2026-12-05 after documenting card.words/stage metadata, scaled draw limit, and overlay fade-ins in cards/prompts.ts
-    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("2ebd49b472095a293d8f866935105501571844294db2b2712c1fab3338824847");
+    // re-pinned 2026-12-05 for WS-11 universal motion graphics (policy-aware stage, card.audio, empty card.text, [0.2, 300]s clamp)
+    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("1f23efd9c9dbf7d01392093302e64e00b4e1e415b70fe665ce7c9c922aa679e5");
   });
 
   it("installed packs' text reaches the plan alone: the make, the look and the fix call take no text but the app's and the person's", () => {

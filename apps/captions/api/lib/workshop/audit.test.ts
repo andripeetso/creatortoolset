@@ -162,4 +162,13 @@ describe("AUDIT_SYSTEM", () => {
     expect(AUDIT_SYSTEM).toContain("newsletter");
     expect(AUDIT_SYSTEM).toContain("article");
   });
+
+  it("matches Unicode claims across non-ASCII scripts", () => {
+    expect(applyAuditWording("Esimene lause. Ärimees ütles 90 protsenti. Viimane.", "Ärimees ütles 90 protsenti.", "Ärimees ütles umbes poole.")).toBe(
+      "Esimene lause. Ärimees ütles umbes poole. Viimane.",
+    );
+    expect(applyAuditWording("Начало. Сон длится 8 часов. Конец.", "Сон длится 8 часов.", "Сон длится около 7–8 часов.")).toBe(
+      "Начало. Сон длится около 7–8 часов. Конец.",
+    );
+  });
 });

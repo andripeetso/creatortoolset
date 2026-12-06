@@ -141,7 +141,7 @@ export const CAROUSEL_TYPES: CarouselType[] = [
     min: 3,
     max: 12,
     prompt:
-      "The exchange is the structure. Prefix each area 'them:' (the parent/reader) or 'you:' (the reply). Them asks the question the reader is already thinking; you answer, then they react. Images are attachments in the thread. No conventional headline/body. Last beat can be a product question they asked, or a takeaway.",
+      "The exchange is the structure. Prefix each area 'them:' (the reader) or 'you:' (the reply). Them asks the question the reader is already thinking; you answer, then they react. Images are attachments in the thread. No conventional headline/body. Last beat can be a product question they asked, or a takeaway.",
   },
 ];
 
@@ -238,14 +238,14 @@ export function splitSlideAreas(text: string): string[] {
   return [raw];
 }
 
-const SPEAKER = /^(you|me|us|them|they|parent|reader|alex|coach)\s*:\s*/i;
+const SPEAKER = /^(you|me|us|them|they|reader|viewer|guest|client|customer|host|creator|coach)\s*:\s*/i;
 
 export function reviewThread(areas: string[]): ThreadMsg[] {
   const out: ThreadMsg[] = [];
   for (const a of areas) {
     const m = SPEAKER.exec(a);
     if (m) {
-      const who = /^(you|me|us|alex|coach)$/i.test(m[1]!) ? "you" : "them";
+      const who = /^(you|me|us|host|creator|coach)$/i.test(m[1]!) ? "you" : "them";
       out.push({ from: who, text: a.slice(m[0].length).trim() });
     } else {
       out.push({ from: out.length % 2 === 0 ? "them" : "you", text: a });

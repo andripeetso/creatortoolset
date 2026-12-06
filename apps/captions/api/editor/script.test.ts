@@ -439,3 +439,145 @@ describe("AI Editor script: the step", () => {
     expect(prompt.user).toContain("3 S2 2.2-3.8 [blurry] Blurry second half.");
   });
 });
+
+describe("long-form 2-stage Map-Reduce script planning & chronology", () => {
+  it("triggers 2-stage Map-Reduce on long transcripts (>120 sentences or >360s), bounds chapter concurrency, stitches chapters, and honors chronology === 'preserve'", async () => {
+    const {
+      CHAPTER_CONCURRENCY,
+      LONG_FORM_SENTENCES,
+      buildClipUnits,
+      isLongFormTranscript,
+      normalizeOutline,
+      outlinePrompt,
+      parseOutline,
+      planLongFormScript,
+    } = await import("./script");
+
+    // 180 sentences spanning 18 minutes across 3 sources (60 sentences / 6 min each)
+    const longSentences: Sentence[] = Array.from({ length: 180 }, (_, k) => {
+      const clip = Math.floor(k / 60);
+      const local = k % 60;
+      const src = `ver_long_${clip + 1}`;
+      return {
+        n: k + 1,
+        src,
+        text: `long sentence ${k + 1} in clip ${clip + 1}`,
+        s: local * 6,
+        e: local * 6 + 5,
+        w0: local * 5,
+        w1: local * 5 + 4,
+      };
+    });
+    expect(longSentences.length).toBeGreaterThan(LONG_FORM_SENTENCES);
+    expect(isLongFormTranscript(longSentences)).toBe(true);
+    expect(isLongFormTranscript(sentences)).toBe(false);
+
+    // Chronology preservation in scriptPrompt: included ONLY when chronology === "preserve"
+    const preservePrompt = scriptPrompt({
+      sentences,
+      titles: { ver_a: "Take A", ver_b: "Take B" },
+      brief: "Chronological vlog",
+      script: "",
+      versions: 1,
+      targetS: 60,
+      chronology: "preserve",
+    });
+    expect(preservePrompt.system).toMatch(/chronological order/i);
+    const reorderPrompt = scriptPrompt({
+      sentences,
+      titles: { ver_a: "Take A", ver_b: "Take B" },
+      brief: "Chronological vlog",
+      script: "",
+      versions: 1,
+      targetS: 60,
+      chronology: "reorder_script",
+    });
+    expect(reorderPrompt.system).not.toMatch(/chronological order/i);
+
+    const units = buildClipUnits(longSentences, { ver_long_1: "Intro", ver_long_2: "Middle", ver_long_3: "Outro" });
+    expect(units.length).toBeGreaterThanOrEqual(4);
+
+    // normalizeOutline enforces chronological order when chronology === "preserve" even if AI proposes reversed units
+    const reversedRaw = parseOutline(
+      JSON.stringify({
+        chapters: [
+          { id: "C1", title: "Late", units: [units.at(-1)!.index] },
+          { id: "C2", title: "Early", units: [1] },
+        ],
+      }),
+    );
+    const normPreserve = normalizeOutline(reversedRaw, units, "preserve");
+    const flatPreserve = normPreserve.flatMap((c) => c.units);
+    for (let k = 1; k < flatPreserve.length; k++) {
+      expect(flatPreserve[k]!).toBeGreaterThan(flatPreserve[k - 1]!);
+    }
+
+    // outlinePrompt mentions chronological rule when chronology === "preserve"
+    expect(outlinePrompt({ units, brief: "Doc", script: "", targetS: 600, versions: 1, chronology: "preserve" }).system).toMatch(/chronological/i);
+
+    // End-to-end planLongFormScript: Stage 1 outline -> Stage 2 parallel chapters (concurrency <= 3) -> stitched RawScript
+    let active = 0;
+    let peak = 0;
+    let outlineCalls = 0;
+    const chapterSystems: string[] = [];
+    const stitched = await planLongFormScript(
+      {
+        sentences: longSentences,
+        titles: { ver_long_1: "Intro", ver_long_2: "Middle", ver_long_3: "Outro" },
+        brief: "Keep the full journey in order",
+        script: "",
+        versions: 2,
+        targetS: 600,
+        chronology: "preserve",
+      },
+      async (sys) => {
+        outlineCalls++;
+        expect(sys).toMatch(/chronological/i);
+        // 5 chapters so bounded concurrency (3) is actually exercised
+        const chunkSize = Math.ceil(units.length / 5);
+        return Array.from({ length: 5 }, (_, ci) => ({
+          id: `C${ci + 1}`,
+          title: `Chapter ${ci + 1}`,
+          goal: `Cover part ${ci + 1}`,
+          units: units.slice(ci * chunkSize, (ci + 1) * chunkSize).map((u) => u.index),
+        })).filter((c) => c.units.length > 0);
+      },
+      async (sys, user) => {
+        chapterSystems.push(sys);
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 15));
+        active--;
+        // Extract first two global sentence numbers listed in this chapter's prompt
+        const nums = [...user.matchAll(/^(\d+) S\d+ /gm)].map((m) => Number(m[1]));
+        const first = nums[0]!;
+        const second = nums[1] ?? first;
+        return {
+          lines: [
+            { id: "L1", text: `Line ${first}`, textOmitted: false, takes: [{ first, last: first, score: 0.9 }] },
+            { id: "L2", text: `Line ${second}`, textOmitted: false, takes: [{ first: second, last: second, score: 0.85 }] },
+          ],
+          versions: [
+            { name: "Main Cut", lines: ["L1", "L2"] },
+            { name: "Alt Cut", lines: ["L1"] },
+          ],
+        };
+      },
+    );
+
+    expect(outlineCalls).toBe(1);
+    expect(chapterSystems.length).toBeGreaterThanOrEqual(4);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(CHAPTER_CONCURRENCY);
+    for (const sys of chapterSystems) expect(sys).toMatch(/chronological order/i);
+    // Line IDs are uniquely namespaced per chapter and preserve chapter order across both versions
+    expect(stitched.versions).toHaveLength(2);
+    expect(stitched.lines.length).toBe(chapterSystems.length * 2);
+    expect(new Set(stitched.lines.map((l) => l.id)).size).toBe(stitched.lines.length);
+    const firstNums = stitched.versions[0]!.lines.map((id) => stitched.lines.find((l) => l.id === id)!.takes[0]!.first);
+    for (let k = 1; k < firstNums.length; k++) {
+      expect(firstNums[k]!).toBeGreaterThan(firstNums[k - 1]!);
+    }
+  });
+});
+

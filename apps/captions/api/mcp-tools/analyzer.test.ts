@@ -174,6 +174,13 @@ describe("instagram_post", () => {
     expect((await tool(anaKey, "instagram_post", { post: tumblers })).value.slides).toEqual([{ slide: 1, kind: "video", said: "Hands down, kick over the line", subtitles: true }]);
   });
 
+  it("instagram_search filters by platform=youtube and kind=youtube", async () => {
+    const byPlatform = (await tool(anaKey, "instagram_search", { platform: "youtube" })).value.posts as Array<{ id: string; platform?: string }>;
+    expect(byPlatform.map((p) => p.id)).toEqual([video]);
+    const byKind = (await tool(anaKey, "instagram_search", { kind: "youtube" })).value.posts as Array<{ id: string }>;
+    expect(byKind.map((p) => p.id)).toEqual([video]);
+  });
+
   it("cuts a long transcript and says so", async () => {
     const out = (await tool(anaKey, "instagram_post", { post: video })).value;
     expect(out.slides[0].said).toHaveLength(20_000);
@@ -199,7 +206,8 @@ describe("instagram_post", () => {
     expect(await tool(anaKey, "instagram_post", { post: nicos })).toEqual({ error: true, value: "Not found, or not this account's." });
     expect((await tool(nicoKey, "instagram_post", { post: nicos })).value.description).toBe("Nico's own saved roll");
     expect((await tool(anaKey, "instagram_post", { post: "@tinyacrobatics" })).value).toBe("That is an account, not a post: instagram_posts lists @tinyacrobatics's posts.");
-    expect((await tool(anaKey, "instagram_post", { post: "https://example.com/a/b" })).value).toBe('"https://example.com/a/b" is not a post\'s library id, link or shortcode.');
+    expect(await tool(anaKey, "instagram_post", { post: "https://example.com/a/b" })).toEqual(NOT_SAVED);
+    expect((await tool(anaKey, "instagram_post", { post: "not a url" })).value).toBe('"not a url" is not a post\'s library id, link or shortcode.');
     expect((await tool(anaKey, "instagram_post")).error).toBe(true);
   });
 });
@@ -319,7 +327,7 @@ describe("in the assistant's dock", () => {
     await tool(token, "instagram_post", { post: roll });
     const reply = ((await (await app.request("/api/assistant", { headers: { cookie } })).json()) as AssistantView).messages.at(-1)!;
     // the same step twice in a row is one line
-    expect(reply.steps).toEqual(["Saving to the Analyzer", "Searching your saved posts", "Reading the Instagram post"]);
+    expect(reply.steps).toEqual(["Saving to the Analyzer", "Searching your saved posts", "Reading the saved post"]);
     expect(reply.work).toEqual([{ id: `analyzer:${saved.id}`, kind: "link", title: "Saved post", href: `/instagram/${saved.id}`, status: "done", detail: "instagram.com/p/TinyDock1" }]);
     await app.request(`/api/devices/relay/${job.id}/done`, json({ text: "Done." }, { authorization: `Bearer ${mac.token}` }));
   });

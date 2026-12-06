@@ -30,7 +30,7 @@ const { libraryDb } = await import("../library/db");
 const { ensureLibrary } = await import("../library/access");
 const { setCurrentProjectId } = await import("../lib/workshop/workspace");
 const { saveMyKey } = await import("../my-keys");
-const { makeSfx, findSfx, SfxError } = await import("./sfx-make");
+const { makeSfx, findSfx, findSfxSemantic, sfxSimilarity, SFX_REUSE_THRESHOLD, SfxError } = await import("./sfx-make");
 const { voiceApp } = await import("./voice");
 
 /** ElevenLabs as the docs describe it: sound generation answers audio bytes. Every call is kept. */
@@ -123,26 +123,64 @@ describe("a sound effect made from a prompt", () => {
     await expect(makeSfx(user, { prompt: "Tiny Acrobatics bell" })).rejects.toThrow(/refused the key \(bad key\)/);
   });
 
-  it("reuses a library sound that matches the prompt's words, and asks ElevenLabs for nothing", async () => {
+  it("reuses a library sound that closely matches the prompt, and asks ElevenLabs for nothing", async () => {
     library = [sound("Tiny Acrobatics Door Creak")];
     const made = await makeSfx(user, { prompt: "an old door creaking" });
     expect(made).toEqual({ versionId: "v_Tiny_Acrobatics_Door_Creak", title: "Tiny Acrobatics Door Creak", seconds: 2 });
     expect(calls).toHaveLength(0);
   });
+
+  it("never reuses 'door whoosh' for 'heavy wooden door slam' and instead generates a fresh sound", async () => {
+    library = [sound("door whoosh", "whoosh")];
+    const made = await makeSfx(user, { prompt: "heavy wooden door slam", seconds: 1.5 });
+    expect("versionId" in made && made.title).toBe("heavy wooden door slam");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toEqual({ text: "heavy wooden door slam", duration_seconds: 1.5 });
+  });
 });
 
 describe("finding a sound already in the library", () => {
-  it("matches the words of the name or the type, and ignores words shorter than three letters", () => {
-    library = [sound("Tiny Acrobatics bell"), sound("pop 02", "pop")];
+  it("matches high-similarity names or types (>= 0.78), ignores words shorter than three letters, and rejects brittle 1-word overlap", () => {
+    library = [sound("bell ring"), sound("pop 02", "pop"), sound("door whoosh", "whoosh")];
     expect(findSfx("lib", ["pop"])?.src.name).toBe("pop 02");
-    expect(findSfx("lib", ["bell", "ring"])?.src.name).toBe("Tiny Acrobatics bell");
+    expect(findSfx("lib", ["bell", "ring"])?.src.name).toBe("bell ring");
     expect(findSfx("lib", ["an", "of"])).toBeNull();
     expect(findSfx("lib", ["thunder"])).toBeNull();
+
+    // Brittle 1-word noun overlap with conflicting acoustic action must NEVER reuse
+    expect(sfxSimilarity(["heavy", "wooden", "door", "slam"], "door whoosh", "whoosh")).toBeLessThan(0.2);
+    expect(findSfx("lib", ["heavy", "wooden", "door", "slam"])).toBeNull();
+    expect(sfxSimilarity(["heavy", "wooden", "door", "slam"], "wooden door slam", "hit")).toBeGreaterThanOrEqual(SFX_REUSE_THRESHOLD);
   });
 
-  it("prefers the sound with the most matching words", () => {
+  it("prefers the sound with the highest similarity", () => {
     library = [sound("door bell"), sound("door creak")];
     expect(findSfx("lib", ["door", "creak"])?.src.name).toBe("door creak");
+  });
+
+  it("uses semantic embedding cosine similarity (>= 0.78) when an embedder is configured", async () => {
+    library = [sound("door whoosh", "whoosh"), sound("heavy oak slam", "hit")];
+    const embed = vi.fn(async (texts: string[]) =>
+      texts.map((t) => {
+        if (t.includes("heavy wooden door slam")) return new Float32Array([1, 0]);
+        if (t.includes("door whoosh")) return new Float32Array([0.3, Math.sqrt(1 - 0.09)]); // cosine = 0.30 < 0.78
+        if (t.includes("heavy oak slam")) return new Float32Array([0.92, Math.sqrt(1 - 0.92 * 0.92)]); // cosine = 0.92 >= 0.78
+        return new Float32Array([0, 1]);
+      }),
+    );
+    const hit = await findSfxSemantic("lib", "heavy wooden door slam", { embed });
+    expect(hit?.src.name).toBe("heavy oak slam");
+
+    // When best embedding cosine is below 0.78, returns null instead of false reuse
+    library = [sound("door whoosh", "whoosh")];
+    const miss = await findSfxSemantic("lib", "heavy wooden door slam", { embed });
+    expect(miss).toBeNull();
+
+    // makeSfx forwards custom embedder and reuses on >= 0.78 without calling ElevenLabs
+    library = [sound("heavy oak slam", "hit")];
+    const reused = await makeSfx(user, { prompt: "heavy wooden door slam", embed });
+    expect(reused).toEqual({ versionId: "v_heavy_oak_slam", title: "heavy oak slam", seconds: 2 });
+    expect(calls).toHaveLength(0);
   });
 });
 

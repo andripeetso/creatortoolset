@@ -578,3 +578,86 @@ fn audit_regressions_unknown_params_ripple_safety_kind_label_and_local_paths() {
     .expect_err("trimClip with 2 refs must fail");
     assert!(multi_err.contains("one clip"), "unexpected error: {multi_err}");
 }
+
+#[test]
+fn add_graphic_and_edit_graphic_commands_and_state_view_layers() {
+    let tl: EdjTimeline = serde_json::from_str(EDJ_FIXTURE).expect("parse fixture");
+
+    // 1. addGraphic auto-places on free track above occupied V2 and exposes graphic_layers in nle_state
+    let added = run_commands(
+        &tl,
+        25,
+        &[],
+        &[cmd(
+            "addGraphic",
+            json!({
+                "len": 2.0,
+                "name": "Lower Third",
+                "layers": [
+                    { "kind": "shape", "name": "Bar", "shape": "rectangle", "size": [600, 110], "cornerRadius": 20, "fill": "#111318" },
+                    { "kind": "text", "name": "Speaker", "text": "Andri Peetso", "size": 56, "fill": "#FFFFFF", "background": { "color": "#000000", "opacity": 40, "radius": 12 } }
+                ]
+            }),
+            None,
+        )],
+    )
+    .expect("addGraphic ok");
+
+    // V2 (40..90) and V3 (10..135) are occupied in fixture, so [25..75] auto-tracks to V4
+    assert_eq!(added.state["selection"], json!(["V4:1"]));
+    let v4_clips = added.state["tracks"]["V4"]["clips"].as_array().expect("V4 clips");
+    assert_eq!(v4_clips.len(), 1);
+    let layers = v4_clips[0]["graphic_layers"].as_array().expect("graphic_layers summary");
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0]["kind"], json!("shape"));
+    assert_eq!(layers[1]["kind"], json!("text"));
+    assert_eq!(layers[1]["text"], json!("Andri Peetso"));
+    let speaker_uid = layers[1]["uid"].as_u64().expect("speaker uid");
+
+    // 2. editGraphic patches text layer by uid, adds a subtitle layer, and removes shape by name
+    let edited = run_commands(
+        &added.edj,
+        25,
+        &[],
+        &[cmd(
+            "editGraphic",
+            json!({
+                "name": "Updated Title",
+                "layers": [
+                    { "uid": speaker_uid, "text": "ANDRI PEETSO", "fill": "#5AD2FF" },
+                    { "action": "add", "kind": "text", "name": "Role", "text": "Founder", "size": 36, "position": [540, 1240] }
+                ],
+                "removeLayers": ["Bar"]
+            }),
+            Some(RefSpec::One("V4:1".to_string())),
+        )],
+    )
+    .expect("editGraphic ok");
+
+    let detailed = filmcraft_creator_toolset::state_view_with_options(
+        &edited.edj,
+        25,
+        None,
+        None,
+        &[],
+        &filmcraft_creator_toolset::StateViewOptions { include_details: true, include_sources: true, ..Default::default() },
+    );
+    let v4_after = &detailed["tracks"]["V4"]["clips"][0];
+    assert_eq!(v4_after["name"], json!("Updated Title"));
+    let layers_after = v4_after["graphic_layers"].as_array().expect("layers after");
+    assert_eq!(layers_after.len(), 2);
+    assert_eq!(layers_after[0]["text"], json!("ANDRI PEETSO"));
+    assert_eq!(layers_after[0]["fill"], json!("#5AD2FF"));
+    assert_eq!(layers_after[1]["name"], json!("Role"));
+    assert_eq!(layers_after[1]["text"], json!("Founder"));
+
+    // 3. Guardrails: addGraphic refuses V1, editGraphic refuses non-graphic clip
+    let v1_err = run_commands(&tl, 0, &[], &[cmd("addGraphic", json!({ "track": "V1", "text": "No" }), None)])
+        .expect_err("addGraphic on V1 must fail");
+    assert!(v1_err.contains("V2..V9"), "unexpected error: {v1_err}");
+
+    let non_graphic_err = run_commands(&tl, 0, &[], &[cmd("editGraphic", json!({ "text": "Nope" }), Some(RefSpec::One("V1:1".to_string())))])
+        .expect_err("editGraphic on video clip must fail");
+    assert!(non_graphic_err.contains("not a native graphic clip"), "unexpected error: {non_graphic_err}");
+}
+

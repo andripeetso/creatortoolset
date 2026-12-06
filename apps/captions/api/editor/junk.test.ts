@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FootageIndex, IndexSource } from "../../contracts/edit-plan";
-import type { Timeline } from "../../contracts/editor";
+import { defaultPolicyFor, type Timeline } from "../../contracts/editor";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
@@ -13,14 +13,16 @@ const dir = mkdtempSync(path.join(scratch, "editor-junk-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-junk-test-secret";
 
-const { focusOf, frameJunk, hudOf, isJunk, junkOf, looks, readPicture, shotsOf } = await import("./index");
+const { focusOf, frameClassify, frameJunk, hudOf, isJunk, isScreenUi, isStaticUiShot, junkOf, looks, readPicture, shotsOf } = await import("./index");
 const { junkAt, lastLook, placeShots, repairPlan, shotPool } = await import("./plan");
 const { shotFilter } = await import("./preview");
 const { blobs, libraryDb } = await import("../library/db");
 
 /**
- * Never a shot of nothing (a world map or a dark crop of a game's skill buttons in a cut is noise): dark, flat, still and screen-of-menus stretches never become shots, and a crop follows what moves,
- * off the HUD. Clips are drawn here, frame by frame, as grey video.
+ * Real junk (dark blackouts, flat/lens-cap frames, explicit AI junk) never becomes a shot, while screen recordings,
+ * white documents, UI panels, and static slides/maps are classified neutrally (`screen_ui` / `static_shot`) rather
+ * than discarded as junk — only excluded by high-motion montage policies (`montage_music` / `full_cover`).
+ * Clips are drawn here, frame by frame, as grey video.
  */
 const W = 320;
 const H = 144;
@@ -70,48 +72,86 @@ beforeAll(async () => {
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-describe("junk never becomes a shot", () => {
-  it("reads a dark clip as dark, a still map as no action, the hero's world as a picture", async () => {
+describe("junk vs neutral screen_ui / static_shot classification", () => {
+  it("flags dark blackouts as junk, classifies a still map neutrally (static_shot) instead of junk, and keeps world footage clean", async () => {
     expect(sources.dark!.shots.every((x) => x.junk === "dark")).toBe(true);
-    expect(sources.map!.shots.every((x) => x.junk === "still" || x.junk === "ui")).toBe(true);
+    expect(sources.map!.shots.every((x) => !x.junk)).toBe(true);
+    expect(sources.map!.shots.every((x) => isStaticUiShot(x))).toBe(true);
     expect(sources.world!.shots.some((x) => x.junk)).toBe(false);
     expect(shotPool(sources.dark!, 8)).toEqual([]);
-    expect(shotPool(sources.map!, 8)).toEqual([]);
+    // By default (e.g., screen demo / documentary / slides), static shots stay in the pool
+    expect(shotPool(sources.map!, 8).length).toBeGreaterThan(0);
+    // High-motion montage policies exclude static/UI shots cleanly
+    expect(shotPool(sources.map!, 8, "", { format: "montage_music", brollPolicy: "full_cover" })).toEqual([]);
     expect(shotPool(sources.world!, 8).length).toBeGreaterThan(0);
     expect(await frameJunk(at("dark.mp4"), 5, sources.dark!, [9, 16], { x: 0.5, y: 0.5 })).toBe("dark");
     expect(await frameJunk(at("world.mp4"), 5, sources.world!, [9, 16], { x: 0.5, y: 0.5 })).toBe("");
   });
 
-  it("reads a page of flat panels as a screen of menus, and the AI's junk mark as junk", () => {
+  it("classifies flat UI panels as screen_ui (not junk), keeps cartoons untagged, and honors explicit AI junk marks", () => {
     const page = new Float32Array(64 * 36).fill(60);
     for (let x = 4; x < 40; x++) page[4 * 64 + x] = 200;
     for (let y = 20; y < 36; y++) for (let x = 30; x < 64; x++) page[y * 64 + x] = (x * 37 + y * 91) % 255;
-    expect(junkOf(looks(page, 64, 36, new Float32Array(64 * 36).fill(10)))).toBe("ui"); // grey-navy panels
-    expect(junkOf(looks(page, 64, 36, new Float32Array(64 * 36).fill(80)))).toBe(""); // a cartoon's flat colours
+    const greyNavyLook = looks(page, 64, 36, new Float32Array(64 * 36).fill(10));
+    const cartoonLook = looks(page, 64, 36, new Float32Array(64 * 36).fill(80));
+    expect(junkOf(greyNavyLook)).toBe(""); // grey-navy UI panels are NOT junk
+    expect(isScreenUi(greyNavyLook)).toBe(true); // classified neutrally as screen_ui
+    expect(junkOf(cartoonLook)).toBe("");
+    expect(isScreenUi(cartoonLook)).toBe(false); // a cartoon's flat colours
     expect(isJunk({ desc: "junk: map of the world" })).toBe(true);
     expect(isJunk({ desc: "a knight fights two skeletons" })).toBe(false);
+    // Legacy cached "ui" / "still" junk labels are never discarded as junk
+    expect(isJunk({ junk: "ui" })).toBe(false);
+    expect(isJunk({ junk: "still" })).toBe(false);
+    expect(isJunk({ junk: "dark" })).toBe(true);
+    expect(isJunk({ junk: "flat" })).toBe(true);
   });
 
-  it("moves a planned shot off a junk stretch to action", () => {
-    const idx: FootageIndex = { sources: [sources.map!, sources.world!] };
-    const { plan, notes } = repairPlan({ kind: "hard edit", lead: "sources", shots: [{ at: 0, dur: 1.5, src: { source: "S1", inS: 3 } }] }, { index: idx, targetS: 0, size: { w: 1080, h: 1920, fps: 25 }, fixedSize: true, gen: [], brief: "" });
-    expect(junkAt(sources.map!, 3, 1.5)).toBe(true);
-    expect(plan.shots[0]!.src).toMatchObject({ source: "world" });
-    expect(notes.join(" ")).toMatch(/map, a menu, a loading screen or a dark stretch/);
+  it("moves a planned shot off dark junk, keeps static/UI shots by default, and excludes them under montage_music policy", () => {
+    // Dark blackout is always moved to action
+    const darkIdx: FootageIndex = { sources: [sources.dark!, sources.world!] };
+    const darkRes = repairPlan(
+      { kind: "hard edit", lead: "sources", shots: [{ at: 0, dur: 1.5, src: { source: "S1", inS: 3 } }] },
+      { index: darkIdx, targetS: 0, size: { w: 1080, h: 1920, fps: 25 }, fixedSize: true, gen: [], brief: "" },
+    );
+    expect(junkAt(sources.dark!, 3, 1.5)).toBe(true);
+    expect(darkRes.plan.shots[0]!.src).toMatchObject({ source: "world" });
+
+    // Static/UI map is preserved in default / screen_demo mode
+    const mapIdx: FootageIndex = { sources: [sources.map!, sources.world!] };
+    expect(junkAt(sources.map!, 3, 1.5)).toBe(false);
+    const keepRes = repairPlan(
+      { kind: "screen demo", lead: "sources", shots: [{ at: 0, dur: 1.5, src: { source: "S1", inS: 3 } }] },
+      { index: mapIdx, targetS: 0, size: { w: 1080, h: 1920, fps: 25 }, fixedSize: true, gen: [], brief: "" },
+    );
+    expect(keepRes.plan.shots[0]!.src).toMatchObject({ source: "map" });
+
+    // Under montage_music / full_cover policy, static/UI map is moved off to action
+    const montagePolicy = defaultPolicyFor("montage_music");
+    expect(junkAt(sources.map!, 3, 1.5, montagePolicy)).toBe(true);
+    const montageRes = repairPlan(
+      { kind: "hard edit", lead: "sources", shots: [{ at: 0, dur: 1.5, src: { source: "S1", inS: 3 } }] },
+      { index: mapIdx, targetS: 0, size: { w: 1080, h: 1920, fps: 25 }, fixedSize: true, gen: [], brief: "", policy: montagePolicy },
+    );
+    expect(montageRes.plan.shots[0]!.src).toMatchObject({ source: "world" });
+    expect(montageRes.notes.join(" ")).toMatch(/map, a menu, a loading screen or a dark stretch/);
   });
 
-  it("keeps a sunlit room with a bright white wall while still rejecting a white document page", async () => {
+  it("never discards sunlit rooms or white document/screen recordings as junk, while tagging documents neutrally as screen_ui", async () => {
     const still = (file: string, fill: (x: number, y: number) => number) => {
       const buf = Buffer.alloc(W * H * 5);
       for (let i = 0; i < 5; i++) for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) buf[i * W * H + y * W + x] = Math.max(0, Math.min(255, Math.round(fill(x, y))));
       execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", `${W}x${H}`, "-r", "25", "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", file], { input: buf });
     };
-    // ~30% bright white sunlit wall + textured room below: must not be rejected as UI
+    // ~30% bright white sunlit wall + textured room below
     still(at("sunlit.mp4"), (x, y) => (y < 44 ? 232 : land(x, y) + ((x + y) % 5) * 18));
-    // dense dark text lines on a pure white page (~75% pure white): rejected as UI
+    // dense dark text lines on a pure white page (~75% pure white): screen recording / document
     still(at("doc.mp4"), (x, y) => (y % 6 === 2 && x > 20 && x < W - 20 ? 30 : 250));
     expect(await frameJunk(at("sunlit.mp4"), 0.1, { w: W, h: H }, null)).toBe("");
-    expect(await frameJunk(at("doc.mp4"), 0.1, { w: W, h: H }, null)).toBe("ui");
+    expect(await frameJunk(at("doc.mp4"), 0.1, { w: W, h: H }, null)).toBe("");
+    const docClass = await frameClassify(at("doc.mp4"), 0.1, { w: W, h: H }, null);
+    expect(docClass.junk).toBe("");
+    expect(docClass.tags).toContain("screen_ui");
   });
 
   it("lastLook skips flawed stretches in the same source and never jumps to an unrelated clip when none are clean", async () => {

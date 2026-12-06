@@ -218,12 +218,12 @@ function foldIndex(s: string): { folded: string; at: number[] } {
 }
 
 function words(s: string): string[] {
-  return (fold(s).toLowerCase().match(/[a-z0-9]+(?:'[a-z0-9]+)?/g) ?? []).map((w) => NUM[w] ?? w);
+  return (fold(s).toLowerCase().match(/[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)?/gu) ?? []).map((w) => NUM[w] ?? w);
 }
 
 function sentenceSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
-  const re = /(?:\n\s*\n+)|(?<=[.!?])["']?\s+(?=[A-Z0-9\u201C"])/g;
+  const re = /(?:\n\s*\n+)|(?<=[.!?。！？])["'»”)]?\s+(?=[\p{Lu}\p{Lo}0-9\u201C"«])/gu;
   let start = 0;
   let m: RegExpExecArray | null;
   const push = (from: number, to: number) => {

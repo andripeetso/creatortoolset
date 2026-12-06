@@ -1,9 +1,15 @@
 import { Hono, type Context } from "hono";
-import { getCookie, setCookie } from "hono/cookie";
-import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
-import { promisify } from "node:util";
-import { secureAttr, type AuthVars } from "../auth";
-import { env } from "../lib/env";
+import { createHash, randomBytes } from "node:crypto";
+import type { AuthVars } from "../auth";
+import {
+  SHARE_PASSWORD_MAX,
+  checkShareUnlockRateLimit,
+  clearShareUnlockRateLimit,
+  hashSharePassword,
+  isShareCookieUnlocked,
+  setShareUnlockCookie,
+  verifySharePassword,
+} from "../lib/share-auth";
 import type { AssetCard, ShareCreated, ShareInput, ShareRow, SharedItem, SharedView } from "../../contracts/library";
 import { libraryRole } from "./access";
 import { libraryDb } from "./db";
@@ -30,19 +36,6 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{22}$/;
 const db = () => libraryDb();
 const notFound = (c: Context) => c.json({ error: "Not found", code: "not_found" }, 404);
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
-const scryptAsync = promisify(scrypt);
-
-async function hashPassword(pw: string): Promise<string> {
-  const salt = randomBytes(16);
-  return `scrypt$${salt.toString("hex")}$${(await scryptAsync(pw, salt, 32) as Buffer).toString("hex")}`;
-}
-
-async function checkPassword(pw: string, stored: string): Promise<boolean> {
-  const [, salt = "", hex = ""] = stored.split("$");
-  const want = Buffer.from(hex, "hex");
-  const got = (await scryptAsync(pw, Buffer.from(salt, "hex"), want.length)) as Buffer;
-  return got.length === want.length && timingSafeEqual(got, want);
-}
 
 interface ShareDb {
   token_hash: string;
@@ -148,15 +141,8 @@ function sharedItem(c: AssetCard, token: string, download: boolean): SharedItem 
 
 // The unlock cookie: an HMAC over the share's hash and its password hash, so changing the password locks everyone out.
 const unlockName = (tokenHash: string) => `ctl_share_${tokenHash.slice(0, 16)}`;
-const unlockValue = (s: ShareDb) => createHmac("sha256", env.appSecret).update(`${s.token_hash}:${s.password_hash}`).digest("hex");
-const unlocked = (c: Context, s: ShareDb) => {
-  if (!s.password_hash) return true;
-  const got = getCookie(c, unlockName(s.token_hash));
-  if (!got) return false;
-  const a = Buffer.from(got);
-  const b = Buffer.from(unlockValue(s));
-  return a.length === b.length && timingSafeEqual(a, b);
-};
+const unlocked = (c: Context, s: ShareDb) =>
+  isShareCookieUnlocked(c, unlockName(s.token_hash), s.token_hash, s.password_hash);
 
 // ---------- members ----------
 
@@ -176,7 +162,7 @@ shareApp.post("/:id/shares", async (c) => {
   const days = body.expiresInDays === undefined ? 7 : body.expiresInDays;
   if (!Number.isInteger(days) || days < 1 || days > 90) return c.json({ error: "Expiry is 1 to 90 days", code: "invalid" }, 400);
   const password = typeof body.password === "string" && body.password !== "" ? body.password : null;
-  if (password && password.length > 200) return c.json({ error: "Password is too long", code: "invalid" }, 400);
+  if (password && password.length > SHARE_PASSWORD_MAX) return c.json({ error: "Password is too long", code: "invalid" }, 400);
   if (!targetExists(libraryId, target.kind, target.id)) return notFound(c);
   // the creator may share only what the policies let them see: a link to one hidden asset is refused, and a collection
   // or piece with cards, all hidden from the creator, is refused too (a partly visible one shares what is visible)
@@ -191,7 +177,7 @@ shareApp.post("/:id/shares", async (c) => {
       `INSERT INTO shares (token_hash, library_id, target_kind, target_id, scope, password_hash, created_by, expires_at, views)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     )
-    .run(tokenHash, libraryId, target.kind, target.id, body.scope, password ? await hashPassword(password) : null, user.username, expiresAt);
+    .run(tokenHash, libraryId, target.kind, target.id, body.scope, password ? await hashSharePassword(password) : null, user.username, expiresAt);
   const created: ShareCreated = { id: tokenHash, token, url: `/library/s/${token}`, expiresAt };
   return c.json(created, 201);
 });
@@ -244,8 +230,8 @@ shareApp.patch("/shares/:tokenHash", async (c) => {
   if (b.scope !== undefined && b.scope !== "view" && b.scope !== "download") return c.json({ error: "A link is view or download", code: "invalid" }, 400);
   const days = b.expiresInDays;
   if (days !== undefined && (!Number.isInteger(days) || (days as number) < 1 || (days as number) > 90)) return c.json({ error: "Expiry is 1 to 90 days", code: "invalid" }, 400);
-  if (b.password !== undefined && b.password !== null && (typeof b.password !== "string" || b.password.length > 200)) return c.json({ error: "Password is too long", code: "invalid" }, 400);
-  const password = b.password === undefined ? s.password_hash : b.password ? await hashPassword(b.password as string) : null;
+  if (b.password !== undefined && b.password !== null && (typeof b.password !== "string" || b.password.length > SHARE_PASSWORD_MAX)) return c.json({ error: "Password is too long", code: "invalid" }, 400);
+  const password = b.password === undefined ? s.password_hash : b.password ? await hashSharePassword(b.password as string) : null;
   const scope = (b.scope as ShareDb["scope"] | undefined) ?? s.scope;
   const expiresAt = days === undefined ? s.expires_at : Date.now() + (days as number) * DAY;
   db().prepare("UPDATE shares SET scope = ?, expires_at = ?, password_hash = ? WHERE token_hash = ?").run(scope, expiresAt, password, hash);
@@ -272,43 +258,31 @@ publicShareApp.get("/s/:token", async (c) => {
 });
 
 // POST /api/library/s/:token/unlock { password } → 204 and the unlock cookie; 403 for a wrong password; 429 after
-// too many wrong ones on the link (MAX_WRONG in WINDOW_MS, counted in this process: ponytail, a shared store
-// when there is more than one server process)
-const MAX_WRONG = 10;
-const WINDOW_MS = 15 * 60_000;
-const MAX_PASSWORD_LEN = 256;
-const wrong = new Map<string, { n: number; resetAt: number }>();
-
+// too many wrong ones on the link (shared sliding-window limiter in api/lib/share-auth.ts)
 publicShareApp.post("/s/:token/unlock", async (c) => {
   const token = c.req.param("token");
   const s = liveShare(token);
   if (!s) return notFound(c);
   if (!s.password_hash) return c.body(null, 204);
-  const now = Date.now();
-  if (wrong.size > 1000) {
-    for (const [k, v] of wrong) if (v.resetAt <= now) wrong.delete(k);
-  }
-  const tries = wrong.get(s.token_hash);
-  if (tries && tries.resetAt > now && tries.n >= MAX_WRONG) {
+  const rl = checkShareUnlockRateLimit(c, "library", s.token_hash);
+  if (!rl.ok) {
+    c.header("Retry-After", String(rl.retryAfterS));
     return c.json({ error: "Too many wrong passwords. Try again later.", code: "rate_limited" }, 429);
   }
-  // Reserve the attempt before async scrypt so parallel guesses cannot bypass MAX_WRONG
-  const live = tries && tries.resetAt > now ? tries : { n: 0, resetAt: now + WINDOW_MS };
-  live.n += 1;
-  wrong.set(s.token_hash, live);
   const body = (await c.req.json().catch(() => null)) as { password?: unknown } | null;
   const pw = typeof body?.password === "string" ? body.password : "";
-  if (!pw || pw.length > MAX_PASSWORD_LEN || !(await checkPassword(pw, s.password_hash))) {
+  if (!pw || !(await verifySharePassword(pw, s.password_hash))) {
     return c.json({ error: "Wrong password", code: "forbidden" }, 403);
   }
-  wrong.delete(s.token_hash);
-  setCookie(c, unlockName(s.token_hash), unlockValue(s), {
-    httpOnly: true,
-    sameSite: "Lax",
-    path: `/api/library/s/${token}`,
-    maxAge: Math.max(0, Math.floor((s.expires_at - Date.now()) / 1000)),
-    secure: !!secureAttr(c),
-  });
+  clearShareUnlockRateLimit(c, "library", s.token_hash);
+  setShareUnlockCookie(
+    c,
+    unlockName(s.token_hash),
+    s.token_hash,
+    s.password_hash,
+    `/api/library/s/${token}`,
+    Math.max(0, Math.floor((s.expires_at - Date.now()) / 1000)),
+  );
   return c.body(null, 204);
 });
 

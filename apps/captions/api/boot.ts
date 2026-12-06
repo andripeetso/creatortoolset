@@ -24,7 +24,7 @@ import { libraryJobsAtRisk, releaseRunningJobs, startLibraryWorker } from "./lib
 import { resumeHeld } from "./library/held";
 import { killProcesses } from "./library/media/run";
 import { startTrashPurge } from "./library/trash";
-import { startWatchFolders, watchApp } from "./library/watch";
+import { startWatchFolders, stopWatchDirWatchers, watchApp } from "./library/watch";
 import { storageApp } from "./library/usage";
 import { editorApp } from "./editor/routes";
 import { nleBridgeApp } from "./editor/nle-bridge";
@@ -92,13 +92,14 @@ import { mountAdminRoutes, mountAnsweredRoutes, mountGatedRoutes, mountLibraryRo
 import { serverPlugins } from "./plugins.gen";
 import { clearLoadingMark, loadFolderPlugins, mountFolderPlugins, startFolderPlugin } from "./lib/folder-plugins";
 import { announceWrites, syncApp } from "./lib/sync";
-import { inRequestWorkspace } from "./lib/workspace-scope";
+import { currentWorkspaceId, inRequestWorkspace } from "./lib/workspace-scope";
+import { workspaceOf, workspacePermissionsOf } from "./lib/workspaces";
 import { guardPlugins, pluginGuard, pluginWorkspacesApp } from "./lib/plugin-workspaces";
 import { signInCallbackApp, signInStartApp } from "./sign-in";
 import { mcpChallenge, oauthApp } from "./oauth";
 import { cardApp } from "./mcp-cards";
 import { activityApp } from "./activity";
-import { VISITOR, mayChange, mayUse, touchActive, type SessionUser, type Tool } from "./users";
+import { VISITOR, mayChange, mayUse, touchActive, type SessionUser, type Tool, type WorkspacePermissions } from "./users";
 import { env, hasTeam, isCloud, serverKind } from "./lib/env";
 import { disableRequestTimeouts } from "./lib/incoming";
 import { startStallWatch } from "./lib/stalls";
@@ -246,8 +247,8 @@ const PUBLIC_DOC_GET = new RegExp(
 );
 // Content Workshop share links (workshop.ts workshopShareApp): the shared pieces' text and layouts, no account
 const PUBLIC_WORKSHOP = new RegExp(`^/api/workshop-share/${PUBLIC_UUID}(?:/deliveries/${PUBLIC_UUID}|/deliveries\\.zip)?$`, "i");
-// …and what a freelancer does on it: mark progress, upload the finals (2 GB each, streamed)
-const PUBLIC_WORKSHOP_WRITE = new RegExp(`^/api/workshop-share/${PUBLIC_UUID}/(?:progress|deliveries)$`, "i");
+// …and what a freelancer does on it: mark progress, upload the finals (2 GB each, streamed), unlock a password-protected share
+const PUBLIC_WORKSHOP_WRITE = new RegExp(`^/api/workshop-share/${PUBLIC_UUID}/(?:progress|deliveries|unlock)$`, "i");
 // review share links (a video or a project): reviewers read, comment and approve without an account
 export const PUBLIC_REVIEW = new RegExp(`^/api/review/[sp]/${PUBLIC_UUID}(?:/|$)`, "i");
 // Media Library share links (api/library/shares.ts): the shared view and its media, and the password unlock
@@ -322,16 +323,27 @@ export const WRITE_GATES: [string, Tool][] = [
 // NLE bridge POSTs enforce read-only per kind inside nle-bridge.ts (state/look are read-only; run checks mayChange("editor")).
 const NLE_BRIDGE_POST = /^\/api\/editor\/nle\/(?:wait|reply)$/;
 
-/** The app a write would change, when the account may only read it (WRITE_GATES); null for a read or an allowed write. */
-export function readOnlyFor(user: SessionUser, method: string, p: string): Tool | null {
+/** The app a write would change, when the account or workspace role may only read it (WRITE_GATES); null for a read or an allowed write. */
+export function readOnlyFor(user: SessionUser, method: string, p: string, ws?: WorkspacePermissions | null): Tool | null {
   if (method === "GET" || method === "HEAD") return null;
   if (method === "POST" && NLE_BRIDGE_POST.test(p)) return null;
   const gate = WRITE_GATES.find(([g]) => p === g || p.startsWith(g + "/"));
-  return gate && !mayChange(user, gate[1]) ? gate[1] : null;
+  return gate && !mayChange(user, gate[1], ws) ? gate[1] : null;
+}
+
+/** Active workspace RBAC permissions (`role`, `off`, `read`) for this request, or null when no workspace membership applies. */
+async function activeWorkspacePerms(user: SessionUser): Promise<WorkspacePermissions | null> {
+  if (user.role === "visitor") return null;
+  try {
+    const wsId = (await currentWorkspaceId(user)) ?? (hasTeam() ? workspaceOf(user.username)?.id : undefined);
+    return wsId ? workspacePermissionsOf(user.username, wsId) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * What a view-only sign-in (a plain browser, users.ts viewOnlyIn) still changes: its own sign-in and account (signing
+ * What a view-only sign-in still changes: its own sign-in and account (signing
  * out, a password, 2FA, joining a team by invite — never minting API keys or pairing links), and what a reviewer does
  * on a cut, as a share link's guest does: comments with their references, the approval, and its notifications read.
  * Every other write is refused.
@@ -413,16 +425,11 @@ app.route("/", cardApp((path, init) => Promise.resolve(app.request(path, init)))
 
 // each failed request, for the account's next Report a problem (bug-report.ts): before the gate, so its own refusals count
 app.use("/api/*", noteFailures);
+// the workspace the window is in (X-CT-Workspace): runs before the account gate so workspace RBAC checks see it (lib/workspace-scope.ts)
+app.use("/api/*", inRequestWorkspace);
 // account gate (active only when APP_SECRET is set — see api/auth.ts)
 app.use("/api/*", async (c, next) => {
   if (c.req.path.startsWith("/api/auth")) {
-    // a plain browser is view-only: still signs in/out and manages its own password/2FA, never mints API keys or pairing links
-    if (c.req.method !== "GET" && c.req.method !== "HEAD" && !VIEW_ONLY_WRITES.test(c.req.path)) {
-      const who = callerOf(c);
-      if (who.kind === "cookie" && who.user.viewOnly) {
-        return c.json({ error: "A browser is for viewing: changes are made in the Mac app", code: "READ_ONLY" }, 403);
-      }
-    }
     return next();
   }
   // an app Mac's relay (devices.ts): its ctd_ token only, never a cookie
@@ -465,7 +472,8 @@ app.use("/api/*", async (c, next) => {
     c.set("user", signedIn!);
     return c.json({ error: `Viewing as ${viewed.username}: read-only`, code: "VIEW_AS" }, 403);
   }
-  const user: SessionUser | null = viewed ? { ...sessionOf(viewed), viewOnly: true } : signedIn;
+  const baseSignedIn: SessionUser | null = signedIn?.viewOnly ? { ...signedIn, viewOnly: undefined } : signedIn;
+  const user: SessionUser | null = viewed ? { ...sessionOf(viewed), viewOnly: true } : baseSignedIn;
   if (
     c.req.method === "GET" &&
     (PUBLIC_CLIP_GET.test(c.req.path) ||
@@ -504,7 +512,7 @@ app.use("/api/*", async (c, next) => {
       return c.json({ error: "Your team signs in with Google or Apple: link one in Settings → Account", code: "LINK_SIGNIN" }, 403);
     }
     // and the same Read rule: a key uploads to Review only where Review may be changed
-    const keyRead = readOnlyFor(keyUser, c.req.method, c.req.path);
+    const keyRead = readOnlyFor(keyUser, c.req.method, c.req.path, await activeWorkspacePerms(keyUser));
     if (keyRead) return c.json({ error: `${TOOL_NAMES[keyRead]} is read-only for your account`, code: "READ_ONLY" }, 403);
     return next();
   }
@@ -515,27 +523,21 @@ app.use("/api/*", async (c, next) => {
     return c.json({ error: "Your team signs in with Google or Apple: link one in Settings → Account", code: "LINK_SIGNIN" }, 403);
   }
   const gate = TOOL_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
-  if (gate && !gate[1].some((t) => mayUse(user, t))) {
-    return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
-  }
   const write = c.req.method !== "GET" && c.req.method !== "HEAD";
   const writeGate = !write || (c.req.method === "POST" && NLE_BRIDGE_POST.test(c.req.path))
     ? undefined
     : WRITE_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
-  // a plain browser is for viewing (users.ts viewOnlyIn): its sign-in changes nothing here but what VIEW_ONLY_WRITES names
-  // (NLE bridge POSTs enforce read-only per kind in nle-bridge.ts so plain browsers can still reply to nle_state/nle_look)
-  if (user.viewOnly && write && !VIEW_ONLY_WRITES.test(c.req.path) && !(c.req.method === "POST" && NLE_BRIDGE_POST.test(c.req.path))) {
-    return c.json({ error: "A browser is for viewing: changes are made in the Mac app", code: "READ_ONLY" }, 403);
+  const wsPerms = gate || writeGate ? await activeWorkspacePerms(user) : null;
+  if (gate && !gate[1].some((t) => mayUse(user, t, wsPerms))) {
+    return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
   }
-  // what a view-only sign-in may still do passed above: here the account's own Read decides, as in the apps
-  if (writeGate && !mayChange({ ...user, viewOnly: undefined }, writeGate[1])) {
+  // Account-level and workspace-level Read/RBAC restrictions apply on every client (browser and native apps alike).
+  if (writeGate && !mayChange(user, writeGate[1], wsPerms)) {
     return c.json({ error: `${TOOL_NAMES[writeGate[1]]} is read-only for your account`, code: "READ_ONLY" }, 403);
   }
   if (!viewed) touchActive(user.username);
   return next();
 });
-// the workspace the window is in (X-CT-Workspace): every tool keeps its things to it (lib/workspace-scope.ts)
-app.use("/api/*", inRequestWorkspace);
 // live change notices (api/lib/sync.ts): every write below announces its topic to the writer's open tabs
 app.use("/api/*", announceWrites);
 app.route("/api/sync", syncApp);
@@ -807,6 +809,7 @@ if (workerFor) {
   // ask the new process (lib/sync.ts leave), so the old one exits well inside the kill_timeout.
   if (process.env.pm_id !== undefined)
     process.once("SIGINT", () => {
+      stopWatchDirWatchers();
       leave();
       server.close(() => process.exit(0));
     });
@@ -814,5 +817,8 @@ if (workerFor) {
   // then waits its 10 s and kills, with the app still taking work it can't finish, and the server is away that much
   // longer (the computers' relays retry a finished answer for about 20 s). Leave at once: what a restart must not lose
   // is on disk already (upload parts, replies being written).
-  process.once("SIGTERM", () => process.exit(0));
+  process.once("SIGTERM", () => {
+    stopWatchDirWatchers();
+    process.exit(0);
+  });
 }

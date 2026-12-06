@@ -182,4 +182,33 @@ describe.skipIf(rootReplaced)("AI Editor: edit in passes", () => {
     expect((await call("maker", "POST", `/api/editor/${id}/pass`)).status).toBe(409);
     expect(readStep(id, "passes")).toBeNull();
   });
+
+  it("concurrent approvePass calls on the same variant or sibling variants never TOCTOU-race passes.json", async () => {
+    const { approvePass } = await import("./passes");
+    const { readEdit } = await import("./store");
+    const anim = await json<{ id: string }>(call("maker", "POST", "/api/editor/animation-styles", { name: "Race cards" }));
+    const style = await json<{ id: string }>(call("maker", "POST", "/api/editor/styles", { name: "Race passes", passes: true, brollCollectionId: "col_a", animation: anim.id }));
+    const { id } = await json<{ id: string }>(call("maker", "POST", "/api/editor", { sources: ["ver_a"], style: style.id, versions: 2 }));
+    const meta = readEdit(id)!;
+
+    // 1) Duplicate concurrent approvals on v1: exactly one wins, passes.json records ["broll"] once
+    const [r1, r2, r3] = await Promise.all([
+      approvePass(meta, "v1", "B-roll", "maker"),
+      approvePass(meta, "v1", "B-roll", "maker"),
+      approvePass(meta, "v1", "B-roll", "maker"),
+    ]);
+    expect([r1, r2, r3].filter(Boolean)).toHaveLength(1);
+    expect(readStep(id, "passes")).toEqual({ v1: ["broll"] });
+
+    // Clear queued v1 job so v2 can also be tested cleanly alongside concurrent approvals
+    libraryDb().prepare("UPDATE edit_jobs SET state = 'done' WHERE edit_id = ?").run(id);
+
+    // 2) Concurrent approvals on v1 (next=cards) and v2 (next=B-roll): neither overwrites the other
+    const [v1Cards, v2Broll] = await Promise.all([
+      approvePass(meta, "v1", "cards", "maker"),
+      approvePass(meta, "v2", "B-roll", "maker"),
+    ]);
+    expect([v1Cards, v2Broll]).toEqual([true, true]);
+    expect(readStep(id, "passes")).toEqual({ v1: ["broll", "cards"], v2: ["broll"] });
+  });
 });

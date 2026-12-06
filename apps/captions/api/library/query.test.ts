@@ -189,3 +189,97 @@ describe("library asset query, sorted by the server", () => {
     expect(ids(page(sorted(), "lib_s", { sort: "best" }))).toEqual(["c5", "c4", "c3", "c2", "c1"]);
   });
 });
+
+describe("parseProbeMeta and probeMetaForVersions", () => {
+  it("computes upright dimensions, orientation, fps, codecs, audio, HDR, and file size while omitting null/unknown fields", async () => {
+    const { parseProbeMeta } = await import("./query");
+
+    // Portrait phone video stored rotated 90 degrees, HDR HLG, with GPS/extra fields that must never leak
+    const portrait = parseProbeMeta(
+      {
+        width: 3840,
+        height: 2160,
+        rotation: 90,
+        fps: 59.94123,
+        duration: 14.256,
+        vcodec: "hevc",
+        acodec: "aac",
+        hasAudio: true,
+        audioChannels: 2,
+        colorTransfer: "arib-std-b67",
+        gps: { lat: 59.4, lon: 24.7 },
+        rawPath: "/Users/secret/clip.mov",
+      },
+      { kind: "video", fileSizeBytes: 98_765_432 },
+    );
+    expect(portrait).toEqual({
+      width: 2160,
+      height: 3840,
+      orientation: "portrait",
+      fps: 59.94123,
+      durationS: 14.256,
+      hasVideo: true,
+      hasAudio: true,
+      audioChannels: 2,
+      vcodec: "hevc",
+      acodec: "aac",
+      colorTransfer: "arib-std-b67",
+      isHdr: true,
+      fileSizeBytes: 98_765_432,
+    });
+    expect(JSON.stringify(portrait)).not.toContain("gps");
+    expect(JSON.stringify(portrait)).not.toContain("secret");
+
+    // Library turn of 90 turns the rotated clip back to landscape, SDR bt709 -> isHdr: false
+    const turned = parseProbeMeta({ width: 1920, height: 1080, rotation: 90, turn: 90, colorTransfer: "bt709", vcodec: "h264", hasAudio: false });
+    expect(turned).toEqual({
+      width: 1920,
+      height: 1080,
+      orientation: "landscape",
+      hasVideo: true,
+      hasAudio: false,
+      vcodec: "h264",
+      colorTransfer: "bt709",
+      isHdr: false,
+    });
+
+    // Square image: omits video/audio codec fields
+    const sq = parseProbeMeta({ width: 1080, height: 1080 }, { kind: "image", fileSizeBytes: 5000 });
+    expect(sq).toEqual({ width: 1080, height: 1080, orientation: "square", hasVideo: false, hasAudio: false, fileSizeBytes: 5000 });
+
+    // Mac placeholder probe: never reports vcodec: "mac" or false hasAudio: false
+    const macPlaceholder = parseProbeMeta({ width: 1920, height: 1080, duration: 10, vcodec: "mac", hasAudio: false, rotation: 0 }, { kind: "video" });
+    expect(macPlaceholder).toEqual({ width: 1920, height: 1080, orientation: "landscape", durationS: 10, hasVideo: true });
+    expect(macPlaceholder).not.toHaveProperty("vcodec");
+    expect(macPlaceholder).not.toHaveProperty("hasAudio");
+  });
+
+  it("probeMetaForVersions batch-reads versions and scopes to libraryId when given", async () => {
+    const { probeMetaForVersions } = await import("./query");
+    const db = seed();
+    db.prepare("UPDATE asset_versions SET bytes = 4096, probe = ? WHERE id = 'v_a1'").run(
+      JSON.stringify({ width: 1920, height: 1080, fps: 30, duration: 12, vcodec: "h264", acodec: "aac", hasAudio: true, colorTransfer: "smpte2084" }),
+    );
+    db.prepare("UPDATE asset_versions SET bytes = 2048, probe = ? WHERE id = 'v_a4'").run(
+      JSON.stringify({ width: 1080, height: 1920, duration: 5, vcodec: "hevc" }),
+    );
+    const scoped = probeMetaForVersions(db, ["v_a1", "v_a4"], "lib_a");
+    expect(scoped.has("v_a1")).toBe(true);
+    expect(scoped.has("v_a4")).toBe(false);
+    expect(scoped.get("v_a1")).toEqual({
+      width: 1920,
+      height: 1080,
+      orientation: "landscape",
+      fps: 30,
+      durationS: 12,
+      hasVideo: true,
+      hasAudio: true,
+      vcodec: "h264",
+      acodec: "aac",
+      colorTransfer: "smpte2084",
+      isHdr: true,
+      fileSizeBytes: 4096,
+    });
+  });
+});
+

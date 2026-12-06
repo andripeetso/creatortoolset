@@ -660,6 +660,7 @@ const STREAMS: Record<string, string> = {
   "apps/captions/api/library/shares.ts": "mayServe: a shared link's media route (serveGate)",
   "apps/captions/api/library/bulk.ts": "mayServe: the library's zip of originals (skips any the Upload refuses)",
   "apps/captions/api/library/collections.ts": "mayServe: pieces zip (Save all). PASS: the cover frame and cover picture are pictures",
+  "apps/captions/api/mcp-tools/library.ts": "mayServe: media_look checks serveGate before reading a clip's play copy; thumb fallback is a derivative picture",
   "apps/captions/api/editor/media.ts": "mayServe: an export's originals (mediaPaths refuses them, 409)",
   "apps/captions/api/devices.ts": "PASS: a computer's own job reads (its footage copy, its transcript proxy, its copy file), not a viewer",
   "apps/captions/api/work/library-package.ts": "PASS: a computer's own job reads (the light proxy, the original for its proxy), not a viewer",

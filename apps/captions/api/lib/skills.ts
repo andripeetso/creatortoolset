@@ -33,7 +33,10 @@ import { ask, onComputer } from "../work/on-computer";
  */
 
 const USER = /^[a-zA-Z0-9._-]{1,64}$/;
+const SAFE_WS = /^[a-zA-Z0-9._-]{1,128}$/;
+const isSafeWs = (ws: string | undefined | null): ws is string => !!ws && SAFE_WS.test(ws) && !ws.includes("..");
 const fileOf = (username: string) => path.join(env.dataDir, "skills", `${username}.json`);
+export const workspaceSkillsFile = (workspaceId: string) => path.join(env.dataDir, "workspaces", workspaceId, "skills.json");
 /** Switches kept for shared skills: the newest ones (a removed pack leaves its switches behind). */
 const SWITCHES_KEPT = 200;
 
@@ -61,15 +64,36 @@ async function readState(username: string): Promise<State> {
   }
 }
 
-/** The account's own skills in the order they were added. Empty for an account with none, or a file nobody can read. */
-export async function listSkills(username: string): Promise<Skill[]> {
-  return (await readState(username)).skills;
+async function readWorkspaceState(workspaceId: string): Promise<Skill[]> {
+  if (!isSafeWs(workspaceId)) return [];
+  try {
+    const state = JSON.parse(await readFile(workspaceSkillsFile(workspaceId), "utf-8")) as { skills?: unknown };
+    return Array.isArray(state.skills) ? state.skills.filter(isSkill) : [];
+  } catch {
+    return [];
+  }
 }
 
-// one writer per person: add, change and remove read-modify-write the same file
+/** Custom skills scoped to a workspace ($DATA_DIR/workspaces/<workspaceId>/skills.json), shared across all members of that workspace. */
+export async function listWorkspaceSkills(workspaceId: string): Promise<Skill[]> {
+  return readWorkspaceState(workspaceId);
+}
+
+/** The account's own skills (plus workspace-level custom skills when `workspaceId` is given) in the order added. */
+export async function listSkills(username: string, workspaceId?: string | null): Promise<Skill[]> {
+  const own = (await readState(username)).skills;
+  if (!isSafeWs(workspaceId)) return own;
+  const ws = await readWorkspaceState(workspaceId);
+  if (!ws.length) return own;
+  const seen = new Set(own.map((s) => s.id));
+  return [...own, ...ws.filter((s) => !seen.has(s.id))];
+}
+
+// one writer per person or workspace: add, change and remove read-modify-write the same file
 const locks = new Map<string, Promise<unknown>>();
 function change<T>(username: string, fn: (state: State) => T): Promise<T> {
   if (!USER.test(username)) return Promise.reject(new SkillError("Sign in to keep skills."));
+  const key = `u:${username}`;
   const run = async () => {
     const state = await readState(username);
     const out = fn(state);
@@ -81,10 +105,30 @@ function change<T>(username: string, fn: (state: State) => T): Promise<T> {
     await rename(tmp, file);
     return out;
   };
-  const next = (locks.get(username) ?? Promise.resolve()).then(run, run);
+  const next = (locks.get(key) ?? Promise.resolve()).then(run, run);
   const settled = next.then(() => undefined, () => undefined);
-  locks.set(username, settled);
-  void settled.then(() => locks.get(username) === settled && locks.delete(username));
+  locks.set(key, settled);
+  void settled.then(() => locks.get(key) === settled && locks.delete(key));
+  return next;
+}
+
+function changeWorkspace<T>(workspaceId: string, fn: (skills: Skill[]) => T): Promise<T> {
+  if (!isSafeWs(workspaceId)) return Promise.reject(new SkillError("Invalid workspace id."));
+  const key = `w:${workspaceId}`;
+  const run = async () => {
+    const skills = await readWorkspaceState(workspaceId);
+    const out = fn(skills);
+    const file = workspaceSkillsFile(workspaceId);
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+    await writeFile(tmp, JSON.stringify({ skills }), { mode: 0o600 });
+    await rename(tmp, file);
+    return out;
+  };
+  const next = (locks.get(key) ?? Promise.resolve()).then(run, run);
+  const settled = next.then(() => undefined, () => undefined);
+  locks.set(key, settled);
+  void settled.then(() => locks.get(key) === settled && locks.delete(key));
   return next;
 }
 
@@ -182,6 +226,54 @@ export function removeSkill(username: string, id: string): Promise<boolean> {
   });
 }
 
+/** Add a custom skill scoped to a workspace, shared across all members of that workspace. */
+export function addWorkspaceSkill(workspaceId: string, raw: { name?: unknown; when?: unknown; body?: unknown; place?: unknown }): Promise<Skill> {
+  if (raw.place !== undefined && !isSkillPlace(raw.place)) return Promise.reject(new SkillError("A skill goes to one of the places Community → Skills lists."));
+  const place = placeOf(raw);
+  let draft: ReturnType<typeof draftOf>;
+  try {
+    draft = draftOf(raw, place);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  return changeWorkspace(workspaceId, (skills) => {
+    if (skills.length >= SKILL_LIMITS.perAccount) throw new SkillError(`A workspace keeps up to ${SKILL_LIMITS.perAccount} skills. Delete one first.`);
+    if (skills.some((s) => placeOf(s) === place && sameName(s.name, draft.name))) throw new SkillError(`This workspace already has a skill named "${draft.name}".`);
+    const now = Date.now();
+    const skill: Skill = { id: randomUUID(), ...(place !== "assistant" ? { place } : {}), ...draft, on: true, createdAt: now, updatedAt: now };
+    skills.push(skill);
+    if (tooManyOn(skills, place)) skill.on = false;
+    return skill;
+  });
+}
+
+/** Update a workspace-level custom skill. Null when not found. */
+export function updateWorkspaceSkill(workspaceId: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown }): Promise<Skill | null> {
+  return changeWorkspace(workspaceId, (skills) => {
+    const skill = skills.find((s) => s.id === id);
+    if (!skill) return null;
+    const place = placeOf(skill);
+    const wasOn = skill.on;
+    if (raw.name !== undefined || raw.when !== undefined || raw.body !== undefined) {
+      Object.assign(skill, draftOf({ name: raw.name ?? skill.name, when: raw.when ?? skill.when, body: raw.body ?? skill.body }, place));
+      if (skills.some((s) => s !== skill && placeOf(s) === place && sameName(s.name, skill.name))) throw new SkillError(`This workspace already has a skill named "${skill.name}".`);
+    }
+    if (typeof raw.on === "boolean") skill.on = raw.on;
+    if (skill.on && !wasOn && tooManyOn(skills, place)) throw new SkillError(TOO_MANY);
+    skill.updatedAt = Date.now();
+    return skill;
+  });
+}
+
+/** Remove a workspace-level custom skill. False when not found. */
+export function removeWorkspaceSkill(workspaceId: string, id: string): Promise<boolean> {
+  return changeWorkspace(workspaceId, (skills) => {
+    const at = skills.findIndex((s) => s.id === id);
+    if (at >= 0) skills.splice(at, 1);
+    return at >= 0;
+  });
+}
+
 /* ---- skills from Community packs and plug-ins ---- */
 
 const packSkillId = (packId: string, name: string) => `pack:${packId}:${skillNameKey(name)}`;
@@ -226,20 +318,20 @@ export function setSharedOn(username: string, id: string, on: boolean, shared: S
 
 /* ---- what an AI job gets ---- */
 
-/** The Workshop's writing turn: the person's own skills for it, on for the project, in the order added, never more than SKILL_LIMITS.perTurn. */
+/** The Workshop's writing turn: the person's own + workspace skills for it, on for the project, in the order added, never more than SKILL_LIMITS.perTurn. */
 export async function skillsFor(username: string, projectId?: string | null): Promise<Skill[]> {
-  return (await listSkills(username)).filter((s) => placeOf(s) === "workshop.write" && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
+  return (await listSkills(username, projectId)).filter((s) => placeOf(s) === "workshop.write" && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
 }
 
 /**
- * The assistant's: the person's own assistant skills on in the workspace the call works in: a chat's own for its reply
- * and its tools (workspaceScope), whatever the app has open, else the one the app is in. An account with none costs
- * one missed file read.
+ * The assistant's: the person's own + workspace assistant skills on in the workspace the call works in: a chat's own
+ * for its reply and its tools (workspaceScope), whatever the app has open, else the one the app is in. An account with
+ * none costs one missed file read.
  */
-export async function dockSkills(username: string): Promise<Skill[]> {
-  const all = (await listSkills(username)).filter((s) => s.on && placeOf(s) === "assistant");
+export async function dockSkills(username: string, workspaceId?: string | null): Promise<Skill[]> {
+  const here = workspaceId ?? workspaceScope.getStore()?.id ?? (await readUserMarker(username).catch(() => null))?.currentProjectId;
+  const all = (await listSkills(username, here)).filter((s) => s.on && placeOf(s) === "assistant");
   if (!all.length) return [];
-  const here = workspaceScope.getStore()?.id ?? (await readUserMarker(username).catch(() => null))?.currentProjectId;
   return all.filter((s) => skillOn(s, here)).slice(0, SKILL_LIMITS.perTurn);
 }
 
@@ -276,15 +368,18 @@ const sharedEntry = (s: SharedSkill) => `[Skill "${s.name}" from ${s.source === 
 
 /**
  * A plain slot's skills (workshop.review, analyzer.ideas, captions.lines), for packInstructions to put after the slot's
- * pack instructions: the person's own switched on for the project first, then the shared ones (`packs`: the installed
- * packs on for the project; none when `shared` is false, for a run with tools), at most SKILL_LIMITS.perTurn, the whole
- * block at most `room` characters. Empty with none.
+ * pack instructions: the person's own + workspace skills switched on for the project first, then the shared ones (`packs`:
+ * the installed packs on for the project; none when `shared` is false, for a run with tools), at most SKILL_LIMITS.perTurn,
+ * the whole block at most `room` characters. Empty with none.
  */
 export async function slotSkills(username: string, slot: PackSkillSlot, projectId: string | null | undefined, packs: InstalledPack[], room: number, shared = true): Promise<string> {
   // ponytail: a shared skill switched on past the cap is listed as on and cut here; refuse the switch if that confuses anyone
   if (room < 200) return "";
   const state = await readState(username);
-  const own = state.skills.filter((s) => placeOf(s) === slot && skillOn(s, projectId));
+  const wsSkills = isSafeWs(projectId) ? await readWorkspaceState(projectId) : [];
+  const seen = new Set(state.skills.map((s) => s.id));
+  const combined = [...state.skills, ...wsSkills.filter((s) => !seen.has(s.id))];
+  const own = combined.filter((s) => placeOf(s) === slot && skillOn(s, projectId));
   const theirs = shared ? sharedSkills(packs, state.switched).filter((s) => s.place === slot && s.on) : [];
   if (!own.length && !theirs.length) return "";
   const entries = [...own.map((s) => `[Skill "${nameOf(s)}"]\n${bodyOf(s)}`), ...theirs.map(sharedEntry)].slice(0, SKILL_LIMITS.perTurn);
@@ -297,14 +392,14 @@ export async function slotSkills(username: string, slot: PackSkillSlot, projectI
 
 /**
  * For a job with no folder (the AI Editor's script step): the text of the skills an editing style picked, by id (the
- * person's own on for the project, or a shared one the account has), under one label, cut at what project instructions
- * may hold (INSTRUCTIONS_MAX) in total. A shared one only when `run` names an AI with no tools (packInstructions' rule);
- * with no `run`, the person's own alone. Empty when none of the ids is such a skill.
+ * person's own or workspace skills on for the project, or a shared one the account has), under one label, cut at what
+ * project instructions may hold (INSTRUCTIONS_MAX) in total. A shared one only when `run` names an AI with no tools
+ * (packInstructions' rule); with no `run`, the person's own + workspace skills alone. Empty when none of the ids is such a skill.
  */
 export async function skillText(username: string, ids: string[], projectId?: string | null, run?: { ai: ProviderOpts; tools?: boolean }): Promise<string> {
   // on a computer: the server reads the edit's workspace's skills on the job's own route (work/serve.ts)
   if (onComputer.on) return ask("skillText", ids, projectId ?? null, run ? !!run.tools : null);
-  const picked = (await listSkills(username)).filter((s) => ids.includes(s.id) && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
+  const picked = (await listSkills(username, projectId)).filter((s) => ids.includes(s.id) && skillOn(s, projectId)).slice(0, SKILL_LIMITS.perTurn);
   let shared: SharedSkill[] = [];
   if (run && !run.tools && ids.some((id) => /^(pack|plugin):/.test(id))) {
     // packs.ts reads this file for its slots, so it is loaded here when a style names a shared skill

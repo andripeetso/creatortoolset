@@ -44,11 +44,10 @@ interface Store {
   facts: Kept[];
   removed: Removed[];
   /**
-   * Settings → Memory, Workspaces: "Each workspace its own" (owner, 2026-11-16: "a simple switch"). Every new fact is
-   * filed to the workspace it was said in, whatever the AI asked. Missing = "Shared by all workspaces": a fact is about
-   * the person unless the AI files it to the workspace. Facts already kept stay where they are filed either way.
+   * Settings → Memory, Workspaces: "Each workspace its own" (defaults to true so multi-client agencies never leak
+   * facts across client workspaces unless explicitly opted out with `perWorkspace: false`).
    */
-  perWorkspace?: true;
+  perWorkspace?: boolean;
 }
 
 /** Something the person typed in a chat (api/assistant.ts saidInChat). */
@@ -61,13 +60,20 @@ export interface Said {
 // ponytail: the newest 100 removals are remembered; past that the oldest could be kept again from its old message,
 // which by then sits far outside the 20 messages a chat's prompt carries
 const REMOVED_KEPT = 100;
+const SAFE_WS = /^[a-zA-Z0-9._-]{1,128}$/;
+const isSafeWs = (ws: string | undefined | null): ws is string => !!ws && SAFE_WS.test(ws) && !ws.includes("..");
 
 const fileOf = (username: string) => path.join(env.dataDir, "memory", `${username}.json`);
+export const workspaceMemoryFile = (workspaceId: string) => path.join(env.dataDir, "workspaces", workspaceId, "memory.json");
 
 function read(username: string): Store {
   try {
     const s = JSON.parse(readFileSync(fileOf(username), "utf-8")) as Partial<Store>;
-    return { facts: s.facts ?? [], removed: s.removed ?? [], ...(s.perWorkspace ? { perWorkspace: true } : {}) };
+    return {
+      facts: s.facts ?? [],
+      removed: s.removed ?? [],
+      ...(typeof s.perWorkspace === "boolean" ? { perWorkspace: s.perWorkspace } : {}),
+    };
   } catch {
     return { facts: [], removed: [] };
   }
@@ -75,6 +81,25 @@ function read(username: string): Store {
 
 function write(username: string, store: Store): void {
   const file = fileOf(username);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(store), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+function readWorkspace(workspaceId: string): Pick<Store, "facts" | "removed"> {
+  if (!isSafeWs(workspaceId)) return { facts: [], removed: [] };
+  try {
+    const s = JSON.parse(readFileSync(workspaceMemoryFile(workspaceId), "utf-8")) as Partial<Store>;
+    return { facts: Array.isArray(s.facts) ? s.facts : [], removed: Array.isArray(s.removed) ? s.removed : [] };
+  } catch {
+    return { facts: [], removed: [] };
+  }
+}
+
+function writeWorkspace(workspaceId: string, store: Pick<Store, "facts" | "removed">): void {
+  if (!isSafeWs(workspaceId)) throw new Error("Bad workspace id");
+  const file = workspaceMemoryFile(workspaceId);
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(store), { mode: 0o600 });
@@ -91,25 +116,26 @@ const FULL = "Memory is full, so this was not kept. Tell the user: they can dele
 
 export type KeepResult = { fact: Kept; added: boolean } | { error: string };
 
-/**
- * Keep what the person said. `said` is what they typed in this chat, newest first: the quote must stand in one of
- * those, and their wording is what is kept. A fact they removed is not kept again from a message they had already
- * sent by then, and never from the message it came from. The same wording twice is kept once.
- */
-export function keep(username: string, quote: unknown, said: Said[], project?: string, rule?: unknown): KeepResult {
+function keepInStore(
+  store: Pick<Store, "facts" | "removed">,
+  persist: () => void,
+  quote: unknown,
+  said: Said[],
+  project?: string,
+  rule?: unknown,
+): KeepResult {
   const q = typeof quote === "string" ? tidy(quote) : "";
   if (q.length < MEMORY_QUOTE_MIN) return { error: "Give the user's own words as the quote: a whole sentence of theirs, or nothing." };
   if (q.length > MEMORY_QUOTE_MAX) return { error: `Keep one short thing: a quote of up to ${MEMORY_QUOTE_MAX} characters.` };
   const r = typeof rule === "string" && rule.trim() ? tidy(rule) : undefined;
   if (r && (r.length < MEMORY_QUOTE_MIN || r.length > MEMORY_RULE_MAX)) return { error: `Write the rule as one sentence of up to ${MEMORY_RULE_MAX} characters.` };
-  const store = read(username);
   // rewording a kept fact: the quote stands in the words it was kept from (checked when it was kept)
   const old = r && store.facts.find((f) => (!f.project || f.project === project) && foundIn(q, f.said ?? f.text));
   if (old) {
     const next = { ...old, text: r, said: old.said ?? old.text };
     if (sizeOf(store.facts.map((f) => (f === old ? next : f))) > MEMORY_CAP) return { error: FULL };
     store.facts = store.facts.map((f) => (f === old ? next : f));
-    write(username, store);
+    persist();
     return { fact: next, added: false };
   }
   let wasRemoved = false;
@@ -117,7 +143,7 @@ export function keep(username: string, quote: unknown, said: Said[], project?: s
     const text = foundIn(q, msg.text);
     if (!text) continue;
     const key = even(text);
-    if (store.removed.some((r) => r.from === msg.id || (msg.at <= r.at && (key.includes(r.text) || r.text.includes(key))))) {
+    if (store.removed.some((rm) => rm.from === msg.id || (msg.at <= rm.at && (key.includes(rm.text) || rm.text.includes(key))))) {
       wasRemoved = true;
       continue;
     }
@@ -126,7 +152,7 @@ export function keep(username: string, quote: unknown, said: Said[], project?: s
     const fact: Kept = { id: randomUUID(), text: r ?? text, ...(r ? { said: text } : {}), at: Date.now(), ...(project ? { project } : {}), from: msg.id };
     if (sizeOf(store.facts) + sizeOf([fact]) > MEMORY_CAP) return { error: FULL };
     store.facts.push(fact);
-    write(username, store);
+    persist();
     return { fact, added: true };
   }
   return {
@@ -136,11 +162,71 @@ export function keep(username: string, quote: unknown, said: Said[], project?: s
   };
 }
 
-/** Whether each workspace keeps its own facts (Store.perWorkspace). */
-export const perWorkspace = (username: string): boolean => !!read(username).perWorkspace;
+/**
+ * Keep what the person said. `said` is what they typed in this chat, newest first: the quote must stand in one of
+ * those, and their wording is what is kept. A fact they removed is not kept again from a message they had already
+ * sent by then, and never from the message it came from. The same wording twice is kept once.
+ */
+export function keep(username: string, quote: unknown, said: Said[], project?: string, rule?: unknown): KeepResult {
+  const store = read(username);
+  return keepInStore(store, () => write(username, store), quote, said, project, rule);
+}
+
+/** Keep a shared brand memory fact in `$DATA_DIR/workspaces/<workspaceId>/memory.json` visible to all members of that workspace. */
+export function keepWorkspaceMemory(workspaceId: string, quote: unknown, said: Said[], rule?: unknown): KeepResult {
+  if (!isSafeWs(workspaceId)) return { error: "Invalid workspace id." };
+  const store = readWorkspace(workspaceId);
+  return keepInStore(store, () => writeWorkspace(workspaceId, store), quote, said, workspaceId, rule);
+}
+
+/** All shared workspace-level brand memory facts (oldest first, raw stored shape). */
+export const workspaceMemoryFacts = (workspaceId: string): Kept[] => readWorkspace(workspaceId).facts;
+
+/** Shared workspace-level brand memory facts formatted for API/UI display (newest first). */
+export function listWorkspaceMemory(workspaceId: string, workspaceName = "Workspace"): MemoryFact[] {
+  return readWorkspace(workspaceId)
+    .facts.map(({ id, text, said, at }) => ({
+      id,
+      text,
+      ...(said ? { said } : {}),
+      at,
+      project: { id: workspaceId, name: workspaceName },
+    }))
+    .reverse();
+}
+
+/** Rewrite a shared workspace brand memory rule. null: no fact by that id. */
+export function setWorkspaceRule(workspaceId: string, id: string, rule: unknown): Kept | { error: string } | null {
+  if (!isSafeWs(workspaceId)) return null;
+  const r = typeof rule === "string" ? tidy(rule) : "";
+  if (r.length < MEMORY_QUOTE_MIN || r.length > MEMORY_RULE_MAX) return { error: `A rule is one sentence of ${MEMORY_QUOTE_MIN} to ${MEMORY_RULE_MAX} characters` };
+  const store = readWorkspace(workspaceId);
+  const old = store.facts.find((f) => f.id === id);
+  if (!old) return null;
+  const next = { ...old, text: r, said: old.said ?? old.text };
+  const facts = store.facts.map((f) => (f === old ? next : f));
+  if (sizeOf(facts) > MEMORY_CAP) return { error: "Memory is full: shorten the rule or delete another" };
+  writeWorkspace(workspaceId, { ...store, facts });
+  return next;
+}
+
+/** Remove a shared workspace brand memory fact for good; false when not found. */
+export function removeWorkspaceMemory(workspaceId: string, id: string): boolean {
+  if (!isSafeWs(workspaceId)) return false;
+  const store = readWorkspace(workspaceId);
+  const gone = store.facts.find((f) => f.id === id);
+  if (!gone) return false;
+  store.facts = store.facts.filter((f) => f !== gone);
+  store.removed = [...store.removed, { text: even(gone.said ?? gone.text), from: gone.from, at: Date.now() }].slice(-REMOVED_KEPT);
+  writeWorkspace(workspaceId, store);
+  return true;
+}
+
+/** Whether each workspace keeps its own facts (Store.perWorkspace; defaults to true to isolate multi-client workspaces). */
+export const perWorkspace = (username: string): boolean => read(username).perWorkspace ?? true;
 export function setPerWorkspace(username: string, on: boolean): void {
   const { facts, removed } = read(username);
-  write(username, { facts, removed, ...(on ? { perWorkspace: true } : {}) });
+  write(username, { facts, removed, perWorkspace: on });
 }
 
 /** The words a fact was kept from, and its rule (Settings → Memory: Rewrite). */
@@ -194,40 +280,74 @@ export function remove(username: string, id: string): boolean {
   return true;
 }
 
+/** Merges personal facts for a workspace with shared workspace-level brand memory facts (deduplicated by id). */
+function mergeWorkspaceFacts(personal: Kept[], shared: Kept[]): Kept[] {
+  if (!shared.length) return personal;
+  const seen = new Set(personal.map((f) => f.id));
+  const merged = [...personal];
+  for (const f of shared) {
+    if (!seen.has(f.id)) {
+      seen.add(f.id);
+      merged.push(f);
+    }
+  }
+  return merged;
+}
+
 /**
  * What the account has kept, newest first, each with its workspace (Settings → Memory): the rules for every workspace
- * and the ones of the workspace the request works in; "all": every workspace's. "here": only what a chat's prompt holds
- * now, the facts about the person and the current project's (the assistant's forget tool).
+ * and the ones of the workspace the request works in (including shared workspace brand memory); "all": every workspace's.
+ * "here": only what a chat's prompt holds now, the facts about the person and the current project's (the assistant's forget tool).
  */
 export async function listMemory(user: SessionUser, scope?: "here" | "all"): Promise<MemoryFact[]> {
   const { facts } = read(user.username);
-  const ws = facts.some((f) => f.project) ? await getWorkspace(user) : null;
+  const { currentWorkspaceId, inCurrentWorkspace, workspaceScope } = await import("./workspace-scope");
+  const activeWsId = workspaceScope.getStore()?.id ?? (await currentWorkspaceId(user));
+  const shared = activeWsId ? readWorkspace(activeWsId).facts : [];
+  const combined = mergeWorkspaceFacts(facts, shared);
+  const ws = combined.some((f) => f.project) ? await getWorkspace(user) : null;
   const projects = ws?.projects ?? [];
+  const currentId = activeWsId ?? ws?.currentProjectId;
   // Settings → Memory: a rule kept for a deleted workspace is the first brand's (project-of.ts), in the list and by name
-  // imported when used: the workspace modules are not loaded with this small store
   const scoped = !!ws && scope !== "here";
-  const inWs = scoped && scope !== "all" ? await (await import("./workspace-scope")).inCurrentWorkspace(user) : null;
+  const inWs = scoped && scope !== "all" ? await inCurrentWorkspace(user) : null;
   const of = scoped ? await (await import("./project-of")).projectOf(user) : null;
   const named = (project: string) => {
     const id = of ? of(project) : project;
     return { id, name: projects.find((p) => p.id === id)?.name ?? "Workspace not found" };
   };
-  return facts
-    .filter((f) => !f.project || (scope === "here" ? f.project === ws?.currentProjectId : !inWs || inWs(f.project)))
+  return combined
+    .filter((f) => !f.project || (scope === "here" ? f.project === currentId : !inWs || inWs(f.project)))
     .map(({ id, text, said, at, project }) => ({ id, text, ...(said ? { said } : {}), at, ...(project ? { project: named(project) } : {}) }))
     .reverse();
 }
 
-/** What Write it for me on a workspace's form reads: the lines kept for that workspace, and the ones about the person. */
+/** What Write it for me on a workspace's form reads: the lines kept for that workspace (personal + shared brand memory), and the ones about the person. */
 export function memoryFor(username: string, projectId: string): Record<"here" | "mine", Array<Pick<Kept, "text" | "said">>> {
   const { facts } = read(username);
-  return { here: facts.filter((f) => f.project === projectId), mine: facts.filter((f) => !f.project) };
+  const shared = readWorkspace(projectId).facts;
+  return {
+    here: mergeWorkspaceFacts(
+      facts.filter((f) => f.project === projectId),
+      shared,
+    ),
+    mine: facts.filter((f) => !f.project),
+  };
 }
 
 /** The project the app is in for this account, or none. */
 export const currentProject = async (user: SessionUser) => {
+  const { currentWorkspaceId, workspaceScope } = await import("./workspace-scope");
   const ws = await getWorkspace(user);
-  return ws.projects.find((p) => p.id === ws.currentProjectId);
+  const scoped = workspaceScope.getStore()?.id ?? (await currentWorkspaceId(user)) ?? ws.currentProjectId;
+  const found = ws.projects.find((p) => p.id === scoped);
+  if (found) return found;
+  if (scoped) {
+    const { workspaceById } = await import("./workspaces");
+    const teamWs = workspaceById(scoped);
+    if (teamWs) return { id: teamWs.id, name: teamWs.name };
+  }
+  return undefined;
 };
 
 const HEAD = "Standing rules from the user's earlier chats; follow them (their list: Settings, Memory):";
@@ -237,16 +357,22 @@ export const MEMORY_BLOCK_MAX = 2 + HEAD.length + 1 + forProject("x".repeat(60))
 
 /**
  * What a dock turn's prompt gets (see the top of this file: the dock only): the facts about the person, then the
- * current project's; never another project's. "" when there is nothing to say, and then the prompt is exactly what
- * it was before this feature. Never throws: a turn runs without it rather than not at all.
+ * current project's (personal + shared workspace brand memory); never another project's. "" when there is nothing to
+ * say, and then the prompt is exactly what it was before this feature. Never throws: a turn runs without it rather
+ * than not at all.
  */
 export async function memoryBlock(user: SessionUser): Promise<string> {
   try {
     const { facts } = read(user.username);
-    if (!facts.length) return "";
-    const project = facts.some((f) => f.project) ? await currentProject(user) : undefined;
+    const project = await currentProject(user);
+    const sharedHere = project ? readWorkspace(project.id).facts : [];
     const mine = facts.filter((f) => !f.project);
-    const here = project ? facts.filter((f) => f.project === project.id) : [];
+    const here = project
+      ? mergeWorkspaceFacts(
+          facts.filter((f) => f.project === project.id),
+          sharedHere,
+        )
+      : [];
     if (!mine.length && !here.length) return "";
     return `\n\n${[HEAD, ...mine.map(lineOf), ...(here.length ? [forProject(project!.name), ...here.map(lineOf)] : [])].join("\n")}`;
   } catch {

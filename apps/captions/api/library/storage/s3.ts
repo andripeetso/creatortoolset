@@ -45,6 +45,15 @@ const notFound = (e: unknown) => {
   return x?.name === "NotFound" || x?.name === "NoSuchKey" || x?.$metadata?.httpStatusCode === 404;
 };
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const NON_RETRYABLE_STATUS = new Set([400, 401, 403, 404, 405, 422]);
+const isRetryableS3Error = (e: unknown): boolean => {
+  const x = e as { $metadata?: { httpStatusCode?: number } };
+  const status = x?.$metadata?.httpStatusCode;
+  if (typeof status === "number" && NON_RETRYABLE_STATUS.has(status)) return false;
+  return true;
+};
+
 /**
  * Blobs in an S3-compatible bucket, under the same keys as on disk. `put` uploads the file and removes it (the local
  * store moves it, callers rely on the file being gone). Playback is a presigned GET. `localCopy` downloads into
@@ -54,23 +63,71 @@ export function s3Blobs(
   client: S3Client,
   bucket: string,
   cacheDir: string,
-  opts: { cacheBytes: number; partBytes?: number },
+  opts: { cacheBytes: number; partBytes?: number; concurrency?: number; maxRetries?: number; retryBaseMs?: number },
 ): BlobStore {
   const partBytes = opts.partBytes ?? 64 * MiB; // a single PUT tops out at 5 GB; anything over a part goes multipart
+  const concurrency = Math.max(1, opts.concurrency ?? 4);
+  const maxRetries = Math.max(0, opts.maxRetries ?? 3);
+  const retryBaseMs = Math.max(0, opts.retryBaseMs ?? 250);
   const cached = (key: string) => cachedPath(cacheDir, key);
+
+  async function uploadPartWithRetry(
+    key: string,
+    uploadId: string,
+    partNumber: number,
+    buf: Buffer,
+  ): Promise<{ PartNumber: number; ETag?: string }> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const { ETag } = await client.send(
+          new UploadPartCommand({ Bucket: bucket, Key: key, UploadId: uploadId, PartNumber: partNumber, Body: buf }),
+        );
+        return { PartNumber: partNumber, ETag };
+      } catch (e) {
+        lastErr = e;
+        if (attempt >= maxRetries || !isRetryableS3Error(e)) throw e;
+        if (retryBaseMs > 0) await sleep(retryBaseMs * 2 ** attempt);
+      }
+    }
+    throw lastErr;
+  }
 
   async function multipart(key: string, file: string, size: number, contentType?: string): Promise<void> {
     const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, ContentType: contentType }));
     if (!UploadId) throw new Error("The bucket did not start the upload");
     const fh = await open(file, "r");
     try {
-      const parts: { PartNumber: number; ETag?: string }[] = [];
-      for (let at = 0, n = 1; at < size; at += partBytes, n++) {
-        const buf = Buffer.alloc(Math.min(partBytes, size - at));
-        if ((await fh.read(buf, 0, buf.length, at)).bytesRead !== buf.length) throw new Error("The file changed while it was uploading");
-        const { ETag } = await client.send(new UploadPartCommand({ Bucket: bucket, Key: key, UploadId, PartNumber: n, Body: buf }));
-        parts.push({ PartNumber: n, ETag });
-      }
+      const effectivePartBytes = Math.max(partBytes, Math.ceil(size / MAX_PARTS));
+      const totalParts = Math.max(1, Math.ceil(size / effectivePartBytes));
+      const parts = new Array<{ PartNumber: number; ETag?: string }>(totalParts);
+      let nextIdx = 0;
+      let firstError: unknown = null;
+
+      const worker = async () => {
+        while (!firstError) {
+          const idx = nextIdx++;
+          if (idx >= totalParts) return;
+          const at = idx * effectivePartBytes;
+          const len = Math.min(effectivePartBytes, size - at);
+          const buf = Buffer.alloc(len);
+          try {
+            if ((await fh.read(buf, 0, len, at)).bytesRead !== len) {
+              throw new Error("The file changed while it was uploading");
+            }
+            if (firstError) return;
+            parts[idx] = await uploadPartWithRetry(key, UploadId, idx + 1, buf);
+          } catch (e) {
+            firstError ??= e;
+            return;
+          }
+        }
+      };
+
+      const workerCount = Math.min(concurrency, totalParts);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (firstError) throw firstError;
+
       await client.send(new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId, MultipartUpload: { Parts: parts } }));
     } catch (e) {
       await client.send(new AbortMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId })).catch(() => {});

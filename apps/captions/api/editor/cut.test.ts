@@ -249,4 +249,29 @@ describe("AI Editor cut", () => {
     expect(overlapRes.segments[0]![0]).toBeLessThanOrEqual(frame(overlap[1]!.s));
     expect(overlapRes.segments[0]![1]).toBeGreaterThanOrEqual(frame(overlap[1]!.e));
   });
+
+  it("honors EditPolicy silenceCut: preserves pauses when disabled and respects custom minSilenceS when enabled", async () => {
+    const { defaultPolicyFor } = await import("../../contracts/editor-policy");
+    const w = say("wait", "for", "it", 1.8, "there", "it", "is");
+    const e = loudness(w);
+
+    // vlog_pov has silenceCut.enabled = false: internal 1.8s comedic pause stays intact as 1 continuous segment
+    const vlogPolicy = defaultPolicyFor("vlog_pov");
+    const preserved = cutTake(w, 0, w.length, "wait for it there it is", e, fps, CUT, vlogPolicy);
+    expect(preserved.segments).toHaveLength(1);
+    expect(covers(preserved.segments, w[2]!.e + 0.9)).toBe(true);
+
+    // youtube_long has silenceCut.enabled = true with minSilenceS = 1.2s: a 0.9s pause stays intact, while 1.8s is trimmed
+    const ytPolicy = defaultPolicyFor("youtube_long");
+    const shortPause = say("first", "half", 0.9, "second", "half");
+    const shortRes = cutTake(shortPause, 0, shortPause.length, "first half second half", loudness(shortPause), fps, CUT, ytPolicy);
+    expect(shortRes.segments).toHaveLength(1);
+
+    const longRes = cutTake(w, 0, w.length, "wait for it there it is", e, fps, CUT, ytPolicy);
+    expect(longRes.segments).toHaveLength(2);
+    const [a, b] = longRes.segments as [[number, number], [number, number]];
+    const keptPause = a[1] - frame(w[2]!.e) + (frame(w[3]!.s) - b[0]);
+    expect(keptPause).toBeLessThanOrEqual(frame(ytPolicy.silenceCut.keepTailS) + frame(ytPolicy.silenceCut.keepHeadS) + 1);
+    expect(keptPause).toBeGreaterThan(0);
+  });
 });

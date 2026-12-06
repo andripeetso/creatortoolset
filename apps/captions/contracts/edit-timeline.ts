@@ -5,8 +5,17 @@
  * on the rendered cut and sent with a comment (src/components/ReviewEdits.tsx).
  */
 
-import type { WindowCrop } from "./editor";
+import { TRANS_TYPES, type EdjTrans, type WindowCrop } from "./editor";
 import { cleanGrade, describeGrade, type Grade } from "./grade";
+
+/** Four-edge NLE crop fractions [left, top, right, bottom], each in [0, 1) with left+right < 1 and top+bottom < 1. */
+export type EdgeCrop = [number, number, number, number];
+export const isEdgeCrop = (c: unknown): c is EdgeCrop =>
+  Array.isArray(c) &&
+  c.length === 4 &&
+  c.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n < 1) &&
+  c[0]! + c[2]! < 1 &&
+  c[1]! + c[3]! < 1;
 
 export interface TimelineItem {
   /** stable within a timeline: "<track>:<record frame>" */
@@ -18,7 +27,7 @@ export interface TimelineItem {
   detail?: string;
   /** source key (never a path): shots of one camera take share it */
   src?: string;
-  /** V1: the shot's framing (a reframe starts from it) */
+  /** V1..V9: the clip's framing (a reframe starts from it) */
   zoom?: number;
   pan?: number;
   tilt?: number;
@@ -60,26 +69,10 @@ export interface TimelineView {
 }
 
 // ---- hand edits in Review ---------------------------------------------------
-// A manager moves, trims, extends, removes and reframes items on the Review
-// timeline; the edits ride on a comment (a plug-in may make them into the next
-// version). Frames of the reviewed cut. head/tail
-// > 0 = longer at that end (an overlay's picture stays where it is; a talent
-// shot runs on, silent), < 0 = shorter (a talent shot loses those words and
-// everything after moves up); move = the whole overlay later (< 0 earlier);
-// track = the overlay goes to that layer (V2 <-> V3 ..., A2 <-> A3 ...);
-// split = record frames it is cut at, before anything else: the first piece
-// keeps the key, every other one is "<track>:<frame>" with edits of its own;
-// copyOf = this key is a new item, a copy of that one (paste, Option-drag),
-// with the rest of its edit on the copy; slip = an overlay's span plays that
-// many frames later in its clip (< 0 earlier), where it is (the slip tool);
-// gain = a sound clip that many dB louder (< 0 quieter) than it is; off = an
-// overlay switched off (its lane hidden or muted): it stays on the timeline
-// and neither shows nor sounds.
-// add = a new clip on V2, A2 or A3 from a source on the timeline (key "<track>:new…"), laid over what it lands on;
-// take = a speaker shot (V1) cut from another take of its camera, its voice with it: the shot takes that length and
-// what follows moves by the difference.
+// A manager or agent moves, reorders, trims, extends, removes, speeds, fades,
+// transitions, crops and reframes items across V1..V9 and A1..A9.
 
-/** A clip added to B-roll (V2), music (A2) or sound effects (A3). `in` and `len` are its source's frames (from `src` in
+/** A clip added to any track (V1..V9 or A1..A9). `in` and `len` are its source's frames (from `src` in
  *  tl.sources); `rec` is the version's timeline frame, as the keys are. */
 export interface ClipAdd { track: string; src: string; in: number; rec: number; len: number }
 /** A new take of a speaker shot: the source frames it is cut from (`in`, `len`, or multi-segment `[start, end]` pairs in `cuts`); its voice is that take's sound. */
@@ -96,46 +89,106 @@ export interface ItemEdit {
   label: string;
   remove?: boolean;
   move?: number;
+  /** V1: target 0-based shot index to move this shot (with its linked voice) to */
+  reorder?: number;
   head?: number;
   tail?: number;
   track?: string;
   split?: number[];
   copyOf?: string;
   slip?: number;
-  /** V1 reframe: the shot's new framing */
+  /** V1..V9 framing: scale (0.05..10), pan/tilt in timeline px */
   zoom?: number;
   pan?: number;
   tilt?: number;
-  /** V1: the shot's new grade (contracts/grade.ts) */
+  /** V1..V9 rotation in degrees (-360..360) */
+  rot?: number;
+  /** V1..V9 opacity (0..1) */
+  opacity?: number;
+  /** V1..V9 grade (contracts/grade.ts) */
   grade?: Grade;
-  /** V1, a reframed shot (TimelineItem.window): its window held at x, or following a speaker (0 = whoever talks) */
+  /** V1 reframed window crop ({x}|{speaker}|{subject}) */
   crop?: WindowCrop;
-  /** a sound clip: dB more (< 0 less) than it has */
+  /** V1..V9 four-edge NLE crop [left, top, right, bottom] (also accepted as array `crop` in cleanEdits) */
+  edgeCrop?: EdgeCrop;
+  /** V1..V9 / A1..A9 timeline frames of fade in (0 clears) */
+  fade_in?: number;
+  /** V1..V9 / A1..A9 timeline frames of fade out (0 clears) */
+  fade_out?: number;
+  /** V1..V9 / A1..A9 transition on this clip (null clears) */
+  trans?: EdjTrans | null;
+  /** A1..A9 sound clip level in dB (-60..30; 0 resets) */
   gain?: number;
+  /** Alias for `gain`, normalized to `gain` by cleanEdits */
+  gainDb?: number;
   /** an overlay switched off */
   off?: boolean;
-  /** a talent shot (V1) played at this rate, its voice with it (1.5 = 150 %, 0.5 to 2): it takes its length / speed
-   *  frames and everything after moves up */
+  /** V1..V9 / A1..A9 playback rate (0.25..4; 1 resets). On V1 its voice follows and what follows ripples. */
   speed?: number;
-  /** a clip added to V2, A2 or A3 (key "<track>:new…") */
+  /** a clip added to any V1..V9 or A1..A9 track (key "<track>:new…") */
   add?: ClipAdd;
   /** V1: the shot is cut from this take instead; it replaces the whole shot */
   take?: TakeSwap;
 }
 
-const neutral = (e: ItemEdit) => !e.remove && !e.move && !e.head && !e.tail && !e.track && !e.split?.length && !e.copyOf && !e.slip && e.zoom === undefined && !e.grade && !e.crop && e.gain === undefined && !e.off && !e.speed && !e.add && !e.take;
+const neutral = (e: ItemEdit) =>
+  !e.remove &&
+  !e.move &&
+  e.reorder === undefined &&
+  !e.head &&
+  !e.tail &&
+  !e.track &&
+  !e.split?.length &&
+  !e.copyOf &&
+  !e.slip &&
+  e.zoom === undefined &&
+  e.pan === undefined &&
+  e.tilt === undefined &&
+  e.rot === undefined &&
+  e.opacity === undefined &&
+  !e.grade &&
+  !e.crop &&
+  !e.edgeCrop &&
+  e.fade_in === undefined &&
+  e.fade_out === undefined &&
+  e.trans === undefined &&
+  e.gain === undefined &&
+  e.gainDb === undefined &&
+  !e.off &&
+  e.speed === undefined &&
+  !e.add &&
+  !e.take;
 /** Layers an overlay may go to: the same kind, never the talent or its voice. */
 export const layerFor = (from: string, to: string) => to !== from && to[0] === from[0] && /^[VA][2-9]$/.test(to);
 const whole = (v: unknown) => (Number.isInteger(v) && v !== 0 && Math.abs(v as number) <= 100_000 ? (v as number) : undefined);
+const nonNegInt = (v: unknown, hi = 100_000) => (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= hi ? (v as number) : undefined);
 const real = (v: unknown, lo: number, hi: number, per = 10) =>
   typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi ? Math.round(v * per) / per : undefined;
+
+const cleanEdgeCrop = (v: unknown): EdgeCrop | undefined => {
+  if (!isEdgeCrop(v)) return undefined;
+  return v.map((n) => Math.round(n * 10_000) / 10_000) as EdgeCrop;
+};
+
+const cleanTrans = (v: unknown): EdjTrans | null | undefined => {
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const t = v as Record<string, unknown>;
+  const type = t.type;
+  const len = t.len;
+  const at = t.at ?? "center";
+  if (typeof type !== "string" || !(TRANS_TYPES as readonly string[]).includes(type)) return undefined;
+  if (!Number.isInteger(len) || (len as number) < 1 || (len as number) > 10_000) return undefined;
+  if (at !== "center" && at !== "start" && at !== "end") return undefined;
+  return { type: type as EdjTrans["type"], len: len as number, at };
+};
 
 /** A clip added or a take, as a comment keeps it: the shape only (ranges and sources are checked when it is made). */
 const cleanAdd = (v: unknown): ClipAdd | undefined => {
   const a = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
   const [track, src] = [a.track, a.src];
   const nums = [a.in, a.rec, a.len];
-  if (typeof track !== "string" || typeof src !== "string" || !src || !nums.every((n) => Number.isInteger(n) && Math.abs(n as number) <= 1e8)) return undefined;
+  if (typeof track !== "string" || !/^[VA][1-9]$/.test(track) || typeof src !== "string" || !src || !nums.every((n) => Number.isInteger(n) && Math.abs(n as number) <= 1e8)) return undefined;
   return { track, src: src.slice(0, 100), in: nums[0] as number, rec: nums[1] as number, len: nums[2] as number };
 };
 const cleanTake = (v: unknown): TakeSwap | undefined => {
@@ -169,56 +222,85 @@ const uniqueNewKey = (out: Map<string, ItemEdit>, track: string, key: string): s
   return `${track}:new${n}`;
 };
 
-/** A comment's edits as the server keeps them (one per item, nothing on the voice track). */
+/** Extract clip-level visual/audio modifiers for a track kind. */
+function cleanModifiers(e: Record<string, unknown>, track: string, allowWindowCrop: boolean): Partial<ItemEdit> {
+  const video = track[0] === "V";
+  const audio = track[0] === "A";
+  const out: Partial<ItemEdit> = {};
+  if (video) {
+    const zoom = real(e.zoom, 0.05, 10, 1000);
+    if (zoom !== undefined) out.zoom = zoom;
+    const pan = real(e.pan, -5000, 5000);
+    if (pan !== undefined) out.pan = pan;
+    const tilt = real(e.tilt, -5000, 5000);
+    if (tilt !== undefined) out.tilt = tilt;
+    const rot = real(e.rot, -360, 360, 100);
+    if (rot !== undefined) out.rot = rot;
+    const opacity = real(e.opacity, 0, 1, 1000);
+    if (opacity !== undefined) out.opacity = opacity;
+    const grade = cleanGrade(e.grade);
+    if (grade) out.grade = grade;
+    const rawEdge = e.edgeCrop !== undefined ? e.edgeCrop : Array.isArray(e.crop) ? e.crop : undefined;
+    if (rawEdge !== undefined) {
+      const ec = cleanEdgeCrop(rawEdge);
+      if (ec) out.edgeCrop = ec;
+    } else if (allowWindowCrop && e.crop && typeof e.crop === "object") {
+      const c = e.crop as Record<string, unknown>;
+      const cx = real(c.x, 0, 1, 10_000);
+      if (cx !== undefined) out.crop = { x: cx };
+      else if (Number.isInteger(c.speaker) && (c.speaker as number) >= 0 && (c.speaker as number) <= 50) out.crop = { speaker: c.speaker as number };
+      else if (c.subject && typeof c.subject === "object") {
+        const s = c.subject as Record<string, unknown>;
+        const [t, sx, sy] = [real(s.t, 0, 1e6, 1000), real(s.x, 0, 1, 10_000), real(s.y, 0, 1, 10_000)];
+        if (t !== undefined && sx !== undefined && sy !== undefined) out.crop = { subject: { t, x: sx, y: sy } };
+      }
+    }
+  }
+  if (audio) {
+    const rawGain = e.gain !== undefined ? e.gain : e.gainDb;
+    const gain = real(rawGain, -60, 30);
+    if (gain !== undefined) out.gain = gain;
+  }
+  const fadeIn = nonNegInt(e.fade_in);
+  if (fadeIn !== undefined) out.fade_in = fadeIn;
+  const fadeOut = nonNegInt(e.fade_out);
+  if (fadeOut !== undefined) out.fade_out = fadeOut;
+  const trans = cleanTrans(e.trans);
+  if (trans !== undefined) out.trans = trans;
+  const speed = real(e.speed, 0.25, 4, 100);
+  if (speed !== undefined) out.speed = speed;
+  return out;
+}
+
+/** A comment's or agent's edits as the server keeps them (unified across V1..V9 and A1..A9). */
 export function cleanEdits(v: unknown): ItemEdit[] {
   const out = new Map<string, ItemEdit>();
   for (const raw of Array.isArray(v) ? v.slice(0, 200) : []) {
     const e = raw as Record<string, unknown> | null;
     if (!e || typeof e.key !== "string" || !/^[VA][1-9]:(\d{1,7}|new\w{0,12})$/.test(e.key)) continue;
-    const talent = e.key.startsWith("V1:");
-    // the voice (A1) alone: cut, its edges, moved
-    // along its lane, a piece out (silence); never onto another lane, slipped or copied
-    const voice = e.key.startsWith("A1:");
+    const track = e.key.slice(0, 2);
+    const talent = track === "V1";
+    const voice = track === "A1";
     const rawLabel = typeof e.label === "string" ? e.label.replace(/[\r\n]+/g, " ").trim() : "";
     const x: ItemEdit = { key: e.key, label: rawLabel ? rawLabel.slice(0, 120) : e.key };
     if (e.add !== undefined) {
       const a = cleanAdd(e.add);
-      // a sound effect's level (dB) comes with the add: applyEdits puts it on the clip as gainDb (audio tracks only)
-      const gain = a && a.track[0] === "A" ? real(e.gain, -30, 30) : undefined;
       if (a && e.key.startsWith(`${a.track}:new`)) {
+        const mods = cleanModifiers(e, a.track, false);
         x.key = uniqueNewKey(out, a.track, x.key);
-        out.set(x.key, { ...x, add: a, ...(gain !== undefined ? { gain } : {}) });
+        out.set(x.key, { ...x, add: a, ...mods });
       }
       continue;
     }
     if (e.remove === true) x.remove = true;
     else {
-      const [move, head, tail, slip] = [talent ? undefined : whole(e.move), whole(e.head), whole(e.tail), talent || voice ? undefined : whole(e.slip)];
+      const [move, head, tail, slip] = [whole(e.move), whole(e.head), whole(e.tail), whole(e.slip)];
       Object.assign(x, move && { move }, head && { head }, tail && { tail }, slip && { slip });
-      const from = e.key.slice(0, 2);
-      if (!talent && !voice && typeof e.track === "string" && layerFor(from, e.track)) x.track = e.track;
-      const zoom = talent ? real(e.zoom, 1, 3, 1000) : undefined;
-      if (zoom !== undefined) {
-        const pan = real(e.pan, -5000, 5000);
-        const tilt = real(e.tilt, -5000, 5000);
-        Object.assign(x, { zoom }, pan !== undefined && { pan }, tilt !== undefined && { tilt });
-      }
-      const grade = talent ? cleanGrade(e.grade) : undefined;
-      if (grade) x.grade = grade;
-      const c = talent && e.crop && typeof e.crop === "object" ? (e.crop as Record<string, unknown>) : null;
-      const cx = c ? real(c.x, 0, 1, 10_000) : undefined;
-      if (cx !== undefined) x.crop = { x: cx };
-      else if (c && Number.isInteger(c.speaker) && (c.speaker as number) >= 0 && (c.speaker as number) <= 50) x.crop = { speaker: c.speaker as number };
-      else if (c?.subject && typeof c.subject === "object") {
-        const s = c.subject as Record<string, unknown>;
-        const [t, sx, sy] = [real(s.t, 0, 1e6, 1000), real(s.x, 0, 1, 10_000), real(s.y, 0, 1, 10_000)];
-        if (t !== undefined && sx !== undefined && sy !== undefined) x.crop = { subject: { t, x: sx, y: sy } };
-      }
-      const gain = e.key[0] === "A" ? real(e.gain, -30, 30) : undefined;
-      if (gain !== undefined) x.gain = gain;
+      const reorder = talent ? nonNegInt(e.reorder, 10_000) : undefined;
+      if (reorder !== undefined) x.reorder = reorder;
+      if (!talent && !voice && typeof e.track === "string" && layerFor(track, e.track)) x.track = e.track;
+      Object.assign(x, cleanModifiers(e, track, talent));
       if (e.off === true && /^[VA][2-9]:/.test(e.key)) x.off = true;
-      const speed = talent ? real(e.speed, 0.5, 2, 100) : undefined;
-      if (speed && speed !== 1) x.speed = speed;
       const take = talent ? cleanTake(e.take) : undefined;
       if (take) x.take = take;
     }
@@ -237,14 +319,103 @@ export function cleanEdits(v: unknown): ItemEdit[] {
   return [...out.values()];
 }
 
+/** Human-readable reason explaining why a specific field on an edit for `key` was rejected by cleanEdits. */
+export function diagnoseEditField(raw: Record<string, unknown>, field: string, key: string): string {
+  const track = key.slice(0, 2);
+  const video = track[0] === "V";
+  const audio = track[0] === "A";
+  const val = raw[field];
+  if (!/^[VA][1-9]:(\d{1,7}|new\w{0,12})$/.test(key)) {
+    return `key ${JSON.stringify(key)} is not a valid clip key (<V1..V9|A1..A9>:<frame|newN>)`;
+  }
+  switch (field) {
+    case "remove":
+      return `remove must be true (got ${JSON.stringify(val)})`;
+    case "move":
+    case "head":
+    case "tail":
+    case "slip":
+      return `${field} must be a non-zero integer frame offset within ±100,000 (got ${JSON.stringify(val)})`;
+    case "reorder":
+      if (track !== "V1") return `reorder is only supported on V1 shots (not ${track})`;
+      return `reorder must be a non-negative integer V1 slot index (got ${JSON.stringify(val)})`;
+    case "track":
+      if (track === "V1" || track === "A1") return `track cannot move ${track} clips to another lane`;
+      return `track must be another ${track[0]}2..${track[0]}9 lane (got ${JSON.stringify(val)})`;
+    case "split":
+      return `split must be an array of positive integer timeline frame numbers (got ${JSON.stringify(val)})`;
+    case "copyOf":
+    case "copy_of":
+      if (track === "V1" || track === "A1") return `copy_of is only supported on overlay tracks (V2..V9, A2..A9), not ${track}`;
+      return `copy_of must name a different ${track[0]}2..${track[0]}9 clip key (got ${JSON.stringify(val)})`;
+    case "zoom":
+      if (!video) return `zoom is only supported on video tracks V1..V9 (not ${track})`;
+      return `zoom must be a finite number between 0.05 and 10 (got ${JSON.stringify(val)})`;
+    case "pan":
+    case "tilt":
+      if (!video) return `${field} is only supported on video tracks V1..V9 (not ${track})`;
+      return `${field} must be a finite number between -5000 and 5000 px (got ${JSON.stringify(val)})`;
+    case "rot":
+      if (!video) return `rot is only supported on video tracks V1..V9 (not ${track})`;
+      return `rot must be a finite angle in degrees between -360 and 360 (got ${JSON.stringify(val)})`;
+    case "opacity":
+      if (!video) return `opacity is only supported on video tracks V1..V9 (not ${track})`;
+      return `opacity must be a finite number between 0 and 1 (got ${JSON.stringify(val)})`;
+    case "edgeCrop":
+      if (!video) return `edgeCrop is only supported on video tracks V1..V9 (not ${track})`;
+      return `crop array must be [left, top, right, bottom] with each value in [0, 1), left+right < 1, and top+bottom < 1 (got ${JSON.stringify(val)})`;
+    case "crop":
+      if (!video) return `crop is only supported on video tracks V1..V9 (not ${track})`;
+      if (Array.isArray(val)) return `crop array must be [left, top, right, bottom] with each value in [0, 1), left+right < 1, and top+bottom < 1 (got ${JSON.stringify(val)})`;
+      if (track !== "V1") return `crop on ${track} must be a 4-edge array [left, top, right, bottom] (window crop objects are V1-only; got ${JSON.stringify(val)})`;
+      return `crop must be [left, top, right, bottom] in [0, 1) or V1 window crop {x: 0..1} | {speaker: 0..50} | {subject: {t, x, y}} (got ${JSON.stringify(val)})`;
+    case "fade_in":
+    case "fade_out":
+      return `${field} must be a non-negative integer frame count <= 100,000 (got ${JSON.stringify(val)})`;
+    case "trans":
+      return `trans must be null or { type: "${TRANS_TYPES.join('"|"')}", len: integer >= 1, at?: "center"|"start"|"end" } (got ${JSON.stringify(val)})`;
+    case "speed":
+      return `speed must be a finite number between 0.25 and 4 (got ${JSON.stringify(val)})`;
+    case "gain":
+    case "gainDb":
+      if (!audio) return `${field} is only supported on audio tracks A1..A9 (not ${track})`;
+      return `${field} must be a finite number in dB between -60 and 30 (got ${JSON.stringify(val)})`;
+    case "off":
+      if (track === "V1" || track === "A1") return `off is only supported on overlay tracks V2..V9 / A2..A9 (not ${track})`;
+      return `off must be true (got ${JSON.stringify(val)})`;
+    case "add": {
+      const a = val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+      if (!a) return `add must be an object { track, src, in, rec, len } (got ${JSON.stringify(val)})`;
+      if (typeof a.track !== "string" || !/^[VA][1-9]$/.test(a.track)) return `add.track must be V1..V9 or A1..A9 (got ${JSON.stringify(a.track)})`;
+      if (!key.startsWith(`${a.track}:new`)) return `key "${key}" must start with "${a.track}:new" to match add.track "${a.track}"`;
+      if (typeof a.src !== "string" || !a.src) return `add.src must be a non-empty source id (got ${JSON.stringify(a.src)})`;
+      for (const f of ["in", "rec", "len"]) {
+        if (!Number.isInteger(a[f])) return `add.${f} must be an integer frame number (got ${JSON.stringify(a[f])})`;
+      }
+      return `add has unexpected or invalid fields (${JSON.stringify(val)})`;
+    }
+    case "take": {
+      if (track !== "V1") return `take is only supported on V1 shots (not ${track})`;
+      const t = val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+      if (!t) return `take must be an object { src, in, len } or { src, cuts } (got ${JSON.stringify(val)})`;
+      if (typeof t.src !== "string" || !t.src) return `take.src must be a non-empty source id (got ${JSON.stringify(t.src)})`;
+      if (t.cuts !== undefined) return `take.cuts must be 1..30 ordered non-overlapping integer [start, end] pairs with start < end (got ${JSON.stringify(t.cuts)})`;
+      return `take requires integer in and len frame counts (got ${JSON.stringify(val)})`;
+    }
+    default:
+      return `${field} has an invalid value (${JSON.stringify(val)})`;
+  }
+}
+
 /** The pending list with `patch` laid on `key`'s edit (an edit back to nothing goes). */
 export function mergeEdit(list: ItemEdit[], key: string, label: string, patch: Partial<ItemEdit>): ItemEdit[] {
   const next: ItemEdit = { ...(list.find((e) => e.key === key) ?? { key, label }), ...patch };
+  const keepZero = new Set<keyof ItemEdit>(["pan", "tilt", "gain", "gainDb", "rot", "opacity", "fade_in", "fade_out", "reorder"]);
   for (const k of Object.keys(next) as (keyof ItemEdit)[]) {
     const v = next[k];
-    if (v === undefined || (v === 0 && k !== "pan" && k !== "tilt" && k !== "gain") || v === false || (Array.isArray(v) && !v.length)) delete next[k];
+    if (v === undefined || (v === 0 && !keepZero.has(k)) || v === false || (Array.isArray(v) && !v.length)) delete next[k];
   }
-  if (next.zoom === undefined) {
+  if ("zoom" in patch && patch.zoom === undefined) {
     delete next.pan;
     delete next.tilt;
   }
@@ -297,7 +468,9 @@ export function describeEdit(e: ItemEdit, fps: number): string {
   if (e.add) return `added to ${e.add.track}`;
   if (e.remove) return e.key.startsWith("V1:") ? "taken out with its voice, what follows moves up"
     : e.key.startsWith("A1:") ? "voice taken out (silent there, the picture stays)" : "removed";
+  const gain = e.gain !== undefined ? e.gain : e.gainDb;
   return [
+    e.reorder !== undefined && `reordered to slot ${e.reorder}`,
     e.move && `${f(e.move)} ${e.move < 0 ? "earlier" : "later"}`,
     e.head && (e.head < 0 ? `${f(e.head)} off the start` : `${f(e.head)} more at the start`),
     e.tail && (e.tail < 0 ? `${f(e.tail)} off the end` : `${f(e.tail)} more at the end`),
@@ -306,11 +479,21 @@ export function describeEdit(e: ItemEdit, fps: number): string {
     e.copyOf && "a copy",
     e.split?.length && `split ${e.split.length === 1 ? "in two" : `in ${e.split.length + 1}`}`,
     e.zoom !== undefined && `reframed to ${e.zoom.toFixed(2)}×`,
+    e.pan !== undefined && e.zoom === undefined && `pan ${e.pan}`,
+    e.tilt !== undefined && e.zoom === undefined && `tilt ${e.tilt}`,
+    e.rot !== undefined && `rotated ${e.rot}°`,
+    e.opacity !== undefined && `opacity ${Math.round(e.opacity * 100)}%`,
     e.grade && `graded: ${describeGrade(e.grade)}`,
+    e.edgeCrop && `cropped [${e.edgeCrop.join(",")}]`,
     e.crop && ("x" in e.crop ? `held at ${Math.round(e.crop.x * 100)}% across` : "subject" in e.crop ? "following what was clicked" : e.crop.speaker ? `following Speaker ${e.crop.speaker}` : "following who talks"),
-    e.gain !== undefined && `${e.gain > 0 ? "+" : ""}${e.gain} dB`,
+    e.fade_in !== undefined && (e.fade_in > 0 ? `fade in ${f(e.fade_in)}` : "fade in cleared"),
+    e.fade_out !== undefined && (e.fade_out > 0 ? `fade out ${f(e.fade_out)}` : "fade out cleared"),
+    e.trans !== undefined && (e.trans ? `${e.trans.type} transition (${f(e.trans.len)})` : "transition removed"),
+    gain !== undefined && `${gain > 0 ? "+" : ""}${gain} dB`,
     e.off && "switched off",
-    e.speed && `plays at ${Math.round(e.speed * 100)} % with its voice, what follows moves up`,
+    e.speed !== undefined && (e.key.startsWith("V1:")
+      ? `plays at ${Math.round(e.speed * 100)} % with its voice, what follows moves up`
+      : `plays at ${Math.round(e.speed * 100)} %`),
     e.take && "a new take, what follows moves by the difference",
   ].filter(Boolean).join(", ");
 }

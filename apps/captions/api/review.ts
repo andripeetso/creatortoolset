@@ -8,6 +8,15 @@ import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
 import type { Expired } from "./retention";
 import { sendFile, servedType } from "./lib/send-file";
+import {
+  SHARE_PASSWORD_MAX,
+  checkShareUnlockRateLimit,
+  clearShareUnlockRateLimit,
+  hashSharePassword,
+  isShareCookieUnlocked,
+  setShareUnlockCookie,
+  verifySharePassword,
+} from "./lib/share-auth";
 import { copyIsFresh, playCopy, pushPlayCopy, sweepPlayCopies, wantCopies } from "./lib/play-copies";
 import { uploadRelayView } from "./lib/storage";
 import { pluginUploadRelays, type UploadRelay } from "./lib/plugin";
@@ -31,7 +40,8 @@ import { env } from "./lib/env";
 import { clipReadyToEdit, createProjectFromFile, linkOrCopy } from "./projects";
 import { findUser, mayUse, USERNAME_RE, type SessionUser } from "./users";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
-import { inProjectOf } from "./lib/project-of";
+import { inProjectOf, projectOf, sharedTo } from "./lib/project-of";
+import { memberIn, memberRbacRole, workspacePermissionsOf, workspacesOf, type WorkspaceMember } from "./lib/workspaces";
 import { canMove, type Moves } from "./lib/transition";
 import { addToFinals, belowHd, finalsItemName, libraryOf as libraryFor } from "./library/finals";
 import { addRole, ensureLibrary, homeOf } from "./library/access";
@@ -48,7 +58,19 @@ import type { FrameInput, REVIEW_FRAME, Stroke } from "./work/tasks/review";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources, type TimelineView } from "../contracts/timeline-import";
 import { payloadError } from "../contracts/review-payload";
 import type { Critique } from "../contracts/edit-plan";
-import { writeJsonAtomic as writeJson } from "./lib/write-json";
+import { writeJsonAtomic as writeJsonRaw } from "./lib/write-json";
+import { createBoundedPool, deleteReviewIndex, listReviewFromIndex, rebuildReviewIndexIfEmpty, upsertReviewIndex } from "./review-index";
+
+async function writeJson(file: string, data: unknown): Promise<void> {
+  await writeJsonRaw(file, data);
+  if (path.basename(file) === "meta.json" && data && typeof data === "object" && "id" in data && "owner" in data) {
+    try {
+      upsertReviewIndex(data as Parameters<typeof upsertReviewIndex>[0]);
+    } catch {
+      /* index is an acceleration layer; disk JSON remains authoritative */
+    }
+  }
+}
 
 export { sendFile };
 
@@ -87,6 +109,8 @@ const versionDir = (id: string, n: number) => path.join(assetDir(id), `v${n}`);
 export const sourcePath = (id: string, n: number) => path.join(versionDir(id, n), "source");
 const proxyPath = (id: string, n: number) => path.join(versionDir(id, n), "proxy.mp4");
 const thumbPath = (id: string, n: number) => path.join(versionDir(id, n), "thumb.jpg");
+const peaksPath = (id: string, n: number) => path.join(versionDir(id, n), "peaks.json");
+const wavePath = (id: string, n: number) => path.join(versionDir(id, n), "wave.json");
 const refsDir = (id: string, n: number) => path.join(versionDir(id, n), "refs");
 /** A screen recording's pointer log from the Mac app (apps/mac Recorder.swift) and the look picked in Review's
  *  Zoom & pointer editor (src/lib/screen-recording.ts): `screen-events.json`, `screen-look.json`. */
@@ -150,6 +174,8 @@ interface Version {
   /** The same file on the computer that made it (an absolute path there, set by whoever files it): managers only, never
    *  on a link. The Mac app shows it in Finder when it is on that Mac (apps/mac Reveal.swift), else Review downloads. */
   local?: string;
+  /** The paired computer id where `local` lives (absent when `local` is on the Mac running this server). */
+  localDeviceId?: string;
   /** Its sound in parts (v<n>/stems/, see attachStems): the player's voice controls. */
   stems?: StemSet;
   /** Its cut plays footage nobody has blurred yet, faces as filmed (whoever files it sets it: an editor, a plug-in). Only its
@@ -171,7 +197,129 @@ interface Version {
   createdAt: number;
 }
 
-type Share = { token: string; enabled: boolean; download: boolean };
+export type ReviewShareScope = "view_only" | "comment" | "approve";
+export const REVIEW_SHARE_SCOPES: readonly ReviewShareScope[] = ["view_only", "comment", "approve"];
+
+export type ApprovalStage = "internal" | "client";
+
+export interface ApprovalAuditEntry {
+  stage: ApprovalStage;
+  status: Approval;
+  by: string;
+  email?: string;
+  at: string;
+  version?: number;
+}
+
+export interface ReviewNotificationEvent {
+  type: "version.added" | "comment.added" | "comment.answered" | "approval.changed";
+  assetId: string;
+  assetName: string;
+  owner: string;
+  workspace?: string;
+  by: string;
+  at: string;
+  version?: number;
+  status?: Approval;
+  stage?: ApprovalStage;
+  text?: string;
+  count?: number;
+}
+
+type ReviewEventListener = (ev: ReviewNotificationEvent) => void | Promise<void>;
+const reviewEventListeners = new Set<ReviewEventListener>();
+
+/** Subscribe to non-blocking Review lifecycle events (new version, comment added/answered, approval changed). */
+export function onReviewEvent(fn: ReviewEventListener): () => void {
+  reviewEventListeners.add(fn);
+  return () => void reviewEventListeners.delete(fn);
+}
+
+function dispatchReviewEvent(ev: ReviewNotificationEvent): void {
+  for (const fn of [...reviewEventListeners]) {
+    void Promise.resolve()
+      .then(() => fn(ev))
+      .catch((e) => console.error("[review] event listener:", e));
+  }
+  const webhook = process.env.REVIEW_WEBHOOK_URL?.trim();
+  if (webhook) {
+    void fetch(webhook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ev),
+      signal: AbortSignal.timeout(5_000),
+    }).catch((e) => console.error("[review] webhook:", e));
+  }
+}
+
+type Share = {
+  token: string;
+  enabled: boolean;
+  download: boolean;
+  /** scrypt("<salt>:<hash>") when password-protected; never exposed in API responses. */
+  passwordHash?: string;
+  /** Optional expiration timestamp (ISO string or epoch ms). */
+  expiresAt?: string | number;
+  /** Access scope: "view_only" | "comment" | "approve" (default "approve" for backwards compatibility). */
+  scope?: ReviewShareScope;
+};
+
+/** Hash a Review share password asynchronously with scrypt + 16-byte random salt. */
+export const hashReviewSharePassword = hashSharePassword;
+
+/** Verify a Review share password asynchronously in constant time. */
+export const verifyReviewSharePassword = verifySharePassword;
+
+const reviewShareCookieName = (token: string) => `ct_rev_share_${token.replace(/[^a-zA-Z0-9]/g, "").slice(0, 16)}`;
+
+function parseShareExpiryMs(expiresAt?: string | number): number | null {
+  if (expiresAt === undefined || expiresAt === null || expiresAt === "") return null;
+  if (typeof expiresAt === "number") return Number.isFinite(expiresAt) ? expiresAt : null;
+  const t = Date.parse(expiresAt);
+  return Number.isFinite(t) ? t : null;
+}
+
+function isReviewShareExpired(share?: Share): boolean {
+  const ms = parseShareExpiryMs(share?.expiresAt);
+  return ms !== null && Date.now() >= ms;
+}
+
+function effectiveReviewShareScope(share?: Share): ReviewShareScope {
+  return share?.scope && REVIEW_SHARE_SCOPES.includes(share.scope) ? share.scope : "approve";
+}
+
+type SharePasswordCheck = { status: "ok" | "missing" | "invalid" } | { status: "rate_limited"; retryAfterS: number };
+
+async function checkReviewSharePassword(
+  c: Context<{ Variables: AuthVars }>,
+  share: Share,
+  token: string,
+): Promise<SharePasswordCheck> {
+  if (!share.passwordHash) return { status: "ok" };
+  if (isShareCookieUnlocked(c, reviewShareCookieName(token), token, share.passwordHash)) {
+    return { status: "ok" };
+  }
+  const supplied = c.req.header("x-share-password");
+  if (!supplied) return { status: "missing" };
+  const rl = checkShareUnlockRateLimit(c, "review", token);
+  if (!rl.ok) return { status: "rate_limited", retryAfterS: rl.retryAfterS };
+  if (supplied.length > SHARE_PASSWORD_MAX || !(await verifyReviewSharePassword(supplied, share.passwordHash))) {
+    return { status: "invalid" };
+  }
+  clearShareUnlockRateLimit(c, "review", token);
+  return { status: "ok" };
+}
+
+function sanitizeShare(share?: Share) {
+  if (!share) return null;
+  const { passwordHash, ...rest } = share;
+  return {
+    ...rest,
+    hasPassword: !!passwordHash,
+    expiresAt: share.expiresAt ?? null,
+    scope: effectiveReviewShareScope(share),
+  };
+}
 
 const NOT_NEWEST = "A newer version is in Review: open it there";
 
@@ -195,12 +343,20 @@ interface Meta {
   share?: Share;
   /** `of`: the createdAt of the version it was given on (the newest then); older approvals go by `at` */
   approval: { status: Approval; by?: string; at?: number; of?: number };
+  /** Multi-stage approval audit log (internal + client). */
+  approvals?: ApprovalAuditEntry[];
+  /** When true, approving locks the asset against further comments/edits/uploads until owner or admin unlocks. */
+  lockOnApprove?: boolean;
+  /** ISO timestamp when this asset was locked upon approval. */
+  lockedAt?: string;
   /** In the trash since. */
   deletedAt?: number;
   /** Marked Finished or In progress by hand (Review's tabs), until a newer version comes in. */
   done?: { finished: boolean; at: number };
   /** Owner last looked; later comments from others count as new. */
   seenAt?: number;
+  /** Per-user last seen ISO timestamp (keyed by username) for multi-user workspace unread counts. */
+  seenAtByUser?: Record<string, string>;
   /** The newest ready version the owner has opened: a Needs review video they have looked at no longer waits on them. */
   looked?: number;
   createdAt: number;
@@ -338,27 +494,47 @@ function updateComments<T>(id: string, fn: (list: Comment[]) => T): Promise<T> {
 
 /** The Review video (and its project) whose version a Caption Studio project captions. */
 export async function reviewOrigin(captionsProjectId: string) {
-  for (const m of await allMetas()) {
-    const version = m.versions.find((x) => x.captions?.projectId === captionsProjectId);
-    if (version) {
-      const project = m.projectId ? (await readProjects()).find((p) => p.id === m.projectId) : undefined;
-      return { meta: m, version, project: project && { id: project.id, name: project.name } };
+  const findIn = async (metas: Meta[]) => {
+    for (const m of metas) {
+      const version = m.versions.find((x) => x.captions?.projectId === captionsProjectId);
+      if (version) {
+        const project = m.projectId ? (await readProjects()).find((p) => p.id === m.projectId) : undefined;
+        return { meta: m, version, project: project && { id: project.id, name: project.name } };
+      }
     }
+    return null;
+  };
+  const hit = await findIn(await allMetas());
+  if (hit) return hit;
+  // Rare fallback when meta.json was updated out-of-band on disk: re-scan and refresh index
+  const disk = await scanMetasFromDisk();
+  const miss = await findIn(disk);
+  if (miss) {
+    try { upsertReviewIndex(miss.meta as unknown as Parameters<typeof upsertReviewIndex>[0]); } catch { /* ignore */ }
   }
-  return null;
+  return miss;
 }
 
-/** Where a Caption Studio project came from (its owner or an admin): the Review version it captions. */
+/** Where a Caption Studio project came from (its owner, workspace teammate, or an admin): the Review version it captions. */
 reviewApp.get("/origin/:projectId", async (c) => {
   const user = c.get("user");
   const o = await reviewOrigin(c.req.param("projectId"));
-  if (!o || (o.meta.owner !== user.username && user.role !== "admin")) return c.json({});
+  if (!o || !(await canAccessReviewAsset(user, o.meta))) return c.json({});
   return c.json({ review: { asset: o.meta.id, n: o.version.n, name: o.meta.name } });
 });
 
-async function allMetas(): Promise<Meta[]> {
+async function scanMetasFromDisk(): Promise<Meta[]> {
   const ids = (await readdir(ROOT).catch(() => [] as string[])).filter((d) => UUID.test(d));
   return (await Promise.all(ids.map(readMeta))).filter((m): m is Meta => !!m);
+}
+
+async function allMetas(): Promise<Meta[]> {
+  try {
+    await rebuildReviewIndexIfEmpty(() => scanMetasFromDisk() as unknown as Promise<Parameters<typeof upsertReviewIndex>[0][]>);
+    return listReviewFromIndex({ includeTrashed: false }) as unknown as Meta[];
+  } catch {
+    return scanMetasFromDisk();
+  }
 }
 
 async function readProjects(): Promise<Project[]> {
@@ -390,16 +566,202 @@ const setWorkspace = (m: Meta, ws: string | undefined) => (ws ? (m.workspace = w
 const videoWorkspace = (m: Pick<Meta, "projectId" | "workspace">, folders: Map<string, string | undefined>) =>
   m.projectId && folders.has(m.projectId) ? folders.get(m.projectId) : m.workspace;
 
+const reviewMemberHasBrand = (m: WorkspaceMember, workspaceId: string): boolean =>
+  !!(m.workspaces?.includes(workspaceId) || m.workspaceRoles?.[workspaceId]);
+
+const reviewMemberHasScopedGrants = (m: WorkspaceMember): boolean =>
+  (m.workspaces?.length ?? 0) > 0 || Object.keys(m.workspaceRoles ?? {}).length > 0;
+
 /**
- * Which of the person's videos and folders are in the workspace this request works in: a video filed in a folder is in
- * the folder's, so a folder never shows without its videos. A view filter: a video opened by its id still opens.
+ * Whether `actor` may access a Review resource owned by `resourceOwner` in `resourceWorkspace`.
+ * Grants access to:
+ *  - the owner and platform admins
+ *  - team members granted `resourceWorkspace` (via `sharedTo`, `workspaces`, or `workspaceRoles`)
+ *  - the team owner when a teammate created a resource inside a brand workspace shared to that teammate
+ *  - teammates in an unscoped team (or explicitly inside the shared team workspace)
+ * Never grants access across unrelated teams or ungranted client/brand workspaces.
+ */
+async function canAccessReviewWorkspace(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"] },
+  resourceOwner: string,
+  resourceWorkspace?: string,
+): Promise<boolean> {
+  if (!actor.username || actor.role === "visitor") return false;
+  if (actor.username === resourceOwner || actor.role === "admin") return true;
+  let resolvedWs = resourceWorkspace;
+  if (!resolvedWs) {
+    const ofOwner = await projectOf({ username: resourceOwner } as SessionUser).catch(() => null);
+    resolvedWs = ofOwner?.(undefined) || undefined;
+  }
+  if (resolvedWs) {
+    if (await sharedTo({ username: actor.username } as SessionUser, resourceOwner, resolvedWs).catch(() => false)) {
+      return true;
+    }
+  }
+  try {
+    for (const team of workspacesOf(actor.username)) {
+      const actorM = memberIn(team, actor.username);
+      const ownerM = memberIn(team, resourceOwner);
+      if (!actorM || !ownerM) continue;
+      const members = team.members as WorkspaceMember[];
+      const hasScoped = members.some((m) => m.role !== "owner" && reviewMemberHasScopedGrants(m));
+      if (resolvedWs === team.id) return true;
+      if (!hasScoped) return true;
+      if (resolvedWs) {
+        if (actorM.role === "owner" && reviewMemberHasBrand(ownerM, resolvedWs)) return true;
+        if (ownerM.role === "owner" && reviewMemberHasBrand(actorM, resolvedWs)) return true;
+        if (actorM.role === "member" && ownerM.role === "member" && reviewMemberHasBrand(actorM, resolvedWs) && reviewMemberHasBrand(ownerM, resolvedWs)) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    /* corrupt or absent workspaces.json: deny cross-user access */
+  }
+  return false;
+}
+
+async function canAccessReviewAsset(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"] },
+  m: Meta,
+  folders?: Map<string, string | undefined>,
+): Promise<boolean> {
+  if (actor.username === m.owner || actor.role === "admin") return true;
+  const f = folders ?? new Map((await readProjects()).map((p) => [p.id, p.workspace]));
+  return canAccessReviewWorkspace(actor, m.owner, videoWorkspace(m, f));
+}
+
+async function canAccessReviewProject(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"] },
+  p: Project,
+): Promise<boolean> {
+  if (actor.username === p.owner || actor.role === "admin") return true;
+  return canAccessReviewWorkspace(actor, p.owner, p.workspace);
+}
+
+/** Whether `actor` may create/manage Review items in `workspaceId` (blocks viewer/reviewer or review in read/off). */
+function canWriteReviewInWorkspace(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"]; viewOnly?: boolean },
+  workspaceId: string | undefined,
+): boolean {
+  if (actor.viewOnly || !actor.username || actor.role === "visitor") return false;
+  if (actor.role === "admin") return true;
+  if (!workspaceId) return true;
+  try {
+    const perms = workspacePermissionsOf(actor.username, workspaceId);
+    if (perms) {
+      if (perms.role === "viewer" || perms.role === "reviewer") return false;
+      if (perms.off?.includes("review") || perms.read?.includes("review")) return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether `actor` may mutate, share, trash, restore, or purge a Review resource owned by `resourceOwner`
+ * in `resourceWorkspace`. Enforces workspace RBAC (`viewer`/`reviewer` or `"review"` in `read`/`off` cannot manage).
+ */
+async function canManageReviewWorkspace(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"]; viewOnly?: boolean },
+  resourceOwner: string,
+  resourceWorkspace?: string,
+): Promise<boolean> {
+  if (actor.viewOnly || !actor.username || actor.role === "visitor") return false;
+  if (actor.username === resourceOwner || actor.role === "admin") return true;
+  if (!(await canAccessReviewWorkspace(actor, resourceOwner, resourceWorkspace))) return false;
+  let resolvedWs = resourceWorkspace;
+  if (!resolvedWs) {
+    const ofOwner = await projectOf({ username: resourceOwner } as SessionUser).catch(() => null);
+    resolvedWs = ofOwner?.(undefined) || undefined;
+  }
+  try {
+    if (resolvedWs) {
+      const perms = workspacePermissionsOf(actor.username, resolvedWs);
+      if (perms) {
+        if (perms.role === "viewer" || perms.role === "reviewer") return false;
+        if (perms.off?.includes("review") || perms.read?.includes("review")) return false;
+        return true;
+      }
+    }
+    for (const team of workspacesOf(actor.username)) {
+      const actorM = memberIn(team, actor.username);
+      const ownerM = memberIn(team, resourceOwner);
+      if (!actorM || !ownerM) continue;
+      const role = memberRbacRole(actorM, resolvedWs);
+      if (role === "viewer" || role === "reviewer") return false;
+      const grant = resolvedWs ? actorM.workspaceRoles?.[resolvedWs] : undefined;
+      const off = grant?.off ?? actorM.off;
+      const read = grant?.read ?? actorM.read;
+      if (off?.includes("review") || read?.includes("review")) return false;
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function canManageReviewAsset(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"]; viewOnly?: boolean },
+  m: Meta,
+  folders?: Map<string, string | undefined>,
+): Promise<boolean> {
+  if (actor.viewOnly || !actor.username || actor.role === "visitor") return false;
+  if (actor.username === m.owner || actor.role === "admin") return true;
+  const f = folders ?? new Map((await readProjects()).map((p) => [p.id, p.workspace]));
+  return canManageReviewWorkspace(actor, m.owner, videoWorkspace(m, f));
+}
+
+async function canManageReviewProject(
+  actor: Pick<SessionUser, "username"> & { role?: SessionUser["role"]; viewOnly?: boolean },
+  p: Project,
+): Promise<boolean> {
+  if (actor.viewOnly || !actor.username || actor.role === "visitor") return false;
+  if (actor.username === p.owner || actor.role === "admin") return true;
+  return canManageReviewWorkspace(actor, p.owner, p.workspace);
+}
+
+/**
+ * Which of the person's (and workspace teammates') videos and folders are in the workspace this request works in:
+ * a video filed in a folder is in the folder's, so a folder never shows without its videos. A view filter: a video
+ * opened by its id still opens.
  */
 async function inWorkspace(username: string) {
-  const keep = await inCurrentWorkspace({ username } as SessionUser);
+  const user = { username } as SessionUser;
+  const keep = await inCurrentWorkspace(user);
+  const curWs = keep ? undefined : await currentWorkspaceId(user);
   const folders = new Map((await readProjects()).map((p) => [p.id, p.workspace]));
+  const ownerDefaults = new Map<string, string | undefined>();
+  const resolveForeignWs = async (owner: string, ws: string | undefined): Promise<string | undefined> => {
+    if (ws) return ws;
+    if (!ownerDefaults.has(owner)) {
+      const ofOwner = await projectOf({ username: owner } as SessionUser).catch(() => null);
+      ownerDefaults.set(owner, ofOwner?.(undefined) || undefined);
+    }
+    return ownerDefaults.get(owner);
+  };
+  const matches = (ws: string | undefined, isOwn: boolean): boolean => {
+    if (keep) return isOwn ? keep(ws) : !!ws && keep(ws);
+    if (curWs) return !ws || ws === curWs;
+    return true;
+  };
   return {
-    video: (m: Meta) => !keep || keep(videoWorkspace(m, folders)),
-    folder: (p: Project) => !keep || keep(p.workspace),
+    folders,
+    video: (m: Meta) => matches(videoWorkspace(m, folders), m.owner === username),
+    folder: (p: Project) => matches(p.workspace, p.owner === username),
+    canSeeVideo: async (m: Meta): Promise<boolean> => {
+      if (!(await canAccessReviewAsset(user, m, folders))) return false;
+      const ws = videoWorkspace(m, folders);
+      if (m.owner === username) return matches(ws, true);
+      return matches(await resolveForeignWs(m.owner, ws), false);
+    },
+    canSeeFolder: async (p: Project): Promise<boolean> => {
+      if (!(await canAccessReviewProject(user, p))) return false;
+      if (p.owner === username) return matches(p.workspace, true);
+      return matches(await resolveForeignWs(p.owner, p.workspace), false);
+    },
   };
 }
 
@@ -558,6 +920,7 @@ async function processVersion(id: string, n: number): Promise<void> {
     halt();
     if (!browserPlayable(info)) {
       let last = 0;
+      const gop = String(Math.max(15, Math.round(info.fps || 30)));
       // ponytail: one transcode at a time on the web server; move to a worker if uploads queue up
       await ffmpeg(
         key,
@@ -565,6 +928,7 @@ async function processVersion(id: string, n: number): Promise<void> {
           "-i", src,
           "-map", "0:v:0?", "-map", "0:a:0?",
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+          "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
           "-vf", "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))',format=yuv420p",
           "-c:a", "aac", "-b:a", "192k",
           "-movflags", "+faststart",
@@ -601,6 +965,78 @@ async function processVersion(id: string, n: number): Promise<void> {
   await syncLibrary(id);
 }
 
+/** Compact waveform peaks for Review's scrub/edit timeline: 25 peaks/sec (~2-16 KB JSON, vs decoding a multi-GB video in WKWebView). */
+export const REVIEW_PEAKS_PER_SECOND = 25;
+const PEAKS_RATE = 8000;
+const SAMPLES_PER_PEAK = PEAKS_RATE / REVIEW_PEAKS_PER_SECOND;
+const NO_DECODER_RE = /Decoder .* not found|Unsupported codec|Error while opening decoder/i;
+
+const PEAKS_TIMEOUT_MS = 60_000;
+
+function decodeReviewPeaks(src: string, mapFirst: boolean): Promise<number[]> {
+  return new Promise((resolve, reject) => {
+    const p = spawn(
+      ffmpegCommand(),
+      [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-i", src,
+        ...(mapFirst ? ["-map", "0:a:0"] : []),
+        "-vn", "-ac", "1", "-ar", String(PEAKS_RATE), "-f", "s16le", "pipe:1",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const peaks: number[] = [];
+    let carry = Buffer.alloc(0);
+    let max = 0;
+    let count = 0;
+    let err = "";
+    let timedOut = false;
+    const kill = setTimeout(() => {
+      timedOut = true;
+      p.kill("SIGKILL");
+    }, PEAKS_TIMEOUT_MS);
+    p.stdout.on("data", (d: Buffer) => {
+      const buf = carry.length ? Buffer.concat([carry, d]) : d;
+      const whole = buf.length - (buf.length % 2);
+      for (let i = 0; i < whole; i += 2) {
+        const abs = Math.abs(buf.readInt16LE(i));
+        if (abs > max) max = abs;
+        if (++count === SAMPLES_PER_PEAK) {
+          peaks.push(Math.round((max / 32768) * 1000) / 1000);
+          max = 0;
+          count = 0;
+        }
+      }
+      carry = whole < buf.length ? Buffer.from(buf.subarray(whole)) : Buffer.alloc(0);
+    });
+    p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+    p.on("error", (e) => {
+      clearTimeout(kill);
+      reject(e);
+    });
+    p.on("close", (code) => {
+      clearTimeout(kill);
+      if (timedOut) return reject(new Error("ffmpeg timed out decoding peaks"));
+      if (code !== 0) return reject(new Error(err.trim() || `ffmpeg exited ${code}`));
+      if (count > 0) peaks.push(Math.round((max / 32768) * 1000) / 1000);
+      resolve(peaks);
+    });
+  });
+}
+
+/** Precomputes `{ perSecond: 25, peaks }` to `out` via ffmpeg s16le pipe; writes empty peaks when the file has no audio stream. */
+export async function writeReviewPeaks(src: string, out: string): Promise<void> {
+  const info = await probe(src).catch(() => null);
+  if (info && !info.acodec) {
+    await writeJson(out, { perSecond: REVIEW_PEAKS_PER_SECOND, peaks: [] });
+    return;
+  }
+  const peaks = await decodeReviewPeaks(src, false).catch((e: unknown) => {
+    if (!NO_DECODER_RE.test(e instanceof Error ? e.message : String(e))) throw e;
+    return decodeReviewPeaks(src, true);
+  });
+  await writeJson(out, { perSecond: REVIEW_PEAKS_PER_SECOND, peaks });
+}
+
 /** What a stopped version says (POST /:id/stop): its processing ended by the person; the uploaded file stays. */
 const STOPPED = "Stopped";
 /** Versions stopped while queued or running (`id/n`): their run ends without writing. */
@@ -634,32 +1070,57 @@ async function retryProcessing(id: string): Promise<boolean> {
 }
 
 const queued = new Set<string>();
-let chain = Promise.resolve();
+const transcodePool = createBoundedPool();
+const assetProcessChain = new Map<string, Promise<void>>();
 
-/** This account's videos being prepared, for Home (api/activity.ts). */
+/** This account's (and workspace teammates') videos being prepared, for Home (api/activity.ts). */
 export async function reviewWork(username: string) {
   const metas = await Promise.all([...queued].map(async (key) => [key, await readMeta(key.split("/")[0]!)] as const));
   const here = await inWorkspace(username);
-  return metas.flatMap(([key, m]) => {
-    const v = m?.owner === username && here.video(m) ? m.versions.find((x) => `${m.id}/${x.n}` === key && x.status === "processing") : undefined;
-    return v ? [{ id: key, assetId: m!.id, name: m!.name, progress: v.progress }] : [];
-  });
+  const out: { id: string; assetId: string; name: string; progress: number }[] = [];
+  for (const [key, m] of metas) {
+    if (!m || !(await here.canSeeVideo(m))) continue;
+    const v = m.versions.find((x) => `${m.id}/${x.n}` === key && x.status === "processing");
+    if (v) out.push({ id: key, assetId: m.id, name: m.name, progress: v.progress });
+  }
+  return out;
 }
 
 function enqueue(id: string, n: number): void {
   const key = `${id}/${n}`;
   if (queued.has(key)) return;
   queued.add(key);
-  chain = chain
-    .then(() => processVersion(id, n))
-    // A job that cannot save its end (its video's folder went or cannot be written while it ran) ends here: left to
-    // reject, it took the whole queue with it, so no later upload was ever processed, and nothing handled it.
-    .catch((e) => console.error(`[review] processing ${key}:`, e))
-    .finally(() => queued.delete(key));
+  const prev = assetProcessChain.get(id) ?? Promise.resolve();
+  let releaseAsset!: () => void;
+  const mine = new Promise<void>((resolve) => {
+    releaseAsset = resolve;
+  });
+  assetProcessChain.set(id, mine);
+  void prev
+    .catch(() => {})
+    .then(() =>
+      transcodePool.run(async () => {
+        await processVersion(id, n);
+      }),
+    )
+    .catch((e) => {
+      // A job that cannot save its end (its video's folder went or cannot be written while it ran) ends here:
+      // isolating failures keeps the bounded pool healthy for all other uploads.
+      console.error(`[review] processing ${key}:`, e);
+    })
+    .finally(() => {
+      queued.delete(key);
+      releaseAsset();
+      if (assetProcessChain.get(id) === mine) assetProcessChain.delete(id);
+    });
 }
 
 /** Every processing job queued so far has ended. For what must not pull the data folder from under a job (tests). */
-export const reviewJobsDone = (): Promise<void> => chain;
+export async function reviewJobsDone(): Promise<void> {
+  while (assetProcessChain.size > 0 || transcodePool.size > 0) {
+    await Promise.all([...assetProcessChain.values(), transcodePool.drain()]);
+  }
+}
 
 /** A relay's file is placed in the background: processing starts when it is in; a failure marks the version. */
 function placeInBackground(id: string, n: number, placed: Promise<void>, onPlaced?: () => void): void {
@@ -879,8 +1340,14 @@ async function pushCopy(id: string, n: number): Promise<void> {
 
 /** At start: every Review video, the trash too, into the library. Unchanged ones cost a read of their meta. */
 export async function reviewToLibrary(): Promise<void> {
+  const metas = await scanMetasFromDisk();
+  for (const m of metas) {
+    try {
+      upsertReviewIndex(m as unknown as Parameters<typeof upsertReviewIndex>[0]);
+    } catch {}
+  }
   const trashed = await readdir(path.join(ROOT, "trash")).catch(() => [] as string[]);
-  await syncLibrary(...(await allMetas()).map((m) => m.id), ...trashed.filter((t) => UUID.test(t)));
+  await syncLibrary(...metas.map((m) => m.id), ...trashed.filter((t) => UUID.test(t)));
 }
 
 void mkdir(path.join(ROOT, "links"), { recursive: true })
@@ -985,10 +1452,12 @@ const cleanTime = (raw: unknown, duration: number) => {
 
 interface Viewer {
   meta: Meta;
-  /** Owner (or admin) on /assets: rename, share, delete anything. */
+  /** Owner (or workspace teammate / admin) on /assets: rename, share, delete anything. */
   manage: boolean;
-  /** May download originals: the owner, or a link that allows it. */
+  /** May download originals: the owner/teammate, or a link that allows it. */
   download: boolean;
+  /** Share link scope when opened through /s/:token or /p/:token/a/:id. */
+  shareScope?: ReviewShareScope;
   user?: string;
   guestKey?: string;
 }
@@ -1018,19 +1487,37 @@ async function viewerOf(c: Context<{ Variables: AuthVars }>): Promise<Viewer | n
     if (id !== undefined) {
       const project = await sharedProject(token);
       const meta = project && (await readMeta(id));
-      if (!meta || meta.projectId !== project.id || meta.owner !== project.owner) return null;
-      return { meta, ...reviewer, download: project.share!.download };
+      if (!meta || meta.projectId !== project.id) return null;
+      return {
+        meta,
+        ...reviewer,
+        download: project.share!.download,
+        shareScope: effectiveReviewShareScope(project.share),
+      };
     }
     const meta = await readMeta(await linkTarget(token));
     if (!meta?.share?.enabled || !sameToken(meta.share.token, token)) return null;
-    return { meta, ...reviewer, download: meta.share.download };
+    return {
+      meta,
+      ...reviewer,
+      download: meta.share.download,
+      shareScope: effectiveReviewShareScope(meta.share),
+    };
   }
   const meta = await readMeta(c.req.param("id") ?? "");
   if (!meta) return null;
-  // in a plain browser (view-only) nobody manages a cut: its owner reviews it there, as anyone else does
-  if (meta.owner === user.username || user.role === "admin") return { meta, manage: !user.viewOnly, download: true, user: user.username, guestKey };
-  // the preview of an AI Editor edit shared with this person (a teammate's, api/editor/store.ts editRole): to watch on the edit page
+  // in a plain browser (view-only) or with viewer/reviewer workspace RBAC, nobody manages a cut
   const edit = meta.versions.find((v) => v.draft)?.draft?.edit;
+  if (await canAccessReviewAsset(user, meta)) {
+    if (edit && realUser(user) && user.username !== meta.owner && user.role !== "admin") {
+      const { readEdit, seesEdit } = await import("./editor/store");
+      const e = readEdit(edit);
+      if (e && !(await seesEdit(user.username, e))) return null;
+    }
+    const manage = await canManageReviewAsset(user, meta);
+    return { meta, manage, download: true, user: user.username, guestKey };
+  }
+  // the preview of an AI Editor edit shared with this person (a teammate's, api/editor/store.ts editRole): to watch on the edit page
   if (edit && realUser(user)) {
     // and only when they may see every clip it is made from (seesEdit: a library policy may refuse them one), else not shared
     const { editRole, readEdit, seesEdit } = await import("./editor/store");
@@ -1057,16 +1544,81 @@ async function sharedProject(token: string): Promise<Project | null> {
   return p?.share?.enabled && sameToken(p.share.token, token) ? p : null;
 }
 
-/** Turn a share on/off, allow downloads, or reset its token (the old one stops working). */
-function patchShare(cur: Share | undefined, patch: { enabled?: unknown; download?: unknown; reset?: unknown }) {
-  const share = cur ?? { token: randomUUID(), enabled: false, download: false };
+type SharePatch = {
+  enabled?: unknown;
+  download?: unknown;
+  reset?: unknown;
+  password?: unknown;
+  expiresAt?: unknown;
+  scope?: unknown;
+};
+
+type PreparedSharePatch = {
+  enabled?: boolean;
+  download?: boolean;
+  reset?: boolean;
+  passwordHash?: string | null;
+  expiresAt?: string | number | null;
+  scope?: ReviewShareScope | null;
+};
+
+/** Validate and hash any share password asynchronously before acquiring asset/project write locks. */
+async function prepareSharePatch(patch: SharePatch): Promise<{ prepared?: PreparedSharePatch; error?: string }> {
+  const prepared: PreparedSharePatch = {};
+  if (patch.reset === true) prepared.reset = true;
+  if (typeof patch.enabled === "boolean") prepared.enabled = patch.enabled;
+  if (typeof patch.download === "boolean") prepared.download = patch.download;
+  if ("password" in patch) {
+    if (patch.password === null || patch.password === "") {
+      prepared.passwordHash = null;
+    } else if (typeof patch.password === "string") {
+      if (patch.password.length > SHARE_PASSWORD_MAX) return { error: "Password is too long" };
+      prepared.passwordHash = await hashReviewSharePassword(patch.password);
+    } else {
+      return { error: "Invalid password" };
+    }
+  }
+  if ("expiresAt" in patch) {
+    if (patch.expiresAt === null || patch.expiresAt === "") {
+      prepared.expiresAt = null;
+    } else if (typeof patch.expiresAt === "number" && Number.isFinite(patch.expiresAt)) {
+      prepared.expiresAt = patch.expiresAt;
+    } else if (typeof patch.expiresAt === "string") {
+      const parsed = Date.parse(patch.expiresAt);
+      if (!Number.isFinite(parsed)) return { error: "Invalid expiresAt timestamp" };
+      prepared.expiresAt = new Date(parsed).toISOString();
+    } else {
+      return { error: "Invalid expiresAt timestamp" };
+    }
+  }
+  if ("scope" in patch) {
+    if (patch.scope === null || patch.scope === "") {
+      prepared.scope = null;
+    } else if (typeof patch.scope === "string" && REVIEW_SHARE_SCOPES.includes(patch.scope as ReviewShareScope)) {
+      prepared.scope = patch.scope as ReviewShareScope;
+    } else {
+      return { error: "Invalid share scope (use view_only, comment, or approve)" };
+    }
+  }
+  return { prepared };
+}
+
+/** Turn a share on/off, allow downloads, set password/expiry/scope, or reset its token (the old one stops working). */
+function applySharePatch(cur: Share | undefined, patch: PreparedSharePatch): { share: Share; oldToken?: string } {
+  const share: Share = cur ? { ...cur } : { token: randomUUID(), enabled: false, download: false };
   let oldToken: string | undefined;
-  if (patch.reset === true) {
+  if (patch.reset) {
     oldToken = share.token;
     share.token = randomUUID();
   }
-  if (typeof patch.enabled === "boolean") share.enabled = patch.enabled;
-  if (typeof patch.download === "boolean") share.download = patch.download;
+  if (patch.enabled !== undefined) share.enabled = patch.enabled;
+  if (patch.download !== undefined) share.download = patch.download;
+  if (patch.passwordHash === null) delete share.passwordHash;
+  else if (patch.passwordHash !== undefined) share.passwordHash = patch.passwordHash;
+  if (patch.expiresAt === null) delete share.expiresAt;
+  else if (patch.expiresAt !== undefined) share.expiresAt = patch.expiresAt;
+  if (patch.scope === null) delete share.scope;
+  else if (patch.scope !== undefined) share.scope = patch.scope;
   return { share, oldToken };
 }
 
@@ -1079,6 +1631,9 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
     id: m.id,
     name: m.name,
     approval: m.approval,
+    approvals: m.approvals ?? [],
+    lockOnApprove: !!m.lockOnApprove,
+    lockedAt: m.lockedAt ?? null,
     versions: m.versions.map((v) => ({
       n: v.n,
       name: v.name,
@@ -1097,7 +1652,9 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
       ...(manage && v.draft ? { draft: v.draft } : {}),
       ...(manage && v.source ? { source: v.source } : {}),
       // a later version made at the same path (a voice change renders the same draft again) holds that file now, not this one
-      ...(manage && v.local && !v.removed && !m.versions.some((x) => x.n > v.n && x.local === v.local) ? { local: v.local } : {}),
+      ...(manage && v.local && !v.removed && !m.versions.some((x) => x.n > v.n && x.local === v.local && x.localDeviceId === v.localDeviceId)
+        ? { local: v.local, ...(v.localDeviceId ? { localDeviceId: v.localDeviceId } : {}) }
+        : {}),
       ...(v.stems && !v.removed ? { stems: v.stems } : {}),
       ...(v.notBlurred ? { notBlurred: true } : {}),
       ...(v.blurred ? { blurred: true } : {}),
@@ -1111,7 +1668,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
     })),
     download,
     ...(manage
-      ? { owner: m.owner, share: m.share ?? null, projectId: m.projectId ?? null, done: m.done ?? null, looked: m.looked ?? 0 }
+      ? { owner: m.owner, share: sanitizeShare(m.share), projectId: m.projectId ?? null, done: m.done ?? null, looked: m.looked ?? 0 }
       : {}),
     createdAt: m.createdAt,
   };
@@ -1130,20 +1687,35 @@ const assetName = (file: string) => file.replace(/\.[a-z0-9]{2,4}$/i, "") || "Un
 
 // ---------- owner routes ----------
 
+function seenMsFor(m: Meta, username: string): number {
+  const iso = m.seenAtByUser?.[username];
+  if (iso) {
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return username === m.owner ? (m.seenAt ?? 0) : 0;
+}
+
 reviewApp.get("/", async (c) => {
   const user = c.get("user");
   const here = await inWorkspace(user.username);
-  const metas = (await allMetas()).filter((m) => m.owner === user.username && here.video(m));
+  const all = await allMetas();
+  const visible = await Promise.all(all.map(async (m) => ((await here.canSeeVideo(m)) ? m : null)));
+  const metas = visible.filter((m): m is Meta => !!m);
   metas.sort((a, b) => b.updatedAt - a.updatedAt);
   const out = await Promise.all(
     metas.map(async (m) => {
       const comments = await readComments(m.id);
       const latest = m.versions.at(-1);
+      const seenMs = seenMsFor(m, user.username);
+      const manage = await canManageReviewAsset(user, m, here.folders);
       return {
-        ...publicAsset(m, true),
+        ...publicAsset(m, manage, true),
+        projectId: m.projectId ?? null,
+        manage,
         comments: comments.filter((x) => x.version === latest?.n).length,
         newComments: comments.filter(
-          (x) => x.user !== m.owner && x.createdAt > (m.seenAt ?? 0),
+          (x) => x.user !== user.username && x.createdAt > seenMs,
         ).length,
         updatedAt: m.updatedAt,
       };
@@ -1166,13 +1738,23 @@ export async function uploadInit(c: Context<{ Variables: AuthVars }>): Promise<R
   const assetId = typeof body?.assetId === "string" ? body.assetId : undefined;
   if (assetId) {
     const meta = await readMeta(assetId);
-    if (!meta || (meta.owner !== user.username && user.role !== "admin")) {
+    if (!meta || !(await canManageReviewAsset(user, meta))) {
       return c.json({ error: "Not found" }, 404);
     }
+    if (meta.lockedAt) {
+      return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: meta.lockedAt }, 423);
+    }
   }
-  const projectId = !assetId && body?.projectId ? body.projectId : undefined;
-  if (projectId && !(await ownsProject(user.username, projectId))) {
-    return c.json({ error: "Project not found" }, 404);
+  const projectId = !assetId && typeof body?.projectId === "string" && body.projectId ? body.projectId : undefined;
+  if (projectId) {
+    const proj = (await readProjects()).find((p) => p.id === projectId);
+    if (!proj || !(await canManageReviewProject(user, proj))) {
+      return c.json({ error: "Project not found" }, 404);
+    }
+  }
+  const workspace = assetId ? undefined : await currentWorkspaceId(user);
+  if (!assetId && !canWriteReviewInWorkspace(user, workspace)) {
+    return c.json({ error: "Forbidden" }, 403);
   }
   return {
     total: size,
@@ -1182,9 +1764,9 @@ export async function uploadInit(c: Context<{ Variables: AuthVars }>): Promise<R
     mime: servedType(cleanText(body?.mime, 80) || "video/mp4"),
     owner: user.username,
     assetId,
-    projectId: projectId as string | undefined,
+    projectId,
     // a new video is the window's workspace's (said now: a relay's complete may come without it); a version is its video's
-    ...(assetId ? {} : { workspace: await currentWorkspaceId(user) }),
+    ...(assetId ? {} : { workspace }),
   };
 }
 
@@ -1232,7 +1814,7 @@ export async function fileVideo(id: string, projectId: string): Promise<Meta | n
 
 export async function addVersion(
   assetId: string | undefined,
-  v: { owner: string; name: string; mime: string; bytes: number; projectId?: string; workspace?: string; edit?: { project: string; draft: string; fails?: Critique["fails"] }; draft?: { edit: string; name: string; by?: string; fails?: Critique["fails"] }; source?: VersionSource; local?: string; notBlurred?: boolean; blurred?: boolean; asFilmed?: boolean; next?: string },
+  v: { owner: string; name: string; mime: string; bytes: number; projectId?: string; workspace?: string; edit?: { project: string; draft: string; fails?: Critique["fails"] }; draft?: { edit: string; name: string; by?: string; fails?: Critique["fails"] }; source?: VersionSource; local?: string | true; localDeviceId?: string; notBlurred?: boolean; blurred?: boolean; asFilmed?: boolean; next?: string },
   place: (dest: string) => Promise<void>,
   options: { relay?: { id: string; vid: string } } = {},
 ): Promise<{ meta: Meta; n: number } | null> {
@@ -1260,6 +1842,8 @@ export async function addVersion(
     // the video is named after its newest file, unless it was renamed by hand
     const top = m.versions.at(-1);
     if (top && m.name === assetName(top.name)) m.name = assetName(v.name);
+    const localPath = v.local === true ? sourcePath(id, n) : v.local;
+    const hasLocal = !!localPath && path.isAbsolute(localPath);
     m.versions.push({
       n,
       name: v.name,
@@ -1275,7 +1859,8 @@ export async function addVersion(
       ...(v.edit ? { edit: v.edit } : {}),
       ...(v.draft ? { draft: v.draft } : {}),
       ...(v.source ? { source: v.source } : {}),
-      ...(v.local && path.isAbsolute(v.local) ? { local: v.local } : {}),
+      ...(hasLocal ? { local: localPath } : {}),
+      ...(hasLocal && v.localDeviceId ? { localDeviceId: v.localDeviceId } : {}),
       ...(v.notBlurred ? { notBlurred: true } : {}),
       ...(v.blurred && !v.notBlurred ? { blurred: true as const } : {}),
       ...(v.next ? { next: v.next } : {}),
@@ -1284,7 +1869,19 @@ export async function addVersion(
     });
   });
   if (!reserved) return null;
-  const emitAdded = () => emitEvent("review.version.added", { asset: id, n, owner: v.owner });
+  const emitAdded = () => {
+    emitEvent("review.version.added", { asset: id, n, owner: reserved.owner });
+    dispatchReviewEvent({
+      type: "version.added",
+      assetId: id,
+      assetName: reserved.name,
+      owner: reserved.owner,
+      workspace: reserved.workspace ?? workspace,
+      by: v.owner,
+      at: new Date().toISOString(),
+      version: n,
+    });
+  };
   try {
     await mkdir(versionDir(id, n), { recursive: true });
     // A relay's file arrives later: it is placed in the background, and processing and the added event follow it in.
@@ -1320,6 +1917,15 @@ export async function finishUpload(
   const user = c.get("user");
   if (state.owner !== user.username && user.role !== "admin") {
     return c.json({ error: "Not found" }, 404);
+  }
+  if (state.assetId) {
+    const existing = await readMeta(state.assetId);
+    if (!existing || !(await canManageReviewAsset(user, existing))) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    if (existing.lockedAt) {
+      return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: existing.lockedAt }, 423);
+    }
   }
   try {
     const added = await addVersion(
@@ -1681,29 +2287,52 @@ reviewApp.post("/assets/:id/v/:n/captions", async (c) => {
 reviewApp.patch("/assets/:id", async (c) => {
   const v = await viewer(c);
   if (!v?.manage) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
   const body = (await c.req.json().catch(() => null)) as {
     name?: unknown;
     projectId?: unknown;
-    share?: { enabled?: unknown; download?: unknown; reset?: unknown };
+    share?: SharePatch;
     finished?: unknown;
+    lockOnApprove?: unknown;
+    locked?: unknown;
+    unlock?: unknown;
   } | null;
   const name = cleanText(body?.name, 160);
   const share = body?.share;
   const projectId = body?.projectId;
-  if (projectId != null && !(await ownsProject(v.meta.owner, projectId))) {
-    return c.json({ error: "Project not found" }, 404);
+  if (projectId != null) {
+    const proj = typeof projectId === "string" ? (await readProjects()).find((p) => p.id === projectId) : undefined;
+    if (!proj || !(await canManageReviewProject(user, proj))) {
+      return c.json({ error: "Project not found" }, 404);
+    }
+  }
+  const wantsUnlock = body?.locked === false || body?.unlock === true;
+  if (wantsUnlock && user.username !== v.meta.owner && user.role !== "admin") {
+    return c.json({ error: "Only the asset owner or an admin can unlock an approved asset", code: "forbidden" }, 403);
+  }
+  let preparedShare: PreparedSharePatch | undefined;
+  if (share) {
+    const prep = await prepareSharePatch(share);
+    if (prep.error) return c.json({ error: prep.error }, 400);
+    preparedShare = prep.prepared;
   }
   let oldToken: string | undefined;
   const ws = typeof projectId === "string" ? await folderWorkspace(projectId) : undefined;
   const meta = await updateMeta(v.meta.id, (m) => {
+    if (preparedShare) {
+      const patched = applySharePatch(m.share, preparedShare);
+      m.share = patched.share;
+      oldToken = patched.oldToken;
+    }
     if (name) m.name = name;
     if (projectId === null) delete m.projectId;
     else if (typeof projectId === "string") {
       m.projectId = projectId;
       setWorkspace(m, ws);
     }
-    if (share) ({ share: m.share, oldToken } = patchShare(m.share, share));
     if (typeof body?.finished === "boolean") m.done = { finished: body.finished, at: Date.now() };
+    if (typeof body?.lockOnApprove === "boolean") m.lockOnApprove = body.lockOnApprove;
+    if (wantsUnlock) delete m.lockedAt;
   });
   if (!meta) return c.json({ error: "Not found" }, 404);
   if (oldToken) await rm(linkPath(oldToken), { force: true });
@@ -1769,29 +2398,56 @@ async function readTrashed(id: string): Promise<Meta | null> {
 
 async function trashedFor(c: Context<{ Variables: AuthVars }>): Promise<Meta | null> {
   const m = await readTrashed(c.req.param("id") ?? "");
-  const user = c.get("user");
-  return m && (m.owner === user.username || user.role === "admin") ? m : null;
+  if (!m) return null;
+  return (await canAccessReviewAsset(c.get("user"), m)) ? m : null;
+}
+
+async function manageableTrashedFor(c: Context<{ Variables: AuthVars }>): Promise<Meta | null> {
+  const m = await readTrashed(c.req.param("id") ?? "");
+  if (!m) return null;
+  return (await canManageReviewAsset(c.get("user"), m)) ? m : null;
+}
+
+async function removeTrashedAsset(id: string): Promise<void> {
+  await withLock(id, async () => {
+    await rm(trashDir(id), { recursive: true, force: true });
+    try { deleteReviewIndex(id); } catch { /* ignore */ }
+  });
 }
 
 async function trashedInWorkspace(username: string): Promise<Meta[]> {
   const ids = await readdir(path.join(ROOT, "trash")).catch(() => [] as string[]);
   const here = await inWorkspace(username);
-  return (await Promise.all(ids.map(readTrashed))).filter(
-    (m): m is Meta => !!m && m.owner === username && here.video(m),
-  );
+  const all = (await Promise.all(ids.map(readTrashed))).filter((m): m is Meta => !!m);
+  const visible = await Promise.all(all.map(async (m) => ((await here.canSeeVideo(m)) ? m : null)));
+  return visible.filter((m): m is Meta => !!m);
 }
 
 reviewApp.get("/trash", async (c) => {
-  const metas = await trashedInWorkspace(c.get("user").username);
+  const user = c.get("user");
+  const metas = await trashedInWorkspace(user.username);
   metas.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
-  return c.json(metas.map((m) => ({ ...publicAsset(m, true), deletedAt: m.deletedAt })));
+  const out = await Promise.all(
+    metas.map(async (m) => {
+      const manage = await canManageReviewAsset(user, m);
+      return { ...publicAsset(m, manage, true), manage, deletedAt: m.deletedAt };
+    }),
+  );
+  return c.json(out);
 });
 
 /** Empty the current workspace's Review trash in one call. */
 reviewApp.delete("/trash", async (c) => {
-  const metas = await trashedInWorkspace(c.get("user").username);
-  await emptyReviewTrash(metas.map((m) => m.id));
-  return c.json({ ok: true, purged: metas.length });
+  const user = c.get("user");
+  const metas = await trashedInWorkspace(user.username);
+  const manageable = (await Promise.all(metas.map(async (m) => ((await canManageReviewAsset(user, m)) ? m : null)))).filter(
+    (m): m is Meta => !!m,
+  );
+  if (metas.length > 0 && manageable.length === 0) {
+    return c.json({ error: "Forbidden" }, 403);
+  }
+  await emptyReviewTrash(manageable.map((m) => m.id));
+  return c.json({ ok: true, purged: manageable.length });
 });
 
 reviewApp.get("/trash/:id/thumb", async (c) => {
@@ -1802,7 +2458,7 @@ reviewApp.get("/trash/:id/thumb", async (c) => {
 });
 
 reviewApp.post("/trash/:id/restore", async (c) => {
-  const m = await trashedFor(c);
+  const m = await manageableTrashedFor(c);
   if (!m) return c.json({ error: "Not found" }, 404);
   const restored = await withLock(m.id, async () => {
     if (existsSync(assetDir(m.id))) return false;
@@ -1821,9 +2477,9 @@ reviewApp.post("/trash/:id/restore", async (c) => {
 });
 
 reviewApp.delete("/trash/:id", async (c) => {
-  const m = await trashedFor(c);
+  const m = await manageableTrashedFor(c);
   if (!m) return c.json({ error: "Not found" }, 404);
-  await withLock(m.id, () => rm(trashDir(m.id), { recursive: true, force: true }));
+  await removeTrashedAsset(m.id);
   await syncLibrary(m.id);
   emitEvent("review.approval", { asset: m.id, owner: m.owner, status: "removed" });
   return c.json({ ok: true });
@@ -1836,7 +2492,7 @@ export async function emptyReviewTrash(ids: string[]): Promise<void> {
   for (const id of ids) {
     const m = await readTrashed(id);
     if (!m) continue;
-    await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
+    await removeTrashedAsset(id);
     await syncLibrary(id);
     emitEvent("review.approval", { asset: id, owner: m.owner, status: "removed" });
   }
@@ -1852,7 +2508,7 @@ export async function purgeReviewAsset(id: string): Promise<boolean> {
   }
   const binned = await readTrashed(id);
   if (!binned) return false;
-  await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
+  await removeTrashedAsset(id);
   await syncLibrary(id);
   return true;
 }
@@ -1863,7 +2519,7 @@ async function purgeTrash(): Promise<void> {
   for (const id of await readdir(path.join(ROOT, "trash")).catch(() => [] as string[])) {
     const m = await readTrashed(id);
     if (m && (m.deletedAt ?? 0) < cutoff) {
-      await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
+      await removeTrashedAsset(id);
       await syncLibrary(id);
     }
   }
@@ -1890,7 +2546,7 @@ export async function purgeExpiredReview(expired: Expired): Promise<void> {
   for (const id of await readdir(path.join(ROOT, "trash")).catch(() => [] as string[])) {
     const m = await readTrashed(id);
     if (m && expired(m.owner, m.deletedAt ?? m.updatedAt)) {
-      await withLock(id, () => rm(trashDir(id), { recursive: true, force: true }));
+      await removeTrashedAsset(id);
       await syncLibrary(id);
     }
   }
@@ -1911,6 +2567,7 @@ async function purgeVideo(m: Meta): Promise<void> {
   await withLock(m.id, async () => {
     if (m.share) await rm(linkPath(m.share.token), { force: true });
     await rm(assetDir(m.id), { recursive: true, force: true });
+    try { deleteReviewIndex(m.id); } catch { /* ignore */ }
   });
   await syncLibrary(m.id);
 }
@@ -1923,7 +2580,11 @@ async function purgeVideo(m: Meta): Promise<void> {
 export async function workspaceVideos(owner: string, has: (ws?: string) => boolean): Promise<{ n: number; drop: () => Promise<void> }> {
   const folders = new Map((await readProjects()).map((p) => [p.id, p.workspace]));
   const trashed = await Promise.all((await readdir(path.join(ROOT, "trash")).catch(() => [] as string[])).map(readTrashed));
-  const live = (await allMetas()).filter((m) => m.owner === owner && has(videoWorkspace(m, folders)));
+  // Union the SQLite index with on-disk review directories so unindexed/legacy folders are always cleaned up too.
+  const byId = new Map<string, Meta>();
+  for (const m of await allMetas()) byId.set(m.id, m);
+  for (const m of await scanMetasFromDisk()) byId.set(m.id, m);
+  const live = [...byId.values()].filter((m) => m.owner === owner && has(videoWorkspace(m, folders)));
   const binned = trashed.filter((m): m is Meta => !!m && m.owner === owner && has(videoWorkspace(m, folders)));
   return {
     n: live.length + binned.length,
@@ -1991,11 +2652,18 @@ reviewApp.post("/assets/:id/stack", async (c) => {
   const body = (await c.req.json().catch(() => null)) as { from?: unknown } | null;
   const fromId = typeof body?.from === "string" ? body.from : "";
   if (!v?.manage || !UUID.test(fromId) || fromId === v.meta.id) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
   const toId = v.meta.id;
   // Both locks are held: read and write the files directly, never updateMeta.
   const result = await withReviewLocks(toId, fromId, async () => {
     const [to, from] = await Promise.all([readMeta(toId), readMeta(fromId)]);
-    if (!to || !from || from.owner !== to.owner) return 404 as const;
+    if (!to || !from) return 404 as const;
+    const folders = new Map((await readProjects()).map((p) => [p.id, p.workspace]));
+    if (!(await canManageReviewAsset(user, from, folders))) return 404 as const;
+    const toWs = videoWorkspace(to, folders) ?? null;
+    const fromWs = videoWorkspace(from, folders) ?? null;
+    if (toWs !== fromWs || (to.projectId ?? null) !== (from.projectId ?? null)) return 403 as const;
+    if (to.lockedAt || from.lockedAt) return 423 as const;
     if (processing(to) || processing(from)) return 409 as const;
     let top = Math.max(0, ...to.versions.map((x) => x.n));
     const renumber = new Map(from.versions.map((x) => [x.n, ++top]));
@@ -2016,9 +2684,12 @@ reviewApp.post("/assets/:id/stack", async (c) => {
     await writeJson(metaPath(toId), to);
     if (from.share) await rm(linkPath(from.share.token), { force: true });
     await rm(assetDir(fromId), { recursive: true, force: true });
+    try { deleteReviewIndex(fromId); } catch { /* ignore */ }
     return to;
   });
   if (result === 404) return c.json({ error: "Not found" }, 404);
+  if (result === 403) return c.json({ error: "Cannot stack assets across different workspaces or projects", code: "cross_workspace_stack" }, 403);
+  if (result === 423) return c.json({ error: "This asset is locked after approval", code: "approval_locked" }, 423);
   if (result === 409) return c.json({ error: "Wait until both videos are ready" }, 409);
   await syncLibrary(toId, fromId); // the versions move over first, then the emptied video goes
   return c.json(publicAsset(result, true));
@@ -2062,6 +2733,7 @@ reviewApp.post("/assets/:id/order", async (c) => {
   const result = await withLock(id, async () => {
     const meta = await readMeta(id);
     if (!meta) return 404 as const;
+    if (meta.lockedAt) return 423 as const;
     const have = new Set(meta.versions.map((x) => x.n));
     if (order.length !== have.size || new Set(order).size !== order.length || !order.every((n) => have.has(n))) {
       return 400 as const;
@@ -2071,6 +2743,7 @@ reviewApp.post("/assets/:id/order", async (c) => {
     return saveOrder(meta, await readComments(id), order);
   });
   if (result === 404) return c.json({ error: "Not found" }, 404);
+  if (result === 423) return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
   if (result === 400) return c.json({ error: "Send every version once" }, 400);
   if (result === 409) return c.json({ error: "Wait until every version is ready" }, 409);
   await syncLibrary(id);
@@ -2089,6 +2762,7 @@ reviewApp.post("/assets/:id/unstack", async (c) => {
   const result = await withLock(id, async () => {
     const meta = await readMeta(id);
     if (!meta) return 404 as const;
+    if (meta.lockedAt) return 423 as const;
     if (processing(meta)) return 409 as const;
     const out = body?.n == null ? meta.versions.slice(1) : meta.versions.filter((x) => x.n === Number(body.n));
     const order = meta.versions.filter((x) => !out.includes(x)).map((x) => x.n);
@@ -2127,6 +2801,7 @@ reviewApp.post("/assets/:id/unstack", async (c) => {
     return saveOrder(meta, comments, order);
   });
   if (result === 404) return c.json({ error: "Not found" }, 404);
+  if (result === 423) return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
   if (result === 409) return c.json({ error: "Wait until every version is ready" }, 409);
   await syncLibrary(...made, id);
   return c.json(publicAsset(result, true));
@@ -2200,10 +2875,17 @@ reviewApp.post("/assets/:id/v/:n/clear-earlier", async (c) => {
 
 // ---------- projects (folders) ----------
 
+const publicProject = (p: Project) => ({
+  ...p,
+  ...(p.share ? { share: sanitizeShare(p.share) } : {}),
+});
+
 reviewApp.get("/projects", async (c) => {
   const user = c.get("user");
   const here = await inWorkspace(user.username);
-  return c.json((await readProjects()).filter((p) => p.owner === user.username && here.folder(p)));
+  const all = await readProjects();
+  const visible = await Promise.all(all.map(async (p) => ((await here.canSeeFolder(p)) ? p : null)));
+  return c.json(visible.filter((p): p is Project => !!p).map(publicProject));
 });
 
 reviewApp.post("/projects", async (c) => {
@@ -2212,43 +2894,64 @@ reviewApp.post("/projects", async (c) => {
   if (!name) return c.json({ error: "Name the project first" }, 400);
   const user = c.get("user");
   const workspace = await currentWorkspaceId(user);
+  if (!canWriteReviewInWorkspace(user, workspace)) return c.json({ error: "Forbidden" }, 403);
   const project: Project = { id: randomUUID(), name, owner: user.username, ...(workspace ? { workspace } : {}), createdAt: Date.now() };
   await updateProjects((list) => list.push(project));
-  return c.json(project);
+  return c.json(publicProject(project));
 });
 
 reviewApp.patch("/projects/:pid", async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
     name?: unknown;
-    share?: { enabled?: unknown; download?: unknown; reset?: unknown };
+    share?: SharePatch;
   } | null;
   const name = cleanText(body?.name, 160);
   const user = c.get("user");
+  const pid = c.req.param("pid");
+  const existing = (await readProjects()).find((x) => x.id === pid);
+  if (!existing || !(await canManageReviewProject(user, existing))) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  let preparedShare: PreparedSharePatch | undefined;
+  if (body?.share) {
+    const prep = await prepareSharePatch(body.share);
+    if (prep.error) return c.json({ error: prep.error }, 400);
+    preparedShare = prep.prepared;
+  }
   let oldToken: string | undefined;
   const project = await updateProjects((list) => {
-    const p = list.find((x) => x.id === c.req.param("pid") && x.owner === user.username);
-    if (p && name) p.name = name;
-    if (p && body?.share) ({ share: p.share, oldToken } = patchShare(p.share, body.share));
+    const p = list.find((x) => x.id === pid);
+    if (!p) return undefined;
+    if (preparedShare) {
+      const patched = applySharePatch(p.share, preparedShare);
+      p.share = patched.share;
+      oldToken = patched.oldToken;
+    }
+    if (name) p.name = name;
     return p;
   });
   if (!project) return c.json({ error: "Not found" }, 404);
   if (oldToken) await rm(linkPath(oldToken), { force: true });
   if (project.share) await writeFile(linkPath(project.share.token), PROJECT_LINK + project.id);
-  return c.json(project);
+  return c.json(publicProject(project));
 });
 
 /** Deleting a project takes its videos to the trash with it. */
 reviewApp.delete("/projects/:pid", async (c) => {
   const pid = c.req.param("pid");
   const user = c.get("user");
+  const existing = (await readProjects()).find((x) => x.id === pid);
+  if (!existing || !(await canManageReviewProject(user, existing))) {
+    return c.json({ error: "Not found" }, 404);
+  }
   const gone = await updateProjects((list) => {
-    const i = list.findIndex((x) => x.id === pid && x.owner === user.username);
+    const i = list.findIndex((x) => x.id === pid);
     return i >= 0 ? list.splice(i, 1)[0] : null;
   });
   if (!gone) return c.json({ error: "Not found" }, 404);
   if (gone.share) await rm(linkPath(gone.share.token), { force: true });
   for (const m of await allMetas()) {
-    if (m.projectId === pid && m.owner === user.username) await trashAsset(m.id);
+    if (m.projectId === pid) await trashAsset(m.id);
   }
   return c.json({ ok: true });
 });
@@ -2312,7 +3015,7 @@ async function addNote(user: string, note: Omit<Note, "id" | "at">): Promise<boo
 }
 
 async function openPath(user: string, m: Meta): Promise<string | null> {
-  if (user === m.owner || findUser(user)?.role === "admin") return `/review/${m.id}`;
+  if (await canAccessReviewAsset({ username: user, role: findUser(user)?.role }, m)) return `/review/${m.id}`;
   if (m.share?.enabled) return `/r/${m.share.token}`;
   const p = m.projectId ? (await readProjects()).find((x) => x.id === m.projectId) : undefined;
   return p?.share?.enabled ? `/rp/${p.share.token}/${m.id}` : null;
@@ -2374,9 +3077,27 @@ export async function setApproval(id: string, status: Approval, by: string, only
     if (only && m.approval.status !== only) return;
     if (!canMove(APPROVAL_MOVES, m.approval.status, status)) return;
     m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
+    m.approvals = [
+      ...(m.approvals ?? []),
+      { stage: "internal", status, by, at: new Date().toISOString(), version: m.versions.at(-1)?.n },
+    ];
     moved = true;
   });
-  if (moved && meta) emitEvent("review.approval", { asset: meta.id, owner: meta.owner, status });
+  if (moved && meta) {
+    emitEvent("review.approval", { asset: meta.id, owner: meta.owner, status });
+    dispatchReviewEvent({
+      type: "approval.changed",
+      assetId: meta.id,
+      assetName: meta.name,
+      owner: meta.owner,
+      workspace: await workspaceOfVideo(meta),
+      by,
+      at: new Date().toISOString(),
+      version: meta.versions.at(-1)?.n,
+      status,
+      stage: "internal",
+    });
+  }
   return meta;
 }
 
@@ -2410,7 +3131,7 @@ export async function answerComments(
       const cm = list.find((x) => x.id === a.id && !x.parentId);
       if (!cm) continue;
       if (a.reply.trim()) {
-        list.push({ id: randomUUID(), version, parentId: cm.id, text: a.reply.trim().slice(0, 4000), author, createdAt: Date.now() });
+        list.push({ id: randomUUID(), version: cm.version, parentId: cm.id, text: a.reply.trim().slice(0, 4000), author, createdAt: Date.now() });
       }
       if (a.resolve && !cm.resolved) {
         cm.resolved = true;
@@ -2421,7 +3142,20 @@ export async function answerComments(
   });
   if (answers.length) {
     const meta = readMetaSync(assetId);
-    if (meta) emitEvent("review.comments", { asset: meta.id, owner: meta.owner });
+    if (meta) {
+      emitEvent("review.comments", { asset: meta.id, owner: meta.owner });
+      dispatchReviewEvent({
+        type: "comment.answered",
+        assetId: meta.id,
+        assetName: meta.name,
+        owner: meta.owner,
+        workspace: meta.workspace,
+        by: author,
+        at: new Date().toISOString(),
+        version,
+        count: done,
+      });
+    }
   }
   return done;
 }
@@ -2448,15 +3182,23 @@ export async function notifyReady(id: string, by: string, text: string, about: {
     ...(workspace ? { workspace } : {}), key: `ready:${m.id}:${about.key ?? `v${m.versions.at(-1)?.n ?? 0}`}` }).catch(() => {});
 }
 
-/** The owner's videos marked Needs review: the home page's to-do list. */
+/** The owner's (and workspace teammates') videos marked Needs review: the home page's to-do list. */
 export async function waitingFor(owner: string): Promise<{ asset: string; name: string; project?: string; at: number }[]> {
   const projects = new Map((await readProjects()).map((p) => [p.id, p.name]));
   const here = await inWorkspace(owner);
-  return (await allMetas())
-    .filter((m) => m.owner === owner && here.video(m) && !m.deletedAt && m.approval.status === "needs_review")
+  const all = await allMetas();
+  const visible = await Promise.all(
+    all.map(async (m) => (!m.deletedAt && m.approval.status === "needs_review" && (await here.canSeeVideo(m)) ? m : null)),
+  );
+  return visible
+    .filter((m): m is Meta => !!m)
     .sort((a, b) => (b.approval.at ?? b.updatedAt) - (a.approval.at ?? a.updatedAt))
-    .map((m) => ({ asset: m.id, name: m.name, ...(m.projectId && projects.get(m.projectId) ? { project: projects.get(m.projectId) } : {}),
-      at: m.approval.at ?? m.updatedAt }));
+    .map((m) => ({
+      asset: m.id,
+      name: m.name,
+      ...(m.projectId && projects.get(m.projectId) ? { project: projects.get(m.projectId) } : {}),
+      at: m.approval.at ?? m.updatedAt,
+    }));
 }
 
 /**
@@ -2496,15 +3238,119 @@ reviewApp.post("/notifications/read", async (c) => {
   return c.json({ ok: true });
 });
 
+// ---------- enterprise share-link unlock & expiry/password gate ----------
+
+async function enforceReviewShareGate(c: Context<{ Variables: AuthVars }>, share: Share, token: string): Promise<Response | null> {
+  if (isReviewShareExpired(share)) {
+    return c.json({ error: "This share link has expired", code: "link_expired" }, 410);
+  }
+  if (share.passwordHash) {
+    const check = await checkReviewSharePassword(c, share, token);
+    if (check.status === "missing") return c.json({ error: "Password required", code: "password_required" }, 401);
+    if (check.status === "rate_limited") {
+      return c.json(
+        { error: "Too many failed attempts. Try again shortly.", code: "rate_limited" },
+        429,
+        { "Retry-After": String(check.retryAfterS) },
+      );
+    }
+    if (check.status === "invalid") return c.json({ error: "Invalid password", code: "invalid_password" }, 401);
+  }
+  return null;
+}
+
+async function handleReviewShareUnlock(c: Context<{ Variables: AuthVars }>, share: Share | undefined, token: string): Promise<Response> {
+  if (!share?.enabled || !sameToken(share.token, token)) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  if (isReviewShareExpired(share)) {
+    return c.json({ error: "This share link has expired", code: "link_expired" }, 410);
+  }
+  if (share.passwordHash) {
+    const body = (await c.req.json().catch(() => null)) as { password?: unknown } | null;
+    const password = typeof body?.password === "string" ? body.password : (c.req.header("x-share-password") ?? "");
+    if (!password) return c.json({ error: "Password required", code: "password_required" }, 401);
+    const rl = checkShareUnlockRateLimit(c, "review", token);
+    if (!rl.ok) {
+      return c.json(
+        { error: "Too many failed attempts. Try again shortly.", code: "rate_limited" },
+        429,
+        { "Retry-After": String(rl.retryAfterS) },
+      );
+    }
+    if (password.length > SHARE_PASSWORD_MAX || !(await verifyReviewSharePassword(password, share.passwordHash))) {
+      return c.json({ error: "Invalid password", code: "invalid_password" }, 401);
+    }
+    clearShareUnlockRateLimit(c, "review", token);
+    const maxAge = share.expiresAt
+      ? Math.max(60, Math.floor((parseShareExpiryMs(share.expiresAt)! - Date.now()) / 1000))
+      : 7 * 24 * 3600;
+    const cookiePath = c.req.path.replace(/\/unlock\/?$/, "") || "/api/review";
+    setShareUnlockCookie(c, reviewShareCookieName(token), token, share.passwordHash, cookiePath, maxAge);
+  }
+  return c.json({
+    ok: true,
+    unlocked: true,
+    scope: effectiveReviewShareScope(share),
+    expiresAt: share.expiresAt ?? null,
+  });
+}
+
+reviewApp.post("/s/:token/unlock", async (c) => {
+  const token = c.req.param("token");
+  const meta = await readMeta(await linkTarget(token));
+  return handleReviewShareUnlock(c, meta?.share, token);
+});
+
+reviewApp.post("/p/:token/unlock", async (c) => {
+  const token = c.req.param("token");
+  const project = await sharedProject(token);
+  return handleReviewShareUnlock(c, project?.share, token);
+});
+
+for (const pattern of ["/s/:token", "/s/:token/*"]) {
+  reviewApp.use(pattern, async (c, next) => {
+    if (c.req.method === "POST" && c.req.path.endsWith("/unlock")) return next();
+    const token = c.req.param("token");
+    if (token) {
+      const meta = await readMeta(await linkTarget(token));
+      if (meta?.share?.enabled && sameToken(meta.share.token, token)) {
+        const denied = await enforceReviewShareGate(c, meta.share, token);
+        if (denied) return denied;
+      }
+    }
+    await next();
+  });
+}
+
+for (const pattern of ["/p/:token", "/p/:token/*"]) {
+  reviewApp.use(pattern, async (c, next) => {
+    if (c.req.method === "POST" && c.req.path.endsWith("/unlock")) return next();
+    const token = c.req.param("token");
+    if (token) {
+      const project = await sharedProject(token);
+      if (project?.share) {
+        const denied = await enforceReviewShareGate(c, project.share, token);
+        if (denied) return denied;
+      }
+    }
+    await next();
+  });
+}
+
 // ---------- a project's share link: every video filed in it ----------
 
 reviewApp.get("/p/:token", async (c) => {
   const project = await sharedProject(c.req.param("token"));
   if (!project) return c.json({ error: "Not found" }, 404);
-  const metas = (await allMetas()).filter((m) => m.projectId === project.id && m.owner === project.owner);
+  const metas = (await allMetas()).filter((m) => m.projectId === project.id);
   metas.sort((a, b) => b.updatedAt - a.updatedAt);
   return c.json(
-    { name: project.name, assets: metas.map((m) => publicAsset(m, false, project.share!.download)) },
+    {
+      name: project.name,
+      scope: effectiveReviewShareScope(project.share),
+      assets: metas.map((m) => publicAsset(m, false, project.share!.download)),
+    },
     200,
     { "Cache-Control": "no-store" },
   );
@@ -2513,15 +3359,20 @@ reviewApp.get("/p/:token", async (c) => {
 // ---------- shared routes: owner (/assets/:id), a video's link (/s/:token),
 // a project's link (/p/:token/a/:id) ----------
 
+const PEAKS_AT_ONCE = 3;
+const peaksPool = createBoundedPool(PEAKS_AT_ONCE);
+const peaksPending = new Map<string, Promise<boolean>>();
+
 for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
-  // a reviewer's comment or approval on a link: the owner's open screens follow (the writer's own are told by the
-  // /api middleware)
+  // a reviewer's comment or approval on a link: the owner's (and workspace teammates') open screens follow
   if (base !== "/assets/:id") {
     reviewApp.use(`${base}/*`, async (c, next) => {
       await next();
       if (c.req.method === "GET" || c.res.status < 200 || c.res.status >= 300) return;
-      const owner = (await viewer(c))?.meta.owner;
-      if (owner && owner !== c.get("user")?.username) announce(owner, "review");
+      const v = await viewer(c);
+      if (v && v.meta.owner !== c.get("user")?.username) {
+        announce(v.meta.owner, "review", null, undefined, await workspaceOfVideo(v.meta));
+      }
     });
   }
   reviewApp.get(base, async (c) => {
@@ -2529,11 +3380,14 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     if (!v) return c.json({ error: "Not found" }, 404);
     const comments = await readComments(v.meta.id);
     // an AI reading with the access key (Authorization), or a chat card asking where its cut's file is (?quiet), marks nothing seen
-    const owner = v.manage && v.user === v.meta.owner && !c.req.header("authorization") && c.req.query("quiet") === undefined;
+    const managerReading = v.manage && !!v.user && !c.req.header("authorization") && c.req.query("quiet") === undefined;
+    const owner = managerReading && v.user === v.meta.owner;
     const newest = Math.max(0, ...comments.map((x) => x.createdAt));
-    if (owner && newest > (v.meta.seenAt ?? 0)) {
+    if (managerReading && v.user && newest > seenMsFor(v.meta, v.user)) {
+      const seenIso = new Date(newest).toISOString();
       await updateMeta(v.meta.id, (m) => {
-        m.seenAt = newest;
+        m.seenAtByUser = { ...(m.seenAtByUser ?? {}), [v.user!]: seenIso };
+        if (owner && newest > (m.seenAt ?? 0)) m.seenAt = newest;
       });
     }
     // the owner opened the newest version: it leaves Waiting on you on every device (a newer version brings it back)
@@ -2544,7 +3398,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
       });
       if (m) {
         v.meta.looked = ready;
-        announce(m.owner, "review");
+        announce(m.owner, "review", null, undefined, await workspaceOfVideo(m));
       }
     }
     return c.json(
@@ -2553,6 +3407,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
         comments: comments.map((cm) => publicComment(v, cm)),
         manage: v.manage,
         user: v.user ?? null,
+        ...(v.shareScope ? { shareScope: v.shareScope } : {}),
       },
       200,
       { "Cache-Control": "no-store" },
@@ -2576,6 +3431,40 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     if (!v || !version?.stems || !STEM_FILE.test(file)) return c.json({ error: "Not found" }, 404);
     if (version.removed) return c.json(REMOVED, 410);
     return sendFile(c, path.join(versionDir(v.meta.id, n), "stems", file), "audio/mp4");
+  });
+
+  // compact waveform peaks (~2-16 KB JSON at 25 peaks/sec), cached on disk so Review never decodes a full video in WebAudio
+  reviewApp.get(`${base}/v/:n/peaks`, async (c) => {
+    const v = await viewer(c);
+    const n = Number(c.req.param("n"));
+    const version = v?.meta.versions.find((x) => x.n === n);
+    if (!v || !version) return c.json({ error: "Not found" }, 404);
+    if (version.removed) return c.json(REMOVED, 410);
+    if (version.status !== "ready") return c.json({ error: "Not ready" }, 409);
+    const id = v.meta.id;
+    const out = peaksPath(id, n);
+    const wave = wavePath(id, n);
+    const cacheControl = v.manage && c.req.query("c") ? "private, max-age=31536000, immutable" : "private, max-age=3600";
+    if (!existsSync(out)) {
+      const key = `${id}/${n}`;
+      let job = peaksPending.get(key);
+      if (!job) {
+        if (peaksPool.pending >= PEAKS_AT_ONCE * 4) {
+          return c.json({ error: "Busy, try again in a moment" }, 503);
+        }
+        const [src] = playFile(id, version);
+        const input = existsSync(src) ? src : sourcePath(id, n);
+        job = (existsSync(input)
+          ? peaksPool.run(() => writeReviewPeaks(input, out)).then(() => true, () => false)
+          : Promise.resolve(false)
+        ).finally(() => peaksPending.delete(key));
+        peaksPending.set(key, job);
+      }
+      await job;
+    }
+    if (existsSync(out)) return sendFile(c, out, "application/json", undefined, cacheControl);
+    if (existsSync(wave)) return sendFile(c, wave, "application/json", undefined, cacheControl);
+    return c.json({ error: "Not found" }, 404);
   });
 
   reviewApp.get(`${base}/v/:n/:file{play|thumb|download}`, async (c) => {
@@ -2646,6 +3535,8 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const v = await viewer(c);
     const n = Number(c.req.param("n"));
     if (!v || !v.meta.versions.some((x) => x.n === n)) return c.json({ error: "Not found" }, 404);
+    if (v.shareScope === "view_only") return c.json({ error: "This share link is view-only", code: "scope_forbidden" }, 403);
+    if (v.meta.lockedAt) return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
     const mime = (c.req.header("content-type") ?? "").split(";")[0].trim().toLowerCase();
     // never SVG: it would run scripts when opened from this origin
     const kind = mime.includes("svg") ? null : mime.startsWith("video/") || mime === "image/gif" ? "video" : mime.startsWith("image/") ? "image" : null;
@@ -2689,6 +3580,8 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
   reviewApp.post(`${base}/comments`, async (c) => {
     const v = await viewer(c);
     if (!v) return c.json({ error: "Not found" }, 404);
+    if (v.shareScope === "view_only") return c.json({ error: "This share link is view-only", code: "scope_forbidden" }, 403);
+    if (v.meta.lockedAt) return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     const text = cleanText(body?.text, 4000);
     const drawing = cleanDrawing(body?.drawing);
@@ -2697,10 +3590,10 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     const pluginsWhy = payloadError(plugins);
     if (pluginsWhy) return c.json({ error: pluginsWhy }, 400);
     if (plugins !== undefined && !v.manage) return c.json({ error: "Only a manager can send that" }, 403);
-    const parentId = typeof body?.parentId === "string" ? body.parentId : undefined;
-    const version = v.meta.versions.find((x) => x.n === Number(body?.version));
-    if (!version) return c.json({ error: "Unknown version" }, 400);
-    const refs = parentId ? [] : await cleanRefs(v.meta.id, version.n, body?.refs);
+    const parentId = typeof body?.parentId === "string" && body.parentId ? body.parentId : undefined;
+    const version = parentId ? undefined : v.meta.versions.find((x) => x.n === Number(body?.version));
+    if (!parentId && !version) return c.json({ error: "Unknown version" }, 400);
+    const refs = version ? await cleanRefs(v.meta.id, version.n, body?.refs) : [];
     // plug-in data rides only on a top-level comment (a reply keeps none of it), so it doesn't count as a reply's text
     if (!text && !drawing && !refs.length && !(plugins && !parentId)) return c.json({ error: "Write a comment first" }, 400);
     const author = v.user ?? cleanLine(body?.author, 60);
@@ -2708,15 +3601,15 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     if (!v.user && (!v.guestKey || v.guestKey.length < 16)) {
       return c.json({ error: "Missing reviewer key" }, 400);
     }
-    const t = parentId ? undefined : cleanTime(body?.t, version.duration);
+    const t = version ? cleanTime(body?.t, version.duration) : undefined;
     // a timeline item: only on a top-level comment of a version that has a timeline
-    const anchor = parentId || !(version.edit || version.timelineFile) ? undefined : cleanAnchor(body?.anchor);
+    const anchor = !version || !(version.edit || version.timelineFile) ? undefined : cleanAnchor(body?.anchor);
     const anchors = anchor && Array.isArray(body?.anchors)
       ? (body.anchors as unknown[]).slice(0, 50).map(cleanAnchor).filter((a): a is Anchor => !!a) : [];
-    const tEnd = t === undefined ? undefined : cleanTime(body?.tEnd, version.duration);
+    const tEnd = t === undefined ? undefined : cleanTime(body?.tEnd, version!.duration);
     const cm: Comment = {
       id: randomUUID(),
-      version: version.n,
+      version: version?.n ?? 0,
       ...(parentId ? { parentId } : {}),
       ...(t !== undefined ? { t } : {}),
       ...(tEnd !== undefined && tEnd > t! ? { tEnd } : {}),
@@ -2732,8 +3625,11 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     };
     const error = await updateComments(v.meta.id, (list) => {
       if (list.length >= 5000) return "This video has too many comments";
-      if (parentId && !list.some((x) => x.id === parentId && !x.parentId)) {
-        return "That comment is gone";
+      if (parentId) {
+        const parent = list.find((x) => x.id === parentId && !x.parentId);
+        if (!parent) return "That comment is gone";
+        // Replies always inherit the parent comment's version so they never get orphaned across versions.
+        cm.version = parent.version;
       }
       list.push(cm);
       return null;
@@ -2742,15 +3638,28 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     await notify(v.meta, { name: author, user: v.user }, {
       kind: parentId ? "reply" : "comment",
       text: text || (drawing ? "Drew on the frame" : plugins ? "Sent changes to the edit" : "Added a reference"),
-      query: `?v=${version.n}&c=${parentId ?? cm.id}`,
+      query: `?v=${cm.version}&c=${parentId ?? cm.id}`,
     });
     emitEvent("review.comments", { asset: v.meta.id, owner: v.meta.owner });
+    dispatchReviewEvent({
+      type: "comment.added",
+      assetId: v.meta.id,
+      assetName: v.meta.name,
+      owner: v.meta.owner,
+      workspace: await workspaceOfVideo(v.meta),
+      by: author,
+      at: new Date().toISOString(),
+      version: cm.version,
+      text: cm.text,
+    });
     return c.json(publicComment(v, cm));
   });
 
   reviewApp.patch(`${base}/comments/:cid`, async (c) => {
     const v = await viewer(c);
     if (!v) return c.json({ error: "Not found" }, 404);
+    if (v.shareScope === "view_only") return c.json({ error: "This share link is view-only", code: "scope_forbidden" }, 403);
+    if (v.meta.lockedAt) return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     // the AI access key (Authorization) may mark feedback done, never rewrite it
     if (c.req.header("authorization") && body?.text !== undefined) {
@@ -2782,6 +3691,8 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
   reviewApp.delete(`${base}/comments/:cid`, async (c) => {
     const v = await viewer(c);
     if (!v) return c.json({ error: "Not found" }, 404);
+    if (v.shareScope === "view_only") return c.json({ error: "This share link is view-only", code: "scope_forbidden" }, 403);
+    if (v.meta.lockedAt) return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
     const cid = c.req.param("cid");
     const gone: Comment[] = [];
     const status = await updateComments(v.meta.id, (list): 200 | 403 | 404 => {
@@ -2810,25 +3721,55 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
   reviewApp.post(`${base}/approval`, async (c) => {
     const v = await viewer(c);
     if (!v) return c.json({ error: "Not found" }, 404);
+    if (v.shareScope && v.shareScope !== "approve") {
+      return c.json({ error: "This share link does not allow approvals", code: "scope_forbidden" }, 403);
+    }
+    if (v.meta.lockedAt) {
+      return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: v.meta.lockedAt }, 423);
+    }
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     const status = APPROVALS.find((a) => a === body?.status);
     const by = v.user ?? cleanLine(body?.author, 60);
     if (!status || (!v.manage && !REVIEWER_APPROVALS.includes(status)) || !by) {
       return c.json({ error: "Invalid status" }, 400);
     }
+    const stage: ApprovalStage =
+      body?.stage === "internal" || body?.stage === "client" ? body.stage : v.manage ? "internal" : "client";
+    const email = cleanLine(body?.email, 160) || undefined;
     // a person's own choice, so any status from any other: APPROVAL_MOVES holds back only what the app sets by itself (setApproval)
-    let refused: [string, 403 | 409, string] | undefined;
+    let refused: [string, 403 | 409 | 423, string] | undefined;
     // `version`: the one the press was about (a chat's ready line); an approval is the newest version's, so an older one is refused
     const asked = typeof body?.version === "number" ? body.version : undefined;
     let n = 0;
     const meta = await updateMeta(v.meta.id, (m) => {
+      if (m.lockedAt) return void (refused = ["This asset is locked after approval", 423, "approval_locked"]);
       n = m.versions.at(-1)?.n ?? 0;
       if (asked !== undefined && asked !== n) return void (refused = [NOT_NEWEST, 409, "not_newest"]);
+      const nowIso = new Date().toISOString();
       m.approval = { status, by, at: Date.now(), of: m.versions.at(-1)?.createdAt };
+      m.approvals = [
+        ...(m.approvals ?? []),
+        { stage, status, by, ...(email ? { email } : {}), at: nowIso, version: n },
+      ];
+      if (status === "approved" && (m.lockOnApprove || (v.manage && body?.lockOnApprove === true))) {
+        m.lockedAt = nowIso;
+      }
     });
     if (refused) return c.json({ error: refused[0], code: refused[2] }, refused[1]);
     if (!meta) return c.json({ error: "Not found" }, 404);
     emitEvent("review.approval", { asset: meta.id, owner: meta.owner, status });
+    dispatchReviewEvent({
+      type: "approval.changed",
+      assetId: meta.id,
+      assetName: meta.name,
+      owner: meta.owner,
+      workspace: await workspaceOfVideo(meta),
+      by,
+      at: new Date().toISOString(),
+      version: n,
+      status,
+      stage,
+    });
     if (status === "approved") {
       const turn = jobTurn(c.req.header("authorization"));
       const words = typeof body?.words === "string" ? body.words : "";

@@ -148,15 +148,49 @@ export function runsOf(words: Pick<TimedWord, "s" | "e">[]): [number, number][] 
   return runs;
 }
 
+/** A transcript word with optional audio diarization speaker label (e.g. Deepgram `diarize=true` `word.speaker`). */
+export type SpeakerWord = Pick<TimedWord, "s" | "e"> & { speaker?: number | string | null };
+
+const hasSpeakerLabel = (w: SpeakerWord): boolean => w.speaker !== undefined && w.speaker !== null && w.speaker !== "";
+
 /**
- * The turns: per run of words, each track seen through at least half of it scores its mouth's mean movement over the
- * footage's floor (the 10th percentile of every mouth in it); nobody on screen scores TALKING. Faces are measured
- * against each other in the same words, never against a level of their own: a quiet level taken in the pauses is
- * spoiled by breaths and by words the transcript times a little off. The cheapest path through the runs (score × seconds, SWITCH per
- * change of face) is who said each; runs of one person in a row are one turn.
+ * Builds 1-based speaker turns directly from audio diarization labels (`word.speaker`), numbered in the order each
+ * speaker first talks. Returns null when no diarization labels are present so callers fall back to visual mouth-diff.
  */
-export function turnsOf(frames: SeenFrame[], words: Pick<TimedWord, "s" | "e">[]): Speakers {
-  const runs = runsOf(words);
+export function diarizedTurns(words: readonly SpeakerWord[]): Turn[] | null {
+  if (!words.some(hasSpeakerLabel)) return null;
+  const sorted = [...words].sort((a, b) => a.s - b.s);
+  const labelToSpeaker = new Map<string, number>();
+  const turns: Turn[] = [];
+  for (const w of sorted) {
+    let speaker = 0;
+    if (hasSpeakerLabel(w)) {
+      const key = String(w.speaker);
+      let id = labelToSpeaker.get(key);
+      if (id === undefined) {
+        id = labelToSpeaker.size + 1;
+        labelToSpeaker.set(key, id);
+      }
+      speaker = id;
+    } else {
+      const prev = turns.at(-1);
+      if (prev && w.s - prev.e < RUN_GAP) speaker = prev.speaker;
+    }
+    const last = turns.at(-1);
+    if (last && last.speaker === speaker) last.e = Math.max(last.e, w.e);
+    else turns.push({ s: w.s, e: w.e, speaker });
+  }
+  return turns;
+}
+
+/**
+ * The turns: when audio diarization labels (`word.speaker`) are present on `words`, those turns are used as the primary
+ * speaker-switch signal (and matched against any available visual face tracks for reframing). When diarization is
+ * absent, falls back to visual mouth movement: per run of words, each track seen through at least half of it scores its
+ * mouth's mean movement over the footage's floor (10th percentile); nobody on screen scores TALKING. The cheapest path
+ * through the runs (score × seconds, SWITCH per change of face) is who said each; runs of one person in a row are one turn.
+ */
+export function turnsOf(frames: SeenFrame[], words: readonly SpeakerWord[]): Speakers {
   // one person's tracks as one (SeenFace.who), and the tracks each person has
   const byTrack = new Map<number, { t: number; m: number }[]>();
   const theirs = new Map<number, Set<number>>();
@@ -168,6 +202,47 @@ export function turnsOf(frames: SeenFrame[], words: Pick<TimedWord, "s" | "e">[]
     }
   // the footage's own floor: how much a still mouth seems to move in it (the detector's jitter, the compression)
   const floor = quantile([...byTrack.values()].flat().map((x) => x.m), 0.1);
+
+  // Primary signal: audio diarization (`word.speaker`), when available.
+  const diarized = diarizedTurns(words);
+  if (diarized !== null) {
+    const tracks: Record<number, number[]> = {};
+    if (byTrack.size > 0) {
+      // Associate each diarized speaker with the visual person whose mouth moves most during their turns.
+      const speakers = [...new Set(diarized.map((t) => t.speaker).filter((sp) => sp > 0))];
+      const candidates: { sp: number; person: number; score: number }[] = [];
+      for (const sp of speakers) {
+        const spTurns = diarized.filter((t) => t.speaker === sp);
+        for (const [person, samples] of byTrack) {
+          let sum = 0;
+          let count = 0;
+          for (const turn of spTurns) {
+            for (const x of samples) {
+              if (x.t >= turn.s && x.t <= turn.e) {
+                sum += x.m - floor;
+                count++;
+              }
+            }
+          }
+          if (count > 0) {
+            const mean = sum / count;
+            if (mean >= TALKING) candidates.push({ sp, person, score: mean });
+          }
+        }
+      }
+      const assignedSp = new Set<number>();
+      const assignedPerson = new Set<number>();
+      for (const c of candidates.sort((a, b) => b.score - a.score)) {
+        if (assignedSp.has(c.sp) || assignedPerson.has(c.person)) continue;
+        assignedSp.add(c.sp);
+        assignedPerson.add(c.person);
+        tracks[c.sp] = [...(theirs.get(c.person) ?? [c.person])].sort((a, b) => a - b);
+      }
+    }
+    return { turns: diarized, tracks };
+  }
+
+  const runs = runsOf([...words]);
   // per run: state → score (0 = nobody on screen)
   const scores = runs.map(([s, e]) => {
     const out = new Map<number, number>([[0, TALKING]]);
@@ -215,6 +290,103 @@ export function turnsOf(frames: SeenFrame[], words: Pick<TimedWord, "s" | "e">[]
   const tracks: Record<number, number[]> = {};
   for (const [id, n] of number) (tracks[n] ??= []).push(...[...(theirs.get(id) ?? [id])].sort((a, b) => a - b));
   return { turns, tracks };
+}
+
+/** Options for mapping distinct speakers onto 2, 3, or more camera angles. */
+export interface AngleMapOptions {
+  /** Explicit speaker number (1-based) → camera angle id assignments. */
+  speakerAngles?: Record<number, string>;
+  /** Optional wide/group angle id used for off-camera / speaker 0 moments (kept separate from speaker close-ups when enough angles exist). */
+  wideAngle?: string;
+}
+
+/** One camera-angle segment produced from speaker turns across 2..N camera angles. */
+export interface AngleSwitch {
+  s: number;
+  e: number;
+  speaker: number;
+  angle: string;
+  angleIndex: number;
+}
+
+/**
+ * Maps distinct speakers (1, 2, 3, …) cleanly onto 2, 3, or more camera angles instead of hardcoded 2-angle alternation.
+ * Explicit `speakerAngles` are honored first; remaining speakers receive distinct unassigned angles (reserving `wideAngle`
+ * for speaker 0 / group shots whenever dedicated angles are available).
+ */
+export function mapSpeakersToAngles(turns: readonly Turn[], angles: readonly string[], opts?: AngleMapOptions): Record<number, string> {
+  if (!angles.length) return {};
+  const valid = new Set(angles);
+  const wide = opts?.wideAngle && valid.has(opts.wideAngle) ? opts.wideAngle : undefined;
+  const dedicated = wide && angles.length > 1 ? angles.filter((a) => a !== wide) : [...angles];
+  const out: Record<number, string> = {};
+  const used = new Set<string>();
+  const speakers: number[] = [];
+  for (const t of turns) if (t.speaker > 0 && !speakers.includes(t.speaker)) speakers.push(t.speaker);
+
+  // Honor explicit assignments first
+  for (const sp of speakers) {
+    const explicit = opts?.speakerAngles?.[sp];
+    if (explicit && valid.has(explicit)) {
+      out[sp] = explicit;
+      used.add(explicit);
+    }
+  }
+  // Assign remaining distinct speakers to unused angles first, cycling only if speakers exceed angles
+  let cycle = 0;
+  for (const sp of speakers) {
+    if (out[sp]) continue;
+    const free = dedicated.find((a) => !used.has(a)) ?? angles.find((a) => !used.has(a));
+    if (free) {
+      out[sp] = free;
+      used.add(free);
+    } else {
+      out[sp] = dedicated[cycle % dedicated.length]!;
+      cycle++;
+    }
+  }
+  if (wide) out[0] = wide;
+  else if (turns.some((t) => t.speaker === 0)) out[0] = angles.find((a) => !used.has(a)) ?? angles[0]!;
+  return out;
+}
+
+/** Picks the camera angle for `speaker` from `angles` (supporting 3+ angles via `mapping` or modulo over dedicated angles). */
+export function angleForSpeaker(speaker: number, angles: readonly string[], mapping?: Record<number, string>, wideAngle?: string): string | null {
+  if (!angles.length) return null;
+  if (mapping?.[speaker]) return mapping[speaker]!;
+  const wide = wideAngle && angles.includes(wideAngle) ? wideAngle : undefined;
+  if (speaker <= 0) return wide ?? angles[0]!;
+  const dedicated = wide && angles.length > 1 ? angles.filter((a) => a !== wide) : angles;
+  return dedicated[(speaker - 1) % dedicated.length]!;
+}
+
+/**
+ * Converts speaker turns into multi-camera angle switches across 3+ (or any N) angles, merging adjacent turns that
+ * resolve to the same angle and optionally absorbing micro-turns shorter than `minHoldS` into the active angle.
+ */
+export function angleSwitches(
+  turns: readonly Turn[],
+  angles: readonly string[],
+  opts?: AngleMapOptions & { minHoldS?: number },
+): AngleSwitch[] {
+  if (!turns.length || !angles.length) return [];
+  const mapping = mapSpeakersToAngles(turns, angles, opts);
+  const minHoldS = opts?.minHoldS ?? 0;
+  const out: AngleSwitch[] = [];
+  for (const t of turns) {
+    let angle = angleForSpeaker(t.speaker, angles, mapping, opts?.wideAngle);
+    if (!angle) continue;
+    const last = out.at(-1);
+    if (last && minHoldS > 0 && t.e - t.s < minHoldS) {
+      angle = last.angle;
+    }
+    if (last && last.angle === angle) {
+      last.e = Math.max(last.e, t.e);
+    } else {
+      out.push({ s: t.s, e: t.e, speaker: t.speaker, angle, angleIndex: angles.indexOf(angle) });
+    }
+  }
+  return out;
 }
 
 /**

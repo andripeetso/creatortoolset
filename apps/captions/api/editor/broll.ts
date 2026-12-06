@@ -1,5 +1,6 @@
 import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
-import { libraryRole } from "../library/access";
+import { resolveEditPolicy, type EditPolicy } from "../../contracts/editor-policy";
+import { canReferenceLibraryFromWorkspace, homeOf, isOrgSharedLibrary } from "../library/access";
 import { libraryDb } from "../library/db";
 import { savedQuery } from "../library/collections";
 import { NeedsKey, wordsOf, type Segment, type TimedWord } from "../library/transcribe";
@@ -26,10 +27,8 @@ import type { StepContext } from "./worker";
 
 /**
  * The AI Editor's B-roll step: cutaways from a library collection laid over the speaker track (V2). The speaker track
- * keeps running underneath, so a cutaway never moves his voice or his cuts. The placement rules are code, not a model:
- * no cut in the hook or the CTA, every cutaway MIN..MAX long, his face between two cutaways, each cutaway ends on one
- * of his cuts, and no moment of a clip used twice. Which moment gets which clip is round-robin here: a model planner
- * can replace `pool` later.
+ * keeps running underneath, so a cutaway never moves his voice or his cuts. Placement obeys the edit's EditPolicy
+ * (`brollPolicy`: `"none"`, `"ai_sparse"`, `"talking_head_cadence"` with `brollCadence`, or `"full_cover"`).
  *
  * A cut whose takes have no picture (a voice recording, or a voice made from the script) has no face to keep: its
  * whole picture comes from the collection (placeCover), a shot per stretch of each line, from the first frame to the last.
@@ -38,7 +37,7 @@ import type { StepContext } from "./worker";
 /** Notes this step writes start with this, so a rerun replaces them. */
 export const BROLL_NOTE = "B-roll: ";
 
-/* The rules are written in frames of a 25 fps timeline, the Python engine's; rulesAt() scales them to the timeline's rate. */
+/* The default talking-head rules are written in frames of a 25 fps timeline; rulesAt() scales them or reads policy.brollCadence. */
 /** The hook's first frames stay on his face (about 1.5 s). */
 export const HOOK_FRAMES = 37;
 /** A cutaway lasts MIN to MAX frames at 25 fps (1.2 s to 2.4 s); the minimum is QA.minBrollS at any rate. */
@@ -52,11 +51,28 @@ export const CTA_MAX_FRAMES = 100;
 /** A cover of a look-away moves its edge onto a speaker cut this near (frames at 25 fps). */
 export const SNAP_FRAMES = 12;
 
-/** The placement rules in frames of a timeline at `fps`. */
-export function rulesAt(fps: number) {
+/** The placement rules in frames of a timeline at `fps` (honoring `policy.brollCadence` when provided). */
+export function rulesAt(fps: number, policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null) {
   const f = (n: number) => Math.round((n * fps) / 25);
-  return { hook: f(HOOK_FRAMES), min: brollMinFrames(fps), max: f(MAX_SHOT_FRAMES), gap: f(FACE_GAP_FRAMES), snap: f(SNAP_FRAMES) };
+  const cad = policy?.brollCadence;
+  if (cad) {
+    const min = Math.ceil(cad.minS * fps - 1e-9);
+    return {
+      hook: Math.round(cad.hookHoldS * fps),
+      min,
+      max: Math.max(min, Math.round(cad.maxS * fps)),
+      gap: f(FACE_GAP_FRAMES),
+      snap: f(SNAP_FRAMES),
+    };
+  }
+  return { hook: f(HOOK_FRAMES), min: brollMinFrames(fps, policy), max: f(MAX_SHOT_FRAMES), gap: f(FACE_GAP_FRAMES), snap: f(SNAP_FRAMES) };
 }
+
+const faceHoldFrames = (fps: number, policy?: Pick<EditPolicy, "brollCadence"> | null) =>
+  policy?.brollCadence ? Math.round(policy.brollCadence.faceHoldS * fps) : Math.round((FACE_HOLD_FRAMES * fps) / 25);
+
+const ctaMaxFrames = (fps: number, policy?: Pick<EditPolicy, "brollCadence"> | null) =>
+  policy?.brollCadence ? Math.round(policy.brollCadence.ctaHoldS * fps) : Math.round((CTA_MAX_FRAMES * fps) / 25);
 
 export interface BrollResult {
   timeline: Timeline;
@@ -79,25 +95,24 @@ export function freeStart(taken: [number, number][], frames: number, dur: number
   return s + frames <= dur ? s : null;
 }
 
-/** Where the CTA starts: the last line's marker, capped to the final CTA_MAX_FRAMES so a long closing line still gets B-roll before its CTA. */
-const ctaOf = (tl: Timeline, picture: number) => {
+/** Where the CTA starts: the last line's marker, capped to `ctaHoldS` / CTA_MAX_FRAMES so a long closing line still gets B-roll before its CTA. */
+const ctaOf = (tl: Timeline, picture: number, policy?: Pick<EditPolicy, "brollCadence"> | null) => {
   if (!tl.markers.length) return picture;
   const last = Math.max(...tl.markers.map((m) => m.rec));
-  const maxHold = Math.round((CTA_MAX_FRAMES * tl.fps) / 25);
+  const maxHold = ctaMaxFrames(tl.fps, policy);
   return Math.max(last, picture - maxHold);
 };
 
 /**
  * Cutaways over each speaker shot long enough to keep his face at its head: anchored on the shot's cut (or CTA start)
- * and never in the hook or CTA. A long speaker shot gets additional cutaways spaced by FACE_HOLD_FRAMES so long uncut
- * takes never sit static without B-roll.
+ * and never in the hook or CTA. A long speaker shot gets additional cutaways spaced by `faceHoldS` / FACE_HOLD_FRAMES.
  */
-export function windowsOf(tl: Timeline): Window[] {
+export function windowsOf(tl: Timeline, policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null): Window[] {
   const speaker = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
   const picture = Math.max(0, ...speaker.map((i) => i.rec + i.len));
-  const ctaFrom = ctaOf(tl, picture);
-  const r = rulesAt(tl.fps);
-  const faceHold = Math.round((FACE_HOLD_FRAMES * tl.fps) / 25);
+  const ctaFrom = ctaOf(tl, picture, policy);
+  const r = rulesAt(tl.fps, policy);
+  const faceHold = faceHoldFrames(tl.fps, policy);
   const wins: Window[] = [];
   for (const i of speaker) {
     const b = Math.min(i.rec + i.len, ctaFrom);
@@ -117,11 +132,11 @@ export function windowsOf(tl: Timeline): Window[] {
 }
 
 /** Regular cutaway windows, deferring mid-shot filler windows that overlap a look-away so `coverAways` divides that look-away into even shots. */
-export function baseWindows(tl: Timeline, aways: [number, number][]): Window[] {
-  const wins = windowsOf(tl);
+export function baseWindows(tl: Timeline, aways: [number, number][], policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null): Window[] {
+  const wins = windowsOf(tl, policy);
   if (!aways.length) return wins;
   const picture = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
-  const anchors = new Set([ctaOf(tl, picture), ...tl.tracks.V1.items.map((i) => i.rec + i.len)]);
+  const anchors = new Set([ctaOf(tl, picture, policy), ...tl.tracks.V1.items.map((i) => i.rec + i.len)]);
   return wins.filter((w) => anchors.has(w.rec + w.len) || !aways.some(([a, b]) => w.rec < b && a < w.rec + w.len));
 }
 
@@ -137,12 +152,13 @@ export interface ClipQuality {
   bad: [number, number][];
 }
 
-/** Extra matching hooks for B-roll placement: preferred start second inside a clip, whole-cut topic fallback, and per-clip visual quality from `stretches`. */
+/** Extra matching hooks for B-roll placement: preferred start second inside a clip, whole-cut topic fallback, per-clip visual quality, and active EditPolicy. */
 export interface BrollMatchOpts {
   startAt?: (text: string, versionId: string) => number | undefined;
   topic?: string;
   quality?: ReadonlyMap<string, ClipQuality>;
   spoken?: Record<string, TimedWord[]>;
+  policy?: EditPolicy;
 }
 
 /** The script line spoken at timeline frame `rec`, from the latest marker at or before it. */
@@ -326,18 +342,28 @@ export function placeBroll(
   said?: (rec: number, len: number) => string,
   opts: BrollMatchOpts = {},
 ): BrollResult {
-  const out = structuredClone(tl);
+  const brollPolicy = opts.policy?.brollPolicy;
+  if (brollPolicy === "none") {
+    return { timeline: clearBroll(tl).timeline, notes: [] };
+  }
+  if (brollPolicy === "full_cover") {
+    return placeCover(tl, pool, rank, said, opts);
+  }
+  const { timeline: out } = clearBroll(tl);
+  const existingCards = [...(out.tracks.V2?.items ?? [])];
   const notes: string[] = [];
   const { clips, byId, indexById } = uniqueClips(pool);
   if (!clips.length) {
-    out.tracks.V2.items = [];
     return { timeline: out, notes: [`${BROLL_NOTE}no clip with picture in the folder`] };
   }
   const cachedRank = memoRank(rank);
   const taken = new Map<string, [number, number][]>();
   const placed: Item[] = [];
   let turn = 0;
-  const wins = baseWindows(tl, aways);
+  const effAways = opts.policy?.lookawayCover === false ? [] : aways;
+  const wins = baseWindows(tl, effAways, opts.policy).filter(
+    (w) => !existingCards.some((c) => w.rec < c.rec + c.len && w.rec + w.len > c.rec),
+  );
   const winTexts = wins.map((w) => said?.(w.rec, w.len) || lineAt(tl, w.rec));
   for (let i = 0; i < wins.length; i++) {
     const w = wins[i]!;
@@ -353,8 +379,8 @@ export function placeBroll(
     placed.push({ src: pick.src.versionId, in: pick.start, len: w.len, rec: w.rec, ...coverZoom(pick.src, tl) });
     turn = ((indexById.get(pick.src.versionId) ?? 0) + 1) % clips.length;
   }
-  out.tracks.V2.items = placed;
-  if (aways.length) notes.push(...coverAways(out, aways, clips, taken, cachedRank, said, turn, opts));
+  out.tracks.V2.items = [...existingCards, ...placed].sort((a, b) => a.rec - b.rec);
+  if (effAways.length) notes.push(...coverAways(out, effAways, clips, taken, cachedRank, said, turn, opts));
   pruneUnusedSources(out);
   return { timeline: out, notes };
 }
@@ -387,11 +413,11 @@ export function clearBroll(tl: Timeline): { timeline: Timeline; removed: number 
 export const secs = (spans: [number, number][], fps: number) => spans.map(([a, b]) => `${(a / fps).toFixed(1)}–${(b / fps).toFixed(1)} s`).join(", ");
 
 /** Shared look-away setup for `coverAways` and `brollStep`: hook/CTA exclusions, speaker cuts, and uncovered spans. */
-export function awayPlan(tl: Timeline, aways: [number, number][]) {
-  const r = rulesAt(tl.fps);
+export function awayPlan(tl: Timeline, aways: [number, number][], policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null) {
+  const r = rulesAt(tl.fps, policy);
   const v1 = tl.tracks.V1.items;
   const end = Math.max(0, ...v1.map((i) => i.rec + i.len));
-  const cta = ctaOf(tl, end);
+  const cta = ctaOf(tl, end, policy);
   const hold: [number, number][] = [[0, r.hook], [cta, end]];
   const need = subtract(aways, hold);
   const kept = subtract(aways, need);
@@ -400,8 +426,17 @@ export function awayPlan(tl: Timeline, aways: [number, number][]) {
 }
 
 /** Splits one uncovered look-away `[a0, b0)` into snapped MIN..MAX cutaway windows clear of `occupied`, the hook, and the CTA. */
-export function snapAway(tl: Timeline, occupied: [number, number][], cuts: number[], cta: number, end: number, a0: number, b0: number): Window[] {
-  const r = rulesAt(tl.fps);
+export function snapAway(
+  tl: Timeline,
+  occupied: [number, number][],
+  cuts: number[],
+  cta: number,
+  end: number,
+  a0: number,
+  b0: number,
+  policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null,
+): Window[] {
+  const r = rulesAt(tl.fps, policy);
   const lo = Math.max(0, ...occupied.map(([, e]) => e).filter((e) => e <= a0));
   const hi = Math.min(end, ...occupied.map(([s]) => s).filter((s) => s >= b0));
   // onto the cutaway beside it when the face between would be a sliver, else onto a speaker cut near it
@@ -437,14 +472,14 @@ export function coverAways(
   startTurn = 0,
   opts: BrollMatchOpts = {},
 ): string[] {
-  const { end, cta, need, kept, cuts } = awayPlan(out, aways);
+  const { end, cta, need, kept, cuts } = awayPlan(out, aways, opts.policy);
   const byId = new Map(clips.map((c) => [c.versionId, c]));
   const indexById = new Map(clips.map((c, i) => [c.versionId, i]));
   const left: [number, number][] = [];
   let turn = startTurn;
   for (const [a0, b0] of subtract(need, out.tracks.V2.items.map((i): [number, number] => [i.rec, i.rec + i.len]))) {
     const v2 = out.tracks.V2.items;
-    const wins = snapAway(out, v2.map((i): [number, number] => [i.rec, i.rec + i.len]), cuts, cta, end, a0, b0);
+    const wins = snapAway(out, v2.map((i): [number, number] => [i.rec, i.rec + i.len]), cuts, cta, end, a0, b0, opts.policy);
     const spanEnd = wins[wins.length - 1] ? wins[wins.length - 1]!.rec + wins[wins.length - 1]!.len : b0;
     for (const w of wins) {
       const { order, matchedText } = pickOrder(out, clips, byId, taken, turn, rank, said?.(w.rec, w.len) || lineAt(out, w.rec), opts.topic, undefined, opts.quality);
@@ -479,11 +514,11 @@ export interface CoverWindow extends Window {
  * available, cuts snap to breath pauses and clause boundaries with varied tempo (rhythmicCoverWindows) instead of
  * robotic equal-length slices. Without word timestamps, falls back to marker-based slicing.
  */
-export function coverWindows(tl: Timeline, spoken?: Record<string, TimedWord[]>): CoverWindow[] {
+export function coverWindows(tl: Timeline, spoken?: Record<string, TimedWord[]>, policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null): CoverWindow[] {
   const end = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len));
-  const { min } = rulesAt(tl.fps);
+  const { min } = rulesAt(tl.fps, policy);
   if (spoken) {
-    const rhythmic = rhythmicCoverWindows(tl, spoken, min);
+    const rhythmic = rhythmicCoverWindows(tl, spoken, min, policy);
     if (rhythmic?.length) return rhythmic;
   }
   const max = Math.round((COVER_SHOT_FRAMES * tl.fps) / 25);
@@ -523,10 +558,10 @@ export function placeCover(
   said?: (rec: number, len: number) => string,
   opts: BrollMatchOpts = {},
 ): BrollResult {
-  const out = structuredClone(tl);
+  const { timeline: out } = clearBroll(tl);
+  const existingCards = [...(out.tracks.V2?.items ?? [])];
   const { clips, byId, indexById } = uniqueClips(pool);
   if (!clips.length) {
-    out.tracks.V2.items = [];
     return { timeline: out, notes: [`${BROLL_NOTE}no clip with picture in the folder`] };
   }
   const taken = new Map<string, [number, number][]>();
@@ -541,7 +576,10 @@ export function placeCover(
     turn = ((indexById.get(src.versionId) ?? 0) + 1) % clips.length;
   };
   const cachedRank = memoRank(rank);
-  const queue = coverWindows(tl, opts.spoken);
+  const rawQueue = coverWindows(tl, opts.spoken, opts.policy);
+  const queue = existingCards.length
+    ? rawQueue.filter((w) => !existingCards.some((c) => w.rec < c.rec + c.len && w.rec + w.len > c.rec))
+    : rawQueue;
   for (let n = 0; n < queue.length; n++) {
     const w = queue[n]!;
     const reserved = reservedIds(queue.slice(n + 1).map((u) => said?.(u.rec, u.len) || u.text), cachedRank, opts.quality);
@@ -570,7 +608,7 @@ export function placeCover(
     again++;
     if (len < w.len) queue.splice(n + 1, 0, { rec: w.rec + len, len: w.len - len, text: w.text });
   }
-  out.tracks.V2.items = placed;
+  out.tracks.V2.items = [...existingCards, ...placed].sort((a, b) => a.rec - b.rec);
   pruneUnusedSources(out);
   return { timeline: out, notes: again ? [`${BROLL_NOTE}the folder has less footage than this video is long: ${again} ${again === 1 ? "shot shows" : "shots show"} a moment again`] : [] };
 }
@@ -759,8 +797,12 @@ function excludeArollFromBroadPool(edit: EditMeta, rows: CollectionRow[]): Colle
   });
 }
 
-/** O(unique libraries) equivalent of `sourcesWorkspace` for already-loaded B-roll rows (usually 1 library). */
-export function rowsWorkspace(owner: string, rows: CollectionRow[]): string | null {
+/**
+ * O(unique libraries) equivalent of `sourcesWorkspace` for already-loaded B-roll rows (usually 1 library).
+ * Allows org-shared libraries (`sharedAcrossOrg: true`) to be referenced from any workspace in the org, while
+ * blocking private libraries that belong to another client workspace or inaccessible org.
+ */
+export function rowsWorkspace(owner: string, rows: CollectionRow[], targetWorkspaceId?: string): string | null {
   const libs = new Set<string>();
   for (const r of rows) {
     if (!r.library_id) return null;
@@ -770,13 +812,19 @@ export function rowsWorkspace(owner: string, rows: CollectionRow[]): string | nu
   const d = libraryDb();
   const readWs = d.prepare("SELECT workspace_id FROM libraries WHERE id = ?");
   let ws: string | null = null;
+  let sawShared = false;
   for (const libId of libs) {
-    if (!libraryRole(owner, libId)) return null;
+    if (!canReferenceLibraryFromWorkspace(owner, libId, targetWorkspaceId)) return null;
     const row = readWs.get(libId) as { workspace_id: string } | undefined;
-    if (!row || (ws && ws !== row.workspace_id)) return null;
+    if (!row) return null;
+    if (isOrgSharedLibrary(libId)) {
+      sawShared = true;
+      continue;
+    }
+    if (ws && ws !== row.workspace_id) return null;
     ws = row.workspace_id;
   }
-  return ws;
+  return ws ?? (sawShared ? homeOf(owner) : null);
 }
 
 /** Why a cut with no picture waits: it has nothing to show. The step is parked (Needs setup) and Retry runs it once there is. */
@@ -1040,7 +1088,7 @@ export async function loadBrollCandidates(edit: EditMeta, actor: string, cover: 
   return { rows, broad };
 }
 
-/** The B-roll step for one version's draft: its cutaways from the edit's collection (a cut with no picture: its whole picture), saved over the draft. */
+/** The B-roll step for one version's draft: obeys EditPolicy (`none`, `ai_sparse`, `talking_head_cadence`, `full_cover`), saved over the draft. */
 export async function brollStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   if (!variant) return; // a whole-edit step is not a draft: each version's draft queues its own
   const draft = readDraft(edit.id, variant);
@@ -1049,6 +1097,11 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
   // B-roll goes over the person's own cut, never over an intro (intro.ts) or the reaction on it
   const own = afterIntro(draft.timeline);
   const cover = noPicture(own);
+  const durFrames = Math.max(0, ...(own.tracks?.V1?.items ?? []).map((i) => i.rec + i.len));
+  const policy = resolveEditPolicy(edit, {
+    portrait: own.height > own.width,
+    totalSourceDurationS: own.fps > 0 ? durFrames / own.fps : undefined,
+  });
   const hadAiBroll = draft.notes.some((n) => n === `${AI_NOTE} (B-roll)` || n.startsWith(BROLL_NOTE));
   const clearAndSave = async () => {
     if (!hadAiBroll) return;
@@ -1058,6 +1111,11 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
     const ai = `${AI_NOTE} (B-roll)`;
     await saveDraft(edit.id, variant, { timeline, notes: [...draft.notes.filter((n) => !n.startsWith(BROLL_NOTE) && n !== ai)], due: 1 });
   };
+  // Policy "none" (e.g. POV vlog, podcast, screen demo, visualizer, slideshow): skip B-roll completely
+  if (!cover && policy.brollPolicy === "none") {
+    await clearAndSave();
+    return;
+  }
   if (!edit.brollCollectionId && !cover) {
     await clearAndSave();
     return;
@@ -1070,11 +1128,13 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
     return;
   }
   // read again at this step: the creator may have lost a library or the collection's footage since the edit was made
-  if (rowsWorkspace(ownerOf(edit), rows) !== edit.workspaceId) throw new Error("This account can no longer read the B-roll folder");
+  if (rowsWorkspace(ownerOf(edit), rows, edit.projectId) !== edit.workspaceId) throw new Error("This account can no longer read the B-roll folder");
   const pool = rows.flatMap((r) => (r.probe ? [sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary)] : []));
   if (signal.aborted) return;
-  // a cut with a picture of its own: its look-aways first, so its B-roll covers them (a voice cut is all cover anyway)
-  const look = cover ? { spans: [], notes: [] } : lookAways(edit, job.actor ?? "", variant, own);
+  const fullCover = cover || policy.brollPolicy === "full_cover";
+  const sparseMode = !fullCover && policy.brollPolicy === "ai_sparse";
+  // Look-away coverage applies ONLY to direct-to-camera talking-head cadence (never vlogs, interviews, docs, or sparse mode)
+  const look = !fullCover && !sparseMode && policy.lookawayCover ? lookAways(edit, job.actor ?? "", variant, own) : { spans: [], notes: [] };
   const spokenIds = [...new Set([...own.tracks.V1.items, ...(own.tracks.A1?.items ?? [])].map((i) => i.src))];
   const spoken = Object.fromEntries(spokenIds.map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
   const said = saidUnder(own, spoken);
@@ -1089,14 +1149,25 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
       : (edit.brief ?? "").trim()
   ).slice(0, 600);
   const { collectWindows, directBroll } = await import("./broll-ai");
-  const collected = collectWindows(own, look.spans, cover, said, spoken);
-  const queryTexts = [...(topic ? [topic] : []), ...collected.windows.map((w) => w.said)];
+  const collected = collectWindows(own, look.spans, fullCover, said, spoken, policy);
+  const queryTexts = [
+    ...(topic ? [topic] : []),
+    ...collected.windows.map((w) => w.said),
+    ...(sparseMode ? own.markers.map((m) => m.note).filter(Boolean) : []),
+  ];
   const [{ rank, startAt }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
   if (signal.aborted) return;
-  const opts: BrollMatchOpts = { startAt, topic: topic || undefined, spoken, ...(quality.size ? { quality } : {}) };
-  const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover, rank, said, opts, collected, signal });
+  const opts: BrollMatchOpts = { startAt, topic: topic || undefined, spoken, policy, ...(quality.size ? { quality } : {}) };
+  const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover: fullCover, rank, said, opts, collected, signal });
   if (signal.aborted) return;
-  const placed = directed ?? (cover ? placeCover(own, pool, rank, said, opts) : placeBroll(own, pool, look.spans, rank, said, opts));
+  // In ai_sparse mode, NEVER silently fall back to carpet-bombing placeBroll when AI is unavailable or returns empty picks
+  const placed =
+    directed ??
+    (sparseMode
+      ? { timeline: clearBroll(own).timeline, notes: [`${BROLL_NOTE}kept primary footage uncovered (AI director unavailable for sparse B-roll)`] }
+      : fullCover
+        ? placeCover(own, pool, rank, said, opts)
+        : placeBroll(own, pool, look.spans, rank, said, opts));
   const timeline = introAgain(draft.timeline, placed.timeline);
   const notes = [...look.notes, ...placed.notes];
   if (cover && !placed.timeline.tracks.V2.items.length) throw new NeedsKey(NO_COVER_IN_FOLDER);

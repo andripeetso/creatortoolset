@@ -12,6 +12,7 @@ import { completeWithFallback, type ProviderOpts } from "../ai-complete";
  */
 
 export type Mark = 0 | 1 | 2;
+export type CadenceMode = "social" | "broadcast";
 
 export const CADENCE_SYSTEM = `You set the on-screen captions for a short spoken video (fast, edited social-media speech). Rewrite the transcript as lines, one thought per line, the way the speaker delivers it.
 
@@ -20,7 +21,7 @@ Rules:
 - A line is one thought: what the listener takes in as one beat. It does not have to be a full sentence. It can be a setup whose payoff is the next line, or a single word the speaker gives its own beat.
 - Never pull the first words of the next thought onto a line to fill it. Never leave the last words of a thought for the next line.
 - A sentence end always ends a line. A comma does not have to.
-- Inside a line, put " | " at each place it could be split cleanly if the screen is too narrow — between phrases, never inside words that belong together ("a month old", "of course", "every single day"). A short line needs none.
+- Inside a line, put " | " at each place it could be split cleanly if the screen is too narrow — between phrases, never inside words that belong together ("last week", "of course", "every single day"). A short line needs none.
 
 Example of the style (a different passage):
 Our sample app | opens on a short tour
@@ -34,12 +35,27 @@ simple,
 useful page
 that you can use today.
 So the first thing is
-movement | every single day
+practice | every single day
 from the very beginning.
-Doing as much | floor time
-as possible
+Keeping the workflow | as simple
+as possible.
 
 Respond with only a JSON object: {"lines": ["...", "..."]}`;
+
+/** Broadcast / documentary / YouTube subtitle mode: full grammatical clauses and balanced 2-line breaks instead of rapid social beats. */
+export const BROADCAST_CADENCE_SYSTEM = `You set subtitles for a documentary, interview, tutorial, or long-form video (broadcast subtitle style). Rewrite the transcript as readable subtitle cues, grouping complete clauses and sentences at a calm reading pace.
+
+Rules:
+- Keep every word exactly as given, in the same order, with its punctuation — including repeated words and filler. Do not add, drop, fix or reorder anything.
+- Group full clauses or complete sentences into balanced subtitle cues (roughly 1–2 lines, ~35–42 characters per line). Avoid chopping sentences into rapid 1–3 word social-media beats.
+- Break at natural grammatical boundaries (sentence ends, clause junctions, punctuation). Never split an article from its noun or a preposition from its phrase.
+- A sentence end always ends a cue.
+- Inside a longer cue, put " | " at the balanced midpoint where it can wrap cleanly across two lines.
+
+Respond with only a JSON object: {"lines": ["...", "..."]}`;
+
+export const cadenceSystem = (mode: CadenceMode = "social"): string =>
+  mode === "broadcast" ? BROADCAST_CADENCE_SYSTEM : CADENCE_SYSTEM;
 
 /**
  * The words to lay out, with a little of the text around them so a
@@ -178,11 +194,14 @@ export async function thoughtMarks(
     pieceWords?: number;
     provider?: ProviderOpts;
     hedgeAfterMs?: number;
-    /** Installed packs' instructions for captions.lines (api/lib/packs.ts), added after CADENCE_SYSTEM. */
+    /** Installed packs' instructions for captions.lines (api/lib/packs.ts), added after the base cadence prompt. */
     packText?: string;
+    /** "social" (punchy short-form beats, default) or "broadcast" (balanced documentary/tutorial subtitles). */
+    mode?: CadenceMode;
   } = {},
 ): Promise<Mark[]> {
-  const system = opts.packText ? `${CADENCE_SYSTEM}\n\n${opts.packText}` : CADENCE_SYSTEM;
+  const base = cadenceSystem(opts.mode);
+  const system = opts.packText ? `${base}\n\n${opts.packText}` : base;
   const pieces = splitAtSentences(words, opts.pieceWords ?? PIECE_WORDS);
   const text = (a: number, b: number) =>
     words
@@ -228,7 +247,7 @@ export async function thoughtMarks(
  */
 export const SPLIT_SYSTEM = `You fit spoken caption lines into a narrow caption box. Each line is one thought and stays one thought.
 
-For each line, put " | " at the places where it can be split so that every piece fits the given number of characters (counting spaces). Split between phrases, where a speaker could take a breath. Never split inside words that belong together ("a month old", "of course", "every single day", "the morning stretch routine"), and avoid leaving one short word alone on a piece.
+For each line, put " | " at the places where it can be split so that every piece fits the given number of characters (counting spaces). Split between phrases, where a speaker could take a breath. Never split inside words that belong together ("last week", "of course", "every single day", "the morning briefing"), and avoid leaving one short word alone on a piece.
 
 Keep every word exactly as given, in the same order, and return the same number of lines. Respond with only a JSON object: {"lines": ["...", "..."]}`;
 

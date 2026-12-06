@@ -1,14 +1,17 @@
 import type { ExportStatus } from "../../contracts/exports";
+import { buildSrt, buildVtt } from "../../src/lib/ass";
 import { exportName, renderSpecOf, storedRenderData, type StoredClip } from "../../src/lib/export-request";
+import { applyScriptEdits, MAX_SCRIPT_CHARS, type ScriptEdit } from "../../src/lib/script-check";
+import { DEFAULT_STYLE, type CaptionStyle, type Cue, type Word } from "../../src/lib/types";
 import { exportFailure } from "../exports";
 import type { Captioning } from "../projects";
-import { clock, str, ToolError, type ToolModule, when } from "./types";
+import { type Args, clock, str, ToolError, type ToolModule, when } from "./types";
 
-// Caption Studio's tools: its projects, a project's captions read back, and its video exported with them burned in.
-// Captions are the lines on the video; the text under a post is its post description, and is not here.
+// Caption Studio's tools: its projects, a project's captions read back, edited, script-checked, and exported
+// (burned MP4, ProRes alpha overlay, SRT, or VTT). Captions are the lines on the video; post descriptions live in Workshop.
 
-type Clip = StoredClip & { id: string; name: string; srcFps?: number; hasOriginal?: boolean };
-type Project = { id: string; name: string; fps: number | null; clips: Clip[]; captioning?: Captioning };
+type Clip = StoredClip & { id: string; name: string; srcFps?: number; hasOriginal?: boolean; style?: Partial<CaptionStyle> };
+type Project = { id: string; name: string; fps: number | null; script?: string; clips: Clip[]; captioning?: Captioning };
 /** A render as GET /api/exports lists it. */
 type Export = { id: string; kind: string; filename: string; status: ExportStatus; progress: number; error?: string; projectId?: string; finals?: { status: string; error?: string } };
 
@@ -17,13 +20,36 @@ const STATE: Record<Captioning, string> = {
   preparing: "Still being prepared: its captions are made next. Ask again in a minute.",
   transcribing: "Still being transcribed. Ask again in a minute.",
 };
-/** A long video's captions are cut here, and say so (the page has the rest). */
+/** Default character budget per captions_get call when no explicit limit is given. */
 const TEXT_MAX = 12_000;
 /** The last renders of a project that captions_get names. */
 const EXPORTS_MAX = 3;
 
+const EXPORT_FORMATS = ["mp4", "h264", "h265", "srt", "vtt", "prores_alpha"] as const;
+type ExportFormat = (typeof EXPORT_FORMATS)[number];
+
 const linkOf = (origin: string, id: string) => `${origin}/captions?project=${id}`;
 const sameName = (a: string, b: string) => a.toLowerCase().replace(/\.[^.]+$/, "") === b.toLowerCase().replace(/\.[^.]+$/, "");
+
+function pickClip(p: Project, wantedRaw: unknown, requireCaptions = false): Clip {
+  const wanted = typeof wantedRaw === "string" ? wantedRaw.trim() : "";
+  const candidates = requireCaptions ? p.clips.filter((c) => c.cues?.length || c.texts?.length) : p.clips;
+  const clip = wanted
+    ? p.clips.find((c) => c.id === wanted || sameName(c.name, wanted))
+    : candidates.length === 1
+      ? candidates[0]
+      : undefined;
+  if (wanted && !clip) {
+    throw new ToolError(`“${p.name}” has no clip “${wanted}”. Its clips: ${p.clips.map((c) => c.name).join(", ")}.`);
+  }
+  if (!clip && candidates.length > 1) {
+    throw new ToolError(`“${p.name}” has ${candidates.length} clips${requireCaptions ? " with captions" : ""}: say which one (clip = its name): ${candidates.map((c) => c.name).join(", ")}.`);
+  }
+  if (!clip) {
+    throw new ToolError(`“${p.name}” has no clips${requireCaptions ? " with captions" : ""} yet.`);
+  }
+  return clip;
+}
 
 /** A render in words: how far it is, and where the file is once it is there. */
 const exportOut = (j: Export, origin: string) => ({
@@ -34,6 +60,29 @@ const exportOut = (j: Export, origin: string) => ({
   ...(j.finals?.status === "sent" ? { finals: "In Finals" } : j.finals?.error ? { finals: `Not in Finals: ${j.finals.error}` } : {}),
 });
 
+function nextWordId(cues: readonly Cue[]): () => number {
+  let max = 0;
+  for (const cue of cues) {
+    for (const w of cue.words) {
+      if (typeof w.id === "number" && w.id > max) max = w.id;
+    }
+  }
+  return () => ++max;
+}
+
+function redistributeWords(tokens: string[], start: number, end: number, nextId: () => number): Word[] {
+  const safeEnd = Math.max(end, start + 0.05 * tokens.length);
+  const weights = tokens.map((t) => Math.max(1, t.replace(/[^\p{L}\p{N}]/gu, "").length));
+  const total = weights.reduce((a, b) => a + b, 0) || tokens.length;
+  let at = start;
+  return tokens.map((text, k) => {
+    const from = at;
+    const to = k === tokens.length - 1 ? safeEnd : Math.min(safeEnd, from + ((safeEnd - start) * weights[k]!) / total);
+    at = to;
+    return { id: nextId(), text, start: from, end: to };
+  });
+}
+
 export const captionsTools: ToolModule = {
   defs: [
     {
@@ -43,13 +92,66 @@ export const captionsTools: ToolModule = {
     },
     {
       name: "captions_get",
-      description: "A Caption Studio project's captions (the lines on the video, not the post description): each line with its start time, per clip, or that they are still being made; and its exports, with the download link of a finished one. project = its id (captions_list, or use_file to: captions).",
-      inputSchema: { type: "object", properties: { project: str }, required: ["project"] },
+      description:
+        "A Caption Studio project's captions (the lines on the video, not the post description): each line with its start time, per clip, or that they are still being made; and its exports, with the download link of a finished one. project = its id (captions_list, or use_file to: captions). Use offset (0-based line index) and limit to paginate long transcripts without truncation.",
+      inputSchema: {
+        type: "object",
+        properties: { project: str, offset: { type: "integer" }, limit: { type: "integer" } },
+        required: ["project"],
+      },
+    },
+    {
+      name: "captions_edit",
+      description:
+        "Edit a Caption Studio clip's caption words/cues or caption style. edits = array of { cue (0-based cue index), word (optional 0-based word index inside that cue), text, start, end }; style = partial CaptionStyle fields (fontFamily, fontSize, color, position, maxCharsPerLine, etc.) to merge.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project: str,
+          clip: str,
+          edits: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                cue: { type: "integer" },
+                word: { type: "integer" },
+                text: str,
+                start: { type: "number" },
+                end: { type: "number" },
+              },
+              required: ["cue"],
+            },
+          },
+          style: { type: "object" },
+        },
+        required: ["project"],
+      },
+    },
+    {
+      name: "captions_attach_script",
+      description:
+        "Attach a reference script to a Caption Studio project and optionally run script-check (default check: true) to fix speech-to-text mis-hearings against the script while preserving timings.",
+      inputSchema: {
+        type: "object",
+        properties: { project: str, script: str, clip: str, check: { type: "boolean" } },
+        required: ["project", "script"],
+      },
     },
     {
       name: "captions_export",
-      description: "Export a Caption Studio project's video with its captions burned in, as an MP4 that renders by itself (captions_get says when it is ready). project = its id; clip = its name, only when several clips have captions; format = h264 (default) or h265; finals: true also puts the file in Finals.",
-      inputSchema: { type: "object", properties: { project: str, clip: str, format: { type: "string", enum: ["h264", "h265"] }, finals: { type: "boolean" } }, required: ["project"] },
+      description:
+        "Export a Caption Studio project's captions: mp4/h264 (default) or h265 (burned-in video), prores_alpha (transparent ProRes 4444 MOV overlay), or srt / vtt (subtitle file returned directly). project = its id; clip = its name when several clips have captions; finals: true also puts rendered video files in Finals.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project: str,
+          clip: str,
+          format: { type: "string", enum: [...EXPORT_FORMATS] },
+          finals: { type: "boolean" },
+        },
+        required: ["project"],
+      },
     },
   ],
   handlers: {
@@ -75,15 +177,28 @@ export const captionsTools: ToolModule = {
     captions_get: async (a, ctx) => {
       if (!a.project) throw new ToolError("Give the project's id: captions_list lists them.");
       const p = await ctx.json<Project>(`/api/projects/${encodeURIComponent(String(a.project))}`);
+      const offset = Math.max(0, Math.floor(Number(a.offset) || 0));
+      const explicitLimit = a.limit !== undefined && a.limit !== null ? Math.max(1, Math.min(2000, Math.floor(Number(a.limit)) || 100)) : null;
       let room = TEXT_MAX;
       const clips = p.clips.map((c) => {
         const all = (c.cues ?? []).map((q) => `${clock(q.start)} ${q.words.map((w) => w.text).join(" ")}`);
-        const lines = all.filter((l) => (room -= l.length) >= 0);
         if (!all.length) return { name: c.name, captions: "None yet" };
-        return { name: c.name, lines, ...(lines.length < all.length ? { cut: `${all.length} lines in all: the page has the rest` } : {}) };
+        const sliced = all.slice(offset, explicitLimit !== null ? offset + explicitLimit : undefined);
+        const lines = explicitLimit !== null ? sliced : sliced.filter((l) => (room -= l.length) >= 0);
+        const end = offset + lines.length;
+        const hasMore = end < all.length;
+        const paginated = offset > 0 || hasMore || explicitLimit !== null;
+        return {
+          name: c.name,
+          lines,
+          ...(paginated ? { total: all.length } : {}),
+          ...(offset > 0 ? { offset } : {}),
+          ...(hasMore ? { next_offset: end } : {}),
+          ...(hasMore && explicitLimit === null ? { cut: `${all.length} lines in all: call captions_get with offset: ${end} for more` } : {}),
+        };
       });
       // its renders, newest first (the route lists this account's own, kept a day)
-      const exports = (await ctx.json<Export[]>("/api/exports")).filter((j) => j.projectId === p.id && j.kind === "burn").slice(0, EXPORTS_MAX);
+      const exports = (await ctx.json<Export[]>("/api/exports")).filter((j) => j.projectId === p.id && (j.kind === "burn" || j.kind === "overlay")).slice(0, EXPORTS_MAX);
       return {
         id: p.id,
         name: p.name,
@@ -93,27 +208,160 @@ export const captionsTools: ToolModule = {
         link: linkOf(ctx.origin, p.id),
       };
     },
+    captions_edit: async (a, ctx) => {
+      if (!a.project) throw new ToolError("Give the project's id: captions_list lists them.");
+      const edits = Array.isArray(a.edits) ? (a.edits as Args[]) : [];
+      const stylePatch = a.style && typeof a.style === "object" && !Array.isArray(a.style) ? (a.style as Partial<CaptionStyle>) : null;
+      if (!edits.length && !stylePatch) {
+        throw new ToolError("Nothing to change: give edits (cue/word changes) and/or style fields.");
+      }
+      const p = await ctx.json<Project>(`/api/projects/${encodeURIComponent(String(a.project))}`);
+      const clip = pickClip(p, a.clip, edits.length > 0);
+      const cues: Cue[] = structuredClone(clip.cues ?? []);
+      const allocId = nextWordId(cues);
+      let applied = 0;
+
+      for (const raw of edits) {
+        if (!raw || typeof raw !== "object") continue;
+        const cueIdx = Number(raw.cue);
+        if (!Number.isInteger(cueIdx) || cueIdx < 0 || cueIdx >= cues.length) {
+          throw new ToolError(`Cue index ${String(raw.cue)} is out of range (0..${Math.max(0, cues.length - 1)}).`);
+        }
+        const cue = cues[cueIdx]!;
+        if (raw.word !== undefined && raw.word !== null) {
+          const wordIdx = Number(raw.word);
+          if (!Number.isInteger(wordIdx) || wordIdx < 0 || wordIdx >= cue.words.length) {
+            throw new ToolError(`Word index ${String(raw.word)} is out of range for cue ${cueIdx} (0..${Math.max(0, cue.words.length - 1)}).`);
+          }
+          const w = cue.words[wordIdx]!;
+          if (typeof raw.text === "string" && raw.text.trim()) w.text = raw.text.trim();
+          if (typeof raw.start === "number" && Number.isFinite(raw.start) && raw.start >= 0) w.start = raw.start;
+          if (typeof raw.end === "number" && Number.isFinite(raw.end) && raw.end >= w.start) w.end = raw.end;
+          cue.start = Math.min(...cue.words.map((x) => x.start));
+          cue.end = Math.max(...cue.words.map((x) => x.end));
+          applied++;
+        } else {
+          if (typeof raw.start === "number" && Number.isFinite(raw.start) && raw.start >= 0) cue.start = raw.start;
+          if (typeof raw.end === "number" && Number.isFinite(raw.end) && raw.end >= cue.start) cue.end = raw.end;
+          if (typeof raw.text === "string") {
+            const tokens = raw.text.trim().split(/\s+/).filter(Boolean);
+            if (!tokens.length) throw new ToolError(`Cue ${cueIdx} text cannot be empty.`);
+            if (tokens.length === cue.words.length) {
+              cue.words = cue.words.map((w, idx) => ({ ...w, text: tokens[idx]! }));
+            } else {
+              cue.words = redistributeWords(tokens, cue.start, cue.end, allocId);
+              delete cue.lines;
+            }
+          }
+          applied++;
+        }
+      }
+
+      const nextStyle = stylePatch ? { ...DEFAULT_STYLE, ...(clip.style ?? {}), ...stylePatch } : clip.style;
+      const updatedClip: Clip = { ...clip, cues, ...(nextStyle ? { style: nextStyle } : {}) };
+      await ctx.json(`/api/projects/${encodeURIComponent(p.id)}`, "PUT", { clip: updatedClip });
+      return {
+        id: p.id,
+        name: p.name,
+        clip: clip.name,
+        edits_applied: applied,
+        ...(stylePatch ? { style_updated: Object.keys(stylePatch) } : {}),
+        cues: cues.length,
+        link: linkOf(ctx.origin, p.id),
+      };
+    },
+    captions_attach_script: async (a, ctx) => {
+      if (!a.project) throw new ToolError("Give the project's id: captions_list lists them.");
+      const script = typeof a.script === "string" ? a.script.trim() : "";
+      if (!script) throw new ToolError("Give script: the text to attach to the project.");
+      if (script.length > MAX_SCRIPT_CHARS) {
+        throw new ToolError(`The script is too long (max ${MAX_SCRIPT_CHARS.toLocaleString("en-US")} characters).`);
+      }
+      const p = await ctx.json<Project>(`/api/projects/${encodeURIComponent(String(a.project))}`);
+      const runCheck = a.check !== false;
+      let clip: Clip | undefined;
+      let fixes: Array<{ before: string; after: string }> = [];
+      let checkNote: string | undefined;
+      let updatedClip: Clip | undefined;
+
+      if (runCheck && p.clips.some((c) => c.cues?.length)) {
+        clip = pickClip(p, a.clip, true);
+        const cues: Cue[] = structuredClone(clip.cues ?? []);
+        const groups = cues.map((q) => q.words);
+        const flat = groups.flat();
+        if (flat.length) {
+          try {
+            const res = await ctx.json<{ edits: ScriptEdit[] }>("/api/ai/script-check", "POST", {
+              script,
+              words: flat.map((w) => ({ text: w.text, ...(typeof w.confidence === "number" ? { confidence: w.confidence } : {}) })),
+            });
+            if (res.edits?.length) {
+              const applied = applyScriptEdits(groups, res.edits, nextWordId(cues));
+              const nextCues: Cue[] = applied.groups.map((ws, i) => ({
+                ...(cues[i] ?? { id: `c${i + 1}`, start: ws[0]!.start, end: ws[ws.length - 1]!.end }),
+                words: ws,
+                start: ws[0]!.start,
+                end: ws[ws.length - 1]!.end,
+              }));
+              updatedClip = { ...clip, cues: nextCues };
+              fixes = applied.fixes.map((f) => ({ before: f.before, after: f.after }));
+            }
+          } catch (e) {
+            checkNote = `Script saved, but script-check could not run: ${e instanceof Error ? e.message : String(e)}`;
+          }
+        }
+      }
+
+      await ctx.json(`/api/projects/${encodeURIComponent(p.id)}`, "PUT", {
+        script,
+        ...(updatedClip ? { clip: updatedClip } : {}),
+      });
+      return {
+        id: p.id,
+        name: p.name,
+        script_saved: true,
+        ...(clip ? { clip: clip.name } : {}),
+        checked: runCheck && !checkNote && !!clip,
+        fixes_applied: fixes.length,
+        ...(fixes.length ? { fixes } : {}),
+        ...(checkNote ? { note: checkNote } : {}),
+        link: linkOf(ctx.origin, p.id),
+      };
+    },
     captions_export: async (a, ctx) => {
       if (!a.project) throw new ToolError("Give the project's id: captions_list lists them.");
-      const format = a.format === undefined ? "h264" : String(a.format);
-      if (format !== "h264" && format !== "h265") throw new ToolError("format is h264 or h265.");
+      const format = (a.format === undefined ? "h264" : String(a.format).toLowerCase()) as ExportFormat;
+      if (!(EXPORT_FORMATS as readonly string[]).includes(format)) {
+        throw new ToolError(`format must be one of: ${EXPORT_FORMATS.join(", ")}.`);
+      }
       const p = await ctx.json<Project>(`/api/projects/${encodeURIComponent(String(a.project))}`);
       if (p.captioning) throw new ToolError(`The captions for “${p.name}” are still being made. Export it once they are there: ask again in a minute.`);
-      // the clip: the one named, else the only one with something to burn in (captions, or texts on screen)
-      const drawn = p.clips.filter((c) => c.cues?.length || c.texts?.length);
-      const wanted = a.clip ? String(a.clip) : "";
-      const clip = wanted ? p.clips.find((c) => c.id === wanted || sameName(c.name, wanted)) : drawn.length === 1 ? drawn[0] : undefined;
-      if (wanted && !clip) throw new ToolError(`“${p.name}” has no clip “${wanted}”. Its clips: ${p.clips.map((c) => c.name).join(", ")}.`);
-      if (!clip && drawn.length > 1) throw new ToolError(`“${p.name}” has ${drawn.length} clips with captions: say which one (clip = its name): ${drawn.map((c) => c.name).join(", ")}.`);
-      const d = clip ? storedRenderData(clip) : null;
-      if (!clip || !d || (!d.cues.length && !d.texts.length)) throw new ToolError(`“${clip?.name ?? p.name}” has no captions yet, so there is nothing to burn in. They are made on the project's page (Transcribe).`);
+      const clip = pickClip(p, a.clip, true);
+      const d = storedRenderData(clip);
+      if (!d || (!d.cues.length && !d.texts.length)) {
+        throw new ToolError(`“${clip.name}” has no captions yet, so there is nothing to export. They are made on the project's page (Transcribe).`);
+      }
+      if (format === "srt" || format === "vtt") {
+        if (!d.cues.length) throw new ToolError(`“${clip.name}” has no caption cues to export as ${format.toUpperCase()}.`);
+        const content = format === "srt" ? buildSrt(d.cues, d.style) : buildVtt(d.cues, d.style);
+        return {
+          id: p.id,
+          name: p.name,
+          format,
+          file: `${exportName(p.name, clip.name)}.${format}`,
+          cues: d.cues.length,
+          content,
+          link: linkOf(ctx.origin, p.id),
+        };
+      }
+      const isAlpha = format === "prores_alpha";
       const gone = new ToolError(`The video “${clip.name}” is no longer on the server, so it cannot be exported. On the project's page the video can be added again.`);
-      if (clip.hasOriginal === false) throw gone;
+      if (!isAlpha && clip.hasOriginal === false) throw gone;
       // the request the page's Export dialog sends (src/components/ExportDialog.tsx exportOne), with the frames drawn
       // by the server: the page's default engine measures each line in the browser, which a tool cannot
       const job = await ctx.json<Export>("/api/exports", "POST", {
-        kind: "burn",
-        format,
+        kind: isAlpha ? "overlay" : "burn",
+        format: isAlpha ? "mov" : format === "mp4" ? "h264" : format,
         name: exportName(p.name, clip.name),
         duration: d.duration,
         projectId: p.id,
@@ -130,10 +378,16 @@ export const captionsTools: ToolModule = {
         // a video kept in the Media Library that has left it since: the route's own check finds that
         throw e instanceof ToolError && /not on the server/.test(e.message) ? gone : e;
       });
-      return { id: p.id, name: p.name, export: job.id, file: job.filename, state: "Exporting by itself: captions_get shows when the file is ready.", link: linkOf(ctx.origin, p.id) };
+      return { id: p.id, name: p.name, format, export: job.id, file: job.filename, state: "Exporting by itself: captions_get shows when the file is ready.", link: linkOf(ctx.origin, p.id) };
     },
   },
-  steps: { captions_list: "Looking through your Caption Studio projects", captions_get: "Reading the captions", captions_export: "Starting the export" },
+  steps: {
+    captions_list: "Looking through your Caption Studio projects",
+    captions_get: "Reading the captions",
+    captions_edit: "Editing the captions",
+    captions_attach_script: "Attaching the script and checking captions",
+    captions_export: "Starting the export",
+  },
   work: (name, _a, r) => {
     const href = `/captions?project=${String(r.id)}`;
     // the card runs until the render ends: api/exports.ts ends it, and says so in the chat

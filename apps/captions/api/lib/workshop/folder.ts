@@ -40,7 +40,13 @@ export const outsideWords = (md: string) => `${OUTSIDE}\n\n${quoteComments(md)}`
 export const pastedWords = (text: string) => `${PASTED}\n\n${text}`;
 
 export function slug(s: string, max = 48): string {
-  const out = s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
+  const out = s
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
+    .replace(/^[-\p{M}]+|-+$/gu, "")
+    .slice(0, max)
+    .replace(/-+$/, "");
   return out || "untitled";
 }
 

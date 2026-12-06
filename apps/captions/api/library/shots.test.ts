@@ -400,10 +400,11 @@ describe("the prompt", () => {
   it("carries the description's no-names rule word for word", () => {
     expect(describePrompt({ title: "x", frames: 4 }).system).toContain(RULE);
     expect(lookPrompt(["Picture 1"], false, "", true).system).toContain(RULE);
-    // the measured rubric, word for word; nothing between 0 and 5 is defined
+    // the action 0..5 rubric and neutral screen_ui / static_shot guidance
     expect(lookPrompt(["Picture 1"], false, "", true).system).toContain(
-      "For each shot also give action from 0 to 5: 0 nothing changes (a menu, loading, standing), 5 a peak; clear: the main subject is easy to see; and up to three tags, free words.",
+      "For each shot also give action from 0 to 5: 0 static/minimal movement, 5 a peak of motion; clear: the main subject is easy to see; and up to three tags, free words.",
     );
+    expect(lookPrompt(["Picture 1"], false, "", true).system).toContain("Treat clean screen recordings, desktop UIs, slides, and steady/static shots as valid footage");
     expect(lookPrompt(["Picture 1"], false, "Tiny Acrobatics", true).user).toMatch(/^The workspace the footage is for[\s\S]*Tiny Acrobatics\n\nPicture 1\n\nAnswer as \{"shots": \[\{"n": 1, /);
   });
 
@@ -411,7 +412,7 @@ describe("the prompt", () => {
     const p = lookPrompt(["Picture 1: its tiles are shots 1 (0:00–0:04)"], true, "Tiny Acrobatics");
     expect(p.system).toBe(
       "You look at contact sheets of footage for a video editor, so it can pick shots without watching them. For each numbered shot say in a few words what is seen: the subject, the action, the setting and the kind of shot (wide, close, screen, text). " +
-        'A shot that shows no action, only a map, an inventory, a menu, character select, a loading screen, a chat window, a desktop, a dark or empty frame, or mostly a game\'s buttons and bars, begins with "junk:" and that kind ("junk: map", "junk: menu", "junk: loading", "junk: dark", "junk: ui"). ' +
+        'Reserve "junk:" strictly for unusable footage — lens cap, pocket, dark blackout, severe unreadable blur, or accidental floor/obstructed-lens frames ("junk: dark", "junk: blur", "junk: floor", "junk: obstructed"). Never mark screen recordings, desktops, slides, code, app UIs, or steady static shots as junk; describe them plainly instead. ' +
         `${RULE} Answer with JSON only.`,
     );
     expect(p.user.split("\n\n").at(-1)).toBe(

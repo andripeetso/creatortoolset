@@ -102,3 +102,140 @@ export function momentMap(raw: RawMoment[], sentences: Sentence[], count: number
   const plans: VersionPlan[] = kept.map((m, k) => ({ name: `m${k + 1}`, title: m.title || `Moment ${k + 1}`, lines: [{ line: `M${k + 1}`, take: lines[k]!.takes[0]! }] }));
   return { lines, plans, notes };
 }
+
+/** Transcript thresholds above which moments discovery chunks into overlapping windows. */
+export const MOMENTS_CHUNK_SENTENCES = 400;
+export const MOMENTS_CHUNK_SECONDS = 1200; // 20 minutes
+export const MOMENTS_WINDOW_SENTENCES = 250;
+export const MOMENTS_WINDOW_SECONDS = 900; // 15 minutes
+export const MOMENTS_WINDOW_OVERLAP = 25;
+export const MOMENTS_CONCURRENCY = 3;
+
+/** Total spoken/footage duration covered by `sentences` across sources (seconds). */
+export function momentsDurationS(sentences: Sentence[]): number {
+  const spans = new Map<string, { min: number; max: number }>();
+  for (const s of sentences) {
+    const cur = spans.get(s.src);
+    if (!cur) spans.set(s.src, { min: s.s, max: s.e });
+    else {
+      if (s.s < cur.min) cur.min = s.s;
+      if (s.e > cur.max) cur.max = s.e;
+    }
+  }
+  let total = 0;
+  for (const { min, max } of spans.values()) total += Math.max(0, max - min);
+  return total;
+}
+
+/**
+ * Splits very long transcripts (> 400 sentences or > 20 min) into overlapping sentence windows so each prompt stays
+ * well within model context limits while moments straddling boundaries remain wholly inside at least one window.
+ */
+export function momentWindows(
+  sentences: Sentence[],
+  opts?: {
+    triggerSentences?: number;
+    triggerSeconds?: number;
+    maxSentences?: number;
+    maxSeconds?: number;
+    overlapSentences?: number;
+  },
+): Sentence[][] {
+  const triggerSentences = opts?.triggerSentences ?? MOMENTS_CHUNK_SENTENCES;
+  const triggerSeconds = opts?.triggerSeconds ?? MOMENTS_CHUNK_SECONDS;
+  if (!sentences.length) return [];
+  if (sentences.length <= triggerSentences && momentsDurationS(sentences) <= triggerSeconds) {
+    return [sentences];
+  }
+  const maxSentences = Math.max(10, opts?.maxSentences ?? MOMENTS_WINDOW_SENTENCES);
+  const maxSeconds = Math.max(60, opts?.maxSeconds ?? MOMENTS_WINDOW_SECONDS);
+  const overlap = Math.max(0, Math.min(maxSentences - 1, opts?.overlapSentences ?? MOMENTS_WINDOW_OVERLAP));
+
+  const windows: Sentence[][] = [];
+  let start = 0;
+  while (start < sentences.length) {
+    let end = start;
+    const srcSpan = new Map<string, { min: number; max: number }>();
+    let dur = 0;
+    while (end < sentences.length && end - start < maxSentences) {
+      const s = sentences[end]!;
+      const cur = srcSpan.get(s.src);
+      const prevSpan = cur ? Math.max(0, cur.max - cur.min) : 0;
+      const nextMin = cur ? Math.min(cur.min, s.s) : s.s;
+      const nextMax = cur ? Math.max(cur.max, s.e) : s.e;
+      const nextDur = dur - prevSpan + Math.max(0, nextMax - nextMin);
+      if (end > start && nextDur > maxSeconds) break;
+      srcSpan.set(s.src, { min: nextMin, max: nextMax });
+      dur = nextDur;
+      end++;
+    }
+    if (end <= start) end = start + 1;
+    windows.push(sentences.slice(start, end));
+    if (end >= sentences.length) break;
+    const nextStart = Math.max(start + 1, end - overlap);
+    start = nextStart;
+  }
+  return windows;
+}
+
+/**
+ * Runs moments discovery in a single call for normal recordings, or across overlapping windows with bounded
+ * concurrency for very long recordings (> 400 sentences or > 20 min), deduplicating overlapping window hits.
+ */
+export async function findMomentsChunked(
+  input: MomentsInput,
+  run: (system: string, user: string) => Promise<RawMoment[]>,
+  concurrency = MOMENTS_CONCURRENCY,
+): Promise<RawMoment[]> {
+  const windows = momentWindows(input.sentences);
+  if (windows.length <= 1) {
+    const { system, user } = momentsPrompt(input);
+    return run(system, user);
+  }
+
+  const limit = Math.max(1, Math.min(concurrency, windows.length));
+  const results: RawMoment[][] = Array.from({ length: windows.length }, () => []);
+  let nextIdx = 0;
+  let firstEmptyErr: unknown = null;
+
+  const worker = async () => {
+    while (nextIdx < windows.length) {
+      const idx = nextIdx++;
+      const win = windows[idx]!;
+      const present = new Set(win.map((s) => s.src));
+      const winTitles = Object.fromEntries(Object.entries(input.titles).filter(([id]) => present.has(id)));
+      const { system, user } = momentsPrompt({
+        ...input,
+        sentences: win,
+        titles: winTitles,
+        count: Math.min(input.count, MAX_MOMENTS),
+      });
+      try {
+        results[idx] = await run(system, user);
+      } catch (e) {
+        if (e instanceof Error && e.message === "The AI's answer has no moments") {
+          firstEmptyErr ??= e;
+          results[idx] = [];
+        } else {
+          throw e;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, worker));
+
+  const dedup = new Map<string, RawMoment>();
+  for (const list of results) {
+    for (const m of list) {
+      const key = `${m.first}:${m.last}`;
+      const prev = dedup.get(key);
+      if (!prev || (Number.isFinite(m.score) ? m.score : -1) > (Number.isFinite(prev.score) ? prev.score : -1)) {
+        dedup.set(key, m);
+      }
+    }
+  }
+  const merged = [...dedup.values()];
+  if (!merged.length && firstEmptyErr) throw firstEmptyErr;
+  return merged;
+}

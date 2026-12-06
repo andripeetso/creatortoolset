@@ -5,7 +5,7 @@ import { hostsOriginals, hostsProxies } from "../../contracts/library";
 import type { Device } from "../../contracts/providers";
 import type { StorageFolder } from "../../contracts/storage";
 import { mayClaim, readBalance, type WorkerSeen } from "../lib/balance";
-import { deviceOf, isOnline, isThisMachine, listDevices } from "../lib/devices";
+import { canClaimFor, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, listDevices } from "../lib/devices";
 import { env } from "../lib/env";
 import { folderFor, hostPath, parseStorageFile, storageFilePath, withMounts } from "../lib/storage";
 import { fileProxy, libraryDb, makesProxyOf, playOf, versionUpload } from "../library/db";
@@ -19,6 +19,7 @@ import { usesFootage } from "./device-kinds";
 import { readDraft, readEdit } from "./store";
 import { serverOpen, workWaitLine } from "../work/place";
 import { downloadsAllowFor } from "../work/offline";
+import { stepWorkspaceIds } from "../work/server-work";
 
 
 /**
@@ -166,9 +167,18 @@ export function foldersOf(owner: string): StorageFolder[] {
   return withMounts(kept.folders, listDevices((x) => x.owner === owner).map((x) => ({ id: x.id, disks: x.report?.machine?.disks })));
 }
 
+/** Storage folders visible when `dev` runs a job for `actor` (combines `actor`'s and `dev.owner`'s folders for shared pool devices). */
+export function foldersForDevice(actor: string, dev: Pick<Device, "owner">): StorageFolder[] {
+  const mine = foldersOf(dev.owner);
+  if (!actor || actor === dev.owner) return mine;
+  const theirs = foldersOf(actor);
+  return theirs.length ? [...mine, ...theirs] : mine;
+}
+
 /** What a device that took a step of `editId` is told of its files: each one's path on it, or which server copy to fetch. */
 export async function footageFor(d: Pick<Device, "id" | "owner">, editId: string): Promise<DeviceFootage[]> {
-  const folders = foldersOf(d.owner);
+  const edit = readEdit(editId);
+  const folders = foldersForDevice(edit?.createdBy ?? d.owner, d);
   return editFiles(editId).flatMap((r) => {
     const at = fileFor(r, d.id, folders, isThisMachine);
     return at ? [{ id: r.id, ...at }] : [];
@@ -188,10 +198,10 @@ export function heldCopy(device: string, jobId: number, versionId: string, origi
   return lightKey(r);
 }
 
-/** The account's computers, and whether each is online and free (holds no AI Editor step now). */
-export function computers(owner: string): Array<{ x: Device; free: boolean }> {
+/** The computers authorized for `owner` (personal + shared workspace/org pool), and whether each is online and free (holds no AI Editor step now). */
+export function computers(owner: string, workspace?: string | null | ReadonlyArray<string | null | undefined>): Array<{ x: Device; free: boolean }> {
   const busy = new Set((libraryDb().prepare("SELECT DISTINCT device FROM edit_jobs WHERE state = 'running' AND device IS NOT NULL").all() as { device: string }[]).map((r) => r.device));
-  return listDevices((x) => x.owner === owner).map((x) => ({ x, free: isOnline(x.id) && !busy.has(x.id) }));
+  return devicesForActor(owner, workspace).map((x) => ({ x, free: isOnline(x.id) && !busy.has(x.id) }));
 }
 
 /** "A", "A or B", "A, B or C". */
@@ -205,15 +215,15 @@ export const either = (names: string[]) => (names.length < 2 ? names.join("") : 
 export function waitLine(owner: string, job: Pick<JobRow, "kind" | "version_id">): string | undefined {
   if (!usesFootage(job.kind)) return workWaitLine(owner, job);
   const rows = editFiles(editOf(job));
-  const runs = computers(owner).filter((c) => (c.x.kinds ?? []).includes(job.kind));
+  const runs = computers(owner, stepWorkspaceIds(job.version_id)).filter((c) => (c.x.kinds ?? []).includes(job.kind));
   if (!rows.length || !runs.length) return undefined;
   const folders = foldersOf(owner);
   const serverRuns = serverOpen({ version_id: job.version_id, actor: owner });
   const allows = downloadsAllowFor(owner);
-  const can = runs.filter((c) => rankOf(rows.map((r) => atFor(r, c.x.id, folders, allows, serverRuns))) > 0);
+  const can = runs.filter((c) => rankOf(rows.map((r) => atFor(r, c.x.id, foldersForDevice(owner, c.x), allows, serverRuns))) > 0);
   if (can.some((c) => c.free)) return undefined;
   // the files some computer can't get at: named by their folder, else by the file
-  const missing = rows.find((r) => runs.some((c) => !atFor(r, c.x.id, folders, allows, serverRuns)));
+  const missing = rows.find((r) => runs.some((c) => !atFor(r, c.x.id, foldersForDevice(owner, c.x), allows, serverRuns)));
   const at = missing && (missing.mac_path ?? missing.source_path);
   const what = (at && ((folderFor(at, folders, missing.mac_device ?? undefined) ?? folderFor(at, folders))?.folder.name ?? path.basename(at))) || "this footage";
   return can.length ? `Only ${either(can.map((c) => c.x.name))} can read ${what}` : `No computer can read ${what}: add its folder to a computer in Settings → Folders`;
@@ -228,11 +238,13 @@ export function waitLine(owner: string, job: Pick<JobRow, "kind" | "version_id">
 export function downloadsAsk(job: Pick<JobRow, "kind" | "version_id" | "actor">): { libraryId: string; workspace: string } | undefined {
   if (!usesFootage(job.kind) || serverOpen(job) || !job.actor) return undefined;
   const rows = editFiles(editOf(job));
-  const folders = foldersOf(job.actor);
   const allows = downloadsAllowFor(job.actor);
-  const onDisk = (host: string) => rows.every((r) => { const f = fileFor(r, host, folders, isThisMachine); return !!f && "path" in f; });
-  const cs = computers(job.actor);
-  if (!rows.length || !cs.length || cs.some((c) => onDisk(c.x.id))) return undefined;
+  const onDisk = (dev: Device) => {
+    const folders = foldersForDevice(job.actor!, dev);
+    return rows.every((r) => { const f = fileFor(r, dev.id, folders, isThisMachine); return !!f && "path" in f; });
+  };
+  const cs = computers(job.actor, stepWorkspaceIds(job.version_id));
+  if (!rows.length || !cs.length || cs.some((c) => onDisk(c.x))) return undefined;
   const r = rows.find((x) => x.library_id && lightKey(x) && !allows(x.library_id));
   if (!r?.library_id) return undefined;
   const ws = libraryDb().prepare("SELECT json_extract(settings, '$.projectId') AS ws FROM libraries WHERE id = ?").get(r.library_id) as { ws: string | null } | undefined;
@@ -248,14 +260,23 @@ export const ONLINE_MS = 40_000;
  * way, and load balancing picks `d` among those that get at them as well.
  */
 export async function fitsFor(d: Device, now = Date.now()): Promise<(job: JobRow) => boolean> {
-  const folders = foldersOf(d.owner);
-  const allows = downloadsAllowFor(d.owner);
-  const balance = await readBalance(d.owner);
+  const full = deviceOf(d.id) ?? d;
+  const shared = isSharedDevice(full);
+  const balance = await readBalance(full.owner);
   // the one asking has a free slot, whatever the list says
-  const peers = computers(d.owner).filter((c) => c.x.id === d.id || c.free).map((c) => c.x);
+  const ownPeers = computers(full.owner).filter((c) => c.x.id === full.id || c.free).map((c) => c.x);
   const files = new Map<string, FileRow[]>();
-  const myKinds = deviceOf(d.id)?.kinds ?? d.kinds ?? [];
+  const myKinds = full.kinds ?? d.kinds ?? [];
   return (job) => {
+    const wsIds = stepWorkspaceIds(job.version_id);
+    if (!canClaimFor(full, { actor: job.actor, workspaceIds: wsIds })) return false;
+    const actor = job.actor ?? full.owner;
+    const peers =
+      shared && actor !== full.owner
+        ? computers(actor, wsIds)
+            .filter((c) => c.x.id === full.id || c.free)
+            .map((c) => (c.x.id === full.id ? full : c.x))
+        : ownPeers;
     if (job.kind === CARDS_DRAW_KIND) {
       let needsAlpha = false;
       if (isAnimatorVersion(job.version_id)) {
@@ -271,9 +292,9 @@ export async function fitsFor(d: Device, now = Date.now()): Promise<(job: JobRow
       if (needsAlpha && !myKinds.includes(CARDS_ALPHA_KIND)) return false;
       const required = needsAlpha ? CARDS_ALPHA_KIND : CARDS_DRAW_KIND;
       const workers: WorkerSeen[] = peers
-        .filter((x) => (x.id === d.id || (x.kinds ?? []).includes(required)) && x.report?.machine)
-        .map((x) => ({ host: x.id, at: x.id === d.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
-      return mayClaim(required, d.id, workers, balance, now, ONLINE_MS);
+        .filter((x) => (x.id === full.id || (x.kinds ?? []).includes(required)) && x.report?.machine)
+        .map((x) => ({ host: x.id, at: x.id === full.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
+      return mayClaim(required, full.id, workers, balance, now, ONLINE_MS);
     }
     if (!usesFootage(job.kind)) return true;
     const edit = editOf(job);
@@ -282,15 +303,16 @@ export async function fitsFor(d: Device, now = Date.now()): Promise<(job: JobRow
     // no files left (the edit is gone): the claim fails it with its reason (worker.ts)
     if (!rows.length) return true;
     const serverRuns = serverOpen(job);
-    const rank = (host: string) => rankOf(rows.map((r) => atFor(r, host, folders, allows, serverRuns)));
-    const mine = rank(d.id);
+    const allows = downloadsAllowFor(actor);
+    const rank = (dev: Device) => rankOf(rows.map((r) => atFor(r, dev.id, foldersForDevice(actor, dev), allows, serverRuns)));
+    const mine = rank(full);
     if (!mine) return false;
-    const ranked = peers.filter((x) => x.id === d.id || (x.kinds ?? []).includes(job.kind)).map((x) => ({ x, r: x.id === d.id ? mine : rank(x.id) }));
+    const ranked = peers.filter((x) => x.id === full.id || (x.kinds ?? []).includes(job.kind)).map((x) => ({ x, r: x.id === full.id ? mine : rank(x) }));
     const top = Math.max(...ranked.map((p) => p.r));
     if (mine < top) return false;
     const workers: WorkerSeen[] = ranked
       .filter((p) => p.r === top && p.x.report?.machine)
-      .map(({ x }) => ({ host: x.id, at: x.id === d.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
-    return mayClaim(job.kind, d.id, workers, balance, now, ONLINE_MS);
+      .map(({ x }) => ({ host: x.id, at: x.id === full.id ? now : (x.lastSeen ?? 0), machine: x.report!.machine, never: [] }));
+    return mayClaim(job.kind, full.id, workers, balance, now, ONLINE_MS);
   };
 }

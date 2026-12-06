@@ -55,6 +55,15 @@ describe("parseProposal", () => {
     expect(() => parseProposal("no json here")).toThrow();
   });
 
+  it("parses landscape, square, 4:5, vertical, and footage working sizes", () => {
+    expect(parseProposal(`{"seen": "16:9 YouTube essay.", "size": "1920x1080"}`).style.size).toEqual({ w: 1920, h: 1080 });
+    expect(parseProposal(`{"seen": "4K widescreen.", "size": "3840x2160"}`).style.size).toEqual({ w: 3840, h: 2160 });
+    expect(parseProposal(`{"seen": "Square promo.", "size": "1080x1080"}`).style.size).toEqual({ w: 1080, h: 1080 });
+    expect(parseProposal(`{"seen": "4:5 feed post.", "size": "1080x1350"}`).style.size).toEqual({ w: 1080, h: 1350 });
+    expect(parseProposal(`{"seen": "Match source.", "size": "footage"}`).style.size).toBeNull();
+    expect(parseProposal(`{"seen": "Unknown.", "size": "640x480"}`).style.size).toBeUndefined();
+  });
+
   it("lists a style of a workspace there only, and one with none everywhere", () => {
     expect([{ projectId: "a" }, { projectId: "b" }, {}].filter(listedIn("a"))).toEqual([{ projectId: "a" }, {}]);
     expect([{ projectId: "a" }, {}].filter(listedIn(undefined))).toHaveLength(2);

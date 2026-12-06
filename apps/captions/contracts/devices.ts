@@ -255,7 +255,15 @@ export function parseTranscribeResult(v: unknown): TranscribeResult | string {
   return { words, language };
 }
 
-/** What a cards-draw step asks a Mac to draw: shared or per-card script, and each card's length, transparency, and content. */
+/** Per-frame normalized audio envelope (0..1) extracted from active A1/A2 audio over a card's window. */
+export interface CardAudioSignal {
+  rms: number[];
+  bass: number[];
+  beats: number[];
+  fps: number;
+}
+
+/** What a cards-draw step asks a Mac (or server fallback) to draw: shared or per-card script, and each card's length, transparency, and content. */
 export interface CardsDraw {
   /** the picture's size in pixels (even numbers) and its frames a second */
   width: number;
@@ -266,7 +274,7 @@ export interface CardsDraw {
   cards: {
     id: string;
     seconds: number;
-    /** true: transparent WebKit stage encoded as WebM VP9+alpha (.webm); absent/false: opaque black H.264 (.mp4) */
+    /** true: transparent WebKit/Chromium stage encoded as WebM VP9+alpha (.webm); absent/false: opaque black H.264 (.mp4) */
     transparent?: boolean;
     /** optional per-card script overriding top-level `script` */
     script?: string;
@@ -279,6 +287,7 @@ export interface CardsDraw {
       height?: number;
       fps?: number;
       words?: { w: string; at: number; end: number }[];
+      audio?: CardAudioSignal;
       mode?: "cutaway" | "overlay";
       note?: string;
     };

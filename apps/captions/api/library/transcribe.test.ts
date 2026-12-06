@@ -144,4 +144,53 @@ describe("library transcripts with words", () => {
     await hearSound("ver_fi", "local", wav);
     expect(urls[0]).toMatch(/language=fi/);
   });
+
+  it("openaiTranscribe chunks audio larger than the byte threshold and stitches timestamps with offsets", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { openaiTranscribe } = await import("./transcribe");
+    const m4a = path.join(dir, "long.m4a");
+    execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-c:a", "aac", "-b:a", "32k", m4a]);
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return Response.json({
+        duration: 2,
+        language: "et",
+        segments: [{ start: 0.1, end: 1.5, text: `part ${calls}` }],
+        words: [{ word: `w${calls}`, start: 0.2, end: 0.6 }],
+      });
+    });
+    // Force chunking with a small maxBytes threshold (file is ~25 KB)
+    const res = await openaiTranscribe(m4a, "sk-test", ["et"], "local", 12_000);
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(res.language).toBe("et");
+    expect(res.segments[0]).toEqual({ start: 0.1, end: 1.5, text: "part 1" });
+    expect(res.segments[1]).toEqual({ start: 2.1, end: 3.5, text: "part 2" });
+    expect(res.words[1]).toEqual({ w: "w2", s: 2.2, e: 2.6 });
+  });
+
+  it("cutSound mixes multiple decodable audio tracks so speech on track 2 is preserved", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { readFileSync } = await import("node:fs");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { cutSound, soundArgs } = await import("./transcribe");
+    const dual = path.join(dir, "dual-track.mp4");
+    const mixed = path.join(dir, "dual-mixed.wav");
+    // Track 0: silent mic; Track 1: 440 Hz tone (e.g. guest/system audio)
+    execFileSync(ffmpegCommand(), [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=1",
+      "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+      "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", dual,
+    ]);
+    await cutSound(mixed, dual, soundArgs(true));
+    const buf = readFileSync(mixed);
+    // Find peak PCM sample after the 44-byte WAV header: must be loud (from track 2), not silent!
+    let peak = 0;
+    for (let i = 44; i + 1 < buf.length; i += 2) peak = Math.max(peak, Math.abs(buf.readInt16LE(i)));
+    expect(peak).toBeGreaterThan(5000);
+  });
 });

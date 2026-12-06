@@ -52,12 +52,17 @@ describe("probe", () => {
     expect(browserPlayable(p)).toBe(true);
     // the same file in AV1 gets a proxy: it plays only where a chip decodes it
     expect(needsProxy({ ...p, vcodec: "av1" })).toBe(true);
-    // WebM holds Opus or Vorbis alone: VP9 with AAC is a Matroska file (a downloaded .mkv), which Safari and the apps don't play
-    expect(browserPlayable({ ...p, format: "matroska,webm", vcodec: "vp9", acodec: "opus" })).toBe(true);
+    // WebM/VP9/Opus is NOT universally browser-playable (fails on Safari/iOS/macOS AVFoundation) -> always needs a proxy
+    expect(browserPlayable({ ...p, format: "matroska,webm", vcodec: "vp9", acodec: "opus" })).toBe(false);
     expect(browserPlayable({ ...p, format: "matroska", vcodec: "vp9", acodec: "opus" })).toBe(false);
     expect(browserPlayable({ ...p, format: "matroska", vcodec: "vp9", acodec: "" })).toBe(false);
-    expect(browserPlayable({ ...p, format: "webm", vcodec: "vp9", acodec: "opus" })).toBe(true);
+    expect(browserPlayable({ ...p, format: "webm", vcodec: "vp9", acodec: "opus" })).toBe(false);
+    expect(needsProxy({ ...p, format: "webm", vcodec: "vp9", acodec: "opus" })).toBe(true);
+    expect(needsProxy({ ...p, format: "webm", vcodec: "", acodec: "opus" })).toBe(true);
     expect(needsProxy({ ...p, format: "matroska,webm", vcodec: "vp9" })).toBe(true);
+    // HDR H.264/MP4 also needs a tonemapped SDR proxy
+    expect(browserPlayable({ ...p, colorTransfer: "arib-std-b67" })).toBe(false);
+    expect(needsProxy({ ...p, colorTransfer: "smpte2084" })).toBe(true);
   });
 
   it("distinguishes real .mkv from .webm via EBML DocType even when both hold VP9/VP8", async () => {
@@ -73,8 +78,8 @@ describe("probe", () => {
     expect(browserPlayable(pm)).toBe(false);
     expect(needsProxy(pm)).toBe(true);
     expect(pw.format).toBe("webm");
-    expect(browserPlayable(pw)).toBe(true);
-    expect(needsProxy(pw)).toBe(false);
+    expect(browserPlayable(pw)).toBe(false);
+    expect(needsProxy(pw)).toBe(true);
   });
 
   it("a recording that was never finished gets its length from its frames", async () => {
@@ -340,5 +345,117 @@ describe("sprite", () => {
 
   it("refuses a clip with no length", async () => {
     await expect(makeSprite(h264, path.join(dir, "none.jpg"), 0)).rejects.toThrow(/length/);
+  });
+});
+
+describe("WS-03 media, multi-track, HDR & song classification", () => {
+  it("preserves < 1 fps timelapse frame rates and records audioStreams and HDR color metadata", () => {
+    const tl = parseProbe({
+      format: { format_name: "mov,mp4", duration: "120" },
+      streams: [{ codec_type: "video", codec_name: "h264", avg_frame_rate: "1/5", width: 1920, height: 1080 }],
+    });
+    expect(tl.fps).toBe(0.2);
+
+    const multi = parseProbe({
+      format: { format_name: "mov,mp4", duration: "60" },
+      streams: [
+        { codec_type: "video", codec_name: "hevc", pix_fmt: "yuv420p10le", color_transfer: "arib-std-b67", color_primaries: "bt2020", color_space: "bt2020nc" },
+        { codec_type: "audio", codec_name: "aac" },
+        { codec_type: "audio", codec_name: "aac" },
+      ],
+    });
+    expect(multi.audioStreams).toBe(2);
+    expect(multi).toMatchObject({ colorTransfer: "arib-std-b67", colorPrimaries: "bt2020", colorSpace: "bt2020nc" });
+  });
+
+  it("does not misclassify videos or long podcast audio (>8 min) as songs", () => {
+    const video = parseProbe({
+      format: { format_name: "mov,mp4", duration: "300", tags: { artist: "Host" } },
+      streams: [
+        { codec_type: "video", codec_name: "h264" },
+        { codec_type: "audio", codec_name: "aac" },
+      ],
+    });
+    expect(video.song).toBeUndefined();
+    expect(looksLikeSong("Interview Ep 12 ft. Alice", video)).toBe(false);
+    expect(looksLikeSong("Product Demo (Official Video)", video)).toBe(false);
+
+    const longPodcast = parseProbe({
+      format: { format_name: "mp3", duration: "1800", tags: { artist: "Creator Podcast", album: "Season 2" } },
+      streams: [{ codec_type: "audio", codec_name: "mp3" }],
+    });
+    expect(longPodcast.song).toBeUndefined();
+    expect(looksLikeSong("Episode 42", longPodcast)).toBe(false);
+
+    const shortPodcast = parseProbe({
+      format: { format_name: "mp3", duration: "240", tags: { artist: "Host", genre: "Podcast" } },
+      streams: [{ codec_type: "audio", codec_name: "mp3" }],
+    });
+    expect(shortPodcast.song).toBeUndefined();
+  });
+
+  it("reads EBML DocType located beyond the first 128 bytes", async () => {
+    const { ebmlDocType } = await import("./probe");
+    // Construct an EBML header with a 200-byte Void element (0xEC) before DocType (0x4282 = "webm")
+    const voidData = Buffer.alloc(200, 0x00);
+    // Void element: ID 0xEC, 2-byte VINT size (0x4000 | 200)
+    const voidEl = Buffer.concat([Buffer.from([0xec, 0x40 | (200 >> 8), 200 & 0xff]), voidData]);
+    // DocType element: ID 0x42 0x82, 1-byte VINT size (0x84 = 4), "webm"
+    const docEl = Buffer.concat([Buffer.from([0x42, 0x82, 0x84]), Buffer.from("webm", "ascii")]);
+    const body = Buffer.concat([voidEl, docEl]);
+    const ebml = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x40 | (body.length >> 8), body.length & 0xff]), body]);
+    const file = path.join(dir, "padded-header.webm");
+    writeFileSync(file, ebml);
+    expect(await ebmlDocType(file)).toBe("webm");
+  });
+
+  it("mixes multi-track audio in makeWave so track 2 sound produces non-zero peaks", async () => {
+    const dual = path.join(dir, "dual-wave.mp4");
+    const out = path.join(dir, "dual-wave.json");
+    ff([
+      "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=1",
+      "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+      "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", dual,
+    ]);
+    expect((await probe(dual)).audioStreams).toBe(2);
+    await makeWave(dual, out, true);
+    const w = JSON.parse(readFileSync(out, "utf8")) as { peaks: number[] };
+    expect(Math.max(...w.peaks)).toBeGreaterThan(0.1);
+  });
+
+  it("tonemaps HDR (HLG) clips in makeProxy and makeThumb, and thumbnails 16-bit PNG stills cleanly", async () => {
+    const hdrClip = path.join(dir, "hlg.mp4");
+    ff([
+      "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=1",
+      "-vf", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+      "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+      hdrClip,
+    ]);
+    const hp = await probe(hdrClip);
+    expect(hp.colorTransfer).toBe("arib-std-b67");
+    expect(browserPlayable(hp)).toBe(false);
+    expect(needsProxy(hp)).toBe(true);
+
+    const hdrProxy = path.join(dir, "hlg-proxy.mp4");
+    expect(await makeProxy(hdrClip, hdrProxy, false, "standard", 1, true)).toBe(true);
+    const pp = await probe(hdrProxy);
+    expect(pp.pixFmt).toBe("yuv420p");
+    expect(pp.colorTransfer).toBe("bt709");
+
+    const hdrThumb = path.join(dir, "hlg-thumb.jpg");
+    await makeThumb(hdrClip, hdrThumb, 1);
+    expect(existsSync(hdrThumb)).toBe(true);
+    expect((await probe(hdrThumb)).width).toBe(480);
+
+    // 16-bit RGB PNG still -> 8-bit JPEG thumbnail via -pix_fmt yuvj420p
+    const png16 = path.join(dir, "still16.png");
+    ff(["-f", "lavfi", "-i", "testsrc=size=320x240:duration=0.1", "-frames:v", "1", "-pix_fmt", "rgb48be", png16]);
+    const pngThumb = path.join(dir, "still16-thumb.jpg");
+    await makeThumb(png16, pngThumb, 0);
+    expect(existsSync(pngThumb)).toBe(true);
+    expect((await probe(pngThumb)).width).toBe(480);
   });
 });

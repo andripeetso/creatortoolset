@@ -1,18 +1,19 @@
 import { cleanEdits, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { Draft } from "../../contracts/editor";
 import { editorStyleTools, resolveAnimation } from "./editor-styles";
-import { ToolError, clock, pick, str, type Args, type ToolContext, type ToolModule } from "./types";
+import { ToolError, aliasStr, clock, pick, str, type Args, type ToolContext, type ToolModule } from "./types";
 
 // The AI Editor's page buttons for the assistant: Stop, Retry, a change to what the edit was asked for, the trash.
 // And Review's timeline of a draft with Make the next version: the same view and the same route as the page
 // (api/editor/routes.ts POST drafts/:name/cut), so an edit the page would refuse is refused here in the same words.
 // Listing, reading, making and running an edit are api/mcp.ts's own tools.
 
-/** The edit's API path. */
+/** The edit's API path (accepts `edit`, `edit_id`, or `id`). */
 const pathOf = (edit: unknown): string => {
   if (!edit) throw new ToolError("Give the edit's id: editor_list lists them.");
   return `/api/editor/${encodeURIComponent(String(edit))}`;
 };
+const editPathOf = (a: Args): string => pathOf(aliasStr(a, "edit", "edit_id", "id") ?? a.edit);
 const jobsOf = (e: Args) => (e.jobs as Args[] | undefined) ?? [];
 const going = (j: Args) => j.state === "queued" || j.state === "running";
 const failed = (j: Args) => j.state === "failed" || j.state === "needs_key";
@@ -164,12 +165,7 @@ export const editorTools: ToolModule = {
         "The user's notes on an edit's cut, in their own words (text: what they said, word for word, never summed up). Kept with the edit and read by every later version. It does not make a new version: patch the last one with editor_patch (see editor_view), and use editor_rebuild only to start over.",
       inputSchema: { type: "object", properties: { edit, text: str }, required: ["edit", "text"] },
     },
-    {
-      name: "editor_cut",
-      description:
-        "A draft's timeline as Review shows its newest preview: each clip with its key, place and words, and how to write edits. With edits, cuts them into the draft with no AI (take out, trim, lengthen, split, move B-roll) and makes its next version: all of them as given, or none.",
-      inputSchema: { type: "object", properties: { edit, draft: str, edits: { type: "array", items: { type: "object" } } }, required: ["edit", "draft"] },
-    },
+    // editor_cut is consolidated into unified editor_patch and kept as a transparent dispatch alias in handlers.editor_cut / api/mcp.ts.
     {
       name: "editor_timeline",
       description:
@@ -188,13 +184,13 @@ export const editorTools: ToolModule = {
   ],
   handlers: {
     editor_stop: async (a, ctx) => {
-      const path = pathOf(a.edit);
+      const path = editPathOf(a);
       const stopped = jobsOf(await ctx.json(path)).filter(going).length;
       const e = await ctx.json(`${path}/stop`, "POST");
       return { ...pick(e, ["id", "name"]), stopped, note: stopped ? "editor_retry runs the stopped steps again." : "Nothing was running.", link: linkOf(ctx, e) };
     },
     editor_retry: async (a, ctx) => {
-      const path = pathOf(a.edit);
+      const path = editPathOf(a);
       const jobs = jobsOf(await ctx.json(path));
       // the route leaves a step that did not fail as it is and says nothing: refused here, in words
       const one = a.job == null ? undefined : jobs.find((j) => j.id === Number(a.job));
@@ -207,7 +203,7 @@ export const editorTools: ToolModule = {
       return { ...pick(e, ["id", "name"]), retried: jobsOf(e).filter((j) => ids.includes(j.id)).map((j) => pick(j, ["id", "kind", "variant", "state"])), link: linkOf(ctx, e) };
     },
     editor_update: async (a, ctx) => {
-      const path = pathOf(a.edit);
+      const path = editPathOf(a);
       if (a.steps != null && (a.add_steps != null || a.remove_steps != null)) {
         throw new ToolError("Give either steps (full list) or add_steps/remove_steps, not both.");
       }
@@ -368,14 +364,14 @@ export const editorTools: ToolModule = {
       };
     },
     editor_delete: async (a, ctx) => {
-      const path = pathOf(a.edit);
+      const path = editPathOf(a);
       const e = await ctx.json(path);
       await ctx.sure(`Move the edit "${String(e.name)}" to the trash?${jobsOf(e).some(going) ? " It is still running and will stop." : ""}`);
       await ctx.json(path, "DELETE");
       return { ...pick(e, ["id", "name"]), trashed: true };
     },
     editor_feedback: async (a, ctx) => {
-      const path = pathOf(a.edit);
+      const path = editPathOf(a);
       const text = typeof a.text === "string" ? a.text : "";
       if (!text.trim()) throw new ToolError("Give text: what the user said about the cut, word for word.");
       const e = await ctx.json(`${path}/feedback`, "POST", { text, rebuild: false });
@@ -388,9 +384,9 @@ export const editorTools: ToolModule = {
       };
     },
     editor_cut: async (a, ctx) => {
-      const path = pathOf(a.edit);
+      const path = editPathOf(a);
       const e = await ctx.json(path);
-      const draft = String(a.draft ?? "");
+      const draft = aliasStr(a, "draft", "version", "variant") ?? String(a.draft ?? "");
       const p = (e.previews as Record<string, { assetId: string; n: number }> | undefined)?.[draft];
       if (!p) throw new ToolError(`${draft ? `The draft ${draft}` : "That draft"} has no preview in Review yet: editor_get says where each draft's preview is.`);
       const view = await ctx.json<TimelineView>(`/api/review/assets/${p.assetId}/v/${p.n}/timeline`);
@@ -408,7 +404,15 @@ export const editorTools: ToolModule = {
         };
       }
       const edits = cutEditsOf(a.edits, items);
-      const made = await ctx.json(`${path}/drafts/${encodeURIComponent(draft)}/cut`, "POST", { asset: p.assetId, n: p.n, edits });
+      const sources = Array.isArray(a.sources) ? [...new Set(a.sources.map(String).filter(Boolean))] : [];
+      const render = a.render !== false;
+      const made = await ctx.json(`${path}/drafts/${encodeURIComponent(draft)}/cut`, "POST", {
+        asset: p.assetId,
+        n: p.n,
+        edits,
+        ...(sources.length ? { sources } : {}),
+        ...(!render ? { render: false } : {}),
+      });
       // the cut as it now stands, so the AI can check what its edits made (a clip that went with frames taken out is not in it)
       const tl = (await ctx.json<Draft>(`${path}/drafts/${encodeURIComponent(draft)}`)).timeline;
       const now = Object.entries(tl.tracks).flatMap(([track, t]) => t.items.map((i) => ({ track, at: clock(i.rec / tl.fps), frames: i.len, from: tl.sources[i.src]?.name ?? i.src })));
@@ -418,7 +422,10 @@ export const editorTools: ToolModule = {
         from_version: p.n,
         edits: edits.length,
         now,
-        note: "Its next version is being made from these edits and will be filed in Review. The chat reports when it is ready — end your reply rather than waiting or polling.",
+        ...(!render ? { staged: true } : {}),
+        note: !render
+          ? "Changes staged without rendering; call editor_render when ready."
+          : "Its next version is being made from these edits and will be filed in Review. The chat reports when it is ready — end your reply rather than waiting or polling.",
         link: `${ctx.origin}/review/${p.assetId}`,
       };
     },
@@ -470,7 +477,7 @@ export const editorTools: ToolModule = {
       : (name === "editor_retry" || (name === "editor_feedback" && r.queued === true) || (name === "editor_update" && r.queued === true)) && r.id
       ? { card: { id: `edit:${String(r.id)}:${name === "editor_update" ? "update" : "retry"}`, kind: "edit", title: String(r.name ?? "Edit"), href: `/editor/${encodeURIComponent(String(r.id))}`, status: "running", detail: name === "editor_update" ? "Updating the cut" : "The Editor is working on it" } }
       // a cut made from timeline edits: its card opens the cut in Review, and ends when the new version is filed
-      : name === "editor_cut" && r.id && r.from_version
+      : name === "editor_cut" && r.id && r.from_version && r.staged !== true
         ? { card: { id: `cut:${String(r.id)}:${String(r.draft)}`, kind: "edit", title: String(r.name ?? "Edit"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, ""), status: "running", detail: "Making the next version from the timeline edits" } }
         : null,
 };

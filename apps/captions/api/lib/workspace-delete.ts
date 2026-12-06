@@ -132,8 +132,14 @@ export const STORES: WorkspaceStore[] = [
   {
     name: ["Editor edit", "Editor edits"],
     find: async (a, ws) => {
-      const { allEdits, ownerOf, purgeEdit } = await import("../editor/store");
-      const hit = allEdits().filter((e) => ownerOf(e) === a.username && ws.has(e.projectId));
+      const { allEdits, ownerOf, purgeEdit, readEdit } = await import("../editor/store");
+      // Union SQLite edits_index with on-disk editor directories so unindexed/legacy folders are always counted and purged too.
+      const byId = new Map(allEdits().map((e) => [e.id, e]));
+      for (const n of await readdir(path.join(env.dataDir, "editor")).catch(() => [] as string[])) {
+        const e = readEdit(n);
+        if (e) byId.set(e.id, e);
+      }
+      const hit = [...byId.values()].filter((e) => ownerOf(e) === a.username && ws.has(e.projectId));
       return {
         n: hit.length,
         drop: async () => {

@@ -1,25 +1,44 @@
 import type { Context } from "hono";
 import { even, MEMORY_QUOTE_MIN, tidy } from "../../contracts/memory";
-import { foundIn, pastedInChat, saidInChat } from "../assistant";
+import { foundIn, pastedInChat, saidInChat, workspaceInChat } from "../assistant";
 import { jobTurn, type AuthVars } from "../auth";
 
 /** The answer's header that says a style's text was taken from the person's pasted text (the tool tells the AI, which tells them). */
 export const WORDS_FROM = "x-ct-words-from";
 
-/**
- * A style's own text (an editing style's notes, an animation style's brief) goes into the prompt of every later edit
- * in that style, so no AI writes it. A save that comes from a reply the assistant is writing (it carries that reply's
- * job token) keeps such a text only when it stands, word for word, in something the person gave in that chat:
- *   - what they typed there: the check a remembered fact is held to (saidInChat, foundIn, and its shortest quote, so a
- *     text is never put together a word at a time);
- *   - or a long text they pasted into the box with the message this reply answers (pastedInChat). That is for these
- *     two texts of a style alone: a remembered fact is still checked against typed words only.
- * What is kept is their wording, so the assistant picks the passage and never writes one. Never a reply, a note, a
- * highlight, the page's context, a file, a fetched page or a tool's answer: none of those is in either source. A
- * scheduled run has nobody at it, so it saves none. A save from the person's own page, or from their own AI with an
- * access key, is theirs and is not checked. True when the save is refused; `from` is told which source each kept text
- * came from.
- */
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "your", "their", "have", "will",
+  "are", "was", "were", "not", "but", "all", "any", "can", "you", "our", "out", "use", "one",
+  "more", "when", "what", "make", "keep", "like", "just", "only", "also", "very", "than", "then",
+  "them", "they", "each", "some", "over", "such", "does", "should", "would", "could", "about",
+]);
+
+function contentTokens(text: string): string[] {
+  return [...new Set(
+    even(text)
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !STOPWORDS.has(w)),
+  )];
+}
+
+/** Explicit user request asking the assistant to synthesize, distill, summarize, or combine chat/workspace context. */
+const SYNTHESIS_ASK = /\b(synthesi[sz]e|distill|summari[sz]e|condense|clean up|combine|merge|turn (?:this|these|our|my|it) into|from (?:my|our|the) (?:workspace|docs?|context|brand|chat|discussion))\b/i;
+
+function overlapCount(tokens: readonly string[], corpus: ReadonlySet<string>): number {
+  let hits = 0;
+  for (const t of tokens) if (corpus.has(t)) hits++;
+  return hits;
+}
+
+function isGroundedIn(sent: string, sources: readonly string[], minRatio: number, minHits: number): boolean {
+  const sentTokens = contentTokens(sent);
+  if (sentTokens.length < minHits) return false;
+  const corpus = new Set(sources.flatMap((s) => contentTokens(s)));
+  if (!corpus.size) return false;
+  const hits = overlapCount(sentTokens, corpus);
+  return hits >= minHits && hits / sentTokens.length >= minRatio;
+}
+
 /**
  * Whether the person typed `text` in the chat a reply is being written in: a phrase held to what a style's own text is
  * held to above (saidInChat, foundIn, at least the shortest quote), or the whole of a shorter message of theirs ("ok").
@@ -31,22 +50,77 @@ export function typedIn(username: string, turn: string, text: string): boolean {
   return (saidInChat(username, turn) ?? []).some((m) => (t.length >= MEMORY_QUOTE_MIN ? !!foundIn(t, m.text) : even(m.text) === even(t)));
 }
 
+/**
+ * Guard on assistant-submitted style notes / animation briefs (job token `ctj_…`):
+ * - Always allows direct user/API-key saves (not `ctj_…`).
+ * - Always refuses unattended / scheduled runs (`saidInChat === null`) and single-word fragments (`< MEMORY_QUOTE_MIN`).
+ * - Exact match in user's typed messages (`said`) or current turn's pastes (`pasted`): preserves user wording (and sets `WORDS_FROM: "pasted"` when from paste).
+ * - Clean synthesis/distillation: allows combining multiple verbatim user/pasted lines from this chat, distilling saved workspace context docs, or synthesizing chat/paste/workspace context when the user explicitly asks to synthesize/distill/summarize/combine it (grounded lexically in those sources).
+ * - Still refuses ungrounded AI inventions, tool answers, earlier AI replies, page highlights, choice-button presses, or words from other chats.
+ * Returns `true` when refused, `false` when allowed.
+ */
 export function notTyped(c: Context<{ Variables: AuthVars }>, b: Record<string, unknown>, keys: string[]): boolean {
   const auth = c.req.header("authorization");
   if (!/^Bearer ctj_/.test(auth ?? "")) return false;
   const user = c.get("user").username;
   const turn = jobTurn(auth) ?? "";
-  const said = (saidInChat(user, turn) ?? []).map((m) => m.text);
+  const rawSaid = saidInChat(user, turn);
+  const said = (rawSaid ?? []).map((m) => m.text);
   const pasted = pastedInChat(user, turn) ?? [];
+  const workspace = workspaceInChat(user, turn);
+  const askedSynthesis = said.some((s) => SYNTHESIS_ASK.test(s));
   for (const k of keys) {
     const sent = b[k];
     if (typeof sent !== "string" || !sent.trim()) continue;
+    if (rawSaid === null) return true;
     const long = tidy(sent).length >= MEMORY_QUOTE_MIN;
-    const typed = long ? said.map((t) => foundIn(sent, t)).find((t) => !!t) : null;
-    const fromPaste = long && !typed ? pasted.map((t) => foundIn(sent, t)).find((t) => !!t) : null;
-    if (!typed && !fromPaste) return true;
-    b[k] = typed ?? fromPaste;
-    if (fromPaste) c.header(WORDS_FROM, "pasted");
+    if (!long) return true;
+    const typed = said.map((t) => foundIn(sent, t)).find((t) => !!t);
+    if (typed) {
+      b[k] = typed;
+      continue;
+    }
+    const fromPaste = pasted.map((t) => foundIn(sent, t)).find((t) => !!t);
+    if (fromPaste) {
+      b[k] = fromPaste;
+      c.header(WORDS_FROM, "pasted");
+      continue;
+    }
+    // Multi-line synthesis where each line is a verbatim user-typed or pasted phrase from this chat
+    const lines = sent.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length >= 2) {
+      let usedPaste = false;
+      const matched: string[] = [];
+      let allMatched = true;
+      for (const line of lines) {
+        if (tidy(line).length < MEMORY_QUOTE_MIN) { allMatched = false; break; }
+        const mTyped = said.map((t) => foundIn(line, t)).find((t) => !!t);
+        if (mTyped) { matched.push(mTyped); continue; }
+        const mPaste = pasted.map((t) => foundIn(line, t)).find((t) => !!t);
+        if (mPaste) { matched.push(mPaste); usedPaste = true; continue; }
+        allMatched = false;
+        break;
+      }
+      if (allMatched && matched.length === lines.length) {
+        b[k] = matched.join("\n");
+        if (usedPaste) c.header(WORDS_FROM, "pasted");
+        continue;
+      }
+    }
+    // Workspace context quote or clean distillation grounded in saved workspace docs
+    if (workspace) {
+      if (foundIn(sent, workspace)) continue;
+      const wsCorpus = new Set(contentTokens(workspace));
+      const sentTokens = contentTokens(sent);
+      if (overlapCount(sentTokens, wsCorpus) >= 2 && isGroundedIn(sent, [workspace, ...said, ...pasted], 0.55, 3)) {
+        continue;
+      }
+    }
+    // Explicit user request to synthesize/distill/summarize/combine chat, paste, or workspace context
+    if (askedSynthesis && isGroundedIn(sent, [...said, ...pasted, ...(workspace ? [workspace] : [])], 0.5, 3)) {
+      continue;
+    }
+    return true;
   }
   return false;
 }

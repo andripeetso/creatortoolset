@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { Timeline } from "../../contracts/editor";
+import type { EditPolicy } from "../../contracts/editor-policy";
 import { env } from "../lib/env";
 import { LOOKAWAY_KIND } from "../../contracts/devices";
 import { libraryDb } from "../library/db";
@@ -10,13 +11,10 @@ import { readDraft } from "./store";
 
 /**
  * Where the speaker's eyes leave the lens (reading notes, looking off): the stretches B-roll must cover, edge to edge
- * (broll.ts coverAways). A computer measures each camera take a few times a second (the Mac app with the Mac's own face
- * finder, the `lookaway` device step): the head's turn and tilt and where the eyes sit across the eye, or no face. Each
- * take is read against its own straight-ahead pose (the median of its samples, as the camera moves between takes), and
- * a sample is away when the head turned 12° or more, tilted 8° or more, or the eyes moved 0.15 eye widths across; a
- * run of four or more away samples (one second at four a second) is a look-away. The retired engine's thresholds,
- * calibrated on a real shoot by eye. A take where no face is found anywhere has no look-aways: nothing tells where its
- * lens is. Measured once per library version and kept.
+ * (broll.ts coverAways). Only applies to talking-head takes where a face is actually present in at least
+ * `MIN_FACE_PRESENCE` (60%) of samples and the active `EditPolicy` enables `lookawayCover`. Non-talking-head clips
+ * (POV, walking vlogs, screen demos, B-roll, off-axis interviews) return no look-aways so missing-face frames are
+ * never misclassified as looking away.
  */
 
 /** A sample: head turn and tilt in degrees, and the eyes' place across the eye (0 one corner, 1 the other); null = no face. */
@@ -32,6 +30,8 @@ export interface Gaze {
 export const YAW = 12;
 export const PITCH = 8;
 export const IRIS = 0.15;
+/** Minimum share of samples containing a detected face before a take is treated as talking-head for look-away detection. */
+export const MIN_FACE_PRESENCE = 0.6;
 /** Absolute head-pose bounds for trusting a take's own median as straight-ahead (Vision 0° = camera axis, 0.5 = centered iris). */
 const STRAIGHT: [number, number, number] = [0, 0, 0.5];
 const ABS_YAW = 25;
@@ -46,6 +46,14 @@ const median = (xs: number[]) => {
   return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
 };
 
+/** Share of samples with a detected face (0..1); 0 for empty sample lists. */
+export function facePresenceRatio(samples: GazeSample[]): number {
+  if (!samples.length) return 0;
+  let seen = 0;
+  for (const s of samples) if (s) seen++;
+  return seen / samples.length;
+}
+
 /** The take's straight-ahead pose: the median turn, tilt and eye place over its samples with a face, or null for none. */
 export function baseline(samples: GazeSample[]): [number, number, number] | null {
   const rows = samples.filter((s): s is [number, number, number] => !!s);
@@ -57,18 +65,28 @@ const isStraight = (b: [number, number, number]): boolean =>
 
 /**
  * Whether a sample looks away from the pose. Tilt counts either way: which way a face finder signs it varies.
+ * Missing-face samples (`null`) are only treated as looking away when `opts.treatMissingAsAway !== false` (i.e., on a
+ * verified talking-head take).
  * shortcut: the retired engine counted only a head going down (reading); count one direction once the Mac's sign is checked on a real shoot.
  */
-export const away = (s: GazeSample, base: [number, number, number]): boolean =>
-  !s || Math.abs(s[0] - base[0]) >= YAW || Math.abs(s[1] - base[1]) >= PITCH || Math.abs(s[2] - base[2]) >= IRIS;
+export const away = (s: GazeSample, base: [number, number, number], opts?: { treatMissingAsAway?: boolean }): boolean => {
+  if (!s) return opts?.treatMissingAsAway !== false;
+  return Math.abs(s[0] - base[0]) >= YAW || Math.abs(s[1] - base[1]) >= PITCH || Math.abs(s[2] - base[2]) >= IRIS;
+};
 
 /**
  * The take's look-aways, [a, b) in its own frames: runs of MIN_SAMPLES away samples or more, each ending just past its last.
- * When a take's own median is already clearly turned or pitched away from the lens (e.g. reading off a phone for most or
- * all of the take), compare against Vision's straight-ahead [0, 0, 0.5] so the look-away is covered rather than treated
- * as straight ahead.
+ * Returns `[]` immediately when:
+ * - `policy?.lookawayCover === false` (interviews, POV vlogs, podcasts, screen demos, etc.),
+ * - `g.samples` is empty, or
+ * - fewer than `MIN_FACE_PRESENCE` (60%) of samples contain a detected face (non-talking-head shot).
+ * When a talking-head take's own median is clearly turned or pitched away from the lens (e.g. reading off a phone for
+ * most or all of the take), compares against Vision's straight-ahead `[0, 0, 0.5]`.
  */
-export function stretches(g: Gaze): [number, number][] {
+export function stretches(g: Gaze, policy?: Pick<EditPolicy, "lookawayCover">): [number, number][] {
+  if (policy?.lookawayCover === false) return [];
+  if (!g.samples.length) return [];
+  if (facePresenceRatio(g.samples) < MIN_FACE_PRESENCE) return [];
   const own = baseline(g.samples);
   if (!own) return [];
   const base = isStraight(own) ? own : STRAIGHT;
@@ -91,7 +109,8 @@ export function subtract(spans: [number, number][], holes: [number, number][]): 
 }
 
 /** Where the cut's speaker track (V1) shows a look-away, [a, b) in timeline frames, from each take's stretches. */
-export function onScreen(tl: Timeline, aways: Record<string, [number, number][]>): [number, number][] {
+export function onScreen(tl: Timeline, aways: Record<string, [number, number][]>, policy?: Pick<EditPolicy, "lookawayCover">): [number, number][] {
+  if (policy?.lookawayCover === false) return [];
   const out: [number, number][] = [];
   for (const i of tl.tracks.V1.items) {
     const sfps = tl.sources[i.src]?.fps || tl.fps;
@@ -131,7 +150,8 @@ export function parseGaze(b: unknown): Gaze | null {
 export const saveGaze = (versionId: string, g: Gaze) => writeJsonAtomic(gazeFile(versionId), g);
 
 /** The camera takes a version's cut shows on its speaker track that were never measured: what its `lookaway` step reads. */
-export function gazeWanted(tl: Timeline): string[] {
+export function gazeWanted(tl: Timeline, policy?: Pick<EditPolicy, "lookawayCover">): string[] {
+  if (policy?.lookawayCover === false) return [];
   return [...new Set(tl.tracks.V1.items.map((i) => i.src))].filter((id) => !!tl.sources[id]?.w && !tl.sources[id]?.file && !readGaze(id));
 }
 

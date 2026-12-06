@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { constants, copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, utimes } from "node:fs/promises";
+import { watch as fsWatch, type FSWatcher } from "node:fs";
+import { constants, copyFile, link, mkdir, readdir, readFile, realpath, rm, stat, symlink, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AuthVars } from "../auth";
@@ -13,6 +14,8 @@ import { addRole, ensureLibrary, givenLibrary, librariesHere, libraryChanged, li
 import { blobs, blursFaces, libraryDb, type ProxyAnswer } from "./db";
 import { enqueueJob, folderWalks, takingClips, watchedFolders } from "./jobs";
 import { fileDuplicate, kindOf, recordVersion } from "./routes";
+import { moveFile } from "./storage/local";
+import { wakeWorker } from "./wake";
 import { copyFilesOn, keptOut, knownCopy, leftOutFor, librariesOf, mediaFoldersOf, mediaForLibrary, settleLeft, settleSilent, useOf } from "./report";
 import { sendLater, sendsFromComputer } from "./derived";
 import { indexOnMac } from "./on-mac";
@@ -38,12 +41,13 @@ const IN_PLACE_ONLY = "A watched folder is read where it is. To copy footage int
  * (watchAllowed). A folder is a Source media row of the account's computer (its storage file, the one folder list);
  * files come in as that owner's. Finals watches stay in `settings.watch`.
  *
- * Every 30 s (fs.watch misses changes on external drives) each folder is walked, and at once when a folder is added
- * (scanSoon). A file is imported once its size and mtime have stayed the same across scans: for 60 s when it was
- * written in the last minute (a camera card still copying), for 5 s when it is older (footage already in a folder the
- * person just chose; mtime alone lies, a copy keeps the original's, so the size is still watched). Each file shows on
- * the open pages as it is taken, not when the whole pass ends, and the status says how many are still to come. While
- * a pass takes files the library's slower steps wait (worker.ts), so every clip is in, with its picture, before them.
+ * Every 30 s (plus debounced fs.watch events where supported, with periodic scan fallback for external drives) each folder
+ * is walked, and at once when a folder is added (scanSoon). A file is imported once its size and mtime have stayed the
+ * same across scans: for 60 s when it was written in the last minute (a camera card still copying), for 5 s when it is
+ * older (footage already in a folder the person just chose; mtime alone lies, a copy keeps the original's, so the size is
+ * still watched). Each file shows on the open pages as it is taken, not when the whole pass ends, and the status says
+ * how many are still to come. While a pass takes files the library's slower steps wait (worker.ts), so every clip is in,
+ * with its picture, before them.
  * `watch_seen` remembers each path's size and mtime, so an unchanged file is never imported twice, even after it is trashed.
  * `reference` leaves the file where it is (the blob key is a link to it, `source_path` names it); with `copyTo` each file
  * is first copied into that folder on this disk (subfolders kept, never over another file) and the copy is read in place
@@ -59,8 +63,77 @@ export const SETTLE_MS = 60_000;
 export const QUICK_SETTLE_MS = 5_000;
 const MAX_FOLDERS = 20;
 const GiB = 1024 ** 3;
+export const HASH_CONCURRENCY = 3;
+const MAX_HASH_CACHE = 5_000;
+const WATCH_DEBOUNCE_MS = 500;
 const db = () => libraryDb();
 const stagingDir = () => path.join(env.dataDir, "library", "staging");
+
+interface HashCacheEntry {
+  size: number;
+  mtime: number;
+  sha256: string;
+  quick: string | null;
+}
+
+const watchHashCache = new Map<string, HashCacheEntry>();
+let hashCacheHits = 0;
+let hashCacheMisses = 0;
+
+/**
+ * Computes (or returns cached) SHA-256 and quick fingerprint for a local file, keyed by `(path, size, mtime)`.
+ * Bounded LRU cache prevents redundant full-file hashing across repeated scans and folder imports.
+ */
+export async function hashFileCached(
+  file: string,
+  meta?: { size: number; mtime: number },
+): Promise<{ sha256: string; quick: string | null; cached: boolean }> {
+  let info = meta;
+  if (!info) {
+    const s = await stat(file);
+    info = { size: s.size, mtime: Math.floor(s.mtimeMs) };
+  }
+  const hit = watchHashCache.get(file);
+  if (hit && hit.size === info.size && hit.mtime === info.mtime) {
+    watchHashCache.delete(file);
+    watchHashCache.set(file, hit);
+    hashCacheHits++;
+    return { sha256: hit.sha256, quick: hit.quick, cached: true };
+  }
+  hashCacheMisses++;
+  const [sha256, quick] = await Promise.all([sha256File(file), quickPrint(file)]);
+  if (watchHashCache.size >= MAX_HASH_CACHE) {
+    const oldest = watchHashCache.keys().next().value;
+    if (oldest !== undefined) watchHashCache.delete(oldest);
+  }
+  const entry: HashCacheEntry = { size: info.size, mtime: info.mtime, sha256, quick: quick ?? null };
+  watchHashCache.set(file, entry);
+  return { sha256: entry.sha256, quick: entry.quick, cached: false };
+}
+
+/** Clears the watch hash cache and resets stats (tests). */
+export function clearWatchHashCache(): void {
+  watchHashCache.clear();
+  hashCacheHits = 0;
+  hashCacheMisses = 0;
+}
+
+/** Diagnostic stats for the watch `(size, mtime)` hash cache. */
+export function watchHashCacheStats(): { size: number; maxSize: number; hits: number; misses: number } {
+  return { size: watchHashCache.size, maxSize: MAX_HASH_CACHE, hits: hashCacheHits, misses: hashCacheMisses };
+}
+
+async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (!items.length) return;
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      await fn(items[idx]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, () => worker()));
+}
 
 /**
  * Whether this server may watch folders: LIBRARY_WATCH_FOLDERS=1 or 0, else only on one person's own machine, never
@@ -565,8 +638,13 @@ watchApp.post("/import-folder", async (c) => {
     for (const m of recent) if ((await stat(m.file).catch(() => null))?.size !== m.size) copying.add(m.file);
   }
   const imported: { file: string; versionId?: string; error?: string }[] = [];
+  const eligible = media.filter((x) => !copying.has(x.file));
   const work = (async () => {
-    for (const m of media.filter((x) => !copying.has(x.file))) {
+    // Pre-hash up to HASH_CONCURRENCY files in parallel so serial DB writes hit the (size, mtime) hash cache immediately
+    await runBounded(eligible, HASH_CONCURRENCY, async (m) => {
+      await hashFileCached(m.file, { size: m.size, mtime: m.mtime }).catch(() => {});
+    });
+    for (const m of eligible) {
       try {
         const { versionId, fresh: isNew } = await takeFile(libraryId, f, m.file, m.size, m.mtime);
         const live = versionId
@@ -817,15 +895,18 @@ async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; 
   const staged = path.join(stagingDir(), `watch-${randomUUID()}`);
   try {
     let sha256: string;
+    let quick: string | null;
     if (f.mode === "copy") {
       if ((await freeBytes(stagingDir())) - size < diskReserve()) throw new Error("Not enough free disk space to copy it");
       await copyFile(file, staged);
-      sha256 = await sha256File(staged);
+      const [h, q] = await Promise.all([sha256File(staged), quickPrint(staged)]);
+      sha256 = h;
+      quick = q ?? null;
     } else {
-      sha256 = await sha256File(file);
+      const hashed = await hashFileCached(file);
+      sha256 = hashed.sha256;
+      quick = hashed.quick;
     }
-    // a clip a Mac indexed has no whole-file hash ("mac:<quick>"): the same file is also matched by size and quick fingerprint
-    const quick = (await quickPrint(f.mode === "copy" ? staged : file)) ?? null; // null never equals a stored empty quick
     const dup = db()
       .prepare(
         `SELECT v.id, v.asset_id, v.state, v.source_key, v.source_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id
@@ -876,6 +957,7 @@ async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; 
       await blobs.delete(sourceKey);
       throw e;
     }
+    wakeWorker();
     return versionId;
   } finally {
     await rm(staged, { force: true });
@@ -911,9 +993,9 @@ export async function copyInto(root: string, copyTo: string, file: string, size:
         return nth(n);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "EEXIST") continue;
-        // ponytail: a drive with no hard links (exFAT): a rename after a look, which a file landing in between would lose to
+        // ponytail: a drive with no hard links (exFAT): a move after a look, EXDEV-safe across filesystems
         if (await stat(nth(n)).catch(() => null)) continue;
-        await rename(tmp, nth(n));
+        await moveFile(tmp, nth(n));
         return nth(n);
       }
     }
@@ -1089,18 +1171,28 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
     count(waiting.size);
     // the count first (a folder just chosen says at once how many clips it holds), then the files one by one
     if (!before || before.files !== files.length || before.adding !== adding) tell(libraryId);
+    const settled: { file: string; key: string; size: number; mtime: number }[] = [];
     for (const file of waiting) {
       const key = `${libraryId}\0${file}`;
       const p = pending.get(key);
       if (!p || now - p.since < settleFor(p)) continue;
       pending.delete(key);
+      settled.push({ file, key, size: p.size, mtime: p.mtime });
+    }
+    if (settled.length && f.mode === "reference" && !f.copyTo) {
+      // Pre-hash up to HASH_CONCURRENCY settled files concurrently so ingest reads from the (size, mtime) hash cache
+      await runBounded(settled, HASH_CONCURRENCY, async (item) => {
+        await hashFileCached(item.file, { size: item.size, mtime: item.mtime }).catch(() => {});
+      });
+    }
+    for (const item of settled) {
       takingClips.add(libraryId);
       try {
         // through the same queue as the AI's imports, which may have taken this file meanwhile
-        if ((await takeFile(libraryId, f, file, p.size, p.mtime)).fresh) took++;
+        if ((await takeFile(libraryId, f, item.file, item.size, item.mtime)).fresh) took++;
       } catch (e) {
-        stuck.add(key);
-        console.error("[library] watch:", file, e instanceof Error ? e.message : e); // tried again once it settles again
+        stuck.add(item.key);
+        console.error("[library] watch:", item.file, e instanceof Error ? e.message : e); // tried again once it settles again
       }
       count(adding - 1);
       tell(libraryId);
@@ -1153,6 +1245,7 @@ async function refreshMissing(): Promise<void> {
   const refs = db()
     .prepare("SELECT v.id, v.state, v.source_path, v.created_by, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.source_path IS NOT NULL AND a.trashed_at IS NULL")
     .all() as { id: string; state: string; source_path: string; created_by: string; library_id: string }[];
+  let woken = false;
   for (const v of refs) {
     const st = await stat(v.source_path).catch(() => null);
     const there = !!st;
@@ -1163,8 +1256,16 @@ async function refreshMissing(): Promise<void> {
     }
     if (there && v.state === "missing") {
       const jobs = db().prepare("SELECT kind, state, actor FROM jobs WHERE version_id = ?").all(v.id) as { kind: string; state: string; actor: string | null }[];
-      for (const j of jobs) if (j.state === "failed") enqueueJob(db(), v.library_id, v.id, j.kind, j.actor);
-      if (!jobs.length) enqueueJob(db(), v.library_id, v.id, "probe", v.created_by);
+      for (const j of jobs) {
+        if (j.state === "failed") {
+          enqueueJob(db(), v.library_id, v.id, j.kind, j.actor);
+          woken = true;
+        }
+      }
+      if (!jobs.length) {
+        enqueueJob(db(), v.library_id, v.id, "probe", v.created_by);
+        woken = true;
+      }
       // done and needs_key jobs don't hold a version back; the worker sets `ready` when the rest are through. Read after the
       // queueing: a failed job whose output is there now reads done (jobs.ts HAVE), and holds nothing back
       const open = !jobs.length || !!db().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND state IN ('queued', 'running')").get(v.id);
@@ -1172,6 +1273,7 @@ async function refreshMissing(): Promise<void> {
       libraryChanged(v.library_id);
     }
   }
+  if (woken) wakeWorker();
 }
 
 /** One scan of every library's watch folders, then the missing check. Returns how many files came in. */
@@ -1189,6 +1291,77 @@ export async function scanWatchFolders(now = Date.now()): Promise<number> {
   // a clip hidden on a computer that stopped reporting goes to the trash (report.ts settleSilent)
   for (const l of await settleSilent(now)) libraryChanged(l);
   return took;
+}
+
+const dirWatchers = new Map<string, FSWatcher>();
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let watchExitHookRegistered = false;
+
+function ensureWatchExitHook(): void {
+  if (watchExitHookRegistered) return;
+  watchExitHookRegistered = true;
+  process.once("exit", stopWatchDirWatchers);
+}
+
+function scheduleDebouncedScan(): void {
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    scanSoon();
+  }, WATCH_DEBOUNCE_MS);
+  debounceTimer.unref?.();
+}
+
+/**
+ * Synchronizes non-persistent `fs.watch` directory watchers with the active watch directory set.
+ * Watches subdirectories recursively where supported and falls back to top-level watching or the
+ * periodic 30s scan loop on platforms/filesystems where recursive or native watching is unavailable.
+ */
+export function syncDirWatchers(dirs: Iterable<string>): void {
+  const desired = new Set(dirs);
+  if (desired.size > 0) ensureWatchExitHook();
+  for (const [dir, watcher] of dirWatchers) {
+    if (!desired.has(dir)) {
+      try {
+        watcher.close();
+      } catch {}
+      dirWatchers.delete(dir);
+    }
+  }
+  for (const dir of desired) {
+    if (dirWatchers.has(dir)) continue;
+    try {
+      let watcher: FSWatcher;
+      try {
+        watcher = fsWatch(dir, { persistent: false, recursive: true }, () => scheduleDebouncedScan());
+      } catch {
+        watcher = fsWatch(dir, { persistent: false }, () => scheduleDebouncedScan());
+      }
+      watcher.on("error", () => {
+        try {
+          watcher.close();
+        } catch {}
+        dirWatchers.delete(dir);
+      });
+      dirWatchers.set(dir, watcher);
+    } catch {
+      // Unsupported filesystem or unavailable directory: periodic scan fallback remains active
+    }
+  }
+}
+
+/** Closes all active `fs.watch` directory watchers and cancels any pending debounce timer. */
+export function stopWatchDirWatchers(): void {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+  for (const watcher of dirWatchers.values()) {
+    try {
+      watcher.close();
+    } catch {}
+  }
+  dirWatchers.clear();
 }
 
 let wake: (() => void) | undefined;
@@ -1214,11 +1387,12 @@ export function scanNow(): Promise<{ took: number; settling: number }> {
 }
 
 /**
- * Scans now and again after the last scan ends (never two at once): at once when asked (scanSoon), after 5 s while a
- * file waits its short turn, else after 30 s. Does nothing on a server that may not watch.
+ * Scans now and again after the last scan ends (never two at once): at once when asked (scanSoon) or on debounced
+ * fs.watch events, after 5 s while a file waits its short turn, else after 30 s. Does nothing on a server that may not watch.
  */
 export function startWatchFolders(): void {
   if (!watchAllowed()) return;
+  ensureWatchExitHook();
   const loop = async () => {
     wake = undefined;
     asked = false;
@@ -1228,6 +1402,9 @@ export function startWatchFolders(): void {
     let took = 0;
     try {
       took = await scanWatchFolders();
+      const allDirs = new Set<string>();
+      for (const set of watchedFolders.values()) for (const dir of set) allDirs.add(dir);
+      syncDirWatchers(allDirs);
     } catch (e) {
       console.error("[library] watch:", e);
     }

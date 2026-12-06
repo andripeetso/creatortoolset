@@ -1,13 +1,25 @@
+import type { Focus } from "../../contracts/edit-plan";
 import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import type { FramingMode } from "../../contracts/editor-policy";
 import { pathAt } from "../../contracts/edit-timeline";
 
 export { pathAt };
 
 /**
- * Punch-ins: every cut on the speaker track changes scale (1.0 ↔ punch), pan stays 0, and the tilt keeps each
- * source's eye line (the user's, else the one found at analyze, eyeline.ts) at the same screen height, clamped so no
- * edge shows.
+ * Framing & punch-ins:
+ * - Applies policy.framingMode ("fill" | "fit" | "blur_bg" | "letterbox") consistently across V1 and V2..V9.
+ * - In "fill" mode, mixed-aspect clips always get fillZoom so V1 never flashes black bars or jumps aspect ratio.
+ * - In "fit" / "blur_bg" / "letterbox" modes, full frame is preserved without center-cropping readable UI.
+ * - Punch-ins (only when enabled) alternate scale (1.0 ↔ punch) while holding the speaker's eye line steady.
+ * - 2D region focus ({ x, y, zoom }) and vertical pan support portrait-in-landscape and screen-demo zoom-to-region.
  */
+
+/** A normalized 2D region target (x, y in [0, 1] of source, zoom >= 1 relative to fitted size). */
+export interface RegionFocus {
+  x: number;
+  y: number;
+  zoom: number;
+}
 
 /** The most a source may be punched in: 2.0 from 4K (a short side of 2160 px), else 1.5. */
 export const maxPunch = (src: Pick<TimelineSource, "w" | "h">) => (Math.min(src.w, src.h) >= 2160 ? 2 : 1.5);
@@ -25,6 +37,9 @@ export function fitted(src: Pick<TimelineSource, "w" | "h">, W: number, H: numbe
  */
 export const tiltLimit = (fittedH: number, H: number, zoom: number) => Math.abs(zoom * fittedH - H) / 2;
 
+/** How far (timeline px) the picture may move left or right at `zoom` without exposing an edge (or leaving the frame). */
+export const panLimit = (fittedW: number, W: number, zoom: number) => Math.abs(zoom * fittedW - W) / 2;
+
 /**
  * The tilt (timeline px, positive = the picture moves up) that keeps an eye line at `eyeline` (a fraction of the
  * source's height from the top) at the same screen height at `zoom`, clamped by tiltLimit.
@@ -37,27 +52,116 @@ export function tiltFor(src: Pick<TimelineSource, "w" | "h">, W: number, H: numb
   return Math.round(Math.max(-lim, Math.min(lim, t)) * 100) / 100;
 }
 
-/** Zoom and tilt for the n-th speaker shot: even shots wide (no transform), odd shots punched in. */
-export function framingOf(n: number, src: TimelineSource, W: number, H: number, punch: number, eyeline: number): { zoom?: number; tilt?: number } {
-  if (n % 2 === 0) return {};
-  const zoom = Math.min(punch, maxPunch(src));
+/**
+ * Consistent base framing for any clip (V1 or V2..V9) under `mode`:
+ * - "fill": fills the W×H canvas (fillZoom when aspect differs, omitted when aspect matches).
+ * - "fit" / "blur_bg" / "letterbox": preserves full frame without center-cropping (zoom stays 1).
+ */
+export function frameForMode(
+  src: Pick<TimelineSource, "w" | "h">,
+  W: number,
+  H: number,
+  mode: FramingMode = "fill",
+): Pick<Item, "zoom" | "frame"> {
+  if (!src.w || !src.h || !W || !H) return {};
+  if (mode === "fit") return { frame: "fit" };
+  if (mode === "blur_bg") return { frame: "blur" };
+  if (mode === "letterbox") return { frame: "letterbox" };
+  const z = fillZoom(src, W, H);
+  return z > 1.001 ? { zoom: Math.ceil(z * 1e4) / 1e4 } : {};
+}
+
+/**
+ * Framing for the n-th speaker shot under `mode`:
+ * - Applies `mode` consistently ("fill" computes fillZoom so mixed-aspect V1 clips never flash black bars).
+ * - When `punch > 1` and `n` is odd, applies punch-in zoom while keeping `eyeline` steady.
+ */
+export function framingOf(
+  n: number,
+  src: TimelineSource,
+  W: number,
+  H: number,
+  punch: number,
+  eyeline: number,
+  mode: FramingMode = "fill",
+): Pick<Item, "zoom" | "tilt" | "frame"> {
+  if (!src.w || !src.h || !W || !H) return {};
+  if (mode !== "fill") {
+    const base = frameForMode(src, W, H, mode);
+    if (n % 2 === 0 || punch <= 1) return base;
+    const zoom = Math.min(punch, maxPunch(src));
+    if (zoom <= 1) return base;
+    const tilt = tiltFor(src, W, H, zoom, eyeline);
+    return { ...base, zoom, ...(tilt ? { tilt } : {}) };
+  }
+  const baseZ = fillZoom(src, W, H);
+  const coverZ = baseZ > 1.001 ? Math.ceil(baseZ * 1e4) / 1e4 : 1;
+  const punchFactor = n % 2 === 1 && punch > 1 ? Math.min(punch, maxPunch(src)) : 1;
+  const zoom = coverZ > 1 ? Math.round(coverZ * punchFactor * 1e4) / 1e4 : punchFactor;
   if (zoom <= 1) return {};
   const tilt = tiltFor(src, W, H, zoom, eyeline);
   return tilt ? { zoom, tilt } : { zoom };
 }
 
+/**
+ * 2D region focus (`{ x, y, zoom }`) as item transform (`zoom`, `pan`, `tilt`):
+ * centers source point `(x, y)` inside the W×H frame at `zoom`, clamped so no empty edge shows
+ * when the scaled picture covers that axis (and stays centered on any axis shorter than the frame).
+ */
+export function regionFraming(
+  src: Pick<TimelineSource, "w" | "h">,
+  W: number,
+  H: number,
+  region: RegionFocus,
+): Pick<Item, "zoom" | "pan" | "tilt"> {
+  if (!src.w || !src.h || !W || !H) return {};
+  const zoom = Math.round(Math.max(1, region.zoom) * 1e4) / 1e4;
+  const rx = Math.min(1, Math.max(0, region.x));
+  const ry = Math.min(1, Math.max(0, region.y));
+  const f = fitted(src, W, H);
+  const sw = f.w * zoom;
+  const sh = f.h * zoom;
+  const r2 = (v: number) => Math.round(v * 100) / 100;
+  const panLim = sw > W ? (sw - W) / 2 : 0;
+  const tiltLim = sh > H ? (sh - H) / 2 : 0;
+  const pan = panLim > 0 ? r2(Math.max(-panLim, Math.min(panLim, (0.5 - rx) * sw))) : 0;
+  const tilt = tiltLim > 0 ? r2(Math.max(-tiltLim, Math.min(tiltLim, (ry - 0.5) * sh))) : 0;
+  return {
+    ...(zoom > 1.0005 ? { zoom } : {}),
+    ...(pan ? { pan } : {}),
+    ...(tilt ? { tilt } : {}),
+  };
+}
+
+/** Normalized crop-window `Focus` ({ x, y } in [0, 1]) placing `region` at the center as closely as the edges allow. */
+export function focusForRegion(src: Pick<TimelineSource, "w" | "h">, W: number, H: number, region: RegionFocus): Focus {
+  const zoom = Math.max(1, region.zoom);
+  const rx = Math.min(1, Math.max(0, region.x));
+  const ry = Math.min(1, Math.max(0, region.y));
+  return {
+    x: centreOn(rx, windowOf(src, W, H, zoom)),
+    y: centreOn(ry, windowHeightOf(src, W, H, zoom)),
+  };
+}
+
 /*
- * Reframing: a frame of another shape (9:16, 1:1, 4:5) cut from the picture, filled (fillZoom), its window following
- * the subject the way an editor moves it: held still while the subject stays near its middle (DEAD), moved once it has
- * been off for HOLD seconds, eased over a time that grows with the distance; cut at once to a new speaker or a new shot
- * (a jump). The path is the window's x over time (Focus.x: 0 = the picture's left edge, 1 = its right), eased from key
- * to key; a key at the same time as the one before is a cut. Only x moves: a wider picture fills the frame's height.
+ * Reframing: a frame of another shape (9:16, 1:1, 4:5, or 16:9) cut from the picture, filled (fillZoom), its window
+ * following the subject the way an editor moves it: held still while the subject stays near its middle (DEAD), moved
+ * once it has been off for HOLD seconds, eased over a time that grows with the distance; cut at once to a new speaker
+ * or a new shot (a jump). Horizontal paths move x (Focus.x: 0 = left, 1 = right); vertical paths move y (0 = top, 1 =
+ * bottom) for portrait-in-landscape framing.
  */
 
 /** A crop window's x (Focus.x) from `t` seconds; eased to the next key; two keys at one time are a cut. */
 export interface PathKey {
   t: number;
   x: number;
+}
+
+/** A vertical crop window's y (Focus.y: 0 = top, 1 = bottom) from `t` seconds; eased to the next key. */
+export interface VerticalPathKey {
+  t: number;
+  y: number;
 }
 
 /** How far the subject's middle may stray from the window's middle before it moves, as a share of the window's width. */
@@ -76,6 +180,9 @@ export function fillZoom(src: Pick<TimelineSource, "w" | "h">, W: number, H: num
 
 /** The window's width as a share of the picture's at `zoom` (1 = it shows the whole width). */
 export const windowOf = (src: Pick<TimelineSource, "w" | "h">, W: number, H: number, zoom: number) => Math.min(1, W / (fitted(src, W, H).w * zoom));
+
+/** The window's height as a share of the picture's at `zoom` (1 = it shows the whole height). */
+export const windowHeightOf = (src: Pick<TimelineSource, "w" | "h">, W: number, H: number, zoom: number) => Math.min(1, H / (fitted(src, W, H).h * zoom));
 
 
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
@@ -256,13 +363,56 @@ export function panKeys(item: Pick<Item, "path" | "len" | "zoom" | "speed">, src
 }
 
 /**
- * A cut reframed to its own frame: every speaker shot (V1) of a source that has a picture fills the frame, its window
- * following `follow[src]` (the source's path, in its seconds); who talks (`turns`, source seconds) goes on the
- * timeline's frames. A shot of a source with no path keeps the middle.
+ * Vertical follow path for portrait-in-landscape framing: `c` is the subject's vertical middle (0 = top, 1 = bottom)
+ * and `winH` is the window's height as a share of the picture's (`windowHeightOf`).
+ */
+export function verticalFollowPath(targets: { t: number; c: number; jump?: boolean }[], winH: number): VerticalPathKey[] {
+  return followPath(targets, winH).map(({ t, x }) => ({ t, y: x }));
+}
+
+/**
+ * Vertical equivalent of `panKeys`: converts a vertical follow path (`VerticalPathKey[]`) into timeline-px `tilt`
+ * keyframes (+ = picture moves up, revealing lower y) for portrait-in-landscape shots.
+ */
+export function tiltKeys(
+  keys: VerticalPathKey[],
+  item: Pick<Item, "len" | "zoom" | "speed">,
+  src: Pick<TimelineSource, "w" | "h">,
+  W: number,
+  H: number,
+  fps: number,
+): { f: number; tilt: number }[] {
+  const room = fitted(src, W, H).h * (item.zoom ?? 1) - H;
+  if (!keys.length || room <= 0) return [];
+  const asPath: PathKey[] = keys.map(({ t, y }) => ({ t, x: y }));
+  const speed = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+  const all = Array.from({ length: Math.max(1, item.len) }, (_, f) => ({
+    f,
+    tilt: Math.round(room * (pathAt(asPath, (f / fps) * speed) - 0.5) * 100) / 100,
+  }));
+  if (all.every((k) => k.tilt === 0)) return [];
+  if (all.every((k) => k.tilt === all[0]!.tilt)) return [all[0]!];
+  const out = [all[0]!];
+  for (let i = 1; i < all.length; i++) {
+    const a = out.at(-1)!;
+    const fits = (j: number) => all.slice(a.f + 1, j).every((k) => Math.abs(a.tilt + ((all[j]!.tilt - a.tilt) * (k.f - a.f)) / (j - a.f) - k.tilt) <= 0.5);
+    if (i + 1 < all.length && fits(i + 1)) continue;
+    out.push(all[i]!);
+  }
+  return out;
+}
+
+/**
+ * A cut reframed to its own frame under `mode` (default `"fill"`):
+ * - In `"fill"` mode: every speaker shot (V1) of a source with a picture fills the frame (`fillZoom`), its window
+ *   following `follow[src].keys` horizontally and `follow[src].yKeys` vertically (portrait-in-landscape).
+ * - In `"fit" | "blur_bg" | "letterbox"` modes: preserves the full frame without center-cropping.
+ * Speaker turns (`turns`, source seconds) always map onto timeline frames.
  */
 export function reframeTimeline(
   tl: Timeline,
-  follow: Record<string, { keys: PathKey[]; turns?: { s: number; e: number; speaker: number }[]; speakers?: Record<number, PathKey[]> }>,
+  follow: Record<string, { keys: PathKey[]; yKeys?: VerticalPathKey[]; turns?: { s: number; e: number; speaker: number }[]; speakers?: Record<number, PathKey[]> }>,
+  mode: FramingMode = "fill",
 ): Timeline {
   const speakers: NonNullable<Timeline["speakers"]> = [];
   const items = tl.tracks.V1.items.map((it) => {
@@ -275,9 +425,23 @@ export function reframeTimeline(
       const [s, e] = [Math.max(t.s, inS), Math.min(t.e, inS + lenS)];
       if (e > s) speakers.push({ rec: it.rec + Math.round((s - inS) * tl.fps), len: Math.max(1, Math.round((e - s) * tl.fps)), speaker: t.speaker });
     }
-    const { tilt: _tilt, focus: _focus, ...rest } = it;
+    const { tilt: _tilt, focus: _focus, path: _path, zoom: _zoom, frame: _frame, ...rest } = it;
+    if (mode !== "fill") {
+      return { ...rest, ...frameForMode(src, tl.width, tl.height, mode) };
+    }
+    const zoom = Math.round(fillZoom(src, tl.width, tl.height) * 1e4) / 1e4;
     const path = f ? pathIn(f.keys, inS, lenS) : [];
-    return { ...rest, zoom: Math.round(fillZoom(src, tl.width, tl.height) * 1e4) / 1e4, ...(path.length ? { path } : {}) };
+    let tilt: number | undefined;
+    if (f?.yKeys?.length) {
+      const roomH = fitted(src, tl.width, tl.height).h * zoom - tl.height;
+      if (roomH > 0) {
+        const yPath: PathKey[] = f.yKeys.map(({ t, y }) => ({ t, x: y }));
+        const yMid = pathAt(yPath, inS + lenS / 2);
+        const tVal = Math.round(roomH * (yMid - 0.5) * 100) / 100;
+        if (tVal) tilt = tVal;
+      }
+    }
+    return { ...rest, zoom, ...(path.length ? { path } : {}), ...(tilt !== undefined ? { tilt } : {}) };
   });
   // turns that run on across a cut are one stretch on the timeline
   const joined = speakers.sort((a, b) => a.rec - b.rec).reduce<typeof speakers>((out, x) => {
@@ -287,7 +451,10 @@ export function reframeTimeline(
     return out;
   }, []);
   // each source's paths, so Review can follow someone else or go back to who talks (edits.ts)
-  const reframe = Object.fromEntries(Object.entries(follow).filter(([, f]) => f.keys.length).map(([k, f]) => [k, { auto: f.keys, speakers: f.speakers ?? {} }]));
+  const reframe =
+    mode === "fill"
+      ? Object.fromEntries(Object.entries(follow).filter(([, f]) => f.keys.length).map(([k, f]) => [k, { auto: f.keys, speakers: f.speakers ?? {} }]))
+      : {};
   return {
     ...tl,
     tracks: { ...tl.tracks, V1: { ...tl.tracks.V1, items } },

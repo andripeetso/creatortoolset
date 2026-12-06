@@ -19,17 +19,29 @@ export interface BunnyPlace {
   origin?: string;
 }
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504]);
+const DEFAULT_CHUNK_BYTES = 256 * 1024;
+
 /**
- * Blobs in a Bunny Storage zone, under the same keys as on disk. Bunny has no multipart upload, so `put` sends the
- * file in one PUT and removes it (callers rely on the file being gone). Uses the storage REST API: PUT, DELETE, GET,
- * and HEAD for `stat`. The HEAD answer's Content-Length is the size; a 404 is a missing blob.
- * `locate` signs with Bunny's HS256 advanced token, byte for byte what a production signer that serves real zones makes.
+ * Blobs in a Bunny Storage zone, under the same keys as on disk. Bunny has no multipart upload, so `put` streams the
+ * file in bounded chunks with retry on transient errors and removes it (callers rely on the file being gone). Uses the
+ * storage REST API: PUT, DELETE, GET, and HEAD for `stat`. The HEAD answer's Content-Length is the size; a 404 is a
+ * missing blob. `locate` signs with Bunny's HS256 advanced token, byte for byte what a production signer that serves
+ * real zones makes.
  */
-export function bunnyBlobs(place: BunnyPlace, cacheDir: string, opts: { cacheBytes: number }): BlobStore {
+export function bunnyBlobs(
+  place: BunnyPlace,
+  cacheDir: string,
+  opts: { cacheBytes: number; chunkBytes?: number; maxRetries?: number; retryBaseMs?: number },
+): BlobStore {
   const origin = place.origin ?? `https://${place.region ? `${place.region}.` : ""}storage.bunnycdn.com`;
   const pathOf = (key: string) => `/${keyParts(key).map(encodeURIComponent).join("/")}`;
   const urlOf = (key: string) => `${origin}/${place.zone}${pathOf(key)}`;
   const headers = { AccessKey: place.accessKey };
+  const chunkBytes = Math.max(16 * 1024, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  const maxRetries = Math.max(0, opts.maxRetries ?? 3);
+  const retryBaseMs = Math.max(0, opts.retryBaseMs ?? 250);
 
   const localCopy = async (key: string): Promise<string> => {
     const p = cachedPath(cacheDir, key);
@@ -44,20 +56,44 @@ export function bunnyBlobs(place: BunnyPlace, cacheDir: string, opts: { cacheByt
     return p;
   };
 
+  async function putWithRetry(key: string, file: string, size: number, contentType?: string): Promise<void> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const stream = createReadStream(file, { highWaterMark: chunkBytes });
+      try {
+        const res = await fetch(urlOf(key), {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": contentType ?? "application/octet-stream", "Content-Length": String(size) },
+          body: Readable.toWeb(stream) as never,
+          duplex: "half",
+        });
+        await res.arrayBuffer().catch(() => {});
+        if (res.ok) return;
+        const err = new Error(`Bunny Storage refused the upload of ${key} (${res.status})`);
+        if (attempt >= maxRetries || !RETRYABLE_HTTP.has(res.status)) throw err;
+        lastErr = err;
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith("Bunny Storage refused the upload")) {
+          // non-retryable HTTP refusal rethrown above
+          throw e;
+        }
+        lastErr = e;
+        if (attempt >= maxRetries) throw e;
+      } finally {
+        if (!stream.destroyed) stream.destroy();
+      }
+      if (retryBaseMs > 0) await sleep(retryBaseMs * 2 ** attempt);
+    }
+    throw lastErr;
+  }
+
   return {
     kind: "bunny",
     caps: { signedUrls: !!(place.cdnHost && place.tokenKey), localPaths: !(place.cdnHost && place.tokenKey) },
     async put(key, file, o) {
       keyParts(key);
       const { size } = await stat(file);
-      const res = await fetch(urlOf(key), {
-        method: "PUT",
-        headers: { ...headers, "Content-Type": o?.contentType ?? "application/octet-stream", "Content-Length": String(size) },
-        body: Readable.toWeb(createReadStream(file)) as never,
-        duplex: "half",
-      });
-      await res.arrayBuffer().catch(() => {});
-      if (!res.ok) throw new Error(`Bunny Storage refused the upload of ${key} (${res.status})`);
+      await putWithRetry(key, file, size, o?.contentType);
       await rm(cachedPath(cacheDir, key), { force: true }); // an overwritten key must not serve the old bytes from the cache
       await rm(file, { force: true });
       return { bytes: size };

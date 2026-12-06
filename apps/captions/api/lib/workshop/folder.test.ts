@@ -153,10 +153,16 @@ describe("sessionText", () => {
     expect(text).toContain("Posted as https://www.instagram.com/p/AAA111/, https://www.instagram.com/p/BBB222/");
   });
 
-  it("names files safely", () => {
+  it("names files safely and preserves Unicode letters", () => {
     expect(sessionFile({ id: "7eba52a1-x", title: "Strength / Training!", createdAt: Date.UTC(2026, 10, 3) })).toBe("sessions/2026-11-03-strength-training-7eba52.md");
     expect(sourceFile("S2", "@ready.set")).toBe("sources/S2-ready-set.md");
     expect(slug("")).toBe("untitled");
+    expect(slug("Ärimees / Öö")).toBe("ärimees-öö");
+    expect(slug("日本語 タイトル")).toBe("日本語-タイトル");
+    expect(slug("Привет мир")).toBe("привет-мир");
+    expect(slug("हिंदी शीर्षक")).toBe("हिंदी-शीर्षक");
+    expect(slug("ภาษาไทย ทดสอบ")).toBe("ภาษาไทย-ทดสอบ");
+    expect(slug("مَرْحَبًا بِكُمْ")).toBe("مَرْحَبًا-بِكُمْ");
   });
 });
 

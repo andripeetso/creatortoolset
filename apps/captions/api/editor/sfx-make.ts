@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AuthVars } from "../auth";
 import { creditBack } from "../credits";
+import { deviceEmbedModelKept } from "../lib/device-embed";
 import { ensureLibrary, mainSourceFor } from "../library/access";
 import { libraryDb } from "../library/db";
+import { cosine, embedRoute, embedTexts, type EmbedRoute } from "../library/embed";
 import { nameWords } from "../library/sfx-type";
 import { probe } from "../library/media/probe";
 import { saveToLibrary } from "../library/routes";
@@ -16,13 +18,16 @@ import { editFromVoice, elevenLabsFailure, type VoiceWaits } from "./voice";
 /**
  * A sound effect made from a text prompt (ElevenLabs sound generation, the person's own key): saved in their Media Library
  * as a sound effect (the Sound effects folder, tagged `sound effect`), so librarySounds finds it and later edits reuse it.
- * A sound the library already has for the prompt's words is reused, and nothing is generated.
+ * A sound the library already has is reused only when semantic cosine similarity (via embeddings when configured, else
+ * high-precision weighted multi-token cosine similarity) meets SFX_REUSE_THRESHOLD (>= 0.78).
  */
 
 const API = "https://api.elevenlabs.io";
 /** The lengths ElevenLabs sound generation takes */
 export const SFX_GEN_MIN_S = 0.5;
 export const SFX_GEN_MAX_S = 30;
+/** Strict minimum semantic / weighted cosine similarity required to reuse an existing library SFX instead of generating. */
+export const SFX_REUSE_THRESHOLD = 0.78;
 
 /** What went wrong, as the person reads it; `status` is the answer's. */
 export class SfxError extends Error {
@@ -65,19 +70,110 @@ async function generate(key: string, body: { text: string; duration_seconds?: nu
   throw new SfxError(f.message, f.status);
 }
 
+const SFX_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "onto", "sound", "sounds", "effect", "effects",
+  "sfx", "audio", "clip", "noise", "old", "new", "one", "very", "some", "that", "this",
+]);
+
+/** Primary acoustic action / SFX-class words: weighted higher than object nouns/adjectives and guarded against cross-action false reuse. */
+const SFX_ACTION_WORDS = new Set([
+  "whoosh", "swoosh", "woosh", "wind", "sweep", "flyby", "rush",
+  "swipe", "swish", "slide", "flick",
+  "pop", "bubble", "blip", "plop", "boop",
+  "click", "tick", "tap", "press", "switch", "button",
+  "hit", "impact", "punch", "thud", "slam", "smack", "knock", "bang", "crunch", "explosion", "boom", "kick", "chop", "crash",
+  "riser", "rise", "uplift", "swell", "tension", "build", "drone", "hum", "ambience", "ambient",
+  "ding", "bell", "chime", "ping", "ring",
+  "glitch", "static", "zap", "laser", "crackle",
+  "typing", "typewriter", "keyboard", "keystroke",
+  "camera", "shutter", "snap", "flash",
+  "paper", "crumple", "rustle",
+  "notification", "alert", "buzz", "alarm", "siren",
+  "creak", "squeak", "thunder", "rain", "footstep", "clap", "whistle", "horn", "roar", "bark", "laugh", "applause",
+  "transition",
+]);
+
+function stemToken(raw: string): string {
+  const w = raw.toLowerCase();
+  if (w.length >= 6 && w.endsWith("ing") && !SFX_ACTION_WORDS.has(w)) {
+    let base = w.slice(0, -3);
+    if (base.length >= 4 && base[base.length - 1] === base[base.length - 2] && !/[szlf]$/.test(base)) {
+      base = base.slice(0, -1);
+    }
+    return base;
+  }
+  if (w.length >= 5 && /(sh|ch|x|z)es$/.test(w)) return w.slice(0, -2);
+  if (w.length >= 4 && w.endsWith("s") && !w.endsWith("ss") && !w.endsWith("us") && !SFX_ACTION_WORDS.has(w)) {
+    return w.slice(0, -1);
+  }
+  return w;
+}
+
+function normalizeSfxTokens(words: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of words) {
+    const t = stemToken(raw);
+    if (t.length < 3 || SFX_STOPWORDS.has(t)) continue;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
 /**
- * The library sound whose name or type has the most of `words` (a word of 3+ letters, as nameWords gives them); null when
- * none has one. ponytail: a plain word match, so "door" finds a door whoosh; upgrade to a tagger when that is wrong often.
+ * High-precision weighted multi-token cosine similarity between a prompt's words and a library sound's name/type.
+ * Acoustic action words carry higher weight than object/material modifiers, and conflicting acoustic actions
+ * (e.g. "heavy wooden door slam" vs "door whoosh") are penalized below SFX_REUSE_THRESHOLD.
  */
-export function findSfx(libraryId: string, words: string[]): SfxSound | null {
-  const want = [...new Set(words.filter((w) => w.length >= 3))];
+export function sfxSimilarity(queryWords: readonly string[], candidateName: string, candidateType?: SfxSound["type"]): number {
+  const qTokens = normalizeSfxTokens(queryWords);
+  const nameTokens = normalizeSfxTokens(nameWords(candidateName));
+  const typeTokens = candidateType ? normalizeSfxTokens([candidateType]) : [];
+  if (!qTokens.length || (!nameTokens.length && !typeTokens.length)) return 0;
+
+  const weightOf = (t: string) => (SFX_ACTION_WORDS.has(t) ? 2 : 1);
+  const qMap = new Map(qTokens.map((t) => [t, weightOf(t)]));
+  const nameHasAction = nameTokens.some((t) => SFX_ACTION_WORDS.has(t));
+  const cTokens = [...nameTokens];
+  for (const tt of typeTokens) {
+    if (!cTokens.includes(tt) && (!nameHasAction || qMap.has(tt))) cTokens.push(tt);
+  }
+  const cMap = new Map(cTokens.map((t) => [t, weightOf(t)]));
+
+  let dot = 0;
+  let nq = 0;
+  let nc = 0;
+  for (const [t, w] of qMap) {
+    nq += w * w;
+    const cw = cMap.get(t);
+    if (cw !== undefined) dot += w * cw;
+  }
+  for (const w of cMap.values()) nc += w * w;
+  if (!nq || !nc || dot <= 0) return 0;
+
+  let sim = dot / Math.sqrt(nq * nc);
+
+  // Guard against reusing an incompatible sound action that only shares an object noun (e.g. "door slam" vs "door whoosh").
+  const qActions = qTokens.filter((t) => SFX_ACTION_WORDS.has(t));
+  const cActions = [...new Set([...nameTokens, ...typeTokens].filter((t) => SFX_ACTION_WORDS.has(t)))];
+  if (qActions.length > 0 && cActions.length > 0 && !qActions.some((a) => cActions.includes(a))) {
+    sim *= 0.35;
+  }
+
+  return Math.round(sim * 1e4) / 1e4;
+}
+
+/**
+ * Finds a reusable library sound whose weighted multi-token cosine similarity against `words` meets `threshold`
+ * (default SFX_REUSE_THRESHOLD = 0.78). Never reuses on a brittle 1-word overlap like "door slam" -> "door whoosh".
+ */
+export function findSfx(libraryId: string, words: string[], threshold = SFX_REUSE_THRESHOLD): SfxSound | null {
+  const want = normalizeSfxTokens(words);
   if (!want.length) return null;
   let best: SfxSound | null = null;
   let bestScore = 0;
   for (const s of librarySounds(libraryId)) {
-    const have = new Set([...nameWords(s.src.name), ...(s.type ? [s.type] : [])]);
-    const score = want.filter((w) => have.has(w)).length;
-    if (score > bestScore) {
+    const score = sfxSimilarity(want, s.src.name, s.type);
+    if (score >= threshold && score > bestScore) {
       best = s;
       bestScore = score;
     }
@@ -86,13 +182,77 @@ export function findSfx(libraryId: string, words: string[]): SfxSound | null {
 }
 
 /**
- * Makes a sound effect from `prompt` (or reuses the library's sound for its words) and saves it in the person's Media Library.
- * `seconds` is clamped to what ElevenLabs takes; left out, ElevenLabs picks the length. `edit`: the edit to start from it
- * (POST /api/editor's body, no sources), as a voice's edit does.
+ * Semantic SFX lookup: embeds the prompt and library SFX titles via the configured embedding route (`library/embed.ts`)
+ * and reuses the top candidate only when cosine similarity >= `threshold` (0.78). Falls back cleanly to `findSfx`
+ * weighted multi-token cosine similarity (>= 0.78) when embeddings are not configured or unavailable.
+ */
+export async function findSfxSemantic(
+  libraryId: string,
+  prompt: string,
+  opts?: {
+    actor?: string | null;
+    threshold?: number;
+    embed?: (texts: string[], route: EmbedRoute) => Promise<Float32Array[]>;
+  },
+): Promise<SfxSound | null> {
+  const threshold = opts?.threshold ?? SFX_REUSE_THRESHOLD;
+  const candidates = librarySounds(libraryId);
+  if (!candidates.length) return null;
+
+  let route: EmbedRoute | null = null;
+  if (opts?.embed) {
+    route = { model: "custom", key: "" };
+  } else if (opts?.actor !== undefined) {
+    try {
+      const r = embedRoute(opts.actor);
+      if (!("device" in r) || deviceEmbedModelKept()) route = r;
+    } catch {
+      route = null;
+    }
+  }
+
+  if (route) {
+    try {
+      const labels = candidates.map((c) => (c.type ? `${c.src.name} (${c.type})` : c.src.name));
+      const vecs = await (opts?.embed ?? embedTexts)([prompt, ...labels], route);
+      const qVec = vecs[0];
+      if (qVec && vecs.length === candidates.length + 1) {
+        let best: SfxSound | null = null;
+        let bestScore = 0;
+        for (let i = 0; i < candidates.length; i++) {
+          const cVec = vecs[i + 1];
+          if (!cVec || cVec.length !== qVec.length) continue;
+          const score = cosine(qVec, cVec);
+          if (score >= threshold && score > bestScore) {
+            best = candidates[i]!;
+            bestScore = score;
+          }
+        }
+        return best;
+      }
+    } catch {
+      // Fall through to weighted lexical cosine similarity when embedding call fails.
+    }
+  }
+
+  return findSfx(libraryId, nameWords(prompt), threshold);
+}
+
+/**
+ * Makes a sound effect from `prompt` (or reuses a library sound with >= 0.78 semantic/weighted similarity) and saves it
+ * in the person's Media Library. `seconds` is clamped to what ElevenLabs takes; left out, ElevenLabs picks the length.
+ * `edit`: the edit to start from it (POST /api/editor's body, no sources), as a voice's edit does.
  */
 export async function makeSfx(
   user: AuthVars["user"],
-  input: { prompt: string; seconds?: number; edit?: Record<string, unknown>; projectId?: string; signal?: AbortSignal },
+  input: {
+    prompt: string;
+    seconds?: number;
+    edit?: Record<string, unknown>;
+    projectId?: string;
+    signal?: AbortSignal;
+    embed?: (texts: string[], route: EmbedRoute) => Promise<Float32Array[]>;
+  },
 ): Promise<MadeSfx | VoiceWaits> {
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
   const main = await mainSourceFor(user.username, input.projectId);
@@ -102,7 +262,7 @@ export async function makeSfx(
   const lib = await ensureLibrary(user.username, input.projectId);
   if (!lib) throw new SfxError("Needs a Media Library this account can add to");
 
-  const found = findSfx(lib, nameWords(prompt));
+  const found = await findSfxSemantic(lib, prompt, { actor: user.username, embed: input.embed });
   if (found) {
     if (input.edit) await editFromVoice(user.username, found.src.versionId, input.edit, input.projectId);
     return { versionId: found.src.versionId, title: found.src.name, seconds: found.src.dur / found.src.fps };

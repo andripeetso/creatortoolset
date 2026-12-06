@@ -78,9 +78,9 @@ describe("designs: made from a carousel piece", () => {
   });
 
   it("refuses what it cannot design from, in words; another account's piece and design are not found", async () => {
-    expect(await call("POST", "/api/designs", { format: "portrait", session: SESSION, doc: REEL })).toEqual({ status: 400, body: { error: "Only a carousel piece has slides to design" } });
-    expect(await call("POST", "/api/designs", { format: "cover", session: SESSION, doc: DOC })).toEqual({ status: 400, body: { error: "A carousel's slides take a carousel size" } });
-    expect((await call("POST", "/api/designs", { format: "poster", session: SESSION, doc: DOC })).body).toEqual({ error: "Pick one of the picture sizes" });
+    expect((await call("POST", "/api/designs", { format: "portrait", session: SESSION, doc: REEL })).status).toBe(200);
+    expect((await call("POST", "/api/designs", { format: "cover", session: SESSION, doc: DOC })).status).toBe(200);
+    expect((await call("POST", "/api/designs", { format: "poster", session: SESSION, doc: DOC })).body).toEqual({ error: "Pick one of the picture sizes or give custom w and h" });
     expect((await call("POST", "/api/designs", { format: "portrait" })).status).toBe(400);
     expect((await call("POST", "/api/designs", { format: "portrait", session: SESSION, doc: DOC }, "robin")).status).toBe(404);
     const d = await fromPiece();
@@ -151,8 +151,11 @@ describe("designs: a cover or a thumbnail from a video's moment", () => {
     expect(thumb.pages[0]!.layers).toHaveLength(1);
   }, 60_000);
 
-  it("refuses a carousel size for a video, a video the account cannot read, and a moment that is not a time", async () => {
-    expect((await call("POST", "/api/designs", { format: "portrait", version: "ver_v", t: 1 })).body).toEqual({ error: "A video's frame takes the cover or the thumbnail size" });
+  it("allows any size or custom dimensions for a video frame, and refuses unreadable videos or invalid times", async () => {
+    expect((await call("POST", "/api/designs", { format: "portrait", version: "ver_v", t: 1 })).status).toBe(200);
+    const custom = await call<Design>("POST", "/api/designs", { format: "custom", w: 1920, h: 1080, version: "ver_v", t: 1 });
+    expect(custom.status).toBe(200);
+    expect(custom.body).toMatchObject({ width: 1920, height: 1080 });
     expect((await call("POST", "/api/designs", { format: "cover", version: "ver_v", t: 1 }, "robin")).status).toBe(404);
     expect((await call("POST", "/api/designs", { format: "cover", version: "ver_nope", t: 1 })).status).toBe(404);
     expect((await call("POST", "/api/designs", { format: "cover", version: "ver_v", t: -3 })).status).toBe(400);
@@ -624,6 +627,32 @@ describe("designs: an AI that designs", () => {
     const again = (await call<{ frames: Array<{ id: string; background: string; gradient?: object }> }>("GET", `/api/designs/${d.id}/pages`)).body.frames[2]!;
     expect(again).toMatchObject({ id: "p3", background: "#222222", gradient: { to: "#ff8800", angle: 45 } });
     expect((await write(d.id, { frames: [{ id: "p3", gradient: null }] })).body.design.pages[2]).not.toHaveProperty("gradient");
+  });
+
+  it("allows moving decorative chrome text layers across word-locked carousel frames", async () => {
+    const d = await fromPiece();
+    const added = await write(d.id, {
+      frames: [
+        {
+          id: "p1",
+          layers: [
+            ...d.pages[0]!.layers,
+            { ...text, id: "num", role: "counter", text: "01/03", x: 880, y: 60, w: 120, h: 40 },
+          ],
+        },
+      ],
+    });
+    expect(added.status).toBe(200);
+    expect(added.body.design.pages[0]!.layers.find((l) => l.id === "num")).toMatchObject({ role: "counter", text: "01/03" });
+
+    // Moving decorative chrome ("01/03") from p1 to word-locked p2 must succeed instead of failing inWords
+    const moved = await write(d.id, {
+      changes: [{ frame: "p1", layer: "num", to: "p2", set: { x: 880 } }],
+    });
+    expect(moved.status).toBe(200);
+    expect(moved.body.notes).toEqual([]);
+    expect(moved.body.design.pages[0]!.layers.some((l) => l.id === "num")).toBe(false);
+    expect(moved.body.design.pages[1]!.layers.some((l) => l.id === "num")).toBe(true);
   });
 
   it("changes one layer at a time: set, remove, reorder and add, each checked like a whole frame", async () => {

@@ -6,10 +6,7 @@
 
 export const CLIP_TRANSCRIPT_CHARS = 48_000;
 
-export function timedTranscript(
-  words: { text: string; start: number }[],
-  max = CLIP_TRANSCRIPT_CHARS,
-): string {
+export function timedLines(words: { text: string; start: number }[]): string[] {
   const parts: string[] = [];
   let buf: string[] = [];
   let t0 = 0;
@@ -28,7 +25,44 @@ export function timedTranscript(
     if (w.start - t0 >= 10 || buf.join(" ").length > 140) flush();
   }
   flush();
-  return fitLines(parts, max);
+  return parts;
+}
+
+export function timedTranscript(
+  words: { text: string; start: number }[],
+  max = CLIP_TRANSCRIPT_CHARS,
+): string {
+  return fitLines(timedLines(words), max);
+}
+
+/**
+ * Partition the full timed transcript into contiguous chunks, each within `max`
+ * characters, without dropping any lines — used for map-reduce summarization of
+ * recordings whose transcript exceeds a single prompt window.
+ */
+export function chunkTimedTranscript(
+  words: { text: string; start: number }[],
+  max = CLIP_TRANSCRIPT_CHARS,
+): string[] {
+  const lines = timedLines(words);
+  if (!lines.length) return [];
+  const cap = Math.max(500, max);
+  const chunks: string[] = [];
+  let cur: string[] = [];
+  let len = 0;
+  for (const line of lines) {
+    const add = (cur.length ? 1 : 0) + line.length;
+    if (cur.length && len + add > cap) {
+      chunks.push(cur.join("\n"));
+      cur = [line];
+      len = line.length;
+    } else {
+      cur.push(line);
+      len += add;
+    }
+  }
+  if (cur.length) chunks.push(cur.join("\n"));
+  return chunks;
 }
 
 /**

@@ -444,7 +444,8 @@ describe("the B-roll on V2 of a planned edit", () => {
 
   it("is in what a planned edit's render draws, so the save takes a clip dragged onto V2", () => {
     const t = withV2([broll()]);
-    expect(rendersOf(t).tracks.V2).toEqual(["zoom", "tilt", "pan", "enabled", "hidden"]);
+    expect(rendersOf(t).edj_version).toBe(2);
+    expect(rendersOf(t).tracks.V2).toEqual(["zoom", "pan", "tilt", "rot", "opacity", "speed", "fade_in", "fade_out", "enabled", "flip", "crop", "freeze", "hidden"]);
     expect(handCheck(toNle(t), rendersOf(t))).toEqual([]);
     // a server that draws no V2 for it refuses the same timeline
     const { V2: _, ...rest } = rendersOf(t).tracks;
@@ -518,4 +519,81 @@ describe("the sound effects on A3 are heard in the preview", () => {
     await renderPlanPreview(t, { game, beep }, out);
     expect(level(out, 0.05, 2.5)).toBeLessThan(0.002);
   }, 120_000);
+
+  it("compiles Edj v2 opacity, fade_in, blend_mode, and animated zoom in v2OverlayFilter, and audibly ducks A2 via keys.gain_db in renderPlanPreview", async () => {
+    const tFilter = tl([{ src: "game", in: 0, len: 60, rec: 0, link: "c1" }]);
+    tFilter.tracks.V2.items = [
+      {
+        src: "game",
+        in: 0,
+        len: 30,
+        rec: 0,
+        opacity: 0.7,
+        fade_in: 6,
+        blend_mode: "screen",
+        keys: { zoom: [[0, 0.8, "linear"], [29, 1.2, "linear"]] },
+      } as Item,
+    ];
+    const v2 = v2OverlayFilter(tFilter, { game: "/f/game.mp4" }, 1)!;
+    expect(v2.filter).toContain("fade=t=in");
+    expect(v2.filter).toContain("alpha=1");
+    expect(v2.filter).toContain("blend=all_mode=screen");
+    expect(v2.filter).toContain("alphamerge");
+    expect(v2.filter).toContain("eval=frame");
+
+    const tDuck = timeline(true);
+    const tone = path.join(sdir, "duck-song.wav");
+    ff("-f", "lavfi", "-i", "sine=f=660:d=3", tone);
+    tDuck.sources.tone = { versionId: "tone", name: "Song", fps: 30, tc: 0, dur: 90, w: 0, h: 0 };
+    tDuck.tracks.A3.items = [];
+    tDuck.tracks.A2.items = [
+      {
+        src: "tone",
+        in: 0,
+        len: 90,
+        rec: 0,
+        norm_db: -2,
+        keys: {
+          gain_db: [
+            [0, 0, "linear"],
+            [24, 0, "linear"],
+            [30, -24, "linear"],
+            [89, -24, "linear"],
+          ],
+        },
+      } as unknown as Item,
+    ];
+    const mix = sfxMix(tDuck, { game, tone }, 1, "[0:a]", ["A2"])!;
+    expect(mix.filter).toContain("volume='pow(10,");
+    expect(mix.filter).toContain(":eval=frame");
+
+    const out = path.join(sdir, "plan-duck.mp4");
+    await renderPlanPreview(tDuck, { game, tone }, out);
+    const loudPart = level(out, 0.1, 0.7);
+    const duckedPart = level(out, 1.2, 2.0);
+    expect(loudPart).toBeGreaterThan(0.05);
+    expect(loudPart / Math.max(duckedPart, 1e-6)).toBeGreaterThan(4);
+  }, 120_000);
+
+  it("sanitizes flash effect colors to 6-digit hex before interpolating into FFmpeg drawbox", async () => {
+    const { stretchFilter } = await import("./plan-render");
+    const t = timeline(false);
+    const clean = stretchFilter(
+      t,
+      { src: "game", in: 0, len: 30, rec: 0, fx: [{ type: "flash", at: 0.2, dur: 0.1, color: "#ff00aa" }] },
+      { off: 0, frames: 30, speed: 1 },
+      0,
+    );
+    expect(clean).toContain("drawbox=c=0xff00aa@0.85");
+
+    const injected = stretchFilter(
+      t,
+      { src: "game", in: 0, len: 30, rec: 0, fx: [{ type: "flash", at: 0.2, dur: 0.1, color: "#fff:t=fill,geq=0" }] },
+      { off: 0, frames: 30, speed: 1 },
+      0,
+    );
+    expect(injected).toContain("drawbox=c=0xffffff@0.85");
+    expect(injected).not.toContain("geq=0");
+  });
 });
+

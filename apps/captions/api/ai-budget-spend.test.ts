@@ -102,4 +102,29 @@ describe("member API budget on the real store", () => {
     expect(spentThisMonth("cy")).toBeCloseTo(0.014, 5);
     expect(budgetLeft("cy")).toBeCloseTo(1 - 0.014, 5);
   });
+
+  it("blocks concurrent Anthropic calls from racing past the remaining monthly budget (#8)", async () => {
+    const { updateMember, workspaceById } = await import("./lib/workspaces");
+    const ws = workspaceById("ws-1")!;
+    // Reset cy's budget tightly to $0.02 remaining above current spend so only 1 call can hold the reservation at a time
+    const already = spentThisMonth("cy");
+    updateMember(ws, "cy", "owner", { budgetUsd: already + 0.02 });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    const fetchMock = vi.fn(async () => {
+      await firstGate;
+      return jsonResp({ content: [{ type: "text", text: "first" }], usage: USAGE });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const opts = aiFor("cy", "notes", "Notes");
+    const p1 = completeWithFallback("sys", "user", undefined, (t) => t, opts);
+    // Second concurrent call starts while p1 is still in flight and holds the reservation
+    const p2 = completeWithFallback("sys", "user", undefined, (t) => t, opts);
+    await expect(p2).rejects.toThrow(/used up/);
+    releaseFirst();
+    expect(await p1).toBe("first");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
+

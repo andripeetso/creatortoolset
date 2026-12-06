@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Edit } from "../../contracts/editor";
 import { directorDue, revisePrompt } from "../editor/chat";
 import type { ReviseComment } from "../editor/revise";
-import { editorAgentTools } from "./editor-agent";
+import { editorAgentTools, patchEditsOf } from "./editor-agent";
 import { cutEditsOf, editorTools } from "./editor";
 import type { Args, ToolContext } from "./types";
 
@@ -155,7 +155,7 @@ describe("editor_view: what the chat reads before a note", () => {
     expect(text).toContain("V1: V1:0 0:00.00 300f");
     expect(text).toContain("A cutaway is too long");
     expect(text).toContain("Face refinement");
-    expect(text).toContain("House defaults");
+    expect(text).toContain("Brief-first editing defaults");
     expect(text).toContain("l1 (2 takes)");
   });
 });
@@ -402,10 +402,10 @@ describe("the sound effects, the cut's card, the new clips", () => {
 
     // off: false alone is a no-op and rejected as changing nothing
     expect(() => cutEditsOf([{ key: "V2:10", off: false }], items)).toThrow(/changes nothing/);
-    // invalid zoom / pan without zoom / off on V1 / wrong types are rejected
-    expect(() => cutEditsOf([{ key: "V1:0", zoom: 5 }], items)).toThrow(/zoom can't be used/);
-    expect(() => cutEditsOf([{ key: "V2:10", zoom: 1.25 }], items)).toThrow(/zoom can't be used/);
-    expect(() => cutEditsOf([{ key: "V1:0", pan: 10 }], items)).toThrow(/pan can't be used/);
+    // out-of-range zoom / zoom on audio / off on V1 / wrong types are rejected
+    expect(() => cutEditsOf([{ key: "V1:0", zoom: 20 }], items)).toThrow(/zoom can't be used/);
+    expect(() => cutEditsOf([{ key: "V2:10", zoom: -1 }], items)).toThrow(/zoom can't be used/);
+    expect(() => cutEditsOf([{ key: "A1:0", zoom: 1.25 }], items)).toThrow(/zoom can't be used/);
     expect(() => cutEditsOf([{ key: "V1:0", off: true }], items)).toThrow(/off can't be used/);
     expect(() => cutEditsOf([{ key: "V2:10", off: "yes" }], items)).toThrow(/off can't be used/);
   });
@@ -948,4 +948,317 @@ describe("card_make surgical overlays, direct scripts, and editor_view card meta
     expect(out.notes).toEqual(["Raw source frames: active zoom/reframe/crop are not composited in quick look."]);
   });
 });
+
+describe("WS-05 async job/resume scoping, critique skipped handling, and editor_pass_advance", () => {
+  it("editor_critique returns skipped with reason when draft.unchecked is set instead of re-queueing endlessly", async () => {
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") {
+        return { id: EDIT, name: "Tiny", drafts: ["v2"], jobs: [] };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v2` && method === "GET") {
+        return { filed: 1, unchecked: "Not checked before Review: No AI connected" };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const out = (await handler("editor_critique")({ edit: EDIT, version: "v2" }, ctx)) as Record<string, unknown>;
+    expect(out).toEqual({
+      draft: "v2",
+      queued: false,
+      skipped: true,
+      reason: "Not checked before Review: No AI connected",
+    });
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    expect(editorAgentTools.work!("editor_critique", {}, out)).toBeNull();
+  });
+
+  it("editor_critique queues with variant+jobId-scoped WorkCard id (never unscoped edit:<id>:critique)", async () => {
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") {
+        return { id: EDIT, name: "Tiny", drafts: ["v2"], jobs: [] };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v2` && method === "GET") {
+        return { filed: 1 };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v2/critique` && method === "POST") {
+        return {
+          id: EDIT,
+          name: "Tiny",
+          jobs: [{ id: 42, kind: "critique", variant: "v2", state: "queued" }],
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const out = (await handler("editor_critique")({ edit: EDIT, version: "v2" }, ctx)) as Record<string, unknown>;
+    expect(calls.some((c) => c.path === `/api/editor/${EDIT}/drafts/v2/critique` && c.method === "POST")).toBe(true);
+    expect(out).toMatchObject({ id: EDIT, name: "Tiny", draft: "v2", queued: true, jobId: 42 });
+
+    const withJob = editorAgentTools.work!("editor_critique", {}, out);
+    expect(withJob?.card.id).toBe(`edit:${EDIT}:v2:critique:42`);
+    expect(withJob?.resume).toContain("v2");
+
+    const withoutJob = editorAgentTools.work!("editor_critique", {}, { id: EDIT, name: "Tiny", draft: "v2", queued: true });
+    expect(withoutJob?.card.id).toBe(`edit:${EDIT}:v2:critique`);
+  });
+
+  it("editor_pass_advance calls POST /api/editor/:id/pass and emits a scoped work card + resume", async () => {
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}/pass` && method === "POST") {
+        return {
+          id: EDIT,
+          name: "Tiny",
+          passes: { v1: ["broll"] },
+          jobs: [{ id: 77, kind: "broll", variant: "v1", state: "queued" }],
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const out = (await handler("editor_pass_advance")({ edit: EDIT }, ctx)) as Record<string, unknown>;
+    expect(calls[0]).toEqual({ path: `/api/editor/${EDIT}/pass`, method: "POST", body: {} });
+    expect(out).toMatchObject({
+      id: EDIT,
+      name: "Tiny",
+      queued: true,
+      pass: "broll",
+      draft: "v1",
+      drafts: ["v1"],
+      jobId: 77,
+    });
+    const work = editorAgentTools.work!("editor_pass_advance", {}, out);
+    expect(work?.card).toMatchObject({ id: `edit:${EDIT}:v1:pass:77`, kind: "edit", status: "running" });
+    expect(work?.resume).toContain("broll pass");
+  });
+
+  it("attaches clean generic resume prompts to all async editor-agent tools without hardcoded checklist text", () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["editor_patch", { id: EDIT, name: "Tiny", draft: "v1", link: "http://test/review/ast" }],
+      ["sfx_add", { id: EDIT, name: "Tiny", draft: "v1", link: "http://test/review/ast" }],
+      ["card_make", { id: EDIT, name: "Tiny", draft: "v1", cards: 1 }],
+      ["editor_render", { id: EDIT, name: "Tiny", draft: "v1", queued: true }],
+      ["editor_restore", { id: EDIT, name: "Tiny", draft: "v1", queued: true }],
+      ["editor_critique", { id: EDIT, name: "Tiny", draft: "v1", queued: true }],
+      ["editor_step_use", { edit: EDIT, name: "Tiny", queued: true }],
+      ["editor_rebuild", { id: EDIT, name: "Tiny", queued: true }],
+      ["editor_pass_advance", { id: EDIT, name: "Tiny", queued: true, pass: "cards", draft: "v1" }],
+    ];
+    for (const [tool, result] of cases) {
+      const w = editorAgentTools.work!(tool, {}, result);
+      expect(w, `expected work card for ${tool}`).not.toBeNull();
+      expect(w!.resume, `expected resume for ${tool}`).toBeTruthy();
+      expect(w!.resume).not.toContain("note's checklist");
+    }
+  });
+
+  it("patchEditsOf accepts unified V1..V9/A1..A9 fields and emits exact field+reason diagnostics on rejection (WS-07)", () => {
+    const items = [
+      { key: "V1:0", track: "V1", rec: 0, len: 300, label: "Shot 1" },
+      { key: "V2:10", track: "V2", rec: 10, len: 60, label: "Overlay" },
+      { key: "A1:0", track: "A1", rec: 0, len: 300, label: "Voice" },
+    ];
+    const ok = patchEditsOf(
+      [
+        { key: "V1:0", reorder: 1, rot: 12.5, opacity: 0.85, crop: [0.1, 0, 0.1, 0], fade_in: 10, trans: { type: "dissolve", len: 12 } },
+        { key: "V2:10", zoom: 1.5, pan: 40, tilt: -20, speed: 1.25 },
+        { key: "A1:0", move: 15, gainDb: -4, fade_out: 8 },
+        { key: "V1:new1", add: { track: "V1", src: "ver_clip", in: 0, rec: 0, len: 60 }, opacity: 0.9 },
+      ],
+      items,
+    );
+    expect(ok).toHaveLength(4);
+    expect(ok[0]).toMatchObject({ key: "V1:0", reorder: 1, rot: 12.5, opacity: 0.85, edgeCrop: [0.1, 0, 0.1, 0], fade_in: 10, trans: { type: "dissolve", len: 12, at: "center" } });
+    expect(ok[1]).toMatchObject({ key: "V2:10", zoom: 1.5, pan: 40, tilt: -20, speed: 1.25 });
+    expect(ok[2]).toMatchObject({ key: "A1:0", move: 15, gain: -4, fade_out: 8 });
+    expect(ok[3]).toMatchObject({ key: "V1:new1", add: { track: "V1", src: "ver_clip", in: 0, rec: 0, len: 60 }, opacity: 0.9 });
+
+    // Field-specific diagnostic messages
+    expect(() => patchEditsOf([{ key: "V2:10", reorder: 0 }], items)).toThrow(/reorder: reorder is only supported on V1/);
+    expect(() => patchEditsOf([{ key: "A1:0", zoom: 1.5 }], items)).toThrow(/zoom: zoom is only supported on video tracks/);
+    expect(() => patchEditsOf([{ key: "V1:0", opacity: 2 }], items)).toThrow(/opacity: opacity must be a finite number between 0 and 1/);
+    expect(() => patchEditsOf([{ key: "V2:10", crop: [0.6, 0, 0.5, 0] }], items)).toThrow(/crop: crop array must be \[left, top, right, bottom\]/);
+    expect(() => patchEditsOf([{ key: "V1:0", trans: { type: "wipe", len: 10 } }], items)).toThrow(/trans: trans must be null or/);
+  });
+
+  it("timeline_compose sends compose: true PUT, supports staging and work cards, and exposes step label (WS-07)", async () => {
+    expect(editorAgentTools.defs.some((d) => d.name === "timeline_compose")).toBe(true);
+    expect(editorAgentTools.steps?.timeline_compose).toBe("Composing the timeline");
+
+    const beforeTl = timeline({});
+    const afterTl = timeline({ V1: [item("V1", 0, 90, "Intro", "ver_intro", 0)] }, { ver_intro: { name: "Intro", fps: 30, dur: 150 } });
+    let composed = false;
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") return { id: EDIT, name: "Direct", drafts: ["v1"], previews: {} };
+      if (path === `/api/editor/${EDIT}/drafts/v1` && method === "GET") return { timeline: composed ? afterTl : beforeTl };
+      if (path === `/api/editor/${EDIT}/drafts/v1/timeline` && method === "PUT") {
+        composed = true;
+        return { id: EDIT, name: "Direct", drafts: ["v1"] };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const staged = (await handler("timeline_compose")(
+      {
+        edit: EDIT,
+        version: "v1",
+        render: false,
+        timeline: { width: 1920, height: 1080, fps: 30, tracks: { V1: [{ src: "ver_intro", rec: 0, len: 90 }] } },
+      },
+      ctx,
+    )) as Record<string, unknown>;
+    const putCall = calls.find((c) => c.method === "PUT")!;
+    expect(putCall.path).toBe(`/api/editor/${EDIT}/drafts/v1/timeline`);
+    expect(putCall.body).toMatchObject({ compose: true, render: false });
+    expect(staged).toMatchObject({ id: EDIT, draft: "v1", staged: true });
+    expect(editorAgentTools.work!("timeline_compose", { render: false }, staged)).toBeNull();
+
+    // Non-staged compose returns a work card with generic resume prompt
+    const rendered = (await handler("timeline_compose")(
+      {
+        edit: EDIT,
+        version: "v1",
+        timeline: { width: 1920, height: 1080, fps: 30, tracks: { V1: [{ src: "ver_intro", rec: 0, len: 90 }] } },
+      },
+      ctx,
+    )) as Record<string, unknown>;
+    const card = editorAgentTools.work!("timeline_compose", {}, rendered);
+    expect(card?.card).toMatchObject({ id: `cut:${EDIT}:v1`, kind: "edit", status: "running" });
+    expect(card?.resume).toBeTruthy();
+  });
+
+  it("editor_view surfaces Mode/Policy and rich open Review comments (drawings, refs, tEnd ranges, replies) (WS-07)", async () => {
+    const edit = {
+      id: EDIT,
+      name: "Vlog",
+      mode: "direct",
+      policy: { format: "youtube_long", chronology: "preserve", framingMode: "letterbox", brollPolicy: "none", silenceCut: { enabled: false, minSilenceS: 0.45 } },
+      brief: "Keep chronological order",
+      drafts: ["v1"],
+      feedback: [],
+      previews: { v1: { assetId: "ast", n: 1 } },
+      lines: [],
+      flagDefs: [],
+      stepDefs: [],
+      steps: [],
+    };
+    const draft = { notes: [], view };
+    const reviewComments = [
+      { id: "c1", version: 1, parentId: null, t: 2.5, tEnd: 5.0, text: "", author: "maker", resolved: false, drawing: [{ type: "rect" }], refs: [] },
+      { id: "c1r", version: 1, parentId: "c1", t: 2.5, text: "Move logo right", author: "alex", resolved: false, drawing: [], refs: [] },
+      { id: "c2", version: 1, parentId: null, t: 8.0, text: "", author: "maker", resolved: false, drawing: [], refs: [{ id: "r1" }, { id: "r2" }] },
+    ];
+    const { ctx } = fakeCtx((path) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1`) return draft;
+      if (path === `/api/review/assets/ast?quiet=1`) return { comments: reviewComments };
+      return edit;
+    });
+    const { view: text } = (await editorAgentTools.handlers.editor_view!({ edit: EDIT }, ctx)) as { view: string };
+    expect(text).toContain("Mode/Policy: mode=direct; format=youtube_long, chronology=preserve, framing=letterbox, broll=none, silence_cut=off");
+    expect(text).toContain("- c1 at 0:02.50–0:05.00");
+    expect(text).toContain("[1 drawing stroke]");
+    expect(text).toContain('reply ("alex"): "Move logo right"');
+    expect(text).toContain("- c2 at 0:08.00");
+    expect(text).toContain("[2 refs]");
+  });
+
+  it("visual_generate validates inputs, calls POST /drafts/:variant/visual with from_s/to_s, and exposes step label + work card (WS-11)", async () => {
+    expect(editorAgentTools.defs.some((d) => d.name === "visual_generate")).toBe(true);
+    expect(editorAgentTools.steps?.visual_generate).toBe("Generating audio-reactive visualizer");
+
+    // Validation errors
+    const { ctx: badCtx } = fakeCtx(() => ({}));
+    await expect(handler("visual_generate")({ edit: EDIT, version: "v1", style: "", from_s: 0, to_s: 2 }, badCtx)).rejects.toThrow(/style/);
+    await expect(handler("visual_generate")({ edit: EDIT, version: "v1", style: "spectrum", from_s: 2, to_s: 1 }, badCtx)).rejects.toThrow(/from_s < to_s/);
+    await expect(handler("visual_generate")({ edit: EDIT, version: "v1", style: "spectrum", from_s: 0, to_s: 0.1 }, badCtx)).rejects.toThrow(/0\.2/);
+    await expect(handler("visual_generate")({ edit: EDIT, version: "v1", style: "spectrum", from_s: 0, to_s: 2, track: "V10" }, badCtx)).rejects.toThrow(/V1\.\.V9/);
+
+    // Successful staged call (render: false -> no work card)
+    const { ctx, calls } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1/visual` && method === "POST") {
+        const b = body as Args;
+        return {
+          id: EDIT,
+          name: "Tiny",
+          draft: "v1",
+          key: "vis-spectrum-123456",
+          file: "visuals/v1/vis_1.webm",
+          track: b.track ?? "V2",
+          alpha: b.alpha !== false,
+          style: b.style,
+          from_s: b.from_s,
+          to_s: b.to_s,
+          seconds: Number(b.to_s) - Number(b.from_s),
+          ...(b.render === false ? { staged: true } : { queued: true }),
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const staged = (await handler("visual_generate")(
+      { edit: EDIT, version: "v1", style: "spectrum", from_s: 1, to_s: 1.2, palette: ["#000000", "#ff3d9a"], render: false },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(calls[0]).toMatchObject({
+      path: `/api/editor/${EDIT}/drafts/v1/visual`,
+      method: "POST",
+      body: { style: "spectrum", from_s: 1, to_s: 1.2, palette: ["#000000", "#ff3d9a"], render: false },
+    });
+    expect(staged).toMatchObject({ staged: true, track: "V2", alpha: true, style: "spectrum" });
+    expect(editorAgentTools.work!("visual_generate", { render: false }, staged)).toBeNull();
+
+    // Queued call (render: true default -> returns running work card)
+    const queued = (await handler("visual_generate")(
+      { edit: EDIT, version: "v1", style: "radial", from_s: 0, to_s: 3, track: "V4" },
+      ctx,
+    )) as Record<string, unknown>;
+    expect(calls[1]).toMatchObject({
+      path: `/api/editor/${EDIT}/drafts/v1/visual`,
+      method: "POST",
+      body: { style: "radial", from_s: 0, to_s: 3, track: "V4" },
+    });
+    const work = editorAgentTools.work!("visual_generate", {}, queued);
+    expect(work?.card).toMatchObject({ id: `cut:${EDIT}:v1`, kind: "edit", status: "running" });
+    expect(work?.resume).toBeTruthy();
+  });
+
+  it("card_make allows 0.2 s text-free or omitted-text overlays when a custom script is supplied, and still rejects empty text without script (WS-11)", async () => {
+    const script = `function kitFrame(t, card) { document.getElementById("stage").innerHTML = "<svg></svg>"; }`;
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1/cards` && method === "POST") {
+        return { id: EDIT, name: "Tiny", cards: 2, staged: true };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    // Empty text without script still refused
+    await expect(handler("card_make")({ edit: EDIT, version: "v1", cards: [{ text: "", from: 1, to: 2, mode: "overlay" }] }, ctx)).rejects.toThrow(/text must be non-empty/);
+
+    // Empty text and omitted text WITH custom script and 0.2 s duration succeed
+    const out = await handler("card_make")(
+      {
+        edit: EDIT,
+        version: "v1",
+        render: false,
+        cards: [
+          { text: "", from: 1.0, to: 1.2, mode: "overlay", track: "V3", script },
+          { from: 2.0, to: 2.4, mode: "overlay", track: "V3", script },
+        ],
+      },
+      ctx,
+    );
+    expect(out).toMatchObject({ id: EDIT, staged: true });
+    expect(calls[0]).toMatchObject({
+      path: `/api/editor/${EDIT}/drafts/v1/cards`,
+      method: "POST",
+      body: {
+        render: false,
+        cards: [
+          { text: "", from: 1.0, to: 1.2, mode: "overlay", track: "V3", script },
+          { from: 2.0, to: 2.4, mode: "overlay", track: "V3", script },
+        ],
+      },
+    });
+  });
+});
+
 

@@ -62,8 +62,8 @@ export function soundKindOf(e: { song?: boolean; paths: readonly (string | null 
   return e.seconds <= CLEARLY_SHORT_S ? "effect" : null;
 }
 
-/** The kind by length alone: what a file with no listen gets. */
-export const byLength = (seconds: number): Sound => (seconds < SHORT_SOUND_S ? "effect" : "music");
+/** The kind by length alone: short clips (< SHORT_SOUND_S) are sound effects; longer unverified audio stays untagged rather than defaulting to music (protects non-English speech/podcasts). */
+export const byLength = (seconds: number): Sound | null => (seconds < SHORT_SOUND_S ? "effect" : null);
 
 /** What a listen answers: a kind, someone talking, or nothing (no AI to ask, or it failed). */
 export type Heard = Sound | "speech" | null;
@@ -91,7 +91,7 @@ function tagsOf(d: DatabaseSync, assetId: string): { has: Sound | null; off: Set
   return { has: has ? TAG_KIND[has.tag] : null, off: new Set(off.map((o) => o.tag)) };
 }
 
-/** Words in a filename, title, or folder that indicate spoken voiceover/dialogue (never auto-tag as music by length alone). */
+/** Words in a filename, title, or folder that indicate spoken voiceover/dialogue/recordings across languages (never auto-tag as music). */
 const SPEECH_WORDS = new Set([
   "vo",
   "voiceover",
@@ -106,6 +106,23 @@ const SPEECH_WORDS = new Set([
   "podcast",
   "commentary",
   "spoken",
+  "memo",
+  "recording",
+  "episode",
+  "meeting",
+  "lecture",
+  "talk",
+  "kone",
+  "salvestus",
+  "intervjuu",
+  "vestlus",
+  "puhe",
+  "haastattelu",
+  "aufnahme",
+  "sprache",
+  "grabacion",
+  "entrevista",
+  "enregistrement",
 ]);
 
 /** True when any path segment or title names a voiceover/speech recording (e.g. "video-3-vo.wav" or "Voiceovers/take1.m4a"). */

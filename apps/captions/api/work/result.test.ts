@@ -90,7 +90,7 @@ describe("applyResult", () => {
     put("drafts/v2.r2.json", draft(0));
     // the computer's saveDraft moved its v2.json to v2.r2.json and wrote the new cut
     await applyResult(j.id, me.id, result({ put: { "drafts/v2.r2.json": pkg.edit["drafts/v2.json"]!, "drafts/v2.json": JSON.stringify(draft(2)) } }));
-    expect(read("drafts/v2.json")).toEqual(draft(2));
+    expect(read("drafts/v2.json")).toEqual({ ...draft(2), rev: 1 });
     expect(read("drafts/v2.r3.json")).toEqual(draft(1));
     expect(read("drafts/v2.r2.json")).toEqual(draft(0));
   });

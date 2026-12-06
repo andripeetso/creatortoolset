@@ -78,9 +78,11 @@ function lineMeasurer(family: string, fontPx: number) {
   // Match the exact registered browser face weight. This path remains for
   // downloadable ASS sidecars; rendered video uses the CSS surface itself.
   const weight = fontWeightFor(family);
-  let ctx: CanvasRenderingContext2D | null = null;
-  if (typeof document !== "undefined") {
-    ctx = document.createElement("canvas").getContext("2d");
+  type Ctx2D = { font: string; measureText(text: string): { width: number } };
+  let ctx: Ctx2D | null = null;
+  const doc = (globalThis as { document?: { createElement(tag: string): { getContext(kind: string): Ctx2D | null } } }).document;
+  if (doc) {
+    ctx = doc.createElement("canvas").getContext("2d");
     if (ctx) ctx.font = `${weight} ${fontPx}px "${family}"`;
   }
   return (text: string): number =>

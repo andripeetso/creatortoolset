@@ -651,3 +651,43 @@ describe("components: a detached instance's ids", () => {
     expect((pages[0]!.layers[0] as { layers: Layer[] }).layers[0]!.id).toBe("i2.bg");
   });
 });
+
+describe("WS-10: decorative chrome exemption and multi-platform presets", () => {
+  it("exempts decorative chrome (role, counters, @handles) from word-lock while still blocking arbitrary invented body text", () => {
+    const { pages, notes } = cleanPages(
+      [
+        {
+          layers: [
+            text({ text: "Roll the mat out" }),
+            text({ text: "1/6" }),
+            text({ text: "@studio" }),
+            text({ text: "CHAPTER 01", role: "badge" }),
+            text({ text: "Invented extra sentence" }),
+          ],
+        },
+      ],
+      { ...rules, words: ["Roll the mat out"] },
+    );
+    expect(pages[0]!.layers.map((l) => (l.type === "text" ? [l.text, l.role] : null))).toEqual([
+      ["Roll the mat out", undefined],
+      ["1/6", undefined],
+      ["@studio", undefined],
+      ["CHAPTER 01", "badge"],
+    ]);
+    expect(notes).toEqual(["Page 1: “Invented extra sentence” is not in its own words: left out"]);
+  });
+
+  it("exposes non-Instagram presets and platform-filtered safe zones", async () => {
+    const { DESIGN_FORMATS, safeZonesForPlatform } = await import("../../contracts/design");
+    const byId = (id: string) => DESIGN_FORMATS.find((f) => f.id === id);
+    expect(byId("hd_slide")).toMatchObject({ w: 1920, h: 1080 });
+    expect(byId("og_card")).toMatchObject({ w: 1200, h: 630 });
+    expect(byId("linkedin_banner")).toMatchObject({ w: 1584, h: 396 });
+    expect(byId("ad_rect")).toMatchObject({ w: 1200, h: 1200 });
+    expect(byId("a4_doc")).toMatchObject({ w: 1240, h: 1754 });
+    expect(safeZonesForPlatform("youtube").length).toBeGreaterThan(0);
+    expect(safeZonesForPlatform("tiktok").length).toBeGreaterThan(0);
+    expect(safeZonesForPlatform("linkedin").length).toBeGreaterThan(0);
+    expect(safeZonesForPlatform("instagram").every((z) => z.platform === "instagram")).toBe(true);
+  });
+});

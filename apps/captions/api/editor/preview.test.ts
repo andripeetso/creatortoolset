@@ -659,3 +659,439 @@ describe("saidWords", () => {
     expect(saidWords([{ n: 0, why: "The look could not be made" }])).toBe("The look could not be made.");
   });
 });
+
+describe("scrub GOPs and Review peaks/local metadata", () => {
+  it("encodes 1-second keyframes in renderPreview for responsive scrubbing", async () => {
+    const t = timeline();
+    // 2 seconds at 30 fps = 60 frames -> at 1s GOP (30 frames), keyframes at ~0s and ~1s
+    t.tracks.V1.items = [
+      { src: "ver_a", in: 0, len: 30, rec: 0, link: "c1" },
+      { src: "ver_a", in: 30, len: 30, rec: 30, link: "c2" },
+    ];
+    t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: i, len, rec, link }) => ({ src, in: i, len, rec, link }));
+    const out = path.join(dir, "gop-2s.mp4");
+    await renderPreview(t, { ver_a: fixture }, out);
+    const keyPts = ffprobe(out, "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0")
+      .split(/\r?\n/)
+      .map((line) => line.trim().split(","))
+      .filter(([, flags]) => flags?.includes("K"))
+      .map(([pts]) => Number(pts))
+      .filter((n) => Number.isFinite(n));
+    expect(keyPts.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < keyPts.length; i++) {
+      expect(keyPts[i]! - keyPts[i - 1]!).toBeLessThanOrEqual(1.1);
+    }
+  }, 60_000);
+
+  it("fileInReview writes peaks.json alongside the filed version and persists local/localDeviceId", async () => {
+    const { existsSync, copyFileSync } = await import("node:fs");
+    const { fileInReview, previewFile } = await import("./preview");
+    const e = (await createEdit("mem-a", { name: "Peaks check", sources: ["ver_a"] }))!;
+    const t = timeline();
+    const out = previewFile(e.id, "v1");
+    mkdirSync(path.dirname(out), { recursive: true });
+    copyFileSync(fixture, out);
+    await fileInReview(e, "v1", t, [], undefined, { local: "/Users/alice/Peaks.mp4", localDeviceId: "mac-local-1" });
+    const filed = readStep(e.id, "review")?.v1;
+    expect(filed).toBeDefined();
+    const meta = await readMeta(filed!.assetId);
+    expect(meta?.versions[0]?.local).toBe("/Users/alice/Peaks.mp4");
+    expect(meta?.versions[0]?.localDeviceId).toBe("mac-local-1");
+    const peaksFile = path.join(dir, "review", filed!.assetId, `v${filed!.n}`, "peaks.json");
+    expect(existsSync(peaksFile)).toBe(true);
+  }, 60_000);
+});
+
+describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunking", () => {
+  type RItem = import("./preview").RenderItem;
+  type TItem = Timeline["tracks"]["V1"]["items"][number];
+  const v2 = (it: RItem): TItem => it as unknown as TItem;
+  const rgbAt = (file: string, n: number, x: number, y: number, w = 360) => {
+    const rgb = execFileSync(ffmpegCommand(), ["-v", "error", "-i", file, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+    const i = (y * w + x) * 3;
+    return [rgb[i]!, rgb[i + 1]!, rgb[i + 2]!] as const;
+  };
+
+  it("advertises Edj v2 parity in rendersOf and passes handCheck for v2 keys, trans, crop, flip, rot, opacity, norm_db", async () => {
+    const { RENDERS_EDJ, rendersOf } = await import("./preview");
+    const { handCheck } = await import("../../src/lib/nle/check");
+    const { toNle } = await import("../../src/lib/nle/draft");
+
+    expect(RENDERS_EDJ).toBe(2);
+    const t = timeline();
+    t.tracks.V1.items = [
+      v2({ src: "ver_a", in: 0, len: 20, rec: 0, rot: 10, flip: "h", opacity: 0.9 }),
+      v2({ src: "ver_a", in: 20, len: 20, rec: 20, trans: { type: "dissolve", len: 8, at: "center" }, crop: [0.1, 0, 0.1, 0] }),
+    ];
+    t.tracks.A2.items = [
+      v2({
+        src: "ver_a",
+        in: 0,
+        len: 40,
+        rec: 0,
+        norm_db: -3,
+        keys: { gain_db: [[0, 0, "linear"], [20, -18, "linear"]] },
+      }),
+    ];
+    const caps = rendersOf(t);
+    expect(caps.edj_version).toBe(2);
+    expect(caps.tracks.V1).toEqual(expect.arrayContaining(["zoom", "pan", "tilt", "rot", "opacity", "speed", "fade_in", "fade_out", "enabled", "flip", "crop", "freeze", "hidden"]));
+    expect(caps.tracks.V9).toEqual(expect.arrayContaining(["rot", "opacity", "flip", "crop"]));
+    expect(caps.tracks.A2).toEqual(expect.arrayContaining(["gain_db", "speed", "fade_in", "fade_out", "enabled", "mute"]));
+    expect(caps.tracks.A9).toEqual(expect.arrayContaining(["gain_db", "mute"]));
+    expect(handCheck(toNle(t), caps)).toEqual([]);
+  });
+
+  it("never lets transparent, faded, cropped, rotated, blended, keyframed, shifted, or letterboxed V2 clips occlude V1", async () => {
+    const { isOpaqueFullFrame, overlaySpans } = await import("./preview");
+    const t = timeline();
+    t.sources.ver_b = { versionId: "ver_b", name: "Full", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };
+    t.sources.ver_wide = { versionId: "ver_wide", name: "Wide", fps: 30, tc: 0, dur: 90, w: 640, h: 360 };
+    t.sources.ver_alpha = { versionId: "ver_alpha", name: "Alpha", fps: 30, tc: 0, dur: 90, w: 360, h: 640, alpha: true };
+
+    // Matching-aspect opaque full-frame clip IS opaque
+    expect(isOpaqueFullFrame(t, { src: "ver_b", in: 0, len: 15, rec: 0 })).toBe(true);
+
+    // Every non-occluding property must return false
+    const nonOpaque: RItem[] = [
+      { src: "ver_alpha", in: 0, len: 15, rec: 0 },
+      { src: "ver_b", in: 0, len: 15, rec: 0, opacity: 0.7 },
+      { src: "ver_b", in: 0, len: 15, rec: 0, fade_in: 8 },
+      { src: "ver_b", in: 0, len: 15, rec: 0, fade_out: 8 },
+      { src: "ver_b", in: 0, len: 15, rec: 0, crop: [0.25, 0, 0, 0] },
+      { src: "ver_b", in: 0, len: 15, rec: 0, rot: 12 },
+      { src: "ver_b", in: 0, len: 15, rec: 0, blend_mode: "screen" },
+      { src: "ver_b", in: 0, len: 15, rec: 0, keys: { zoom: [[0, 1, "linear"], [15, 1.4, "linear"]] } },
+      { src: "ver_b", in: 0, len: 15, rec: 0, pan: 20 },
+      { src: "ver_wide", in: 0, len: 15, rec: 0, zoom: 1 },
+    ];
+    for (const item of nonOpaque) {
+      expect(isOpaqueFullFrame(t, item)).toBe(false);
+    }
+
+    // Verify overlaySpans routes a faded full-frame V2 clip into `overs`, not `base`
+    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 15, rec: 0, fade_in: 10 }];
+    const spans = overlaySpans(t, { ver_a: fixture, ver_b: blue });
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.base).toBeUndefined();
+    expect(spans[0]!.overs).toHaveLength(1);
+  });
+
+  it("compiles 220 keyframes into a balanced O(log N) tree and audibly ducks A2 music via keys.gain_db", async () => {
+    const { keyExpr } = await import("./preview");
+    const keys = Array.from({ length: 220 }, (_, i) => [i * 3, (i % 2) * -12, "linear"] as [number, number, "linear"]);
+    const expr = keyExpr(keys, 0, 30);
+    // Measure max nesting depth of `if(` in the compiled expression
+    let depth = 0;
+    let maxDepth = 0;
+    for (const ch of expr) {
+      if (ch === "(") {
+        depth++;
+        if (depth > maxDepth) maxDepth = depth;
+      } else if (ch === ")") {
+        depth--;
+      }
+    }
+    expect(maxDepth).toBeLessThan(20);
+
+    // Real render: 2s silent V1 + A2 sine wave ducked from 0 dB (0..0.9s) to -24 dB (1.0..2.0s)
+    const tone = path.join(dir, "duck-tone.wav");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=660:d=3", tone]);
+    const t: Timeline = {
+      name: "Ducking",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_b: { versionId: "ver_b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        music: { versionId: "music", name: "Tone", fps: 30, tc: 0, dur: 90, w: 0, h: 0 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [{ src: "ver_b", in: 0, len: 60, rec: 0 }];
+    t.tracks.A2.items = [
+      v2({
+        src: "music",
+        in: 0,
+        len: 60,
+        rec: 0,
+        keys: {
+          gain_db: [
+            [0, 0, "linear"],
+            [24, 0, "linear"],
+            [30, -24, "linear"],
+            [60, -24, "linear"],
+          ],
+        },
+      }),
+    ];
+    const out = path.join(dir, "duck-out.mp4");
+    await renderPreview(t, { ver_b: blue, music: tone }, out);
+    const loudPart = loud(out, 0.1, 0.7);
+    const duckedPart = loud(out, 1.2, 1.8);
+    expect(loudPart).toBeGreaterThan(0.05);
+    expect(loudPart / Math.max(duckedPart, 1e-6)).toBeGreaterThan(4);
+  }, 60_000);
+
+  it("renders V2 opacity, 4-edge crop, blend_mode, alpha fade_in, and animated zoom keyframes over V1", async () => {
+    const red = path.join(dir, "ws13-red.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0xff0000:s=360x640:r=30:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", red]);
+    const baseTl = (): Timeline => ({
+      name: "V2 FX",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_b: { versionId: "ver_b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        ver_r: { versionId: "ver_r", name: "Red", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    });
+
+    // 1. Opacity 0.5: red over blue -> purple (~127, 0, ~127)
+    const tOp = baseTl();
+    tOp.tracks.V1.items = [{ src: "ver_b", in: 0, len: 15, rec: 0 }];
+    tOp.tracks.V2.items = [v2({ src: "ver_r", in: 0, len: 15, rec: 0, opacity: 0.5 })];
+    const outOp = path.join(dir, "ws13-op.mp4");
+    await renderPreview(tOp, { ver_b: blue, ver_r: red }, outOp);
+    const [or, og, ob] = rgbAt(outOp, 7, 180, 320);
+    expect(or).toBeGreaterThan(80);
+    expect(ob).toBeGreaterThan(80);
+    expect(og).toBeLessThan(40);
+
+    // 2. 4-edge crop (left half cropped away): left is V1 blue, right is V2 red
+    const tCrop = baseTl();
+    tCrop.tracks.V1.items = [{ src: "ver_b", in: 0, len: 15, rec: 0 }];
+    tCrop.tracks.V2.items = [v2({ src: "ver_r", in: 0, len: 15, rec: 0, crop: [0.5, 0, 0, 0] })];
+    const outCrop = path.join(dir, "ws13-crop.mp4");
+    await renderPreview(tCrop, { ver_b: blue, ver_r: red }, outCrop);
+    const [lr, , lb] = rgbAt(outCrop, 7, 60, 320);
+    const [rr, , rb] = rgbAt(outCrop, 7, 300, 320);
+    expect(lb).toBeGreaterThan(180);
+    expect(lr).toBeLessThan(40);
+    expect(rr).toBeGreaterThan(180);
+    expect(rb).toBeLessThan(40);
+
+    // 3. blend_mode "screen" (red over blue -> bright magenta)
+    const tBlend = baseTl();
+    tBlend.tracks.V1.items = [{ src: "ver_b", in: 0, len: 15, rec: 0 }];
+    tBlend.tracks.V2.items = [v2({ src: "ver_r", in: 0, len: 15, rec: 0, blend_mode: "screen" })];
+    const outBlend = path.join(dir, "ws13-blend.mp4");
+    await renderPreview(tBlend, { ver_b: blue, ver_r: red }, outBlend);
+    const [br, bg, bb] = rgbAt(outBlend, 7, 180, 320);
+    expect(br).toBeGreaterThan(180);
+    expect(bb).toBeGreaterThan(180);
+    expect(bg).toBeLessThan(40);
+
+    // 4. Alpha fade_in over V1 blue: frame 0 is blue, frame 15 is red
+    const tFade = baseTl();
+    tFade.tracks.V1.items = [{ src: "ver_b", in: 0, len: 20, rec: 0 }];
+    tFade.tracks.V2.items = [{ src: "ver_r", in: 0, len: 20, rec: 0, fade_in: 12 }];
+    const outFade = path.join(dir, "ws13-fade.mp4");
+    await renderPreview(tFade, { ver_b: blue, ver_r: red }, outFade);
+    const [f0r, , f0b] = rgbAt(outFade, 0, 180, 320);
+    const [f15r, , f15b] = rgbAt(outFade, 15, 180, 320);
+    expect(f0b).toBeGreaterThan(180);
+    expect(f0r).toBeLessThan(40);
+    expect(f15r).toBeGreaterThan(180);
+    expect(f15b).toBeLessThan(40);
+
+    // 5. Animated zoom keyframes on V2 red (0.5 -> 1.0) over V1 blue: corner is blue at frame 0, red at frame 28
+    const tKey = baseTl();
+    tKey.tracks.V1.items = [{ src: "ver_b", in: 0, len: 30, rec: 0 }];
+    tKey.tracks.V2.items = [v2({ src: "ver_r", in: 0, len: 30, rec: 0, keys: { zoom: [[0, 0.5, "linear"], [29, 1.0, "linear"]] } })];
+    const outKey = path.join(dir, "ws13-keys.mp4");
+    await renderPreview(tKey, { ver_b: blue, ver_r: red }, outKey);
+    const [k0r, , k0b] = rgbAt(outKey, 0, 20, 20);
+    const [k28r, , k28b] = rgbAt(outKey, 28, 20, 20);
+    expect(k0b).toBeGreaterThan(180);
+    expect(k0r).toBeLessThan(40);
+    expect(k28r).toBeGreaterThan(180);
+    expect(k28b).toBeLessThan(40);
+  }, 120_000);
+
+  it("renders V1 dissolve and dip_black transitions with audio acrossfade and exact timeline frame count", async () => {
+    const redA = path.join(dir, "ws13-tr-red.mp4");
+    const greenA = path.join(dir, "ws13-tr-green.mp4");
+    const blueA = path.join(dir, "ws13-tr-blue.mp4");
+    for (const [f, c, freq] of [
+      [blueA, "0x0000ff", 330],
+      [redA, "0xff0000", 440],
+      [greenA, "0x00ff00", 550],
+    ] as const) {
+      execFileSync(ffmpegCommand(), [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", `color=c=${c}:s=360x640:r=30:d=3`,
+        "-f", "lavfi", "-i", `sine=f=${freq}:d=3`,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", f,
+      ]);
+    }
+    const t: Timeline = {
+      name: "Transitions",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        b: { versionId: "b", name: "Blue", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        r: { versionId: "r", name: "Red", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+        g: { versionId: "g", name: "Green", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [
+      { src: "b", in: 10, len: 30, rec: 0, link: "c1" },
+      v2({ src: "r", in: 10, len: 30, rec: 30, link: "c2", trans: { type: "dissolve", len: 12, at: "center" } }),
+      v2({ src: "g", in: 10, len: 30, rec: 60, link: "c3", trans: { type: "dip_black", len: 12, at: "center" } }),
+    ];
+    t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: i, len, rec, link }) => ({ src, in: i, len, rec, link }));
+    const out = path.join(dir, "ws13-trans.mp4");
+    await renderPreview(t, { b: blueA, r: redA, g: greenA }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(90);
+    // Mid-dissolve at cut 30: both red and blue present
+    const [dr, , db] = rgbAt(out, 30, 180, 320);
+    expect(dr).toBeGreaterThan(70);
+    expect(db).toBeGreaterThan(70);
+    // dip_black window (frames 54..66) hits pure black in the dip before fading up to green
+    const [kr, kg, kb] = rgbAt(out, 57, 180, 320);
+    expect(kr).toBeLessThan(15);
+    expect(kg).toBeLessThan(15);
+    expect(kb).toBeLessThan(15);
+    const [, gg] = rgbAt(out, 70, 180, 320);
+    expect(gg).toBeGreaterThan(200);
+  }, 90_000);
+
+  it("renders Ken Burns zoom keyframes + fade_in/fade_out on an extensionless still image blob", async () => {
+    const stillBlob = path.join(dir, "ws13-kenburns-blob");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc2=s=360x640:r=1:d=1",
+      "-frames:v", "1", "-f", "image2", "-c:v", "png", stillBlob,
+    ]);
+    const t: Timeline = {
+      name: "Ken Burns",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        img: { versionId: "img", name: "Slide", fps: 30, tc: 0, dur: 0, w: 360, h: 640, mediaKind: "image" },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [
+      v2({
+        src: "img",
+        in: 0,
+        len: 30,
+        rec: 0,
+        fade_in: 6,
+        fade_out: 6,
+        keys: { zoom: [[0, 1.0, "linear"], [29, 1.5, "linear"]] },
+      }),
+    ];
+    const out = path.join(dir, "ws13-kenburns.mp4");
+    await renderPreview(t, { img: stillBlob }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
+    const f0 = frame(out, 0);
+    const f10 = frame(out, 10);
+    const f22 = frame(out, 22);
+    const mean = (b: Buffer) => b.reduce((a, v) => a + v, 0) / b.length;
+    expect(mean(f0)).toBeLessThan(20);
+    expect(mean(f10)).toBeGreaterThan(40);
+    // Zoom changes pixel content between frame 10 and frame 22
+    let diff = 0;
+    for (let i = 0; i < f10.length; i++) diff += Math.abs(f10[i]! - f22[i]!);
+    expect(diff / f10.length).toBeGreaterThan(5);
+  }, 60_000);
+
+  it("batches 24 clips into <= 3 chunks (respecting transition boundaries) and renders exact total frames", async () => {
+    const { CHUNK_CLIPS, planRenderChunks } = await import("./preview");
+    expect(CHUNK_CLIPS).toBe(12);
+
+    const syntheticPieces = Array.from({ length: 24 }, (_, i) => ({
+      v: { src: "ver_a", in: 0, len: 5, rec: i * 5 },
+      at: i * 5,
+      frames: 5,
+      overs: [],
+      tailPad: i === 11 ? 2 : 0,
+      headPad: i === 12 ? 2 : 0,
+      ...(i === 12 ? { transFromPrev: { type: "dissolve" as const, len: 4 } } : {}),
+    }));
+    const chunks = planRenderChunks(syntheticPieces);
+    expect(chunks.length).toBeLessThanOrEqual(3);
+    // No chunk may start with a piece that has transFromPrev (transition boundary stays intact)
+    for (const c of chunks) expect(c[0]!.transFromPrev).toBeUndefined();
+
+    // Real 24-clip renderPreview
+    const t: Timeline = {
+      name: "24 Clips",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_a: { versionId: "ver_a", name: "Take", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = Array.from({ length: 24 }, (_, i) => ({
+      src: "ver_a",
+      in: (i % 6) * 10,
+      len: 5,
+      rec: i * 5,
+      link: `c${i}`,
+    }));
+    t.tracks.A1.items = t.tracks.V1.items.map(({ src, in: inn, len, rec, link }) => ({ src, in: inn, len, rec, link }));
+    const out = path.join(dir, "ws13-24clips.mp4");
+    await renderPreview(t, { ver_a: fixture }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(120);
+    expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
+  }, 120_000);
+
+  it("opacityFilters emits uppercase T (not lowercase t) in FFmpeg geq alpha expression", async () => {
+    const { opacityFilters } = await import("./preview");
+    const item = {
+      src: "ver_a",
+      in: 0,
+      len: 30,
+      rec: 0,
+      keys: { opacity: [[0, 0.2, "linear"], [29, 0.9, "linear"]] as [number, number, "linear"][] },
+    };
+    const overlayGeq = opacityFilters(item, true, 0, 30, [0, 1]).find((f) => f.startsWith("geq="));
+    expect(overlayGeq).toBeDefined();
+    expect(overlayGeq).toContain("a='alpha(X,Y)*");
+    expect(overlayGeq).toContain("T*30");
+    expect(overlayGeq).not.toMatch(/[^A-Za-z]t[^A-Za-z]/);
+
+    const v1Geq = opacityFilters(item, false, 0, 30, [0, 1]).find((f) => f.startsWith("geq="));
+    expect(v1Geq).toBeDefined();
+    expect(v1Geq).toContain("geq=r='r(X,Y)*");
+    expect(v1Geq).toContain("T");
+    expect(v1Geq).not.toMatch(/[^A-Za-z]t[^A-Za-z]/);
+  });
+
+  it("editLeaves never blocks while unblurred (marks asFilmed and queues blur in background) and marks blurred once rendered", async () => {
+    const { editLeaves } = await import("./preview");
+    const db = libraryDb();
+    db.exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at)
+        VALUES ('lib_blur_gate', 'mem-a', 'BlurLib', 'local', '{"blurFaces":true}', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at, blur)
+        VALUES ('ast_blur_gate', 'lib_blur_gate', 'video', 'Private Face', 'mem-a', 0, 'yes');
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at)
+        VALUES ('ver_blur_gate', 'ast_blur_gate', 1, 'k_blur', 100, 'sha_blur', 'ready', 'mem-a', 0);
+    `);
+    const e = (await createEdit("mem-a", { name: "Blur Gate Test", sources: ["ver_blur_gate"] }))!;
+    expect(editLeaves(e.id, "v1")).toEqual({ ok: true, mark: "asFilmed" });
+    // Once a blurred render exists for the clip, editLeaves marks the cut as blurred
+    db.exec(`
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, blurred_of, state, created_by, created_at)
+        VALUES ('ver_blur_done', 'ast_blur_gate', 2, 'k_blur_done', 100, 'sha_blur_done', 'sha_blur', 'ready', 'mem-a', 1);
+    `);
+    expect(editLeaves(e.id, "v1")).toEqual({ ok: true, mark: "blurred" });
+  });
+});
+

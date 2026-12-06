@@ -86,6 +86,7 @@ beforeAll(() => {
   const ff = (...args: string[]) => execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", ...args]);
   ff("-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", media("clip.mp4"));
   ff("-f", "lavfi", "-i", "sine=duration=2", media("short.m4a"));
+  ff("-f", "lavfi", "-i", "sine=duration=25", "-metadata", "artist=Tiny Band", media("song.m4a"));
   ff("-f", "lavfi", "-i", "sine=duration=25", media("long.m4a"));
   ff("-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1", media("still.jpg"));
   const add = libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES (?, 'local', ?, 'local', 0)");
@@ -155,12 +156,15 @@ describe("organize", () => {
     expect(folderOf("vid-kept")).toEqual(["Graphics"]);
   });
 
-  it("a sound under 20 s is a sound effect, a longer one music; a picture goes to Graphics; Default folders make and file nothing", async () => {
+  it("a sound under 20 s is a sound effect, a confirmed song is music, unverified longer audio stays unfiled; a picture goes to Graphics; Default folders make and file nothing", async () => {
     await probed("lib_ai", "snd-short", "audio", media("short.m4a"));
+    await probed("lib_ai", "snd-song", "audio", media("song.m4a"));
     await probed("lib_ai", "snd-long", "audio", media("long.m4a"));
     await probed("lib_ai", "pic", "image", media("still.jpg"));
-    expect([folderOf("snd-short"), folderOf("snd-long"), folderOf("pic")]).toEqual([["Sound effects"], ["Music"], ["Graphics"]]);
+    expect([folderOf("snd-short"), folderOf("snd-song"), folderOf("snd-long"), folderOf("pic")]).toEqual([["Sound effects"], ["Music"], [], ["Graphics"]]);
     expect(libraryDb().prepare("SELECT tag, source FROM asset_tags WHERE asset_id = 'snd-short'").all()).toEqual([{ tag: "sound effect", source: "ai" }]);
+    expect(libraryDb().prepare("SELECT tag, source FROM asset_tags WHERE asset_id = 'snd-song'").all()).toEqual([{ tag: "music", source: "ai" }]);
+    expect(libraryDb().prepare("SELECT tag, source FROM asset_tags WHERE asset_id = 'snd-long'").all()).toEqual([]);
 
     await organize("lib_def", { organize: "default" });
     expect(folders("lib_def")).toHaveLength(0); // Default folders make no folder up front (UNIFIED-PRD §4.9)

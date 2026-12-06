@@ -21,6 +21,7 @@ const MIME: [RegExp, string][] = [
   [/\.png$/i, "image/png"],
   [/\.webp$/i, "image/webp"],
   [/\.gif$/i, "image/gif"],
+  [/\.svg$/i, "image/svg+xml"],
   [/\.heic$/i, "image/heic"],
   [/\.heif$/i, "image/heif"],
   [/\.dng$/i, "image/x-adobe-dng"],
@@ -53,6 +54,10 @@ const EXT: Record<string, string> = {
   "image/png": ".png",
   "image/webp": ".webp",
   "image/gif": ".gif",
+  "image/svg+xml": ".svg",
+  "image/heic": ".heic",
+  "image/heif": ".heif",
+  "image/tiff": ".tiff",
 };
 
 /** The name an original downloads as: the file's own name when it is read where it is, else its title with its type's extension. */

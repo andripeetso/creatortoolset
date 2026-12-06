@@ -71,4 +71,24 @@ describe("editor step registry", () => {
     const job = claimStep(db, claimableBy(["fake-kind"]), 300, 1000, "edit_jobs");
     expect(job).toMatchObject({ kind: "fake-kind", state: "running", attempts: 1 });
   });
+
+  it("never starves eligible server jobs behind 200+ blocked device-bound jobs from an offline Mac or other tenants", () => {
+    // 1) 250 blocked jobs from one offline user across multiple edits + 1 eligible job for another user behind them
+    for (let i = 0; i < 250; i++) {
+      enqueueJob(db, "lib_1", `ed_offline_${i}:v1`, "preview", "offline_user", false, "edit_jobs");
+    }
+    enqueueJob(db, "lib_1", "ed_ready_bob:v1", "broll", "bob", false, "edit_jobs");
+
+    const claimedBob = claimStep(db, "server", 300, 2000, "edit_jobs", undefined, (j) => j.actor === "bob");
+    expect(claimedBob).toMatchObject({ version_id: "ed_ready_bob:v1", kind: "broll", actor: "bob", state: "running" });
+
+    // 2) Adversarial case: 250 distinct offline actors (1 job each) before actor #251's eligible job (forces pagination past 200)
+    for (let i = 0; i < 250; i++) {
+      enqueueJob(db, "lib_1", `ed_tenant_${i}:v1`, "preview", `tenant_${i}`, false, "edit_jobs");
+    }
+    enqueueJob(db, "lib_1", "ed_tenant_ready:v1", "broll", "tenant_ready", false, "edit_jobs");
+
+    const claimedPaginated = claimStep(db, "server", 300, 2000, "edit_jobs", undefined, (j) => j.actor === "tenant_ready");
+    expect(claimedPaginated).toMatchObject({ version_id: "ed_tenant_ready:v1", kind: "broll", actor: "tenant_ready", state: "running" });
+  });
 });

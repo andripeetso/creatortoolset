@@ -9,7 +9,7 @@ import type { Edit } from "@contracts/editor";
 import { GradeFilter, GradePanel } from "@/components/GradePanel";
 import { FacePanel } from "@/components/FacePanel";
 import type { Grade } from "@contracts/grade";
-import { loudest, peaks } from "@/lib/waveform";
+import { loudest, peaks, wavePeaks } from "@/lib/waveform";
 import { askMediaFolder, localMediaFiles, localMediaUrl } from "@/lib/local-files";
 import { allowFolders, awayLine as originalsAway, findOriginals, foldersToAllow, openOriginals, type Originals } from "@/lib/relink";
 import { WORDS } from "@/lib/wording";
@@ -191,9 +191,13 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once the library's answer is in
   }, [paths, waiting]);
-  const placed = Object.entries(here ?? {}).flatMap(([s, c]) => (c.state === "here" && c.url ? [[s, c] as const] : []));
-  const found: Record<string, string> = { ...originals?.found, ...Object.fromEntries(placed.map(([s, c]) => [s, c.path])) };
-  const urls: Record<string, string> = Object.fromEntries(placed.map(([s, c]) => [s, c.url]));
+  const { found, urls } = useMemo(() => {
+    const placed = Object.entries(here ?? {}).flatMap(([s, c]) => (c.state === "here" && c.url ? [[s, c] as const] : []));
+    return {
+      found: { ...originals?.found, ...Object.fromEntries(placed.map(([s, c]) => [s, c.path])) } as Record<string, string>,
+      urls: Object.fromEntries(placed.map(([s, c]) => [s, c.url])) as Record<string, string>,
+    };
+  }, [here, originals]);
   const urlOf = (s: string) => urls[s] ?? localMediaUrl(found[s]);
   const allowOriginals = async () => {
     if (originals) setOriginals(await findOriginals(originals, store()));
@@ -204,8 +208,8 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     if (originals) void foldersToAllow(originals).then(setToAllow, () => {});
   }, [originals]);
   const { edits: handEdits, hole } = hist.now;
-  const { edits: sentEdits, holes: sentHoles } = sentOf(sent);
-  const planEdits = stackEdits([sentEdits, handEdits]);
+  const { edits: sentEdits, holes: sentHoles } = useMemo(() => sentOf(sent), [sent]);
+  const planEdits = useMemo(() => stackEdits([sentEdits, handEdits]), [sentEdits, handEdits]);
 
   // the timeline of this version (404 when it has none)
   useEffect(() => {
@@ -220,7 +224,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   }, [api, version.n, version.timeline]);
 
   // the audio lanes' waveforms: the voice on A1 and the rest of the sound on the others (the
-  // version's stems), else the video's own sound on every one (an imported timeline)
+  // version's stems), else compact precomputed /peaks JSON (falling back to the video's sound, capped at 30 MB)
   const [waves, setWaves] = useState<Record<string, Float32Array> | null>(null);
   const [clipWaves, setClipWaves] = useState<Record<string, Float32Array> | null>(null);
   const stems = version.stems;
@@ -233,7 +237,11 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         Promise.all(stems.groups.map((g) => peaks(api.stem(version, `${g.key}.original.m4a`)))).then(loudest),
         peaks(api.stem(version, "rest.m4a")),
       ]).then(([A1, rest]) => ({ A1, "*": rest }))
-      : peaks(api.media(version, "play")).then((mix) => ({ "*": mix }));
+      : (() => {
+        const playUrl = api.media(version, "play");
+        const peaksUrl = playUrl.replace(/\/play(\?|$)/, "/peaks$1");
+        return (peaksUrl !== playUrl ? wavePeaks(peaksUrl).catch(() => peaks(playUrl)) : peaks(playUrl)).then((mix) => ({ "*": mix }));
+      })();
     got.then((w) => !gone && setWaves(w), () => {});
     return () => {
       gone = true;
@@ -241,11 +249,64 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per version and its sound
   }, [api, version.n, version.timeline, version.status, version.removed, stems]);
 
-  // the playhead, for the timeline's cursor
+  // the playhead, for the timeline's cursor: event-driven when paused, 200ms ticks only while playing
   useEffect(() => {
-    const t = window.setInterval(() => setTime(slots.current.player.video()?.currentTime ?? 0), 200);
-    return () => window.clearInterval(t);
-  }, []);
+    let timer: number | null = null;
+    let retry: number | null = null;
+    let attached: HTMLVideoElement | null = null;
+    const sync = () => setTime(attached?.currentTime ?? 0);
+    const stopTick = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTick = () => {
+      if (timer === null) timer = window.setInterval(sync, 200);
+    };
+    const onPlay = () => {
+      sync();
+      startTick();
+    };
+    const onPause = () => {
+      stopTick();
+      sync();
+    };
+    const bind = () => {
+      const el = slots.current.player.video();
+      if (!el) return false;
+      attached = el;
+      sync();
+      if (typeof el.addEventListener === "function") {
+        el.addEventListener("play", onPlay);
+        el.addEventListener("pause", onPause);
+        el.addEventListener("ended", onPause);
+        el.addEventListener("seeked", sync);
+        el.addEventListener("loadedmetadata", sync);
+        if (!el.paused && !el.ended) startTick();
+      }
+      return true;
+    };
+    if (!bind()) {
+      retry = window.setInterval(() => {
+        if (bind() && retry !== null) {
+          window.clearInterval(retry);
+          retry = null;
+        }
+      }, 250);
+    }
+    return () => {
+      stopTick();
+      if (retry !== null) window.clearInterval(retry);
+      if (attached && typeof attached.removeEventListener === "function") {
+        attached.removeEventListener("play", onPlay);
+        attached.removeEventListener("pause", onPause);
+        attached.removeEventListener("ended", onPause);
+        attached.removeEventListener("seeked", sync);
+        attached.removeEventListener("loadedmetadata", sync);
+      }
+    };
+  }, [version.n, version.status]);
 
   // what the comment box shows and carries: the edits with an open reframe made (as Send does), and the placeholder.
   // Keyed on state only: the slot's `sent` array is new on every render, and a dependency on it would loop.
@@ -324,18 +385,15 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
 
   // the planned edits as the player plays them: the open comments' edits and the ones being made (an edge being dragged
   // plays as it goes), cut at their frames; placeholders sent and being written. Off = the cut as rendered.
-  const playEdits = live
-    ? stackEdits([sentEdits, live.reduce((acc, [i, p]) => layOn(sentEdits, acc, i.key, i.label, p), handEdits)])
-    : planEdits;
-  const plan = view && previewOn
-    ? playPlan(splitView(view, playEdits), playEdits, [...sentHoles, ...(hole ? [{ ...hole, text: text.trim() || hole.text }] : [])])
-    : null;
-  // played from the originals, only while there are edits (else the cut plays as rendered, its voice controls on): each
-  // voice clip from its recording and the rest of the sound (music, effects) from the cut's own stem between the skips
-  // and holds; a version without stems (an imported timeline) plays every audio lane from its files
-  const soundLanes = version.stems ? ["A1"] : (view?.tracks ?? []).filter((t) => t.id[0] === "A").map((t) => t.id);
+  const playEdits = useMemo(
+    () => (live ? stackEdits([sentEdits, live.reduce((acc, [i, p]) => layOn(sentEdits, acc, i.key, i.label, p), handEdits)]) : planEdits),
+    [live, sentEdits, handEdits, planEdits],
+  );
   // the voice clips' files: all found = played from them; else the header offers to find them
-  const voiceFiles = [...new Set((view?.tracks.find((t) => t.id === "A1")?.items ?? []).flatMap((i) => i.src && paths?.[i.src] ? [i.src] : []))];
+  const voiceFiles = useMemo(
+    () => [...new Set((view?.tracks.find((t) => t.id === "A1")?.items ?? []).flatMap((i) => i.src && paths?.[i.src] ? [i.src] : []))],
+    [view, paths],
+  );
   const filesFound = voiceFiles.filter((s) => found[s]).length;
   const originalsOn = voiceFiles.length > 0 && filesFound === voiceFiles.length;
   // what this computer said of the voice clips that are library clips: one folder to allow, or why they don't play
@@ -348,67 +406,91 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   // what this Mac said of the files by path: a drive away, or a folder waiting for an OK (with its Allow); else the reach text
   const pathAway = originals && lost.length > 0 ? originalsAway(originals) : null;
   const pathLine = pathAway === WORDS.needsOk && !toAllow.length ? null : pathAway;
-  // not with a speed edit: Web Audio would change the voice's pitch with its rate, where the rendered cut keeps it
-  const sound = view && plan && originalsOn && !plan.rates?.length && (plan.skips.length + plan.mutes.length + plan.holds.length > 0) ? [
-    ...soundPieces(splitView(view, playEdits), playEdits, plan, soundLanes)
-      .filter((p) => found[p.src]).map((p) => ({ ...p, src: urlOf(p.src) })),
-    ...(version.stems ? renderPieces(plan, Math.round(version.duration * view.fps), view.fps, api.stem(version, "rest.m4a")) : []),
-  ] : null;
-  // and the talent shots from their camera originals, framed as cut: a shot made longer shows the take past the cut
-  const picture = sound && view ? picturePieces(splitView(view, playEdits), playEdits, plan!, (s) => !!found[s])
-    .filter((p) => found[p.src])
-    .map(({ src, at, frames, offset, rate, zoom, pan, tilt }) => {
-      const box = cameraIn({ zoom, pan, tilt }, { x: 0, y: 0, k: 1 }, view.width, view.height);
-      return { src: urlOf(src), at, frames, offset, ...(rate ? { rate } : {}), x: box.x, y: box.y, s: box.s };
-    }) : null;
   // each sound clip's own waveform from its file, once the files are found: the timeline draws a clip and what its
   // edges are pulled out to from it (`waves[item.key]`, the file from its first second), so a stretched edge shows the
-  // words that are really there. Sound files only: a camera file would be decoded whole for its sound.
+  // words that are really there. Sound files only, capped at 25 MB with max 2 concurrent decodes to prevent WKWebView OOM.
+  const LOCAL_WAVE_MAX_BYTES = 25 * 1024 * 1024;
+  const LOCAL_WAVE_CONCURRENCY = 2;
   const audioFile = (p: string) => /\.(wav|aif|aiff|m4a|mp3|flac|caf)$/i.test(p);
   const waveFiles = originalsOn ? Object.entries(found).filter(([, p]) => audioFile(p)) : [];
   const waveKey = JSON.stringify(waveFiles);
   useEffect(() => {
     if (!waveFiles.length || !view) return void setClipWaves(null);
     let gone = false;
-    Promise.all(waveFiles.map(([src]) => peaks(urlOf(src)).then((d): [string, Float32Array] => [src, d], () => null)))
-      .then((got) => {
-        if (gone) return;
-        const bySrc = Object.fromEntries(got.filter((g): g is [string, Float32Array] => !!g));
-        const out: Record<string, Float32Array> = {};
-        for (const t of view.tracks) {
-          if (t.id[0] !== "A") continue;
-          for (const it of t.items) if (it.src && bySrc[it.src]) out[it.key] = bySrc[it.src];
-        }
-        setClipWaves(Object.keys(out).length ? out : null);
-      });
+    const got: ([string, Float32Array] | null)[] = new Array(waveFiles.length).fill(null);
+    let next = 0;
+    const worker = async () => {
+      while (!gone && next < waveFiles.length) {
+        const idx = next++;
+        const [src] = waveFiles[idx];
+        got[idx] = await peaks(urlOf(src), LOCAL_WAVE_MAX_BYTES).then((d): [string, Float32Array] => [src, d], () => null);
+      }
+    };
+    const workers = Array.from({ length: Math.min(LOCAL_WAVE_CONCURRENCY, waveFiles.length) }, worker);
+    void Promise.all(workers).then(() => {
+      if (gone) return;
+      const bySrc = Object.fromEntries(got.filter((g): g is [string, Float32Array] => !!g));
+      const out: Record<string, Float32Array> = {};
+      for (const t of view.tracks) {
+        if (t.id[0] !== "A") continue;
+        for (const it of t.items) if (it.src && bySrc[it.src]) out[it.key] = bySrc[it.src];
+      }
+      setClipWaves(Object.keys(out).length ? out : null);
+    });
     return () => {
       gone = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per set of found files
   }, [waveKey, view]);
-  const planned = !!plan && (plan.skips.length + plan.mutes.length + plan.holds.length + plan.cards.length + plan.frames.length + plan.grades.length > 0);
-  // the shot being graded plays the panel's grade over its whole span while the panel is open, in place of the shot's
-  // planned grades (while the reframe window is open the picture takes no look)
-  const shotLook = colour && liveGrade && !crop ? { from: colour.rec, to: colour.rec + colour.len, was: colour.grade, grade: liveGrade } : null;
-  const grades = (plan?.grades ?? []).filter((g) => !shotLook || g.to <= shotLook.from || g.from >= shotLook.to);
-  // what the player is told: skips, holds, mutes and reframes as they are, the cards (B-roll, graphics, placeholders,
-  // gone ones too: the page draws them), and the grades as looks over their spans. A plug-in's clip plays in its card for managers only.
-  const play: ReviewPlayPlan | null = view && (planned || shotLook) ? {
-    fps: view.fps || version.fps || 25,
-    skips: plan?.skips ?? [],
-    mutes: plan?.mutes ?? [],
-    holds: plan?.holds ?? [],
-    cards: plan?.cards.map((c) => toCard(c, manage, hooks.clipSrc)) ?? [],
-    frames: plan?.frames ?? [],
-    ...(plan?.rates?.length ? { rates: plan.rates } : {}),
-    looks: crop ? [] : [
-      ...grades.map((g, i) => ({ from: g.from, to: g.to, filter: `url(#${gradeId(i)})` })),
-      ...(shotLook ? [{ from: shotLook.from, to: shotLook.to, filter: `url(#${LIVE_GRADE})` }] : []),
-    ],
-    ...(sound ? { sound } : {}),
-    ...(picture?.length ? { picture } : {}),
-  } : null;
-  const playJson = JSON.stringify(play);
+
+  // memoized so 200ms playhead ticks never re-run splitView, playPlan, or JSON.stringify
+  const { planned, shotLook, grades, play, playJson } = useMemo(() => {
+    const split = view && previewOn ? splitView(view, playEdits) : null;
+    const plan = split
+      ? playPlan(split, playEdits, [...sentHoles, ...(hole ? [{ ...hole, text: text.trim() || hole.text }] : [])])
+      : null;
+    // played from the originals, only while there are edits (else the cut plays as rendered, its voice controls on): each
+    // voice clip from its recording and the rest of the sound (music, effects) from the cut's own stem between the skips
+    // and holds; a version without stems (an imported timeline) plays every audio lane from its files
+    const soundLanes = version.stems ? ["A1"] : (view?.tracks ?? []).filter((t) => t.id[0] === "A").map((t) => t.id);
+    // not with a speed edit: Web Audio would change the voice's pitch with its rate, where the rendered cut keeps it
+    const sound = split && view && plan && originalsOn && !plan.rates?.length && (plan.skips.length + plan.mutes.length + plan.holds.length > 0) ? [
+      ...soundPieces(split, playEdits, plan, soundLanes)
+        .filter((p) => found[p.src]).map((p) => ({ ...p, src: urlOf(p.src) })),
+      ...(version.stems ? renderPieces(plan, Math.round(version.duration * view.fps), view.fps, api.stem(version, "rest.m4a")) : []),
+    ] : null;
+    // and the talent shots from their camera originals, framed as cut: a shot made longer shows the take past the cut
+    const picture = sound && split && view ? picturePieces(split, playEdits, plan!, (s) => !!found[s])
+      .filter((p) => found[p.src])
+      .map(({ src, at, frames, offset, rate, zoom, pan, tilt }) => {
+        const box = cameraIn({ zoom, pan, tilt }, { x: 0, y: 0, k: 1 }, view.width, view.height);
+        return { src: urlOf(src), at, frames, offset, ...(rate ? { rate } : {}), x: box.x, y: box.y, s: box.s };
+      }) : null;
+    const planned = !!plan && (plan.skips.length + plan.mutes.length + plan.holds.length + plan.cards.length + plan.frames.length + plan.grades.length > 0);
+    // the shot being graded plays the panel's grade over its whole span while the panel is open, in place of the shot's
+    // planned grades (while the reframe window is open the picture takes no look)
+    const shotLook = colour && liveGrade && !crop ? { from: colour.rec, to: colour.rec + colour.len, was: colour.grade, grade: liveGrade } : null;
+    const grades = (plan?.grades ?? []).filter((g) => !shotLook || g.to <= shotLook.from || g.from >= shotLook.to);
+    // what the player is told: skips, holds, mutes and reframes as they are, the cards (B-roll, graphics, placeholders,
+    // gone ones too: the page draws them), and the grades as looks over their spans. A plug-in's clip plays in its card for managers only.
+    const play: ReviewPlayPlan | null = view && (planned || shotLook) ? {
+      fps: view.fps || version.fps || 25,
+      skips: plan?.skips ?? [],
+      mutes: plan?.mutes ?? [],
+      holds: plan?.holds ?? [],
+      cards: plan?.cards.map((c) => toCard(c, manage, hooks.clipSrc)) ?? [],
+      frames: plan?.frames ?? [],
+      ...(plan?.rates?.length ? { rates: plan.rates } : {}),
+      looks: crop ? [] : [
+        ...grades.map((g, i) => ({ from: g.from, to: g.to, filter: `url(#${gradeId(i)})` })),
+        ...(shotLook ? [{ from: shotLook.from, to: shotLook.to, filter: `url(#${LIVE_GRADE})` }] : []),
+      ],
+      ...(sound ? { sound } : {}),
+      ...(picture?.length ? { picture } : {}),
+    } : null;
+    return { planned, shotLook, grades, play, playJson: JSON.stringify(play) };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- urlOf reads memoized found/urls
+  }, [view, previewOn, playEdits, sentHoles, hole, text, originalsOn, found, urls, version, api, colour, liveGrade, crop, manage, hooks.clipSrc]);
   // a new plan goes to the player; the page compares it with the last one, so a same plan costs nothing
   useEffect(() => {
     slots.current.preview.setPlan(play);
@@ -430,11 +512,12 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per link, when the timeline is there
   }, [view, faceAt]);
 
-  if (!view) return null;
+  const shown = useMemo(() => (view ? splitView(view, planEdits) : null), [view, planEdits]);
+
+  if (!view || !shown) return null;
   const fps = view.fps || version.fps || 25;
   const w = view.width;
   const h = view.height;
-  const shown = splitView(view, planEdits);
 
   // the reframe window opens on the shot as it is now, or as a pending reframe left it
   // Face: paused on the shot (its middle, when the playhead is elsewhere); Color and Reframe close

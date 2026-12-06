@@ -3,9 +3,9 @@ import { existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Critique, EditPlan, IndexShot } from "../../contracts/edit-plan";
-import { isStillSource, timelineTrackIds, trackIdsOf, type EditFeedback, type Timeline } from "../../contracts/editor";
+import { isStillSource, resolveEditPolicy, timelineTrackIds, trackIdsOf, type EditFeedback, type EditPolicy, type Timeline } from "../../contracts/editor";
 import { isLimitLine } from "../../contracts/plans";
-import { aiFor } from "../ai-complete";
+import { AiProviderError, aiFor } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { MacClaudeError } from "../lib/mac-claude";
@@ -18,7 +18,7 @@ import { ffmpegCommand } from "../ffmpeg-runtime";
 import { NeedsKey, wordsOf } from "../library/transcribe";
 import { sourcePath } from "../review";
 import { ask, onComputer } from "../work/on-computer";
-import { blackAtEnd, cutsOf, oddAt, TAIL_S, TH, TW, wordSlips, withFound, type Found } from "./checks";
+import { blackAtEnd, cutsOf, hasPictureToEnd, oddAt, probeFrameSize, TAIL_S, wordSlips, withFound, type Found } from "./checks";
 import { Waiting } from "./analyze";
 import type { StepContext } from "./engine";
 import { knownShots } from "./index";
@@ -45,6 +45,14 @@ import { rhythmReport } from "./rhythm";
 const LABEL = "Editor check";
 /** Shots on one sheet: two tiles each */
 const PER_SHEET = (COLS * ROWS) / 2;
+/** Hard upper bound on contact sheets sent in one Vision critique call (<= 4 sheets = <= 32 shots). */
+export const MAX_VISION_SHEETS = 4;
+/** Maximum shots inspected per Vision critique call (<= 32 shots). */
+export const MAX_VISION_SHOTS = MAX_VISION_SHEETS * PER_SHEET;
+/** Max coalesced cut windows decoded for flash-frame detection on very long edits. */
+const MAX_FLASH_WINDOWS = 120;
+/** Bounded parallel ffmpeg seeks for flash-frame windows. */
+const FLASH_CONCURRENCY = 4;
 /** A failing shot's reason, in characters */
 const WHY_MAX = 120;
 /** Optional narrative flow note, in characters */
@@ -55,6 +63,73 @@ const WANT_MAX = 120;
 const LINE_TEXT = 100;
 /** Why a look or a fix could not be made, in characters */
 const CANT_MAX = 200;
+
+/**
+ * Selects which 0-based shot indices to inspect visually when a long cut exceeds MAX_VISION_SHOTS (32 shots / 4 sheets):
+ * preserves opening (first 3), closing (last 3), flagged anomalies (measured flaws, render checks, micro-clips),
+ * and evenly stratified checkpoints across the full timeline. Returns all indices unchanged for short cuts.
+ */
+export function selectCritiqueShots(
+  shots: { at: number; dur: number }[],
+  opts?: { shown?: (IndexShot | undefined)[]; found?: Found[]; fps?: number; policy?: EditPolicy; maxShots?: number },
+): number[] {
+  const maxShots = Math.max(1, opts?.maxShots ?? MAX_VISION_SHOTS);
+  const n = shots.length;
+  if (n <= maxShots) return Array.from({ length: n }, (_, k) => k);
+
+  const picked = new Set<number>();
+  // 1. Opening & closing shots
+  for (let k = 0; k < Math.min(3, n); k++) picked.add(k);
+  for (let k = Math.max(0, n - 3); k < n; k++) picked.add(k);
+
+  // 2. Flagged anomalies: measured non-exempt flaws, render check hits, micro-clips below policy minClipS
+  const anomalies: number[] = [];
+  const anomalySet = new Set<number>();
+  const addAnomaly = (k: number) => {
+    if (k >= 0 && k < n && !picked.has(k) && !anomalySet.has(k)) {
+      anomalySet.add(k);
+      anomalies.push(k);
+    }
+  };
+  if (opts?.found?.length && opts.fps) {
+    for (const f of opts.found) {
+      const t = f.rec / opts.fps;
+      const k = Math.max(0, shots.findIndex((s, i) => t < s.at + s.dur || i === n - 1));
+      addAnomaly(k);
+    }
+  }
+  const minClipS = opts?.policy?.qaRules.minClipS ?? 0.35;
+  for (let k = 0; k < n; k++) {
+    const shownFlaws = opts?.shown?.[k]?.flaws?.filter((fl) => !exemptFlaw(fl, opts.policy));
+    if (shownFlaws?.length || shots[k]!.dur < minClipS) addAnomaly(k);
+  }
+
+  const anomalyBudget = Math.max(0, maxShots - picked.size);
+  if (anomalies.length <= anomalyBudget) {
+    for (const k of anomalies) picked.add(k);
+  } else if (anomalyBudget > 0) {
+    for (let i = 0; i < anomalyBudget; i++) {
+      const idx = Math.floor((i * (anomalies.length - 1)) / Math.max(1, anomalyBudget - 1));
+      picked.add(anomalies[idx]!);
+    }
+  }
+
+  // 3. Evenly stratify remaining budget across the full timeline
+  const remaining = Array.from({ length: n }, (_, k) => k).filter((k) => !picked.has(k));
+  const need = maxShots - picked.size;
+  if (need > 0 && remaining.length) {
+    if (remaining.length <= need) {
+      for (const k of remaining) picked.add(k);
+    } else {
+      for (let i = 0; i < need; i++) {
+        const idx = Math.round((i * (remaining.length - 1)) / Math.max(1, need - 1));
+        picked.add(remaining[idx]!);
+      }
+    }
+  }
+
+  return [...picked].sort((a, b) => a - b).slice(0, maxShots);
+}
 
 /** Two frames of each shot of the cut (frame numbers): a little after it starts and a little before it ends, always increasing. */
 export function shotFrames(plan: { fps: number; shots: { at: number; dur: number }[] }): number[] {
@@ -71,15 +146,29 @@ export function shotFrames(plan: { fps: number; shots: { at: number; dur: number
 
 /**
  * Contact sheets of a video at these frames, COLS across in reading order, PER_SHEET shots a sheet (the last one padded
- * white), as JPEGs in `dir`: one pass over the video, so a whole cut costs one ffmpeg run. Returns the sheets in order.
+ * white), as JPEGs in `dir`: capped at `maxSheets` (default MAX_VISION_SHEETS = 4, <= 32 shots) so long videos never
+ * blow Vision batch limits. Returns the sheets in order.
  */
-export async function cutSheets(file: string, frames: number[], landscape: boolean, dir: string): Promise<string[]> {
+export async function cutSheets(file: string, frames: number[], landscape: boolean, dir: string, maxSheets = MAX_VISION_SHEETS): Promise<string[]> {
+  if (!frames.length) return [];
+  const cap = Math.max(1, maxSheets) * COLS * ROWS;
+  let chosen = frames;
+  if (frames.length > cap) {
+    // Stratify evenly in pairs (2 frames per shot) so each kept shot retains both its start and end tile.
+    const pairCount = Math.floor(cap / 2);
+    const totalPairs = Math.floor(frames.length / 2);
+    const picked: number[] = [];
+    for (let i = 0; i < pairCount; i++) {
+      const p = Math.round((i * (totalPairs - 1)) / Math.max(1, pairCount - 1));
+      picked.push(frames[p * 2]!, frames[p * 2 + 1]!);
+    }
+    chosen = [...new Set(picked)].sort((a, b) => a - b).slice(0, cap);
+  }
   const [w, h] = landscape ? [256, 144] : [144, 256];
   await mkdir(dir, { recursive: true });
-  // ponytail: one select over every frame number; a cut of a few hundred shots makes a long expression, fine for ffmpeg
   const cell = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w + 8}:${h + 8}:(ow-iw)/2:(oh-ih)/2:white,setsar=1`;
-  await ffmpeg(["-i", file, "-vf", `select='${frames.map((f) => `eq(n,${f})`).join("+")}',${cell},tile=${COLS}x${ROWS}:color=white`, "-fps_mode", "vfr", "-q:v", "4", path.join(dir, "%d.jpg")]);
-  return Array.from({ length: Math.ceil(frames.length / (COLS * ROWS)) }, (_, k) => path.join(dir, `${k + 1}.jpg`));
+  await ffmpeg(["-i", file, "-vf", `select='${chosen.map((f) => `eq(n,${f})`).join("+")}',${cell},tile=${COLS}x${ROWS}:color=white`, "-fps_mode", "vfr", "-q:v", "4", path.join(dir, "%d.jpg")]);
+  return Array.from({ length: Math.ceil(chosen.length / (COLS * ROWS)) }, (_, k) => path.join(dir, `${k + 1}.jpg`));
 }
 
 /** The shot description a stretch of footage has, as a line's tail: ` · a4 clear · dolly-out · blurry · fight, boss · what happens`. */
@@ -118,15 +207,40 @@ export function cutLines(plan: EditPlan, titles: Record<string, string>, shown: 
 }
 
 /**
+ * Whether a measured visual flaw from look.ts (`blurry`, `too dark`, `shaky`) is exempt under `policy`:
+ * moody/low-light docs/vlogs/montages/dark-mode demos/visualizers should not auto-fail for "too dark",
+ * handheld POV vlogs should not auto-fail for "shaky", and abstract visualizers should not auto-fail for "blurry".
+ */
+export function exemptFlaw(flaw: string, policy?: EditPolicy): boolean {
+  if (!policy) return false;
+  const f = flaw.toLowerCase();
+  if (
+    f === "too dark" &&
+    (policy.format === "documentary" ||
+      policy.format === "vlog_pov" ||
+      policy.format === "visualizer_graphic" ||
+      policy.format === "screen_demo" ||
+      policy.format === "montage_music")
+  ) {
+    return true;
+  }
+  if (f === "shaky" && policy.format === "vlog_pov") return true;
+  if (f === "blurry" && policy.format === "visualizer_graphic") return true;
+  return false;
+}
+
+/**
  * The look's verdict with every shot whose footage is measured as badly taken (look.ts qualityOf) failing for that, its
  * flaws the reason and its place in the cut (`shots`) with it, when the AI did not name it already.
+ * Respects `policy` exemptions (e.g. moody low-light documentary scenes, handheld POV vlogs, visualizers).
  */
-export function withFlaws(c: Critique, shown: (IndexShot | undefined)[], shots: { at: number; dur: number }[] = []): Critique {
+export function withFlaws(c: Critique, shown: (IndexShot | undefined)[], shots: { at: number; dur: number }[] = [], policy?: EditPolicy): Critique {
   const fails = [...c.fails];
   shown.forEach((x, k) => {
-    if (!x?.flaws?.length || fails.some((f) => f.n === k + 1)) return;
+    const activeFlaws = x?.flaws?.filter((fl) => !exemptFlaw(fl, policy)) ?? [];
+    if (!activeFlaws.length || fails.some((f) => f.n === k + 1)) return;
     const s = shots[k];
-    fails.push({ n: k + 1, why: x.flaws.join(", "), ...(s ? { at: s.at, dur: s.dur } : {}) });
+    fails.push({ n: k + 1, why: activeFlaws.join(", "), ...(s ? { at: s.at, dur: s.dur } : {}) });
   });
   return { ...c, ok: c.ok && !fails.length, fails: fails.sort((a, b) => a.n - b.n) };
 }
@@ -147,26 +261,105 @@ function ffmpegOut(args: string[], signal?: AbortSignal): Promise<{ out: Buffer;
   );
 }
 
-/** Flash frames of the rendered `file` at the cut's own cuts (one decode of a 27×48 copy). */
-export async function flashFrames(file: string, cuts: number[], fps: number, signal?: AbortSignal): Promise<Found[]> {
-  if (!cuts.length) return [];
-  const { out } = await ffmpegOut(["-v", "error", "-i", file, "-an", "-vf", `fps=${fps},scale=${TW}:${TH}`, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], signal);
-  const size = TW * TH * 3;
-  const frames = Array.from({ length: Math.floor(out.length / size) }, (_, k) => new Uint8Array(out.buffer, out.byteOffset + k * size, size));
-  return [...new Set(cuts.flatMap((c) => oddAt(frames, c)))].map((f) => ({ rec: f, why: `a frame that belongs to neither shot at ${(f / fps).toFixed(2)} s` }));
+/** Coalesces cut frame numbers into tiny `[start..end]` seek windows (`[cut - 2 .. cut + 1]`) bounded by `maxWindows`. */
+export function flashWindows(cuts: number[], fps: number, maxWindows = MAX_FLASH_WINDOWS): { start: number; end: number; cuts: number[] }[] {
+  const sorted = [...new Set(cuts.filter((c) => Number.isInteger(c) && c >= 2))].sort((a, b) => a - b);
+  if (!sorted.length) return [];
+  const gap = Math.max(8, Math.round(fps * 0.5));
+  const maxSpan = Math.max(16, Math.round(fps * 4));
+  const windows: { start: number; end: number; cuts: number[] }[] = [];
+  for (const c of sorted) {
+    const prev = windows.at(-1);
+    const cStart = c - 2;
+    const cEnd = c + 1;
+    if (prev && cStart - prev.end <= gap && cEnd - prev.start <= maxSpan) {
+      prev.end = Math.max(prev.end, cEnd);
+      prev.cuts.push(c);
+    } else {
+      windows.push({ start: cStart, end: cEnd, cuts: [c] });
+    }
+  }
+  if (windows.length <= maxWindows) return windows;
+  const out: typeof windows = [];
+  for (let i = 0; i < maxWindows; i++) {
+    const idx = Math.round((i * (windows.length - 1)) / Math.max(1, maxWindows - 1));
+    out.push(windows[idx]!);
+  }
+  return out;
 }
 
-/** Whether the rendered `file` ends on black (its last frame is no picture). */
-export async function endsOnBlack(file: string, duration: number, signal?: AbortSignal): Promise<boolean> {
+/**
+ * Flash frames of the rendered `file` at the cut's own cuts: seeks directly to `[cut - 2 .. cut + 1]` around each
+ * coalesced cut window with fast input `-ss` instead of decoding the entire video into RAM, preserving aspect ratio.
+ */
+export async function flashFrames(
+  file: string,
+  cuts: number[],
+  fps: number,
+  signal?: AbortSignal,
+  dims?: { width?: number; height?: number },
+): Promise<Found[]> {
+  const windows = flashWindows(cuts, fps);
+  if (!windows.length) return [];
+  const { w, h } = probeFrameSize(dims?.width, dims?.height);
+  const size = w * h * 3;
+  const hits = new Set<number>();
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < windows.length) {
+      if (signal?.aborted) return;
+      const win = windows[nextIdx++]!;
+      const count = win.end - win.start + 1;
+      const seekPre = Math.max(0, (win.start - 2) / fps);
+      const startTime = win.start / fps;
+      const { out } = await ffmpegOut(
+        [
+          "-v", "error",
+          "-ss", seekPre.toFixed(6),
+          "-i", file,
+          "-copyts",
+          "-an",
+          "-vf", `fps=${fps}:start_time=${startTime.toFixed(6)},scale=${w}:${h}`,
+          "-frames:v", String(count),
+          "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        signal,
+      );
+      const frames = Array.from({ length: Math.floor(out.length / size) }, (_, k) => new Uint8Array(out.buffer, out.byteOffset + k * size, size));
+      for (const c of win.cuts) {
+        for (const f of oddAt(frames, c - win.start)) hits.add(win.start + f);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(FLASH_CONCURRENCY, windows.length) }, worker));
+  return [...hits].sort((a, b) => a - b).map((f) => ({ rec: f, why: `a frame that belongs to neither shot at ${(f / fps).toFixed(2)} s` }));
+}
+
+/** Whether the rendered `file` ends on black (its last frame is no picture); exempt when `options.allowFadeToBlack` is true. */
+export async function endsOnBlack(
+  file: string,
+  duration: number,
+  signal?: AbortSignal,
+  options?: { allowFadeToBlack?: boolean },
+): Promise<boolean> {
+  if (options?.allowFadeToBlack) return false;
   const { err } = await ffmpegOut(["-v", "info", "-sseof", `-${TAIL_S}`, "-i", file, "-an", "-vf", "blackdetect=d=0.04:pix_th=0.08", "-f", "null", "-"], signal);
-  return blackAtEnd(err, duration);
+  return blackAtEnd(err, duration, options);
 }
 
 /** Every check on the rendered `file` of cut `tl`; `words`: each take's transcript, for the word checks. */
-export async function renderChecks(tl: Timeline, file: string, words: Record<string, { w: string; s: number; e: number }[]>, signal?: AbortSignal): Promise<Found[]> {
+export async function renderChecks(
+  tl: Timeline,
+  file: string,
+  words: Record<string, { w: string; s: number; e: number }[]>,
+  signal?: AbortSignal,
+  policy?: EditPolicy,
+): Promise<Found[]> {
   const end = Math.max(0, ...timelineTrackIds(tl.tracks).flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.rec + i.len)));
-  const flashes = await flashFrames(file, cutsOf(tl), tl.fps, signal);
-  const black = (await endsOnBlack(file, end / tl.fps, signal)) ? [{ rec: Math.max(0, end - 1), why: "the video ends on black" }] : [];
+  const flashes = await flashFrames(file, cutsOf(tl), tl.fps, signal, { width: tl.width, height: tl.height });
+  // Only exempt intentional fade-to-black when the timeline actually has picture covering the end (never hide missing-video gaps)
+  const allowFadeToBlack = Boolean(policy?.qaRules.allowFadeToBlack) && hasPictureToEnd(tl);
+  const black = (await endsOnBlack(file, end / tl.fps, signal, { allowFadeToBlack })) ? [{ rec: Math.max(0, end - 1), why: "the video ends on black" }] : [];
   return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black].sort((a, b) => a.rec - b.rec);
 }
 
@@ -258,6 +451,44 @@ ${RULE}
 
 Answer with JSON only: {"ok": true, "fails": []}, or {"ok": false, "flow": "short narrative flow note if flow breaks", "fails": [{"n": 7, "why": "walking through town, nothing happens", "fix": "replace", "want": "action shot from the arena"}]}`;
 
+/**
+ * Builds a policy-aware critique system prompt so format-appropriate choices (documentary long holds, moody low-light
+ * scenes, vlog POV silence, beat-synced uniformity, intentional fit/letterbox framing, or speech-free visualizers)
+ * are never falsely flagged as defects.
+ */
+export function critiqueSystem(policy?: EditPolicy): string {
+  if (!policy) return CRITIQUE_SYSTEM;
+  const rules: string[] = [];
+  if (policy.qaRules.allowLongHolds) {
+    rules.push("Long unbroken holds and deliberate breathing room are intentional for this format — do NOT fail a shot solely for holding longer or feeling unhurried.");
+  }
+  if (policy.qaRules.allowAudioGaps) {
+    rules.push("Natural ambient silence, POV pauses, and speech-free stretches are intentional — do NOT flag natural quiet moments or ambient audio as 'dead air'.");
+  }
+  if (policy.qaRules.allowFadeToBlack) {
+    rules.push("Intentional fade-to-black endings and moody/low-light atmospheric scenes are acceptable — only flag dark frames when genuinely accidental (lens cap, pocket, unintended black void).");
+  }
+  if (policy.qaRules.allowBeatMetronome) {
+    rules.push("Consistent beat-synced or uniform shot durations are intentional — do NOT flag rhythmic uniformity as 'flat metronomic pacing'.");
+  }
+  if (policy.framingMode === "fit" || policy.framingMode === "blur_bg" || policy.framingMode === "letterbox") {
+    rules.push(`Framing mode is "${policy.framingMode}" — do NOT flag letterbox/pillarbox or blurred-background framing as a defect.`);
+  }
+  if (policy.format === "documentary") {
+    rules.push("Documentary format: respect chronological storytelling, atmospheric/moody low-light scenes, and long observational holds.");
+  } else if (policy.format === "vlog_pov") {
+    rules.push("Vlog/POV format: natural handheld motion, ambient silence, and chronological real-time moments are expected — only flag truly accidental pocket/floor shots or broken cuts.");
+  } else if (policy.format === "visualizer_graphic") {
+    rules.push("Speech-free visualizer/graphic format: do NOT expect spoken dialogue, talking heads, or B-roll cutaways; judge visual craft and motion quality only.");
+  } else if (policy.format === "screen_demo") {
+    rules.push("Screen demo/tutorial format: static desktop/app UI holds and dark-mode interfaces are normal and intentional.");
+  } else if (policy.format === "slideshow") {
+    rules.push("Slideshow/photo format: still images and gentle motion holds are expected — do NOT fail shots for being still.");
+  }
+  if (!rules.length) return CRITIQUE_SYSTEM;
+  return `${CRITIQUE_SYSTEM}\n\nFormat-aware review rules (${policy.format}):\n${rules.map((r) => `- ${r}`).join("\n")}`;
+}
+
 export interface CritiqueInput {
   brief: string;
   /** the workspace the edit is for: its instructions and what each context file is (plan.ts workspaceSetup); none adds nothing */
@@ -273,6 +504,12 @@ export interface CritiqueInput {
   song: boolean;
   /** optional measured pacing & rhythm summary (rhythm.ts rhythmReport) */
   rhythm?: string;
+  /** optional resolved edit policy for format-aware critique rules */
+  policy?: EditPolicy;
+  /** when stratified for long cuts (> 32 shots): the exact 1-based shot numbers shown on the sheets, in order */
+  shotNumbers?: number[];
+  /** total shot count in the full cut when stratified */
+  totalShots?: number;
 }
 
 export function critiquePrompt(i: CritiqueInput): { system: string; user: string } {
@@ -281,13 +518,21 @@ export function critiquePrompt(i: CritiqueInput): { system: string; user: string
   if (i.notes.length) parts.push(`The person's own words on earlier versions, word for word, oldest first (the newest says what they want now):\n${noteLines(i.notes).join("\n")}`);
   if (i.style.trim()) parts.push(i.style.trim());
   if (i.rhythm?.trim()) parts.push(`Measured pacing & rhythm: ${i.rhythm.trim()}`);
-  parts.push(`The cut: ${i.seconds.toFixed(1)} s, ${i.shots.length} shots, ${i.song ? "cut to a song" : "with the footage's own sound"}. Its shots, by number:\n${i.shots.join("\n")}`);
+  const stratified = Boolean(i.shotNumbers?.length && i.totalShots && i.shotNumbers.length < i.totalShots);
+  const countLabel = stratified
+    ? `${i.totalShots} shots (showing ${i.shotNumbers!.length} stratified shots: opening, closing, anomalies, and evenly spaced checkpoints)`
+    : `${i.shots.length} shots`;
+  parts.push(`The cut: ${i.seconds.toFixed(1)} s, ${countLabel}, ${i.song ? "cut to a song" : "with the footage's own sound"}. Its shots, by number:\n${i.shots.join("\n")}`);
   const sheets = Array.from({ length: i.sheets }, (_, k) => {
+    if (stratified) {
+      const slice = i.shotNumbers!.slice(k * PER_SHEET, (k + 1) * PER_SHEET);
+      return `picture ${k + 1} holds ${slice.length === 1 ? `shot ${slice[0]}` : `shots ${slice.join(", ")}`}`;
+    }
     const [a, b] = [k * PER_SHEET + 1, Math.min(i.shots.length, (k + 1) * PER_SHEET)];
     return `picture ${k + 1} holds ${a === b ? `shot ${a}` : `shots ${a}–${b}`}`;
   });
   parts.push(`The pictures, in order: ${sheets.join(", ")}. Each row is two shots, each shot two tiles side by side: just after it starts, then just before it ends.`);
-  return { system: CRITIQUE_SYSTEM, user: parts.join("\n\n") };
+  return { system: critiqueSystem(i.policy), user: parts.join("\n\n") };
 }
 
 /**
@@ -357,27 +602,44 @@ export function critiqueVideoFile(editId: string, variant: string, critiqueOnly?
 }
 
 /** The look at one version's rendered cut. */
-async function look(edit: EditMeta, actor: string, variant: string, cut: LookCut, round: number, signal: AbortSignal, videoFile = previewFile(edit.id, variant), rhythm?: string): Promise<Critique> {
+async function look(
+  edit: EditMeta,
+  actor: string,
+  variant: string,
+  cut: LookCut,
+  round: number,
+  signal: AbortSignal,
+  videoFile = previewFile(edit.id, variant),
+  rhythm?: string,
+  policy?: EditPolicy,
+  found: Found[] = [],
+): Promise<Critique> {
   const who = whoFor(actor);
   const route = aiFor(who, "editor", LABEL);
   if (route.off) throw new NeedsKey(route.off);
   const dir = path.join(editDir(edit.id), "previews", `${variant}.sheets`);
   try {
-    const sheets = await cutSheets(videoFile, shotFrames(cut), cut.landscape, dir);
+    const pickedIdx = selectCritiqueShots(cut.shots, { shown: cut.shown, found, fps: cut.fps, policy, maxShots: MAX_VISION_SHOTS });
+    const sampledShots = pickedIdx.map((k) => cut.shots[k]!);
+    const sampledLines = pickedIdx.map((k) => cut.lines[k]!);
+    const sampledNumbers = pickedIdx.map((k) => k + 1);
+    const sheets = await cutSheets(videoFile, shotFrames({ fps: cut.fps, shots: sampledShots }), cut.landscape, dir, MAX_VISION_SHEETS);
     const images = await Promise.all(sheets.map(async (f) => ({ jpegBase64: (await readFile(f)).toString("base64") })));
     const { system, user } = critiquePrompt({
       brief: edit.brief,
       workspace: await workspaceSetup(edit, 6000),
       notes: edit.feedback ?? [],
       style: await styleBlock(edit.style, edit),
-      shots: cut.lines,
+      shots: sampledLines,
       sheets: sheets.length,
       seconds: cut.shots.reduce((t, s) => Math.max(t, s.at + s.dur), 0),
       song: cut.song,
       rhythm,
+      policy,
+      ...(pickedIdx.length < cut.shots.length ? { shotNumbers: sampledNumbers, totalShots: cut.shots.length } : {}),
     });
     const c = (await completeVisionWithFallback(system, user, images, signal, (t) => parseCritique(t, cut.shots, round), who, { label: LABEL, job: "editor" })).value;
-    return cut.shown ? withFlaws(c, cut.shown, cut.shots) : c;
+    return cut.shown ? withFlaws(c, cut.shown, cut.shots, policy) : c;
   } catch (e) {
     const away = macAway(e);
     if (away) throw new NeedsKey(away.message);
@@ -408,7 +670,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   }
   // `skipped`: the look or the fix that could not be made, said on the Review version and kept with the draft
   const file = async (c: Critique | undefined, skipped?: string) => {
-    const kept = { ...looked, ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
+    const { unchecked: _u, ...base } = looked;
+    const kept = { ...base, ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
     await markDraft(edit.id, variant, kept);
     await fileInReview(edit, variant, d.timeline, saidOf(kept), job.actor);
     enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "file", job.actor, true, "edit_jobs");
@@ -427,10 +690,11 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       rmSync(prev, { force: true });
     }
   };
-  // on-demand critique: save verdict on the draft (clearing critiqueOnly, preserving due if present) without filing a duplicate Review version
+  // on-demand critique: save verdict (or skipped unchecked reason) on the draft, clearing critiqueOnly and any stale
+  // prior critique/unchecked without filing a duplicate Review version
   const finish = critiqueOnly
     ? async (c: Critique | undefined, skipped?: string) => {
-        const { unchecked: _u, ...base } = looked;
+        const { unchecked: _u, critique: _c, ...base } = looked;
         const kept: DraftFile = { ...base, ...(due ? { due } : {}), ...(c ? { critique: c } : {}), ...(skipped ? { unchecked: skipped } : {}) };
         await markDraft(edit.id, variant, kept);
         const prev = previewFile(edit.id, variant);
@@ -455,7 +719,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (signal.aborted) return null;
     const limit = (await import("./worker")).limitWait(e);
     const timeout = macTimeout(e);
-    if (!limit && !timeout && !(e instanceof NeedsKey) && !(e instanceof Waiting) && job.attempts < MAX_ATTEMPTS) return null;
+    const unconfigured = e instanceof AiProviderError && (!e.retryable || e.code === "AUTH");
+    if (!limit && !timeout && !unconfigured && !(e instanceof NeedsKey) && !(e instanceof Waiting) && job.attempts < MAX_ATTEMPTS) return null;
     // any other failure: its own line when it wrote one for a person, never what a program printed (ffmpeg's lines, a path)
     const why = limit
       ? isLimitLine(limit.line) ? limit.line : "The AI's usage limit is reached"
@@ -466,7 +731,10 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
           : plainWhy(e instanceof Error ? e.message : String(e));
     return `Not checked before Review${why ? `: ${why.replace(/\s+/g, " ").trim().replace(/\.$/, "").slice(0, CANT_MAX)}` : ""}`;
   };
-  if (!due && !critiqueOnly) return finish(d.critique);
+  if (!due && !critiqueOnly) {
+    if (d.critique) return finish(d.critique);
+    return finish(undefined, d.unchecked ?? "Not checked before Review: critique was not due for this cut");
+  }
   const round: 1 | 2 = due === 2 ? 2 : 1;
   // a planned cut is read as its plan; any other cut the AI made (around speech) as the shots its picture shows
   const saved = readStep(edit.id, "shots")?.[variant];
@@ -481,11 +749,17 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       return;
     }
     const why = await cant(e);
-    if (why) return finish(d.critique, why);
+    if (why) return finish(critiqueOnly ? undefined : d.critique, why);
     throw e;
   }
+  const cutDurS = cut.shots.reduce((t, s) => Math.max(t, s.at + s.dur), 0);
+  const policy = resolveEditPolicy(edit, {
+    plan: Boolean(saved),
+    portrait: d.timeline.height > d.timeline.width,
+    totalSourceDurationS: cutDurS,
+  });
   // the checks on the render itself: named on the cut, never a reason to hold it (a check that fails to run is skipped)
-  const found = await renderChecks(d.timeline, videoFile, words, signal).catch((e: Error) => {
+  const found = await renderChecks(d.timeline, videoFile, words, signal, policy).catch((e: Error) => {
     if (!signal.aborted) console.warn("[editor] render checks:", e.message);
     return [];
   });
@@ -498,8 +772,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   let c = !critiqueOnly && d.critique?.round === round ? d.critique : undefined;
   if (!c) {
     try {
-      const rhythm = rhythmReport(d.timeline, words).summary;
-      c = await look(edit, job.actor!, variant, cut, round, signal, videoFile, rhythm);
+      const rhythm = rhythmReport(d.timeline, words, policy).summary;
+      c = await look(edit, job.actor!, variant, cut, round, signal, videoFile, rhythm, policy, found);
     } catch (e) {
       if (signal.aborted) {
         await clearCritiqueOnlyIfSet();

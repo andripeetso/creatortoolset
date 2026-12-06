@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { SYNC_RATE, matchPair, pairsToTry, rollsOf, voiceChannel } from "./sync";
+import { SYNC_RATE, STRONG_SCORE, matchPair, pairsToTry, rollsOf, voiceChannel, voiceChannelArgs } from "./sync";
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
@@ -41,11 +41,11 @@ function wav(name: string, channels: Float32Array[], rate = SYNC_RATE): string {
   return file;
 }
 
-/** Talk, pause, talk: a 180 Hz tone gated by a 0.7 Hz square wave. */
-function talk(rate: number, seconds: number): Float32Array {
+/** Talk, pause, talk: a tone gated by a square wave. */
+function talk(rate: number, seconds: number, freq = 180, gateHz = 0.7): Float32Array {
   return Float32Array.from({ length: Math.round(seconds * rate) }, (_, i) => {
     const t = i / rate;
-    return Math.sin(2 * Math.PI * 180 * t) * (Math.sin(2 * Math.PI * 0.7 * t) > 0 ? 1 : 0);
+    return Math.sin(2 * Math.PI * freq * t) * (Math.sin(2 * Math.PI * gateHz * t) > 0 ? 1 : 0);
   });
 }
 
@@ -65,6 +65,20 @@ describe("matchPair", () => {
     expect(m!.offset_s).toBeCloseTo(15, 2);
     expect(m!.score).toBeGreaterThan(0.9);
     expect((await matchPair(b, a))!.offset_s).toBeCloseTo(-15, 2);
+  });
+
+  it("streams in bounded overlapping chunks and produces the same match as full-buffer correlation", async () => {
+    const b = wav("long-stream.wav", [long]);
+    const a = wav("clip-stream.wav", [long.subarray(27 * SYNC_RATE, 45 * SYNC_RATE)]);
+    const full = await matchPair(a, b);
+    const chunked = await matchPair(a, b, undefined, { chunkS: 10 });
+    expect(full).not.toBeNull();
+    expect(chunked).not.toBeNull();
+    expect(chunked!.offset_s).toBeCloseTo(full!.offset_s, 2);
+    expect(chunked!.score).toBeGreaterThan(0.85);
+    const flipped = await matchPair(b, a, undefined, { chunkS: 10 });
+    expect(flipped).not.toBeNull();
+    expect(flipped!.offset_s).toBeCloseTo(-27, 2);
   });
 
   it("rejects unrelated pairs", async () => {
@@ -99,6 +113,39 @@ describe("voiceChannel", () => {
     expect(await voiceChannel(wav("close-right.wav", [room, close], rate))).toBe(1);
   });
 
+  it("detects independent dual-channel stereo podcast mics and preserves stereo instead of dropping one speaker", async () => {
+    // Speaker A on L (180 Hz, 0.7 Hz cadence) and Speaker B on R (293 Hz, 1.13 Hz cadence): both > -30 dB, |r| ~ 0
+    const spA = talk(rate, 60, 180, 0.7).map((x, i) => x * 0.3 + floorA[i]! * 0.001);
+    const spB = talk(rate, 60, 293, 1.13).map((x, i) => x * 0.28 + floorB[i]! * 0.001);
+    expect(await voiceChannel(wav("dual-podcast.wav", [spA, spB], rate))).toBe("stereo");
+    expect(voiceChannelArgs("stereo")).toEqual(["-ac", "2"]);
+    expect(voiceChannelArgs(0)).toEqual(["-af", "pan=mono|c0=c0"]);
+    expect(voiceChannelArgs(null)).toEqual(["-ac", "1"]);
+
+    // Turn-taking dual-channel interview: Speaker A talks in first half of windows, Speaker B in second half
+    const turnL = Float32Array.from({ length: 60 * rate }, (_, i) => {
+      const t = i / rate;
+      const on = Math.floor(t / 15) % 2 === 0;
+      return on ? 0.3 * Math.sin(2 * Math.PI * 195 * t) : 0;
+    });
+    const turnR = Float32Array.from({ length: 60 * rate }, (_, i) => {
+      const t = i / rate;
+      const on = Math.floor(t / 15) % 2 === 1;
+      return on ? 0.28 * Math.sin(2 * Math.PI * 265 * t) : 0;
+    });
+    expect(await voiceChannel(wav("dual-turn-taking.wav", [turnL, turnR], rate))).toBe("stereo");
+  });
+
+  it("still picks the dominant channel when the other channel is dead/noise-only or > 18 dB quieter", async () => {
+    const deadNoise = floorB.map((v) => v * 0.001); // ~ -60 dB noise floor (< -38 dB)
+    expect(await voiceChannel(wav("dead-right.wav", [close, deadNoise], rate))).toBe(0);
+    expect(await voiceChannel(wav("dead-left.wav", [deadNoise, close], rate))).toBe(1);
+
+    // Right channel is 24 dB quieter than left (> 18 dB gap)
+    const veryQuiet = talk(rate, 60, 293, 1.13).map((v) => v * 0.015);
+    expect(await voiceChannel(wav("quiet-right.wav", [close, veryQuiet], rate))).toBe(0);
+  });
+
   it("is null for one channel and for two channels carrying the same sound", async () => {
     expect(await voiceChannel(wav("mono.wav", [close], rate))).toBeNull();
     expect(await voiceChannel(wav("same.wav", [close, close], rate))).toBeNull();
@@ -121,8 +168,15 @@ describe("rolls: a camera take with its separate mic and second camera", () => {
     { id: "mic", picture: false, duration: 600 },
   ];
 
-  it("compares each mic with each camera, and two cameras only when their clocks overlap", () => {
-    expect(pairsToTry(srcs)).toEqual([["cam", "osmo"], ["cam", "mic"], ["osmo", "mic"], ["far", "mic"]]);
+  it("compares clock-overlapping cameras first, then far/mis-set-clock cameras, then each mic with each camera", () => {
+    expect(pairsToTry(srcs)).toEqual([
+      ["cam", "osmo"],
+      ["cam", "far"],
+      ["osmo", "far"],
+      ["cam", "mic"],
+      ["osmo", "mic"],
+      ["far", "mic"],
+    ]);
     // the same pairs whatever order the sources come in
     expect(pairsToTry([...srcs].reverse())).toEqual(pairsToTry(srcs));
   });
@@ -138,5 +192,14 @@ describe("rolls: a camera take with its separate mic and second camera", () => {
     expect(rollsOf(srcs, { "cam~mic": m(12.5), "far~mic": m(300) }).rolls).toEqual({ cam: { mic: { id: "mic", offset_s: 12.5 } }, far: { mic: { id: "mic", offset_s: 300 } } });
     // weak cached scores from older sync runs (below MIN_SCORE) are ignored instead of falsely pairing cameras
     expect(rollsOf(srcs, { "cam~osmo": { offset_s: 1.2, score: 0.14 } })).toEqual({ rolls: {}, under: new Set() });
+  });
+
+  it("lifts APART_S for mis-set camera clocks when audio correlation >= STRONG_SCORE, and rejects moderate scores", () => {
+    // Clock is 5 hours off, weak/moderate correlation (0.40 < STRONG_SCORE) is rejected
+    expect(rollsOf(srcs, { "cam~far": { offset_s: 12, score: STRONG_SCORE - 0.15 } })).toEqual({ rolls: {}, under: new Set() });
+    // Strong correlation (>= STRONG_SCORE) pairs the mis-set clock camera cleanly as an angle
+    const strong = rollsOf(srcs, { "cam~far": { offset_s: 12, score: 0.82 } });
+    expect(strong.rolls).toEqual({ cam: { angles: [{ id: "far", offset_s: 12 }] } });
+    expect([...strong.under]).toEqual(["far"]);
   });
 });

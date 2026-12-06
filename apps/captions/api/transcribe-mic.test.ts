@@ -113,7 +113,7 @@ describe("POST /api/transcribe/mic: talking to the assistant", () => {
 
     const big = await app.request("/", {
       method: "POST",
-      headers: { "content-type": "audio/wav", "content-length": String(101 * 1024 * 1024) },
+      headers: { "content-type": "audio/wav", "content-length": String(501 * 1024 * 1024) },
       body: new Uint8Array(16),
     });
     expect(big.status).toBe(413);

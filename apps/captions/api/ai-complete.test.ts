@@ -340,9 +340,9 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     expect(routeFor("alex", true, "editor")?.source).toBe("fallback");
   });
 
-  it("caps editor default to high, preserves explicit jobs.editor, honors Tier 3 maxEffort, and applies ceiling to onApiKey & onComputer", async () => {
-    // editor inheriting default xhigh -> capped to high
-    expect(aiFor(admin, "editor", "Editor").mac?.provider?.effort).toBe("high");
+  it("respects configured effort for editor without silent ceiling, honors explicit maxEffort, and applies ceiling to onApiKey & onComputer", async () => {
+    // editor inheriting default xhigh -> preserved (no silent cap to high)
+    expect(aiFor(admin, "editor", "Editor").mac?.provider?.effort).toBe("xhigh");
     // non-editor job stays xhigh
     expect(aiFor(admin, "workshop", "Workshop").mac?.provider?.effort).toBe("xhigh");
     // explicit jobs.editor xhigh -> preserved
@@ -355,12 +355,24 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     // explicit maxEffort: "low" overrides even explicit jobs.editor
     expect(aiFor(admin, "editor", "Editor", undefined, { maxEffort: "low" }).mac?.provider?.effort).toBe("low");
 
-    // onApiKey obeys ceiling
-    vi.stubEnv("ANTHROPIC_EFFORT", "xhigh");
+    // onApiKey obeys explicit ceiling and defaults direct Anthropic effort to high
+    vi.stubEnv("ANTHROPIC_EFFORT", "");
     saveMyKey("alex", "ANTHROPIC_API_KEY", "own-key");
-    expect(onApiKey("alex", "editor", "Editor", "high")?.effort).toBe("high");
+    expect(onApiKey("alex", "editor", "Editor")?.effort).toBeUndefined(); // uses anthropicParams default ("high")
     expect(onApiKey("alex", "editor", "Editor", "low")?.effort).toBe("low");
+    vi.stubEnv("ANTHROPIC_EFFORT", "xhigh");
+    expect(onApiKey("alex", "editor", "Editor", "high")?.effort).toBe("high");
     saveMyKey("alex", "ANTHROPIC_API_KEY", null);
+
+    // direct Anthropic API defaults to effort "high" and gives max_tokens >= 32000 headroom
+    vi.stubEnv("ANTHROPIC_EFFORT", "");
+    const fetchMock = vi.fn((_url?: unknown, _init?: RequestInit) => jsonResp(200, anthropicContent("ok")));
+    vi.stubGlobal("fetch", fetchMock);
+    await completeWithFallback("sys", "user", undefined, (t) => t, { only: ["anthropic"], apiKey: "k", mac: { label: "Test" } });
+    const reqBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { output_config: { effort: string }; max_tokens: number };
+    expect(reqBody.output_config.effort).toBe("high");
+    expect(reqBody.max_tokens).toBeGreaterThanOrEqual(32000);
+    vi.unstubAllGlobals();
 
     // onComputer propagates maxEffort into serverAnswer payload
     const seenBodies: unknown[] = [];
@@ -383,7 +395,7 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     expect(seenBodies[0]).toMatchObject({ job: "editor", maxEffort: "low" });
   });
 
-  it("steps down single-shot prompts > 30k chars to medium, leaving session/mcp/fixed calls untouched", async () => {
+  it("preserves configured effort on large single-shot prompts > 30k chars (no silent medium downgrade)", async () => {
     const big = "a".repeat(30_001);
     const runAndInspect = async (opts: Parameters<typeof completeWithFallback>[4]) => {
       const wait = postRelay("/wait");
@@ -395,7 +407,7 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     };
 
     const base = aiFor(admin, "workshop", "Workshop");
-    expect(await runAndInspect(base)).toBe("medium");
+    expect(await runAndInspect(base)).toBe("xhigh");
     expect(await runAndInspect({ ...base, fixed: true })).toBe("xhigh");
     expect(await runAndInspect({ ...base, mac: { ...base.mac, session: { key: "s1" } } })).toBe("xhigh");
     expect(await runAndInspect({ ...base, mac: { ...base.mac, mcp: { url: "http://localhost/mcp", token: "t" } } })).toBe("xhigh");

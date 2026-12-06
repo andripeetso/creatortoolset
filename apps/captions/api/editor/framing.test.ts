@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TimelineSource } from "../../contracts/editor";
-import { fillZoom, fitted, followPath, framingOf, maxPunch, panKeys, pathAt, pathIn, reframeTimeline, speakerPath, speakerTargets, tiltFor, windowOf } from "./framing";
+import { fillZoom, fitted, followPath, frameForMode, framingOf, maxPunch, panKeys, panLimit, pathAt, pathIn, reframeTimeline, regionFraming, speakerPath, speakerTargets, tiltFor, tiltKeys, verticalFollowPath, windowHeightOf, windowOf } from "./framing";
 import { pathExpr } from "./preview";
 import { reframeSpan } from "./timeline";
 
@@ -229,5 +229,76 @@ describe("a reframed moment on the timeline", () => {
     const keys = [{ t: 0, x: 0.2 }, { t: 2, x: 0.2 }, { t: 3, x: 0.6 }, { t: 3, x: 0.9 }];
     for (const t of [0, 0.4, 0.9, 1.2, 1.4, 1.6, 2]) expect(run(t)).toBeCloseTo(pathAt(keys, t + 1.5), 4);
     expect(e).not.toMatch(/[^\\],/);
+  });
+
+  it("applies policy framingMode consistently: fillZoom on mixed-aspect V1 in fill mode, non-cropping in fit/blur_bg/letterbox", () => {
+    const wide = src(1920, 1080);
+    const portrait = src(1080, 1920);
+    // frameForMode
+    const fillWide = frameForMode(wide, W, H, "fill");
+    expect(fillWide.zoom).toBeCloseTo(fillZoom(wide, W, H), 3);
+    expect(fillWide.frame).toBeUndefined();
+    expect(frameForMode(portrait, W, H, "fill")).toEqual({});
+    expect(frameForMode(wide, W, H, "fit")).toEqual({ frame: "fit" });
+    expect(frameForMode(wide, W, H, "blur_bg")).toEqual({ frame: "blur" });
+    expect(frameForMode(wide, W, H, "letterbox")).toEqual({ frame: "letterbox" });
+
+    // framingOf: mixed-aspect V1 gets fillZoom even on even shot (n=0) so no black bars flash
+    const f0Fill = framingOf(0, wide, W, H, 1.15, 0.38, "fill");
+    expect(f0Fill.zoom).toBeCloseTo(fillZoom(wide, W, H), 3);
+    const f1Fill = framingOf(1, wide, W, H, 1.15, 0.38, "fill");
+    expect(f1Fill.zoom).toBeGreaterThan(f0Fill.zoom!);
+
+    // Non-fill modes preserve full frame without forcing fillZoom
+    expect(framingOf(0, wide, W, H, 1, 0.38, "fit")).toEqual({ frame: "fit" });
+    expect(framingOf(0, wide, W, H, 1, 0.38, "blur_bg")).toEqual({ frame: "blur" });
+    expect(framingOf(0, wide, W, H, 1, 0.38, "letterbox")).toEqual({ frame: "letterbox" });
+
+    // reframeTimeline respects non-fill mode without forcing fillZoom
+    const fitOut = reframeTimeline(tl, {}, "fit");
+    expect(fitOut.tracks.V1.items.every((i) => i.frame === "fit" && i.zoom === undefined)).toBe(true);
+    const blurOut = reframeTimeline(tl, {}, "blur_bg");
+    expect(blurOut.tracks.V1.items.every((i) => i.frame === "blur" && i.zoom === undefined)).toBe(true);
+  });
+
+  it("computes 2D region focus (pan + tilt + zoom) clamped within frame edges, and vertical follow paths for portrait-in-landscape", () => {
+    const screen = src(1920, 1080);
+    // Zoom 2x onto top-left corner (x=0.1, y=0.1) in a 1920x1080 canvas:
+    // preview.ts convention: pan > 0 reveals left (x < 0.5), tilt < 0 reveals top (y < 0.5)
+    const topLeft = regionFraming(screen, 1920, 1080, { x: 0.1, y: 0.1, zoom: 2 });
+    expect(topLeft.zoom).toBe(2);
+    expect(topLeft.pan).toBeGreaterThan(0);
+    expect(topLeft.tilt).toBeLessThan(0);
+    expect(Math.abs(topLeft.pan!)).toBeLessThanOrEqual(panLimit(1920, 1920, 2) + 0.01);
+
+    // Bottom-right corner (x=0.9, y=0.9): pan < 0, tilt > 0
+    const bottomRight = regionFraming(screen, 1920, 1080, { x: 0.9, y: 0.9, zoom: 2 });
+    expect(bottomRight.pan).toBeLessThan(0);
+    expect(bottomRight.tilt).toBeGreaterThan(0);
+
+    // Center (0.5, 0.5): no pan or tilt
+    expect(regionFraming(screen, 1920, 1080, { x: 0.5, y: 0.5, zoom: 1.5 })).toEqual({ zoom: 1.5 });
+
+    // Portrait source (1080x1920) in landscape canvas (1920x1080): vertical follow path & tiltKeys
+    const tall = src(1080, 1920);
+    const tallZoom = fillZoom(tall, 1920, 1080);
+    const winH = windowHeightOf(tall, 1920, 1080, tallZoom);
+    expect(winH).toBeCloseTo((1080 / 1920) / (1920 / 1080), 3);
+    const vKeys = verticalFollowPath(
+      [
+        { t: 0, c: 0.25 },
+        { t: 1, c: 0.25 },
+        { t: 2, c: 0.75 },
+        { t: 3, c: 0.75 },
+      ],
+      winH,
+    );
+    expect(vKeys.length).toBeGreaterThanOrEqual(2);
+    expect(vKeys[0]!.y).toBeLessThan(0.5);
+    expect(vKeys.at(-1)!.y).toBeGreaterThan(0.5);
+    const tKeys = tiltKeys(vKeys, { len: 100, zoom: tallZoom }, tall, 1920, 1080, 25);
+    expect(tKeys.length).toBeGreaterThanOrEqual(2);
+    expect(tKeys[0]!.tilt).toBeLessThan(0);
+    expect(tKeys.at(-1)!.tilt).toBeGreaterThan(0);
   });
 });

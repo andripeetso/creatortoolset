@@ -11,6 +11,7 @@
 
 pub mod convert;
 pub mod edj;
+mod graphic_cmd;
 pub mod nle_bridge;
 pub mod relink;
 pub mod takes;

@@ -1,7 +1,11 @@
+import { execFile } from "node:child_process";
 import { open } from "node:fs/promises";
+import { promisify } from "node:util";
 import { ffprobeCommand } from "../../ffmpeg-runtime";
 import { blobs, libraryDb } from "../db";
 import { ffmpeg, spawnKillable } from "./run";
+
+const execFileAsync = promisify(execFile);
 
 /**
  * What the library keeps of a file's probe (tasks/media-library-plan.md, section 5). Built field by field from
@@ -18,6 +22,14 @@ export interface ProbeSummary {
   vcodec: string;
   pixFmt: string;
   acodec: string;
+  /** number of audio streams in the container (multi-track recordings have 2+) */
+  audioStreams?: number;
+  /** video color transfer characteristic (e.g. "arib-std-b67" for HLG, "smpte2084" for PQ/HDR10, "bt709") */
+  colorTransfer?: string;
+  /** video color primaries (e.g. "bt2020", "bt709") */
+  colorPrimaries?: string;
+  /** video color matrix/space (e.g. "bt2020nc", "bt709") */
+  colorSpace?: string;
   capturedAt?: number; // ms, from the container's creation_time (a photo's EXIF DateTimeOriginal)
   /** minutes east of UTC where it was filmed, when the file says (an iPhone's creation date, a photo's EXIF offset) */
   tz?: number;
@@ -34,19 +46,50 @@ export interface ProbeSummary {
 
 const TIMECODE = /^\d\d:\d\d:\d\d[:;]\d\d$/;
 
+/** Maximum duration (seconds) for audio to be auto-flagged as a song purely from artist/album metadata (longer files are typically podcasts, interviews, or voice recordings). */
+export const MAX_SONG_DURATION_S = 8 * 60;
+
+/** Tags/genres that explicitly mark a spoken recording (podcast, voice memo, audiobook) rather than a music track. */
+const SPOKEN_TAG_VALUE = /\b(podcast|speech|spoken|audiobook|voice\s*memo|interview|talk|lecture|narration|episode)\b/i;
+
+/** HDR transfer functions that require SDR tonemapping for Rec.709 proxies and thumbnails. */
+export const HDR_TRANSFERS = new Set(["arib-std-b67", "smpte2084"]);
+
+export const isHdrTransfer = (transfer?: string | null): boolean => !!transfer && HDR_TRANSFERS.has(transfer.toLowerCase());
+export const isHdr = (p: Pick<ProbeSummary, "colorTransfer"> | null | undefined): boolean => isHdrTransfer(p?.colorTransfer);
+
+const validColor = (v: unknown): string | undefined => {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim().toLowerCase();
+  return s && s !== "unknown" && s !== "reserved" && s !== "unspecified" ? s : undefined;
+};
+
 type Json = Record<string, any>;
 
 const rate = (r: unknown) => {
   const [a, b] = String(r ?? "").split("/").map(Number);
   const fps = b ? a / b : a;
-  return Number.isFinite(fps) && fps >= 1 && fps <= 240 ? Math.round(fps * 1000) / 1000 : 0;
+  return Number.isFinite(fps) && fps >= 0.001 && fps <= 240 ? Math.round(fps * 1000) / 1000 : 0;
 };
+
+function hasSpokenAudioTags(tags: Record<string, unknown> | undefined): boolean {
+  if (!tags) return false;
+  for (const [k, raw] of Object.entries(tags)) {
+    const key = k.toLowerCase();
+    const val = String(raw ?? "");
+    if (key === "podcast" && val === "1") return true;
+    if (key === "media_type" && val === "2") return true;
+    if ((key === "genre" || key === "album" || key === "title" || key === "comment") && SPOKEN_TAG_VALUE.test(val)) return true;
+  }
+  return false;
+}
 
 export function parseProbe(json: { format?: Json; streams?: Json[]; stream_groups?: Json[] }): ProbeSummary {
   const pictures = json.streams?.filter((s) => s.codec_type === "video") ?? [];
   const isCover = (s: Json) => s.disposition?.attached_pic === 1;
   const v = pictures.find((s) => !isCover(s)) ?? pictures[0];
-  const a = json.streams?.find((s) => s.codec_type === "audio");
+  const audios = json.streams?.filter((s) => s.codec_type === "audio") ?? [];
+  const a = audios[0];
   // an iPhone HEIC is a grid of 512 px tiles, each its own stream: the photo's size is the grid's
   const grids = json.stream_groups?.filter((g) => g.type === "Tile Grid") ?? [];
   const grid = (grids.find((g) => g.disposition?.default === 1) ?? grids[0])?.components?.[0];
@@ -63,8 +106,19 @@ export function parseProbe(json: { format?: Json; streams?: Json[]; stream_group
   const timecode = [v?.tags?.timecode, json.format?.tags?.timecode, ...(json.streams ?? []).map((s) => s.tags?.timecode)].find(
     (t) => typeof t === "string" && TIMECODE.test(t),
   ) as string | undefined;
+  const duration = Number(json.format?.duration) || 0;
+  const colorTransfer = validColor(v?.color_transfer);
+  const colorPrimaries = validColor(v?.color_primaries);
+  const colorSpace = validColor(v?.color_space);
+  const formatTags = json.format?.tags as Record<string, unknown> | undefined;
+  const isAudioOnly = !!a && (!v || isCover(v));
+  const songTag =
+    isAudioOnly &&
+    duration <= MAX_SONG_DURATION_S &&
+    !hasSpokenAudioTags(formatTags) &&
+    Object.keys(formatTags ?? {}).some((k) => /^(artist|album)$/i.test(k));
   return {
-    duration: Number(json.format?.duration) || 0,
+    duration,
     width: Number(grid?.width ?? v?.width) || 0,
     height: Number(grid?.height ?? v?.height) || 0,
     fps: v ? rate(v.avg_frame_rate) || rate(v.r_frame_rate) : 0,
@@ -73,19 +127,29 @@ export function parseProbe(json: { format?: Json; streams?: Json[]; stream_group
     vcodec: String(v?.codec_name ?? ""),
     pixFmt: String(v?.pix_fmt ?? ""),
     acodec: String(a?.codec_name ?? ""),
+    ...(audios.length > 0 ? { audioStreams: audios.length } : {}),
+    ...(colorTransfer ? { colorTransfer } : {}),
+    ...(colorPrimaries ? { colorPrimaries } : {}),
+    ...(colorSpace ? { colorSpace } : {}),
     ...(Number.isFinite(capturedAt) ? { capturedAt } : {}),
     ...(tz !== undefined ? { tz } : {}),
     ...(timecode ? { timecode } : {}),
     ...(v && isCover(v) ? { cover: true as const } : {}),
-    ...(a && (!v || isCover(v)) && Object.keys(json.format?.tags ?? {}).some((k) => /^(artist|album)$/i.test(k)) ? { song: true as const } : {}),
+    ...(songTag ? { song: true as const } : {}),
   };
 }
 
-// how a downloaded song or music video is named ("... (Official Music Video)", "(Lyrics)", "Visualizer", "feat. X")
+// how a downloaded song is named ("... (Official Audio)", "(Lyrics)", "Visualizer", "feat. X"); applied to audio-only files
 const SONG_TITLE = /\bofficial (music )?video\b|\bofficial audio\b|\blyric video\b|[([](official )?(audio|lyrics?)[)\]]|\bvisuali[sz]er\b|\b(feat|ft)\. /i;
 
-/** A song, by its file's tags or its name: music, so it gets no transcript, description or duplicate check (worker.ts). */
-export const looksLikeSong = (title: string, p: ProbeSummary) => !!p.song || SONG_TITLE.test(title);
+/**
+ * A song, by its file's tags or its name (audio-only files): music, so it gets no transcript, description or duplicate check (worker.ts).
+ * Real video files (podcasts, interviews, vlogs with "ft. Guest" or "(Official Video)" in the title) are never treated as songs.
+ */
+export const looksLikeSong = (title: string, p: ProbeSummary) => {
+  const audioOnly = !p.vcodec || !!p.cover;
+  return !!p.song || (audioOnly && SONG_TITLE.test(title));
+};
 
 /**
  * Placeholder probe written when a file stays on a Mac without ffprobe metadata yet (library/on-mac.ts, library/held.ts):
@@ -102,7 +166,7 @@ export const mayHaveAudio = (p: Pick<ProbeSummary, "vcodec" | "acodec" | "format
 export async function ebmlDocType(file: string): Promise<"matroska" | "webm" | null> {
   const f = await open(file, "r").catch(() => null);
   if (!f) return null;
-  const buf = Buffer.alloc(128);
+  const buf = Buffer.alloc(4096);
   const { bytesRead } = await f.read(buf, 0, buf.length, 0).finally(() => f.close());
   const b = buf.subarray(0, bytesRead);
   if (b.length < 12 || b[0] !== 0x1a || b[1] !== 0x45 || b[2] !== 0xdf || b[3] !== 0xa3) return null;
@@ -171,6 +235,90 @@ export const hasSound = (file: string): Promise<boolean> =>
     () => true,
   );
 
+const UNDECODABLE_AUDIO = new Set(["", "none", "unknown", "apac"]);
+
+/**
+ * 0-based audio stream ordinals (`0:a:<i>`) in `file` that FFmpeg can decode, skipping spatial/undecodable tracks (e.g. iPhone `apac`).
+ * Uses `execFile` directly (not `spawnKillable`) so callers' ffmpeg pipelines remain isolated. Returns `[]` if probing fails.
+ */
+export async function decodableAudioStreams(file: string): Promise<number[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeCommand(),
+      ["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "json", file],
+      { timeout: 8_000, maxBuffer: 1024 * 1024 },
+    );
+    const streams = (JSON.parse(stdout) as { streams?: { codec_name?: string }[] }).streams ?? [];
+    const out: number[] = [];
+    streams.forEach((s, idx) => {
+      const codec = String(s.codec_name ?? "").toLowerCase();
+      if (!UNDECODABLE_AUDIO.has(codec)) out.push(idx);
+    });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** FFmpeg args to map the first decodable audio stream (or `0:a:0` if probe returned none). */
+export function firstDecodableAudioMap(audioOrdinals: number[]): string[] {
+  return ["-map", `0:a:${audioOrdinals[0] ?? 0}`];
+}
+
+/**
+ * FFmpeg args to select or mix decodable audio tracks:
+ * - 0 tracks or single decodable track at 0:a:0: empty (let ffmpeg decide; NO_DECODER fallback uses firstDecodableAudioMap)
+ * - 1 decodable track at ordinal > 0 (e.g. undecodable iPhone `apac` at 0:a:0, AAC at 0:a:1): explicit `-map 0:a:<ordinal>`
+ * - 2+ tracks: `amix` all decodable tracks into `[aout]`
+ */
+export function audioMixArgs(audioOrdinals: number[]): string[] {
+  if (audioOrdinals.length === 0) return [];
+  if (audioOrdinals.length === 1) return audioOrdinals[0]! > 0 ? ["-map", `0:a:${audioOrdinals[0]}`] : [];
+  const inputs = audioOrdinals.map((i) => `[0:a:${i}]`).join("");
+  return [
+    "-filter_complex",
+    `${inputs}amix=inputs=${audioOrdinals.length}:duration=longest:dropout_transition=0:normalize=0[aout]`,
+    "-map",
+    "[aout]",
+  ];
+}
+
+/** Reads the primary video stream's color transfer/primaries/space/pixFmt via ffprobe (empty object on error). */
+export async function detectVideoColor(file: string): Promise<{ colorTransfer?: string; colorPrimaries?: string; colorSpace?: string; pixFmt?: string }> {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeCommand(),
+      ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer,color_primaries,color_space,pix_fmt", "-of", "json", file],
+      { timeout: 8_000, maxBuffer: 1024 * 1024 },
+    );
+    const s = (JSON.parse(stdout) as { streams?: Json[] }).streams?.[0];
+    if (!s) return {};
+    const colorTransfer = validColor(s.color_transfer);
+    const colorPrimaries = validColor(s.color_primaries);
+    const colorSpace = validColor(s.color_space);
+    const pixFmt = typeof s.pix_fmt === "string" && s.pix_fmt ? s.pix_fmt : undefined;
+    return {
+      ...(colorTransfer ? { colorTransfer } : {}),
+      ...(colorPrimaries ? { colorPrimaries } : {}),
+      ...(colorSpace ? { colorSpace } : {}),
+      ...(pixFmt ? { pixFmt } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * FFmpeg video filter chain to tonemap HLG (`arib-std-b67`) or PQ (`smpte2084`) HDR footage into SDR Rec.709.
+ * Uses `setparams` with safe BT.2020 defaults when primaries/matrix are omitted so `zscale` always has a valid color path.
+ */
+export function hdrTonemapFilter(color: { colorTransfer?: string; colorPrimaries?: string; colorSpace?: string }): string {
+  const trc = color.colorTransfer && HDR_TRANSFERS.has(color.colorTransfer.toLowerCase()) ? color.colorTransfer.toLowerCase() : "arib-std-b67";
+  const primaries = color.colorPrimaries ?? "bt2020";
+  const space = color.colorSpace ?? "bt2020nc";
+  return `setparams=color_primaries=${primaries}:color_trc=${trc}:colorspace=${space},zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`;
+}
+
 export function ffprobe(file: string, args: string[], timeoutMs = 30_000): Promise<{ format?: Json; streams?: Json[]; stream_groups?: Json[] }> {
   return new Promise((resolve, reject) => {
     const p = spawnKillable(ffprobeCommand(), ["-v", "error", ...args, "-of", "json", file]);
@@ -198,17 +346,14 @@ export function ffprobe(file: string, args: string[], timeoutMs = 30_000): Promi
   });
 }
 
-/** Plays in every current browser without a proxy (copied from review.ts's browserPlayable; S9 can share it). */
-export function browserPlayable(p: Pick<ProbeSummary, "format" | "vcodec" | "pixFmt" | "acodec">): boolean {
-  const audioOk = !p.acodec || ["aac", "mp3", "opus", "vorbis"].includes(p.acodec);
-  const pixOk = !p.vcodec || ["yuv420p", "yuvj420p"].includes(p.pixFmt);
-  // never AV1: Safari and the Mac and iPhone apps play it only on a chip that decodes it (M3, A17 Pro and later), so
-  // on any other the clip stood as Media Offline with no proxy ever made
+/** Plays in every current browser (including Safari and Apple AVFoundation apps) without a proxy. */
+export function browserPlayable(p: Pick<ProbeSummary, "format" | "vcodec" | "pixFmt" | "acodec" | "colorTransfer">): boolean {
+  const audioOk = !p.acodec || ["aac", "mp3"].includes(p.acodec);
+  const pixOk = !p.vcodec || (["yuv420p", "yuvj420p"].includes(p.pixFmt) && !isHdrTransfer(p.colorTransfer));
+  // Never AV1 (chip-dependent on Safari/Apple) and never WebM/VP8/VP9/Opus (unplayable on Safari/iOS/macOS AVFoundation):
+  // only 8-bit SDR H.264/AAC/MP3 in MP4 plays universally without a proxy.
   const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec);
-  // WebM holds Opus or Vorbis alone: with any other sound it is a Matroska file (ffprobe names both "matroska,webm"),
-  // which Safari and the Mac and iPhone apps don't play
-  const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec) && ["", "opus", "vorbis"].includes(p.acodec);
-  return audioOk && pixOk && (mp4 || webm);
+  return audioOk && pixOk && mp4;
 }
 
 /** The file's own location as ISO 6709 ("+59.4370+024.7536+012.3/"): latitude then longitude, decimal degrees. */

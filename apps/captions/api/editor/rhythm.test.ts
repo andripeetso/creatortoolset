@@ -227,4 +227,47 @@ describe("speech-synced rhythm engine (rhythm.ts)", () => {
       expect(sliced, `cut at ${cutS.toFixed(2)}s sliced "${sliced?.w}"`).toBeUndefined();
     }
   });
+
+  it("rhythmReport honors EditPolicy allowLongHolds and allowBeatMetronome, and speechPhrases handles multilingual punctuation", async () => {
+    const { defaultPolicyFor } = await import("../../contracts/editor-policy");
+    const tl = voiceOnlyTimeline(540, 30); // 18s
+    tl.sources.c1 = src("c1", "Cut 1", 1080, 1920, 300, 30);
+    tl.sources.c2 = src("c2", "Cut 2", 1080, 1920, 300, 30);
+    // 5 identical 2.4s (72f) cuts + 1 long 6s static hold
+    tl.tracks.V2.items = [
+      { src: "c1", in: 0, len: 72, rec: 0 },
+      { src: "c2", in: 0, len: 72, rec: 72 },
+      { src: "c1", in: 0, len: 72, rec: 144 },
+      { src: "c2", in: 0, len: 72, rec: 216 },
+      { src: "c1", in: 0, len: 72, rec: 288 },
+      { src: "c2", in: 0, len: 180, rec: 360 },
+    ];
+
+    // documentary allows long holds (no staticStretches) while still noting flat pacing
+    const docRep = rhythmReport(tl, {}, defaultPolicyFor("documentary"));
+    expect(docRep.staticStretches).toEqual([]);
+    expect(docRep.flatRuns).toHaveLength(1);
+
+    // montage_music allows beat-synced metronomic cuts (no flatRuns)
+    const montageRep = rhythmReport(tl, {}, defaultPolicyFor("montage_music"));
+    expect(montageRep.flatRuns).toEqual([]);
+    expect(montageRep.staticStretches).toHaveLength(1);
+
+    // visualizer_graphic allows both long holds and regular rhythmic motion
+    const vizRep = rhythmReport(tl, {}, defaultPolicyFor("visualizer_graphic"));
+    expect(vizRep.flatRuns).toEqual([]);
+    expect(vizRep.staticStretches).toEqual([]);
+
+    // Multilingual punctuation (Japanese 。 / Arabic ؟ / French !) splits phrases cleanly without English pivot words
+    const multiWords = [
+      { w: "今日は", at: 0.1, end: 0.4 },
+      { w: "晴れています。", at: 0.45, end: 0.9 },
+      { w: "هل", at: 1.0, end: 1.25 },
+      { w: "أنت", at: 1.3, end: 1.55 },
+      { w: "مستعد؟", at: 1.6, end: 2.0 },
+      { w: "Allons-y!", at: 2.1, end: 2.6 },
+    ];
+    const phrases = speechPhrases(multiWords, 3.0);
+    expect(phrases.map((p) => p.text)).toEqual(["今日は 晴れています。", "هل أنت مستعد؟", "Allons-y!"]);
+  });
 });

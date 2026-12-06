@@ -308,4 +308,146 @@ describe("AI-directed B-roll (broll-ai)", () => {
     expect(user).toContain("[a4]: energetic roll");
     expect(user).toContain("animated cards/overlays will layer over this voiceover cut");
   });
+
+  it("ai_sparse mode surfaces V1 visual context, parses/applies sparse picks while preserving drawn cards, and never falls back to carpet-bombing", async () => {
+    const {
+      BROLL_SPARSE_SYSTEM,
+      applySparseBrollPicks,
+      parseSparseBrollPicks,
+    } = await import("./broll-ai");
+    const { defaultPolicyFor } = await import("../../contracts/editor-policy");
+
+    const ytPolicy = defaultPolicyFor("youtube_long");
+    expect(ytPolicy.brollPolicy).toBe("ai_sparse");
+
+    const tl = talkingTimeline();
+    tl.width = 1920;
+    tl.height = 1080;
+
+    // 1. Prompt uses BROLL_SPARSE_SYSTEM and surfaces V1 shot visual context so jokes/reveals are never covered
+    const { system, user } = brollDirectorPrompt({
+      tl,
+      cover: false,
+      hasAnimation: false,
+      brief: "Long-form YouTube workshop tour with visual gags.",
+      script: "",
+      notes: [],
+      windows: [],
+      clips: [
+        { id: "v_shop", title: "Workshop Wide", w: 1920, h: 1080, durS: 10, tags: "workshop", description: "Woodshop wide shot", stretches: ["0-6s: lathe spinning"], clean: true },
+      ],
+      hints: new Map(),
+      policy: ytPolicy,
+      v1Shots: [
+        { fromS: 0, toS: 4, src: "spk_1", name: "Intro Gag", description: "Host drops coffee mug in slow-mo", stretches: ["host drops mug and stares at camera"] },
+        { fromS: 4, toS: 16, src: "spk_1", name: "Workshop Talk", description: "Host explains lathe setup", stretches: ["host talking at bench"] },
+      ],
+      timelineDurS: 16,
+      timelineBeats: [
+        { atS: 0, endS: 4, text: "Every morning starts smooth." },
+        { atS: 8, endS: 12, text: "Here is the custom lathe we built." },
+      ],
+    });
+    expect(system).toBe(BROLL_SPARSE_SYSTEM);
+    expect(system).toMatch(/NEVER cover visual jokes/i);
+    expect(user).toContain("edit format: youtube_long");
+    expect(user).toContain("Primary footage on V1");
+    expect(user).toContain("Host drops coffee mug in slow-mo");
+    expect(user).toContain("host drops mug and stares at camera");
+    expect(user).toContain("Timeline spoken beats");
+
+    // 2. parseSparseBrollPicks validates bounds, drops overlaps and short fragments, and resolves tags
+    const clipByTag = new Map([["C1", "ver_b1"]]);
+    const parsed = parseSparseBrollPicks(
+      JSON.stringify({
+        picks: [
+          { startS: 8.0, endS: 10.5, clip: "c1", atS: 1.0, why: "shows the lathe" },
+          { startS: 9.0, endS: 11.5, clip: "C1", why: "overlapping pick should be dropped" },
+          { startS: 12.0, endS: 12.2, clip: "C1", why: "too short" },
+          { startS: 13.0, endS: 15.0, clip: "C99", why: "unknown clip" },
+        ],
+      }),
+      16,
+      clipByTag,
+      0.8,
+    );
+    expect(parsed).toEqual([{ startS: 8, endS: 10.5, clip: "ver_b1", atS: 1, why: "shows the lathe" }]);
+
+    // 3. applySparseBrollPicks preserves drawn .file cards and handles empty picks cleanly
+    const withCard = structuredClone(tl);
+    withCard.sources["card-c1"] = { versionId: "card-c1", name: "Lower Third", fps: 25, tc: 0, dur: 50, w: 1920, h: 1080, file: "cards/v1/c1.mp4" };
+    withCard.tracks.V2.items = [{ src: "card-c1", in: 0, len: 50, rec: 25 }];
+    const pool = [src("ver_b1", "Workshop Wide", 1920, 1080, 300, 25)];
+
+    const placed = applySparseBrollPicks(withCard, pool, parsed, { policy: ytPolicy });
+    expect(placed.timeline.tracks.V2.items.map((i) => i.src)).toEqual(["card-c1", "ver_b1"]);
+    expect(placed.timeline.tracks.V2.items[1]).toMatchObject({ rec: 200, len: 63, in: 25 });
+
+    const emptyPlaced = applySparseBrollPicks(withCard, pool, [], { policy: ytPolicy });
+    expect(emptyPlaced.timeline.tracks.V2.items.map((i) => i.src)).toEqual(["card-c1"]);
+    expect(emptyPlaced.notes[0]).toContain("kept primary footage uncovered");
+
+    // 4. brollStep in ai_sparse mode NEVER falls back to carpet-bombing placeBroll when AI is unavailable
+    const edit = (await createEdit("dir_user", {
+      sources: ["ver_spk"],
+      brollCollectionId: "col_dir",
+      brief: "YouTube deep dive workshop essay",
+      policy: ytPolicy,
+    }))!;
+    const ytTl = talkingTimeline();
+    ytTl.width = 1920;
+    ytTl.height = 1080;
+    ytTl.sources = { ver_spk: src("ver_spk", "Speaker", 1920, 1080, 600, 25) };
+    for (const i of ytTl.tracks.V1.items) i.src = "ver_spk";
+    for (const i of ytTl.tracks.A1.items) i.src = "ver_spk";
+    await saveDraft(edit.id, "v1", { timeline: ytTl, notes: [] });
+
+    vi.mocked(aiFor).mockReturnValueOnce({ off: "No AI connected" });
+    const job: JobRow = {
+      id: 2,
+      library_id: edit.workspaceId,
+      version_id: `${edit.id}:v1`,
+      kind: "broll",
+      state: "running",
+      attempts: 1,
+      run_after: 0,
+      lease_until: null,
+      error: null,
+      actor: "dir_user",
+    };
+    await brollStep({ edit, job, variant: "v1", signal: new AbortController().signal });
+    const savedNoAi = readDraft(edit.id, "v1")!;
+    expect(savedNoAi.timeline.tracks.V2.items).toEqual([]);
+    expect(savedNoAi.notes.some((n) => n.includes("kept primary footage uncovered"))).toBe(true);
+
+    // 4b. brollStep in ai_sparse mode WITH AI connected passes V1 visual context from SQLite and places only sparse pick
+    const db = libraryDb();
+    db.exec(`
+      INSERT OR REPLACE INTO search_assets (asset_id, title, tags, description) VALUES ('ast_spk', 'Speaker', 'vlog', 'Host drops coffee mug as visual gag');
+      INSERT OR REPLACE INTO stretches (version_id, seg, source, a, b, text, motion, action, quality, flaws, created_at) VALUES ('ver_spk', 0, 'ai', 0, 4, 'host spills mug laughing', 0, 3, 0.9, NULL, 0);
+    `);
+    vi.mocked(aiFor).mockReturnValueOnce({ only: ["anthropic"], apiKey: "test", mac: { label: "Editor B-roll" } });
+    vi.mocked(completeWithFallback).mockImplementationOnce(async (sysText, userText, _signal, parse) => {
+      expect(sysText).toBe(BROLL_SPARSE_SYSTEM);
+      expect(userText).toContain("Host drops coffee mug as visual gag");
+      expect(userText).toContain("host spills mug laughing");
+      const tag = userText.match(/(C\d+) \[[^\]]+\] "Puppy Floor Play"/)?.[1] ?? "C1";
+      return parse(JSON.stringify({ picks: [{ startS: 9.0, endS: 11.0, clip: tag, atS: 1.0, why: "illustrates drill" }] }));
+    });
+    await brollStep({ edit, job, variant: "v1", signal: new AbortController().signal });
+    const savedSparse = readDraft(edit.id, "v1")!;
+    expect(savedSparse.timeline.tracks.V2.items).toHaveLength(1);
+    expect(savedSparse.timeline.tracks.V2.items[0]).toMatchObject({ src: "ver_b1", rec: 225, len: 50, in: 25 });
+
+    // 5. brollStep with policy.brollPolicy === "none" (vlog_pov) skips B-roll completely even with a B-roll folder
+    const vlogEdit = (await createEdit("dir_user", {
+      sources: ["ver_spk"],
+      brollCollectionId: "col_dir",
+      brief: "POV vlog",
+      policy: defaultPolicyFor("vlog_pov"),
+    }))!;
+    await saveDraft(vlogEdit.id, "v1", { timeline: ytTl, notes: [] });
+    await brollStep({ edit: vlogEdit, job: { ...job, version_id: `${vlogEdit.id}:v1` }, variant: "v1", signal: new AbortController().signal });
+    expect(readDraft(vlogEdit.id, "v1")!.timeline.tracks.V2.items).toEqual([]);
+  });
 });

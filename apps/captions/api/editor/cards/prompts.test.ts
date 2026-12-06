@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveEditPolicy } from "../../../contracts/editor";
 import { KEEP_PRIVATE } from "../../lib/workshop/prompt";
 import { fixPrompt, lookPrompt, makePrompt, parsePlan, planPrompt, type FrameInput } from "./prompts";
 
@@ -51,13 +52,20 @@ describe("the stage", () => {
     }
   });
 
-  it("clamps card seconds in frame prompts to [1.2, 30] and guides timeout fixes", () => {
+  it("clamps card seconds in frame prompts to [0.2, 300] and guides timeout fixes", () => {
     const made = makePrompt({
       brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
-      cards: [{ id: "c1", text: "Too short", seconds: 0.5 }, { id: "c2", text: "Too long", seconds: 45 }],
+      cards: [
+        { id: "c1", text: "Too short", seconds: 0.1 },
+        { id: "c2", text: "Quick flash", seconds: 0.5 },
+        { id: "c3", text: "Long graphic", seconds: 45 },
+        { id: "c4", text: "Too long", seconds: 400 },
+      ],
     });
-    expect(made.user).toContain('c1 (1.2 s): "Too short"');
-    expect(made.user).toContain('c2 (30.0 s): "Too long"');
+    expect(made.user).toContain('c1 (0.2 s): "Too short"');
+    expect(made.user).toContain('c2 (0.5 s): "Quick flash"');
+    expect(made.user).toContain('c3 (45.0 s): "Long graphic"');
+    expect(made.user).toContain('c4 (300.0 s): "Too long"');
     const fix = fixPrompt({ brief: "", width: 1080, height: 1920, fps: 30, cards: [], script: "function kitFrame(){}", error: "Card 1 of 1 took longer than 60 seconds to draw." });
     expect(fix.system).toContain("timed out");
   });
@@ -114,15 +122,55 @@ describe("the stage", () => {
     expect(lookOverlay.user).toContain("Transparent areas of overlay cards appear black on this JPEG sheet.");
   });
 
-  it("documents card.words, stage metadata, scaled draw limits, and allows overlay fade-in/fade-out", () => {
+  it("documents card.words, card.audio, empty card.text, stage metadata, scaled draw limits, and allows overlay fade-in/fade-out", () => {
     const made = makePrompt({
       brief: "", width: 1080, height: 1920, fps: 30, made: 0, inspirations: 0,
-      cards: [{ id: "c1", text: "Synced overlay", seconds: 8, mode: "overlay" }],
+      cards: [
+        { id: "c1", text: "Synced overlay", seconds: 8, mode: "overlay" },
+        { id: "c2", text: "", seconds: 0.4, mode: "overlay", note: "neon red squiggle meme circle" },
+      ],
     });
     expect(made.system).toContain("card.seconds");
     expect(made.system).toContain('"words":[{"w":"word"');
+    expect(made.system).toContain('"audio":{"rms":[0.2],"bass":[0.3],"beats":[0.8],"fps":30}');
+    expect(made.system).toContain("may be empty for pure graphics");
     expect(made.system).toContain("scaled draw limit");
     expect(made.system).toContain("fade or ease in/out cleanly from 0 opacity");
     expect(made.system).not.toContain("within 20 seconds");
+    expect(made.user).toContain('c2 (0.4 s) [overlay]: "" (direction: neon red squiggle meme circle)');
+  });
+
+  it("gates Reel UI safe-band strictly to vertical short_talking edits and injects visual style guidance for non-Reel formats", () => {
+    for (const format of ["youtube_long", "documentary", "podcast_interview", "vlog_pov", "screen_demo", "visualizer_graphic"] as const) {
+      const policy = resolveEditPolicy({ policy: { format } });
+      // Even on a vertical 1080x1920 frame, non-short_talking formats must not get Reel UI safe-band phrasing
+      const made = makePrompt({ ...frame(1080, 1920), policy, made: 0, inspirations: 0 });
+      const look = lookPrompt({ ...frame(1080, 1920), policy, script: "", columns: true, pictures: 0 });
+      expect(made.system, format).not.toContain("Words stay between");
+      expect(made.system, format).not.toContain("reel's buttons");
+      expect(look.system, format).not.toContain("reel's buttons");
+      const planned = planPrompt({ lines, brief: "", policy });
+      expect(planned.system, format).not.toContain("reel");
+    }
+
+    // Explicit short_talking on vertical DOES keep Reel safe-band
+    expect(makePrompt({ ...frame(1080, 1920), policy: resolveEditPolicy({ policy: { format: "short_talking" } }), made: 0, inspirations: 0 }).system).toContain(band);
+
+    // Style guidance adapts to format/brief/notes
+    expect(makePrompt({ ...frame(1920, 1080), policy: resolveEditPolicy({ policy: { format: "documentary" } }), made: 0, inspirations: 0 }).system).toContain("editorial lower-third");
+    expect(makePrompt({ ...frame(1920, 1080), policy: resolveEditPolicy({ policy: { format: "visualizer_graphic" } }), made: 0, inspirations: 0 }).system).toContain("card.audio ({ rms, bass, beats, fps })");
+    expect(makePrompt({
+      ...frame(1920, 1080),
+      policy: resolveEditPolicy({ policy: { format: "vlog_pov" } }),
+      made: 0,
+      inspirations: 0,
+      cards: [{ id: "c1", text: "", seconds: 0.3, mode: "overlay", note: "hand-drawn meme squiggle arrow" }],
+    }).system).toContain("Style focus (meme_squiggle): snappy reaction graphics, hand-drawn squiggles");
+    expect(makePrompt({
+      ...frame(1920, 1080),
+      policy: resolveEditPolicy({ policy: { format: "screen_demo" } }),
+      made: 0,
+      inspirations: 0,
+    }).system).toContain("Style focus (data_chart): crisp animated charts");
   });
 });

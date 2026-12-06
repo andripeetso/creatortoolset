@@ -255,9 +255,23 @@ describe.skipIf(rootReplaced)("Editing styles: an edit made with one", () => {
     expect((await json<Edit>(call("maker", "PATCH", `/api/editor/${withFolder.id}`, { style: named.id }))).brollCollectionId).toBe("col_c");
   });
 
-  it("the working size: kept on the style, copied onto an edit, taken off with the style; only the offered sizes", async () => {
+  it("the working size: kept on the style, copied onto an edit, taken off with the style; all supported aspect ratios plus footage", async () => {
     await clear("maker");
-    for (const size of [{ w: 1920, h: 1080 }, { w: 1080 }, "1080x1920"]) expect((await newStyle("maker", { name: "Odd", size })).status, JSON.stringify(size)).toBe(400);
+    for (const size of [{ w: 640, h: 480 }, { w: 1080 }, "1080x1920"]) expect((await newStyle("maker", { name: "Odd", size })).status, JSON.stringify(size)).toBe(400);
+    for (const dim of [
+      { w: 1920, h: 1080 },
+      { w: 3840, h: 2160 },
+      { w: 1080, h: 1920 },
+      { w: 2160, h: 3840 },
+      { w: 1080, h: 1080 },
+      { w: 1080, h: 1350 },
+    ]) {
+      const created = await made("maker", { name: `Size ${dim.w}x${dim.h}`, size: dim });
+      expect(created.size).toEqual(dim);
+    }
+    const footageKey = await made("maker", { name: "Footage string", size: "footage" });
+    expect(footageKey.size).toBeNull();
+    await clear("maker");
     const hd = await made("maker", { name: "HD", size: { w: 1080, h: 1920, extra: 1 } });
     expect(hd.size).toEqual({ w: 1080, h: 1920 });
     expect((await styles("maker")).styles[0]!.size).toEqual({ w: 1080, h: 1920 });

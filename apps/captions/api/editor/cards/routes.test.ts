@@ -226,8 +226,9 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     // Restore rev 1 -> re-attaches c1 into CardsState
     const restoreRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/restore`, { rev: 1, render: false });
     expect(restoreRes.status).toBe(200);
-    const restoreBody = await json<Edit & { restored?: boolean; rev?: number; staged?: boolean; queued?: boolean }>(restoreRes);
-    expect(restoreBody).toMatchObject({ restored: true, rev: 1, staged: true, queued: false });
+    expect(restoreRes.headers.get("etag")).toBe('"rev-3"');
+    const restoreBody = await json<Edit & { restored?: boolean; rev?: number; restoredFromRev?: number; staged?: boolean; queued?: boolean }>(restoreRes);
+    expect(restoreBody).toMatchObject({ restored: true, rev: 3, restoredFromRev: 1, staged: true, queued: false });
     expect(restoreBody.cards?.v1?.cards).toEqual([{ id: "c1", text: "Card 1", liked: false, from: 1, to: 3 }]);
 
     const afterRestore = readCards(id, "v1")!;
@@ -710,4 +711,114 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/still`)).status).toBe(404);
     expect((await call("maker", "GET", `/api/editor/${id}/cards/v1/c1/clip`)).status).toBe(404);
   });
+
+  it("allows 0.2 s text-free custom-script meme overlays on tl.plan edits and allows up to 300 s cards (WS-11)", async () => {
+    const tl = baseTimeline();
+    tl.plan = { version: 1, shots: [{ id: "s1", duration: 12, clip: { src: "ver_a1", in: 0 } }] } as unknown as Timeline["plan"];
+    const id = await makeEditWithDraft(tl);
+    const squiggleJs = `function kitFrame(t, card) {
+      const s = document.getElementById("stage");
+      s.innerHTML = '<svg width="' + card.width + '" height="' + card.height + '"><path d="M40 80 Q120 20 200 80" stroke="#ff2e63" stroke-width="10" fill="none"/></svg>';
+    }`;
+
+    // Previously 409 on tl.plan, now allowed; 0.2 s and text: "" with custom script are valid
+    const ok = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "", from: 1.0, to: 1.2, mode: "overlay", track: "V3", note: "hand-drawn meme squiggle", script: squiggleJs }],
+      render: false,
+    });
+    expect(ok.status).toBe(200);
+    const st = readCards(id, "v1")!;
+    expect(st.cards?.[0]).toMatchObject({ id: "c1", text: "", seconds: 0.2, mode: "overlay", track: "V3", customScript: true });
+
+    // Omitting text entirely with custom script is also allowed
+    const omittedText = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ from: 2.0, to: 2.3, mode: "overlay", track: "V3", script: squiggleJs }],
+      render: false,
+    });
+    expect(omittedText.status).toBe(200);
+
+    // Without custom script, empty text is still rejected
+    const emptyNoScript = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "", from: 3.0, to: 3.5, mode: "overlay", track: "V3" }],
+      render: false,
+    });
+    expect(emptyNoScript.status).toBe(400);
+
+    // Under 0.2 s is rejected
+    const tooShort = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "", from: 4.0, to: 4.1, mode: "overlay", track: "V3", script: squiggleJs }],
+      render: false,
+    });
+    expect(tooShort.status).toBe(400);
+
+    // Up to 300 s is accepted on a long cut, > 300 s rejected
+    const longTl = baseTimeline();
+    longTl.sources.ver_a1!.dur = 12000; // 400 s
+    longTl.tracks.V1.items = [{ src: "ver_a1", in: 0, len: 12000, rec: 0, link: "c1" }];
+    longTl.tracks.A1.items = [{ src: "ver_a1", in: 0, len: 12000, rec: 0, link: "c1" }];
+    const longId = await makeEditWithDraft(longTl);
+    expect((await call("maker", "POST", `/api/editor/${longId}/drafts/v1/cards`, {
+      cards: [{ text: "Long graphic", from: 0, to: 300, mode: "overlay" }],
+      render: false,
+    })).status).toBe(200);
+    expect((await call("maker", "POST", `/api/editor/${longId}/drafts/v1/cards`, {
+      cards: [{ text: "Too long", from: 0, to: 301, mode: "overlay", track: "V4" }],
+      render: false,
+    })).status).toBe(400);
+  });
+
+  it("POST /drafts/:variant/visual generates an alpha WebM visualizer layered on V2 over V1 and rejects track overlaps (WS-11)", async () => {
+    const tl = baseTimeline();
+    tl.width = 160;
+    tl.height = 90;
+    const id = await makeEditWithDraft(tl);
+
+    const res = await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, {
+      style: "spectrum",
+      from: 1,
+      to: 1.5,
+      alpha: true,
+      palette: ["#000000", "#ff2080", "#00f0ff"],
+      render: false,
+    });
+    expect(res.status).toBe(200);
+    const body = await json<{ key: string; file: string; track: string; alpha: boolean; style: string; from_s: number; to_s: number; staged?: boolean }>(res);
+    expect(body).toMatchObject({
+      track: "V2",
+      alpha: true,
+      style: "spectrum",
+      from_s: 1,
+      to_s: 1.5,
+      staged: true,
+    });
+    expect(body.file).toMatch(/^visuals\/v1\/.*\.webm$/);
+
+    const draft = readDraft(id, "v1")!;
+    // V1 preserved untouched
+    expect(draft.timeline.tracks.V1.items).toEqual([{ src: "ver_a1", in: 0, len: 360, rec: 0, link: "c1" }]);
+    // Visualizer layered on V2 with alpha: true
+    expect(draft.timeline.tracks.V2.items).toEqual([{ src: body.key, in: 0, len: 15, rec: 30 }]);
+    expect(draft.timeline.sources[body.key]).toMatchObject({
+      file: body.file,
+      alpha: true,
+      fps: 30,
+      w: 160,
+      h: 90,
+    });
+
+    // Overlapping visual on same track V2 is refused with 400
+    const clash = await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, {
+      style: "waves",
+      from: 1.2,
+      to: 2.0,
+      track: "V2",
+      render: false,
+    });
+    expect(clash.status).toBe(400);
+    expect((await json(clash)).error).toMatch(/V2/);
+
+    // Invalid track or short duration refused with 400
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, { style: "waves", from: 2, to: 3, track: "V10", render: false })).status).toBe(400);
+    expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, { style: "waves", from: 2, to: 2.1, render: false })).status).toBe(400);
+  }, 60_000);
 });

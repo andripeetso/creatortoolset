@@ -59,9 +59,11 @@ describe("what a timeline file carries of the preview", () => {
     t.plan = { kind: "reel", texts: [{ at: 0, dur: 1, text: "Hi", place: "middle" }] };
     const g = exportGaps(t, true);
     expect(g.resolve).toEqual(["glitch on 1 shot", "blurred backgrounds on 1 shot", "freeze frames on 1 shot", "words on screen"]);
-    expect(g["final-cut"]).toEqual(["glitch on 1 shot", "blurred backgrounds on 1 shot", "words on screen", "B-roll", "music", "colour grade"]);
+    expect(g["final-cut"]).toEqual(["glitch on 1 shot", "blurred backgrounds on 1 shot", "words on screen", "colour grade"]);
     expect(g.premiere).toContain("dissolves on 1 shot");
     expect(g.premiere).toContain("freeze frames on 1 shot");
+    expect(g.premiere).not.toContain("B-roll");
+    expect(g.premiere).not.toContain("music");
     expect(g.premiere).not.toContain("shake on 2 shots");
   });
 

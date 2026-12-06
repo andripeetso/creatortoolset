@@ -63,7 +63,7 @@ export const TOOL_LINES: Record<Tool, string> = {
   editor: "Raw takes in, draft timelines out.",
   stories: "One video in, stories of about 20 s out.",
   design: "Carousels, covers and thumbnails, designed in layers you can edit.",
-  animator: "Animated cards and transparent motion overlays, drawn to clip.",
+  animator: "Layered motion graphics and transparent overlays, co-editable in EffectCraft.",
   notes: "A recording in: transcript, summary, chapters.",
   guides: "Turn recordings into guides and SOPs.",
 };

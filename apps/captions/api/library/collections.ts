@@ -18,6 +18,7 @@ import { libraryRole, mayWrite } from "./access";
 import { readerOf } from "./reader";
 import { mayServe, type Received } from "./upload-gate";
 import { blobs, isFinalsCollection, libraryDb, libraryStore } from "./db";
+import { withPinnedCache } from "./storage/cache";
 import { frameAt, frameWaits, whenFramed, type FrameInput } from "../lib/clip-frame";
 import { externalCanSee, externalRefById } from "./refs";
 import { FINISHED, KINDS, ROLL_SUBTREE } from "./query";
@@ -114,64 +115,135 @@ const toCollection = (r: Row, count?: number, covers?: string[], sounds?: string
   ...(sounds?.length ? { sounds } : {}),
 });
 
-/** The ids of the folders `start` (SQL giving folder ids) names and every folder inside them, at any depth. */
-const under = (start: string) =>
-  `(WITH RECURSIVE sub(id) AS (${start} UNION SELECT k.id FROM collections k JOIN sub ON k.parent_id = sub.id) SELECT id FROM sub)`;
-
 /** The clips the A-roll or B-roll folder holds: filed/sorted as its roll (never inside the opposite roll's subfolders),
  * or in a folder inside it (owner, 2026-11-22: its count is all of them). Params: (roll, libraryId, otherRoll, libraryId, roll).
  * Evaluated lazily because collections.ts and query.ts participate in a module cycle. */
 const inRoll = () =>
   `((a.roll = ? AND a.id NOT IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE})) OR a.id IN (SELECT asset_id FROM collection_items WHERE collection_id IN ${ROLL_SUBTREE}))`;
 
+interface CollectionItemSummary {
+  collection_id: string;
+  asset_id: string;
+  position: number;
+  current_version_id: string | null;
+  kind: string;
+  title: string;
+  is_finished: number;
+  has_thumb: number;
+}
+
 // GET /api/library/:id/collections → every folder and collection, flat; the client nests them by parentId. A folder's
-// card shows up to four pictures of its clips (the media route checks each viewer, as it does for the grid)
+// card shows up to four pictures of its clips (the media route checks each viewer, as it does for the grid).
+// Batched into two queries total + in-memory subtree traversal (no per-folder recursive CTE N+1).
 collectionApp.get("/:id/collections", async (c) => {
   const libraryId = c.req.param("id");
   if (!(await readerOf(c.get("user").username, libraryId))) return notFound(c);
   const rows = db()
-    .prepare(
-      // a folder counts the clips in the folders inside it too (owner, 2026-11-22: "A-roll should show the total count")
-      `SELECT c.*, (SELECT COUNT(DISTINCT i.asset_id) FROM collection_items i JOIN assets a ON a.id = i.asset_id
-          WHERE i.collection_id IN ${under("SELECT c.id")}
-            AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}) AS n
-       FROM collections c WHERE c.library_id = ? ORDER BY c.position IS NULL, c.position, c.created_at, c.id`,
-    )
-    .all(libraryId) as unknown as (Row & { n: number })[];
-  const pictures = db().prepare(
-    `SELECT DISTINCT a.current_version_id AS v FROM collection_items i JOIN assets a ON a.id = i.asset_id
-     WHERE i.collection_id IN ${under("SELECT ?")}
-       AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
-       AND EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = a.current_version_id AND d.kind = 'thumb')
-     ORDER BY i.collection_id <> ?, i.position, i.asset_id LIMIT 4`,
-  );
-  // a folder of songs or sounds has no pictures: its card names a few of them instead
-  const soundRows = db().prepare(
-    `SELECT a.title FROM collection_items i JOIN assets a ON a.id = i.asset_id
-     WHERE i.collection_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND a.kind = 'audio' ORDER BY i.position, i.asset_id LIMIT 3`,
-  );
+    .prepare("SELECT * FROM collections WHERE library_id = ? ORDER BY position IS NULL, position, created_at, id")
+    .all(libraryId) as unknown as Row[];
+
+  const childrenOf = new Map<string, string[]>();
+  for (const r of rows) {
+    if (r.parent_id) {
+      const list = childrenOf.get(r.parent_id) ?? [];
+      list.push(r.id);
+      childrenOf.set(r.parent_id, list);
+    }
+  }
+  const descendantsOf = (rootId: string): string[] => {
+    const visited = new Set<string>([rootId]);
+    const order = [rootId];
+    for (let idx = 0; idx < order.length; idx++) {
+      for (const child of childrenOf.get(order[idx]!) ?? []) {
+        if (!visited.has(child)) {
+          visited.add(child);
+          order.push(child);
+        }
+      }
+    }
+    return order;
+  };
+
+  const itemsByCol = new Map<string, CollectionItemSummary[]>();
+  if (rows.some((r) => r.kind === "manual")) {
+    const allItems = db()
+      .prepare(
+        `SELECT i.collection_id, i.asset_id, i.position, a.current_version_id, a.kind, a.title,
+                (${FINISHED}) AS is_finished,
+                EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = a.current_version_id AND d.kind = 'thumb') AS has_thumb
+         FROM collection_items i
+         JOIN collections c ON c.id = i.collection_id
+         JOIN assets a ON a.id = i.asset_id
+         WHERE c.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+         ORDER BY i.position, i.asset_id`,
+      )
+      .all(libraryId) as unknown as CollectionItemSummary[];
+    for (const item of allItems) {
+      const list = itemsByCol.get(item.collection_id) ?? [];
+      list.push(item);
+      itemsByCol.set(item.collection_id, list);
+    }
+  }
+
   // the A-roll and B-roll folders list their roll: their count and pictures are the roll's and their folders'
-  const rollSql = inRoll();
-  const rollCount = db().prepare(`SELECT COUNT(*) AS n FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`);
-  const rollPictures = db().prepare(
-    `SELECT a.current_version_id AS v FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
-       AND EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = a.current_version_id AND d.kind = 'thumb')
-     ORDER BY a.created_at DESC, a.id LIMIT 4`,
-  );
+  const hasSmartRoll = rows.some((r) => r.kind === "smart" && rollOf(r.query));
+  const rollSql = hasSmartRoll ? inRoll() : "";
+  const rollCount = hasSmartRoll
+    ? db().prepare(`SELECT COUNT(*) AS n FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`)
+    : null;
+  const rollPictures = hasSmartRoll
+    ? db().prepare(
+        `SELECT a.current_version_id AS v FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
+           AND EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = a.current_version_id AND d.kind = 'thumb')
+         ORDER BY a.created_at DESC, a.id LIMIT 4`,
+      )
+    : null;
   const thumbs = (vs: { v: string }[]) => vs.map((p) => `/api/library/media/${p.v}/thumb`);
+
   return c.json({
     collections: rows.map((r) => {
       if (r.kind === "manual") {
-        const covers = thumbs(pictures.all(r.id, r.id) as { v: string }[]);
-        return toCollection(r, r.n, covers, covers.length ? undefined : (soundRows.all(r.id) as { title: string }[]).map((x) => x.title));
+        const subIds = descendantsOf(r.id);
+        const assetIds = new Set<string>();
+        const directThumbs: CollectionItemSummary[] = [];
+        const subThumbs: CollectionItemSummary[] = [];
+        for (const cid of subIds) {
+          for (const item of itemsByCol.get(cid) ?? []) {
+            if (item.is_finished) continue;
+            assetIds.add(item.asset_id);
+            if (item.has_thumb && item.current_version_id) {
+              if (cid === r.id) directThumbs.push(item);
+              else subThumbs.push(item);
+            }
+          }
+        }
+        subThumbs.sort((a, b) => a.position - b.position || (a.asset_id < b.asset_id ? -1 : a.asset_id > b.asset_id ? 1 : 0));
+        const seenVers = new Set<string>();
+        const coverIds: { v: string }[] = [];
+        for (const item of [...directThumbs, ...subThumbs]) {
+          const vid = item.current_version_id;
+          if (vid && !seenVers.has(vid)) {
+            seenVers.add(vid);
+            coverIds.push({ v: vid });
+            if (coverIds.length >= 4) break;
+          }
+        }
+        const covers = thumbs(coverIds);
+        const sounds = covers.length
+          ? undefined
+          : (itemsByCol.get(r.id) ?? [])
+              .filter((x) => x.kind === "audio")
+              .slice(0, 3)
+              .map((x) => x.title);
+        return toCollection(r, assetIds.size, covers, sounds);
       }
       const roll = rollOf(r.query);
       if (!roll) return toCollection(r);
       const other = roll === "a" ? "b" : "a";
       return toCollection(
         r,
-        (rollCount.get(libraryId, roll, libraryId, other, libraryId, roll) as { n: number }).n,
-        thumbs(rollPictures.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
+        (rollCount!.get(libraryId, roll, libraryId, other, libraryId, roll) as { n: number }).n,
+        thumbs(rollPictures!.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
       );
     }),
   });
@@ -576,52 +648,118 @@ async function dropCover(piece: PieceRow): Promise<PieceRow> {
 
 /** A piece as the API returns it: its live items in position order, each with its postings. */
 function pieceOf(p: PieceRow): Piece {
-  const items = db()
-    .prepare(
-      `SELECT i.* FROM piece_items i
-         LEFT JOIN asset_versions v ON v.id = i.version_id
-         LEFT JOIN assets a ON a.id = v.asset_id
-       WHERE i.piece_id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)
-       ORDER BY i.position, i.id`,
-    )
-    .all(p.id) as unknown as ItemRow[];
-  const postingsOf = db().prepare("SELECT id, platform, url, posted_at, created_by FROM postings WHERE piece_item_id = ? ORDER BY posted_at, id");
-  return {
-    id: p.id,
-    label: p.label,
-    collectionId: p.collection_id,
-    createdBy: p.created_by,
-    kind: PIECE_KINDS.find((k) => k === p.kind) ?? null,
-    coverUrl: p.cover_at ? `/api/library/${p.library_id}/pieces/${p.id}/cover?v=${p.cover_at}` : null,
-    items: items.map(
-      (i): PieceItem => ({
-        id: i.id,
-        label: i.label,
-        position: i.position,
-        winner: i.winner === 1,
-        versionId: i.version_id,
-        externalRef: i.external_ref,
-        postDescription: i.post_description,
-        postings: (postingsOf.all(i.id) as unknown as PostingRow[]).map(
-          (r): Posting => ({ id: r.id, platform: r.platform, url: r.url, postedAt: r.posted_at, createdBy: r.created_by }),
-        ),
-      }),
-    ),
-    ...(p.merged ? { merged: mergedOf(p.merged) } : {}),
-  };
+  return piecesOf([p]).pieces[0]!;
 }
 
-function mergedOf(json: string): Piece["merged"] {
-  const was = JSON.parse(json) as Merged;
-  const into = db().prepare("SELECT label FROM pieces WHERE id = ?").get(was.into) as { label: string } | undefined;
-  return { into: into?.label ?? "", versions: was.items.length };
+const SQL_IN_CHUNK = 500;
+
+/**
+ * Batch-hydrates a list of pieces with all their live items, postings, merged labels, and version->asset_id lookup
+ * in a constant number of SQL queries (eliminating N+1 queries on GET /:id/pieces).
+ */
+function piecesOf(rows: PieceRow[]): { pieces: Piece[]; assetByVersion: Map<string, string> } {
+  const assetByVersion = new Map<string, string>();
+  if (!rows.length) return { pieces: [], assetByVersion };
+
+  const pieceIds = rows.map((r) => r.id);
+  const itemsByPiece = new Map<string, (ItemRow & { piece_id: string; asset_id: string | null })[]>();
+  const allItemIds: string[] = [];
+
+  for (let i = 0; i < pieceIds.length; i += SQL_IN_CHUNK) {
+    const batch = pieceIds.slice(i, i + SQL_IN_CHUNK);
+    const items = db()
+      .prepare(
+        `SELECT i.*, v.asset_id AS asset_id FROM piece_items i
+           LEFT JOIN asset_versions v ON v.id = i.version_id
+           LEFT JOIN assets a ON a.id = v.asset_id
+         WHERE i.piece_id IN (${batch.map(() => "?").join(",")}) AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)
+         ORDER BY i.position, i.id`,
+      )
+      .all(...batch) as unknown as (ItemRow & { piece_id: string; asset_id: string | null })[];
+    for (const item of items) {
+      const list = itemsByPiece.get(item.piece_id) ?? [];
+      list.push(item);
+      itemsByPiece.set(item.piece_id, list);
+      allItemIds.push(item.id);
+      if (item.version_id && item.asset_id) assetByVersion.set(item.version_id, item.asset_id);
+    }
+  }
+
+  const postingsByItem = new Map<string, Posting[]>();
+  for (let i = 0; i < allItemIds.length; i += SQL_IN_CHUNK) {
+    const batch = allItemIds.slice(i, i + SQL_IN_CHUNK);
+    const postings = db()
+      .prepare(
+        `SELECT id, piece_item_id, platform, url, posted_at, created_by FROM postings
+         WHERE piece_item_id IN (${batch.map(() => "?").join(",")})
+         ORDER BY posted_at, id`,
+      )
+      .all(...batch) as unknown as (PostingRow & { piece_item_id: string })[];
+    for (const r of postings) {
+      const list = postingsByItem.get(r.piece_item_id) ?? [];
+      list.push({ id: r.id, platform: r.platform, url: r.url, postedAt: r.posted_at, createdBy: r.created_by });
+      postingsByItem.set(r.piece_item_id, list);
+    }
+  }
+
+  const mergedParsed = new Map<string, Merged>();
+  const targetIds = new Set<string>();
+  for (const r of rows) {
+    if (r.merged) {
+      const parsed = JSON.parse(r.merged) as Merged;
+      mergedParsed.set(r.id, parsed);
+      targetIds.add(parsed.into);
+    }
+  }
+  const targetLabels = new Map<string, string>();
+  if (targetIds.size) {
+    const ids = [...targetIds];
+    for (let i = 0; i < ids.length; i += SQL_IN_CHUNK) {
+      const batch = ids.slice(i, i + SQL_IN_CHUNK);
+      const found = db()
+        .prepare(`SELECT id, label FROM pieces WHERE id IN (${batch.map(() => "?").join(",")})`)
+        .all(...batch) as { id: string; label: string }[];
+      for (const f of found) targetLabels.set(f.id, f.label);
+    }
+  }
+
+  const pieces = rows.map((p): Piece => {
+    const m = mergedParsed.get(p.id);
+    return {
+      id: p.id,
+      label: p.label,
+      collectionId: p.collection_id,
+      createdBy: p.created_by,
+      kind: PIECE_KINDS.find((k) => k === p.kind) ?? null,
+      coverUrl: p.cover_at ? `/api/library/${p.library_id}/pieces/${p.id}/cover?v=${p.cover_at}` : null,
+      items: (itemsByPiece.get(p.id) ?? []).map(
+        (i): PieceItem => ({
+          id: i.id,
+          label: i.label,
+          position: i.position,
+          winner: i.winner === 1,
+          versionId: i.version_id,
+          externalRef: i.external_ref,
+          postDescription: i.post_description,
+          postings: postingsByItem.get(i.id) ?? [],
+        }),
+      ),
+      ...(m ? { merged: { into: targetLabels.get(m.into) ?? "", versions: m.items.length } } : {}),
+    };
+  });
+  return { pieces, assetByVersion };
 }
 
 /**
  * A piece with only the items the viewer may see (sources.ts). An external ref is seen through its source's policy
  * (refs.ts), so it is left out until the source is registered with one.
  */
-async function visibleItems(viewer: LibraryViewer, libraryId: string, p: Piece): Promise<Piece> {
+async function visibleItems(
+  viewer: LibraryViewer,
+  libraryId: string,
+  p: Piece,
+  assetByVersion?: Map<string, string>,
+): Promise<Piece> {
   const items: PieceItem[] = [];
   for (const i of p.items) {
     if (i.externalRef) {
@@ -629,10 +767,11 @@ async function visibleItems(viewer: LibraryViewer, libraryId: string, p: Piece):
       if (ref && (await externalCanSee(viewer, ref, libraryId))) items.push(i);
       continue;
     }
-    const asset = i.versionId
-      ? (db().prepare("SELECT a.id AS id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(i.versionId) as { id: string } | undefined)
+    const assetId = i.versionId
+      ? assetByVersion?.get(i.versionId) ??
+        (db().prepare("SELECT a.id AS id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(i.versionId) as { id: string } | undefined)?.id
       : undefined;
-    if (asset && i.versionId && (await canSee(viewer, assetRef(libraryId, asset.id, i.versionId)))) items.push(i);
+    if (assetId && i.versionId && (await canSee(viewer, assetRef(libraryId, assetId, i.versionId)))) items.push(i);
   }
   return { ...p, items };
 }
@@ -647,11 +786,11 @@ collectionApp.get("/:id/pieces", async (c) => {
   const rows = db()
     .prepare("SELECT * FROM pieces WHERE library_id = ? AND (? IS NULL OR collection_id = ?) AND ((trashed_at IS NOT NULL) = ?) ORDER BY created_at, id")
     .all(libraryId, cid, cid, c.req.query("trash") === "1" ? 1 : 0) as unknown as PieceRow[];
+  const visibleRows = viewer.role === "owner" ? rows : rows.filter((r) => !r.merged);
+  const { pieces: hydrated, assetByVersion } = piecesOf(visibleRows);
   const pieces: Piece[] = [];
-  for (const p of rows.map(pieceOf)) {
-    // a merged piece is empty, so the item check below would show it to anyone: only its owner, who can restore it
-    if (p.merged && viewer.role !== "owner") continue;
-    const seen = await visibleItems(viewer, libraryId, p);
+  for (const p of hydrated) {
+    const seen = await visibleItems(viewer, libraryId, p, assetByVersion);
     if (seen.items.length || !p.items.length) pieces.push(seen);
   }
   return c.json({ pieces });
@@ -1028,7 +1167,10 @@ collectionApp.get("/:id/pieces/:pid/zip", async (c) => {
       const ext = path.extname(v.source_path ?? "") || EXT_OF[v.mime ?? ""] || "";
       const src = await blobs.localCopy(v.source_key);
       const file = scratch ? path.join(scratch, String(n)) : src;
-      if (scratch) await copyFile(src, file); // at once: the next file's copy may evict this one
+      if (scratch) {
+        // Pin cached file while copying into the ZIP's scratch dir so concurrent LRU eviction cannot unlink it
+        await withPinnedCache(src, () => copyFile(src, file));
+      }
       files.push({ path: file, name: `${String(n + 1).padStart(2, "0")}-${base}${ext}` });
     }
     if (refused && !refused.ok) return c.json(refused.body, refused.status);
@@ -1080,9 +1222,11 @@ collectionApp.post("/:id/pieces/:pid/cover", async (c) => {
   const src = await blobs.localCopy(v.proxy ?? v.source_key).catch(() => undefined);
   const mac = !v.proxy && v.mac_path ? { paths: { src: v.mac_path }, device: v.mac_device ?? undefined } : {};
   try {
-    const got = await frameAt(`cover:${piece.id}`, c.get("user").username, (await workspaceIdOf(db(), versionId)) ?? null, {
-      files: { src }, ...mac, atMs: t * 1000, still: v.kind !== "video", vf: "scale=480:-2", q: 4, to: out, then: "finals-cover", data: { piece: piece.id, versionId },
-    });
+    const runFrame = async () =>
+      frameAt(`cover:${piece.id}`, c.get("user").username, (await workspaceIdOf(db(), versionId)) ?? null, {
+        files: { src }, ...mac, atMs: t * 1000, still: v.kind !== "video", vf: "scale=480:-2", q: 4, to: out, then: "finals-cover", data: { piece: piece.id, versionId },
+      });
+    const got = src ? await withPinnedCache(src, runFrame) : await runFrame();
     // it waits for a computer: the cover is set when the frame comes (whenFramed below)
     if ("wait" in got) return c.json({ ...pieceOf(piece), coverWaits: got.wait }, 202);
   } catch {

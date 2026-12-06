@@ -236,4 +236,56 @@ describe("Workshop share progress and uploads", () => {
       delete process.env.LIBRARY_DISK_RESERVE_GB;
     }
   });
+
+  it("rejects query-string passwords, enforces unlock rate limits with Retry-After, caps password length, and verifies legacy scrypt hashes (#9)", async () => {
+    const { verifyWorkshopSharePassword } = await import("./workshop-share");
+    const { resetShareUnlockRateLimitsForTests } = await import("./lib/share-auth");
+    const { randomBytes, scryptSync } = await import("node:crypto");
+    resetShareUnlockRateLimitsForTests();
+
+    // Legacy scrypt:<salt>:<hex> hashes remain verifiable asynchronously
+    const salt = randomBytes(16).toString("hex");
+    const legacyHash = `scrypt:${salt}:${scryptSync("old-pass", salt, 32).toString("hex")}`;
+    expect(await verifyWorkshopSharePassword("old-pass", legacyHash)).toBe(true);
+    expect(await verifyWorkshopSharePassword("wrong-pass", legacyHash)).toBe(false);
+
+    const token = await makeAll();
+    // Over-long password rejected on PATCH
+    const tooLong = await call("PATCH", `/api/workshop-share/${token}`, { password: "x".repeat(201) });
+    expect(tooLong.status).toBe(400);
+
+    // Set password via PATCH
+    const setPw = await call("PATCH", `/api/workshop-share/${token}`, { password: "top-secret" });
+    expect(setPw.status).toBe(200);
+
+    // Query-string password must NOT be accepted
+    const queryTry = await app.request(`/api/workshop-share/${token}?password=top-secret`);
+    expect(queryTry.status).toBe(401);
+
+    // Header password succeeds
+    const headerTry = await app.request(`/api/workshop-share/${token}`, {
+      headers: { "x-share-password": "top-secret" },
+    });
+    expect(headerTry.status).toBe(200);
+
+    // Unlock endpoint rate-limits after 10 wrong attempts and returns Retry-After
+    for (let i = 0; i < 10; i++) {
+      const bad = await call("POST", `/api/workshop-share/${token}/unlock`, { password: `wrong-${i}` });
+      expect(bad.status).toBe(401);
+    }
+    const limited = await call("POST", `/api/workshop-share/${token}/unlock`, { password: "top-secret" });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+
+    // After rate-limit reset, unlock succeeds and sets a cookie scoped to /api/workshop-share/:token
+    resetShareUnlockRateLimitsForTests();
+    const ok = await call("POST", `/api/workshop-share/${token}/unlock`, { password: "top-secret" });
+    expect(ok.status).toBe(200);
+    const setCookie = ok.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain(`Path=/api/workshop-share/${token}`);
+    const cookiePair = setCookie.split(";")[0]!;
+    const withCookie = await app.request(`/api/workshop-share/${token}`, { headers: { cookie: cookiePair } });
+    expect(withCookie.status).toBe(200);
+  });
 });
+

@@ -218,8 +218,75 @@ export function linkCandidates(metas: SessionMeta[], shortcode: string): Session
   return metas.filter((m) => m.status !== "shelved" && !m.postedNot?.includes(shortcode) && !postingsOf(m).some((p) => p.shortcode === shortcode));
 }
 
-/** The post a pasted Instagram link points at, as the link the session keeps. */
+function stableShortcode(prefix: string, canonical: string): string {
+  // Deterministic 12-hex-char digest using FNV-1a double 32-bit hash (safe for /[\w-]{5,}/ without async crypto)
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < canonical.length; i++) {
+    const c = canonical.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  const hex = `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+  return `${prefix}-${hex.slice(0, 12)}`;
+}
+
+const KNOWN_SOCIAL_HOSTS = /(?:^|\.)(?:instagram\.com|youtube\.com|youtu\.be|tiktok\.com|x\.com|twitter\.com|linkedin\.com|substack\.com)$/i;
+
+/** The published piece a pasted link points at: Instagram, YouTube, TikTok, LinkedIn, X/Twitter, Substack, or any generic HTTPS URL. */
 export function postedFromUrl(raw: string): { shortcode: string; url: string } | null {
-  const m = raw.trim().match(/^(?:https?:\/\/)?(?:www\.|m\.)?instagram\.com\/(?:[\w.]+\/)?(?:p|reel|reels|tv)\/([\w-]{5,})/i);
-  return m ? { shortcode: m[1], url: `https://www.instagram.com/p/${m[1]}/` } : null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+
+  // Instagram (with or without scheme)
+  const ig = trimmed.match(/^(?:https?:\/\/)?(?:www\.|m\.)?instagram\.com\/(?:[\w.]+\/)?(?:p|reel|reels|tv)\/([\w-]{5,})/i);
+  if (ig) return { shortcode: ig[1]!, url: `https://www.instagram.com/p/${ig[1]!}/` };
+
+  // YouTube (watch, shorts, live, embed, youtu.be)
+  const yt =
+    trimmed.match(/^(?:https?:\/\/)?(?:www\.|m\.|music\.)?youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/)([\w-]{6,20})/i) ??
+    trimmed.match(/^(?:https?:\/\/)?(?:www\.)?youtu\.be\/([\w-]{6,20})/i);
+  if (yt) return { shortcode: `yt-${yt[1]!}`, url: `https://www.youtube.com/watch?v=${yt[1]!}` };
+
+  // TikTok
+  const ttVideo = trimmed.match(/^(?:https?:\/\/)?(?:www\.|m\.)?tiktok\.com\/@[\w.-]+\/(?:video|photo)\/(\d{5,})/i);
+  if (ttVideo) {
+    const clean = (trimmed.startsWith("http") ? trimmed : `https://${trimmed}`).split(/[?#]/)[0]!;
+    return { shortcode: `tt-${ttVideo[1]!}`, url: clean };
+  }
+  const ttShort = trimmed.match(/^(?:https?:\/\/)?(?:vm|vt)\.tiktok\.com\/([\w-]{5,})/i);
+  if (ttShort) return { shortcode: `tt-${ttShort[1]!}`, url: `https://vm.tiktok.com/${ttShort[1]!}/` };
+
+  // X / Twitter
+  const x = trimmed.match(/^(?:https?:\/\/)?(?:www\.|mobile\.)?(?:x|twitter)\.com\/([\w.-]+)\/status\/(\d{5,})/i);
+  if (x) return { shortcode: `x-${x[2]!}`, url: `https://x.com/${x[1]!}/status/${x[2]!}` };
+
+  // LinkedIn (posts, feed/update, pulse)
+  const li = trimmed.match(/^(?:https?:\/\/)?(?:www\.|m\.)?linkedin\.com\/(?:posts|feed\/update|pulse)\/([^?#\s]+)/i);
+  if (li) {
+    const clean = `https://www.linkedin.com/${trimmed.replace(/^(?:https?:\/\/)?(?:www\.|m\.)?linkedin\.com\//i, "").split(/[?#]/)[0]!.replace(/\/+$/, "")}`;
+    return { shortcode: stableShortcode("li", clean), url: clean };
+  }
+
+  // Substack (*.substack.com/p/slug)
+  const sub = trimmed.match(/^(?:https?:\/\/)?([a-z0-9-]+\.substack\.com\/p\/[^?#\s/]+)/i);
+  if (sub) {
+    const clean = `https://${sub[1]!.toLowerCase()}`;
+    return { shortcode: stableShortcode("sub", clean), url: clean };
+  }
+
+  // Generic HTTPS URL (must have explicit https://, a domain with dot, a non-root path, and not be an unmatched social profile root)
+  if (!/^https:\/\//i.test(trimmed)) return null;
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || !u.hostname.includes(".")) return null;
+  if (KNOWN_SOCIAL_HOSTS.test(u.hostname)) return null;
+  const pathClean = u.pathname.replace(/\/+$/, "");
+  if (!pathClean || pathClean === "/") return null;
+  const canonical = `${u.origin}${pathClean}${u.search}`;
+  return { shortcode: stableShortcode("web", canonical), url: canonical };
 }

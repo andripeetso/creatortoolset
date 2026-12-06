@@ -3,7 +3,7 @@ import { CARDS_DRAW_KIND, type DeviceJob } from "../../contracts/devices";
 import { isLimitLine, limitLine } from "../../contracts/plans";
 import { AiProviderError, aiScope } from "../ai-complete";
 import { MacClaudeError, usageIn } from "../lib/mac-claude";
-import { isOnline } from "../lib/devices";
+import { canClaimFor, deviceOf, isOnline, isSharedDevice, listDevices, ownerHasSharedDevice } from "../lib/devices";
 import { projectOf } from "../lib/project-of";
 import { announce } from "../lib/sync";
 import { libraryDb } from "../library/db";
@@ -19,6 +19,7 @@ import { editStopped, runEnded } from "./ended";
 import { claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
 import { jobFiles } from "./reach";
 import { fitsWork, gates, serverMayTake } from "../work/place";
+import { stepWorkspaceIds } from "../work/server-work";
 import type { Device } from "../../contracts/providers";
 import { passesDone } from "./passes";
 import { editLeaves, markStart } from "./preview";
@@ -28,16 +29,22 @@ import { draftNames, editRole, markDraft, ownerOf, purgeEdits, queueVersion, rea
 export type { StepContext } from "./engine";
 
 /**
- * The AI Editor's worker: its own loop over `edit_jobs`, one step at a time, so a minutes-long AI step never holds up
- * the library's thumbnails and a library backlog never holds up an edit. Every step runs as the job's actor (the
- * edit's creator), on their keys and AI; no actor = parked, never the server's. A running step renews its lease every
- * minute; Stop aborts it through its signal.
+ * The AI Editor's worker: bounded parallel loops over `edit_jobs` (CT_EDITOR_WORKERS, default 4, min 2) so a
+ * minutes-long AI step on one edit never blocks other edits or independent variants of the same edit. Whole-edit steps
+ * (`analyze`, `script`, whole-edit `draft`) serialize with their own edit's variant steps, while different edits and
+ * distinct variants (`v1`, `v2`) run concurrently. Every step runs as the job's actor (the edit's creator), on their
+ * keys and AI; no actor = parked, never the server's. A running step renews its lease every minute; Stop aborts it.
  */
 
 const T = "edit_jobs";
 const LEASE_S = 300;
 const BEAT_MS = 60_000;
 const IDLE_MS = 2000;
+const WAITS_PAGE = 200;
+
+/** Maximum concurrent editor steps run on this server (CT_EDITOR_WORKERS, default 4, min 2). */
+export const editorWorkerCount = (): number => Math.max(2, Number(process.env.CT_EDITOR_WORKERS) || 4);
+export const EDITOR_WORKERS = editorWorkerCount();
 
 /** The server's handler per core kind, from the step registry (engine.ts). */
 export const STEPS: Record<string, StepRun> = coreSteps();
@@ -45,9 +52,15 @@ export const STEPS: Record<string, StepRun> = coreSteps();
 /** What a finished step queues next, for the same edit and variant (a whole-edit draft queues one per version itself). */
 export const NEXT: Record<string, string[]> = nextKinds();
 
-const running = new Map<number, { edit: string; ctl: AbortController }>();
+const running = new Map<number, { edit: string; variant: string; ctl: AbortController }>();
 /** Steps this server is running: an update waits for them (/api/health, server-update.ts draining). */
 export const editorStepsAtRisk = (): number => running.size;
+
+const sleepers = new Set<() => void>();
+/** Wakes idle editor worker slots immediately (e.g. when a step finishes and fans out variant jobs). */
+export function wakeEditorWorkers(): void {
+  for (const wake of [...sleepers]) wake();
+}
 
 /** A step moved (claimed, done, failed, parked): the account's open AI Editor (or Animator) pages and Home's to-do refetch (api/lib/sync.ts), and a run that ended is said in the chat that started it (ended.ts). */
 const moved = (job: JobRow) => void (job.actor && (isAnimatorVersion(job.version_id) ? announce(job.actor, "animator") : (announce(job.actor, "editor"), runEnded(job))));
@@ -136,19 +149,60 @@ export function isTerminalTimeout(e: unknown): boolean {
 const expired = (job: JobRow) =>
   isAnimatorVersion(job.version_id) ? failAnimatorDraw(job.version_id!, job.error ?? "The draw failed") : moved(job);
 
-/** Runs one queued step, if there is one. Returns false when the queue is empty. */
+/**
+ * Concurrency guard for parallel editor workers:
+ * - Different edits never conflict (multi-tenant / multi-edit work always runs in parallel).
+ * - Independent variants (`v1`, `v2`) of the same edit never conflict once whole-edit steps finish.
+ * - Whole-edit steps (`variant === ""`: analyze, script, whole-edit draft) serialize with every step of that edit.
+ * - Two steps for the same `(edit, variant)` serialize.
+ */
+function conflictsWithActive(job: JobRow, active: ReadonlyArray<{ edit: string; variant: string }>): boolean {
+  const { editId, variant } = splitVersion(job);
+  for (const r of active) {
+    if (r.edit !== editId) continue;
+    if (!variant || !r.variant || r.variant === variant) return true;
+  }
+  return false;
+}
+
+function activeScopes(db: DatabaseSync): { edit: string; variant: string }[] {
+  const scopes: { edit: string; variant: string }[] = [];
+  for (const r of running.values()) scopes.push({ edit: r.edit, variant: r.variant });
+  const core = coreKinds();
+  if (core.length) {
+    const dbRunning = db
+      .prepare(`SELECT id, version_id FROM ${T} WHERE state = 'running' AND kind IN (${core.map(() => "?").join(", ")})`)
+      .all(...core) as { id: number; version_id: string | null }[];
+    for (const row of dbRunning) {
+      if (running.has(row.id) || !row.version_id) continue;
+      const cut = row.version_id.indexOf(":");
+      if (cut > 0) scopes.push({ edit: row.version_id.slice(0, cut), variant: row.version_id.slice(cut + 1) });
+    }
+  }
+  return scopes;
+}
+
+/** Runs one eligible queued step, if there is one. Returns false when no non-conflicting step is claimable. */
 export async function tick(now = Date.now()): Promise<boolean> {
   const db = libraryDb();
   requeueExpired(db, now, T, expired);
   releaseQuietDevices(db, isOnline, expired);
+  const active = activeScopes(db);
   // a step that reads video or sound is left to one of the asker's computers while one that can take it is online (work/place.ts)
-  const job = claimStep(db, "server", LEASE_S, now, T, undefined, serverMayTake);
+  const job = claimStep(db, "server", LEASE_S, now, T, undefined, (candidate) => !conflictsWithActive(candidate, active) && serverMayTake(candidate));
   if (!job) return false;
-  moved(job);
+  const { editId, variant } = splitVersion(job);
+  const ctl = new AbortController();
+  // Register synchronously before any await so concurrent worker slots see this (edit, variant) immediately.
+  running.set(job.id, { edit: editId, variant, ctl });
   try {
-    return await runStep(db, job, now);
-  } finally {
     moved(job);
+    if (ctl.signal.aborted) return true;
+    return await runStep(db, job, now, ctl);
+  } finally {
+    running.delete(job.id);
+    moved(job);
+    wakeEditorWorkers();
   }
 }
 
@@ -159,7 +213,7 @@ export async function tick(now = Date.now()): Promise<boolean> {
 const stillReadable = async (actor: string, edit: EditMeta) =>
   (!edit.sources.length || sourcesWorkspace(ownerOf(edit), edit.sources) === edit.workspaceId) && !!(await editRole(actor, edit)) && (await seesEdit(actor, edit));
 
-async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<boolean> {
+async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortController): Promise<boolean> {
   const started = Date.now();
   const vid = job.version_id ?? "";
   const cut = vid.indexOf(":");
@@ -172,14 +226,13 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<bool
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), true;
   // read again at every step: footage trashed since the edit was made, or the asker no longer in its workspace
   if (!(await stillReadable(job.actor, edit))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), true;
+  if (ctl.signal.aborted) return true;
   const step = STEPS[job.kind];
   if (!step) return fail(db, job, `No ${job.kind} step yet`), true;
   // what this version's pictures are made of as the step starts (editor/preview.ts markStart: the cut's honest mark)
   const left = editLeaves(edit.id, variant);
   if (left.ok) markStart(edit.id, variant, left.mark);
 
-  const ctl = new AbortController();
-  running.set(job.id, { edit: edit.id, ctl });
   const beat = setInterval(() => extendLease(db, job.id, LEASE_S, Date.now(), T), BEAT_MS);
   beat.unref();
   try {
@@ -211,20 +264,45 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number): Promise<bool
     else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T, undefined, isTerminalTimeout(e));
   } finally {
     clearInterval(beat);
-    running.delete(job.id);
   }
   return true;
 }
 
+function editJobClaim(job: JobRow): { actor: string | null; workspaceIds: string[] } {
+  const raw = job as JobRow & { workspace_id?: string | null };
+  return {
+    actor: job.actor ?? null,
+    workspaceIds: [...new Set([raw.workspace_id, ...stepWorkspaceIds(job.version_id)].filter((x): x is string => typeof x === "string" && x.length > 0))],
+  };
+}
+
 /**
  * A device's claim (POST /api/devices/relay/editor/claim): the oldest queued step of the kinds it can run, for an edit
- * its own account made, and only while that account can still read the footage. A step whose edit is gone or no longer
+ * authorized by `canClaimFor` (its own account for personal devices, or workspace/org members for shared devices),
+ * and only while that account can still read the footage. A step whose edit is gone or no longer
  * readable fails here, as tick fails it. Null when there is nothing for this device. `fits`: the steps it may take (reach.ts fitsFor).
  */
-export async function claimForDevice(device: { id: string; owner: string }, kinds: string[], now = Date.now(), fits?: (job: JobRow) => boolean): Promise<DeviceJob | null> {
+export async function claimForDevice(
+  device: Pick<Device, "id" | "owner"> & Partial<Pick<Device, "scope" | "workspaceIds">>,
+  kinds: string[],
+  now = Date.now(),
+  fits?: (job: JobRow) => boolean,
+): Promise<DeviceJob | null> {
   const db = libraryDb();
   releaseQuietDevices(db, isOnline, moved);
-  const job = claimStep(db, claimableBy(kinds), LEASE_S, now, T, { actor: device.owner, device: device.id }, fits);
+  const full = deviceOf(device.id) ?? device;
+  const claimKinds = claimableBy(kinds);
+  const shared = isSharedDevice(full);
+  const active = activeScopes(db);
+  const job = claimStep(
+    db,
+    claimKinds,
+    LEASE_S,
+    now,
+    T,
+    shared ? { device: full.id } : { actor: full.owner, device: full.id },
+    (candidate) => !conflictsWithActive(candidate, active) && (!shared || canClaimFor(full, editJobClaim(candidate))) && (!fits || fits(candidate)),
+  );
   if (!job) return null;
   moved(job);
   if (job.kind === CARDS_DRAW_KIND && isAnimatorVersion(job.version_id)) {
@@ -239,17 +317,28 @@ export async function claimForDevice(device: { id: string; owner: string }, kind
 }
 
 /**
- * A computer's work claim (POST /api/devices/relay/work/claim, api/work/routes.ts): a core step of its own account placed
- * on a computer (work/place.ts fitsWork), up to 5 candidates. Each is checked as claimForDevice checks a step (a gone or
+ * A computer's work claim (POST /api/devices/relay/work/claim, api/work/routes.ts): a core step authorized by
+ * `canClaimFor` placed on a computer (work/place.ts fitsWork), up to 5 candidates. Each is checked as claimForDevice checks a step (a gone or
  * unreadable edit fails it, as do files of another workspace), then its kind's gate runs here: a Waiting puts it back
  * with its line, as runStep does, and the next is tried. Returns the step and the gate's output, or null.
  */
 export async function claimForComputer(d: Device, now = Date.now()): Promise<{ job: JobRow; gate?: unknown } | null> {
   const db = libraryDb();
   releaseQuietDevices(db, isOnline, moved);
-  const fits = await fitsWork(d, now);
+  const full = deviceOf(d.id) ?? d;
+  const fits = await fitsWork(full, now);
+  const shared = isSharedDevice(full);
   for (let i = 0; i < 5; i++) {
-    const job = claimStep(db, coreKinds(), LEASE_S, now, T, { actor: d.owner, device: d.id }, fits);
+    const active = activeScopes(db);
+    const job = claimStep(
+      db,
+      coreKinds(),
+      LEASE_S,
+      now,
+      T,
+      shared ? { device: full.id } : { actor: full.owner, device: full.id },
+      (candidate) => !conflictsWithActive(candidate, active) && (!shared || canClaimFor(full, editJobClaim(candidate))) && fits(candidate),
+    );
     if (!job) return null;
     moved(job);
     const { editId, variant } = splitVersion(job);
@@ -287,10 +376,52 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
   return null;
 }
 
-/** Whether a claim by a device of `owner` with these kinds would be handed a step right now: what its long poll is told (devices.ts). */
-export function waitsForDevice(owner: string, kinds: string[], now = Date.now(), fits: (job: JobRow) => boolean = () => true): boolean {
+/** Whether a claim by a device of `owner` (or a specific `Device`) with these kinds would be handed a step right now: what its long poll is told (devices.ts). */
+export function waitsForDevice(ownerOrDevice: string | Device, kinds: string[], now = Date.now(), fits: (job: JobRow) => boolean = () => true): boolean {
   const k = claimableBy(kinds);
-  return !!k.length && (libraryDb().prepare(`SELECT * FROM ${T} WHERE state = 'queued' AND run_after <= ? AND actor = ? AND kind IN (${k.map(() => "?").join(", ")}) ORDER BY id LIMIT 200`).all(now, owner, ...k) as unknown as JobRow[]).some(fits);
+  if (!k.length) return false;
+  const db = libraryDb();
+  const dev = typeof ownerOrDevice === "string" ? null : (deviceOf(ownerOrDevice.id) ?? ownerOrDevice);
+  const shared = dev ? isSharedDevice(dev) : ownerHasSharedDevice(ownerOrDevice as string);
+  if (!shared) {
+    const owner = dev ? dev.owner : (ownerOrDevice as string);
+    const stmt = db.prepare(
+      `WITH ranked AS (
+         SELECT *, ROW_NUMBER() OVER (PARTITION BY edit_id ORDER BY id) AS edit_rn
+         FROM ${T}
+         WHERE state = 'queued' AND run_after <= ? AND actor = ? AND kind IN (${k.map(() => "?").join(", ")})
+       )
+       SELECT * FROM ranked ORDER BY edit_rn, id LIMIT ${WAITS_PAGE} OFFSET ?`,
+    );
+    for (let offset = 0; ; offset += WAITS_PAGE) {
+      const batch = stmt.all(now, owner, ...k, offset) as unknown as JobRow[];
+      if (batch.some(fits)) return true;
+      if (batch.length < WAITS_PAGE) return false;
+    }
+  }
+  const sharedList = dev ? [dev] : listDevices((x) => x.owner === ownerOrDevice && isSharedDevice(x));
+  const owner = dev ? dev.owner : (ownerOrDevice as string);
+  const stmt = db.prepare(
+    `WITH ranked AS (
+       SELECT *, ROW_NUMBER() OVER (PARTITION BY edit_id ORDER BY id) AS edit_rn
+       FROM ${T}
+       WHERE state = 'queued' AND run_after <= ? AND kind IN (${k.map(() => "?").join(", ")})
+     )
+     SELECT * FROM ranked ORDER BY edit_rn, id LIMIT ${WAITS_PAGE} OFFSET ?`,
+  );
+  for (let offset = 0; ; offset += WAITS_PAGE) {
+    const batch = stmt.all(now, ...k, offset) as unknown as JobRow[];
+    if (
+      batch.some((job) => {
+        const claim = editJobClaim(job);
+        const ok = dev ? canClaimFor(dev, claim) : job.actor === owner || sharedList.some((d) => canClaimFor(d, claim));
+        return ok && fits(job);
+      })
+    ) {
+      return true;
+    }
+    if (batch.length < WAITS_PAGE) return false;
+  }
 }
 
 /** A device's heartbeat for a step it runs: renews the lease. False when it does not hold the step. */
@@ -316,6 +447,7 @@ export function doneForDevice(device: string, id: number): boolean {
   const edit = readEdit(editId);
   if (edit) queueNext(db, job, edit, variant);
   moved(job); // after the next steps are queued, so the refetch shows them
+  wakeEditorWorkers();
   return true;
 }
 
@@ -329,6 +461,7 @@ export function failForDevice(device: string, id: number, why: string, terminal 
   if (job.kind === CARDS_DRAW_KIND && scriptThrew(why)) {
     fail(db, job, why.slice(0, 500));
     if (isAnimatorVersion(job.version_id)) failAnimatorDraw(job.version_id!, why);
+    wakeEditorWorkers();
     return true;
   }
   // its Download location's disk is not connected, and the step needed a proxy there: a wait, never a failed try (it
@@ -342,6 +475,7 @@ export function failForDevice(device: string, id: number, why: string, terminal 
     return true;
   }
   moved(job);
+  wakeEditorWorkers();
   return true;
 }
 
@@ -352,24 +486,45 @@ export function trashDays(): number {
   return Number.isFinite(v) && v >= 0 ? v : 14;
 }
 
-/** Starts the loop, and the hourly purge of edits trashed LIBRARY_TRASH_DAYS ago; the returned function stops the loop after the current step. */
+/** Starts bounded parallel editor workers (CT_EDITOR_WORKERS, default 4, min 2) and the hourly trash purge; the returned function stops them cleanly. */
 export function startEditorWorker(): () => void {
   const purge = () => void purgeEdits(Date.now() - trashDays() * 86_400_000).catch((e) => console.error("[editor] purge:", e));
   purge();
-  setInterval(purge, 3_600_000).unref();
+  const purgeTimer = setInterval(purge, 3_600_000);
+  purgeTimer.unref();
   let stopped = false;
-  const loop = async () => {
-    let busy = false;
-    try {
-      // an update waits for the steps running here: no new one starts until it is done (server-update.ts)
-      busy = draining() ? false : await tick();
-    } catch (e) {
-      console.error("[editor] worker:", e);
+  const localWake = new Set<() => void>();
+  const workers = editorWorkerCount();
+  const runWorker = async () => {
+    while (!stopped) {
+      let busy = false;
+      try {
+        // an update waits for the steps running here: no new one starts until it is done (server-update.ts)
+        busy = draining() ? false : await tick();
+      } catch (e) {
+        console.error("[editor] worker:", e);
+      }
+      if (stopped) break;
+      if (!busy) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            clearTimeout(timer);
+            sleepers.delete(wake);
+            localWake.delete(wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, IDLE_MS);
+          timer.unref();
+          sleepers.add(wake);
+          localWake.add(wake);
+        });
+      }
     }
-    if (!stopped) setTimeout(loop, busy ? 0 : IDLE_MS).unref();
   };
-  void loop();
+  for (let i = 0; i < workers; i++) void runWorker();
   return () => {
     stopped = true;
+    clearInterval(purgeTimer);
+    for (const wake of [...localWake]) wake();
   };
 }

@@ -1,4 +1,4 @@
-import type { AnimationDetailView, AnimationListView, AnimationMode } from "@contracts/animator";
+import type { AnimationDetailView, AnimationEngine, AnimationListView, AnimationMode } from "@contracts/animator";
 import { bodyOf } from "@/lib/body";
 
 /** Client API calls for the standalone Animator (`/api/animator`). */
@@ -17,6 +17,7 @@ async function send<T>(url: string, method = "GET", body?: unknown): Promise<T> 
 }
 
 export interface CreateAnimationInput {
+  engine?: AnimationEngine;
   name?: string;
   text?: string;
   note?: string;
@@ -28,6 +29,7 @@ export interface CreateAnimationInput {
   mode?: AnimationMode;
   script?: string;
   customScript?: boolean;
+  build?: boolean;
 }
 
 export interface UpdateAnimationInput {
@@ -55,10 +57,40 @@ export const stopAnimation = (id: string) => send<AnimationDetailView>(`/api/ani
 export const likeAnimation = (id: string, styleId?: string) =>
   send<AnimationDetailView>(`/api/animator/${id}/like`, "POST", styleId ? { styleId } : {});
 
+/* ---- EffectCraft layered animation calls ---- */
+
+export const buildAnimation = (
+  id: string,
+  body: { script?: string; modifyExisting?: boolean; preview?: boolean; times?: number[] } = {},
+) => send<AnimationDetailView & { output?: string; durationMs?: number }>(`/api/animator/${id}/build`, "POST", body);
+
+export const patchAnimation = (
+  id: string,
+  body: {
+    edits?: Array<{ layer: string; prop: string; value?: unknown; time?: number; expression?: string }>;
+    commands?: Array<{ command: string; params?: Record<string, unknown> }>;
+    script?: string;
+    preview?: boolean;
+  },
+) => send<AnimationDetailView & { applied?: string[]; durationMs?: number }>(`/api/animator/${id}/patch`, "POST", body);
+
+export const previewAnimation = (
+  id: string,
+  body: { times?: number[]; maxSide?: number; transparent?: boolean } = {},
+) => send<AnimationDetailView & { durationMs?: number }>(`/api/animator/${id}/preview`, "POST", body);
+
+export const renderAnimation = (id: string, body: { mode?: AnimationMode } = {}) =>
+  send<AnimationDetailView & { bytes?: number; durationMs?: number }>(`/api/animator/${id}/render`, "POST", body);
+
+export const openAnimationInEffectCraft = (id: string) =>
+  send<AnimationDetailView & { launched: boolean; watching: boolean; message: string }>(`/api/animator/${id}/open`, "POST", {});
+
 export const animationClipUrl = (id: string, rev: number, download = false) =>
   `/api/animator/${id}/clip?rev=${rev}${download ? "&download=1" : ""}`;
 export const animationStillUrl = (id: string, which: "first" | "middle" | "last", rev: number) =>
   `/api/animator/${id}/still/${which}?rev=${rev}`;
+export const animationPreviewUrl = (id: string, rev: number) => `/api/animator/${id}/preview.jpg?rev=${rev}`;
+export const animationProjectUrl = (id: string) => `/api/animator/${id}/project`;
 
 export const STARTER_SCRIPT = `function kitFrame(t, card) {
   const stage = document.getElementById("stage");

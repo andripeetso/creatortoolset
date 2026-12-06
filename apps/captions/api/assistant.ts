@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { CONTEXT_MAX, footageProfile, workspaceContext, workspaceOf } from "./lib/workshop/context";
+import { footageProfile, workspaceContext, workspaceOf } from "./lib/workshop/context";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -13,10 +13,10 @@ import { jobTurn, mintJobToken, revokeJobTokens, touchJobTokens } from "./auth";
 import { announceSoon } from "./lib/announce-soon";
 import { noteFailure } from "./lib/failures";
 import { env, hasTeam, serverKind } from "./lib/env";
-import { MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
+import { instanceIn, limitFallbacks, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
-import { adoptKept, adoptMacClaude, dropUnowned, keptOpen, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus } from "./lib/mac-claude";
+import { adoptKept, adoptMacClaude, dropUnowned, keptOpen, MacClaudeError, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
 import { slug } from "./lib/workshop/folder";
@@ -78,10 +78,10 @@ const MAX_TEXT = 50_000;
 /** Each turn's prompt carries this many recent messages. */
 const HISTORY = 20;
 
-/** What the app is and what its tools do: no writing or style rules, only the facts the assistant needs. */
+/** What the app is and what its tools do: universal creator orchestrator guidance without hardcoded format dogma. */
 export const SYSTEM = `You are the assistant built into Creator Toolset, a web app for content creators. Its tools: ${Object.values(TOOL_NAMES).join(", ")}. Each has its own page in the app.
 
-Your reply is shown in a small chat dock: keep every reply short. After the user's notes or changes (on a cut, a piece, a design): 1 to 3 short lines saying what you changed or started, with its link. Never say their notes back to them, nor the brief, plan or shot list you made from them; no bullet lists, no next steps, no promises. When something fails or can't be done: one line with what happened, and the one thing they can do, if there is one.
+Your reply is shown in a small chat dock: keep every reply concise. By default (after notes, starts, or quick changes on a cut, piece, or design): 1 to 3 short lines saying what you changed or started, with its link. Never repeat the user's notes back to them or dump unrequested briefs, plans, shot lists, or promises. Use a concise Done / Not done checklist only when verifying a multi-item review or edit pass (never invent bullet lists for simple replies). When something fails or can't be done: one line with what happened, and the action they can take, if there is one.
 Never give a cause for a job's or a computer's state that you did not read from it (say what the tool said, no more), and never tell the user to open Creator Toolset: they may be writing from it.
 
 You act in the app only through its tools (the creator-toolset MCP server):
@@ -91,7 +91,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
-- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes with the script and a B-roll folder, or any clips and a song, cut to the brief) and starts it. For a new video, start clean from the user's brief and footage — do NOT read or copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Another version of an edit the user has (\"v3\", \"again\", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started (\"and here's some B-roll\") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once; use editor_history and editor_restore to inspect or roll back to an earlier revision). Whenever editor_patch, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply immediately — never wait or poll editor_get; the chat resumes automatically when it finishes, and you run editor_look and editor_critique in that resumed turn. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. Report every checklist line as Done or Not done, and why; never say Done without seeing it. House defaults, unless the brief or the notes say otherwise: face on camera in the first 1.5 s (when there is A-roll), call to action on camera, vary cut rhythm across the arc (snappy 0.8–1.6 s beats in hook/lists, 3–5 s holds on key points — never identical-length cuts in a row, never cut mid-word), cohesive multi-beat animated scenes over disconnected slides, and intentional SFX on transitions/accents at -12 dB (check find_sound_effects first). A kind of edit (a hard edit, a recap, a trailer…) uses its saved style (editor_style_use) or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
+- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes, B-roll, screen captures, stills, music, or mixed media cut to the brief) and starts it. Always inspect the actual media first (media_inspect, media_look, media_get, or editor_view) and adapt editing strategy, pacing, framing, canvas aspect ratio, graphics, and audio design to the real footage, duration, format, and user brief — whether short-form vertical, long-form YouTube, POV vlog, documentary, podcast, screen demo, stills, music montage, or visualizers. Never assume vertical talking-head Reels conventions unless the footage and brief actually call for one. For a new video, start clean from the user's brief and footage — never copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Another version of an edit the user has ("v3", "again", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started ("and here's some B-roll") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; then patch the last version with editor_patch (editor_takes for another take, broll_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once; use editor_history and editor_restore to inspect or roll back to an earlier revision). Whenever editor_patch, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply immediately — never wait or poll editor_get; the chat resumes automatically when it finishes, and you run editor_look and editor_critique in that resumed turn. At most two fix rounds per note. Start over from the script (editor_rebuild) only when they ask for a different structure. When finishing a multi-item review/edit pass, report every checklist item as Done or Not done and why; never say Done without verifying it visually or via tools. A kind of edit (a hard edit, a recap, a trailer, a YouTube essay…) uses its saved style (editor_style_use) when asked or when clearly matching a saved style, or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
 - When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
@@ -109,7 +109,7 @@ You act in the app only through its tools (the creator-toolset MCP server):
 
 A folder the user dropped comes as its path on their computer. Asked to edit it, keep it to a tap or two:
 1. Find what it is: a script file in the folder (look in the folder yourself when you run on their computer; media_import_folder returns the script files' text from their computer), a Workshop project or piece whose title or script fits the folder's name, or an edit already made from it (editor_list). Nothing fits by name and the editor can sort footage first: start it sorting, say you are reading the clips, and match what is said in them (the editor tool says how). If one fits, say which in one line and offer_choices "Yes, that's it" / "No, it's a new video".
-2. Then offer_choices "Start with my usual setup" / "Change the setup". The usual setup is how their newest edit was set up. Change the setup = navigate to the Editor's New edit with the footage chosen (/editor?new=1&folder=<Media Library folder id>&name=<name>, unless the editor tool says another link).
+2. Then offer_choices "Start clean from this footage" / "Change the setup". Start clean builds the edit from the inspected footage and user brief (never copy settings from an unrelated edit unless the user explicitly asks to match one). Change the setup = navigate to the Editor's New edit with the footage chosen (/editor?new=1&folder=<Media Library folder id>&name=<name>, unless the editor tool says another link).
 After the go, start the edit at once and say where to follow it.
 
 The keys the app takes, and what each one is for:
@@ -121,7 +121,7 @@ ${MY_KEYS.map((k) => `- ${k.env} (${k.name}): ${k.what}`).join("\n")}`;
  */
 const LINK_LOCAL = `A link to a video or a song (YouTube, Instagram, TikTok, X and the like) is yours to fetch, on the user's computer and never on the server: run yt-dlp in your own shell, on the computer you run on, saving into Imports/<this chat's name> inside the first of this workspace's Media folders from Settings → Folders (listed below as Footage; \`yt-dlp -P "<Media folder>/Imports/<chat name>" <link>\`; never anywhere else, so it is copied in once and found there; \`-x --audio-format mp3\` for the sound only, \`--download-sections "*1:05-1:45"\` for a part of it), and cut or convert it there with ffmpeg. With none listed below, ask for one first (navigate /settings/folders). Never ask the user to download it for you. When yt-dlp is missing, install it (\`brew install yt-dlp\`, or \`pip install -U yt-dlp\`). When a download fails, update yt-dlp once and try again. Then use_file (or media_import_folder on that Imports folder) takes it by its path: a song to the Media Library with sound music, a sound effect with sound effect (it lands in the library's Music or Sound effects folder), and a video like one they dropped.`;
 
-/** Added for the dock's turns, where Claude also has the user's Mac (answerWithTools onAsk). */
+/** Added for the dock's turns where Claude runs on the user's Mac (including internal auto-resumes when supported). */
 export const MAC_NOTE = `
 
 You also run on the user's own Mac, in a folder of your own there (the current folder), with Claude Code's tools: Bash, Read, Glob, Grep, Edit and Write. What Claude Code treats as safe runs at once; anything else (a command that changes something, a file write, a read outside your folder) is asked of the user in the chat first, and they allow or deny it. When they deny something, don't try it another way: say what you wanted to do and ask.
@@ -130,7 +130,7 @@ ${LINK_LOCAL}
 
 Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
 
-Look at the user's files with folder_list and the app's tools, never with Bash (ls, find, stat, afinfo, dd, curl): each command is a question the user must answer. Before saying a file is not there, or asking what it is called, look with folder_list (match: words from what they said, like song): it sees every subfolder. Never use Bash, Write, Edit, Node, Python, Chrome, or ffmpeg to probe installed tools (which, ls /Applications) or to test, preview, or render card_make scripts or animations locally: pass them straight to card_make (the Mac sandbox renders them) and inspect the result with editor_look. Only use Bash when the user explicitly asks to run a command on their computer or to fetch a link with yt-dlp.`;
+Use folder_list and the Creator Toolset MCP tools as the primary way to find workspace files and mutate Creator Toolset state (edits, renders, library imports, styles, reviews). Read-only local file inspection (Read, Glob, Grep, or folder_list) and lightweight local JS syntax/dry-run verification (e.g. checking a script before sending it) are fine when helpful, while actual renders, animations, and app mutations must always go through Creator Toolset MCP tools (such as card_make, editor_render, and editor_look) rather than ad-hoc local renders. Prefer folder_list (match: words from what they said) over shell directory scans so you avoid unnecessary approval prompts.`;
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -179,29 +179,122 @@ export async function foldersNote(username: string, workspace?: string): Promise
   return `\n\nThis workspace's folders:\n${[...lines, ...volumes].join("\n")}`;
 }
 
+/** Max inline workspace context chars injected into a dock turn prompt; full docs are read on demand via workspace_files. */
+export const DOCK_CONTEXT_MAX = 16_000;
+
+/** Workspace context loaded for active turns (by reply id), exposed synchronously to own-words.ts for clean synthesis checks. */
+const turnWorkspace = new Map<string, string>();
+export const workspaceInChat = (_username: string, turn: string): string => turnWorkspace.get(turn) ?? "";
+
 /**
- * The turn's workspace in its memory: its folders (above), then its context, the instructions, every file added to it
- * and as much of their text as fits (lib/workshop/context.ts), so the chat knows the brand, product or game it works for without asking; then
- * what footage it holds and what was finished in it (footageProfile, finishedProfile), when there is any.
+ * The turn's workspace in its memory: its folders (above), then its context (capped at DOCK_CONTEXT_MAX so large brand
+ * docs don't blow up every dock turn; full files stay reachable via workspace_files), then what footage it holds and
+ * what was finished in it (footageProfile, finishedProfile), when there is any.
  */
-export async function workspaceNote(username: string, workspace?: string): Promise<string> {
-  const context = await workspaceContext(workspace, CONTEXT_MAX);
+export async function workspaceNote(username: string, workspace?: string, turn?: string): Promise<string> {
+  const context = await workspaceContext(workspace, DOCK_CONTEXT_MAX);
+  if (turn && context) turnWorkspace.set(turn, context);
   // read when asked, as footageProfile reads the library: the editor's styles load the plug-in registry
   const { finishedProfile } = await import("./editor/styles");
   const profile = [await footageProfile(workspace), await finishedProfile(username, workspace ?? "")].filter(Boolean).join("\n");
   return (
     (await foldersNote(username, workspace)) +
-    (context ? `\n\nThis workspace's context. Use it for anything you write, describe or pick in it; read a file's whole text with workspace_files:\n${context}` : "") +
+    (context ? `\n\nThis workspace's context. Inline context is capped at ${DOCK_CONTEXT_MAX.toLocaleString("en-US")} chars; use workspace_files to read full workspace documents:\n${context}` : "") +
     (profile ? `\n\n${profile}` : "")
   );
 }
 
-/** Added for a turn whose AI has no tools (not Claude Code or Codex, which get Creator Toolset's; the Mac's are Claude Code's only). */
+/** Compact system prompt for drivers that have no MCP/Mac tools (avoids dumping the full ~15KB MCP manual). */
+export const NO_TOOLS_SYSTEM = `You are the assistant built into Creator Toolset, a web app for content creators. Keep replies concise (1 to 3 short lines by default) and never tell the user to open Creator Toolset: they may be writing from it.`;
+
+/** Added for a turn whose AI has no tools (not Claude Code, Codex, Gemini, Grok, or Antigravity). */
 export const NO_TOOLS_NOTE = `
 
 In this conversation you have no Creator Toolset tools and no tools on the user's Mac. Answer from the message and what it says. When doing a thing needs a tool, say so plainly and say what the user can do instead.`;
 
 /* ---- the conversation, in memory and on disk ---- */
+
+/** Compact working-memory trace persisted per chat so stateless and auto-resumed turns keep entity IDs, tool outcomes, checklists, and fix rounds. */
+export interface ChatLedgerEntry {
+  tool: string;
+  summary: string;
+  at: number;
+}
+export interface ChatLedger {
+  recentTools: ChatLedgerEntry[];
+  activeChecklists?: string[];
+  fixRounds?: Record<string, number>;
+}
+var LEDGER_MAX = 30;
+const LEDGER_PROMPT_TOOLS = 12;
+
+/** Internal work card shape: carries optional resumeOnError persisted on disk without widening the public contract. */
+type StoredWork = NonNullable<AssistantMessage["work"]>[number] & { resumeOnError?: boolean };
+
+function recordLedgerTool(chat: Chat | undefined, tool: string, summary: string): void {
+  if (!chat) return;
+  const cleanTool = tool.replace(/\s+/g, " ").trim().slice(0, 60);
+  const cleanSummary = summary.replace(/\s+/g, " ").trim().slice(0, 220);
+  if (!cleanTool && !cleanSummary) return;
+  const ledger = (chat.ledger ??= { recentTools: [] });
+  const last = ledger.recentTools.at(-1);
+  if (last && last.tool === cleanTool && last.summary === cleanSummary) return;
+  ledger.recentTools.push({ tool: cleanTool || "tool", summary: cleanSummary || cleanTool, at: Date.now() });
+  const maxEntries = LEDGER_MAX ?? 30;
+  if (ledger.recentTools.length > maxEntries) ledger.recentTools.splice(0, ledger.recentTools.length - maxEntries);
+}
+
+function bumpFixRound(chat: Chat | undefined, key: string): void {
+  if (!chat || !key) return;
+  const ledger = (chat.ledger ??= { recentTools: [] });
+  const rounds = (ledger.fixRounds ??= {});
+  rounds[key] = (rounds[key] ?? 0) + 1;
+}
+
+/** Extract concise checklist state from an assistant reply (keeps open items, clears when all items are reported Done). */
+function updateLedgerChecklists(chat: Chat | undefined, text: string): void {
+  if (!chat || !text) return;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const openItems: string[] = [];
+  let sawChecklist = false;
+  for (const line of lines) {
+    if (/^[-*]\s*\[\s\]\s+/.test(line)) {
+      sawChecklist = true;
+      openItems.push(line.replace(/^[-*]\s*\[\s\]\s+/, "").slice(0, 140));
+    } else if (/^[-*]\s*\[[xX]\]\s+/.test(line)) {
+      sawChecklist = true;
+    } else if (/^(?:[-*]\s*)?Not done\b/i.test(line) || /\bNot done\s*[:—-]/i.test(line)) {
+      sawChecklist = true;
+      openItems.push(line.replace(/^[-*]\s*/, "").slice(0, 140));
+    } else if (/^(?:[-*]\s*)?Done\s*[:—-]/i.test(line) || /\bDone\s*[:—-]/i.test(line)) {
+      sawChecklist = true;
+    }
+  }
+  if (!sawChecklist) return;
+  const ledger = (chat.ledger ??= { recentTools: [] });
+  if (openItems.length) ledger.activeChecklists = openItems.slice(0, 12);
+  else delete ledger.activeChecklists;
+}
+
+/** Compact working-state block injected into prompts when a chat has recorded tool trace / checklist / fix-round state. */
+export function ledgerBlock(ledger?: ChatLedger): string {
+  if (!ledger) return "";
+  const parts: string[] = [];
+  if (ledger.recentTools?.length) {
+    const recent = ledger.recentTools.slice(-LEDGER_PROMPT_TOOLS).map((e) => `- ${e.tool}: ${e.summary}`);
+    parts.push(`Recent tools:\n${recent.join("\n")}`);
+  }
+  if (ledger.activeChecklists?.length) {
+    parts.push(`Active checklist:\n${ledger.activeChecklists.map((c) => `- ${c}`).join("\n")}`);
+  }
+  const rounds = ledger.fixRounds ? Object.entries(ledger.fixRounds).filter(([, n]) => n > 0) : [];
+  if (rounds.length) {
+    parts.push(`Fix rounds: ${rounds.map(([k, n]) => `${k}=${n}`).join(", ")}`);
+  }
+  if (!parts.length) return "";
+  const block = `[Working state]\n${parts.join("\n")}`;
+  return block.length > 2600 ? `${block.slice(0, 2599)}…` : block;
+}
 
 /** A chat: `title` and `task` are set for one a scheduled task made (its name, its id). `made`: when POST /chats made it (empty till its first message). */
 interface Chat {
@@ -231,13 +324,16 @@ interface Chat {
   pendingResume?: string;
   /** Deferred work-ended wake flag waiting behind a thinking reply; persisted on disk so a restart doesn't lose it. */
   pendingWake?: true;
+  /** Compact working-memory trace persisted across turns and auto-resumes. */
+  ledger?: ChatLedger;
 }
 
 /** What a chat keeps besides its messages, on its way among the earlier chats and back to being the open one. */
 const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({
   title: c.title, task: c.task, settled: c.settled, seen: c.seen, pinned: c.pinned, snooze: c.snooze, workspace: c.workspace, ai: c.ai, edit: c.edit,
-  ...(c.pendingResume ? { pendingResume: c.pendingResume } : {}),
-  ...(c.pendingWake ? { pendingWake: c.pendingWake } : {}),
+  pendingResume: c.pendingResume,
+  pendingWake: c.pendingWake,
+  ledger: c.ledger,
 });
 
 interface Conv {
@@ -254,6 +350,7 @@ interface Conv {
   edit?: string | null;
   pendingResume?: string;
   pendingWake?: true;
+  ledger?: ChatLedger;
   messages: AssistantMessage[];
   /** One key asked for (ask_secret), account-wide; `turn` is the reply that asked (its chat shows the box). */
   pending?: { env: string; why: string; at: number; turn?: string };
@@ -323,7 +420,7 @@ function archive(username: string, conv: Conv): void {
   // a page this chat asked for goes with it; one another chat asked for waits for that chat
   if (!conv.navigateChat || conv.navigateChat === conv.id) conv.navigate = conv.navigateChat = undefined;
   conv.id = randomUUID();
-  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = undefined;
+  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = conv.ledger = undefined;
   conv.messages = [];
 }
 
@@ -344,9 +441,16 @@ function keepPast(username: string, conv: Conv, all: Chat[]): void {
   for (const p of out) dropImages(username, p.messages);
 }
 
-const cache = new Map<string, Conv>();
-const dirOf = () => path.join(env.dataDir, "assistant");
-const fileOf = (username: string) => path.join(dirOf(), `${username}.json`);
+var _cache: Map<string, Conv> | undefined;
+function getCache(): Map<string, Conv> {
+  return (_cache ??= new Map());
+}
+function dirOf(): string {
+  return path.join(env.dataDir, "assistant");
+}
+function fileOf(username: string): string {
+  return path.join(dirOf(), `${username}.json`);
+}
 
 /* ---- what a message brings along: pictures (kept on disk), pastes and the page it was sent from ---- */
 
@@ -546,14 +650,17 @@ function filesFor(username: string, chat: AssistantMessage[], newest: string, in
  * this server (a deploy's reload runs the old and the new side by side for some seconds) and is read again, so
  * neither writes over what the other just saved.
  */
-const stamps = new Map<string, number>();
-const stampOf = (username: string): number => {
+var _stamps: Map<string, number> | undefined;
+function getStamps(): Map<string, number> {
+  return (_stamps ??= new Map());
+}
+function stampOf(username: string): number {
   try {
     return statSync(fileOf(username)).mtimeMs;
   } catch {
     return 0; // no conversation yet
   }
-};
+}
 
 /** Marks a reply failed without erasing text it already streamed (stores the reason in `m.error` when partial text exists). */
 function markError(m: AssistantMessage | undefined, errText: string, extra?: Partial<AssistantMessage>): void {
@@ -563,6 +670,8 @@ function markError(m: AssistantMessage | undefined, errText: string, extra?: Par
 }
 
 function load(username: string): Conv {
+  const cache = getCache();
+  const stamps = getStamps();
   const hit = cache.get(username);
   const stamp = stampOf(username); // before the read: a write that lands after it is seen at the next load
   if (hit && stamp === stamps.get(username)) return hit;
@@ -583,7 +692,7 @@ function load(username: string): Conv {
   let kept: Set<string> | undefined;
   for (const m of [conv.messages, ...(conv.past ?? []).map((p) => p.messages)].flat()) if (m.status === "thinking" && !conv.held?.[m.id] && !runsOf(username).has(m.id)) {
     if ((kept ??= keptTurns()).has(m.id)) continue;
-    markError(m, RESTARTED);
+    markError(m, restartedText());
     expireApprovals(m, 0);
   }
   cache.set(username, conv);
@@ -591,29 +700,37 @@ function load(username: string): Conv {
 }
 
 /** The replies a computer was writing when the process before this one stopped, and nothing here runs yet (lib/mac-claude.ts keptOpen). */
-const keptTurns = () => new Set(keptOpen().filter((o) => o.keep.kind === "assistant").map((o) => String(o.keep.turn)));
+function keptTurns(): Set<string> {
+  return new Set(keptOpen().filter((o) => o.keep.kind === "assistant").map((o) => String(o.keep.turn)));
+}
 
 function save(username: string): void {
-  const conv = cache.get(username);
+  const conv = getCache().get(username);
   if (!conv) return;
   mkdirSync(dirOf(), { recursive: true, mode: 0o700 });
   const file = fileOf(username);
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(conv), { mode: 0o600 });
   renameSync(tmp, file);
-  stamps.set(username, stampOf(username));
+  getStamps().set(username, stampOf(username));
 }
 
 /**
  * The account's open docks read the conversation again (api/lib/sync.ts). For a change no request of the dock made:
  * a reply is written from the Mac's answer, its tools' calls and a scheduled run, so nothing else announces it.
  */
-const tell = (username: string, turn?: string) => announce(username, "assistant", null, (turn && chatOfTurn(username, turn)) || undefined);
+function tell(username: string, turn?: string): void {
+  announce(username, "assistant", null, (turn && chatOfTurn(username, turn)) || undefined);
+}
 
 /** Deltas of a reply are saved at most once a second; everything else saves at once. */
-const pendingSave = new Map<string, ReturnType<typeof setTimeout>>();
+var _pendingSave: Map<string, ReturnType<typeof setTimeout>> | undefined;
+function getPendingSave(): Map<string, ReturnType<typeof setTimeout>> {
+  return (_pendingSave ??= new Map());
+}
 function saveSoon(username: string, turn?: string): void {
   announceSoon(username, "assistant", 1000, (turn && chatOfTurn(username, turn)) || undefined); // told now, not when the file lands: the dock reads the conversation in memory
+  const pendingSave = getPendingSave();
   if (pendingSave.has(username)) return;
   pendingSave.set(username, setTimeout(() => {
     pendingSave.delete(username);
@@ -622,13 +739,13 @@ function saveSoon(username: string, turn?: string): void {
 }
 
 /** A message by id, in the open chat or an earlier one (a scheduled run streams into a chat that may not be open). */
-const messageOf = (username: string, id: string) => {
+function messageOf(username: string, id: string): AssistantMessage | undefined {
   const conv = load(username);
   return conv.messages.find((m) => m.id === id) ?? conv.past?.flatMap((p) => p.messages).find((m) => m.id === id);
-};
+}
 
 /** A tool the reply is using, as a line under it (mcp.ts). */
-export function noteStep(username: string, turn: string, step: string): void {
+export function noteStep(username: string, turn: string, step: string, tool?: string): void {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
   // an active multi-step turn keeps its MCP job token alive past JOB_TOKEN_MS (throttled to 1 write/min in auth.ts)
@@ -638,6 +755,10 @@ export function noteStep(username: string, turn: string, step: string): void {
   if (steps.at(-1) === step) return;
   if (steps.length >= 120) steps.splice(0, steps.length - 119);
   steps.push(step);
+  const chat = chatWith(load(username), turn);
+  const sep = step.indexOf(":");
+  const toolName = tool?.trim() || (sep > 0 && sep < 40 ? step.slice(0, sep).trim() : step.split(/\s+/)[0] ?? "step");
+  recordLedgerTool(chat, toolName, step);
   saveSoon(username, turn);
 }
 
@@ -646,20 +767,29 @@ export function noteStep(username: string, turn: string, step: string): void {
  * detail; the title it first showed stays). onlyUpdate = change a card that's there, never add one. `resume`: what the chat
  * says and does once the work ends done (workEnded); it is kept on the card, so a restart keeps it.
  */
-export function noteWork(username: string, turn: string, card: NonNullable<AssistantMessage["work"]>[number], onlyUpdate = false, resume?: string): void {
+export function noteWork(
+  username: string,
+  turn: string,
+  card: NonNullable<AssistantMessage["work"]>[number],
+  onlyUpdate = false,
+  resume?: string,
+  opts?: { resumeOnError?: boolean },
+): void {
   const m = messageOf(username, turn);
   if (m?.status !== "thinking") return;
+  touchJobTokens(turn);
   const work = (m.work ??= []);
-  const had = work.find((w) => w.id === card.id);
+  const had = work.find((w) => w.id === card.id) as StoredWork | undefined;
+  const chat = chatWith(load(username), turn);
   // this reply has just read work that ended while it was being written: it says so itself, so the waiting line is dropped
   let pendingChanged = false;
+  const later = getLater();
   const prev = later.get(turn);
   if (prev) {
     const waiting = prev.filter((x) => !cardOf(card.id, x.idStart));
     if (waiting.length < prev.length) {
       if (!waiting.length) later.delete(turn);
       else later.set(turn, waiting);
-      const chat = chatWith(load(username), turn);
       if (chat) {
         const dropped = prev.filter((x) => cardOf(card.id, x.idStart));
         const prevInMem = prev.flatMap((x) => (x.resume ? [x.resume] : [])).join("\n\n");
@@ -685,9 +815,24 @@ export function noteWork(username: string, turn: string, card: NonNullable<Assis
       }
     }
   }
-  if (had) Object.assign(had, { status: card.status, detail: card.detail, ...(resume ? { resume } : {}) });
-  else if (!onlyUpdate && work.length < 20) work.push(resume ? { ...card, resume } : card);
+  const extra: Partial<StoredWork> = {
+    ...(resume ? { resume } : {}),
+    ...(opts?.resumeOnError ? { resumeOnError: true } : {}),
+  };
+  const wasRunning = had?.status === "running";
+  if (had) Object.assign(had, { status: card.status, detail: card.detail, ...extra });
+  else if (!onlyUpdate && work.length < 20) work.push({ ...card, ...extra });
   else if (!pendingChanged) return;
+  recordLedgerTool(chat, `work:${card.kind}`, `${card.id} (${card.status}) ${card.title}${card.detail ? ` — ${card.detail}` : ""}${card.href ? ` → ${card.href}` : ""}`);
+  if (
+    !wasRunning &&
+    !onlyUpdate &&
+    card.status === "running" &&
+    (/^cut:[^:]+:[^:]+/.test(card.id) || /^edit:[^:]+:(?:[^:]+:)?(?:patch|revise|fix|critique|render|rebuild|retry|update)\b/.test(card.id))
+  ) {
+    const editId = card.id.split(":")[1];
+    if (editId) bumpFixRound(chat, `edit:${editId}`);
+  }
   saveSoon(username, turn);
 }
 
@@ -782,7 +927,9 @@ export function chatBefore(username: string, turn: string): Array<{ role: string
 const MAX_CONFIRMS = 10;
 
 /** Every message list of the account: the open chat's, then each earlier chat's. */
-const everyChat = (conv: Conv): AssistantMessage[][] => [conv.messages, ...(conv.past ?? []).map((p) => p.messages)];
+function everyChat(conv: Conv): AssistantMessage[][] {
+  return [conv.messages, ...(conv.past ?? []).map((p) => p.messages)];
+}
 
 /**
  * A tool's question as a Yes / No card under the reply, with the call it stands for kept here. The same call asked
@@ -830,7 +977,9 @@ function taskOf(username: string, turn: string): AssistantMessage["task"] {
   return undefined;
 }
 /** The reply belongs to a scheduled run: nobody is at the screen. */
-export const unattended = (username: string, turn: string): boolean => !!taskOf(username, turn);
+export function unattended(username: string, turn: string): boolean {
+  return !!taskOf(username, turn);
+}
 
 /* ---- work the assistant started has ended: its cards finish, and the chat says so ---- */
 
@@ -839,10 +988,16 @@ export const unattended = (username: string, turn: string): boolean => !!taskOf(
  * ponytail: in memory, so a line waiting for a reply that goes on after a restart is never said; the work's own card still shows its end. Kept in the conversation file if that is missed.
  */
 type LaterItem = { line?: AssistantMessage; idStart: string; resume?: string; wake?: boolean };
-const later = new Map<string, LaterItem[]>();
-const cardOf = (id: string, idStart: string) => id === idStart || id.startsWith(`${idStart}:`);
-const chatForList = (conv: Conv, list: AssistantMessage[]): Chat | undefined =>
-  list === conv.messages ? (conv as Chat) : conv.past?.find((c) => c.messages === list);
+var _later: Map<string, LaterItem[]> | undefined;
+function getLater(): Map<string, LaterItem[]> {
+  return (_later ??= new Map());
+}
+function cardOf(id: string, idStart: string): boolean {
+  return id === idStart || id.startsWith(`${idStart}:`);
+}
+function chatForList(conv: Conv, list: AssistantMessage[]): Chat | undefined {
+  return list === conv.messages ? (conv as Chat) : conv.past?.find((c) => c.messages === list);
+}
 
 /**
  * Work the assistant started has ended (an edit's job, a Video Note, the Workshop's writer). Its running cards, in
@@ -854,49 +1009,91 @@ const chatForList = (conv: Conv, list: AssistantMessage[]): Chat | undefined =>
  * its own words, once. With `wake` (work that failed), the chat then answers that line by itself (wake). Returns
  * whether a card was running.
  */
-export function workEnded(username: string, idStart: string, end: WorkEnd & { say?: string; choices?: string[]; media?: AssistantMedia[]; href?: string; action?: ActionNeeded; wake?: boolean; resume?: string; resumeNote?: string; redone?: boolean; error?: string }): boolean {
+export function workEnded(
+  username: string,
+  idStart: string,
+  end: Omit<WorkEnd, "status"> & {
+    status: WorkEnd["status"] | "error" | "skipped";
+    say?: string;
+    choices?: string[];
+    media?: AssistantMedia[];
+    href?: string;
+    action?: ActionNeeded;
+    wake?: boolean;
+    resume?: string;
+    resumeNote?: string;
+    resumeOnError?: boolean;
+    redone?: boolean;
+    error?: string;
+  },
+): boolean {
+  const isFailure = end.status === "failed" || end.status === "error";
+  const isSkipped = end.status === "skipped";
+  const storedStatus: WorkEnd["status"] = end.status === "failed" || end.status === "error" ? "failed" : end.status === "skipped" ? "done" : end.status;
   // every tool's work ends here, started in the chat or not: a failure is kept for the person's next report
   // (`error`: what failed as a program printed it, where the card's `detail` leaves that out)
-  if (end.status === "failed") noteFailure(username, "work", WORK_NAMES[idStart.split(":")[0]!] ?? idStart.split(":")[0]!, { error: end.error ?? end.detail, ref: idStart });
+  if (isFailure) noteFailure(username, "work", workNameOf(idStart.split(":")[0]!), { error: end.error ?? end.detail, ref: idStart });
   const conv = load(username);
+  const later = getLater();
   let hit = false;
   let woke = false;
   for (const list of everyChat(conv)) {
     let said = false;
-    const mine = (w: NonNullable<AssistantMessage["work"]>[number]) => w.status === "running" && cardOf(w.id, idStart);
+    // Match exact cardId/jobId first so scoped edit:<editId>:<variant>:<step>:<jobId> cards never collide across variants/steps; fall back to prefix match only when no exact running card exists.
+    const exact = (w: NonNullable<AssistantMessage["work"]>[number]) => w.status === "running" && w.id === idStart;
+    const prefix = (w: NonNullable<AssistantMessage["work"]>[number]) => w.status === "running" && cardOf(w.id, idStart);
+    const hasExact = list.some((m) => m.work?.some(exact));
+    const mine = hasExact ? exact : prefix;
     const holders = list.filter((m) => m.work?.some(mine));
     if (!holders.length) continue;
     hit = true;
     // href: where the card leads once the work is there (a card may lead elsewhere while it runs). The card's resume text (noteWork) is taken off it here: once the work is over it is said, or dropped.
-    const ended = holders.flatMap((m) => m.work!.filter(mine));
+    const ended = holders.flatMap((m) => m.work!.filter(mine)) as StoredWork[];
     const texts = ended.flatMap((w) => (w.resume ? [w.resume] : []));
+    const cardWantsErrorResume = ended.some((w) => !!w.resumeOnError);
     for (const w of ended) {
-      Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}), ...(end.href ? { href: end.href } : {}) });
+      Object.assign(w, { status: storedStatus, ...(end.detail ? { detail: end.detail } : {}), ...(end.href ? { href: end.href } : {}) });
       delete w.resume;
+      delete w.resumeOnError;
     }
+    const chat = chatForList(conv, list);
+    recordLedgerTool(
+      chat,
+      "work_ended",
+      `${idStart} → ${end.status}${end.detail ? `: ${end.detail}` : ""}${end.error ? ` (${end.error})` : ""}${end.href ? ` → ${end.href}` : ""}`,
+    );
     // `redone`: the caller made what was asked, nothing failed or waits: the same thing's ("edit:<id>") failed tries
     // further up stop showing as failures (owner, 2026-11-20: a chat whose edit got made was still all red cards)
-    if (end.redone && end.status === "done") {
+    if (end.redone && storedStatus === "done") {
       const root = idStart.split(":").slice(0, 2).join(":");
       for (const m of list.slice(0, list.indexOf(holders[0]!)))
         for (const w of m.work ?? []) if (w.status === "failed" && cardOf(w.id, root)) Object.assign(w, { status: "done", detail: "Done on a later try" });
     }
-    // the chat goes on by itself after the work (`resume`: from the caller, else the cards', joined, and only once the work is done); not for a stopped one or a scheduled run
-    const baseCardResume = end.status === "done" && texts.length ? texts.join("\n\n") : undefined;
+    // the chat goes on by itself after the work (`resume`: from the caller, else the cards', joined); also supports failure/skipped recovery when resumeOnError or explicit resume is set
+    let baseCardResume: string | undefined;
+    if (storedStatus === "done" && texts.length) {
+      const joined = texts.join("\n\n");
+      baseCardResume = isSkipped
+        ? `Work ${idStart} was skipped${end.detail ? ` (${end.detail})` : ""}. Check status and continue:\n\n${joined}`
+        : joined;
+    } else if (isFailure && (end.resumeOnError || cardWantsErrorResume)) {
+      const why = end.error ?? end.detail;
+      const head = `Work ${idStart} failed${why ? `: ${why}` : ""}. Inspect the error with your tools and recover if possible, or report what happened.`;
+      baseCardResume = texts.length ? `${head}\n\nOriginal follow-up:\n${texts.join("\n\n")}` : head;
+    }
     const cardResume = baseCardResume && end.resumeNote ? `${end.resumeNote}\n\n${baseCardResume}` : baseCardResume;
-    const resume = end.status !== "stopped" && !unattended(username, holders[0]!.id) ? (end.resume ?? cardResume) : undefined;
-    const capped = !!resume && resumesInRow(list) >= RESUME_MAX;
+    const resume = storedStatus !== "stopped" && !unattended(username, holders[0]!.id) ? (end.resume ?? cardResume) : undefined;
+    const capped = !!resume && resumesInRow(list) >= resumeMax();
     const activeResume = resume && !capped ? resume : undefined;
     const shouldWake = !activeResume && !!end.wake;
-    const say = end.say ?? (capped ? (end.status === "failed" ? STOPPED : READY) : undefined);
+    const say = end.say ?? (capped ? (isFailure ? stoppedText() : readyText()) : undefined);
     const thinking = [...list].reverse().find((m) => m.status === "thinking");
-    const chat = chatForList(conv, list);
     // the resume or wake starts now, or (behind a reply being written) once that reply finishes: sayLater
     let deferred = false;
     if (say && !said) {
       said = true;
       // the line carries the card it is about, so it has a page to open however far back the work was started; `media`: the cuts it made, to play in the chat
-      const about = holders.flatMap((m) => m.work!.filter((w) => cardOf(w.id, idStart)))[0];
+      const about = ended[0];
       const id = randomUUID();
       const line: AssistantMessage = { id, role: "assistant", text: say, at: Date.now(), status: "done", ...(about ? { work: [{ ...about }] } : {}), ...(end.choices?.length ? { choices: end.choices.slice(0, 4) } : {}), ...(end.media?.length ? { media: end.media.slice(0, 4) } : {}), ...(end.action ? { action: stepped(id, end.action) } : {}) };
       // a reply being written there keeps the last word until it ends
@@ -928,16 +1125,21 @@ export function workEnded(username: string, idStart: string, end: WorkEnd & { sa
 }
 
 /** True for an admin, and for every account on an install of one's own (no team to be a member of). */
-export const isAdminHere = (username: string) => !hasTeam() || findUser(username)?.role === "admin";
+export function isAdminHere(username: string): boolean {
+  return !hasTeam() || findUser(username)?.role === "admin";
+}
 
 /** The tools' address: PUBLIC_ORIGIN, else the Mac app's own server on this Mac (CT_LOCAL), where the Mac's AI runs too. */
-export const toolsUrl = () => {
+export function toolsUrl(): string | null {
   const origin = process.env.PUBLIC_ORIGIN?.replace(/\/$/, "") || (serverKind() === "mac" && process.env.PORT ? `http://127.0.0.1:${process.env.PORT}` : "");
   return origin ? `${origin}/api/mcp` : null;
-};
+}
 
+function wakeText(): string {
+  return "That stopped on an error. Fix it with your tools if you can; if it needs me, tell me what to do.";
+}
 /** What the chat says by itself when work it started failed (workEnded `wake`): its reply acts on the error. */
-export const WAKE = "That stopped on an error. Fix it with your tools if you can; if it needs me, tell me what to do.";
+export const WAKE = wakeText();
 
 /**
  * Work a chat started failed: the chat answers its line by itself, with one reply, so it can act on the error. Never
@@ -946,7 +1148,7 @@ export const WAKE = "That stopped on an error. Fix it with your tools if you can
  */
 function wake(username: string, conv: Conv, list: AssistantMessage[]): boolean {
   if ([...list].reverse().find((m) => m.role === "user")?.woke) return false;
-  return carryFor(username, conv, list, { text: WAKE, woke: true });
+  return carryFor(username, conv, list, { text: wakeText(), woke: true });
 }
 
 /** The chat's own address and AI for a turn the app starts there (wake, resume). False when the tools can't be reached. */
@@ -959,14 +1161,21 @@ function carryFor(username: string, conv: Conv, list: AssistantMessage[], ask: P
   return true;
 }
 
+function resumeMax(): number {
+  return 8;
+}
 /** A chat takes at most this many turns in a row that the app starts after work ended (workEnded `resume`); the person's message resets it. */
-export const RESUME_MAX = 8;
+export const RESUME_MAX = resumeMax();
 /** What a chat that has used up its RESUME_MAX turns says instead: the work is ready, and it waits for the person. */
-const READY = "The work is ready.";
-const STOPPED = "That work stopped on an error.";
+function readyText(): string {
+  return "The work is ready.";
+}
+function stoppedText(): string {
+  return "That work stopped on an error.";
+}
 
 /** The app-started turns at the end of a chat: those since the person last wrote. */
-const resumesInRow = (list: AssistantMessage[]): number => {
+function resumesInRow(list: AssistantMessage[]): number {
   let n = 0;
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]!;
@@ -975,7 +1184,7 @@ const resumesInRow = (list: AssistantMessage[]): number => {
     n++;
   }
   return n;
-};
+}
 
 /**
  * Work ended and its chat goes on by itself, `text` as the app's own ask (like WAKE). One already waiting or running in
@@ -1009,7 +1218,18 @@ export function workResumed(username: string, idStart: string, waited: string): 
 
 /** How a card ends: what it says once its work is over. */
 /** A work card's id start (workEnded), as a report names the tool. */
-const WORK_NAMES: Record<string, string> = { export: "Export", captions: "Caption Studio", notes: "Video Notes", edit: "AI Editor", cut: "AI Editor", workshop: "Content Workshop writer", "library-save": "Media Library save" };
+function workNameOf(prefix: string): string {
+  switch (prefix) {
+    case "export": return "Export";
+    case "captions": return "Caption Studio";
+    case "notes": return "Video Notes";
+    case "edit":
+    case "cut": return "AI Editor";
+    case "workshop": return "Content Workshop writer";
+    case "library-save": return "Media Library save";
+    default: return prefix;
+  }
+}
 
 export { checkWork, type WorkCheck, type WorkEnd };
 /** Cards whose work was not running at the last sweep: one more miss ends them. */
@@ -1063,18 +1283,50 @@ export async function sweepWork(): Promise<void> {
     }
     if (!ends.size) continue;
     // on the conversation as it is now, with no await between: a reply may have written while the checks ran
+    const conv = load(username);
     let hit = false;
-    for (const w of cards(load(username))) {
-      const end = ends.get(w.id);
-      if (!end) continue;
-      Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}) });
-      delete w.resume;
-      hit = true;
+    let woke = false;
+    for (const list of everyChat(conv)) {
+      const chat = chatForList(conv, list);
+      const resumes: string[] = [];
+      let holderId: string | undefined;
+      for (const m of list) {
+        for (const raw of m.work ?? []) {
+          const w = raw as StoredWork;
+          if (w.status !== "running") continue;
+          const end = ends.get(w.id);
+          if (!end) continue;
+          holderId ??= m.id;
+          if (end.status === "done" && w.resume) {
+            resumes.push(w.resume);
+          } else if (end.status === "failed" && w.resumeOnError) {
+            const head = `Work ${w.id} failed${end.detail ? `: ${end.detail}` : ""}. Inspect the error with your tools and recover if possible, or report what happened.`;
+            resumes.push(w.resume ? `${head}\n\nOriginal follow-up:\n${w.resume}` : head);
+          }
+          Object.assign(w, { status: end.status, ...(end.detail ? { detail: end.detail } : {}) });
+          delete w.resume;
+          delete w.resumeOnError;
+          recordLedgerTool(chat, "work_ended", `${w.id} → ${end.status}${end.detail ? `: ${end.detail}` : ""}`);
+          hit = true;
+        }
+      }
+      if (resumes.length && holderId && !unattended(username, holderId) && resumesInRow(list) < resumeMax()) {
+        const joined = resumes.join("\n\n");
+        const thinking = [...list].reverse().find((m) => m.status === "thinking");
+        if (thinking) {
+          const later = getLater();
+          later.set(thinking.id, [...(later.get(thinking.id) ?? []), { idStart: "sweep", resume: joined }]);
+          if (chat) chat.pendingResume = chat.pendingResume ? `${chat.pendingResume}\n\n${joined}` : joined;
+        } else if (resumeChat(username, conv, list, joined)) {
+          woke = true;
+        }
+      }
     }
     if (hit) {
       save(username);
       tell(username);
     }
+    if (woke) void pump(username);
   }
   for (const k of suspects) if (!seen.has(k)) suspects.delete(k);
 }
@@ -1082,6 +1334,7 @@ if (env.isProduction) setInterval(() => void sweepWork().catch((e) => console.er
 
 /** A reply ended: the lines, resumes, and wakes that waited for it go under it. */
 function sayLater(username: string, replyId: string): void {
+  const later = getLater();
   const items = later.get(replyId);
   if (items) later.delete(replyId);
   const conv = load(username);
@@ -1096,8 +1349,6 @@ function sayLater(username: string, replyId: string): void {
   const pendingResume = chat.pendingResume;
   const pendingWake = chat.pendingWake;
   if (!items?.length && !pendingResume && !pendingWake) return;
-  chat.pendingResume = undefined;
-  chat.pendingWake = undefined;
   const list = chat.messages;
   const now = Date.now();
   const lines = (items ?? []).flatMap((l) => (l.line ? [l.line] : []));
@@ -1112,9 +1363,25 @@ function sayLater(username: string, replyId: string): void {
     : itemResumes;
   const shouldWake = Boolean(pendingWake) || Boolean(items?.some((l) => l.wake));
   if (texts.length) {
-    if (resumeChat(username, conv, list, texts.join("\n\n"))) void pump(username);
+    const joined = texts.join("\n\n");
+    if (resumeChat(username, conv, list, joined)) {
+      chat.pendingResume = undefined;
+      chat.pendingWake = undefined;
+      void pump(username);
+    } else {
+      chat.pendingResume = joined;
+      if (shouldWake) chat.pendingWake = true;
+    }
   } else if (shouldWake) {
-    if (wake(username, conv, list)) void pump(username);
+    if (wake(username, conv, list)) {
+      chat.pendingWake = undefined;
+      void pump(username);
+    } else if ([...list].reverse().find((m) => m.role === "user")?.woke) {
+      // already woke once without a user message in between: don't keep a stale pendingWake loop
+      chat.pendingWake = undefined;
+    } else {
+      chat.pendingWake = true;
+    }
   }
 }
 
@@ -1377,7 +1644,7 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
 }
 
 function notifyCutChats(match: (cut: Cut) => boolean): void {
-  for (const [username, conv] of cache) {
+  for (const [username, conv] of getCache()) {
     if (everyChat(conv).some((list) => list.some((m) => m.media?.some((v) => v.cut && match(v.cut))))) tell(username);
   }
 }
@@ -1421,7 +1688,9 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
   };
 }
 
-const replyWorking = (c: Chat) => c.messages.some((m) => m.status === "thinking");
+function replyWorking(c: Chat): boolean {
+  return c.messages.some((m) => m.status === "thinking");
+}
 const cardRunning = (c: Chat) => c.messages.some((m) => m.work?.some((w) => w.status === "running"));
 // a reply being written, or a card it started (an edit, an export) still running: the chat is not done yet
 const working = (c: Chat) => replyWorking(c) || cardRunning(c);
@@ -1598,10 +1867,13 @@ const marks = (username: string, m: AssistantMessage, folder: boolean) =>
   [...cards(m), ...cuts(m), ...asked(m), pictures(username, m, folder), ...(m.pasted ?? []).map((n) => `[pasted: ${n}]`), ...(m.files ?? []).map((f) => `[video: ${f.name}, file id ${f.id}]`), ...(m.folders ?? []).map((p) => `[folder: ${p}]`), ...(m.localFiles ?? []).map((p) => `[video on their computer: ${p}]`), ...(m.clips ?? []).map((k) => `[library clip: ${k.title}, version_id ${k.versionId}]`), ...refMarks(m.refs ?? [])].filter(Boolean).join(" ");
 
 /** What came with the newest message, as facts: its files in the folder, the page it was sent from, what was highlighted. */
-function newestFacts(input: TurnInput, msgId: string): string[] {
+function newestFacts(input: TurnInput, msgId: string, hasReadTool = true): string[] {
   const out: string[] = [];
   const n = input.images.length;
-  if (n) out.push(`The user attached ${n === 1 ? "a picture" : `${n} pictures`}: ${input.images.map((im, i) => picturePath(msgId, im.name, i, IMAGE_EXT[im.type])).join(", ")} (the Read tool shows a picture).`);
+  if (n) {
+    const readHint = hasReadTool ? " (the Read tool shows a picture)" : "";
+    out.push(`The user attached ${n === 1 ? "a picture" : `${n} pictures`}: ${input.images.map((im, i) => picturePath(msgId, im.name, i, IMAGE_EXT[im.type])).join(", ")}${readHint}.`);
+  }
   for (const f of input.files) out.push(`The user attached ${f.mime.startsWith("audio/") ? "a recording" : "a video"}: "${f.name}" (${(f.size / 1048576).toFixed(f.size < 10485760 ? 1 : 0)} MB), file id ${f.id}.`);
   for (const f of input.uploading ?? [])
     out.push(`The user attached a video still uploading from their phone: "${f.name}", file id ${f.id}. Go on with it now: use_file waits for it (and says when to call again), and a tool whose description says it takes videos still uploading takes it at once. Never wait for it yourself or ask the user to.`);
@@ -1615,12 +1887,15 @@ function newestFacts(input: TurnInput, msgId: string): string[] {
   if (c) {
     out.push(`The user is on ${c.path}${c.title ? ` (page title: ${c.title})` : ""}.${c.visible ? ` On screen: ${c.visible}` : ""}`);
     if (c.selection) out.push(`They highlighted this on the page: «${c.selection}»`);
-    if (c.timezone) {
-      const now = new Intl.DateTimeFormat("en-GB", { timeZone: c.timezone, weekday: "long", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date());
-      out.push(`The user's time zone is ${c.timezone}; there it is ${now}.`);
-    }
   }
   return out;
+}
+
+/** Dynamic live clock line kept at the tail of the user turn (never in the static prompt prefix) so prompt caching hits. */
+function clockLine(context?: AssistantContext): string | null {
+  if (!context?.timezone) return null;
+  const now = new Intl.DateTimeFormat("en-GB", { timeZone: context.timezone, weekday: "long", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date());
+  return `The user's time zone is ${context.timezone}; there it is ${now}.`;
 }
 
 /** The answers under the fit question (fitLine): the last one turns the question off (POST /turn). */
@@ -1640,18 +1915,32 @@ export const fitLine = (project: string) =>
 export const projectLine = (project: { id: string; name: string }) =>
   `The user's current workspace is ${JSON.stringify(project.name.replace(/\s+/g, " ").trim().slice(0, 60))} (id ${project.id}). Work in it unless they name another: give this id to a tool that takes a workspace (the API calls it a project).`;
 
-/** The prompt: the recent messages, what came with the newest one, then the reply it is for. */
-export function promptFor(username: string, messages: AssistantMessage[], input?: TurnInput, folder = false): string {
+/** The prompt: the recent messages, persisted working state, what came with the newest message, and the live clock at the dynamic tail. */
+export function promptFor(
+  username: string,
+  messages: AssistantMessage[],
+  input?: TurnInput,
+  folder = false,
+  opts?: { ledger?: ChatLedger; hasReadTool?: boolean },
+): string {
   const newest = input ? [...messages].reverse().find((m) => m.role === "user") : undefined;
   const lines = enrichMessages(messages.filter((m) => m.status !== "thinking"))
     .slice(-HISTORY)
     .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.error ? `[error: ${m.error}]` : "", m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
-  const facts = input ? newestFacts(input, newest?.id ?? "") : [];
-  return `${lines.join("\n\n")}${facts.length ? `\n\n${facts.join("\n")}` : ""}\n\nAnswer the user's last message.`;
+  const working = ledgerBlock(opts?.ledger);
+  const facts = input ? newestFacts(input, newest?.id ?? "", opts?.hasReadTool ?? true) : [];
+  const clock = input ? clockLine(input.context) : null;
+  const sections = [
+    lines.join("\n\n"),
+    working,
+    facts.length ? facts.join("\n") : "",
+    clock ? `${clock}\n\nAnswer the user's last message.` : "Answer the user's last message.",
+  ].filter(Boolean);
+  return sections.join("\n\n");
 }
 
 /**
- * One answer from the account's AI on its Mac, with this server's MCP tools (Claude Code, Codex, Gemini CLI, Grok) under a job token made for
+ * One answer from the account's AI on its Mac, with this server's MCP tools (Claude Code, Codex, Gemini CLI, Grok, Antigravity) under a job token made for
  * this answer only (turn names it: the reply id). The token is revoked when the answer ends
  * either way, and never appears in a thrown message. Used by the dock's turns and by scheduled runs (runInChat).
  * streamMacClaude queues the job synchronously, so the Mac's next poll gets it.
@@ -1673,6 +1962,8 @@ export async function answerWithTools(
     files?: Record<string, string>;
     /** Someone is there to answer: Claude may use the Mac's own tools and asks (MacOpts.onAsk). Never for scheduled runs. */
     onAsk?: (ask: MacAsk) => MacAskStatus;
+    /** Include MAC_NOTE when the driver supports Mac tools (true by default for dock turns including internal auto-resumes; false for scheduled background runs). */
+    macNote?: boolean;
     /** What the person told the assistant to keep (lib/memory.ts memoryBlock): a dock turn's alone, "" with nothing kept. */
     memory?: string;
     /** The person's own skills, a line each (lib/skills.ts skillLines): a dock turn's alone, "" with none on. */
@@ -1680,35 +1971,79 @@ export async function answerWithTools(
   },
 ): Promise<string> {
   // Claude Code, Codex, Gemini CLI, Grok and Antigravity get Creator Toolset's MCP tools (under a job token for this answer); only Claude
-  // Code also gets the Mac's tools with asks. The other drivers (OpenCode…) answer with the message alone: no token, no asks.
-  // ponytail: an old Codex or Gemini CLI (no per-run MCP server) answers without the tools though the prompt names them (the Mac checks).
-  const claude = route.instance.driver === "claude";
-  const token = hasTools(route) ? mintJobToken(username, opts.turn) : undefined;
+  // Code also gets the Mac's tools. Non-tool drivers (OpenCode…) get the compact NO_TOOLS_SYSTEM + NO_TOOLS_NOTE without the 15KB MCP manual.
+  let token = hasTools(route) ? mintJobToken(username, opts.turn) : undefined;
   // the reply's usage counts under its chat's workspace, whatever the window that sent the message is in (Settings → Usage)
   const workspace = await workspaceOfTurn(username, opts.turn);
   const here = await (workspace ? workspaceScope.run({ id: workspace }, () => guideHere(username)) : guideHere(username));
-  const guide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
-  let system = !token ? guide + NO_TOOLS_NOTE : claude && opts.onAsk ? guide + MAC_NOTE : guide;
-  // only where the reply has the tool that opens a skill
-  if (token && opts.skills) system += `\n\n${opts.skills}`;
-  const asks = claude ? opts.onAsk : undefined;
-  const permPref = asks ? readWorkPrefs(username).macPermissions : undefined;
-  const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
+  const fullGuide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
+
+  const runOn = async (r: Route): Promise<string> => {
+    const isClaude = r.instance.driver === "claude";
+    const rToken = hasTools(r) ? (token ??= mintJobToken(username, opts.turn)) : undefined;
+    const includeMac = isClaude && (opts.macNote ?? !opts.background);
+    let system = !rToken ? NO_TOOLS_SYSTEM + NO_TOOLS_NOTE : includeMac ? fullGuide + MAC_NOTE : fullGuide;
+    // only where the reply has the tool that opens a skill
+    if (rToken && opts.skills) system += `\n\n${opts.skills}`;
+    const asks = isClaude ? opts.onAsk : undefined;
+    const permPref = asks ? readWorkPrefs(username).macPermissions : undefined;
+    const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
+    let hadDelta = false;
+    try {
+      return await usageIn(workspace, () => streamMacClaude(system + (opts.memory ?? ""), prompt, opts.cancel, (t) => {
+        if (t.length > 0) hadDelta = true;
+        touchJobTokens(opts.turn);
+        opts.onDelta?.(t);
+      }, undefined, {
+        label: opts.label,
+        background: opts.background,
+        web: true, // the assistant may search and read the web, as the Workshop's writer does
+        provider: { instance: r.instance.id, driver: r.instance.driver, home: r.instance.home, model: r.selection.model, effort: r.selection.effort, device: r.device, scope: r.scope, ...runFields(r.instance) },
+        mcp: rToken ? { url, token: rToken } : undefined,
+        files: opts.files,
+        permissionMode,
+        timeoutMs: ASSISTANT_TIMEOUT_MS,
+        // what the reply needs to go on after a restart of the server (onAdopt below)
+        keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
+        ...hooksFor(username, opts.turn, asks),
+      }));
+    } catch (e) {
+      if (hadDelta) Object.assign(e as object, { __hadDelta: true });
+      throw e;
+    }
+  };
+
   return ended(
     opts.turn,
-    usageIn(workspace, () => streamMacClaude(system + (opts.memory ?? ""), prompt, opts.cancel, (t) => opts.onDelta?.(t), undefined, {
-      label: opts.label,
-      background: opts.background,
-      web: true, // the assistant may search and read the web, as the Workshop's writer does
-      provider: { instance: route.instance.id, driver: route.instance.driver, home: route.instance.home, model: route.selection.model, effort: route.selection.effort, device: route.device, scope: route.scope, ...runFields(route.instance) },
-      mcp: token ? { url, token } : undefined,
-      files: opts.files,
-      permissionMode,
-      timeoutMs: ASSISTANT_TIMEOUT_MS,
-      // what the reply needs to go on after a restart of the server (onAdopt below)
-      keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
-      ...hooksFor(username, opts.turn, asks),
-    })),
+    (async () => {
+      try {
+        return await runOn(route);
+      } catch (e) {
+        // On a usage limit before any text streamed, fail over to the next runnable provider of the same owner before falling back to the delayed CONTINUE timer.
+        if (e instanceof MacClaudeError && e.kind === "limit" && !(e as { __hadDelta?: boolean }).__hadDelta && !opts.cancel?.aborted) {
+          const inst = instanceIn(route.scope, route.instance.id) ?? route.instance;
+          const fallbacks = limitFallbacks(route.scope, inst, route.selection.model);
+          for (const fb of fallbacks) {
+            if (opts.cancel?.aborted) break;
+            const fbRoute: Route = {
+              scope: route.scope,
+              device: fb.device,
+              instance: fb.instance,
+              selection: { instance: fb.instance.id, model: fb.model, effort: fb.instance.effort ?? route.selection.effort },
+              source: "fallback",
+            };
+            try {
+              console.warn(`[assistant] ${route.instance.id} hit its usage limit: trying fallback ${fb.instance.id}`);
+              return await runOn(fbRoute);
+            } catch (fbErr) {
+              if (fbErr instanceof MacClaudeError && fbErr.kind === "limit" && !(fbErr as { __hadDelta?: boolean }).__hadDelta) continue;
+              throw fbErr;
+            }
+          }
+        }
+        throw e;
+      }
+    })(),
   );
 }
 
@@ -1716,12 +2051,14 @@ export async function answerWithTools(
 const hooksFor = (username: string, turn: string, onAsk?: (ask: MacAsk) => MacAskStatus) => ({
   // a turn waiting for an approval isn't counted toward its time limit (mac-claude.ts), so its token waits too
   onAsk: onAsk && ((ask: MacAsk) => {
+    touchJobTokens(turn);
     const status = onAsk(ask);
     if (status === "waiting") touchJobTokens(turn);
     return status;
   }),
   // Claude's own reads and searches; its MCP calls are noted by mcp.ts already, and "Thinking" is the reply's own status
   onStep: (label: string) => {
+    touchJobTokens(turn);
     if (label !== "Thinking" && !label.startsWith("mcp__")) noteStep(username, turn, label);
   },
 });
@@ -1735,6 +2072,7 @@ async function ended(turn: string, answer: Promise<string>): Promise<string> {
     throw Object.assign(new Error((e instanceof Error ? e.message : String(e)).replace(/ctj_[a-f0-9]{48}/g, "")), limited ? { limited } : {});
   } finally {
     revokeJobTokens(turn);
+    turnWorkspace.delete(turn);
   }
 }
 
@@ -1747,8 +2085,11 @@ async function ended(turn: string, answer: Promise<string>): Promise<string> {
 export const MAX_RUNNING = 3;
 
 /** The replies each account has being written now (by reply id, in whatever chat each is), for Stop and the cap. */
-const running = new Map<string, Map<string, AbortController>>();
-const runsOf = (username: string) => running.get(username) ?? running.set(username, new Map()).get(username)!;
+var _running: Map<string, Map<string, AbortController>> | undefined;
+function runsOf(username: string): Map<string, AbortController> {
+  const running = (_running ??= new Map());
+  return running.get(username) ?? running.set(username, new Map()).get(username)!;
+}
 /** Replies sent from the Mac app (their page context said so) while they are written: their open panel can choose a folder (askFolder). */
 const fromMac = new Set<string>();
 /** The page each reply being written was asked from, for the editor commands (api/editor/nle-bridge.ts). */
@@ -1784,22 +2125,24 @@ async function turnKnows(username: string, reply: string): Promise<{ memory: str
   const ws = await workspaceOfTurn(username, reply);
   const inWs = <T,>(fn: () => Promise<T>) => (ws ? workspaceScope.run({ id: ws }, fn) : fn());
   return {
-    memory: (await inWs(() => memoryBlock({ username } as SessionUser))) + (await workspaceNote(username, ws)),
+    memory: (await inWs(() => memoryBlock({ username } as SessionUser))) + (await workspaceNote(username, ws, reply)),
     skills: skillLines(await inWs(() => dockSkills(username)), "tool"),
   };
 }
 
-/** One turn of the dock, told what it knows (above) once that is read. `internal`: automated server turns (directorPass, revisePrompt, auto-resumes) never get Mac Bash/Edit/Write asks or bypassPermissions. */
+/** One turn of the dock, told what it knows (above) once that is read. `internal`: automated server turns (directorPass, revisePrompt, auto-resumes) keep MAC_NOTE + MCP tools when supported, while never getting Mac Bash/Edit/Write asks or bypassPermissions. */
 const runTurn = (username: string, replyId: string, route: Route, url: string, prompt: string, knows: ReturnType<typeof turnKnows>, files?: Record<string, string>, internal = false): Promise<void> =>
   runReply(username, replyId, async (run) => {
     const known = await knows;
     // stopped while that was read: nothing is asked of the Mac
     if (run.cancel.aborted) throw new Error("Stopped");
-    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(internal ? { onAsk: undefined } : {}) });
+    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(internal ? { onAsk: undefined, macNote: true } : {}) });
   });
 
 /** The server restarted under a reply and it could not go on (nothing was running on the Mac yet, or the Mac is gone too). */
-const RESTARTED = "The server restarted during the reply. Send the message again.";
+function restartedText(): string {
+  return "The server restarted during the reply. Send the message again.";
+}
 
 /** A scheduled run whose reply went on after a restart has ended: api/automations.ts records it (this file can't import that one). */
 type RunEnded = (username: string, task: string, result: { status: "done" | "error"; text: string; chat?: string }) => void;
@@ -1821,7 +2164,7 @@ onAdopt("assistant", (open) => {
     void runReply(username, turn, (run) =>
       ended(turn, (async () => {
         const answer = messageOf(username, turn)?.status === "thinking" ? adoptMacClaude(id, run.cancel, run.onDelta, hooksFor(username, turn, keep.asks ? run.onAsk : undefined)) : null;
-        if (!answer) throw new Error(RESTARTED);
+        if (!answer) throw new Error(restartedText());
         return answer;
       })()),
     ).then(() => {
@@ -1874,6 +2217,7 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
       m.took = Math.max(0, now - started - waited);
       // stopped by a usage limit: put away till it resets, when the person asked for that (Settings)
       const chat = chatWith(load(username), replyId);
+      if (chat && m.status === "done" && m.text) updateLedgerChecklists(chat, m.text);
       if (chat && m.limit?.until && m.limit.until > now && readWorkPrefs(username).snoozeLimited) chat.snooze = { until: m.limit.until, at: now };
     }
     sayLater(username, replyId);
@@ -1882,6 +2226,7 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     pages.delete(replyId);
     pastedFor.delete(replyId);
     places.delete(replyId);
+    const pendingSave = getPendingSave();
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);
@@ -1903,7 +2248,9 @@ function limitOf(username: string, e: unknown): Pick<AssistantMessage, "limit"> 
 }
 
 /** The chat a message is in, the open one included. */
-const chatWith = (conv: Conv, id: string): Chat | undefined => [conv as Chat, ...(conv.past ?? [])].find((c) => c.messages.some((m) => m.id === id));
+function chatWith(conv: Conv, id: string): Chat | undefined {
+  return [conv as Chat, ...(conv.past ?? [])].find((c) => c.messages.some((m) => m.id === id));
+}
 
 /* ---- turns that wait: for their message's videos, or for the reply before them ---- */
 
@@ -2036,12 +2383,19 @@ onUploadDone.push((id) => {
   if (by && Object.keys(load(by).held ?? {}).length) void pump(by);
 });
 
-const pumping = new Map<string, { again: boolean; done?: Promise<void> }>();
-const wakes = new Map<string, ReturnType<typeof setTimeout>>();
+var _pumping: Map<string, { again: boolean; done?: Promise<void> }> | undefined;
+function getPumping(): Map<string, { again: boolean; done?: Promise<void> }> {
+  return (_pumping ??= new Map());
+}
+var _wakes: Map<string, ReturnType<typeof setTimeout>> | undefined;
+function getWakes(): Map<string, ReturnType<typeof setTimeout>> {
+  return (_wakes ??= new Map());
+}
 // a process that leaves (a deploy's swap) stops looking by the clock: the next process looks from its start (resumeFromDisk)
-let leaving = false;
+var leaving = false;
 onLeave(() => {
   leaving = true;
+  const wakes = getWakes();
   for (const w of wakes.values()) clearTimeout(w);
   wakes.clear();
 });
@@ -2052,6 +2406,7 @@ onLeave(() => {
  * sent or ended, a file in, a Stop, the clock, a restart); a call during a run makes it run again, and resolves with it.
  */
 function pump(username: string): Promise<void> {
+  const pumping = getPumping();
   const on = pumping.get(username);
   if (on) {
     on.again = true;
@@ -2126,11 +2481,21 @@ async function pumpOnce(username: string): Promise<void> {
     if ((!chat.pendingResume && !chat.pendingWake) || replyWorking(chat)) continue;
     const pendingResume = chat.pendingResume;
     const pendingWake = chat.pendingWake;
-    chat.pendingResume = undefined;
-    chat.pendingWake = undefined;
-    if (pendingResume) resumeChat(username, conv, chat.messages, pendingResume);
-    else if (pendingWake) wake(username, conv, chat.messages);
-    changed = true;
+    if (pendingResume) {
+      if (resumeChat(username, conv, chat.messages, pendingResume)) {
+        chat.pendingResume = undefined;
+        chat.pendingWake = undefined;
+        changed = true;
+      }
+    } else if (pendingWake) {
+      if (wake(username, conv, chat.messages)) {
+        chat.pendingWake = undefined;
+        changed = true;
+      } else if ([...chat.messages].reverse().find((m) => m.role === "user")?.woke) {
+        chat.pendingWake = undefined;
+        changed = true;
+      }
+    }
   }
   const held = conv.held ?? {};
   const starting: Promise<unknown>[] = [];
@@ -2243,6 +2608,7 @@ async function pumpOnce(username: string): Promise<void> {
     save(username);
     tell(username);
   }
+  const wakes = getWakes();
   clearTimeout(wakes.get(username));
   wakes.delete(username);
   const next = Math.min(soonest - t + 1000, look);
@@ -2291,10 +2657,11 @@ function startHeld(username: string, conv: Conv, list: AssistantMessage[], i: nu
   if (h.pasted.length) pastedFor.set(reply.id, { ask: h.ask, texts: h.pasted.map((p) => p.text) });
   const knows = turnKnows(username, reply.id);
   const chat = list.slice(0, i + 1);
-  // the chat's earlier pictures go to Claude only, which opens one when it needs it: Grok takes no picture, and Codex is
-  // handed every picture in the folder on every turn
-  const keeps = route.instance.driver === "claude";
-  void runTurn(username, reply.id, route, h.url, promptFor(username, chat, input, keeps), knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal).then(() => {
+  // All drivers receive active & recent referenced image attachments cleanly; only Claude gets the Read tool hint.
+  const keeps = true;
+  const ownerChat = chatForList(conv, list);
+  const hasReadTool = route.instance.driver === "claude";
+  void runTurn(username, reply.id, route, h.url, promptFor(username, chat, input, keeps, { ledger: ownerChat?.ledger, hasReadTool }), knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
     if (!messageOf(username, reply.id)?.limit?.until) return;
     (load(username).resume ??= {})[reply.id] = { url: h.url, admin: h.admin, ...(h.ai ? { ai: h.ai } : {}) };
@@ -2366,6 +2733,7 @@ export async function askSend(
  */
 export function settleAfterRestart(): void {
   adoptKept(() => true);
+  const cache = getCache();
   for (const [username, conv] of [...cache]) {
     if (!everyChat(conv).flat().some((m) => m.status === "thinking" && !conv.held?.[m.id] && !runsOf(username).has(m.id))) continue;
     cache.delete(username);
@@ -2386,6 +2754,7 @@ export function resumeFromDisk(): void {
   } catch {
     return;
   }
+  const cache = getCache();
   for (const f of names) {
     const text = readFileSync(path.join(dirOf(), f), "utf-8");
     if (!text.includes('"held":{"') && !text.includes('"resume":{"') && !text.includes('"pendingResume":') && !text.includes('"pendingWake":')) continue;
@@ -2510,7 +2879,7 @@ export async function runInChat(
   chat.messages.push(asked, reply);
   save(username);
   tell(username, reply.id);
-  const prompt = `${o.preface}\n\n${promptFor(username, o.fresh ? [asked] : chat.messages)}`;
+  const prompt = `${o.preface}\n\n${promptFor(username, o.fresh ? [asked] : chat.messages, undefined, false, { ledger: o.fresh ? undefined : chat.ledger, hasReadTool: o.route.instance.driver === "claude" })}`;
   const stop = new AbortController();
   // the task's own Stop (automations.ts) stops it as the dock's Stop does
   if (o.cancel?.aborted) stop.abort();
@@ -2552,6 +2921,7 @@ export async function runInChat(
     sayLater(username, reply.id);
     runsOf(username).delete(reply.id);
     runAi.delete(reply.id);
+    const pendingSave = getPendingSave();
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
     pendingSave.delete(username);
@@ -2797,7 +3167,9 @@ assistantApp.post("/turn", (c) => sendTurn(c));
 const opened = (m: AssistantMessage, edit: string) =>
   !!edit && !!m.work?.some((w) => w.kind === "edit" && (w.href === `/editor/${encodeURIComponent(edit)}` || w.href.startsWith(`/editor/${encodeURIComponent(edit)}/`)));
 const isAbout = (c: Chat, edit: string) => c.edit === edit || (c.edit === undefined && c.messages.some((m) => opened(m, edit)));
-const chatsHere = (conv: Conv): Chat[] => [conv as Chat, ...(conv.past ?? [])];
+function chatsHere(conv: Conv): Chat[] {
+  return [conv as Chat, ...(conv.past ?? [])];
+}
 
 /** The newest chat about an edit ("" = the AI Editor in general): one made for it, else one whose reply opened it (not a
  *  scheduled task's run). */
@@ -3421,29 +3793,52 @@ assistantApp.post("/confirms/:id", async (c) => {
   if (!q) return c.json({ error: "Not found" }, 404);
   if (q.status !== "waiting" || answering.has(id)) return c.json({ error: "Already answered" }, 409);
   const call = conv.calls?.[id];
-  if (!b.yes) q.status = "no";
-  else if (!call || !confirmRunner) Object.assign(q, { status: "failed", result: "Expired: ask again" });
-  else {
+  const findChat = () => {
+    const v = load(u.username);
+    return [v as Chat, ...(v.past ?? [])].find((x) => x.messages.some((m) => m.confirms?.some((y) => y.id === id)));
+  };
+  let succeeded = false;
+  if (!b.yes) {
+    q.status = "no";
+    if (call) recordLedgerTool(findChat(), call.tool, "confirmed (no)");
+  } else if (!call || !confirmRunner) {
+    Object.assign(q, { status: "failed", result: "Expired: ask again" });
+  } else {
     answering.add(id);
     try {
       // in the workspace and AI of the chat it was asked in, as the reply's own calls were, while the account can still open it
-      const findChat = () => {
-        const v = load(u.username);
-        return [v as Chat, ...(v.past ?? [])].find((x) => x.messages.some((m) => m.confirms?.some((y) => y.id === id)));
-      };
       const ws = await workspaceNow(u.username, findChat);
       const chatAi = findChat()?.ai;
       const run = () => confirmRunner!(u, c.req.raw.headers, publicOrigin(c), call.tool, call.args);
       const inAi = () => (chatAi ? aiScope.run(chatAi, run) : run());
       const r = await (ws ? workspaceScope.run({ id: ws }, inAi) : inAi());
       Object.assign(q, { status: r.ok ? "done" : "failed", result: r.text.replace(/\s+/g, " ").trim().slice(0, 300) });
+      succeeded = r.ok;
+      recordLedgerTool(findChat(), call.tool, `confirmed (${q.status})${q.result ? `: ${q.result}` : ""}`);
     } finally {
       answering.delete(id);
     }
   }
   if (conv.calls) delete conv.calls[id];
+  let woke = false;
+  if (succeeded && call) {
+    const chat = findChat();
+    const msg = chat?.messages.find((m) => m.confirms?.some((y) => y.id === id));
+    const hasWaiting = !!msg?.confirms?.some((y) => y.status === "waiting");
+    const isThinking = !!chat?.messages.some((m) => m.status === "thinking");
+    const hasPendingMultiStep = !!(chat?.ledger?.activeChecklists?.length || chat?.pendingResume);
+    if (chat && msg && !hasWaiting && !isThinking && hasPendingMultiStep && !unattended(u.username, msg.id) && resumesInRow(chat.messages) < resumeMax()) {
+      const pending = chat.pendingResume;
+      const note = `Confirmed and completed: ${call.tool}${q.result ? ` → ${q.result}` : ""}. Continue with the remaining steps.${pending ? `\n\n${pending}` : ""}`;
+      if (resumeChat(u.username, load(u.username), chat.messages, note)) {
+        chat.pendingResume = undefined;
+        woke = true;
+      }
+    }
+  }
   save(u.username);
   tell(u.username);
+  if (woke) void pump(u.username);
   return c.json(view(u.username, u.role === "admin"));
 });
 

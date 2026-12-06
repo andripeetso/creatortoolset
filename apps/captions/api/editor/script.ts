@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { EditFeedback, Line, Sentence, Take, Timeline, VersionPlan } from "../../contracts/editor";
+import { resolveEditPolicy, type EditChronology, type EditFeedback, type Line, type Sentence, type Take, type Timeline, type VersionPlan } from "../../contracts/editor";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { MacClaudeError } from "../lib/mac-claude";
@@ -10,7 +10,7 @@ import { packInstructions } from "../lib/packs";
 import { skillText } from "../lib/skills";
 import { finishedBlock } from "./finished";
 import { readGaze, stretches as gazeStretches } from "./lookaway";
-import { momentMap, momentsPrompt, parseMoments, type RawMoment } from "./moments";
+import { findMomentsChunked, momentMap, parseMoments, type RawMoment } from "./moments";
 import { CONTEXT_MAX } from "../lib/workshop/context";
 import { isPlanned, notesPrompt, planStep, workspaceSetup } from "./plan";
 import { ownerOf, readDraft, readEdit, readStep, saveEdit, saveStep, UNNAMED, type EditMeta, type StepFiles } from "./store";
@@ -41,6 +41,8 @@ Then plan the versions asked for: each version is an order of line ids that make
 Answer with JSON only, in this shape ("text" is optional — omit it when the top take's sentence(s) need no trimming):
 {"lines":[{"id":"L1","takes":[{"first":3,"last":4,"score":0.9}]},{"id":"L2","text":"only when trimming a false start or partial sentence","takes":[{"first":5,"last":5,"score":0.9}]}],"versions":[{"name":"a short name","lines":["L1","L2"]}]}`;
 
+const CHRONOLOGY_PRESERVE_RULE = `Chronology: preserve the chronological recording order of clips and scenes from start to finish. Do NOT scramble or reorder separate clips or moments out of chronological order as if they were multi-take readings of one script. Only list multiple takes under one line when the speaker actually repeats the same phrase or point in the same moment; otherwise keep each scene's lines in recording order.`;
+
 export interface ScriptInput {
   sentences: Sentence[];
   /** source version id → its title, in the order the sentences are numbered */
@@ -61,6 +63,10 @@ export interface ScriptInput {
   sourceCues?: Record<string, string>;
   /** measured per-sentence delivery/visual cues (e.g. "looking away", "blurry"); omitted when none measured */
   cues?: Record<number, string>;
+  /** Edit policy chronology mode ("preserve" keeps chronological arc; "reorder_script" allows multi-take reordering). */
+  chronology?: EditChronology;
+  /** Optional chapter header when running Stage 2 of long-form Map-Reduce. */
+  chapterContext?: string;
 }
 
 /** A revise's ask, as the shot-list revise says it (plan.ts revisePrompt): what the notes don't speak to stays. */
@@ -73,6 +79,7 @@ export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
   const ids = Object.keys(i.titles);
   const tag = (src: string) => `S${ids.indexOf(src) + 1}`;
   const parts = [`Brief:\n${i.brief.trim() || "(none)"}`];
+  if (i.chapterContext?.trim()) parts.push(i.chapterContext.trim());
   if (i.script.trim()) parts.push(`The script the takes were read from:\n${i.script.trim()}`);
   parts.push(`Versions: ${i.versions}`);
   if (i.targetS) parts.push(`Target length: about ${i.targetS} seconds`);
@@ -88,7 +95,10 @@ export function scriptPrompt(i: ScriptInput): { system: string; user: string } {
       `The last version${i.last.length > 1 ? "s" : ""}, line by line (each with the take it has, first..last):\n${i.last.map((v) => `${v.name} ${JSON.stringify(v.title)}:\n${v.lines.map((l) => `  ${l.id}, ${l.at !== undefined ? `at ${clock(l.at)}, ` : ""}take ${l.take.first}..${l.take.last}: ${l.text}`).join("\n")}`).join("\n")}`,
       REVISE_ASK,
     );
-  return { system: i.packText ? `${SYSTEM}\n\n${i.packText}` : SYSTEM, user: parts.join("\n\n") };
+  const systemParts = [SYSTEM];
+  if (i.chronology === "preserve") systemParts.push(CHRONOLOGY_PRESERVE_RULE);
+  if (i.packText) systemParts.push(i.packText);
+  return { system: systemParts.join("\n\n"), user: parts.join("\n\n") };
 }
 
 export interface RawScript {
@@ -350,6 +360,431 @@ export function deliveryCues(sentences: Sentence[]): { sourceCues: Record<string
   return { sourceCues, cues };
 }
 
+/** Transcript thresholds above which script planning automatically switches to 2-stage Map-Reduce. */
+export const LONG_FORM_SENTENCES = 120;
+export const LONG_FORM_SECONDS = 360; // 6 minutes
+/** Target per-chapter ceiling (~3-5 min) for Stage 2 parallel chapter cuts. */
+export const CHAPTER_MAX_SENTENCES = 90;
+export const CHAPTER_TARGET_S = 240;
+export const CHAPTER_MAX_S = 300;
+/** Bounded parallel concurrency for Stage 2 chapter cuts. */
+export const CHAPTER_CONCURRENCY = 3;
+
+/** Total spoken/footage duration covered by `sentences` across sources (seconds). */
+export function transcriptDurationS(sentences: Sentence[]): number {
+  const spans = new Map<string, { min: number; max: number }>();
+  for (const s of sentences) {
+    const cur = spans.get(s.src);
+    if (!cur) spans.set(s.src, { min: s.s, max: s.e });
+    else {
+      if (s.s < cur.min) cur.min = s.s;
+      if (s.e > cur.max) cur.max = s.e;
+    }
+  }
+  let total = 0;
+  for (const { min, max } of spans.values()) total += Math.max(0, max - min);
+  return total;
+}
+
+/** True when a transcript exceeds 120 sentences or 360 s (6 minutes) and needs 2-stage Map-Reduce. */
+export function isLongFormTranscript(sentences: Sentence[]): boolean {
+  return sentences.length > LONG_FORM_SENTENCES || transcriptDurationS(sentences) > LONG_FORM_SECONDS;
+}
+
+/** One chronological clip or sub-clip summary fed into Stage 1 (Outline / Scene Map). */
+export interface ClipUnit {
+  /** 1-based chronological index (U1, U2, ...). */
+  index: number;
+  src: string;
+  title: string;
+  firstN: number;
+  lastN: number;
+  durationS: number;
+  sentenceCount: number;
+  sentences: Sentence[];
+  quotes: string[];
+  visuals: string[];
+}
+
+/** One ordered chapter/scene produced by Stage 1 and cut independently in Stage 2. */
+export interface OutlineChapter {
+  id: string;
+  title: string;
+  /** 1-based ClipUnit indices assigned to this chapter. */
+  units: number[];
+  goal: string;
+  targetS?: number;
+}
+
+/** Runs `fn` across `items` with bounded concurrency `limit`, preserving input order. */
+export async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return results;
+}
+
+/** Reads brief visual stretch descriptions from the library DB when available (silent no-op on minimal DBs). */
+function visualSummariesFor(srcs: string[]): Record<string, { a: number; b: number; text: string }[]> {
+  const out: Record<string, { a: number; b: number; text: string }[]> = {};
+  if (!srcs.length) return out;
+  try {
+    const ph = srcs.map(() => "?").join(",");
+    const rows = libraryDb()
+      .prepare(`SELECT version_id, seg, a, b, text FROM stretches WHERE version_id IN (${ph}) AND text IS NOT NULL AND text != '' ORDER BY version_id, seg, source = 'user' DESC`)
+      .all(...srcs) as { version_id: string; seg: number; a: number; b: number; text: string }[];
+    let lastKey = "";
+    for (const r of rows) {
+      const key = `${r.version_id}:${r.seg}`;
+      if (key === lastKey) continue;
+      lastKey = key;
+      const text = r.text.replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      (out[r.version_id] ??= []).push({ a: r.a, b: r.b, text });
+    }
+  } catch {
+    // minimal DBs without stretches table: skip visual summaries silently
+  }
+  return out;
+}
+
+/**
+ * Partitions `sentences` into chronological ClipUnits (1 per clip, splitting very long single recordings into ~4-min
+ * segments) with duration, representative quotes, and visual descriptions if present.
+ */
+export function buildClipUnits(
+  sentences: Sentence[],
+  titles: Record<string, string>,
+  visualsBySrc: Record<string, { a: number; b: number; text: string }[]> = {},
+): ClipUnit[] {
+  const groups: Sentence[][] = [];
+  for (const s of sentences) {
+    const cur = groups.at(-1);
+    const sameSrc = cur && cur[0]!.src === s.src;
+    const spanS = cur ? Math.max(0, s.e - cur[0]!.s) : 0;
+    if (sameSrc && cur.length < CHAPTER_MAX_SENTENCES && spanS <= CHAPTER_TARGET_S) {
+      cur.push(s);
+    } else {
+      groups.push([s]);
+    }
+  }
+  return groups.map((g, k) => {
+    const first = g[0]!;
+    const last = g.at(-1)!;
+    const durationS = Math.max(0.1, last.e - first.s);
+    const quoteIdx = [...new Set([0, Math.floor(g.length / 2), g.length - 1])];
+    const quotes = quoteIdx
+      .map((i) => g[i]!.text.replace(/\s+/g, " ").trim().slice(0, 120))
+      .filter(Boolean);
+    const visRows = (visualsBySrc[first.src] ?? []).filter((v) => v.a < last.e && v.b > first.s);
+    const visuals: string[] = [];
+    for (const v of visRows) {
+      const t = v.text.slice(0, 80);
+      if (!visuals.includes(t)) visuals.push(t);
+      if (visuals.length >= 3) break;
+    }
+    return {
+      index: k + 1,
+      src: first.src,
+      title: titles[first.src] ?? first.src,
+      firstN: first.n,
+      lastN: last.n,
+      durationS,
+      sentenceCount: g.length,
+      sentences: g,
+      quotes,
+      visuals,
+    };
+  });
+}
+
+const OUTLINE_SYSTEM = `You organize a long-form video's raw clips into an ordered chapter/scene outline before each chapter is edited in detail.
+Each clip/segment is listed with its chronological index (U1, U2, ...), source title, duration, sentence count, representative quotes, and optional visual descriptions.
+
+Group the clips you want to keep into logical chapters of roughly 3–5 minutes of raw material each (smaller if the clip is a standalone beat). Drop off-topic or completely unusable clips by omitting them. Follow the user's brief and target length.
+
+Answer with JSON only, in this shape:
+{"chapters":[{"id":"C1","title":"Opening","units":[1,2],"goal":"Introduce the topic and setting","targetS":90}]}`;
+
+export function outlinePrompt(opts: {
+  units: ClipUnit[];
+  brief: string;
+  script: string;
+  targetS: number;
+  versions: number;
+  chronology: EditChronology;
+  packText?: string;
+  notes?: EditFeedback[];
+}): { system: string; user: string } {
+  const chronRule =
+    opts.chronology === "preserve"
+      ? `Chronology: PRESERVE chronological recording order. Chapters MUST progress in strictly ascending unit index order (e.g. C1:[1,2], C2:[3,4,5], ...). Do NOT reorder scenes across time.`
+      : `Chronology: ${opts.chronology}. You may group multi-take clips covering the same script beat into the same chapter and order chapters to fit the brief/script.`;
+  const systemParts = [OUTLINE_SYSTEM, chronRule];
+  if (opts.packText) systemParts.push(opts.packText);
+  const parts = [`Brief:\n${opts.brief.trim() || "(none)"}`];
+  if (opts.script.trim()) parts.push(`The script the takes were read from:\n${opts.script.trim()}`);
+  parts.push(`Versions: ${opts.versions}`);
+  if (opts.targetS) parts.push(`Target total length: about ${opts.targetS} seconds`);
+  if (opts.notes?.length) parts.push(notesPrompt(opts.notes));
+  const unitLines = opts.units.map((u) => {
+    const vis = u.visuals.length ? ` | visuals: ${u.visuals.join("; ")}` : "";
+    const q = u.quotes.length ? ` | quotes: ${u.quotes.map((x) => JSON.stringify(x)).join(" / ")}` : "";
+    return `U${u.index} (${Math.round(u.durationS)}s, ${u.sentenceCount} sentences #${u.firstN}-${u.lastN}) ${JSON.stringify(u.title)}${vis}${q}`;
+  });
+  parts.push(`Clips/segments in chronological recording order:\n${unitLines.join("\n")}`);
+  return { system: systemParts.join("\n\n"), user: parts.join("\n\n") };
+}
+
+export function parseOutline(text: string): OutlineChapter[] {
+  const o = parseJsonObject(text);
+  if (!Array.isArray(o.chapters) || !o.chapters.length) throw new Error("The AI's outline has no chapters");
+  return o.chapters.filter(obj).map((ch, k) => {
+    const rawUnits = Array.isArray(ch.units) ? ch.units : [];
+    const units = [...new Set(rawUnits.map((u) => Math.round(Number(String(u).replace(/^U/i, "")))).filter((n) => Number.isInteger(n) && n >= 1))];
+    const tS = Number(ch.targetS);
+    return {
+      id: str(ch.id, 30) || `C${k + 1}`,
+      title: str(ch.title, 100) || `Chapter ${k + 1}`,
+      units,
+      goal: str(ch.goal, 240),
+      ...(Number.isFinite(tS) && tS > 0 ? { targetS: Math.round(tS) } : {}),
+    };
+  });
+}
+
+/**
+ * Validates Stage 1 outline chapters against `units`, deduplicates unit assignments, enforces strictly ascending
+ * chronological order when `chronology === "preserve"`, splits oversized chapters (>90 sentences or >300s) into
+ * ~3–5 min sub-chapters, and falls back to chronological ~4-min chapters if the outline is empty.
+ */
+export function normalizeOutline(raw: OutlineChapter[], units: ClipUnit[], chronology: EditChronology): OutlineChapter[] {
+  const byIdx = new Map(units.map((u) => [u.index, u]));
+  const cleaned: OutlineChapter[] = [];
+  const seenUnits = new Set<number>();
+
+  let ordered = raw
+    .map((ch) => ({
+      ...ch,
+      units: ch.units.filter((idx) => byIdx.has(idx)),
+    }))
+    .filter((ch) => ch.units.length > 0);
+
+  if (chronology === "preserve") {
+    ordered = ordered
+      .map((ch) => ({ ...ch, units: [...ch.units].sort((a, b) => a - b) }))
+      .sort((a, b) => a.units[0]! - b.units[0]!);
+  }
+
+  for (const ch of ordered) {
+    const fresh = ch.units.filter((idx) => !seenUnits.has(idx));
+    if (!fresh.length) continue;
+    for (const idx of fresh) seenUnits.add(idx);
+    cleaned.push({ ...ch, units: fresh });
+  }
+
+  // Fallback when AI returned no valid units: build deterministic ~4-min chronological chapters covering all units
+  if (!cleaned.length) {
+    let cur: number[] = [];
+    let curSent = 0;
+    let curDur = 0;
+    const flush = () => {
+      if (!cur.length) return;
+      const n = cleaned.length + 1;
+      cleaned.push({ id: `C${n}`, title: `Part ${n}`, units: cur, goal: "Chronological segment" });
+      cur = [];
+      curSent = 0;
+      curDur = 0;
+    };
+    for (const u of units) {
+      if (cur.length && (curSent + u.sentenceCount > CHAPTER_MAX_SENTENCES || curDur + u.durationS > CHAPTER_TARGET_S)) {
+        flush();
+      }
+      cur.push(u.index);
+      curSent += u.sentenceCount;
+      curDur += u.durationS;
+    }
+    flush();
+  }
+
+  // Split any oversized chapter so every Stage 2 call stays within ~3-5 minutes and <= CHAPTER_MAX_SENTENCES
+  const bounded: OutlineChapter[] = [];
+  for (const ch of cleaned) {
+    const chunks: number[][] = [];
+    let cur: number[] = [];
+    let curSent = 0;
+    let curDur = 0;
+    for (const idx of ch.units) {
+      const u = byIdx.get(idx)!;
+      if (cur.length && (curSent + u.sentenceCount > CHAPTER_MAX_SENTENCES || curDur + u.durationS > CHAPTER_MAX_S)) {
+        chunks.push(cur);
+        cur = [];
+        curSent = 0;
+        curDur = 0;
+      }
+      cur.push(idx);
+      curSent += u.sentenceCount;
+      curDur += u.durationS;
+    }
+    if (cur.length) chunks.push(cur);
+    chunks.forEach((chunkUnits, partIdx) => {
+      const suffix = chunks.length > 1 ? ` (part ${partIdx + 1}/${chunks.length})` : "";
+      const totalChunkDur = chunkUnits.reduce((s, idx) => s + byIdx.get(idx)!.durationS, 0);
+      const chTotalDur = Math.max(0.1, ch.units.reduce((s, idx) => s + byIdx.get(idx)!.durationS, 0));
+      const subTargetS = ch.targetS ? Math.max(10, Math.round((ch.targetS * totalChunkDur) / chTotalDur)) : undefined;
+      bounded.push({
+        id: chunks.length > 1 ? `${ch.id}_${partIdx + 1}` : ch.id,
+        title: `${ch.title}${suffix}`,
+        units: chunkUnits,
+        goal: ch.goal,
+        ...(subTargetS ? { targetS: subTargetS } : {}),
+      });
+    });
+  }
+  return bounded;
+}
+
+/**
+ * Stitches Stage 2 per-chapter RawScripts in chapter order into a single RawScript with globally unique line IDs
+ * and deduplicated takes so no spoken segment is duplicated across chapter boundaries.
+ */
+export function stitchChapterScripts(chapters: { chapter: OutlineChapter; raw: RawScript }[], versionCount: number): RawScript {
+  const lines: RawScript["lines"] = [];
+  const seenTakeKeys = new Map<string, string>(); // "first-last" of top take -> global line id
+  const versionTitles: string[] = [];
+  const versionLines: string[][] = Array.from({ length: Math.max(1, versionCount) }, () => []);
+
+  chapters.forEach(({ raw }, ci) => {
+    const localToGlobal = new Map<string, string>();
+    for (const l of raw.lines) {
+      if (!l.id || !l.takes.length) continue;
+      const top = [...l.takes].sort((a, b) => (Number.isFinite(b.score) ? b.score : 0) - (Number.isFinite(a.score) ? a.score : 0))[0]!;
+      const takeKey = `${top.first}-${top.last}`;
+      const existingGlobal = seenTakeKeys.get(takeKey);
+      if (existingGlobal) {
+        localToGlobal.set(l.id, existingGlobal);
+        continue;
+      }
+      const globalId = `C${ci + 1}_${l.id}`;
+      seenTakeKeys.set(takeKey, globalId);
+      localToGlobal.set(l.id, globalId);
+      lines.push({ ...l, id: globalId });
+    }
+
+    const vTotal = Math.max(1, versionCount);
+    for (let vi = 0; vi < vTotal; vi++) {
+      const v = raw.versions[vi] ?? raw.versions[0];
+      if (!v) continue;
+      if (!versionTitles[vi] && v.name) versionTitles[vi] = v.name;
+      const target = versionLines[vi]!;
+      const already = new Set(target);
+      for (const localId of v.lines) {
+        const gid = localToGlobal.get(localId);
+        if (gid && !already.has(gid)) {
+          already.add(gid);
+          target.push(gid);
+        }
+      }
+    }
+  });
+
+  const versions = versionLines
+    .map((lineIds, vi) => ({ name: versionTitles[vi] || `Version ${vi + 1}`, lines: lineIds }))
+    .filter((v) => v.lines.length > 0);
+  return { lines, versions };
+}
+
+/**
+ * 2-stage Map-Reduce for long-form transcripts (> 120 sentences or > 360 s):
+ * Stage 1 builds an ordered chapter/scene outline respecting `chronology`;
+ * Stage 2 cuts each ~3–5 min chapter in parallel (bounded concurrency 3) and stitches into one RawScript.
+ */
+export async function planLongFormScript(
+  opts: {
+    sentences: Sentence[];
+    titles: Record<string, string>;
+    brief: string;
+    script: string;
+    versions: number;
+    targetS: number;
+    chronology: EditChronology;
+    packText?: string;
+    examples?: string;
+    notes?: EditFeedback[];
+    last?: ScriptInput["last"];
+    sourceCues?: Record<string, string>;
+    cues?: Record<number, string>;
+    visualsBySrc?: Record<string, { a: number; b: number; text: string }[]>;
+    concurrency?: number;
+  },
+  runOutline: (system: string, user: string) => Promise<OutlineChapter[]>,
+  runChapter: (system: string, user: string) => Promise<RawScript>,
+): Promise<RawScript> {
+  const units = buildClipUnits(opts.sentences, opts.titles, opts.visualsBySrc);
+  const stage1 = outlinePrompt({
+    units,
+    brief: opts.brief,
+    script: opts.script,
+    targetS: opts.targetS,
+    versions: opts.versions,
+    chronology: opts.chronology,
+    packText: opts.packText,
+    notes: opts.notes,
+  });
+  const rawOutline = await runOutline(stage1.system, stage1.user);
+  const chapters = normalizeOutline(rawOutline, units, opts.chronology);
+  const byIdx = new Map(units.map((u) => [u.index, u]));
+  const totalOutlineDurS = Math.max(
+    1,
+    chapters.reduce((sum, ch) => sum + ch.units.reduce((s, idx) => s + byIdx.get(idx)!.durationS, 0), 0),
+  );
+
+  const chapterResults = await mapWithConcurrency(chapters, opts.concurrency ?? CHAPTER_CONCURRENCY, async (chapter, ci) => {
+    const chUnits = chapter.units.map((idx) => byIdx.get(idx)!);
+    const chSentences = chUnits.flatMap((u) => u.sentences);
+    const presentSrcs = new Set(chSentences.map((s) => s.src));
+    const chTitles = Object.fromEntries(Object.entries(opts.titles).filter(([id]) => presentSrcs.has(id)));
+    const chSourceCues = opts.sourceCues ? Object.fromEntries(Object.entries(opts.sourceCues).filter(([id]) => presentSrcs.has(id))) : undefined;
+    const chSentenceNums = new Set(chSentences.map((s) => s.n));
+    const chCues = opts.cues ? Object.fromEntries(Object.entries(opts.cues).filter(([n]) => chSentenceNums.has(Number(n)))) : undefined;
+    const chRawDurS = chUnits.reduce((s, u) => s + u.durationS, 0);
+    const chTargetS = chapter.targetS ?? (opts.targetS > 0 ? Math.max(15, Math.round((opts.targetS * chRawDurS) / totalOutlineDurS)) : 0);
+    const chLast = opts.last
+      ?.map((v) => ({
+        ...v,
+        lines: v.lines.filter((l) => chSentenceNums.has(l.take.first) && chSentenceNums.has(l.take.last)),
+      }))
+      .filter((v) => v.lines.length > 0);
+    const chapterContext = `Chapter ${ci + 1} of ${chapters.length}: ${JSON.stringify(chapter.title)}${chapter.goal ? ` — Goal: ${chapter.goal}` : ""}\nPlan ONLY the lines from this chapter's sentences. Keep the global sentence numbers exactly as listed below.`;
+    const prompt = scriptPrompt({
+      sentences: chSentences,
+      titles: chTitles,
+      brief: opts.brief,
+      script: opts.script,
+      versions: opts.versions,
+      targetS: chTargetS,
+      chronology: opts.chronology,
+      chapterContext,
+      packText: opts.packText,
+      examples: opts.examples,
+      ...(chSourceCues && Object.keys(chSourceCues).length ? { sourceCues: chSourceCues } : {}),
+      ...(chCues && Object.keys(chCues).length ? { cues: chCues } : {}),
+      ...(opts.notes?.length && chLast?.length ? { notes: opts.notes, last: chLast } : opts.notes?.length ? { notes: opts.notes } : {}),
+    });
+    const raw = await runChapter(prompt.system, prompt.user);
+    return { chapter, raw };
+  });
+
+  return stitchChapterScripts(chapterResults, opts.versions);
+}
+
 export async function scriptStep({ edit, job, signal }: StepContext): Promise<void> {
   const analysis = readStep(edit.id, "analysis");
   if (!analysis) throw new Error("Analyze the footage first");
@@ -361,12 +796,18 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
   const workspace = await workspaceSetup(edit, CONTEXT_MAX);
   // short videos from a long recording: the AI finds the parts that stand alone, and each is a version of one line (moments.ts)
   if (edit.moments) {
-    const asked = momentsPrompt({ sentences: analysis.sentences, titles: titlesOf(edit, analysis.sentences), brief: edit.brief, count: edit.moments, targetS: edit.targetS, styleText: [workspace, await styleBlock(edit.style)].filter(Boolean).join("\n\n"), ...(edit.feedback?.length ? { notes: notesPrompt(edit.feedback) } : {}) });
+    const momentsInput = {
+      sentences: analysis.sentences,
+      titles: titlesOf(edit, analysis.sentences),
+      brief: edit.brief,
+      count: edit.moments,
+      targetS: edit.targetS,
+      styleText: [workspace, await styleBlock(edit.style)].filter(Boolean).join("\n\n"),
+      ...(edit.feedback?.length ? { notes: notesPrompt(edit.feedback) } : {}),
+    };
     let found: RawMoment[];
     try {
-      // ponytail: the whole transcript in one request (measured: 31.5 minutes of talk, 467 sentences, is a request of 16,600 tokens,
-      // so an hour is about 32,000); a model whose context is shorter refuses in words (ai-complete.ts). Windows when recordings outgrow people's AIs
-      found = await completeWithFallback(asked.system, asked.user, signal, parseMoments, route);
+      found = await findMomentsChunked(momentsInput, (system, user) => completeWithFallback(system, user, signal, parseMoments, route));
     } catch (e) {
       const away = macAway(e);
       if (away) throw new NeedsKey(away.message);
@@ -389,25 +830,54 @@ export async function scriptStep({ edit, job, signal }: StepContext): Promise<vo
   }
   const last = edit.feedback?.length ? lastVersions(readStep(edit.id, "plan"), analysis.sentences, (name) => readDraft(edit.id, name)?.timeline) : null;
   const { sourceCues, cues } = deliveryCues(analysis.sentences);
-  const { system, user } = scriptPrompt({
-    sentences: analysis.sentences,
-    titles: titlesOf(edit, analysis.sentences),
-    brief: edit.brief,
-    script: edit.script,
-    versions: edit.versions,
-    targetS: edit.targetS,
-    ...(Object.keys(sourceCues).length ? { sourceCues } : {}),
-    ...(Object.keys(cues).length ? { cues } : {}),
-    // an edit made with an editing style: the person's own notes, after the packs' text (styles.ts), then the one skill
-    // the style names (api/lib/skills.ts, cut there); no style adds nothing
-    packText: [workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n"),
-    examples: await finishedBlock(edit),
-    // a version after the first: the person's notes, and the last version to start from (what they don't speak to stays)
-    ...(last && edit.feedback ? { notes: edit.feedback, last: last.last } : {}),
-  });
+  const titles = titlesOf(edit, analysis.sentences);
+  const policy = resolveEditPolicy(edit, { totalSourceDurationS: transcriptDurationS(analysis.sentences) });
+  // an edit made with an editing style: the person's own notes, after the packs' text (styles.ts), then the one skill
+  // the style names (api/lib/skills.ts, cut there); no style adds nothing
+  const packText = [workspace, await packInstructions(job.actor!, "editor.script", null, { ai: route }), await styleBlock(edit.style, edit), edit.style?.skill ? await skillText(ownerOf(edit), [edit.style.skill], null, { ai: route }) : ""].filter(Boolean).join("\n\n");
+  const examples = await finishedBlock(edit);
+
   let raw: RawScript;
   try {
-    raw = await completeWithFallback(system, user, signal, parseScript, route);
+    if (isLongFormTranscript(analysis.sentences)) {
+      const visualsBySrc = visualSummariesFor([...new Set(analysis.sentences.map((s) => s.src))]);
+      raw = await planLongFormScript(
+        {
+          sentences: analysis.sentences,
+          titles,
+          brief: edit.brief,
+          script: edit.script,
+          versions: edit.versions,
+          targetS: edit.targetS,
+          chronology: policy.chronology,
+          packText,
+          examples,
+          visualsBySrc,
+          ...(Object.keys(sourceCues).length ? { sourceCues } : {}),
+          ...(Object.keys(cues).length ? { cues } : {}),
+          ...(last && edit.feedback ? { notes: edit.feedback, last: last.last } : {}),
+        },
+        (system, user) => completeWithFallback(system, user, signal, parseOutline, route),
+        (system, user) => completeWithFallback(system, user, signal, parseScript, route),
+      );
+    } else {
+      const { system, user } = scriptPrompt({
+        sentences: analysis.sentences,
+        titles,
+        brief: edit.brief,
+        script: edit.script,
+        versions: edit.versions,
+        targetS: edit.targetS,
+        chronology: policy.chronology,
+        ...(Object.keys(sourceCues).length ? { sourceCues } : {}),
+        ...(Object.keys(cues).length ? { cues } : {}),
+        packText,
+        examples,
+        // a version after the first: the person's notes, and the last version to start from (what they don't speak to stays)
+        ...(last && edit.feedback ? { notes: edit.feedback, last: last.last } : {}),
+      });
+      raw = await completeWithFallback(system, user, signal, parseScript, route);
+    }
   } catch (e) {
     const away = macAway(e);
     if (away) throw new NeedsKey(away.message);

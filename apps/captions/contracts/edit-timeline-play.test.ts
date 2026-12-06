@@ -99,13 +99,27 @@ describe("playing the edit from its originals", () => {
 
 
 describe("a talent shot played faster or slower (speed)", () => {
-  it("is kept on a talent shot only, 50 to 200 %, and said in words", () => {
+  it("keeps 25 to 400 % (including 1× reset) across video and audio tracks, drops out-of-range speeds, and says it in words", () => {
     const kept = cleanEdits([
-      { key: "V1:0", label: "fast", speed: 1.5 }, { key: "V2:0", label: "overlay", speed: 2 }, { key: "A1:0", label: "voice", speed: 2 },
-      { key: "V1:149", label: "too fast", speed: 3 }, { key: "V1:226", label: "as it is", speed: 1 },
+      { key: "V1:0", label: "fast", speed: 1.5 },
+      { key: "V2:0", label: "overlay", speed: 2 },
+      { key: "A1:0", label: "voice", speed: 2 },
+      { key: "V1:149", label: "fast 3x", speed: 3 },
+      { key: "V1:226", label: "reset", speed: 1 },
+      { key: "V1:300", label: "too fast", speed: 5 },
+      { key: "V1:400", label: "too slow", speed: 0.1 },
+      { key: "V1:500", label: "zero", speed: 0 },
+      { key: "V1:600", label: "negative", speed: -1 },
     ]);
-    expect(kept).toEqual([{ key: "V1:0", label: "fast", speed: 1.5 }]);
+    expect(kept).toEqual([
+      { key: "V1:0", label: "fast", speed: 1.5 },
+      { key: "V2:0", label: "overlay", speed: 2 },
+      { key: "A1:0", label: "voice", speed: 2 },
+      { key: "V1:149", label: "fast 3x", speed: 3 },
+      { key: "V1:226", label: "reset", speed: 1 },
+    ]);
     expect(describeEdit(kept[0], 25)).toBe("plays at 150 % with its voice, what follows moves up");
+    expect(describeEdit(kept[1], 25)).toBe("plays at 200 %");
   });
 
   it("at 2× the shot and its voice take half the frames, from the same words, and everything after moves up", () => {

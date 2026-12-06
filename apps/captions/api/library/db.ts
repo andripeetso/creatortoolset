@@ -15,6 +15,30 @@ import { hostsOriginals, hostsProxies, LIBRARY_UPLOADS, lookLevelOf, proxyQualit
  * Docker image is node:22; the dev machine runs 22.18). Node prints a one-line experimental warning on first use.
  */
 
+/**
+ * Ensures hot lookup indexes exist on the library SQLite database. Idempotent (`IF NOT EXISTS`),
+ * safe to call on any already-migrated DB without altering `PRAGMA user_version`.
+ */
+export function ensureLibraryIndexes(db: DatabaseSync): void {
+  db.exec(`
+    DROP INDEX IF EXISTS idx_versions_asset_n;
+    DROP INDEX IF EXISTS idx_jobs_version;
+    CREATE INDEX IF NOT EXISTS idx_assets_lib_trashed_created ON assets(library_id, trashed_at, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_assets_lib_kind_trashed ON assets(library_id, kind, trashed_at);
+    CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+    CREATE INDEX IF NOT EXISTS idx_versions_state ON asset_versions(state);
+    CREATE INDEX IF NOT EXISTS idx_versions_full_sha ON asset_versions(full_sha256) WHERE full_sha256 IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_jobs_state_kind_run ON jobs(state, kind, run_after);
+    CREATE INDEX IF NOT EXISTS idx_jobs_library_state ON jobs(library_id, state);
+    CREATE INDEX IF NOT EXISTS idx_embeddings_model_version ON embeddings(model, version_id);
+    CREATE INDEX IF NOT EXISTS idx_collections_lib_parent ON collections(library_id, parent_id);
+    CREATE INDEX IF NOT EXISTS idx_uploads_lib_state_exp ON uploads(library_id, state, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_watch_seen_lib_ver ON watch_seen(library_id, version_id);
+    CREATE INDEX IF NOT EXISTS idx_piece_items_piece_pos ON piece_items(piece_id, position);
+    CREATE INDEX IF NOT EXISTS idx_pieces_lib_col_trashed ON pieces(library_id, collection_id, trashed_at);
+  `);
+}
+
 /** Opens a library database file and runs the migrations it is missing. */
 export function openLibraryDb(file: string): DatabaseSync {
   mkdirSync(path.dirname(file), { recursive: true });
@@ -38,6 +62,7 @@ export function openLibraryDb(file: string): DatabaseSync {
       throw e;
     }
   }
+  ensureLibraryIndexes(db);
   db.exec("PRAGMA foreign_keys = ON");
   return db;
 }

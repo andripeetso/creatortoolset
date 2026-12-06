@@ -84,6 +84,27 @@ describe("sync", () => {
     expect(changes.map((c) => [c.topic, c.origin])).toEqual([["review", "tab-2"]]);
   });
 
+  it("never fans out non-workspace private topics to teammates even when workspaceId is passed (#27)", async () => {
+    const { registerTeamsLookup } = await import("./sync");
+    registerTeamsLookup((u) =>
+      u === "alice" || u === "bob"
+        ? [{ id: "team-sync", members: [{ username: "alice", role: "owner" }, { username: "bob", role: "member", workspaces: ["ws-1"] }] }]
+        : [],
+    );
+    try {
+      const bobEvents = await listen("bob", 2, () => {
+        // Private topic with workspaceId MUST NOT wake bob
+        announce("alice", "my-keys", null, undefined, "ws-1");
+        // Workspace topic MUST wake bob
+        announce("alice", "workshop", "tab-alice", undefined, "ws-1");
+      });
+      const topics = bobEvents.filter((e) => e.event === "change").map((e) => (JSON.parse(e.data) as N).topic);
+      expect(topics).toEqual(["workshop"]);
+    } finally {
+      registerTeamsLookup(() => []);
+    }
+  });
+
   // last: leave() is for good in this module
   it("a reload's old process ends the stream cleanly, with a short retry, so the page reconnects before its pill shows", async () => {
     const app = new Hono<{ Variables: { user: { username: string } } }>();

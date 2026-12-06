@@ -36,7 +36,7 @@ describe("an account on its own Anthropic key sends this request, and nothing el
   it("the route: the key, one retry, the label, and nothing more", () => {
     expect(aiFor(admin, "captions", "Caption Studio")).toEqual({ only: ["anthropic"], retries: 1, apiKey: key, mac: { label: "Caption Studio" } });
     expect(aiFor("admin", "editor", "AI Editor script")).toEqual({ only: ["anthropic"], retries: 1, apiKey: key, mac: { label: "AI Editor script" } });
-    expect(aiFor(admin, "workshop", "Workshop")).toEqual({ only: [], off: "Content Workshop runs on your own AI (it reads the whole project folder): connect yours in Settings → Providers" });
+    expect(aiFor(admin, "workshop", "Workshop")).toEqual({ only: ["anthropic"], retries: 1, apiKey: key, mac: { label: "Workshop" } });
   });
 
   it("an account with no AI and no key gets the same refusal", () => {
@@ -55,7 +55,7 @@ describe("an account on its own Anthropic key sends this request, and nothing el
     expect(init?.method).toBe("POST");
     expect(init?.headers).toEqual(headers);
     expect(init?.body).toBe(
-      '{"model":"claude-opus-5-5","output_config":{"effort":"low"},"max_tokens":16000,"system":"The system text","messages":[{"role":"user","content":"The user text"}]}',
+      '{"model":"claude-opus-5-5","output_config":{"effort":"high"},"max_tokens":32000,"system":"The system text","messages":[{"role":"user","content":"The user text"}]}',
     );
   });
 
@@ -74,7 +74,7 @@ describe("an account on its own Anthropic key sends this request, and nothing el
     expect(init?.method).toBe("POST");
     expect(init?.headers).toEqual(headers);
     expect(init?.body).toBe(
-      '{"model":"claude-opus-5-5","output_config":{"effort":"low"},"max_tokens":32000,"system":"The system text","messages":[{"role":"user","content":"The user text"}],"stream":true}',
+      '{"model":"claude-opus-5-5","output_config":{"effort":"high"},"max_tokens":48000,"system":"The system text","messages":[{"role":"user","content":"The user text"}],"stream":true}',
     );
   });
 });

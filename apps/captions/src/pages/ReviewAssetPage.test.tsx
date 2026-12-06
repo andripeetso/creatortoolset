@@ -281,3 +281,59 @@ describe("submitting a comment snaps focus back to the timeline", () => {
     expect(document.activeElement).toBe(player);
   });
 });
+
+describe("isLocalOnThisMac and stable window keydown listener", () => {
+  it("gates local playback on localDeviceId when present and falls back to Mac path heuristic when absent", async () => {
+    const { isLocalOnThisMac } = await import("./ReviewAssetPage");
+    try {
+      document.documentElement.dataset.macDevice = "mac-a";
+      expect(isLocalOnThisMac({ local: "/Users/alice/clip.mp4", localDeviceId: "mac-a" })).toBe(true);
+      expect(isLocalOnThisMac({ local: "/Users/alice/clip.mp4", localDeviceId: "mac-b" })).toBe(false);
+      // without localDeviceId, falls back to /Users/ or /Volumes/
+      expect(isLocalOnThisMac({ local: "/Volumes/Drive/clip.mp4" })).toBe(true);
+      expect(isLocalOnThisMac({ local: "/data/review/a1/v1/source" })).toBe(false);
+      // when page has no macDevice id, a version tagged with a device id is not assumed local
+      delete document.documentElement.dataset.macDevice;
+      expect(isLocalOnThisMac({ local: "/Users/alice/clip.mp4", localDeviceId: "mac-a" })).toBe(false);
+      expect(isLocalOnThisMac(undefined)).toBe(false);
+    } finally {
+      delete document.documentElement.dataset.macDevice;
+    }
+  });
+
+  it("attaches window keydown listener once and does not re-attach on re-renders", async () => {
+    useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
+    h.view = view;
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    try {
+      await act(async () => {
+        root!.render(
+          <MemoryRouter initialEntries={["/review/a1"]}>
+            <Routes>
+              <Route path="/review/:assetId" element={<ReviewAssetPage />} />
+            </Routes>
+          </MemoryRouter>,
+        );
+      });
+      await act(async () => {});
+      const addsAfterMount = addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length;
+      const removesAfterMount = removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length;
+      const video = host.querySelector("video")!;
+      for (const t of [1, 2, 3]) {
+        await act(async () => {
+          video.currentTime = t;
+          video.dispatchEvent(new Event("seeked"));
+        });
+      }
+      expect(addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(addsAfterMount);
+      expect(removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(removesAfterMount);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
+});

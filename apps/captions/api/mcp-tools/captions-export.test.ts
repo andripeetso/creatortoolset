@@ -161,6 +161,7 @@ describe("a Caption Studio project exported from the chat, with the captions bur
       export: expect.stringMatching(/^[0-9a-f-]{36}$/),
       // the page's file name: {project}_{clip}, and the server's "-captioned"
       file: "Tiny_tumbles_tumbles-captioned.mp4",
+      format: "h264",
       state: "Exporting by itself: captions_get shows when the file is ready.",
       link: `http://localhost/captions?project=${project}`,
     });
@@ -213,7 +214,7 @@ describe("a Caption Studio project exported from the chat, with the captions bur
       return r.text;
     };
     expect(await said({})).toBe("Give the project's id: captions_list lists them.");
-    expect(await said({ project, format: "gif" })).toBe("format is h264 or h265.");
+    expect(await said({ project, format: "gif" })).toBe("format must be one of: mp4, h264, h265, srt, vtt, prores_alpha.");
     expect(await said({ project, clip: "other.mp4" })).toBe("“Tiny tumbles” has no clip “other.mp4”. Its clips: tumbles.mp4.");
     // Finals takes 1080p or more: the route's own words
     expect(await said({ project, finals: true })).toMatch(/360×640, below 1080p/);
@@ -250,5 +251,49 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     await until(async () => expect(await cardOf(stopped.export)).toMatchObject({ status: "stopped", detail: "Stopped" }));
     letGo();
     expect((await viewOf(cookie)).messages).toHaveLength(before);
+  }, LONG);
+
+  it("supports captions_get pagination, captions_edit, captions_attach_script, and srt/vtt subtitle exports", async () => {
+    const cookie = await cookieOf("ana");
+    const project = await tinyTumbles(cookie);
+
+    // captions_get pagination
+    const page1 = JSON.parse((await tool(fullKey, "captions_get", { project, offset: 0, limit: 1 })).text) as {
+      clips: Array<{ lines: string[]; total?: number; next_offset?: number }>;
+    };
+    expect(page1.clips[0]!.lines).toHaveLength(1);
+    expect(page1.clips[0]!.total).toBeGreaterThanOrEqual(2);
+    expect(page1.clips[0]!.next_offset).toBe(1);
+
+    // captions_export srt & vtt directly without spawning ffmpeg
+    const srt = JSON.parse((await tool(fullKey, "captions_export", { project, format: "srt" })).text) as { format: string; file: string; content: string };
+    expect(srt.format).toBe("srt");
+    expect(srt.file).toMatch(/\.srt$/);
+    expect(srt.content).toContain("-->");
+    expect(srt.content).toContain("Tiny");
+
+    const vtt = JSON.parse((await tool(fullKey, "captions_export", { project, format: "vtt" })).text) as { format: string; file: string; content: string };
+    expect(vtt.format).toBe("vtt");
+    expect(vtt.file).toMatch(/\.vtt$/);
+    expect(vtt.content.startsWith("WEBVTT")).toBe(true);
+
+    // captions_edit updates cue text & style
+    const edited = JSON.parse((await tool(fullKey, "captions_edit", {
+      project,
+      edits: [{ cue: 0, text: "Edited opening line" }],
+      style: { lowercase: false },
+    })).text) as { edits_applied: number; style_updated: string[]; cues: number };
+    expect(edited).toMatchObject({ edits_applied: 1, style_updated: ["lowercase"] });
+    const afterEdit = JSON.parse((await tool(fullKey, "captions_get", { project })).text) as { clips: Array<{ lines: string[] }> };
+    expect(afterEdit.clips[0]!.lines[0]).toBe("0:00.10 Edited opening line");
+
+    // captions_attach_script saves script without requiring AI when check: false
+    const attached = JSON.parse((await tool(fullKey, "captions_attach_script", {
+      project,
+      script: "Edited opening line for the show.",
+      check: false,
+    })).text) as { script_saved: boolean; checked: boolean; fixes_applied: number };
+    expect(attached).toMatchObject({ script_saved: true, checked: false, fixes_applied: 0 });
+    expect(((await projectOf(cookie, project)) as { script?: string }).script).toBe("Edited opening line for the show.");
   }, LONG);
 });

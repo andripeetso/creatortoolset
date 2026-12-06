@@ -123,4 +123,23 @@ describe("AI Editor chat", () => {
     expect(promptMsg?.text).toContain("Spoken beat sheet");
     expect(promptMsg?.text).toContain("Tiny Acrobatics turns rugs into playgrounds.");
   });
+
+  it("directorPrompt adapts its checklist and house rules to EditPolicy format", async () => {
+    const { directorPrompt } = await import("./chat");
+    const { defaultPolicyFor } = await import("../../contracts/editor-policy");
+
+    const vlogPrompt = directorPrompt("POV Shopping Vlog", "v1", undefined, undefined, defaultPolicyFor("vlog_pov"));
+    expect(vlogPrompt).toContain("vlog_pov");
+    expect(vlogPrompt).toMatch(/chronological story flow/i);
+    expect(vlogPrompt).not.toContain("open with the face on camera in the first 1.5 s");
+
+    const shortPrompt = directorPrompt("Quick Hook Reel", "v1", undefined, undefined, defaultPolicyFor("short_talking"));
+    expect(shortPrompt).toContain("short_talking");
+    expect(shortPrompt).toContain("first-1.5 s face hook");
+    expect(shortPrompt).toContain("open with the face on camera in the first 1.5 s");
+
+    const demoPrompt = directorPrompt("SaaS Walkthrough", "v1", undefined, undefined, defaultPolicyFor("screen_demo"));
+    expect(demoPrompt).toContain("screen_demo");
+    expect(demoPrompt).toMatch(/UI never cropped/i);
+  });
 });

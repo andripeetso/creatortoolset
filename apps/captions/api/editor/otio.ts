@@ -67,10 +67,16 @@ function clip(tl: Timeline, i: Item, src: TimelineSource, file: string, video: b
       ]),
     );
   }
+  const raw = i as Item & { gain_db?: number; keys?: { gain_db?: [number, number, string][] } };
+  const gainDb = i.gainDb ?? raw.gain_db;
+  const gainKeys = raw.keys?.gain_db?.map(([frame, val]) => ({ f: Math.max(0, Math.round(((frame - i.in) * tl.fps) / (src.fps || tl.fps))), v: val })) ?? [];
   if (!video) {
     // ponytail: two channels, as a stereo camera file; read the channel count from the probe when a mono file imports wrong
     meta.Channels = [0, 1].map((c) => ({ "Source Channel ID": c, "Source Track ID": 0 }));
-    if (i.gainDb) effects.push(effect("Fairlight Clip Volume and Fades", 62, [param("volume", i.gainDb, 0, -100, 30)], "Volume"));
+    if ((typeof gainDb === "number" && Number.isFinite(gainDb) && gainDb !== 0) || gainKeys.length > 0) {
+      const base = gainKeys.length > 0 ? gainKeys[0]!.v : (gainDb ?? 0);
+      effects.push(effect("Fairlight Clip Volume and Fades", 62, [param("volume", base, 0, -100, 30, gainKeys.length > 1 ? gainKeys : [])], "Volume"));
+    }
   }
   // a planned shot's speed (a ramp as its mean: the cuts stay where they are; the ramp itself is in the shot's marker)
   const speed = meanSpeed(i, tl.fps);
@@ -81,14 +87,16 @@ function clip(tl: Timeline, i: Item, src: TimelineSource, file: string, video: b
     if (!linkIds.has(i.link)) linkIds.set(i.link, linkIds.size + 1);
     meta["Link Group ID"] = linkIds.get(i.link);
   }
+  const clipMetadata: Record<string, unknown> = { Resolve_OTIO: meta };
+  if (!video && typeof gainDb === "number" && Number.isFinite(gainDb) && gainDb !== 0) clipMetadata.gain_db = gainDb;
   return {
     OTIO_SCHEMA: "Clip.2",
-    metadata: { Resolve_OTIO: meta },
+    metadata: clipMetadata,
     name: src.name,
     source_range: range(Math.round(((src.tc + i.in) * tl.fps) / src.fps), i.len, tl.fps),
     effects,
     markers: [],
-    enabled: true,
+    enabled: i.enabled !== false,
     media_references: {
       DEFAULT_MEDIA: {
         OTIO_SCHEMA: "ExternalReference.1",
@@ -137,7 +145,7 @@ export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl)
       OTIO_SCHEMA: "Track.1",
       name: tr.name,
       kind: video ? "Video" : "Audio",
-      enabled: true,
+      enabled: !(tr.hidden || tr.mute),
       metadata: { Resolve_OTIO: video ? { Locked: false } : { Locked: false, "Audio Type": "Stereo", SoloOn: false } },
       source_range: null,
       effects: [],

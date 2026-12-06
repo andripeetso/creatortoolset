@@ -58,4 +58,47 @@ describe("where a file plays", () => {
     mac("2");
     expect(await playFrom(SERVER, LOCAL, { said: never, exists: never, serves: never })).toBe(SERVER);
   });
+
+  it("runs local existence check and server access probe in parallel and aborts the server probe early when local is missing", async () => {
+    mac("3");
+    const order: string[] = [];
+    let aborted = false;
+    let resolveSaid!: (v: { states: Record<string, "not_here">; disks: Record<string, never> }) => void;
+    const said = vi.fn(() => {
+      order.push("said");
+      return new Promise<{ states: Record<string, "not_here">; disks: Record<string, never> }>((r) => {
+        resolveSaid = r;
+      });
+    });
+    const servesSlow = vi.fn((_u: string, signal?: AbortSignal) => {
+      order.push("serves");
+      return new Promise<boolean>((resolve) => {
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+          resolve(false);
+        });
+      });
+    });
+    const pending = playFrom(SERVER, LOCAL, { said, exists: never, serves: servesSlow });
+    await Promise.resolve();
+    expect(order).toEqual(["said", "serves"]);
+    resolveSaid({ states: { [LOCAL]: "not_here" }, disks: {} });
+    expect(await pending).toBe(SERVER);
+    expect(aborted).toBe(true);
+  });
+
+  it("rejects redirected/HTML server responses in the default access probe and accepts 206 media", async () => {
+    mac("3");
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, type: "opaqueredirect", headers: new Headers() })));
+    expect(await playFrom(SERVER, LOCAL, { said: says("here"), exists: never })).toBe(SERVER);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>login</html>", { status: 200, headers: { "content-type": "text/html" } })));
+    expect(await playFrom(SERVER, LOCAL, { said: says("here"), exists: never })).toBe(SERVER);
+
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init?: RequestInit) => {
+      expect(init?.redirect).toBe("follow");
+      return new Response("x", { status: 206, headers: { "content-type": "video/mp4" } });
+    }));
+    expect(await playFrom(SERVER, LOCAL, { said: says("here"), exists: never })).toBe(localMediaUrl(LOCAL));
+  });
 });

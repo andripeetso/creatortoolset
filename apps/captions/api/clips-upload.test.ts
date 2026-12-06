@@ -108,4 +108,15 @@ describe("Video Notes under Blur faces", () => {
     const again = await app.request("/api/clips/init", json({ name: "Handstand.webm", mime: "video/webm", size }, "bea"));
     expect(again.status).toBe(200);
   });
+
+  it("preserves original audio/video file extensions and uses media-aware prompt labels", async () => {
+    const { extensionForClip, mediaLabel } = await import("./clips");
+    expect(extensionForClip("podcast.m4a", "audio/mp4")).toBe("m4a");
+    expect(extensionForClip("interview.mp3", "audio/mpeg")).toBe("mp3");
+    expect(extensionForClip("voice", "audio/wav")).toBe("wav");
+    expect(extensionForClip("clip.mov", "video/quicktime")).toBe("mov");
+    expect(extensionForClip("demo", "video/mp4")).toBe("mp4");
+    expect(mediaLabel("audio/mpeg")).toBe("audio recording");
+    expect(mediaLabel("video/mp4")).toBe("recording");
+  });
 });

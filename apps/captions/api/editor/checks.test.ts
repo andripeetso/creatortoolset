@@ -81,4 +81,58 @@ describe("checks on a cut", () => {
     execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", clean]);
     expect(await endsOnBlack(clean, 2)).toBe(false);
   }, 60_000);
+
+  it("probeFrameSize preserves portrait, landscape, and square aspect ratios without squishing", async () => {
+    const { probeFrameSize } = await import("./checks");
+    expect(probeFrameSize(1080, 1920)).toEqual({ w: 27, h: 48 });
+    expect(probeFrameSize(1920, 1080)).toEqual({ w: 48, h: 27 });
+    expect(probeFrameSize(1080, 1080)).toEqual({ w: 36, h: 36 });
+    expect(probeFrameSize()).toEqual({ w: 27, h: 48 });
+  });
+
+  it("blackAtEnd respects allowFadeToBlack and hasPictureToEnd distinguishes real fades from missing-video tails", async () => {
+    const { blackAtEnd, hasPictureToEnd } = await import("./checks");
+    const report = "[blackdetect @ 0x1] black_start:9.2 black_end:10.0 black_duration:0.8\n";
+    expect(blackAtEnd(report, 10)).toBe(true);
+    expect(blackAtEnd(report, 10, { allowFadeToBlack: true })).toBe(false);
+
+    // Pictured V1 clip covers the end -> true
+    const pictured = cut([{ in: 0, len: 60 }]);
+    expect(hasPictureToEnd(pictured)).toBe(true);
+
+    // Audio-only V1 clip at the end with no V2 cover -> false
+    const missingPic = cut([{ in: 0, len: 30 }, { in: 0, len: 30 }]);
+    missingPic.sources.vo = { versionId: "vo", name: "Voiceover", fps: 30, tc: 0, dur: 300, w: 0, h: 0, mediaKind: "audio" };
+    missingPic.tracks.V1.items[1]!.src = "vo";
+    expect(hasPictureToEnd(missingPic)).toBe(false);
+
+    // V2 B-roll covers the audio-only tail -> true
+    missingPic.tracks.V2.items.push({ src: "talk", in: 0, len: 30, rec: 30 });
+    expect(hasPictureToEnd(missingPic)).toBe(true);
+  });
+
+  it("seek-based flashFrames detects a flash on a 16:9 landscape multi-cut video without whole-file RAM decode", async () => {
+    const { flashWindows } = await import("./critique");
+    // Coalesced windows respect maxWindows cap and merge adjacent cuts
+    expect(flashWindows([30, 32, 300], 30)).toEqual([
+      { start: 28, end: 33, cuts: [30, 32] },
+      { start: 298, end: 301, cuts: [300] },
+    ]);
+
+    const wide = path.join(dir, "landscape-cuts.mp4");
+    // 2s red, 1 white flash frame, 2s blue, clean cut to 2s green (16:9 landscape 160x90)
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=red:s=160x90:r=30:d=2",
+      "-f", "lavfi", "-i", "color=white:s=160x90:r=30:d=1",
+      "-f", "lavfi", "-i", "color=blue:s=160x90:r=30:d=2",
+      "-f", "lavfi", "-i", "color=green:s=160x90:r=30:d=2",
+      "-filter_complex", "[1]trim=end_frame=1[w];[0][w][2][3]concat=n=4:v=1[v]",
+      "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", wide,
+    ]);
+    // Cut 1 at frame 61 has white flash at frame 60; cut 2 at frame 121 is clean blue->green
+    const found = await flashFrames(wide, [61, 121], 30, undefined, { width: 160, height: 90 });
+    expect(found.map((f) => f.rec)).toEqual([60]);
+  }, 60_000);
 });
+

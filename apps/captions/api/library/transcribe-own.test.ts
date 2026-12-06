@@ -42,7 +42,7 @@ const { writeVoicePrefs } = await import("../lib/speech");
 const { saveMyKey } = await import("../my-keys");
 const { blobs, libraryDb } = await import("./db");
 const { enqueueJob } = await import("./jobs");
-const { probe } = await import("./media/probe");
+const { audioMixArgs, decodableAudioStreams, probe } = await import("./media/probe");
 const { soundArgs } = await import("./transcribe");
 const { forgetPlaces, tick } = await import("./worker");
 beforeEach(() => forgetPlaces()); // the tests change keys and computers between ticks
@@ -136,7 +136,8 @@ describe("a computer's transcript of a library file", () => {
 
     // the computer: the server's own cut, run there on its copy
     const own = path.join(dir, "computer.wav");
-    ff(["-i", job!.options!.path!, ...soundArgs(true), own]);
+    const mix = audioMixArgs(await decodableAudioStreams(job!.options!.path!));
+    ff(["-i", job!.options!.path!, ...mix, ...soundArgs(true), own]);
     const sent = await app.request(`/api/devices/relay/transcribe/${job!.id}`, json({ words: heardIn(readFileSync(own)), language: "en" }, pc.token));
     expect(sent.status).toBe(200);
     expect(await running).toBe(true);

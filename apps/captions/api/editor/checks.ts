@@ -14,9 +14,25 @@ export interface Found {
   why: string;
 }
 
-/** The tiny picture flash frames are looked for in (27×48 RGB, the retired engine's). */
+/** Default tiny picture size (27×48 RGB, portrait 9:16) used when video dimensions are unknown. */
 export const TW = 27;
 export const TH = 48;
+
+/**
+ * Computes tiny RGB probe frame dimensions preserving the video's actual aspect ratio
+ * (~1296 pixels total, bounded to [16..64] per axis) instead of hardcoding portrait 27×48.
+ */
+export function probeFrameSize(width?: number, height?: number): { w: number; h: number } {
+  if (!width || !height || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { w: TW, h: TH };
+  }
+  const targetArea = TW * TH;
+  const ratio = width / height;
+  const w = Math.max(16, Math.min(64, Math.round(Math.sqrt(targetArea * ratio))));
+  const h = Math.max(16, Math.min(64, Math.round(Math.sqrt(targetArea / ratio))));
+  return { w, h };
+}
+
 /** A cut that changes the picture less than this (mean, 0..1) changes nothing: a card resolving into the shot after it. */
 const CUT_MIN = 0.06;
 /** A frame next to a cut that differs from its own side by more than this share of the cut is a flash. */
@@ -25,10 +41,36 @@ const FLASH_SHARE = 0.6;
 export const TAIL_S = 1.2;
 
 /** Whether a black finder's report on the last TAIL_S of a video `duration` long says it ends on black. */
-export const blackAtEnd = (report: string, duration: number): boolean => {
+export const blackAtEnd = (report: string, duration: number, options?: { allowFadeToBlack?: boolean }): boolean => {
+  if (options?.allowFadeToBlack) return false;
   const tail = Math.min(TAIL_S, duration);
   return [...report.matchAll(/black_end:([\d.]+)/g)].some((m) => Number(m[1]) >= tail - 0.08);
 };
+
+/**
+ * True when at least one enabled pictured video clip covers the end of the timeline
+ * (distinguishes intentional fade-to-black endings from unintentional missing-picture / audio-only tails).
+ */
+export function hasPictureToEnd(tl: Timeline): boolean {
+  const allTracks = Object.values(tl.tracks);
+  const end = Math.max(0, ...allTracks.flatMap((tr) => (tr?.items ?? []).map((i) => i.rec + i.len)));
+  if (end <= 0) return false;
+  const picEnd = Math.max(
+    0,
+    ...trackIdsOf(tl.tracks, "V").flatMap((t) => {
+      const tr = tl.tracks[t];
+      if (!tr || (t !== "V1" && tr.hidden)) return [];
+      return tr.items
+        .filter((i) => {
+          if (i.enabled === false) return false;
+          const src = tl.sources[i.src];
+          return !src || (src.mediaKind !== "audio" && src.w > 0 && src.h > 0);
+        })
+        .map((i) => i.rec + i.len);
+    }),
+  );
+  return picEnd >= end - 1;
+}
 /** A word a cut runs through: more than this much of it (seconds) on the side the cut takes away. */
 const CLIP_S = 0.06;
 const FILLERS = new Set(["uh", "um", "uhm", "mm", "mhm", "hmm", "ah", "er", "erm"]);

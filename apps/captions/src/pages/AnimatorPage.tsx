@@ -3,18 +3,25 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   AlertCircle,
   ArrowLeft,
+  Box,
   Check,
   Code2,
   Download,
+  ExternalLink,
+  Eye,
   Film,
+  Layers,
   Loader2,
   Pencil,
   Play,
   Plus,
+  Radio,
   RefreshCw,
+  Shapes,
   Square,
   ThumbsUp,
   Trash2,
+  Type,
 } from "lucide-react";
 import {
   ANIMATION_PRESETS,
@@ -25,9 +32,11 @@ import {
   ANIMATOR_NOTE_MAX,
   ANIMATOR_TEXT_MAX,
   type AnimationItem,
+  type AnimationLayerSummary,
   type AnimationListView,
   type AnimationMode,
   type AnimationSummary,
+  type EffectCraftStatus,
   type MacDrawState,
 } from "@contracts/animator";
 import type { AnimationStyle, AnimationStylesView } from "@contracts/editor-styles";
@@ -42,13 +51,20 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   ANIMATOR_STYLES_BASE,
   animationClipUrl,
+  animationPreviewUrl,
+  animationProjectUrl,
   animationStillUrl,
+  buildAnimation,
   createAnimation,
   deleteAnimation,
   drawAnimation,
   getAnimation,
   likeAnimation,
   listAnimations,
+  openAnimationInEffectCraft,
+  patchAnimation,
+  previewAnimation,
+  renderAnimation,
   STARTER_SCRIPT,
   stopAnimation,
   updateAnimation,
@@ -66,18 +82,19 @@ import { AnimationSheet, AnimationStyles, STYLE_WORDS, type OpenAnimation } from
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const CHECKER_STYLE = {
+const DARK_CHECKER_STYLE = {
+  backgroundColor: "#14161e",
   backgroundImage:
-    "linear-gradient(45deg, rgba(161,161,170,0.18) 25%, transparent 25%), linear-gradient(-45deg, rgba(161,161,170,0.18) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(161,161,170,0.18) 75%), linear-gradient(-45deg, transparent 75%, rgba(161,161,170,0.18) 75%)",
-  backgroundSize: "20px 20px",
-  backgroundPosition: "0 0, 0 10px, 10px -10px, -10px 0",
+    "linear-gradient(45deg, rgba(255,255,255,0.055) 25%, transparent 25%), linear-gradient(-45deg, rgba(255,255,255,0.055) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.055) 75%), linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.055) 75%)",
+  backgroundSize: "24px 24px",
+  backgroundPosition: "0 0, 0 12px, 12px -12px, -12px 0",
 } as const;
 
 const STATUS_LABEL: Record<AnimationSummary["status"], string> = {
   draft: "Draft",
   writing: "Writing script…",
   queued: "Waiting for Mac…",
-  drawing: "Drawing on Mac…",
+  drawing: "Rendering…",
   done: "Ready",
   failed: "Failed",
 };
@@ -91,6 +108,14 @@ function macNotice(mac: MacDrawState, macAlpha: MacDrawState, mode: AnimationMod
     return "Open Creator Toolset on your Mac to draw animations.";
   }
   return mac === "ok" ? null : "Open Creator Toolset on your Mac to draw animations.";
+}
+
+function LayerTypeIcon({ type }: { type: string }) {
+  const t = type.toLowerCase();
+  if (t.includes("text")) return <Type className="h-3.5 w-3.5 text-sky-400" />;
+  if (t.includes("shape")) return <Shapes className="h-3.5 w-3.5 text-violet-400" />;
+  if (t.includes("solid") || t.includes("null")) return <Box className="h-3.5 w-3.5 text-amber-400" />;
+  return <Layers className="h-3.5 w-3.5 text-zinc-400" />;
 }
 
 export default function AnimatorPage() {
@@ -112,6 +137,7 @@ function AnimatorList() {
   const [data, setData] = useState<AnimationListView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [openingId, setOpeningId] = useState<string | null>(null);
 
   const workspace = useWorkspace((s) => s.currentProjectId);
   const load = useCallback(() => {
@@ -135,19 +161,41 @@ function AnimatorList() {
   useEffect(() => onTopic("animator", () => void load()), [load]);
 
   const styleMap = useMemo(() => new Map((styles.data?.styles ?? []).map((s) => [s.id, s.name])), [styles.data]);
+  const ec = data?.effectcraft;
 
   const startNew = async () => {
     if (!editable || creating) return;
     setCreating(true);
     setError(null);
     try {
-      const firstStyle = styles.data?.styles[0]?.id;
-      const res = await createAnimation({ ...(firstStyle ? { styleId: firstStyle } : {}) });
+      const res = await createAnimation({
+        engine: "effectcraft",
+        mode: "overlay",
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        seconds: 3,
+        build: true,
+      });
       navigate(`/animator/${res.item.id}`);
     } catch (e) {
       setError(`Could not create animation: ${message(e)}`);
     } finally {
       setCreating(false);
+    }
+  };
+
+  const quickOpenEffectCraft = async (item: AnimationSummary) => {
+    if (openingId) return;
+    setOpeningId(item.id);
+    setError(null);
+    try {
+      await openAnimationInEffectCraft(item.id);
+      await load();
+    } catch (e) {
+      setError(`Could not open EffectCraft: ${message(e)}`);
+    } finally {
+      setOpeningId(null);
     }
   };
 
@@ -177,6 +225,12 @@ function AnimatorList() {
   return (
     <div className="flex min-h-screen flex-col">
       <AppBar tool="Animator">
+        {ec?.cli && (
+          <Badge variant="secondary" className="hidden gap-1.5 text-[11px] sm:inline-flex">
+            <Layers className="h-3 w-3 text-violet-400" />
+            EffectCraft{ec.version ? ` v${ec.version}` : ""}
+          </Badge>
+        )}
         {tab === "styles" ? (
           editable && !!styles.data?.styles.length && (
             <Button size="sm" onClick={() => setOpenStyle("new")}>
@@ -195,7 +249,11 @@ function AnimatorList() {
       </AppBar>
 
       <div className="mx-auto w-full max-w-6xl flex-1 px-4 pb-10 sm:px-6">
-        <ToolIntro icon={Film} title="Animator" line="Animated cards and transparent motion overlays, drawn to clip" />
+        <ToolIntro
+          icon={Layers}
+          title="Animator"
+          line="Layered EffectCraft motion graphics & transparent overlays — co-editable by hand and AI"
+        />
         <Tabs value={tab} onValueChange={(t) => setParams(t === "styles" ? { tab: t } : {})} className="mb-4">
           <TabsList>
             <TabsTrigger value="animations">Animations</TabsTrigger>
@@ -235,11 +293,11 @@ function AnimatorList() {
           </div>
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-zinc-500/25 px-6 py-16 text-center">
-            <Film className="h-8 w-8 text-muted-foreground" />
+            <Layers className="h-8 w-8 text-muted-foreground" />
             <div className="space-y-1">
               <p className="text-sm font-medium">No animations yet</p>
-              <p className="max-w-sm text-xs text-muted-foreground">
-                Make a standalone title card or transparent overlay from a description, an animation style, or your own script.
+              <p className="max-w-md text-xs text-muted-foreground">
+                Create a layered EffectCraft project you can edit directly by hand in EffectCraft (with live ⌘S sync) or ask the assistant to build and refine.
               </p>
             </div>
             {editable && (
@@ -254,6 +312,7 @@ function AnimatorList() {
             {items.map((item) => {
               const busy = isBusy(item.status);
               const styleName = item.styleId ? styleMap.get(item.styleId) : undefined;
+              const isEc = item.engine === "effectcraft";
               return (
                 <li
                   key={item.id}
@@ -262,11 +321,17 @@ function AnimatorList() {
                   <Link to={`/animator/${item.id}`} className="flex flex-1 flex-col">
                     <div
                       className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-zinc-950"
-                      style={(item.clipMode ?? item.mode) === "overlay" ? CHECKER_STYLE : undefined}
+                      style={(item.clipMode ?? item.mode) === "overlay" ? DARK_CHECKER_STYLE : undefined}
                     >
                       {item.hasStill ? (
                         <img
                           src={animationStillUrl(item.id, "middle", item.rev)}
+                          alt={item.name}
+                          className="h-full w-full object-contain"
+                        />
+                      ) : item.hasPreview ? (
+                        <img
+                          src={animationPreviewUrl(item.id, item.rev)}
                           alt={item.name}
                           className="h-full w-full object-contain"
                         />
@@ -275,7 +340,7 @@ function AnimatorList() {
                           {busy ? (
                             <Loader2 className="h-6 w-6 animate-spin text-violet-400" />
                           ) : (
-                            <Film className="h-6 w-6 text-zinc-500" />
+                            <Layers className="h-6 w-6 text-zinc-500" />
                           )}
                           {item.text && (
                             <span className="line-clamp-2 text-xs font-medium text-zinc-300">{item.text}</span>
@@ -283,10 +348,21 @@ function AnimatorList() {
                         </div>
                       )}
                       <div className="absolute left-2 top-2 flex flex-wrap gap-1">
-                        <Badge variant="secondary" className="bg-black/70 text-[10px] text-white backdrop-blur-sm">
+                        {isEc && item.layerCount !== undefined && (
+                          <Badge variant="secondary" className="bg-violet-950/85 text-[10px] text-violet-200 backdrop-blur-sm">
+                            {item.layerCount} {item.layerCount === 1 ? "layer" : "layers"}
+                          </Badge>
+                        )}
+                        <Badge variant="secondary" className="bg-black/75 text-[10px] text-white backdrop-blur-sm">
                           {item.mode === "overlay" ? "Transparent WebM" : "Solid MP4"}
                         </Badge>
-                        {item.status !== "done" && (
+                        {item.watching && (
+                          <Badge variant="secondary" className="gap-1 bg-emerald-950/90 text-[10px] text-emerald-300 backdrop-blur-sm">
+                            <Radio className="h-2.5 w-2.5 animate-pulse" />
+                            Live Link
+                          </Badge>
+                        )}
+                        {item.status !== "done" && item.status !== "draft" && (
                           <Badge
                             variant={item.status === "failed" ? "destructive" : "secondary"}
                             className="text-[10px]"
@@ -297,7 +373,7 @@ function AnimatorList() {
                       </div>
                     </div>
                     <div className="flex flex-1 flex-col gap-1 p-3">
-                      <span className="truncate pr-14 text-sm font-medium">{item.name}</span>
+                      <span className="truncate pr-20 text-sm font-medium">{item.name}</span>
                       <span className="text-xs text-muted-foreground">
                         {item.width}×{item.height} · {item.seconds}s · {item.fps} fps
                         {styleName ? ` · ${styleName}` : ""}
@@ -309,6 +385,18 @@ function AnimatorList() {
                   </Link>
                   {editable && (
                     <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1 opacity-90 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100">
+                      {isEc && ec?.app && (
+                        <button
+                          type="button"
+                          title="Open in EffectCraft"
+                          aria-label={`Open ${item.name} in EffectCraft`}
+                          disabled={openingId === item.id}
+                          onClick={() => void quickOpenEffectCraft(item)}
+                          className="rounded-md p-1.5 text-violet-400 hover:bg-violet-500/15 hover:text-violet-300"
+                        >
+                          {openingId === item.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
                       <button
                         type="button"
                         aria-label={`Rename ${item.name}`}
@@ -338,7 +426,7 @@ function AnimatorList() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Studio view (/animator/:id)                                                */
+/* Studio view (/animator/:id) — EffectCraft Layered Studio + Legacy Kit view */
 /* -------------------------------------------------------------------------- */
 
 function AnimatorStudio({ id }: { id: string }) {
@@ -350,10 +438,12 @@ function AnimatorStudio({ id }: { id: string }) {
   const [item, setItem] = useState<AnimationItem | null>(null);
   const [mac, setMac] = useState<MacDrawState>("ok");
   const [macAlpha, setMacAlpha] = useState<MacDrawState>("ok");
+  const [ec, setEc] = useState<EffectCraftStatus>({ cli: false, app: false });
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  // Local editable form state
+  // Local editable state
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [note, setNote] = useState("");
@@ -362,13 +452,18 @@ function AnimatorStudio({ id }: { id: string }) {
   const [height, setHeight] = useState(1920);
   const [fps, setFps] = useState(30);
   const [seconds, setSeconds] = useState(3);
-  const [mode, setMode] = useState<AnimationMode>("cutaway");
+  const [mode, setMode] = useState<AnimationMode>("overlay");
   const [script, setScript] = useState("");
   const [customScript, setCustomScript] = useState(false);
   const [showScript, setShowScript] = useState(false);
 
-  const [previewFrame, setPreviewFrame] = useState<"video" | "first" | "middle" | "last">("video");
+  // Quick inline text-layer edit state (EffectCraft)
+  const [editingLayer, setEditingLayer] = useState<string | null>(null);
+  const [layerTextDraft, setLayerTextDraft] = useState("");
+
+  const [previewFrame, setPreviewFrame] = useState<"video" | "sheet" | "first" | "middle" | "last">("video");
   const [saving, setSaving] = useState(false);
+  const [ecWorking, setEcWorking] = useState<"open" | "build" | "preview" | "render" | "patch" | null>(null);
   const [liking, setLiking] = useState(false);
   const [justLiked, setJustLiked] = useState(false);
   const dirtyRef = useRef(false);
@@ -391,12 +486,14 @@ function AnimatorStudio({ id }: { id: string }) {
       setMode(next.mode);
       setScript(next.script);
       setCustomScript(next.customScript);
-      if (!initializedRef.current && next.customScript) setShowScript(true);
+      if (!initializedRef.current && next.engine === "kit" && next.customScript) setShowScript(true);
+      if (!initializedRef.current && next.engine === "effectcraft") {
+        setPreviewFrame(next.hasClip ? "video" : next.hasPreview ? "sheet" : next.hasStill ? "middle" : "video");
+      }
       initializedRef.current = true;
       dirtyRef.current = false;
       scriptDirtyRef.current = false;
     } else if (next.script && !customScriptRef.current && !scriptDirtyRef.current) {
-      // Always pull newly AI-generated script into the viewer when user hasn't switched to custom editing
       setScript(next.script);
     }
   }, []);
@@ -407,6 +504,7 @@ function AnimatorStudio({ id }: { id: string }) {
         (res) => {
           setMac(res.mac);
           setMacAlpha(res.macAlpha);
+          if (res.effectcraft) setEc(res.effectcraft);
           setLoadError(null);
           hydrate(res.item, forceForm);
         },
@@ -421,20 +519,23 @@ function AnimatorStudio({ id }: { id: string }) {
 
   useEffect(() => onTopic("animator", () => void load(false)), [load]);
 
-  // Reset frame view back to video whenever a fresh clip revision finishes
   useEffect(() => {
-    if (item?.hasClip) setPreviewFrame("video");
-  }, [item?.rev, item?.hasClip]);
+    if (!item) return;
+    if (item.hasClip) setPreviewFrame("video");
+    else if (item.hasPreview) setPreviewFrame("sheet");
+    else if (item.hasStill) setPreviewFrame("middle");
+  }, [item?.rev, item?.hasClip, item?.hasPreview, item?.hasStill]);
 
   const markDirty = () => {
     dirtyRef.current = true;
   };
 
-  const persistForm = async (overrides?: { customScript?: boolean; script?: string; styleId?: string | null }) => {
+  const persistForm = async (overrides?: { customScript?: boolean; script?: string; styleId?: string | null; mode?: AnimationMode }) => {
     const cleanName = name.trim() || "Untitled animation";
     const nextCustom = overrides?.customScript ?? customScript;
     const sendScript = overrides?.script !== undefined || scriptDirtyRef.current;
     const nextStyle = overrides?.styleId !== undefined ? overrides.styleId : styleId || null;
+    const nextMode = overrides?.mode ?? mode;
     const res = await updateAnimation(id, {
       name: cleanName,
       text,
@@ -444,7 +545,7 @@ function AnimatorStudio({ id }: { id: string }) {
       height,
       fps,
       seconds,
-      mode,
+      mode: nextMode,
       customScript: nextCustom,
       ...(sendScript ? { script: overrides?.script ?? script } : {}),
     });
@@ -452,6 +553,7 @@ function AnimatorStudio({ id }: { id: string }) {
     scriptDirtyRef.current = false;
     setMac(res.mac);
     setMacAlpha(res.macAlpha);
+    if (res.effectcraft) setEc(res.effectcraft);
     hydrate(res.item, true);
     return res.item;
   };
@@ -468,6 +570,106 @@ function AnimatorStudio({ id }: { id: string }) {
       setSaving(false);
     }
   };
+
+  /* ---- EffectCraft actions ---- */
+
+  const handleOpenEffectCraft = async () => {
+    if (!editable || ecWorking) return;
+    setEcWorking("open");
+    setActionError(null);
+    setStatusNotice(null);
+    try {
+      if (dirtyRef.current) await persistForm();
+      const res = await openAnimationInEffectCraft(id);
+      if (res.effectcraft) setEc(res.effectcraft);
+      hydrate(res.item, false);
+      setStatusNotice(res.message);
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setEcWorking(null);
+    }
+  };
+
+  const handleEcBuild = async (jsxOverride?: string) => {
+    if (!editable || ecWorking) return;
+    setEcWorking("build");
+    setActionError(null);
+    setStatusNotice(null);
+    try {
+      if (dirtyRef.current) await persistForm();
+      const res = await buildAnimation(id, {
+        ...(jsxOverride !== undefined ? { script: jsxOverride } : script.trim() ? { script } : {}),
+        preview: true,
+      });
+      if (res.effectcraft) setEc(res.effectcraft);
+      hydrate(res.item, true);
+      setStatusNotice(`Built ${res.item.layers?.length ?? 0} layers in ${res.durationMs ?? 0}ms.`);
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setEcWorking(null);
+    }
+  };
+
+  const handleEcPreview = async () => {
+    if (ecWorking) return;
+    setEcWorking("preview");
+    setActionError(null);
+    try {
+      const res = await previewAnimation(id, { transparent: mode === "overlay" });
+      if (res.effectcraft) setEc(res.effectcraft);
+      hydrate(res.item, false);
+      if (!res.item.hasClip && res.item.hasPreview) setPreviewFrame("sheet");
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setEcWorking(null);
+    }
+  };
+
+  const handleEcRender = async () => {
+    if (!editable || ecWorking) return;
+    setEcWorking("render");
+    setActionError(null);
+    setStatusNotice(null);
+    try {
+      if (dirtyRef.current) await persistForm();
+      const res = await renderAnimation(id, { mode });
+      if (res.effectcraft) setEc(res.effectcraft);
+      hydrate(res.item, false);
+      setPreviewFrame("video");
+      const kb = res.bytes ? Math.round(res.bytes / 1024) : 0;
+      const secs = res.durationMs ? (res.durationMs / 1000).toFixed(1) : "?";
+      setStatusNotice(`Rendered ${mode === "overlay" ? "transparent WebM" : "H.264 MP4"} (${kb} KB) in ${secs}s.`);
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setEcWorking(null);
+    }
+  };
+
+  const handleQuickPatchText = async (layer: AnimationLayerSummary) => {
+    if (!editable || ecWorking || !layerTextDraft.trim()) return;
+    setEcWorking("patch");
+    setActionError(null);
+    try {
+      const res = await patchAnimation(id, {
+        edits: [{ layer: `#${layer.index}`, prop: "text/sourceText", value: layerTextDraft }],
+        preview: true,
+      });
+      hydrate(res.item, false);
+      setEditingLayer(null);
+      setLayerTextDraft("");
+      setStatusNotice(`Updated layer "${layer.name}".`);
+    } catch (e) {
+      setActionError(message(e));
+    } finally {
+      setEcWorking(null);
+    }
+  };
+
+  /* ---- Legacy kit actions ---- */
 
   const handleDraw = async (drawMode: "ai" | "script", fix = false) => {
     if (!editable || saving) return;
@@ -540,12 +742,6 @@ function AnimatorStudio({ id }: { id: string }) {
     }
   };
 
-  const busy = item ? isBusy(item.status) : false;
-  const macWarning = macNotice(mac, macAlpha, mode);
-  const activePreset = ANIMATION_PRESETS.find((p) => p.width === width && p.height === height)?.id ?? "custom";
-  const clipMode = item?.clipMode ?? item?.mode ?? mode;
-  const ext = clipMode === "overlay" ? "webm" : "mp4";
-
   if (loadError) {
     return (
       <div className="flex min-h-screen flex-col">
@@ -575,6 +771,460 @@ function AnimatorStudio({ id }: { id: string }) {
       </div>
     );
   }
+
+  const isEc = item.engine === "effectcraft";
+  const busy = isBusy(item.status) || ecWorking !== null;
+  const clipMode = item.clipMode ?? item.mode;
+  const ext = clipMode === "overlay" ? "webm" : "mp4";
+
+  /* ========================================================================== */
+  /* EffectCraft Layered Studio                                                 */
+  /* ========================================================================== */
+  if (isEc) {
+    const layers = item.layers ?? [];
+    return (
+      <div className="flex min-h-screen flex-col">
+        <AppBar tool="Animator">
+          <Button size="sm" variant="ghost" onClick={() => navigate("/animator")}>
+            <ArrowLeft className="h-4 w-4" />
+            All animations
+          </Button>
+          {item.watching && (
+            <Badge variant="secondary" className="hidden gap-1.5 border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 sm:inline-flex">
+              <Radio className="h-3 w-3 animate-pulse" />
+              Live Link
+            </Badge>
+          )}
+          {item.hasClip && (
+            <Button size="sm" variant="outline" asChild>
+              <a href={animationClipUrl(item.id, item.rev, true)} download>
+                <Download className="h-4 w-4" />
+                .{ext}
+              </a>
+            </Button>
+          )}
+          {item.hasProject && (
+            <Button size="sm" variant="outline" asChild>
+              <a href={animationProjectUrl(item.id)} download>
+                <Download className="h-4 w-4" />
+                .ecproj
+              </a>
+            </Button>
+          )}
+          {editable && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || !ec.cli || !item.hasProject}
+                onClick={() => void handleEcRender()}
+              >
+                {ecWorking === "render" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                {mode === "overlay" ? "Render WebM" : "Render MP4"}
+              </Button>
+              <Button
+                size="sm"
+                disabled={ecWorking === "open" || !ec.app}
+                onClick={() => void handleOpenEffectCraft()}
+              >
+                {ecWorking === "open" ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
+                Open in EffectCraft
+              </Button>
+            </>
+          )}
+        </AppBar>
+
+        <div className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_380px]">
+          {/* Left: Dark studio preview stage + frame strip */}
+          <section className="flex flex-col gap-4">
+            {!ec.cli && (
+              <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
+                <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>EffectCraft CLI was not found on this machine. Install EffectCraft.app or set EFFECTCRAFT_CLI.</span>
+              </div>
+            )}
+
+            {item.watching && (
+              <div className="flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
+                <Radio className="h-3.5 w-3.5 shrink-0 animate-pulse text-emerald-400" />
+                <span>
+                  Dynamic Link active — edit layers, keyframes, and effects in EffectCraft and press <strong>⌘S</strong> to auto-sync here.
+                </span>
+              </div>
+            )}
+
+            {statusNotice && !actionError && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-violet-500/25 bg-violet-500/10 px-3.5 py-2 text-xs text-violet-200">
+                <span>{statusNotice}</span>
+                <button type="button" onClick={() => setStatusNotice(null)} className="text-violet-300 hover:underline">
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {(actionError || (item.status === "failed" && item.error)) && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-sm text-red-300">
+                <span className="min-w-0 flex-1">{actionError ?? item.error}</span>
+                {actionError && (
+                  <Button size="sm" variant="ghost" onClick={() => setActionError(null)}>
+                    Dismiss
+                  </Button>
+                )}
+              </div>
+            )}
+
+            <div className="relative flex min-h-[380px] flex-1 items-center justify-center overflow-hidden rounded-2xl border border-zinc-500/20 bg-zinc-950/80 p-4">
+              {previewFrame === "sheet" && item.hasPreview ? (
+                <div className="relative flex max-h-[min(64vh,600px)] w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-[#14161e] p-2 shadow-2xl">
+                  <img
+                    src={animationPreviewUrl(item.id, item.rev)}
+                    alt={`${item.name} preview frames`}
+                    className="max-h-[min(60vh,560px)] w-full object-contain"
+                  />
+                </div>
+              ) : (
+                <div
+                  className="relative flex max-h-[min(64vh,600px)] max-w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 shadow-2xl"
+                  style={{
+                    aspectRatio: `${width} / ${height}`,
+                    height: height >= width ? "min(60vh, 560px)" : undefined,
+                    width: width > height ? "100%" : undefined,
+                    ...((previewFrame === "video" && item.hasClip ? clipMode : mode) === "overlay"
+                      ? DARK_CHECKER_STYLE
+                      : { backgroundColor: "#000" }),
+                  }}
+                >
+                  {previewFrame === "video" && item.hasClip ? (
+                    <video
+                      key={`${item.id}:${item.rev}:${clipMode}`}
+                      src={animationClipUrl(item.id, item.rev)}
+                      controls
+                      autoPlay
+                      loop
+                      muted
+                      playsInline
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (previewFrame === "first" || previewFrame === "middle" || previewFrame === "last") && item.hasStill ? (
+                    <img
+                      src={animationStillUrl(item.id, previewFrame, item.rev)}
+                      alt={`${item.name} — ${previewFrame} frame`}
+                      className="h-full w-full object-contain"
+                    />
+                  ) : item.hasStill ? (
+                    <img
+                      src={animationStillUrl(item.id, "middle", item.rev)}
+                      alt={`${item.name} preview`}
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
+                      <Layers className="h-8 w-8 text-violet-400/80" />
+                      <p className="text-sm font-medium text-white">No EffectCraft layers built yet</p>
+                      <p className="max-w-xs text-xs text-zinc-400">
+                        Build a starter layered comp, open EffectCraft directly, or ask the assistant to design this animation.
+                      </p>
+                      {editable && ec.cli && (
+                        <Button size="sm" onClick={() => void handleEcBuild()}>
+                          Build starter layers
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {busy && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/65 backdrop-blur-[2px]">
+                      <Loader2 className="h-7 w-7 animate-spin text-violet-400" />
+                      <span className="text-sm font-medium text-white">
+                        {ecWorking === "render"
+                          ? "Rendering on GPU…"
+                          : ecWorking === "build"
+                            ? "Building .ecproj…"
+                            : ecWorking === "patch"
+                              ? "Updating layer…"
+                              : STATUS_LABEL[item.status]}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Frame & clip switcher */}
+            <div className="flex flex-wrap items-center gap-2">
+              {item.hasClip && (
+                <button
+                  type="button"
+                  onClick={() => setPreviewFrame("video")}
+                  className={cn(
+                    "flex h-14 w-20 flex-col items-center justify-center gap-1 rounded-lg border text-xs font-medium transition-colors",
+                    previewFrame === "video"
+                      ? "border-violet-500 bg-violet-500/15 text-foreground"
+                      : "border-zinc-500/20 bg-card text-muted-foreground hover:border-zinc-500/40",
+                  )}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Video
+                </button>
+              )}
+              {item.hasPreview && (
+                <button
+                  type="button"
+                  onClick={() => setPreviewFrame("sheet")}
+                  className={cn(
+                    "flex h-14 w-24 flex-col items-center justify-center gap-1 rounded-lg border text-xs font-medium transition-colors",
+                    previewFrame === "sheet"
+                      ? "border-violet-500 bg-violet-500/15 text-foreground"
+                      : "border-zinc-500/20 bg-card text-muted-foreground hover:border-zinc-500/40",
+                  )}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Filmstrip
+                </button>
+              )}
+              {item.hasStill &&
+                (["first", "middle", "last"] as const).map((which) => (
+                  <button
+                    key={which}
+                    type="button"
+                    onClick={() => setPreviewFrame(which)}
+                    className={cn(
+                      "relative h-14 w-20 overflow-hidden rounded-lg border transition-colors",
+                      previewFrame === which ? "border-violet-500 ring-1 ring-violet-500" : "border-zinc-500/20 hover:border-zinc-500/50",
+                    )}
+                    style={mode === "overlay" ? DARK_CHECKER_STYLE : { backgroundColor: "#000" }}
+                  >
+                    <img
+                      src={animationStillUrl(item.id, which, item.rev)}
+                      alt={`${which} frame`}
+                      className="h-full w-full object-contain"
+                    />
+                    <span className="absolute bottom-0.5 right-1 rounded bg-black/75 px-1 text-[10px] capitalize text-white">
+                      {which}
+                    </span>
+                  </button>
+                ))}
+              {item.hasProject && ec.cli && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="ml-auto"
+                  disabled={busy}
+                  onClick={() => void handleEcPreview()}
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", ecWorking === "preview" && "animate-spin")} />
+                  Refresh preview
+                </Button>
+              )}
+            </div>
+          </section>
+
+          {/* Right: Real Layered Inspector + Export Settings + ExtendScript */}
+          <aside className="flex flex-col gap-4 rounded-2xl border border-zinc-500/20 bg-card p-4">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="anim-name">Name</Label>
+              <Input
+                id="anim-name"
+                disabled={!editable}
+                value={name}
+                maxLength={ANIMATOR_NAME_MAX}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  markDirty();
+                }}
+                onBlur={() => dirtyRef.current && editable && void handleSave()}
+              />
+              <span className="text-[11px] text-muted-foreground">
+                {item.compName ?? "Comp 1"} · {item.width}×{item.height} · {item.seconds}s · {item.fps} fps
+              </span>
+            </div>
+
+            {/* Layers tree */}
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <Label className="flex items-center gap-1.5">
+                  <Layers className="h-3.5 w-3.5 text-violet-400" />
+                  Layers ({layers.length})
+                </Label>
+                {editable && ec.app && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenEffectCraft()}
+                    className="text-xs text-violet-400 hover:underline"
+                  >
+                    Edit visually →
+                  </button>
+                )}
+              </div>
+
+              {layers.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-500/20 px-3 py-4 text-center text-xs text-muted-foreground">
+                  No layers yet. Click <strong>Open in EffectCraft</strong> or ask AI to build this animation.
+                </div>
+              ) : (
+                <ul className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                  {layers.map((layer) => {
+                    const isText = layer.type.toLowerCase().includes("text");
+                    const isEditing = editingLayer === `#${layer.index}`;
+                    return (
+                      <li
+                        key={`${layer.id}-${layer.index}`}
+                        className="flex flex-col gap-1.5 rounded-lg border border-zinc-500/15 bg-background/60 px-2.5 py-2"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="w-5 shrink-0 font-mono text-[10px] text-muted-foreground">#{layer.index}</span>
+                          <LayerTypeIcon type={layer.type} />
+                          <span className="min-w-0 flex-1 truncate text-xs font-medium">{layer.name}</span>
+                          {layer.threeD && (
+                            <Badge variant="secondary" className="h-4 px-1 text-[9px]">
+                              3D
+                            </Badge>
+                          )}
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                            {layer.in.toFixed(1)}–{layer.out.toFixed(1)}s
+                          </span>
+                          {editable && isText && ec.cli && (
+                            <button
+                              type="button"
+                              title="Quick-edit text"
+                              onClick={() => {
+                                setEditingLayer(isEditing ? null : `#${layer.index}`);
+                                setLayerTextDraft("");
+                              }}
+                              className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                        {isEditing && (
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <Input
+                              value={layerTextDraft}
+                              onChange={(e) => setLayerTextDraft(e.target.value)}
+                              placeholder={`New text for ${layer.name}…`}
+                              className="h-7 text-xs"
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleQuickPatchText(layer);
+                              }}
+                            />
+                            <Button
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              disabled={busy || !layerTextDraft.trim()}
+                              onClick={() => void handleQuickPatchText(layer)}
+                            >
+                              Apply
+                            </Button>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
+            {/* Output format */}
+            <div className="flex flex-col gap-1.5 border-t border-zinc-500/15 pt-3">
+              <Label>Export format</Label>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    ["overlay", "Transparent (WebM)"],
+                    ["cutaway", "Solid (MP4)"],
+                  ] as const
+                ).map(([m, label]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    disabled={!editable}
+                    onClick={() => {
+                      setMode(m);
+                      void persistForm({ mode: m });
+                    }}
+                    className={cn(
+                      "rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                      mode === m
+                        ? "border-violet-500 bg-violet-500/15 text-foreground"
+                        : "border-zinc-500/20 text-muted-foreground hover:border-zinc-500/40",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Collapsible ExtendScript source */}
+            <div className="border-t border-zinc-500/15 pt-3">
+              <button
+                type="button"
+                onClick={() => setShowScript((v) => !v)}
+                className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Code2 className="h-3.5 w-3.5" />
+                  ExtendScript (<code className="font-mono text-[11px]">script.jsx</code>)
+                </span>
+                <span>{showScript ? "Hide" : "View / edit"}</span>
+              </button>
+
+              {showScript && (
+                <div className="mt-2.5 flex flex-col gap-2">
+                  <Textarea
+                    disabled={!editable}
+                    rows={10}
+                    spellCheck={false}
+                    value={script}
+                    placeholder="// EffectCraft ExtendScript (.jsx)"
+                    onChange={(e) => {
+                      setScript(e.target.value);
+                      scriptDirtyRef.current = true;
+                      markDirty();
+                    }}
+                    className="font-mono text-[11px] leading-relaxed"
+                  />
+                  {editable && ec.cli && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void handleEcBuild(script)}
+                    >
+                      {ecWorking === "build" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                      Rebuild .ecproj from script
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {editable && (
+              <div className="mt-auto flex items-center justify-between border-t border-zinc-500/15 pt-3">
+                <Button size="sm" variant="ghost" className="text-red-400 hover:bg-red-500/10 hover:text-red-300" onClick={() => void handleDelete()}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </Button>
+                {dirtyRef.current && (
+                  <Button size="sm" variant="outline" disabled={saving} onClick={() => void handleSave()}>
+                    Save name
+                  </Button>
+                )}
+              </div>
+            )}
+          </aside>
+        </div>
+      </div>
+    );
+  }
+
+  /* ========================================================================== */
+  /* Legacy kitFrame Studio (backward compatibility for older animations)       */
+  /* ========================================================================== */
+
+  const macWarning = macNotice(mac, macAlpha, mode);
+  const activePreset = ANIMATION_PRESETS.find((p) => p.width === width && p.height === height)?.id ?? "custom";
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -616,7 +1266,6 @@ function AnimatorStudio({ id }: { id: string }) {
       </AppBar>
 
       <div className="mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_380px]">
-        {/* Left: Visual stage preview + stills + status */}
         <section className="flex flex-col gap-4">
           {macWarning && (
             <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-sm text-amber-200">
@@ -660,7 +1309,7 @@ function AnimatorStudio({ id }: { id: string }) {
                 height: height >= width ? "min(60vh, 560px)" : undefined,
                 width: width > height ? "100%" : undefined,
                 ...(((previewFrame === "video" && item.hasClip) || (previewFrame !== "video" && item.hasStill) ? clipMode : mode) === "overlay"
-                  ? CHECKER_STYLE
+                  ? DARK_CHECKER_STYLE
                   : { backgroundColor: "#000" }),
               }}
             >
@@ -675,7 +1324,7 @@ function AnimatorStudio({ id }: { id: string }) {
                   playsInline
                   className="h-full w-full object-contain"
                 />
-              ) : previewFrame !== "video" && item.hasStill ? (
+              ) : (previewFrame === "first" || previewFrame === "middle" || previewFrame === "last") && item.hasStill ? (
                 <img
                   src={animationStillUrl(item.id, previewFrame, item.rev)}
                   alt={`${item.name} — ${previewFrame} frame`}
@@ -683,8 +1332,9 @@ function AnimatorStudio({ id }: { id: string }) {
                 />
               ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center">
+                  <Film className="h-6 w-6 text-zinc-500" />
                   <p className="max-w-[85%] text-xl font-bold tracking-tight text-white sm:text-2xl">
-                    {text.trim() || "Your words on screen"}
+                    {text.trim() || "Legacy kit card"}
                   </p>
                   <p className="text-xs text-zinc-400">
                     {width}×{height} · {seconds}s · {fps} fps · {mode === "overlay" ? "Transparent overlay" : "Solid card"}
@@ -701,7 +1351,6 @@ function AnimatorStudio({ id }: { id: string }) {
             </div>
           </div>
 
-          {/* 3-still strip + clip switcher */}
           {item.hasStill && (
             <div className="flex flex-wrap items-center gap-2.5">
               {item.hasClip && (
@@ -728,7 +1377,7 @@ function AnimatorStudio({ id }: { id: string }) {
                     "relative h-16 w-24 overflow-hidden rounded-lg border bg-zinc-950 transition-colors",
                     previewFrame === which ? "border-violet-500 ring-1 ring-violet-500" : "border-zinc-500/20 hover:border-zinc-500/50",
                   )}
-                  style={clipMode === "overlay" ? CHECKER_STYLE : undefined}
+                  style={clipMode === "overlay" ? DARK_CHECKER_STYLE : undefined}
                 >
                   <img
                     src={animationStillUrl(item.id, which, item.rev)}
@@ -744,8 +1393,22 @@ function AnimatorStudio({ id }: { id: string }) {
           )}
         </section>
 
-        {/* Right: Controls & Script editor */}
         <aside className="flex flex-col gap-4 rounded-2xl border border-zinc-500/20 bg-card p-4">
+          <div className="flex items-center justify-between">
+            <Badge variant="secondary" className="text-[10px]">
+              Legacy kit card
+            </Badge>
+            {editable && ec.cli && (
+              <button
+                type="button"
+                onClick={() => void handleEcBuild("")}
+                className="text-xs text-violet-400 hover:underline"
+              >
+                Convert to EffectCraft
+              </button>
+            )}
+          </div>
+
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="anim-name">Name</Label>
             <Input
@@ -768,7 +1431,6 @@ function AnimatorStudio({ id }: { id: string }) {
               disabled={!editable}
               rows={2}
               maxLength={ANIMATOR_TEXT_MAX}
-              placeholder="e.g. 3 habits that changed my mornings"
               value={text}
               onChange={(e) => {
                 setText(e.target.value);
@@ -784,7 +1446,6 @@ function AnimatorStudio({ id }: { id: string }) {
               disabled={!editable}
               rows={3}
               maxLength={ANIMATOR_NOTE_MAX}
-              placeholder="Describe how it enters, moves, colors, layout, or pacing…"
               value={note}
               onChange={(e) => {
                 setNote(e.target.value);
@@ -797,11 +1458,7 @@ function AnimatorStudio({ id }: { id: string }) {
             <div className="flex items-center justify-between">
               <Label htmlFor="anim-style">Animation style</Label>
               {editable && (
-                <button
-                  type="button"
-                  onClick={() => setNewStyleOpen(true)}
-                  className="text-xs text-violet-400 hover:underline"
-                >
+                <button type="button" onClick={() => setNewStyleOpen(true)} className="text-xs text-violet-400 hover:underline">
                   + New style
                 </button>
               )}
@@ -825,7 +1482,6 @@ function AnimatorStudio({ id }: { id: string }) {
             </select>
           </div>
 
-          {/* Aspect ratio presets */}
           <div className="flex flex-col gap-1.5">
             <Label>Frame size</Label>
             <div className="grid grid-cols-3 gap-1.5">
@@ -852,7 +1508,6 @@ function AnimatorStudio({ id }: { id: string }) {
             </div>
           </div>
 
-          {/* Background mode */}
           <div className="flex flex-col gap-1.5">
             <Label>Background</Label>
             <div className="grid grid-cols-2 gap-1.5">
@@ -883,7 +1538,6 @@ function AnimatorStudio({ id }: { id: string }) {
             </div>
           </div>
 
-          {/* Duration + FPS */}
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="anim-seconds">Duration (seconds)</Label>
@@ -925,7 +1579,6 @@ function AnimatorStudio({ id }: { id: string }) {
             </div>
           </div>
 
-          {/* Script editor toggle */}
           <div className="border-t border-zinc-500/15 pt-3">
             <button
               type="button"
@@ -941,44 +1594,11 @@ function AnimatorStudio({ id }: { id: string }) {
 
             {showScript && (
               <div className="mt-2.5 flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      disabled={!editable}
-                      checked={customScript}
-                      onChange={(e) => {
-                        setCustomScript(e.target.checked);
-                        if (e.target.checked && !script.trim()) {
-                          setScript(STARTER_SCRIPT);
-                          scriptDirtyRef.current = true;
-                        }
-                        markDirty();
-                      }}
-                    />
-                    Use custom script directly
-                  </label>
-                  {editable && !script.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScript(STARTER_SCRIPT);
-                        setCustomScript(true);
-                        scriptDirtyRef.current = true;
-                        markDirty();
-                      }}
-                      className="text-xs text-violet-400 hover:underline"
-                    >
-                      Insert starter
-                    </button>
-                  )}
-                </div>
                 <Textarea
                   disabled={!editable}
-                  rows={9}
+                  rows={8}
                   spellCheck={false}
                   value={script}
-                  placeholder="function kitFrame(t, card) { ... }"
                   onChange={(e) => {
                     setScript(e.target.value);
                     setCustomScript(true);

@@ -780,7 +780,7 @@ fn target_audio_sources_for_normalize(edj: &EdjTimeline, commands: &[NleRunComma
                     }
                 }
             }
-            "selectAll" | "selectForward" | "selectBack" | "placeClip" | "swapTake" | "paste" | "duplicate" => {
+            "selectAll" | "selectForward" | "selectBack" | "placeClip" | "addGraphic" | "swapTake" | "paste" | "duplicate" => {
                 cur_sel.clear();
             }
             _ => {}

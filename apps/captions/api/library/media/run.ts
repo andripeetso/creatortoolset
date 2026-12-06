@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { rename, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
 
@@ -45,32 +47,42 @@ export async function processesGone(ms: number): Promise<boolean> {
   return alive.size === 0;
 }
 
-// One ffmpeg at a time server-wide (FFMPEG_CONCURRENCY, default 1): the library and the AI Editor both run through here.
+/** Default heavy transcode concurrency: scales with host cores (at least 2), env-overridable via FFMPEG_CONCURRENCY. */
+export const defaultFfmpegConcurrency = (): number => Math.max(2, Math.floor(os.cpus().length / 2));
+
+const heavyLimit = (): number => {
+  const raw = Number(process.env.FFMPEG_CONCURRENCY);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : defaultFfmpegConcurrency();
+};
+
+const fastLimit = (): number => {
+  const raw = Number(process.env.FFMPEG_FAST_CONCURRENCY);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : Math.max(4, heavyLimit() * 2);
+};
+
+// Heavy transcode pool (proxies, blurs, long encodes) vs. fast media pool (probes, thumbnails, single frames, audio extracts).
+// Separating the two ensures heavy transcodes never block interactive UI frame/thumb extraction.
 let running = 0;
 const waiting: (() => void)[] = [];
-const limit = () => Math.max(1, Number(process.env.FFMPEG_CONCURRENCY) || 1);
-// a few seconds' work a person waits to see has a line of its own, one at a time: a long run that already started (a
-// 46-minute clip's transcript on this computer, a 4K proxy) held the one slot for minutes and every card waited for its picture
 let quick = 0;
 const quickWaiting: (() => void)[] = [];
 
-/**
- * Runs `work` (one ffmpeg process) in the server-wide limit; for a caller that spawns ffmpeg itself to read its output.
- * `soon`: a few seconds' work a person waits to see (a clip's picture) runs in its own line of one, never behind a long run.
- */
-export async function ffmpegSlot<T>(work: () => Promise<T>, soon = false): Promise<T> {
-  if (soon) {
-    if (quick < 1) quick++;
-    else await new Promise<void>((r) => quickWaiting.push(r));
-    try {
-      return await work();
-    } finally {
-      const next = quickWaiting.shift();
-      if (next) next();
-      else quick--;
-    }
+/** Runs short, interactive media work (thumbnails, single frames, probes) in the dedicated fast pool. */
+export async function fastMediaSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (quick < fastLimit()) quick++;
+  else await new Promise<void>((r) => quickWaiting.push(r));
+  try {
+    return await work();
+  } finally {
+    const next = quickWaiting.shift();
+    if (next) next();
+    else quick--;
   }
-  if (running < limit()) running++;
+}
+
+/** Runs heavy media transcodes in the bounded heavy pool (`FFMPEG_CONCURRENCY`, default max(2, floor(cpus/2))). */
+export async function heavyMediaSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (running < heavyLimit()) running++;
   else await new Promise<void>((r) => waiting.push(r)); // the releasing run hands its slot over: `running` stays counted
   try {
     return await work();
@@ -79,6 +91,14 @@ export async function ffmpegSlot<T>(work: () => Promise<T>, soon = false): Promi
     if (next) next();
     else running--;
   }
+}
+
+/**
+ * Runs `work` (one ffmpeg process) in the server-wide limit; for a caller that spawns ffmpeg itself to read its output.
+ * `soon`: short work a person waits to see (thumbs, single frames) uses the dedicated fast pool, never behind heavy transcodes.
+ */
+export function ffmpegSlot<T>(work: () => Promise<T>, soon = false): Promise<T> {
+  return soon ? fastMediaSlot(work) : heavyMediaSlot(work);
 }
 
 /** One ffmpeg run; stderr's tail is the error. Callers pass the arguments after the global flags. */
@@ -101,7 +121,7 @@ export const NO_DECODER = /(?:no decoder found|decoder\b.*\bnot found)/i;
 
 /** Writes a derivative under its final name only when complete: a temp file, then a rename over the old one. */
 export async function atomically(out: string, write: (tmp: string) => Promise<void>): Promise<void> {
-  const tmp = `${out}.part${path.extname(out)}`; // the extension keeps ffmpeg's muxer guess right
+  const tmp = `${out}.${randomUUID()}.part${path.extname(out)}`; // unique per call; the extension keeps ffmpeg's muxer guess right
   try {
     await write(tmp);
     await rename(tmp, out);
@@ -114,6 +134,58 @@ export async function atomically(out: string, write: (tmp: string) => Promise<vo
 /** ffmpeg writes `out` through a temp file (see atomically). `args` are the inputs and options, without the output. */
 export function ffmpegTo(out: string, args: string[], soon = false): Promise<void> {
   return atomically(out, (tmp) => ffmpeg([...args, tmp], soon));
+}
+
+/**
+ * Unified helper for callers outside `api/library/media` (e.g. voice-mix) to run ffmpeg atomically to an output path
+ * through the bounded media pool and abortable process registry.
+ */
+export function runMediaTo(outPath: string, args: string[], opts?: boolean | { soon?: boolean }): Promise<void> {
+  const soon = typeof opts === "boolean" ? opts : !!opts?.soon;
+  return ffmpegTo(outPath, args, soon);
+}
+
+/**
+ * Unified helper for callers (e.g. MCP frame extraction) that capture stdout bytes from a short ffmpeg invocation
+ * through the bounded media pool, with optional timeout abort via `withSignal`.
+ */
+export function runMediaBuffer(args: string[], opts?: { soon?: boolean; timeoutMs?: number }): Promise<Buffer> {
+  const soon = opts?.soon ?? true;
+  const timeoutMs = opts?.timeoutMs;
+  const hasHideBanner = args.includes("-hide_banner");
+  const fullArgs = hasHideBanner ? args : ["-hide_banner", "-loglevel", "error", "-nostdin", ...args];
+
+  const exec = () =>
+    new Promise<Buffer>((resolve, reject) => {
+      const p = spawnKillable(ffmpegCommand(), fullArgs);
+      const chunks: Buffer[] = [];
+      let err = "";
+      p.stdout.on("data", (d: Buffer) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+      p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+      p.on("error", reject);
+      p.on("close", (code) =>
+        code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(err.trim() || `ffmpeg exited ${code}`)),
+      );
+    });
+
+  return ffmpegSlot(async () => {
+    if (!timeoutMs || timeoutMs <= 0) return exec();
+    const ac = new AbortController();
+    const parentSignal = jobSignal.getStore();
+    const onParentAbort = () => ac.abort(parentSignal?.reason);
+    if (parentSignal) {
+      if (parentSignal.aborted) ac.abort(parentSignal.reason);
+      else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => ac.abort(new Error(`Media command timed out after ${timeoutMs}ms`)), timeoutMs);
+    timer.unref?.();
+    try {
+      return await withSignal(ac.signal, exec);
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    }
+  }, soon);
 }
 
 /** A JSON file written whole or not at all. Its temp name is its own: two writers of one file at once (two computers'

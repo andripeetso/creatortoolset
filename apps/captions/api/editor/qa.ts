@@ -1,10 +1,11 @@
 import { trackIdsOf, type Item, type QaReport, type Timeline, type TrackId } from "../../contracts/editor";
+import type { EditPolicy } from "../../contracts/editor-policy";
 import { READING, readS, wordCount } from "../../contracts/reading";
 import { fitted, tiltLimit } from "./framing";
 
-/** Checks on a draft, pure. Starting values: per edit later; failures are notes, never a block. */
+/** Checks on a draft, pure. Starting values: per edit via EditPolicy; failures are notes, never a block. */
 export const QA = {
-  /** a speaker shot shorter than this (timeline frames) reads as a flash */
+  /** a speaker shot shorter than this (timeline frames, fallback when no policy is supplied) reads as a flash */
   minSpeakerFrames: 13,
   /** a B-roll cutaway shorter than this many seconds reads as a flash; broll.ts never places a shorter one */
   minBrollS: 1.2,
@@ -19,8 +20,9 @@ export const QA = {
   truePeakMaxDb: -1.5,
 };
 
-/** The shortest B-roll cutaway at `fps`, in frames: QA.minBrollS rounded up, so a cutaway at this length is never under it. */
-export const brollMinFrames = (fps: number) => Math.ceil(QA.minBrollS * fps - 1e-9);
+/** The shortest B-roll cutaway at `fps`, in frames: policy.qaRules.minOverlayS (or QA.minBrollS) rounded up, so a cutaway at this length is never under it. */
+export const brollMinFrames = (fps: number, policy?: Pick<EditPolicy, "qaRules"> | null) =>
+  Math.ceil((policy?.qaRules.minOverlayS ?? QA.minBrollS) * fps - 1e-9);
 
 const end = (i: Item) => i.rec + i.len;
 const fmt = (n: number) => String(Math.round(n * 10) / 10);
@@ -68,28 +70,31 @@ export function sharedVoice(a: Timeline, b: Timeline): { pct: number; longestS: 
   return { pct: total ? (shared / total) * 100 : 0, longestS };
 }
 
-/** Gaps and overlaps on a track that must play without a break. */
-function breaks(tl: Timeline, t: TrackId): string[] {
+/** Gaps and overlaps on a track; when `allowGaps` is true, intentional silence gaps are skipped while overlaps are still flagged. */
+function breaks(tl: Timeline, t: TrackId, allowGaps = false): string[] {
   const out: string[] = [];
   let at = 0;
   for (const i of [...tl.tracks[t].items].sort((a, b) => a.rec - b.rec)) {
-    if (i.rec > at) out.push(`${t}: a gap of ${i.rec - at} frames at ${at}`);
+    if (!allowGaps && i.rec > at) out.push(`${t}: a gap of ${i.rec - at} frames at ${at}`);
     if (i.rec < at) out.push(`${t}: two clips overlap at ${i.rec}`);
     at = Math.max(at, end(i));
   }
   return out;
 }
 
-/** Every check on `tl`; `others` are the edit's other versions, by name, for the shared-voice check. */
-export function qaOf(tl: Timeline, others: Record<string, Timeline> = {}): QaReport {
+/** Every check on `tl`; `others` are the edit's other versions, by name, for the shared-voice check; optional `policy` scales clip/overlay/gap thresholds. */
+export function qaOf(tl: Timeline, others: Record<string, Timeline> = {}, policy?: Pick<EditPolicy, "qaRules"> | null): QaReport {
+  const allowAudioGaps = !!policy?.qaRules.allowAudioGaps;
   // a planned edit (plan.ts) plays a shot's own sound only where it asks, and cuts as short as its brief wants
-  const notes = [...breaks(tl, "V1"), ...(tl.plan ? [] : breaks(tl, "A1"))];
-  for (const i of tl.plan ? [] : tl.tracks.V1.items) if (i.len < QA.minSpeakerFrames) notes.push(`V1: a ${i.len}-frame speaker shot at ${i.rec} (under ${QA.minSpeakerFrames})`);
-  const minB = brollMinFrames(tl.fps);
+  const notes = [...breaks(tl, "V1"), ...(tl.plan ? [] : breaks(tl, "A1", allowAudioGaps))];
+  const minSpeakerFrames = policy ? Math.max(1, Math.round(policy.qaRules.minClipS * tl.fps)) : QA.minSpeakerFrames;
+  for (const i of tl.plan ? [] : tl.tracks.V1.items) if (i.len < minSpeakerFrames) notes.push(`V1: a ${i.len}-frame speaker shot at ${i.rec} (under ${minSpeakerFrames})`);
+  const minOverlayS = policy?.qaRules.minOverlayS ?? QA.minBrollS;
+  const minB = brollMinFrames(tl.fps, policy);
   const vTracks = trackIdsOf(tl.tracks, "V");
   const aTracks = trackIdsOf(tl.tracks, "A");
   for (const t of trackIdsOf(tl.tracks, "V", true)) {
-    for (const i of tl.tracks[t]?.items ?? []) if (i.len < minB) notes.push(`${t}: a ${i.len}-frame B-roll shot at ${i.rec} (under ${minB} frames, ${QA.minBrollS} s)`);
+    for (const i of tl.tracks[t]?.items ?? []) if (i.len < minB) notes.push(`${t}: a ${i.len}-frame B-roll shot at ${i.rec} (under ${minB} frames, ${minOverlayS} s)`);
   }
   for (const t of vTracks) {
     for (const i of tl.tracks[t]?.items ?? []) {
@@ -118,11 +123,12 @@ export function qaOf(tl: Timeline, others: Record<string, Timeline> = {}): QaRep
   return { ok: !notes.length, notes, shared };
 }
 
-/** Loudness of the rendered voice (integrated LUFS and true peak, dBFS), measured by the caller: the check is the numbers. */
-export function loudnessNotes(m: { lufs: number; truePeak: number }): string[] {
+/** Loudness of the rendered voice (integrated LUFS and true peak, dBFS), measured by the caller; honors `policy.qaRules.targetLufs` when supplied. */
+export function loudnessNotes(m: { lufs: number; truePeak: number }, policy?: Pick<EditPolicy, "qaRules"> | null): string[] {
+  const targetLufs = policy?.qaRules.targetLufs ?? QA.lufs;
   const notes: string[] = [];
   // written as "not within" so a missing measurement (NaN) is flagged, not passed
-  if (!(Math.abs(m.lufs - QA.lufs) <= QA.lufsTol)) notes.push(`Voice is ${m.lufs.toFixed(1)} LUFS (target ${QA.lufs} ± ${QA.lufsTol})`);
+  if (!(Math.abs(m.lufs - targetLufs) <= QA.lufsTol)) notes.push(`Voice is ${m.lufs.toFixed(1)} LUFS (target ${targetLufs} ± ${QA.lufsTol})`);
   if (!(m.truePeak <= QA.truePeakMaxDb)) notes.push(`Voice true peak is ${m.truePeak.toFixed(1)} dBFS (over ${QA.truePeakMaxDb})`);
   return notes;
 }

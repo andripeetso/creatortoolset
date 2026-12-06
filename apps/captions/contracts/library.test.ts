@@ -69,3 +69,21 @@ describe("failedWords", () => {
     expect(failedWords("send", "")).toBe("Could not upload the file");
   });
 });
+
+describe("picture formats (.svg, .heic, .heif, .tiff)", () => {
+  it("classifies svg, heic, heif, tif, tiff as images with matching MIME types", async () => {
+    const { kindOf, PICTURE_FILE } = await import("./library");
+    const { mimeOf } = await import("../api/library/helpers");
+    for (const [name, mime] of [
+      ["logo.svg", "image/svg+xml"],
+      ["photo.heic", "image/heic"],
+      ["shot.heif", "image/heif"],
+      ["scan.tif", "image/tiff"],
+      ["master.tiff", "image/tiff"],
+    ] as const) {
+      expect(PICTURE_FILE.test(name)).toBe(true);
+      expect(kindOf(name)).toBe("image");
+      expect(mimeOf(name)).toBe(mime);
+    }
+  });
+});

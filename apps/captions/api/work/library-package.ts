@@ -25,10 +25,10 @@ import type { Balance, Device } from "../../contracts/providers";
 import { sourcesOf } from "../../contracts/storage";
 import { macAtLeast } from "../../contracts/voice";
 import { MAC_WORK_SINCE, WORK_MIN, WORK_V, type LibraryPackage, type LibraryResult, type LibraryTranscript, type WorkFile } from "../../contracts/work";
-import { computers, either, fileFor, foldersOf, ONLINE_MS, type FileRow } from "../editor/reach";
+import { computers, either, fileFor, foldersForDevice, foldersOf, ONLINE_MS, type FileRow } from "../editor/reach";
 import { folderFor } from "../lib/storage";
 import { allowsLibrary, claimsFresh, mayClaim, offOf, readBalanceSync, takesOriginals, type WorkerSeen } from "../lib/balance";
-import { deviceForToken, deviceOf, isOnline, isThisMachine, listDevices, setDeviceWork, touchDevice } from "../lib/devices";
+import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, setDeviceWork, touchDevice } from "../lib/devices";
 import { env } from "../lib/env";
 import { libraryChanged } from "../library/access";
 import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, versionUpload } from "../library/db";
@@ -50,6 +50,7 @@ import { aiWaits, described, describeFromStills, leaveToComputers } from "../lib
 import { hasMacFrames } from "../library/on-mac";
 import { status } from "./waits";
 import { mayRead } from "./offline";
+import { libraryWorkspaceIds } from "./server-work";
 
 /** The library jobs a computer runs; "send" only a computer can. */
 export const LIBRARY_ON_COMPUTER: readonly string[] = ["probe", "thumb", "proxy", "wave", "sprite", "fingerprint", "transcribe", "describe"];
@@ -254,11 +255,11 @@ export function needsDisk(d: Device, job: Pick<JobRow, "kind"> & { id?: number }
   return job.kind !== "probe" && !!r.proxy && !(at && "path" in at && !missedOn(job.id, d.id));
 }
 
-/** The computers of `owner` that may take a library job now: `me`, and the others online, free, holding none, asking for work lately and not Off. */
-export function peersOf(owner: string, me: Device, now: number): Device[] {
+/** The computers authorized for `owner` that may take a library job now: `me`, and the others online, free, holding none, asking for work lately and not Off. */
+export function peersOf(owner: string, me: Device, now: number, workspace?: string | null | ReadonlyArray<string | null | undefined>): Device[] {
   const off = offOf(owner);
-  return computers(owner)
-    .filter((c) => c.x.id === me.id || (c.free && !holding(c.x.id) && claimsFresh(c.x, now) && !off.has(c.x.id)))
+  return computers(owner, workspace)
+    .filter((c) => c.x.id === me.id || (c.free && !holding(c.x.id) && claimsFresh(c.x, now) && !off.has(c.x.id) && !offOf(c.x.owner).has(c.x.id)))
     .map((c) => (c.x.id === me.id ? me : c.x))
     .filter(takesLibrary);
 }
@@ -309,8 +310,14 @@ export function decide(
   folders: ReturnType<typeof foldersOf>,
   balance: Balance,
   now = Date.now(),
+  peerFolders?: (p: Device) => ReturnType<typeof foldersOf>,
+  peerBalance?: (p: Device) => Balance,
 ): LibraryDecision {
-  const ranked = peers.map((x) => ({ x, r: needsDisk(x, job, r, folders) ? 0 : libraryRank(x, job, r, folders, balance) }));
+  const ranked = peers.map((x) => {
+    const pf = peerFolders ? peerFolders(x) : folders;
+    const pb = peerBalance ? peerBalance(x) : balance;
+    return { x, r: needsDisk(x, job, r, pf) ? 0 : libraryRank(x, job, r, pf, pb) };
+  });
   const mine = ranked.find((p) => p.x.id === d.id)?.r ?? 0;
   const top = Math.max(0, ...ranked.map((p) => p.r));
   const workers: WorkerSeen[] = ranked
@@ -339,22 +346,49 @@ export function decide(
   return { take: true };
 }
 
-/** The library job computer `d` takes now, with its package, or null. The best-placed of its owner's computers, then load balancing, decide. */
+/** The library job computer `d` takes now, with its package, or null. The best-placed authorized computer, then load balancing, decide. */
 export async function claimLibraryForComputer(d: Device, now = Date.now()): Promise<LibraryPackage | null> {
-  if (!takesLibrary(d) || offOf(d.owner).has(d.id)) return null;
+  const full = deviceOf(d.id) ?? d;
+  const me = full === d ? d : { ...full, ...(d.work ? { work: d.work } : {}) };
+  if (!takesLibrary(me) || offOf(me.owner).has(me.id)) return null;
   await sweepIncoming();
-  const balance = readBalanceSync(d.owner);
-  const queued = queuedFor(d, now, balance);
+  const balance = readBalanceSync(me.owner);
+  const balanceByOwner = new Map<string, Balance>([[me.owner, balance]]);
+  const balanceOf = (owner: string): Balance => {
+    let b = balanceByOwner.get(owner);
+    if (!b) {
+      b = readBalanceSync(owner);
+      balanceByOwner.set(owner, b);
+    }
+    return b;
+  };
+  const queued = queuedFor(me, now, balance);
   if (!queued.length) return null;
   const db = libraryDb();
-  const folders = foldersOf(d.owner);
-  const peers = peersOf(d.owner, d, now);
+  const shared = isSharedDevice(me);
+  const ownPeers = peersOf(me.owner, me, now);
   for (const job of queued) {
     const r = waitsForWords(job) ? undefined : rowOf(job.version_id);
     if (!r) continue;
+    const wsIds = libraryWorkspaceIds(r.library_id);
+    if (!canClaimFor(me, { actor: job.actor, workspaceIds: wsIds })) continue;
     // a worker from before the photo fix seeks into a one-frame file, writes no card picture and fails the photo three times
-    if (r.kind === "image" && !d.work?.stills) continue;
-    if (!("take" in decide(d, job, r, peers, folders, balance, now))) continue;
+    if (r.kind === "image" && !me.work?.stills) continue;
+    const actor = job.actor ?? me.owner;
+    const folders = foldersForDevice(actor, me);
+    const peers = shared && actor !== me.owner ? peersOf(actor, me, now, wsIds) : ownPeers;
+    const decision = decide(
+      me,
+      job,
+      r,
+      peers,
+      folders,
+      balance,
+      now,
+      (p) => (p.id === me.id ? folders : foldersForDevice(actor, p)),
+      (p) => balanceOf(p.owner),
+    );
+    if (!("take" in decision)) continue;
     if (!(await stillSees(job, r))) {
       failUnseen(job);
       continue;
@@ -362,9 +396,9 @@ export async function claimLibraryForComputer(d: Device, now = Date.now()): Prom
     const got = claimJob(db, LEASE_S, now, "jobs", undefined, job.id);
     if (!got) continue;
     const claim = randomUUID();
-    db.prepare("UPDATE jobs SET held_by = ?, claim_id = ? WHERE id = ?").run(d.id, claim, got.id);
+    db.prepare("UPDATE jobs SET held_by = ?, claim_id = ? WHERE id = ?").run(me.id, claim, got.id);
     libraryChanged(got.library_id); // its card says it is being worked on
-    return packageOf({ ...got, claim_id: claim }, r, d, folders, balance);
+    return packageOf({ ...got, claim_id: claim }, r, me, folders, balance);
   }
   return null;
 }
@@ -398,12 +432,15 @@ function reachPrefixes(d: Device): { prefixes: string[]; win: boolean } {
   return { prefixes, win: prefixes.some(isWindowsPath) };
 }
 
-/** The queued library jobs of `d`'s owner, in the libraries `d` takes, dropping rows in SQL that rank 0 for `d` whatever its settings. */
+/** The queued library jobs `d` may take (personal or shared workspace/org pool), in the libraries `d` takes, dropping rows in SQL that rank 0 for `d` whatever its settings. */
 export function queuedFor(d: Device, now = Date.now(), balance: Balance = readBalanceSync(d.owner)): JobRow[] {
-  const libs = balance.libraries?.[d.id];
+  const full = deviceOf(d.id) ?? d;
+  const me = full === d ? d : { ...full, ...(d.work ? { work: d.work } : {}) };
+  const libs = balance.libraries?.[me.id];
   if (libs && !libs.length) return [];
-  const mineJson = JSON.stringify(mineOf(d.id));
-  const { prefixes, win } = reachPrefixes(d);
+  const shared = isSharedDevice(me);
+  const mineJson = JSON.stringify(mineOf(me.id));
+  const { prefixes, win } = reachPrefixes(me);
   const prefixesJson = JSON.stringify(prefixes);
   // ponytail: when any of those paths is a Windows path, inside() folds case and slashes, so keep every row with a mac_path/from_path
   const inFolder = win
@@ -416,14 +453,16 @@ export function queuedFor(d: Device, now = Date.now(), balance: Balance = readBa
     ` AND NOT (v.mac_path IS NOT NULL AND v.mac_device IS NOT NULL AND v.mac_device IN (SELECT value FROM json_each(?)))` +
     ` AND NOT EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.device = ?)` +
     ` AND NOT ${inFolder}`;
-  const reachArgs = win ? [mineJson, mineJson, d.id] : [mineJson, mineJson, d.id, prefixesJson, prefixesJson];
-  // keySound is the one rule (libraryRank): a version nobody asked about follows the owner's own route
-  const keyOn = !!keySound(d.owner, "");
-  const askedJson = JSON.stringify([...askVersionIn].flatMap(([v, a]) => (a.by === d.owner && keySound(d.owner, v) ? [v] : [])));
-  const origOk = takesOriginals(balance, d);
+  const reachArgs = win ? [mineJson, mineJson, me.id] : [mineJson, mineJson, me.id, prefixesJson, prefixesJson];
+  // keySound is the one rule (libraryRank): for shared devices, another actor may have their own key, so let libraryRank filter transcribe
+  const keyOn = shared || !!keySound(me.owner, "");
+  const askedJson = JSON.stringify([...askVersionIn].flatMap(([v, a]) => (a.by === me.owner && keySound(me.owner, v) ? [v] : [])));
+  const origOk = takesOriginals(balance, me);
   const sql =
     `SELECT j.* FROM jobs j LEFT JOIN asset_versions v ON v.id = j.version_id` +
-    ` WHERE j.state = 'queued' AND j.run_after <= ? AND j.actor = ? AND j.kind IN (${KINDS.map(() => "?").join(", ")}) AND ${NOT_TRASHED}` +
+    ` WHERE j.state = 'queued' AND j.run_after <= ?` +
+    (shared ? "" : " AND j.actor = ?") +
+    ` AND j.kind IN (${KINDS.map(() => "?").join(", ")}) AND ${NOT_TRASHED}` +
     (libs ? ` AND j.library_id IN (${libs.map(() => "?").join(", ")})` : "") +
     ` AND NOT (j.kind = 'send' AND (${noReach}))` +
     (keyOn ? "" : ` AND NOT (j.kind = 'transcribe' AND (j.version_id IS NULL OR j.version_id NOT IN (SELECT value FROM json_each(?))))`) +
@@ -434,7 +473,7 @@ export function queuedFor(d: Device, now = Date.now(), balance: Balance = readBa
     " ORDER BY j.id LIMIT 100";
   const args: (string | number)[] = [
     now,
-    d.owner,
+    ...(shared ? [] : [me.owner]),
     ...KINDS,
     ...(libs ?? []),
     ...reachArgs,
@@ -442,7 +481,8 @@ export function queuedFor(d: Device, now = Date.now(), balance: Balance = readBa
     ...reachArgs,
     ...reachArgs,
   ];
-  return libraryDb().prepare(sql).all(...args) as unknown as JobRow[];
+  const rows = libraryDb().prepare(sql).all(...args) as unknown as JobRow[];
+  return shared ? rows.filter((j) => canClaimFor(me, { actor: j.actor, workspaceIds: libraryWorkspaceIds(j.library_id) })) : rows;
 }
 
 /** A description reads what is said: it waits while its clip's transcript is still to come (library/worker.ts nextJob). */
@@ -526,14 +566,16 @@ export function computerTakesLibrary(job: JobRow): boolean {
   if (mine && (mine.mac_device || mine.from_device) && keptBeside(versionUpload(mine.id))) return true;
   if (!job.actor || !LIBRARY_ON_COMPUTER.includes(job.kind)) return false;
   const off = offOf(job.actor);
-  const own = listDevices((x) => x.owner === job.actor && isOnline(x.id) && takesLibrary(x) && !off.has(x.id));
-  const starters = listDevices((x) => x.owner === job.actor && isOnline(x.id) && polls(x) && startsForLibrary(x) && !off.has(x.id));
+  const wsIds = libraryWorkspaceIds(job.library_id);
+  const eligible = (x: Device) => isOnline(x.id) && !off.has(x.id) && !offOf(x.owner).has(x.id);
+  const own = devicesForActor(job.actor, wsIds, (x) => eligible(x) && takesLibrary(x));
+  const starters = devicesForActor(job.actor, wsIds, (x) => eligible(x) && polls(x) && startsForLibrary(x));
   const r = own.length || starters.length ? rowOf(job.version_id) : undefined;
   if (!r) return false;
-  const folders = foldersOf(job.actor);
-  const balance = readBalanceSync(job.actor);
-  if (own.some((x) => libraryRank(x, job, r, folders, balance) > 0)) return true;
-  if (starters.some((x) => libraryRank(lift(x), job, r, folders, balance) >= 3)) return true;
+  const actorBalance = readBalanceSync(job.actor);
+  const balanceFor = (x: Device) => (x.owner === job.actor ? actorBalance : readBalanceSync(x.owner));
+  if (own.some((x) => libraryRank(x, job, r, foldersForDevice(job.actor!, x), balanceFor(x)) > 0)) return true;
+  if (starters.some((x) => libraryRank(lift(x), job, r, foldersForDevice(job.actor!, x), balanceFor(x)) >= 3)) return true;
   // a later kind no computer of theirs runs yet (an older app): this server's, as before
   if (job.kind === "proxy" || (LATER_KINDS.includes(job.kind) && !own.some((x) => x.work?.libraryKinds?.includes(job.kind)) && !starters.length)) return false;
   const p = libraryDb().prepare("SELECT * FROM jobs WHERE version_id = ? AND kind = 'proxy' AND state IN ('queued', 'running')").get(r.id) as JobRow | undefined;
@@ -558,11 +600,16 @@ export function libraryWaitLine(job: JobRow): string | undefined {
   const m = at ? (folderFor(at, folders, w.mac_device ?? undefined) ?? folderFor(at, folders)) : null;
   if (!m) return undefined;
   const off = offOf(job.actor);
-  const balance = readBalanceSync(job.actor);
-  const takers = listDevices((x) => x.owner === job.actor && (takesLibrary(x) || startsForLibrary(x)) && !off.has(x.id) && allowsLibrary(balance, x.id, r.library_id));
+  const actorBalance = readBalanceSync(job.actor);
+  const balanceFor = (x: Device) => (x.owner === job.actor ? actorBalance : readBalanceSync(x.owner));
+  const takers = devicesForActor(
+    job.actor,
+    libraryWorkspaceIds(r.library_id),
+    (x) => (takesLibrary(x) || startsForLibrary(x)) && !off.has(x.id) && !offOf(x.owner).has(x.id) && allowsLibrary(balanceFor(x), x.id, r.library_id),
+  );
   if (!takers.length) return undefined;
   const reads = takers.filter((x) => {
-    const f = fileFor(w, x.id, folders, isThisMachine);
+    const f = fileFor(w, x.id, foldersForDevice(job.actor!, x), isThisMachine);
     return !!f && "path" in f;
   });
   const name = m.folder.name;
@@ -575,16 +622,23 @@ export function libraryWaitLine(job: JobRow): string | undefined {
 
 /** Whether a library job waits that computer `d` would be handed now: its device runner's long poll starts the worker. */
 export async function libraryWaits(d: Device, now = Date.now()): Promise<boolean> {
-  if ((!takesLibrary(d) && !startsForLibrary(d)) || offOf(d.owner).has(d.id)) return false;
-  const me = takesLibrary(d) ? d : lift(d, now);
-  const balance = readBalanceSync(d.owner);
+  const full = deviceOf(d.id) ?? d;
+  const base = full === d ? d : { ...full, ...(d.work ? { work: d.work } : {}) };
+  if ((!takesLibrary(base) && !startsForLibrary(base)) || offOf(base.owner).has(base.id)) return false;
+  const me = takesLibrary(base) ? base : lift(base, now);
+  const balance = readBalanceSync(me.owner);
   const queued = queuedFor(me, now, balance);
   if (!queued.length) return false;
-  const folders = foldersOf(d.owner);
-  const peers = peersOf(d.owner, me, now);
+  const shared = isSharedDevice(me);
+  const ownPeers = peersOf(me.owner, me, now);
   return queued.some((job) => {
     const r = waitsForWords(job) ? undefined : rowOf(job.version_id);
     if (!r) return false;
+    const wsIds = libraryWorkspaceIds(r.library_id);
+    if (!canClaimFor(me, { actor: job.actor, workspaceIds: wsIds })) return false;
+    const actor = job.actor ?? me.owner;
+    const folders = foldersForDevice(actor, me);
+    const peers = shared && actor !== me.owner ? peersOf(actor, me, now, wsIds) : ownPeers;
     const ranked = peers.map((x) => ({ x, r: libraryRank(x, job, r, folders, balance) }));
     const mine = ranked.find((p) => p.x.id === me.id)?.r ?? 0;
     const top = Math.max(0, ...ranked.map((p) => p.r));
@@ -716,20 +770,21 @@ function handoffMissingLocal(job: JobRow, deviceId: string): boolean {
   if (!r) return false;
   const now = Date.now();
   const off = offOf(job.actor);
-  const folders = foldersOf(job.actor);
-  const balance = readBalanceSync(job.actor);
+  const actorBalance = readBalanceSync(job.actor);
+  const balanceFor = (x: Device) => (x.owner === job.actor ? actorBalance : readBalanceSync(x.owner));
   const w = where(r);
-  const peers = listDevices((x) => x.id !== deviceId && x.owner === job.actor && !off.has(x.id));
+  const peers = devicesForActor(job.actor, libraryWorkspaceIds(r.library_id), (x) => x.id !== deviceId && !off.has(x.id) && !offOf(x.owner).has(x.id));
   const onlineOther = peers.some((x) => {
     if (!isOnline(x.id) || !(takesLibrary(x) || (polls(x, now) && startsForLibrary(x)))) return false;
     const me = takesLibrary(x) ? x : lift(x, now);
     if (r.kind === "image" && !me.work?.stills) return false;
-    return !needsDisk(me, job, r, folders) && libraryRank(me, job, r, folders, balance) > 0;
+    const folders = foldersForDevice(job.actor!, me);
+    return !needsDisk(me, job, r, folders) && libraryRank(me, job, r, folders, balanceFor(me)) > 0;
   });
   const waitingOnOwner =
     !onlineOther &&
     !isVerifiedLocal(r.id, w.mac_device, deviceId) &&
-    peers.some((x) => allowsLibrary(balance, x.id, r.library_id) && isVerifiedLocal(r.id, w.mac_device, x.id));
+    peers.some((x) => allowsLibrary(balanceFor(x), x.id, r.library_id) && isVerifiedLocal(r.id, w.mac_device, x.id));
   if (!onlineOther && !waitingOnOwner) return false;
   noteMissedLocal(job.id, deviceId, now);
   libraryDb()

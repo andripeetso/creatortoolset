@@ -4,14 +4,15 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { CARDS_ALPHA_KIND, CARDS_DRAW_KIND } from "../../../contracts/devices";
 import { trackIdsOf, type Timeline, type VideoOverlayTrackId } from "../../../contracts/editor";
+import { resolveEditPolicy } from "../../../contracts/editor-policy";
 import type { AnimationStyle } from "../../../contracts/editor-styles";
 import { aiFor, completeWithFallback } from "../../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../../ai-vision";
 import { isOnline, listDevices } from "../../lib/devices";
 import { MacClaudeError } from "../../lib/mac-claude";
 import { packInstructions } from "../../lib/packs";
-import { notesPrompt, workspaceSetup } from "../plan";
-import { libraryDb } from "../../library/db";
+import { libraryRole } from "../../library/access";
+import { libraryDb, playOf } from "../../library/db";
 import { whoFor } from "../../library/describe";
 import { enqueueJob } from "../../library/jobs";
 import { probe } from "../../library/media/probe";
@@ -19,13 +20,17 @@ import { Waiting } from "../analyze";
 import { findAnimation, fitJpeg, pictureFile, tilePictures } from "../animation-styles";
 import { registerDeviceKinds } from "../device-kinds";
 import type { StepContext } from "../engine";
+import { extractAudioEnvelope, renderCardsOnServer } from "../generate";
+import { measurable, safeEditFile } from "../media";
+import { notesPrompt, workspaceSetup } from "../plan";
 import { previewSize } from "../preview";
 import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readEdit, readStep, saveDraft } from "../store";
 import { sourceOf } from "../timeline";
-import { anchorOf, cardWindow, placeAt, placeCards, type CardClip } from "./place";
-import { scriptThrew } from "./device";
+import { buildCardsDraw, scriptThrew } from "./device";
+import { anchorOf, cardWindow, clipSpeed, isCardSource, placeAt, placeCards, type CardClip } from "./place";
 import { fixPrompt, lookPrompt, makePrompt, parseLook, parsePlan, parseScript, planPrompt, type FrameInput, type PlanLine } from "./prompts";
 import {
+  cardAudioFile,
   cardClipFile,
   cardExtOf,
   cardFile,
@@ -39,6 +44,7 @@ import {
   MAX_CARD_SECONDS,
   MAX_CARDS,
   MAX_DRAWS,
+  MIN_CARD_SECONDS,
   notesKeyOf,
   readCards,
   saveCards,
@@ -52,17 +58,14 @@ import {
 registerDeviceKinds([CARDS_ALPHA_KIND]);
 
 /**
- * The AI Editor's card step, for one version of an edit whose style names an animation style (engine.ts queues it
- * after the B-roll for such an edit and for no other). The person's AI plans a few cards from the lines (one text
- * call), writes one script that paints them from the style's brief and pictures (one call), a Mac of theirs draws
- * them (a `cards-draw` step, contracts/devices.ts), the AI looks at the stills once and may correct the script, which
- * is then drawn once more, and code lays the clips on the cut (place.ts). A script that throws on the Mac is not drawn
- * again as it is (worker.ts): the AI gets one call to fix it from the Mac's words, the fix is drawn once, and the look
- * comes after that draw.
+ * The AI Editor's card step, for one version of an edit whose style names an animation style or has staged custom
+ * cards (engine.ts queues it after B-roll or on direct card requests). The person's AI plans cards from the lines
+ * (one text call), writes a script that paints them from the style's brief and pictures (one call), and either a
+ * paired Mac draws them (preferred when online) or the headless server renderer draws them as a fallback when no Mac
+ * is online. Before drawing, active timeline audio is analyzed into a per-frame envelope (`card.audio`) so scripts can
+ * drive audio-reactive motion graphics.
  *
- * The script is an AI's output. This file keeps it as text and hands it to the Mac; nothing here runs it.
- *
- * Cards never hold an edit up. No Mac on, a draw that failed for good or that nobody took, an AI that could not answer: the
+ * Cards never hold an edit up. A draw that failed for good or that nobody took, or an AI that could not answer: the
  * version gets a note and goes on to its preview without them. What was made is kept, so a version cut again places
  * its cards with no AI call.
  */
@@ -88,6 +91,12 @@ const NEEDS_UPDATE = "Update Creator Toolset on your Mac to draw transparent ove
 /** The time, for the two limits above. A test moves it. */
 export const clock = { now: () => Date.now() };
 
+/** Headless server fallback for rendering cards when no paired Mac is online. A test can toggle or stub this. */
+export const serverDraw = {
+  enabled: process.env.CT_SERVER_CARDS !== "0",
+  render: renderCardsOnServer,
+};
+
 const draw = (db: DatabaseSync, vid: string) =>
   db.prepare("SELECT state, error FROM edit_jobs WHERE version_id = ? AND kind = ?").get(vid, CARDS_DRAW_KIND) as { state: string; error: string | null } | undefined;
 /** Takes a draw back: its row goes, so no Mac can claim it or send for it, and the edit page offers no Retry for it. */
@@ -106,6 +115,161 @@ export function macStatus(actor: string, needsAlpha = false): "ok" | "needs_upda
 
 /** A Mac of the account that draws cards (it said so when it last asked for work) and is on. */
 export const macOn = (actor: string, needsAlpha = false) => macStatus(actor, needsAlpha) === "ok";
+
+export interface ResolvedTimelineAudio {
+  file: string;
+  startS: number;
+  sourceLabel: string;
+}
+
+/**
+ * Resolves an audio file and source offset (`startS`) for `[fromS, toS]` on `tl`.
+ * `audioSource` may be a track id (`A1`..`A9`, `V1`..`V9`), a source key in `tl.sources`, or a Media Library
+ * version id accessible to `user`. When omitted, picks the active audio track (`A1`, `A2`, `A3`..`A9`, then `V1`).
+ */
+export async function resolveTimelineAudio(
+  tl: Timeline,
+  editId: string,
+  fromS: number,
+  toS: number,
+  audioSource?: string,
+  user?: string,
+): Promise<ResolvedTimelineAudio | null> {
+  const fromF = Math.max(0, Math.round(fromS * tl.fps));
+  const toF = Math.max(fromF + 1, Math.round(toS * tl.fps));
+
+  const fileForSource = async (srcKey: string, enforceAccess: boolean): Promise<{ file: string; label: string } | null> => {
+    const src = tl.sources[srcKey];
+    if (src?.file) {
+      try {
+        const at = safeEditFile(editId, src.file);
+        if (existsSync(at)) return { file: at, label: src.name || srcKey };
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    const vid = playOf(src?.versionId || srcKey);
+    const row = libraryDb()
+      .prepare("SELECT v.id, v.source_key, a.library_id, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
+      .get(vid) as { id: string; source_key: string; library_id: string; title: string } | undefined;
+    if (!row?.source_key) return null;
+    if (enforceAccess && user) {
+      const role = await libraryRole(user, row.library_id);
+      if (!role) return null;
+    }
+    try {
+      const file = await measurable(row.id, row.source_key);
+      if (!existsSync(file)) return null;
+      return { file, label: src?.name || row.title || srcKey };
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveTrack = async (trackId: string, allowMuted = false): Promise<ResolvedTimelineAudio | null> => {
+    const tr = (tl.tracks as Record<string, Timeline["tracks"]["V1"] | undefined>)[trackId];
+    if (!tr || (!allowMuted && tr.mute)) return null;
+    const overlapping = tr.items
+      .filter((it) => it.enabled !== false && it.rec < toF && it.rec + it.len > fromF && tl.sources[it.src]?.sound !== false)
+      .sort((a, b) => {
+        const oa = Math.min(toF, a.rec + a.len) - Math.max(fromF, a.rec);
+        const ob = Math.min(toF, b.rec + b.len) - Math.max(fromF, b.rec);
+        return ob - oa || a.rec - b.rec;
+      });
+    for (const item of overlapping) {
+      const got = await fileForSource(item.src, false);
+      if (!got) continue;
+      const sfps = tl.sources[item.src]?.fps || tl.fps;
+      const spd = clipSpeed(item);
+      const startFrame = Math.max(fromF, item.rec);
+      const srcFrame = item.in + ((startFrame - item.rec) * sfps * spd) / tl.fps;
+      return { file: got.file, startS: Math.max(0, srcFrame / sfps), sourceLabel: got.label };
+    }
+    return null;
+  };
+
+  const explicit = audioSource?.trim();
+  if (explicit) {
+    if (/^[AV][1-9]$/.test(explicit)) {
+      return resolveTrack(explicit, true);
+    }
+    if (explicit in tl.sources) {
+      // If this source is placed on an active track during [fromF, toF], use its exact source offset
+      const tracks = [...trackIdsOf(tl.tracks, "A"), ...trackIdsOf(tl.tracks, "V")];
+      for (const tid of tracks) {
+        const item = (tl.tracks[tid]?.items ?? []).find((it) => it.src === explicit && it.rec < toF && it.rec + it.len > fromF);
+        if (item) {
+          const got = await fileForSource(explicit, false);
+          if (!got) return null;
+          const sfps = tl.sources[explicit]?.fps || tl.fps;
+          const spd = clipSpeed(item);
+          const startFrame = Math.max(fromF, item.rec);
+          const srcFrame = item.in + ((startFrame - item.rec) * sfps * spd) / tl.fps;
+          return { file: got.file, startS: Math.max(0, srcFrame / sfps), sourceLabel: got.label };
+        }
+      }
+      const got = await fileForSource(explicit, false);
+      return got ? { file: got.file, startS: Math.max(0, fromS), sourceLabel: got.label } : null;
+    }
+    const got = await fileForSource(explicit, true);
+    return got ? { file: got.file, startS: Math.max(0, fromS), sourceLabel: got.label } : null;
+  }
+
+  const audioTracks = trackIdsOf(tl.tracks, "A");
+  const candidates = [...audioTracks, "V1"];
+  for (const tid of candidates) {
+    const resolved = await resolveTrack(tid, false);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+/**
+ * Precomputes per-frame audio envelopes (`{ rms, bass, beats, fps }`) for pending cards from active timeline audio
+ * and writes them to `cards/<variant>/audio/<id>.json` so both Mac `cardsDraw` and server rendering receive `card.audio`.
+ */
+export async function prepareCardAudio(
+  editId: string,
+  variant: string,
+  tl: Timeline,
+  cards: PlannedCard[],
+  fps: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!cards.length) return;
+  const planLines = cards.some((c) => !c.at) ? (readStep(editId, "plan")?.plans.find((p) => p.name === variant)?.lines ?? []) : [];
+  for (const c of cards) {
+    if (signal?.aborted) return;
+    const outFile = cardAudioFile(editId, variant, c.id);
+    if (!outFile) continue;
+    let win: { from: number; to: number } | null = null;
+    if (c.at) {
+      win = placeAt(tl, c.at, c.anchor);
+    } else {
+      const line = planLines.find((l) => l.take.first === c.first && l.take.last === c.last)?.line;
+      const w = line ? cardWindow(tl, line, c.whole) : null;
+      if (w) win = { from: w.rec / tl.fps, to: (w.rec + w.len) / tl.fps };
+    }
+    if (!win || !(win.to > win.from)) {
+      await rm(outFile, { force: true }).catch(() => {});
+      continue;
+    }
+    const durS = Math.min(MAX_CARD_SECONDS, Math.max(MIN_CARD_SECONDS, c.seconds || win.to - win.from));
+    try {
+      const resolved = await resolveTimelineAudio(tl, editId, win.from, win.to);
+      if (!resolved) {
+        await rm(outFile, { force: true }).catch(() => {});
+        continue;
+      }
+      const env = await extractAudioEnvelope(resolved.file, fps, resolved.startS, durS, signal);
+      await mkdir(path.dirname(outFile), { recursive: true });
+      await writeFile(outFile, JSON.stringify(env));
+    } catch {
+      await rm(outFile, { force: true }).catch(() => {});
+    }
+  }
+}
 
 const isTimeoutError = (e: unknown): boolean => {
   for (let x: unknown = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) {
@@ -247,23 +411,67 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
   };
   /** An AI call may be made: at most MAX_CALLS for a version, the last of them only after a fix, counted before the call. */
   const spend = async () => st.calls < MAX_CALLS - (st.fixed ? 0 : 1) && !!(await save({ ...st, calls: st.calls + 1 }));
-  /** Asks a Mac to draw the script: a `cards-draw` step, tried again by the queue as any device step is (three attempts in all), unless the script threw. */
-  const ask = async (script: string) => {
-    await mkdir(cardsDir(edit.id, variant), { recursive: true });
-    if (script) await writeFile(scriptFile(edit.id, variant), script);
-    await rm(path.join(cardsDir(edit.id, variant), "draw"), { recursive: true, force: true });
-    withdraw(db, vid);
-    enqueueJob(db, edit.workspaceId, vid, CARDS_DRAW_KIND, actor, true, "edit_jobs");
-    await save({ ...st, draws: st.draws + 1, askedAt: clock.now(), threw: undefined });
-    return new Waiting(WAKE_S);
-  };
 
   // looked for every time the step wakes, and before any AI call
   const todo = (st.cards ?? []).filter((c) => !st.kept?.includes(c.id));
   const needsAlpha = todo.some((c) => c.mode === "overlay" || c.customScript === true);
   const status = macStatus(actor, needsAlpha);
   const on = status === "ok";
+  const useServer = status === "offline" && serverDraw.enabled;
   const macWhy = status === "needs_update" ? NEEDS_UPDATE : NO_MAC;
+  const { w: previewW, h: previewH } = previewSize(tl);
+  const policy = resolveEditPolicy(edit, { portrait: previewH > previewW, plan: !!tl.plan });
+
+  /** Draws pending cards via paired Mac (preferred when online) or headless server renderer fallback when offline. */
+  const runDraw = async (script: string): Promise<Waiting | null> => {
+    await mkdir(cardsDir(edit.id, variant), { recursive: true });
+    if (script) await writeFile(scriptFile(edit.id, variant), script);
+    const drawDir = path.join(cardsDir(edit.id, variant), "draw");
+    await rm(drawDir, { recursive: true, force: true });
+    const requested = (st.cards ?? []).filter((c) => !st.kept?.includes(c.id));
+    await prepareCardAudio(edit.id, variant, tl, requested, st.fps ?? Math.min(tl.fps, MAX_FPS), signal);
+    if (on) {
+      withdraw(db, vid);
+      enqueueJob(db, edit.workspaceId, vid, CARDS_DRAW_KIND, actor, true, "edit_jobs");
+      await save({ ...st, draws: st.draws + 1, askedAt: clock.now(), threw: undefined });
+      return new Waiting(WAKE_S);
+    }
+    withdraw(db, vid);
+    await save({ ...st, draws: st.draws + 1, askedAt: undefined, threw: undefined });
+    const payload = buildCardsDraw(edit.id, variant, st, tl);
+    if (!payload) {
+      await end("the cards could not be prepared for server rendering");
+      return null;
+    }
+    const res = await serverDraw.render(payload, drawDir, signal);
+    const whole = !res.error;
+    const arrived = whole || !st.looked ? await takeDraw(edit.id, variant, requested) : [];
+    const arrivedSet = new Set(arrived);
+    const nextCards = arrivedSet.size
+      ? (st.cards ?? []).map((c) => (arrivedSet.has(c.id) ? { ...c, rev: (c.rev ?? 0) + 1 } : c))
+      : st.cards;
+    const drawnSet = new Set([...st.drawn, ...arrived]);
+    const drawn = (nextCards ?? []).filter((c) => drawnSet.has(c.id) && existsSync(cardClipFile(edit.id, variant, c)!)).map((c) => c.id);
+    const threw = !whole && st.draws === 1 && scriptThrew(res.error) ? res.error : undefined;
+    await save({ ...st, cards: nextCards, askedAt: undefined, drawn, threw });
+    if (!whole && !threw) {
+      await end(st.looked ? `the corrected cards were not drawn (${res.error})` : res.error);
+      return null;
+    }
+    if (whole && !arrived.length) {
+      await end(st.looked ? "the corrected cards were not drawn (the server rendered no card)" : "the server rendered no card");
+      return null;
+    }
+    if (whole) {
+      const missing = requested.filter((c) => !arrived.includes(c.id));
+      if (missing.length) {
+        await end(`the server did not render ${missing.map((c) => `“${c.text || c.id}”`).join(", ")}`);
+        return null;
+      }
+    }
+    return null;
+  };
+
   if (st.askedAt) {
     const row = draw(db, vid);
     const waited = clock.now() - st.askedAt;
@@ -291,10 +499,10 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
     if (whole && !arrived.length) return end(st.looked ? "the corrected cards were not drawn (the Mac sent no card)" : "the Mac sent no card");
     if (whole) {
       const missing = requested.filter((c) => !arrived.includes(c.id));
-      if (missing.length) return end(`the Mac did not send ${missing.map((c) => `“${c.text}”`).join(", ")}`);
+      if (missing.length) return end(`the Mac did not send ${missing.map((c) => `“${c.text || c.id}”`).join(", ")}`);
     }
   }
-  if (!on) return end(macWhy);
+  if (!on && !useServer) return end(macWhy);
   const allCustom = !!st.cards && !st.replan && todo.length > 0 && todo.every((c) => c.customScript === true);
   // the animation style is the workspace's (store.ts ownerOf); the AI calls below stay the asker's (actor)
   const owner = ownerOf(edit);
@@ -337,7 +545,15 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       } else {
         if (!(await spend())) return end();
         const packText = [await workspaceSetup(edit, 6000), await planPackText(actor)].filter(Boolean).join("\n\n");
-        const picked = (await answer(actor, planPrompt({ lines, brief, packText, ...(feedback.length ? { notes: notesPrompt(feedback) } : {}) }), [], (t) => parsePlan(t, lines), signal)).slice(0, slots);
+        const picked = (
+          await answer(
+            actor,
+            planPrompt({ lines, brief, packText, policy, width: previewW, height: previewH, ...(feedback.length ? { notes: notesPrompt(feedback) } : {}) }),
+            [],
+            (t) => parsePlan(t, lines),
+            signal,
+          )
+        ).slice(0, slots);
         const { w, h } = previewSize(tl);
         const free = Array.from({ length: MAX_CARDS }, (_, k) => `c${k + 1}`).filter((id) => !keepIds.includes(id));
         const fresh: PlannedCard[] = picked.map((p, k) => {
@@ -349,13 +565,15 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
             first: l.first,
             last: l.last,
             line: l.text,
-            seconds: Math.min(MAX_CARD_SECONDS, Math.max(1.2, Math.round(rawSeconds * 1000) / 1000)),
+            seconds: Math.min(MAX_CARD_SECONDS, Math.max(MIN_CARD_SECONDS, Math.round(rawSeconds * 1000) / 1000)),
             ...(p.whole ? { whole: true as const } : {}),
           };
         });
         for (const c of fresh) {
           const sf = cardScriptFile(edit.id, variant, c.id);
           if (sf) await rm(sf, { force: true });
+          const af = cardAudioFile(edit.id, variant, c.id);
+          if (af) await rm(af, { force: true });
         }
         const cards = [...keep, ...fresh];
         await save({
@@ -377,16 +595,22 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
     const pending = st.cards!.filter((c) => !st.kept?.includes(c.id));
     const aiCards = pending.filter((c) => !c.customScript);
     const pendingAllCustom = pending.length > 0 && aiCards.length === 0;
-    const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: aiCards.length ? aiCards : pending };
+    const frame: FrameInput = { brief, width: st.width!, height: st.height!, fps: st.fps!, cards: aiCards.length ? aiCards : pending, policy };
     if (st.draws === 0) {
-      // Direct custom scripts fast-path: skip server AI script generation and queue Mac draw directly
-      if (pendingAllCustom) throw await ask("");
-      if (!(await spend())) return end();
-      const pictures = await stylePictures(owner, style!, MAKE_PICTURES);
-      throw await ask(await answer(actor, makePrompt({ ...frame, made: pictures.made, inspirations: pictures.inspirations }), pictures.images, parseScript, signal));
+      // Direct custom scripts fast-path: skip server AI script generation and draw directly
+      if (pendingAllCustom) {
+        const w = await runDraw("");
+        if (w) throw w;
+      } else {
+        if (!(await spend())) return end();
+        const pictures = await stylePictures(owner, style!, MAKE_PICTURES);
+        const w = await runDraw(await answer(actor, makePrompt({ ...frame, made: pictures.made, inspirations: pictures.inspirations }), pictures.images, parseScript, signal));
+        if (w) throw w;
+      }
+      if (st.done) return st;
     }
     if (st.threw) {
-      // Never overwrite direct custom scripts with a server AI rewrite; surface exact Mac error for surgical repair
+      // Never overwrite direct custom scripts with a server AI rewrite; surface exact renderer error for surgical repair
       const thrownIdx = /\bCard (\d+) of \d+\b/.exec(st.threw);
       const thrownCard = thrownIdx ? pending[Number(thrownIdx[1]) - 1] : undefined;
       if (pendingAllCustom || thrownCard?.customScript) return end(st.threw);
@@ -397,10 +621,12 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       // in words alone, so a model the person runs themselves can answer it; an answer with no script in it is no fix
       const fixed = await answer(actor, fixPrompt({ ...frame, script, error: st.threw }), [], parseLook, signal);
       if (!fixed || fixed === script) return end(st.threw);
-      throw await ask(fixed);
+      const w = await runDraw(fixed);
+      if (w) throw w;
+      if (st.done) return st;
     }
-    // Skip lookPrompt AI auto-rewrite when all pending cards use direct custom scripts
-    if (!pendingAllCustom) {
+    // Skip lookPrompt AI auto-rewrite when all pending cards use direct custom scripts or when drawing offline on server
+    if (on && !pendingAllCustom) {
       const shown = aiCards.filter((c) => st.drawn.includes(c.id));
       // the stills on one sheet. Stills that cannot be laid out are not looked at: the cards are drawn, and no call is made
       const sheet = !shown.length || st.looked || st.draws >= MAX_DRAWS ? null : await lookSheet(owner, edit.id, variant, shown.map((c) => c.id), frame.width, frame.height).catch((e) => {
@@ -412,7 +638,11 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
         const pictures = await stylePictures(owner, style!, LOOK_PICTURES);
         const script = await readFile(scriptFile(edit.id, variant), "utf8");
         const fixed = await answer(actor, lookPrompt({ ...frame, cards: shown, script, columns: sheet.columns, pictures: pictures.images.length }), [sheet.image, ...pictures.images], parseLook, signal);
-        if (fixed && fixed !== script) throw await ask(fixed);
+        if (fixed && fixed !== script) {
+          const w = await runDraw(fixed);
+          if (w) throw w;
+          if (st.done) return st;
+        }
       }
     }
   } catch (e) {
@@ -431,7 +661,7 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
   for (const c of (st.cards ?? []).filter((x) => st.drawn.includes(x.id))) {
     const p = await probe(cardClipFile(editId, variant, c)!).catch(() => null);
     if (!p?.width || !p.duration) {
-      left.push(`the clip of “${c.text}” could not be read`);
+      left.push(`the clip of “${c.text || c.id}” could not be read`);
       continue;
     }
     const key = `card-${c.id}`;
@@ -452,7 +682,7 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
       },
     });
   }
-  const had = Object.values(draft.timeline?.sources ?? {}).some((s) => s.file);
+  const had = Object.entries(draft.timeline?.sources ?? {}).some(([k, s]) => isCardSource(k, s));
   let placed = st.placed;
   if (clips.length || had) {
     const laid = placeCards(draft.timeline, clips);
@@ -505,7 +735,7 @@ export async function syncCardsAfterCut(
       : st.done
         ? new Set(st.drawn.filter((id) => {
             const c = st.cards?.find((x) => x.id === id);
-            return c && !(st.left ?? []).some((n) => n.includes(`“${c.text}”`));
+            return c && !(st.left ?? []).some((n) => n.includes(`“${c.text || c.id}”`));
           }))
         : new Set<string>()
     : new Set<string>();
@@ -685,6 +915,8 @@ export async function resetCardsForReplan(
     for (const s of STILLS) await rm(cardFile(editId, variant, c.id, s)!, { force: true });
     const sf = cardScriptFile(editId, variant, c.id);
     if (sf) await rm(sf, { force: true });
+    const af = cardAudioFile(editId, variant, c.id);
+    if (af) await rm(af, { force: true });
   }
   await rm(sheetFile(editId, variant), { force: true });
   const next: CardsState = {
@@ -752,7 +984,7 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
   const styleId = validEditAnim ?? (hasCustom ? "custom" : editAnim);
   const draft = readDraft(edit.id, variant);
   if (!styleId) {
-    if (draft && Object.values(draft.timeline?.sources ?? {}).some((s) => s.file)) {
+    if (draft && Object.entries(draft.timeline?.sources ?? {}).some(([k, s]) => isCardSource(k, s))) {
       const laid = placeCards(draft.timeline, []);
       const ai = `${AI_NOTE} (cards)`;
       await saveDraft(edit.id, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], ...(draft.due ? { due: draft.due } : {}) });
@@ -761,7 +993,6 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     return;
   }
   if (!draft) throw new Error(`No draft ${variant} to put cards on`);
-  if (draft.timeline.plan) return; // a planned edit's texts are its plan's (plan.ts)
   try {
     let st = existing;
     // the edit was given another style since: drop non-custom AI cards, preserving any direct customScript cards;
@@ -781,6 +1012,8 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
           for (const s of STILLS) await rm(cardFile(edit.id, variant, c.id, s)!, { force: true });
           const sf = cardScriptFile(edit.id, variant, c.id);
           if (sf) await rm(sf, { force: true });
+          const af = cardAudioFile(edit.id, variant, c.id);
+          if (af) await rm(af, { force: true });
         }
         if (dropped.length) {
           await rm(scriptFile(edit.id, variant), { force: true });
@@ -821,7 +1054,7 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     if (!st.done) st = await make(ctx, draft.timeline, st);
     if (signal.aborted) return;
     // an edit in passes: the drawn cards wait on a look sheet for the person's go or note (todo.ts, POST …/jobs/:job/go)
-    if (edit.style?.passes && st.drawn.length && !st.go) st = await lookSheetWait(edit.id, variant, ownerOf(edit), st);
+    if (edit.style?.passes && st.drawn.length && !st.go && (st.sheet || macOn(ownerOf(edit)))) st = await lookSheetWait(edit.id, variant, ownerOf(edit), st);
     await place(edit.id, variant, st);
   } catch (e) {
     if (e instanceof Waiting || signal.aborted) throw e;

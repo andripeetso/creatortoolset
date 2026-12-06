@@ -59,6 +59,9 @@ const cutsOf = (edit: EditMeta, variants: string[]) => variants.slice(0, MAX_CUT
 type Row = Pick<JobRow, "id" | "kind" | "state" | "error"> & { version_id: string };
 const bad = (r: Row) => r.state === "failed" || r.state === "needs_key";
 
+/** Edits whose first-cut Director's pass has been claimed in-process while directorPass updates edit.json. */
+const directorClaimed = new Set<string>();
+
 export function runEnded(job: JobRow): void {
   try {
     const vid = job.version_id ?? "";
@@ -72,14 +75,18 @@ export function runEnded(job: JobRow): void {
     const who = job.actor || edit.createdBy;
     const recipients = who !== edit.createdBy ? [who, edit.createdBy] : [who];
     const variant = variantOf(row);
+    const variantBusy = !!variant && rows.some((r) => (variantOf(r) === variant || variantOf(r) === "") && (r.state === "queued" || r.state === "running"));
     const directorDueNow =
       row.kind === "file" &&
       row.state === "done" &&
       !!variant &&
-      !rows.some((r) => (variantOf(r) === variant || variantOf(r) === "") && (r.state === "queued" || r.state === "running")) &&
+      !variantBusy &&
+      !nextPass(edit, variant) &&
       !!edit.directorPending &&
       edit.flags?.director !== false &&
-      !edit.directed;
+      !edit.directed &&
+      !directorClaimed.has(edit.id);
+    if (directorDueNow) directorClaimed.add(edit.id);
     const willDirect = directorDueNow && canStartEditTurn(edit.createdBy, edit.id, isAdminHere(edit.createdBy), { queueIfBusy: true });
     // a draft someone sent to Review: its version's card (cut:<editId>:<variant>) ends when its preview is there, whatever
     // else still runs. The line is said once per user: an older edit:<id>:review card of this version says it only when
@@ -103,10 +110,37 @@ export function runEnded(job: JobRow): void {
         if (cutFiled || reviewFiled) filedBy.add(user);
       }
     }
+    // an on-demand critique settled for this variant: complete ONLY this variant's critique card, never a blanket
+    // edit:<id> prefix, and report a skipped/unchecked look as failed rather than triggering a fake "done" resume loop
+    const critiqueEndedBy = new Set<string>();
+    if (row.kind === "critique" && row.state === "done" && !!variant && !variantBusy) {
+      const draft = readDraft(edit.id, variant);
+      const skipped = draft?.unchecked || (!draft?.critique ? "Critique did not produce a verdict" : undefined);
+      const critEnd = skipped
+        ? {
+            status: "failed" as const,
+            detail: skipped.slice(0, 200),
+            say: `Could not check ${cutName(edit, variant)} of “${edit.name}”: ${skipped.slice(0, 200)}.`,
+            error: skipped,
+          }
+        : {
+            status: "done" as const,
+            detail: draft!.critique!.ok
+              ? "Look passed"
+              : `Found ${draft!.critique!.fails.length || 1} issue${draft!.critique!.fails.length === 1 ? "" : "s"}`,
+            say: `The look at ${cutName(edit, variant)} of “${edit.name}” is done.`,
+          };
+      for (const user of recipients) {
+        if (workEnded(user, `edit:${edit.id}:${variant}:critique`, critEnd)) critiqueEndedBy.add(user);
+      }
+    }
     // the director's pass (chat.ts): starts (or queues behind an active turn) only after the file step finishes and no
     // queued/running jobs remain for this variant (avoiding the 409 race with editor_patch while preview/file still runs)
     if (directorDueNow) {
-      void import("./chat").then((m) => m.directorPass(edit, variant, willDirect)).catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`));
+      void import("./chat")
+        .then((m) => m.directorPass(edit, variant, willDirect))
+        .catch((e) => console.warn(`[editor] director ${edit.id}: ${e}`))
+        .finally(() => directorClaimed.delete(edit.id));
     }
     let end: Parameters<typeof workEnded>[2] = { status: "done", detail: willDirect ? "Director's pass" : "Done" };
     let waits: string | null = null; // the line the person's phones get, when the run left them something
@@ -118,10 +152,14 @@ export function runEnded(job: JobRow): void {
       const said = row.state === "needs_key" ? "needs setup" : "did not finish";
       end = { status: "failed", detail: why ?? "Failed", say: `${what} ${said}${why ? `: ${why}` : "."}`, ...(row.error ? { error: row.error } : {}) };
       waits = `${said[0]!.toUpperCase()}${said.slice(1)}${why ? `: ${why}` : ""}`;
-      // a version's own job failed for good (or a whole-edit job failed while cut cards were running): end those cut cards now
+      // a version's own job failed for good (or a whole-edit job failed while cut cards were running): end those cut/critique cards now
       const cutId = variant ? `cut:${edit.id}:${variant}` : `cut:${edit.id}`;
       for (const user of recipients) {
-        if (workEnded(user, cutId, end)) ownFailedBy.add(user);
+        const cutFailed = workEnded(user, cutId, end);
+        const critFailed = variant
+          ? workEnded(user, `edit:${edit.id}:${variant}:critique`, cutFailed ? { status: end.status, detail: end.detail, error: end.error } : end)
+          : false;
+        if (cutFailed || critFailed) ownFailedBy.add(user);
       }
     }
     if (rows.some((r) => r.state === "queued" || r.state === "running")) return;
@@ -163,9 +201,13 @@ export function runEnded(job: JobRow): void {
     }
     // the person's phones hear of a run that failed or left cuts in Review, wherever it was started
     if (waits) emitEvent("waiting", { owner: who, kind: end.status === "failed" ? "failed" : "review", title: edit.name ?? "Edit", headline: waits, path: `/editor/${edit.id}`, ...(edit.projectId ? { workspace: edit.projectId } : {}) });
-    // said already for the draft that went to Review: the other cards end without a second line (tracked per user)
+    // said already for the draft that went to Review or finished critique: the remaining whole-edit cards end without a second line (tracked per user)
     for (const user of recipients) {
-      workEnded(user, `edit:${edit.id}`, filedBy.has(user) || ownFailedBy.has(user) ? { status: end.status, detail: end.detail, redone: end.redone } : end);
+      workEnded(
+        user,
+        `edit:${edit.id}`,
+        filedBy.has(user) || ownFailedBy.has(user) || critiqueEndedBy.has(user) ? { status: end.status, detail: end.detail, redone: end.redone } : end,
+      );
     }
     emitEvent("editor.changed", { edit: edit.id });
   } catch (e) {
@@ -209,9 +251,26 @@ const activeRows = (editId: string, rows: CheckRow[]) => {
 // an edit's cards run while a step of it is queued or running (assistant.ts sweepWork). An edit this store doesn't
 // have is another editor's (a plug-in's own AI Editor answers for its edits).
 checkWork("edit", (id) => {
-  const edit = readEdit(id.split(":")[1] ?? "");
+  const parts = id.split(":");
+  const edit = readEdit(parts[1] ?? "");
   if (!edit) return undefined;
   const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[];
+  if (parts[3] === "critique" && parts[2]) {
+    const variant = parts[2];
+    const relevant = rows.filter((r) => {
+      const v = r.version_id.slice(edit.id.length + 1);
+      return v === variant || v === "";
+    });
+    if (relevant.some((r) => r.state === "queued" || r.state === "running")) return null;
+    if (edit.trashedAt) return { status: "stopped", detail: "Stopped" };
+    const active = activeRows(edit.id, relevant);
+    if (active.some((r) => r.error === "Stopped")) return { status: "stopped", detail: "Stopped" };
+    const failed = active.find(bad);
+    if (failed) return { status: "failed", detail: plainWhy(failed.error)?.slice(0, 200) ?? "Failed" };
+    const draft = readDraft(edit.id, variant);
+    if (draft?.unchecked) return { status: "failed", detail: draft.unchecked.slice(0, 200) };
+    return { status: "done", detail: "Done" };
+  }
   if (rows.some((r) => r.state === "queued" || r.state === "running")) return null;
   if (edit.trashedAt) return { status: "stopped", detail: "Stopped" };
   const active = activeRows(edit.id, rows);
@@ -223,7 +282,7 @@ checkWork("cut", (id) => {
   const parts = id.split(":");
   const edit = readEdit(parts[1] ?? "");
   if (!edit) return undefined;
-  const variant = parts.slice(2).join(":");
+  const variant = parts[2] ?? "";
   const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[];
   const relevant = variant
     ? rows.filter((r) => {

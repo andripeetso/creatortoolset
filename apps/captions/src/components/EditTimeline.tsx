@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Crop, Eye, EyeOff, Lock, LockOpen, Magnet, Minus, MousePointer2, MoveHorizontal, Palette, Pencil, Plus, Redo2, RotateCcw, Scissors, Smile, SquareDashed, Trash2, Undo2, Volume2, VolumeX, X } from "lucide-react";
 import { SNAP_PX, settle, snapDelta } from "@/lib/clip-drag";
 import { TimelineFrame } from "@/components/timeline/TimelineFrame";
@@ -6,7 +6,7 @@ import { useKeymap } from "@/components/nle/NleKeyboard";
 import { SpeedBox } from "@/components/nle/NleSpeedDialog";
 import { keyAction } from "@/lib/nle/keys";
 import { useTimeAxis } from "@/lib/use-time-axis";
-import { PEAKS_PER_SECOND, wavePath } from "@/lib/waveform";
+import { peakRate } from "@/lib/waveform";
 import {
   editedSpan,
   layerFor,
@@ -99,6 +99,75 @@ function peakOf(data: Float32Array): number {
   }
   return peak;
 }
+
+const OVERSCAN_PX = 300;
+const MAX_CANVAS_W = 4096;
+
+/** Viewport-clipped canvas waveform for one clip, replacing inline SVG <path> nodes that bloat DOM/layout. */
+const ClipWaveCanvas = memo(function ClipWaveCanvas({
+  data, peak, fromSec, toSec, leftPx, widthPx, heightPx, clipLeftPx, visLeft, visRight,
+}: {
+  data: Float32Array;
+  peak: number;
+  fromSec: number;
+  toSec: number;
+  leftPx: number;
+  widthPx: number;
+  heightPx: number;
+  clipLeftPx: number;
+  visLeft: number;
+  visRight: number;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const absLeft = clipLeftPx + leftPx;
+  const absRight = absLeft + widthPx;
+  const drawAbsLeft = Math.max(absLeft, visLeft);
+  const drawAbsRight = Math.min(absRight, visRight);
+  const drawW = Math.min(MAX_CANVAS_W, Math.ceil(drawAbsRight - drawAbsLeft));
+  const relLeft = drawAbsLeft - clipLeftPx;
+  const h = Math.max(8, Math.round(heightPx - 4));
+
+  useEffect(() => {
+    const cv = ref.current;
+    if (!cv || drawW <= 0 || widthPx <= 0 || toSec <= fromSec) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const pw = Math.max(1, Math.round(drawW * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
+    if (cv.width !== pw) cv.width = pw;
+    if (cv.height !== ph) cv.height = ph;
+    const g = cv.getContext("2d");
+    if (!g) return;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, drawW, h);
+    g.fillStyle = "rgba(255, 255, 255, 0.35)";
+    const rate = peakRate(data);
+    const spanSec = toSec - fromSec;
+    const startSec = fromSec + ((drawAbsLeft - absLeft) / widthPx) * spanSec;
+    const secPerPx = spanSec / widthPx;
+    const mid = h / 2;
+    const norm = peak || 1;
+    for (let px = 0; px < drawW; px++) {
+      const a = Math.max(0, Math.floor((startSec + px * secPerPx) * rate));
+      const b = Math.min(data.length, Math.max(a + 1, Math.ceil((startSec + (px + 1) * secPerPx) * rate)));
+      if (a >= data.length) break;
+      let v = 0;
+      for (let i = a; i < b; i++) if (data[i] > v) v = data[i];
+      if (v <= 0) continue;
+      const amp = Math.min(1, Math.sqrt(v / norm)) * mid;
+      if (amp > 0.25) g.fillRect(px, mid - amp, 1, Math.max(1, amp * 2));
+    }
+  }, [data, peak, fromSec, toSec, absLeft, widthPx, drawAbsLeft, drawW, h]);
+
+  if (drawW <= 0) return null;
+  return (
+    <canvas
+      ref={ref}
+      aria-hidden
+      className="pointer-events-none absolute top-0.5 h-[calc(100%-4px)]"
+      style={{ left: relLeft, width: drawW }}
+    />
+  );
+});
 type Drag =
   | { kind: "scrub"; tap?: number; lane?: boolean }
   | { kind: "pan"; x0: number; left0: number }
@@ -217,17 +286,27 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   const sel = items.find((i) => i.key === selected);
   const hole = placeholders?.find((p) => p.id === "new");
   const picked = !selected ? [] : pickedHere.includes(selected) ? pickedHere : [selected];
-  const waveOf = useMemo(() => {
-    const out: Record<string, { d: string; n: number }> = {};
-    for (const t of view.tracks) {
-      const data = t.id[0] === "A" ? waves?.[t.id] ?? waves?.["*"] : undefined;
-      if (!data?.length) continue;
-      let peak = 0;
-      for (const v of data) if (v > peak) peak = v;
-      for (const it of t.items) out[it.key] = wavePath(data, it.rec / view.fps, (it.rec + it.len) / view.fps, peak);
-    }
-    return out;
-  }, [waves, view]);
+  // quantized horizontal viewport in lane coordinates for clipping clip canvases and virtualizing word spans
+  const [viewport, setViewport] = useState({ left: 0, width: 1600 });
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const sync = () => {
+      const left = Math.floor(el.scrollLeft / 100) * 100;
+      const width = el.clientWidth > 0 ? Math.ceil(el.clientWidth / 100) * 100 : 1600;
+      setViewport((prev) => (prev.left === left && prev.width === width ? prev : { left, width }));
+    };
+    sync();
+    el.addEventListener("scroll", sync, { passive: true });
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", sync);
+      ro?.disconnect();
+    };
+  }, []);
+  const visLeft = Math.max(0, viewport.left - OVERSCAN_PX);
+  const visRight = viewport.left + viewport.width + OVERSCAN_PX;
   // lanes: the draft's, the ones added here, and any an edit moves something to
   const lanes = [...new Set([...view.tracks.map((t) => t.id), ...layers, ...(edits ?? []).flatMap((e) => (e.track ? [e.track] : []))])]
     .sort((a, b) => rank(a) - rank(b))
@@ -421,66 +500,68 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   const [speedOf, setSpeedOf] = useState<TimelineItem | null>(null);
   const speedable = (it: TimelineItem) => it.track === "V1" && rules?.speed !== false && unlocked(it);
   const speedOff = (it: TimelineItem) => (editOf[it.key]?.head || editOf[it.key]?.tail ? "Undo its trim first: a shot's length or its speed, one at a time" : undefined);
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyRef.current = (e: KeyboardEvent) => {
+    const t = e.target as HTMLElement | null;
+    if (e.defaultPrevented || t?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+    const k = e.key.toLowerCase();
+    const mod = e.metaKey || e.ctrlKey;
+    const texting = mod && !!window.getSelection()?.toString(); // copying words off the page stays the browser's
+    const a = keyAction(e, keys) ?? (!edit ? null
+      : mod && !e.altKey && !e.shiftKey && k === "k" ? "split"
+        : !mod && !e.altKey && k === "y" ? "slip"
+          : !mod && e.key === "{" ? "rippleStart" : !mod && e.key === "}" ? "rippleEnd"
+            : e.key === "Escape" ? "deselect" : null)
+      ?? (e.key === "_" ? "zoomOut" : null);
+    const near = group.length ? group : underPlayhead();
+    let done = true;
+    // ⌘+ / ⌘- stay the browser's page zoom here; Review has no markers, so ⇧↑ / ⇧↓ jump cuts as ↑ / ↓ do
+    if (mod && (a === "zoomIn" || a === "zoomOut" || a === "zoomFit")) done = false;
+    else if (a === "zoomIn") zoomBy(1.5);
+    else if (a === "zoomOut") zoomBy(1 / 1.5);
+    else if (a === "zoomFit") zoomTo(1);
+    else if (a === "prevEdit" || a === "prevMarker") jumpCut(-1);
+    else if (a === "nextEdit" || a === "nextMarker") jumpCut(1);
+    else if (!edit) done = false;
+    else if (a === "split") splitHere();
+    else if (a === "selectAll") selectAll();
+    else if (a === "copy" && !texting && group.length) done = !!copyGroup();
+    else if (a === "cut" && !texting && group.length) {
+      const copied = copyGroup();
+      if (copied) removeToggle(copied);
+      done = !!copied;
+    } else if (a === "paste" && clip.length) pasteAt(playF);
+    else if (a === "snap") setSnapOn((v) => !v);
+    else if (a === "toolSelect") setTool("select");
+    else if (a === "toolBlade") setTool(tool === "blade" ? "select" : "blade");
+    else if (a === "slip") setTool(tool === "slip" ? "select" : "slip");
+    else if (a === "toolStretch") {
+      const shot = (group.length ? group : underPlayhead()).find(speedable);
+      if (shot && !speedOff(shot)) setSpeedOf(shot);
+      else done = false;
+    } else if (a === "rippleStart" && near.length) trimTo(near, "head");
+    else if (a === "rippleEnd" && near.length) trimTo(near, "tail");
+    else if (a === "nudgeBack" && group.length) nudgeBy(group, -1);
+    else if (a === "nudgeBack5" && group.length) nudgeBy(group, -5);
+    else if (a === "nudgeOn" && group.length) nudgeBy(group, 1);
+    else if (a === "nudgeOn5" && group.length) nudgeBy(group, 5);
+    else if ((a === "delete" || a === "rippleDelete") && holePicked && hole) {
+      onPlaceholder?.(null);
+      setHolePicked(false);
+    } else if ((a === "delete" || a === "rippleDelete") && group.length) removeToggle(group);
+    else if (a === "deselect") {
+      setTool("select");
+      setHolePicked(false);
+      setPicked([]);
+      done = false; // Esc goes on to the page too (it drops the comment's range)
+    } else done = false;
+    if (done) e.preventDefault();
+  };
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (e.defaultPrevented || t?.closest?.("input, textarea, select, [contenteditable=true]")) return;
-      const k = e.key.toLowerCase();
-      const mod = e.metaKey || e.ctrlKey;
-      const texting = mod && !!window.getSelection()?.toString(); // copying words off the page stays the browser's
-      const a = keyAction(e, keys) ?? (!edit ? null
-        : mod && !e.altKey && !e.shiftKey && k === "k" ? "split"
-          : !mod && !e.altKey && k === "y" ? "slip"
-            : !mod && e.key === "{" ? "rippleStart" : !mod && e.key === "}" ? "rippleEnd"
-              : e.key === "Escape" ? "deselect" : null)
-        ?? (e.key === "_" ? "zoomOut" : null);
-      const near = group.length ? group : underPlayhead();
-      let done = true;
-      // ⌘+ / ⌘- stay the browser's page zoom here; Review has no markers, so ⇧↑ / ⇧↓ jump cuts as ↑ / ↓ do
-      if (mod && (a === "zoomIn" || a === "zoomOut" || a === "zoomFit")) done = false;
-      else if (a === "zoomIn") zoomBy(1.5);
-      else if (a === "zoomOut") zoomBy(1 / 1.5);
-      else if (a === "zoomFit") zoomTo(1);
-      else if (a === "prevEdit" || a === "prevMarker") jumpCut(-1);
-      else if (a === "nextEdit" || a === "nextMarker") jumpCut(1);
-      else if (!edit) done = false;
-      else if (a === "split") splitHere();
-      else if (a === "selectAll") selectAll();
-      else if (a === "copy" && !texting && group.length) done = !!copyGroup();
-      else if (a === "cut" && !texting && group.length) {
-        const copied = copyGroup();
-        if (copied) removeToggle(copied);
-        done = !!copied;
-      } else if (a === "paste" && clip.length) pasteAt(playF);
-      else if (a === "snap") setSnapOn((v) => !v);
-      else if (a === "toolSelect") setTool("select");
-      else if (a === "toolBlade") setTool(tool === "blade" ? "select" : "blade");
-      else if (a === "slip") setTool(tool === "slip" ? "select" : "slip");
-      else if (a === "toolStretch") {
-        const shot = (group.length ? group : underPlayhead()).find(speedable);
-        if (shot && !speedOff(shot)) setSpeedOf(shot);
-        else done = false;
-      } else if (a === "rippleStart" && near.length) trimTo(near, "head");
-      else if (a === "rippleEnd" && near.length) trimTo(near, "tail");
-      else if (a === "nudgeBack" && group.length) nudgeBy(group, -1);
-      else if (a === "nudgeBack5" && group.length) nudgeBy(group, -5);
-      else if (a === "nudgeOn" && group.length) nudgeBy(group, 1);
-      else if (a === "nudgeOn5" && group.length) nudgeBy(group, 5);
-      else if ((a === "delete" || a === "rippleDelete") && holePicked && hole) {
-        onPlaceholder?.(null);
-        setHolePicked(false);
-      } else if ((a === "delete" || a === "rippleDelete") && group.length) removeToggle(group);
-      else if (a === "deselect") {
-        setTool("select");
-        setHolePicked(false);
-        setPicked([]);
-        done = false; // Esc goes on to the page too (it drops the comment's range)
-      } else done = false;
-      if (done) e.preventDefault();
-    };
+    const onKey = (e: KeyboardEvent) => onKeyRef.current(e);
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  });
+  }, []);
 
   // a press on the timeline takes the keys back from a text box: the press itself can't move the focus, it
   // keeps the browser from selecting text
@@ -980,12 +1061,17 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   const handles = (editable(it, "head") || editable(it, "tail")) && !blade && tool !== "slip";
                   // its own sound reaches under what its edges were pulled out to; the cut's sound only under its own span
                   const own = ownWave(it);
-                  let wave: { d: string; n: number; left: number; width: number } | null = null;
+                  const laneData = t.id[0] === "A" ? (waves?.[t.id] ?? waves?.["*"]) : undefined;
+                  let wave: { data: Float32Array; peak: number; fromSec: number; toSec: number; leftPx: number; widthPx: number } | null = null;
                   if (own?.length) {
+                    const rate = peakRate(own);
                     const from = ((it.before ?? 0) + v.slip - v.head) / fps;
-                    const [a, b] = [Math.max(0, from), Math.min(own.length / PEAKS_PER_SECOND, from + span.len / fps)];
-                    if (b > a) wave = { ...wavePath(own, a, b, peakOf(own)), left: x((a - from) * fps), width: x((b - a) * fps) };
-                  } else if (waveOf[it.key]) wave = { ...waveOf[it.key], left: x(v.head), width: x(it.len) };
+                    const [a, b] = [Math.max(0, from), Math.min(own.length / rate, from + span.len / fps)];
+                    if (b > a) wave = { data: own, peak: peakOf(own), fromSec: a, toSec: b, leftPx: x((a - from) * fps), widthPx: x((b - a) * fps) };
+                  } else if (laneData?.length) {
+                    wave = { data: laneData, peak: peakOf(laneData), fromSec: it.rec / fps, toSec: (it.rec + it.len) / fps, leftPx: x(v.head), widthPx: x(it.len) };
+                  }
+                  const clipLeft = x(span.rec);
                   return (
                     <button key={it.key} data-key={it.key}
                       title={`${it.label}${it.detail ? `\n${it.detail}` : ""}`}
@@ -995,7 +1081,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                         TRACK_COLOR[it.track] ?? TRACK_COLOR.V4
                       } ${selected === it.key || picked.includes(it.key) || marked?.includes(it.key) ? "z-10 ring-2 ring-white" : e || changed ? "ring-1 ring-amber-300" : ""} ${
                         edit && it.track !== "V1" && it.track !== "A1" && !e?.remove ? "cursor-grab" : ""}`}
-                      style={{ left: x(span.rec), width: Math.max(2, x(span.len) - 1), ...(e?.remove ? { background: REMOVED } : {}),
+                      style={{ left: clipLeft, width: Math.max(2, x(span.len) - 1), ...(e?.remove ? { background: REMOVED } : {}),
                         ...(it.off || e?.off ? { opacity: 0.35 } : {}),
                         ...(blade ? { cursor: RAZOR } : slipping ? { cursor: "ew-resize" } : {}) }}
                       onPointerLeave={() => blade && setBladeAt(null)}>
@@ -1004,11 +1090,18 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                           style={{ left: x(bladeAt.f - span.rec) }} />
                       )}
                       {wave && (
-                        <svg viewBox={`0 -1 ${wave.n} 2`} preserveAspectRatio="none" aria-hidden
-                          className="pointer-events-none absolute top-0.5 h-[calc(100%-4px)] text-white/35"
-                          style={{ left: wave.left, width: wave.width }}>
-                          <path d={wave.d} fill="currentColor" />
-                        </svg>
+                        <ClipWaveCanvas
+                          data={wave.data}
+                          peak={wave.peak}
+                          fromSec={wave.fromSec}
+                          toSec={wave.toSec}
+                          leftPx={wave.leftPx}
+                          widthPx={wave.widthPx}
+                          heightPx={heights[t.id] ?? 28}
+                          clipLeftPx={clipLeft}
+                          visLeft={visLeft}
+                          visRight={visRight}
+                        />
                       )}
                       {v.head > 0 && <span className="pointer-events-none absolute inset-y-0 left-0" style={{ width: x(v.head), background: ADDED }} />}
                       {v.tail > 0 && <span className="pointer-events-none absolute inset-y-0 right-0" style={{ width: x(v.tail), background: ADDED }} />}
@@ -1091,10 +1184,15 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
             <div className="flex h-4 border-t border-zinc-900/80">
               <div className="sticky left-0 z-20 shrink-0 bg-zinc-950 px-1.5 text-[9px] text-zinc-600" style={{ width: LW }}>Words</div>
               <div className="relative flex-1">
-                {view.words.map((w) => (
-                  <span key={`${w.rs}-${w.t}`} className="absolute truncate text-[9px] leading-4 text-zinc-500"
-                    style={{ left: x(w.rs), width: Math.max(8, x(w.re - w.rs)) }}>{w.t}</span>
-                ))}
+                {view.words.map((w) => {
+                  const wl = x(w.rs);
+                  const ww = Math.max(8, x(w.re - w.rs));
+                  if (wl + ww < visLeft || wl > visRight) return null;
+                  return (
+                    <span key={`${w.rs}-${w.t}`} className="absolute truncate text-[9px] leading-4 text-zinc-500"
+                      style={{ left: wl, width: ww }}>{w.t}</span>
+                  );
+                })}
               </div>
             </div>
           )}

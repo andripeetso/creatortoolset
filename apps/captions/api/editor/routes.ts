@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { EDIT_FEEDBACK_TEXT_MAX, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, type EditSlot, type EditStep, type EditSummary, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
+import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
@@ -9,15 +9,15 @@ import { enqueueJob } from "../library/jobs";
 import { wordsOf, type TimedWord } from "../library/transcribe";
 import { onUploadDone } from "../library/upload-done";
 import { ZipFile } from "yazl";
-import { exportGaps, handoverReadme } from "./carry";
+import { exportGaps, handoverManifest, handoverReadme } from "./carry";
 import { toFcp7Xml, toFcpxml } from "./fcpxml";
 import { footageTargetFor } from "./ingest";
 import { notTyped } from "./own-words";
-import { LINK_TTL_S, mediaPaths, safeEditFile } from "./media";
+import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "./media";
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serial, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -39,8 +39,8 @@ import path from "node:path";
 import { describeEdits } from "../../contracts/edit-summary";
 import { cleanEdits } from "../../contracts/edit-timeline";
 import type { TimelineSource } from "../../contracts/editor";
-import { applyEdits, draftView, EditRefused } from "./edits";
-import { applyCommentEdits, AUTHOR, openComments, reviseComment, reviseImages, wordsFor } from "./revise";
+import { applyEdits, clampFades, draftView, EditRefused } from "./edits";
+import { applyCommentEdits, AUTHOR, canonicalReviseHash, openComments, remapPendingComments, reviseComment, reviseImages, wordsFor } from "./revise";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
 import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
@@ -49,7 +49,7 @@ import { formatOf, fromSentBack, SentBackRefused, sentBackSummary } from "./sent
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources } from "../../contracts/timeline-import";
 import { handCheck, refusal } from "../../src/lib/nle/check";
 import { fromNle, toNle } from "../../src/lib/nle/draft";
-import type { NleTimeline } from "../../src/lib/nle/model";
+import type { NleItem, NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
 import { previewFile, previewSize, rendersOf } from "./preview";
 import { rhythmReport } from "./rhythm";
@@ -85,12 +85,202 @@ import { getWorkspace, resolveProjectId } from "../lib/workshop/workspace";
 
 export const editorApp = new Hono<{ Variables: AuthVars }>();
 
+/** Max library sources an edit can hold (raised from 50 for full vlogs, documentaries, and multi-clip projects). */
+const MAX_SOURCES = 500;
+
+/** Full unified V1..V9 / A1..A9 capability set for direct timeline composition (`compose: true`). */
+const COMPOSE_VIDEO_FIELDS = ["zoom", "pan", "tilt", "rot", "opacity", "speed", "fade_in", "fade_out", "enabled", "flip", "crop", "freeze", "hidden"];
+const COMPOSE_AUDIO_FIELDS = ["gain_db", "speed", "fade_in", "fade_out", "enabled", "mute"];
+const COMPOSE_RENDERS: Renders = {
+  edj_version: 2,
+  tracks: {
+    ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`V${i + 1}`, COMPOSE_VIDEO_FIELDS])),
+    ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`A${i + 1}`, COMPOSE_AUDIO_FIELDS])),
+  },
+};
+
+const parseMode = (raw: unknown): EditMode | undefined =>
+  typeof raw === "string" && (EDIT_MODES as readonly string[]).includes(raw) ? (raw as EditMode) : undefined;
+
+const parsePolicyPatch = (raw: unknown): EditPolicyPatch | undefined =>
+  raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as EditPolicyPatch) : undefined;
+
+const isProbeReady = (row: { kind?: string | null } | undefined, probe: ProbeSummary | null): boolean =>
+  !!row && !!probe && (probe.duration > 0 || (probe.width > 0 && probe.height > 0 && (row.kind === "image" || !probe.acodec)));
+
+/**
+ * Normalizes a `compose: true` timeline payload (accepting either full `NleTimeline` or shorthand
+ * `{ width?, height?, fps?, name?, sources?, tracks, markers? }` where each track is an item array or `{ name?, items }`)
+ * into an `NleTimeline` ready for source resolution and deterministic repair.
+ */
+function normalizeComposeInput(raw: unknown, prev: Timeline): NleTimeline | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (!obj.tracks || typeof obj.tracks !== "object" || Array.isArray(obj.tracks)) return null;
+  const hdr = obj.timeline && typeof obj.timeline === "object" && !Array.isArray(obj.timeline) ? (obj.timeline as Record<string, unknown>) : obj;
+  const rawFps = Number(hdr.fps ?? prev.fps);
+  const fps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : prev.fps || 25;
+  const rawW = Number(hdr.width ?? prev.width);
+  const rawH = Number(hdr.height ?? prev.height);
+  const width = Number.isFinite(rawW) && rawW >= 2 ? Math.round(rawW) : prev.width || 1080;
+  const height = Number.isFinite(rawH) && rawH >= 2 ? Math.round(rawH) : prev.height || 1920;
+  const name = typeof hdr.name === "string" && hdr.name.trim() ? hdr.name.trim() : prev.name;
+
+  const rawSources = obj.sources && typeof obj.sources === "object" && !Array.isArray(obj.sources) ? (obj.sources as NleTimeline["sources"]) : {};
+  const sources: NleTimeline["sources"] = { ...rawSources };
+  const tracks: NleTimeline["tracks"] = {};
+
+  for (const [id, rawTr] of Object.entries(obj.tracks as Record<string, unknown>)) {
+    const arr = Array.isArray(rawTr)
+      ? rawTr
+      : rawTr && typeof rawTr === "object" && Array.isArray((rawTr as { items?: unknown }).items)
+        ? (rawTr as { items: unknown[] }).items
+        : null;
+    if (!arr) {
+      tracks[id] = rawTr as NleTimeline["tracks"][string];
+      continue;
+    }
+    const trObj = !Array.isArray(rawTr) && rawTr && typeof rawTr === "object" ? (rawTr as Record<string, unknown>) : {};
+    const trackName = typeof trObj.name === "string" && trObj.name.trim() ? trObj.name.trim() : isTrackId(id) ? defaultTrackName(id as AnyTrackId) : id;
+    const items: NleItem[] = [];
+    for (const rawIt of arr) {
+      if (!rawIt || typeof rawIt !== "object" || Array.isArray(rawIt)) continue;
+      const it = { ...(rawIt as Record<string, unknown>) } as NleItem & Record<string, unknown>;
+      // Map camelCase aliases to NLE snake_case fields
+      if (it.gainDb !== undefined && it.gain_db === undefined) {
+        it.gain_db = it.gainDb as number;
+        delete it.gainDb;
+      }
+      if (it.fadeIn !== undefined && it.fade_in === undefined) {
+        it.fade_in = it.fadeIn as number;
+        delete it.fadeIn;
+      }
+      if (it.fadeOut !== undefined && it.fade_out === undefined) {
+        it.fade_out = it.fadeOut as number;
+        delete it.fadeOut;
+      }
+      if (typeof it.src === "string" && it.src && !sources[it.src]) {
+        const existing = prev.sources[it.src];
+        sources[it.src] = existing
+          ? ({ ...existing } as NleTimeline["sources"][string])
+          : ({ versionId: it.src } as unknown as NleTimeline["sources"][string]);
+      }
+      items.push(it);
+    }
+    tracks[id] = {
+      ...(trObj as Record<string, unknown>),
+      name: trackName,
+      items,
+    } as NleTimeline["tracks"][string];
+  }
+
+  const markers = Array.isArray(obj.markers) ? (obj.markers as NleTimeline["markers"]) : [];
+  return {
+    ...(typeof obj.edj_version === "number" ? { edj_version: obj.edj_version } : {}),
+    timeline: { name, fps, width, height },
+    sources,
+    tracks,
+    markers,
+  };
+}
+
+/**
+ * Deterministic repair pass for `compose: true` timelines after authoritative library metadata is loaded:
+ * fills missing track names, sorts items by `rec`, resolves missing `in`/`rec`/`len` defaults (4s for stills),
+ * clamps `in`/`len` to real clip durations, prevents same-track overlaps, and clamps fades/opacity/gain.
+ */
+function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]): void {
+  const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 25;
+  const rawW = nle.timeline?.width;
+  const rawH = nle.timeline?.height;
+  nle.timeline = {
+    name: typeof nle.timeline?.name === "string" && nle.timeline.name.trim() ? nle.timeline.name.trim() : "Timeline",
+    fps: tlFps,
+    width: typeof rawW === "number" && Number.isFinite(rawW) && rawW >= 2 ? Math.round(rawW) : 1080,
+    height: typeof rawH === "number" && Number.isFinite(rawH) && rawH >= 2 ? Math.round(rawH) : 1920,
+  };
+  for (const [id, tr] of Object.entries(nle.tracks)) {
+    if (!tr || !Array.isArray(tr.items)) continue;
+    if ((!tr.name || typeof tr.name !== "string") && isTrackId(id)) tr.name = defaultTrackName(id as AnyTrackId);
+    // Preserve input order on equal or missing `rec`
+    const indexed = tr.items.map((it, idx) => ({ it, idx }));
+    indexed.sort((a, b) => {
+      const ra = typeof a.it.rec === "number" && Number.isFinite(a.it.rec) ? a.it.rec : Number.POSITIVE_INFINITY;
+      const rb = typeof b.it.rec === "number" && Number.isFinite(b.it.rec) ? b.it.rec : Number.POSITIVE_INFINITY;
+      return ra === rb ? a.idx - b.idx : ra - rb;
+    });
+    let cursor = 0;
+    const repaired: NleItem[] = [];
+    for (const { it } of indexed) {
+      const rec = typeof it.rec === "number" && Number.isFinite(it.rec) ? Math.max(cursor, Math.round(it.rec)) : cursor;
+      it.rec = rec;
+      if (it.speed !== undefined && typeof it.speed === "number" && Number.isFinite(it.speed)) {
+        it.speed = Math.max(0.25, Math.min(4, it.speed));
+      }
+      const src = sources[it.src];
+      const still = !!src && (isStillSource(src) || (typeof src.dur === "number" && src.dur === 0));
+      let srcIn = typeof it.in === "number" && Number.isFinite(it.in) ? Math.max(0, Math.round(it.in)) : 0;
+      let len = typeof it.len === "number" && Number.isFinite(it.len) ? Math.max(1, Math.round(it.len)) : 0;
+      if (src) {
+        if (still || it.freeze) {
+          srcIn = still ? 0 : Math.min(srcIn, Math.max(0, (src.dur || 1) - 1));
+          if (!len) len = Math.max(1, Math.round(tlFps * 4));
+        } else if (typeof src.dur === "number" && Number.isFinite(src.dur) && src.dur > 0) {
+          srcIn = Math.min(srcIn, Math.max(0, src.dur - 1));
+          const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
+          const spd = typeof it.speed === "number" && it.speed > 0 ? it.speed : 1;
+          const rate = (srcFps / tlFps) * spd;
+          let maxAvail = Math.max(1, Math.floor((src.dur - srcIn) / rate));
+          while (maxAvail > 1 && srcIn + Math.ceil(maxAvail * rate - 1e-6) > src.dur) maxAvail--;
+          if (!len || len > maxAvail) len = maxAvail;
+        } else if (!len) {
+          len = Math.max(1, Math.round(tlFps * 4));
+        }
+      } else if (!len) {
+        len = Math.max(1, Math.round(tlFps * 4));
+      }
+      it.in = srcIn;
+      it.len = len;
+      if (typeof it.opacity === "number" && Number.isFinite(it.opacity)) it.opacity = Math.max(0, Math.min(1, it.opacity));
+      if (typeof it.gain_db === "number" && Number.isFinite(it.gain_db)) it.gain_db = Math.max(-60, Math.min(30, it.gain_db));
+      if (it.fade_in !== undefined || it.fade_out !== undefined) {
+        if (typeof it.fade_in === "number" && Number.isFinite(it.fade_in)) it.fade_in = Math.max(0, Math.round(it.fade_in));
+        else delete it.fade_in;
+        if (typeof it.fade_out === "number" && Number.isFinite(it.fade_out)) it.fade_out = Math.max(0, Math.round(it.fade_out));
+        else delete it.fade_out;
+        clampFades(it as unknown as Item, it.len);
+      }
+      repaired.push(it);
+      cursor = it.rec + it.len;
+    }
+    tr.items = repaired;
+  }
+}
+
 type C = Context<{ Variables: AuthVars }>;
 const notFound = (c: C) => c.json({ error: "Not found", code: "not_found" }, 404);
 const body = async (c: C): Promise<Record<string, unknown>> => {
   const b = (await c.req.json().catch(() => null)) as unknown;
   return b && typeof b === "object" && !Array.isArray(b) ? (b as Record<string, unknown>) : {};
 };
+
+/** Parses an optimistic-concurrency revision from `body.baseRev` or `If-Match` (`"rev-N"`, `W/"rev-N"`, or `N`). */
+function parseExpectedRev(c: C, b?: Record<string, unknown>): { rev?: number; invalid?: boolean } {
+  const rawBody = b?.baseRev;
+  if (rawBody !== undefined && rawBody !== null) {
+    if (typeof rawBody === "number" && Number.isInteger(rawBody) && rawBody >= 0) return { rev: rawBody };
+    return { invalid: true };
+  }
+  const ifMatch = c.req.header("if-match")?.trim();
+  if (!ifMatch || ifMatch === "*") return {};
+  const m = /^(?:W\/)?"?(?:rev-)?(\d+)"?$/i.exec(ifMatch);
+  if (!m) return { invalid: true };
+  const parsed = Number(m[1]);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? { rev: parsed } : { invalid: true };
+}
+
+const versionConflict = (c: C, err: VersionConflictError) =>
+  c.json({ error: err.message, code: "version_conflict", currentRev: err.currentRev }, 409);
 
 /** A request an AI makes (one of its tools' own calls, or one with an AI key), not the person at their own screen. */
 const viaTool = (c: C) => !!innerCall.getStore() || (!!c.req.header("authorization") && !c.get("clientSession"));
@@ -126,7 +316,11 @@ onEvent("review.changes", async ({ asset, owner }) => {
     if (!variant) continue;
     const newest = Math.max(0, ...((await readMeta(asset))?.versions ?? []).map((v) => v.n));
     const open = (await readComments(asset)).filter((x) => x.version === newest && !x.parentId && !x.resolved && x.text.trim());
-    await addFeedback(e.id, open.map((x) => ({ at: x.createdAt, from: "review" as const, variant, ...(x.t !== undefined ? { t: x.t } : {}), text: x.text, by: x.user ?? x.author })));
+    await serialFor(e.id, async () => {
+      const cur = readEdit(e.id);
+      if (!cur || cur.trashedAt) return;
+      await addFeedback(e.id, open.map((x) => ({ at: x.createdAt, from: "review" as const, variant, ...(x.t !== undefined ? { t: x.t } : {}), text: x.text, by: x.user ?? x.author })));
+    });
     return;
   }
 });
@@ -151,16 +345,52 @@ onEvent("review.approved", async ({ asset, owner, by, n }) => {
 });
 
 editorApp.post("/", async (c) => {
-  const user = c.get("user").username;
+  const userObj = c.get("user");
+  const user = userObj.username;
   try {
     const b = await body(c);
+    const rawSources = Array.isArray(b.sources) ? [...new Set(b.sources.filter((s): s is string => typeof s === "string"))] : [];
+    const rawUploads = Array.isArray(b.uploads) ? [...new Set(b.uploads.filter((s): s is string => typeof s === "string"))] : [];
+    if (rawSources.length > MAX_SOURCES || rawUploads.length > MAX_SOURCES) {
+      return c.json({ error: `An edit takes up to ${MAX_SOURCES} clips`, code: "invalid" }, 400);
+    }
+    const mode = parseMode(b.mode);
+    const policyPatch = parsePolicyPatch(b.policy);
     // made in the project asked for, if it is the person's, else the one they are in
-    const projectId = await resolveProjectId(c.get("user"), typeof b.projectId === "string" ? b.projectId : null);
-    const e = await createEdit(user, b, viaTool(c), projectId);
+    const projectId = await resolveProjectId(userObj, typeof b.projectId === "string" ? b.projectId : null);
+    let e: EditMeta | null;
+    if (mode === "direct" && !rawSources.length && !rawUploads.length) {
+      const owner = (projectId && (await getWorkspace(userObj)).projects.find((p) => p.id === projectId)?.owner) || user;
+      e = await createEdit(user, b, viaTool(c), projectId, homeOf(owner));
+    } else if (rawSources.length > STORE_MAX_SOURCES) {
+      if (!(await editSources(user, rawSources))) return notFound(c);
+      e = await createEdit(user, { ...b, sources: rawSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId);
+    } else {
+      e = await createEdit(user, b, viaTool(c), projectId);
+    }
+    if (!e) return notFound(c);
     const turn = jobTurn(c.req.header("authorization"));
-    if (e && b.directorPending === true && turn && !unattended(user, turn)) await saveEdit({ ...e, directorPending: true as const });
-    if (e) await fileIntoProjects(user, () => listFor(c.get("user")));
-    return e ? c.json({ id: e.id }) : notFound(c);
+    const nextMeta: EditMeta = {
+      ...e,
+      ...(rawSources.length > STORE_MAX_SOURCES ? { sources: rawSources } : {}),
+      ...(mode ? { mode } : {}),
+      ...(policyPatch ? { policy: resolveEditPolicy({ ...e, policy: policyPatch }) } : {}),
+      ...(b.directorPending === true && turn && !unattended(user, turn) ? { directorPending: true as const } : {}),
+    };
+    if (nextMeta !== e && (rawSources.length > STORE_MAX_SOURCES || mode || policyPatch || nextMeta.directorPending)) {
+      await saveEdit(nextMeta);
+      e = nextMeta;
+    }
+    if (mode === "direct") {
+      const built = rawSources.length ? clipsTimeline(`${e.name} v1`, rawSources, e.size) : null;
+      const timeline: Timeline =
+        built && built.placed > 0
+          ? built.timeline
+          : { name: `${e.name} v1`, fps: 25, width: e.size?.w ?? 1080, height: e.size?.h ?? 1920, sources: {}, tracks: emptyTracks(), markers: [] };
+      await saveDraft(e.id, "v1", { timeline, notes: [] });
+    }
+    await fileIntoProjects(user, () => listFor(userObj));
+    return c.json({ id: e.id });
   } catch (e) {
     if (e instanceof NoCollection) return notFound(c);
     if (e instanceof NoStyle) return c.json({ error: e.message, code: "not_found" }, 404);
@@ -226,18 +456,20 @@ function newestStill(id: string, names: string[]): { asset: string; n: number } 
   return best && { asset: best.asset, n: best.n };
 }
 
-/** A timeline with `ids` laid end to end in order: video on V1 (with linked A1 when it has sound), audio on A1.
- *  `unread`: how many of the skipped the Media Library has not read yet (the others have no video or sound: a still). */
+/** A timeline with `ids` laid end to end in order: video and still images (4s default) on V1 (with linked A1 when
+ *  video has sound), audio-only clips on A1. `unread`: how many of the skipped the Media Library has not read yet. */
 function clipsTimeline(name: string, ids: string[], size?: { w: number; h: number } | null): { timeline: Timeline; placed: number; skipped: number; unread: number } {
-  const rowOf = libraryDb().prepare("SELECT a.title, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
-  const ready: { id: string; src: ReturnType<typeof sourceOf>; sound: boolean }[] = [];
+  const rowOf = libraryDb().prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?");
+  const ready: { id: string; src: ReturnType<typeof sourceOf>; sound: boolean; still: boolean }[] = [];
   let unread = 0;
   for (const id of ids) {
-    const row = rowOf.get(id) as { title: string; probe: string | null } | undefined;
+    const row = rowOf.get(id) as { title: string; kind?: string | null; probe: string | null } | undefined;
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
     if (!probe) unread++;
-    if (!row || !probe?.duration) continue;
-    ready.push({ id, src: sourceOf(id, row.title, probe), sound: mayHaveAudio(probe) });
+    if (!isProbeReady(row, probe)) continue;
+    const src = sourceOf(id, row!.title, probe!, row!.kind ?? undefined);
+    const still = isStillSource(src);
+    ready.push({ id, src, sound: !still && mayHaveAudio(probe!), still });
   }
   const lead = ready.find((r) => r.src.w > 0)?.src ?? ready[0]?.src;
   const fps = lead?.fps || 25;
@@ -246,9 +478,9 @@ function clipsTimeline(name: string, ids: string[], size?: { w: number; h: numbe
   const timeline: Timeline = { name, fps, width, height, sources: {}, tracks: emptyTracks(), markers: [] };
   let rec = 0;
   let placed = 0;
-  for (const { id, src, sound } of ready) {
+  for (const { id, src, sound, still } of ready) {
     if (!(src.w > 0 || sound)) continue;
-    const len = Math.floor((src.dur * fps) / src.fps);
+    const len = still ? Math.max(1, Math.round(fps * 4)) : Math.floor((src.dur * fps) / src.fps);
     if (len < 1) continue;
     timeline.sources[id] = src;
     placed++;
@@ -267,7 +499,7 @@ function clipsTimeline(name: string, ids: string[], size?: { w: number; h: numbe
 /**
  * An edit with one timeline (v1) in the workspace the person works in, for editing by hand. With no `sources`, v1 is
  * empty (default style's size, else 1080 × 1920; 25 fps). With `sources` (library version ids in the same workspace),
- * those clips are laid end to end on v1 so the timeline opens with all of them ready.
+ * those clips (video, still images, or audio) are laid end to end on v1 so the timeline opens with all of them ready.
  */
 editorApp.post("/empty", async (c) => {
   const user = c.get("user");
@@ -276,22 +508,33 @@ editorApp.post("/empty", async (c) => {
   const owner = (projectId && (await getWorkspace(user)).projects.find((p) => p.id === projectId)?.owner) || user.username;
   const sources = Array.isArray(b.sources) ? [...new Set(b.sources.filter((s): s is string => typeof s === "string"))] : [];
   if (sources.length > MAX_SOURCES) return c.json({ error: `An edit takes up to ${MAX_SOURCES} clips`, code: "invalid" }, 400);
+  const mode = parseMode(b.mode);
+  const policyPatch = parsePolicyPatch(b.policy);
   let built: ReturnType<typeof clipsTimeline> | null = null;
   if (sources.length) {
     if (!(await editSources(user.username, sources))) return notFound(c);
     built = clipsTimeline("", sources);
-    // not read yet: a moment later it works; read, with nothing to lay (a still, a broken file): it never will
+    // not read yet: a moment later it works; read, with nothing to lay (a broken/empty file): it never will
     if (!built.placed)
       return built.unread
         ? c.json({ error: "These clips are still being read by the Media Library — try again in a moment", code: "conflict" }, 409)
-        : c.json({ error: "These clips have no video or sound", code: "invalid" }, 400);
+        : c.json({ error: "These clips have no video, image, or sound", code: "invalid" }, 400);
   }
   const name = typeof b.name === "string" && b.name.trim() ? { name: b.name } : {};
   const placedSources = built ? Object.keys(built.timeline.sources) : [];
-  const e = placedSources.length
-    ? await createEdit(user.username, { ...name, sources: placedSources }, viaTool(c), projectId)
+  let e = placedSources.length
+    ? await createEdit(user.username, { ...name, sources: placedSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId)
     : await createEdit(user.username, name, viaTool(c), projectId, homeOf(owner));
   if (!e) return notFound(c);
+  if (placedSources.length > STORE_MAX_SOURCES || mode || policyPatch) {
+    e = {
+      ...e,
+      ...(placedSources.length > STORE_MAX_SOURCES ? { sources: placedSources } : {}),
+      ...(mode ? { mode } : {}),
+      ...(policyPatch ? { policy: resolveEditPolicy({ ...e, policy: policyPatch }) } : {}),
+    };
+    await saveEdit(e);
+  }
   if (built) {
     built.timeline.name = `${e.name} v1`;
     if (e.size?.w) built.timeline.width = e.size.w;
@@ -464,39 +707,45 @@ editorApp.delete("/styles/proposals/:id", async (c) => ((await dismiss(c.get("us
 /** Changes the fields sent. `addNotes` adds a line under the notes the style has (one it already holds is not added twice). */
 editorApp.put("/styles/:id", async (c) => {
   const user = c.get("user").username;
+  const ws = (await currentWorkspaceId(c.get("user"))) ?? undefined;
   const b = await body(c);
   if (notesNotTyped(c, b)) return c.json({ error: NOT_TYPED, code: "not_typed" }, 409);
-  const theirs = playbookBy(c, b, findStyle(user, c.req.param("id")));
+  const theirs = playbookBy(c, b, findStyle(user, c.req.param("id"), ws));
   if (theirs) return c.json({ error: theirs, code: "theirs" }, 409);
   if (typeof b.addNotes === "string" && b.addNotes.trim()) {
-    const had = findStyle(user, c.req.param("id"))?.notes ?? "";
+    const had = findStyle(user, c.req.param("id"), ws)?.notes ?? "";
     const add = b.addNotes.trim();
     b.notes = had.toLowerCase().includes(add.toLowerCase()) ? had : [had, add].filter(Boolean).join("\n");
   }
-  const changed = updateStyle(user, c.req.param("id"), b);
+  const changed = updateStyle(user, c.req.param("id"), b, ws);
   if (!changed) return notFound(c);
   return typeof changed === "string" ? c.json({ error: changed, code: "invalid" }, 400) : c.json(changed);
 });
 
 // a deleted style takes the edits finished with it along (finished.ts)
-editorApp.delete("/styles/:id", (c) => {
+editorApp.delete("/styles/:id", async (c) => {
   const user = c.get("user").username;
-  if (!deleteStyle(user, c.req.param("id"))) return notFound(c);
+  const ws = (await currentWorkspaceId(c.get("user"))) ?? undefined;
+  if (!deleteStyle(user, c.req.param("id"), ws)) return notFound(c);
   forgetFinished(user, c.req.param("id"));
   return c.json({ ok: true });
 });
 
 // the edits the person finished in a style, newest first, and × on one: it never counts for a style again
-editorApp.get("/styles/:id/finished", (c) => {
+editorApp.get("/styles/:id/finished", async (c) => {
   const user = c.get("user").username;
-  return findStyle(user, c.req.param("id")) ? c.json(finishedOf(user, c.req.param("id"))) : notFound(c);
+  const ws = (await currentWorkspaceId(c.get("user"))) ?? undefined;
+  return findStyle(user, c.req.param("id"), ws) ? c.json(finishedOf(user, c.req.param("id"))) : notFound(c);
 });
 
 editorApp.delete("/styles/:id/finished/:editId", async (c) =>
   (await removeFinished(c.get("user").username, c.req.param("id"), c.req.param("editId"))) ? c.json({ ok: true }) : notFound(c));
 
 // × on what an approved edit taught the style (styles.ts removeLearned)
-editorApp.delete("/styles/:id/learned/:editId", (c) => (removeLearned(c.get("user").username, c.req.param("id"), c.req.param("editId")) ? c.json({ ok: true }) : notFound(c)));
+editorApp.delete("/styles/:id/learned/:editId", async (c) => {
+  const ws = (await currentWorkspaceId(c.get("user"))) ?? undefined;
+  return removeLearned(c.get("user").username, c.req.param("id"), c.req.param("editId"), ws) ? c.json({ ok: true }) : notFound(c);
+});
 
 // the person's animation styles and their pictures (animation-styles.ts); before /:id, as the styles are
 editorApp.route("/animation-styles", animationApp);
@@ -578,7 +827,9 @@ editorApp.get("/:id/proxies", (c) => proxies(c, { draft: c.req.query("draft") },
 
 editorApp.get("/:id", async (c) => {
   const r = await load(c);
-  return r ? c.json(viewFor(r)) : notFound(c);
+  if (!r) return notFound(c);
+  c.header("ETag", `"rev-${r.e.rev ?? 0}"`);
+  return c.json(viewFor(r));
 });
 
 editorApp.patch("/:id", async (c) => {
@@ -587,6 +838,8 @@ editorApp.patch("/:id", async (c) => {
   let patch;
   let styled: Partial<EditMeta> = {};
   const b = await body(c);
+  const expected = parseExpectedRev(c, b);
+  if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   try {
     patch = await cleanBrief(b, r.user, r.e.workspaceId, ownerOf(r.e));
     // `style` puts an editing style's choices on the edit, under what this patch sets itself; null takes the style off
@@ -624,83 +877,100 @@ editorApp.patch("/:id", async (c) => {
       addSteps.push({ id, values, hasValues });
     }
   }
+  const mode = parseMode(b.mode);
+  const policyPatch = parsePolicyPatch(b.policy);
   const hasStepDelta = patch.steps === undefined && (addSteps.length > 0 || removeSteps.size > 0);
   delete patch.framing; // set per source in a later step
-  // written on the uploads' chain from the edit as it is then: an upload finishing meanwhile keeps its clip (uploadFinished)
-  const e = await serial(async () => {
-    const now = readEdit(r.e.id);
-    if (!now) return null;
-    let nextSteps = patch.steps;
-    if (hasStepDelta) {
-      const merged = (now.steps ?? [])
-        .filter((s) => !removeSteps.has(s.id.toLowerCase()))
-        .map((s) => ({ id: s.id, values: { ...s.values } }));
-      for (const add of addSteps) {
-        const idx = merged.findIndex((s) => s.id.toLowerCase() === add.id.toLowerCase());
-        if (idx >= 0) {
-          if (add.hasValues) merged[idx] = { id: merged[idx]!.id, values: { ...merged[idx]!.values, ...add.values } };
-        } else {
-          merged.push({ id: add.id, values: add.values });
+  // written on this edit's chain from the edit as it is then: an upload finishing meanwhile keeps its clip (uploadFinished)
+  let e: EditMeta | null;
+  try {
+    e = await serialFor(r.e.id, async () => {
+      const now = readEdit(r.e.id);
+      if (!now) return null;
+      let nextSteps = patch.steps;
+      if (hasStepDelta) {
+        const merged = (now.steps ?? [])
+          .filter((s) => !removeSteps.has(s.id.toLowerCase()))
+          .map((s) => ({ id: s.id, values: { ...s.values } }));
+        for (const add of addSteps) {
+          const idx = merged.findIndex((s) => s.id.toLowerCase() === add.id.toLowerCase());
+          if (idx >= 0) {
+            if (add.hasValues) merged[idx] = { id: merged[idx]!.id, values: { ...merged[idx]!.values, ...add.values } };
+          } else {
+            merged.push({ id: add.id, values: add.values });
+          }
+        }
+        const cleaned = cleanSteps(merged);
+        if (typeof cleaned !== "string") nextSteps = cleaned;
+      }
+      // a flag the patch leaves out keeps its state
+      const e: EditMeta = {
+        ...now,
+        ...styled,
+        ...patch,
+        ...(mode !== undefined ? { mode } : {}),
+        ...(nextSteps !== undefined ? { steps: nextSteps } : {}),
+        flags: { ...now.flags, ...patch.flags },
+        sources: [...new Set([...now.sources, ...add])],
+      };
+      if (b.policy === null) {
+        delete e.policy;
+      } else if (policyPatch !== undefined) {
+        e.policy = now.policy ? mergeEditPolicy(now.policy, policyPatch) : resolveEditPolicy({ ...e, policy: policyPatch });
+      }
+      if (b.style === null) {
+        delete e.style;
+        delete e.size; // an edit with no style is cut at the footage's size, as before
+      } else if (styled.style?.animation && patch.animation === undefined && now.animation === null) {
+        delete e.animation;
+      }
+      if (e.animation === null && !e.style?.animation) delete e.animation;
+      // whose words the name and the brief are now: an AI's tool's, or the person's own (finished.ts keeps only theirs)
+      const byTool = byToolAfter(now.byTool, patch, viaTool(c)).byTool;
+      if (byTool) e.byTool = byTool;
+      else delete e.byTool;
+      await saveEdit(e, expected.rev !== undefined ? { expectedRev: expected.rev } : undefined);
+      // another spoken language on an edit that was already analyzed: stop any active run and read its footage again in that language
+      let reanalyzed = false;
+      if (patch.languages !== undefined && JSON.stringify(patch.languages) !== JSON.stringify(now.languages ?? [])) {
+        const jobs = jobsOf(e.id);
+        if (jobs.some((j) => j.kind === "analyze")) {
+          if (jobs.some((j) => j.state === "running")) stopEdit(e.id);
+          enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, "analyze", r.user, true, "edit_jobs");
+          reanalyzed = true;
         }
       }
-      const cleaned = cleanSteps(merged);
-      if (typeof cleaned !== "string") nextSteps = cleaned;
-    }
-    // a flag the patch leaves out keeps its state
-    const e = {
-      ...now,
-      ...styled,
-      ...patch,
-      ...(nextSteps !== undefined ? { steps: nextSteps } : {}),
-      flags: { ...now.flags, ...patch.flags },
-      sources: [...new Set([...now.sources, ...add])],
-    };
-    if (b.style === null) {
-      delete e.style;
-      delete e.size; // an edit with no style is cut at the footage's size, as before
-    } else if (styled.style?.animation && patch.animation === undefined && now.animation === null) {
-      delete e.animation;
-    }
-    if (e.animation === null && !e.style?.animation) delete e.animation;
-    // whose words the name and the brief are now: an AI's tool's, or the person's own (finished.ts keeps only theirs)
-    const byTool = byToolAfter(now.byTool, patch, viaTool(c)).byTool;
-    if (byTool) e.byTool = byTool;
-    else delete e.byTool;
-    await saveEdit(e);
-    // another spoken language on an edit that was already analyzed: stop any active run and read its footage again in that language
-    let reanalyzed = false;
-    if (patch.languages !== undefined && JSON.stringify(patch.languages) !== JSON.stringify(now.languages ?? [])) {
-      const jobs = jobsOf(e.id);
-      if (jobs.some((j) => j.kind === "analyze")) {
-        if (jobs.some((j) => j.state === "running")) stopEdit(e.id);
-        enqueueJob(libraryDb(), e.workspaceId, `${e.id}:`, "analyze", r.user, true, "edit_jobs");
-        reanalyzed = true;
+      const liveDrafts = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
+      const render = b.render !== false;
+      const recutsCut =
+        reanalyzed ||
+        add.length > 0 ||
+        (["brief", "script", "versions", "targetS", "brollCollectionId", "intro"] as const).some((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(now[k]));
+      const stepsChanged = (patch.steps !== undefined || hasStepDelta) && JSON.stringify(e.steps ?? []) !== JSON.stringify(now.steps ?? []);
+      const voiceChanged = !!patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null);
+      const animChanged = (patch.animation !== undefined || b.style !== undefined) && animationOf(e) !== animationOf(now);
+      // another animation style on an edit with drafts: queue cards first (which chains post, sound, preview and Review)
+      if (render && !recutsCut && animChanged) {
+        if (voiceChanged) await forgetFailed(e.id);
+        await recutCards(e, liveDrafts, r.user);
       }
-    }
-    const liveDrafts = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);
-    const render = b.render !== false;
-    const recutsCut =
-      reanalyzed ||
-      add.length > 0 ||
-      (["brief", "script", "versions", "targetS", "brollCollectionId", "intro"] as const).some((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(now[k]));
-    const stepsChanged = (patch.steps !== undefined || hasStepDelta) && JSON.stringify(e.steps ?? []) !== JSON.stringify(now.steps ?? []);
-    const voiceChanged = !!patch.voice && JSON.stringify(patch.voice) !== JSON.stringify(now.voice ?? null);
-    const animChanged = (patch.animation !== undefined || b.style !== undefined) && animationOf(e) !== animationOf(now);
-    // another animation style on an edit with drafts: queue cards first (which chains post, sound, preview and Review)
-    if (render && !recutsCut && animChanged) {
-      if (voiceChanged) await forgetFailed(e.id);
-      await recutCards(e, liveDrafts, r.user);
-    }
-    // another set of post-processing steps: re-run post (or cards if staged cards await drawing), keeping the cut as it is
-    else if (render && !recutsCut && stepsChanged) {
-      if (voiceChanged) await forgetFailed(e.id);
-      await recutPost(e, liveDrafts, r.user);
-    }
-    // another voice: every version's sound is made again with it, the same cut (voice-mix.ts), as the next Review version
-    else if (render && !recutsCut && voiceChanged) await recutSound(e, liveDrafts, r.user);
-    return e;
-  });
-  return e ? c.json(viewFor(r, readEdit(e.id)!)) : notFound(c);
+      // another set of post-processing steps: re-run post (or cards if staged cards await drawing), keeping the cut as it is
+      else if (render && !recutsCut && stepsChanged) {
+        if (voiceChanged) await forgetFailed(e.id);
+        await recutPost(e, liveDrafts, r.user);
+      }
+      // another voice: every version's sound is made again with it, the same cut (voice-mix.ts), as the next Review version
+      else if (render && !recutsCut && voiceChanged) await recutSound(e, liveDrafts, r.user);
+      return e;
+    });
+  } catch (err) {
+    if (err instanceof VersionConflictError) return versionConflict(c, err);
+    throw err;
+  }
+  if (!e) return notFound(c);
+  const fresh = readEdit(e.id)!;
+  c.header("ETag", `"rev-${fresh.rev ?? 0}"`);
+  return c.json(viewFor(r, fresh));
 });
 
 /** Clears any stranded on-demand `critiqueOnly` flag on a draft before queueing a normal render/filing pipeline. */
@@ -759,7 +1029,7 @@ editorApp.post("/:id/drafts/:name/voice", async (c) => {
     const given = Object.entries((b.mix ?? {}) as Record<string, unknown>).filter(([k]) => keys[k]);
     if (b.voice !== undefined && !cleanVoice({ fx: b.voice })) return c.json({ error: "voice is off or an enhancer's id", code: "invalid" }, 400);
     if (b.voice === undefined && !given.length) return c.json({ error: "No voice of this cut in that mix", code: "invalid" }, 400);
-    const e = await serial(async () => {
+    const e = await serialFor(r.e.id, async () => {
       const now = readEdit(r.e.id);
       if (!now) return null;
       const voice = cleanVoice({
@@ -782,15 +1052,25 @@ editorApp.post("/:id/run", async (c) => {
   const b = await body(c);
   const from = b.from ?? "analyze";
   if (!EDIT_STEPS.includes(from as EditStep)) return c.json({ error: "Unknown step", code: "invalid" }, 400);
+  if (r.e.mode === "direct" && (from === "analyze" || from === "script" || from === "draft")) {
+    return c.json({ error: "Direct-mode edits are composed on the timeline directly instead of running the speech pipeline", code: "conflict" }, 409);
+  }
   const turnAi = aiScope.getStore();
   // now: cut from the footage the Media Library has ready and name the rest (plan.ts), for this run and until a run without it
-  if (!!b.now !== !!r.e.now || (turnAi && JSON.stringify(turnAi) !== JSON.stringify(r.e.ai))) {
-    const { now: _, ...rest } = r.e;
-    await saveEdit({ ...(b.now === true ? { ...rest, now: true } : rest), ...(turnAi ? { ai: turnAi } : {}) });
-  }
+  const missing = await serialFor(r.e.id, async () => {
+    const cur = readEdit(r.e.id);
+    if (!cur || cur.trashedAt) return true;
+    if (!!b.now !== !!cur.now || (turnAi && JSON.stringify(turnAi) !== JSON.stringify(cur.ai))) {
+      const { now: _, ...rest } = cur;
+      await saveEdit({ ...(b.now === true ? { ...rest, now: true } : rest), ...(turnAi ? { ai: turnAi } : {}) });
+    }
+    return false;
+  });
+  if (missing) return notFound(c);
   const db = libraryDb();
   if (from === "broll" || from === "cards") {
-    const allLive = draftNames(r.e.id).filter((n) => !r.e.marks?.[n]?.trashedAt);
+    const cur = readEdit(r.e.id) ?? r.e;
+    const allLive = draftNames(r.e.id).filter((n) => !cur.marks?.[n]?.trashedAt);
     if (typeof b.draft === "string" && !allLive.includes(b.draft)) return notFound(c);
     const targets = typeof b.draft === "string" ? [b.draft] : allLive;
     const ready = targets.filter((n) => !hasLocalSources(readDraft(r.e.id, n)?.timeline));
@@ -826,7 +1106,7 @@ editorApp.post("/:id/feedback", async (c) => {
   const db = libraryDb();
   const rebuild = b.rebuild !== false;
   const turnAi = aiScope.getStore();
-  const result = await serial(async () => {
+  const result = await serialFor(r.e.id, async () => {
     const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
     // a start over (the chat's editor_rebuild, or any rebuild-eligible feedback) while a run is going is refused before the note is kept
     if (rebuild && busy) return { conflict: true as const };
@@ -863,10 +1143,18 @@ editorApp.post("/:id/jobs/:jobId/retry", async (c) => {
     | undefined;
   if (!job) return notFound(c);
   const turnAi = aiScope.getStore();
-  if (turnAi && JSON.stringify(turnAi) !== JSON.stringify(r.e.ai)) await saveEdit({ ...r.e, ai: turnAi });
+  if (turnAi) {
+    const missing = await serialFor(r.e.id, async () => {
+      const cur = readEdit(r.e.id);
+      if (!cur || cur.trashedAt) return true;
+      if (JSON.stringify(turnAi) !== JSON.stringify(cur.ai)) await saveEdit({ ...cur, ai: turnAi });
+      return false;
+    });
+    if (missing) return notFound(c);
+  }
   // a failed or needs_key step starts again from zero; a queued, running or done one stays as it is
   enqueueJob(libraryDb(), r.e.workspaceId, job.version_id, job.kind, r.user, false, "edit_jobs");
-  return c.json(viewFor(r));
+  return c.json(viewFor(r, readEdit(r.e.id) ?? r.e));
 });
 
 /** Steps the person starts by hand (POST /:id/jobs): the whole edit's, or one version's. The others follow the step before them (engine.ts). */
@@ -890,14 +1178,21 @@ editorApp.post("/:id/jobs", async (c) => {
   }
   const db = libraryDb();
   const vid = `${r.e.id}:${variant}`;
-  // one step of an edit at a time, as Carry on and feedback wait: a preview of a cut still being drafted would be half of it
-  if (db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id)) return c.json({ error: "This edit is still being made", code: "conflict" }, 409);
   const turnAi = aiScope.getStore();
-  if (turnAi && JSON.stringify(turnAi) !== JSON.stringify(r.e.ai)) await saveEdit({ ...r.e, ai: turnAi });
-  // an edit in passes: a pass started here is recorded as the go would record it, so it is not offered again
-  if (nextPass(r.e, variant) === kind) await markPasses(r.e.id, { [variant]: kind as Pass });
-  if (!whole) await clearCritiqueOnly(r.e.id, variant);
-  enqueueJob(db, r.e.workspaceId, vid, kind, r.user, true, "edit_jobs");
+  const outcome = await serialFor(r.e.id, async () => {
+    const cur = readEdit(r.e.id);
+    if (!cur || cur.trashedAt) return "missing" as const;
+    // one step of an edit at a time, as Carry on and feedback wait: a preview of a cut still being drafted would be half of it
+    if (db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id)) return "conflict" as const;
+    if (turnAi && JSON.stringify(turnAi) !== JSON.stringify(cur.ai)) await saveEdit({ ...cur, ai: turnAi });
+    // an edit in passes: a pass started here is recorded as the go would record it, so it is not offered again
+    if (nextPass(cur, variant) === kind) await markPasses(r.e.id, { [variant]: kind as Pass });
+    if (!whole) await clearCritiqueOnly(r.e.id, variant);
+    enqueueJob(db, cur.workspaceId, vid, kind, r.user, true, "edit_jobs");
+    return "ok" as const;
+  });
+  if (outcome === "missing") return notFound(c);
+  if (outcome === "conflict") return c.json({ error: "This edit is still being made", code: "conflict" }, 409);
   return c.json(jobsOf(r.e.id).find((j) => j.kind === kind && j.variant === variant), 201);
 });
 
@@ -939,7 +1234,7 @@ editorApp.post("/:id/jobs/:job/go", async (c) => {
     if (note) return c.json({ error: "A note on the cut goes in Review or the chat; the go starts the next pass", code: "invalid" }, 400);
     // as Approve in Review gives it (passes.ts), one press at a time: a second quick press finds the pass recorded
     const p = nextPass(r.e, variant);
-    if (p && (await serial(() => approvePass(readEdit(r.e.id)!, variant, PASS_WORD[p], r.user)))) return c.json(viewFor(r, readEdit(r.e.id)!));
+    if (p && (await serialFor(r.e.id, () => approvePass(readEdit(r.e.id)!, variant, PASS_WORD[p], r.user)))) return c.json(viewFor(r, readEdit(r.e.id)!));
   }
   return c.json({ error: "Nothing here waits for a go", code: "conflict" }, 409);
 });
@@ -967,8 +1262,15 @@ editorApp.put("/:id/eyeline/:versionId", async (c) => {
   const y = (await body(c)).y;
   if (!r.e.sources.includes(v)) return notFound(c);
   if (typeof y !== "number" || !Number.isFinite(y) || y < 0 || y > 1) return c.json({ error: "y is a fraction of the picture's height, 0 to 1", code: "invalid" }, 400);
-  await saveEdit({ ...r.e, eyeline: { ...r.e.eyeline, [v]: y } });
-  return c.json(viewFor(r, readEdit(r.e.id)!));
+  const updated = await serialFor(r.e.id, async () => {
+    const cur = readEdit(r.e.id);
+    if (!cur || cur.trashedAt) return null;
+    const next = { ...cur, eyeline: { ...cur.eyeline, [v]: y } };
+    await saveEdit(next);
+    return next;
+  });
+  if (!updated) return notFound(c);
+  return c.json(viewFor(r, updated));
 });
 
 /** What analyze found, so the page can play a take from its seconds. */
@@ -1055,11 +1357,14 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
     // an AI chat that can take the turn (the one a chat message needs) revises the cut with the editor's tools and answers
     // each comment (chat.ts revisePrompt); else the revise step does it
     const comments = [...got.open].sort((a, b) => a.createdAt - b.createdAt).map((x) => reviseComment(x, got.all));
-    const applied = applyCommentEdits(d.timeline, comments);
+    const applied = applyCommentEdits(got.tl, comments);
+    const needsSave = applied.changed && !got.handAlreadyApplied && canonicalReviseHash(d.timeline) !== canonicalReviseHash(applied.timeline);
     if (applied.changed && !comments.some((cm) => cm.text || cm.drawn || cm.refs > 0 || cm.replies.length)) {
       const count = `${applied.appliedCount} timeline edit${applied.appliedCount === 1 ? "" : "s"}`;
-      await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, d.timeline.fps)})`);
-      await syncCardsAfterCut(r.e.id, name, applied.timeline);
+      if (needsSave) {
+        await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, got.tl.fps)})`);
+        await syncCardsAfterCut(r.e.id, name, applied.timeline);
+      }
       const replies = [
         ...applied.appliedComments.map((id) => ({ id, reply: "Made your timeline edits. In the next version.", resolve: true })),
         ...applied.unapplied.map((u) => ({ id: u.comment, reply: `Not done: ${u.error}. This stays open.`, resolve: false })),
@@ -1072,7 +1377,8 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
     const admin = isAdminHere(r.user);
     if (canStartEditTurn(r.user, r.e.id, admin)) {
       const unappliedIds = new Set(applied.unapplied.map((u) => u.comment));
-      const promptComments = unappliedIds.size ? comments.map((cm) => (unappliedIds.has(cm.id) ? { ...cm, edits: [] } : cm)) : comments;
+      const remapped = remapPendingComments(comments, applied.remap);
+      const promptComments = unappliedIds.size ? remapped.map((cm) => (unappliedIds.has(cm.id) ? { ...cm, edits: [] } : cm)) : remapped;
       const view = draftView(applied.timeline, wordsFor(applied.timeline));
       const attachments = await reviseImages(got.at, got.open, r.user);
       const shown = [
@@ -1081,16 +1387,22 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
           (u) => `Note: reviewer's timeline edits on comment ${u.comment} could not be applied (${JSON.stringify(u.error.replace(/[\r\n]+/g, " ").trim())}); leave it open or explain in your reply.`,
         ),
       ];
-      const prompt = revisePrompt(r.e.name, name, view, promptComments, shown, { hadAppliedEdits: applied.changed });
-      const prevCards = applied.changed ? readCards(r.e.id, name) : null;
-      if (applied.changed) {
+      const tlEnd = Math.max(0, ...Object.values(applied.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? []));
+      const revPolicy = resolveEditPolicy(r.e, {
+        plan: Boolean(applied.timeline.plan),
+        portrait: applied.timeline.height > applied.timeline.width,
+        ...(applied.timeline.fps > 0 && tlEnd > 0 ? { totalSourceDurationS: tlEnd / applied.timeline.fps } : {}),
+      });
+      const prompt = revisePrompt(r.e.name, name, view, promptComments, shown, { hadAppliedEdits: applied.changed, policy: revPolicy });
+      const prevCards = needsSave ? readCards(r.e.id, name) : null;
+      if (needsSave) {
         const count = `${applied.appliedCount} timeline edit${applied.appliedCount === 1 ? "" : "s"}`;
-        await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, d.timeline.fps)})`);
+        await saveCutDraft(c, r, name, d, applied.timeline, `in Review: ${count} on version ${got.at.n} (${describeEdits(applied.edits, got.tl.fps)})`);
         await syncCardsAfterCut(r.e.id, name, applied.timeline);
       }
       const chatId = startEditTurn(r.user, r.e, prompt, admin, attachments.images.length ? { images: attachments.images } : undefined);
       if (chatId) return c.json({ ...viewFor(r), chatId, revisedBy: "chat" as const });
-      if (applied.changed) {
+      if (needsSave) {
         await markDraft(r.e.id, name, d);
         if (prevCards) await saveCards(r.e.id, name, prevCards);
       }
@@ -1120,6 +1432,8 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   const b = await body(c);
+  const expected = parseExpectedRev(c, b);
+  if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const render = b.render !== false;
   const bad = (error: string, code: "invalid" | "conflict") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   return withVersionLock(`${r.e.id}:${name}`, async () => {
@@ -1144,6 +1458,10 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     if (!edits.length && (!render || inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
     const added = await libraryClips(r.user, r.e.workspaceId, b.sources);
     if (typeof added === "string") return bad(added, "invalid");
+    if (expected.rev !== undefined && !edits.length) {
+      const curRev = draftRev(r.e.id, name);
+      if (curRev !== expected.rev) return versionConflict(c, new VersionConflictError(curRev));
+    }
     if (edits.length) {
       let timeline;
       try {
@@ -1153,11 +1471,16 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
         throw e;
       }
       const count = `${edits.length} timeline edit${edits.length === 1 ? "" : "s"}`;
-      await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(edits, base.fps)})`);
+      try {
+        await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(edits, base.fps)})`, expected.rev);
+      } catch (err) {
+        if (err instanceof VersionConflictError) return versionConflict(c, err);
+        throw err;
+      }
       await syncCardsAfterCut(r.e.id, name, timeline);
       const addedIds = Object.keys(added);
       if (addedIds.length) {
-        const updated = await serial(async () => {
+        const updated = await serialFor(r.e.id, async () => {
           const now = readEdit(r.e.id);
           if (!now) return null;
           const next = { ...now, sources: [...new Set([...now.sources, ...addedIds])] };
@@ -1171,7 +1494,9 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       await clearCritiqueOnly(r.e.id, name);
       enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
     }
-    return c.json({ ...viewFor(r), ...(render ? {} : { staged: true }) });
+    const rev = draftRev(r.e.id, name);
+    c.header("ETag", `"rev-${rev}"`);
+    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }) });
   });
 });
 
@@ -1206,8 +1531,8 @@ async function libraryClips(user: string, workspaceId: string, raw: unknown): Pr
   for (const id of ids) {
     const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as { title: string; kind: string; probe: string | null } | undefined;
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
-    if (!row || !probe || !(probe.duration > 0 || (row.kind === "image" && probe.width > 0 && probe.height > 0))) return `${row?.title ?? "A clip"} is not ready yet`;
-    out[id] = sourceOf(id, row.title, probe, row.kind);
+    if (!isProbeReady(row, probe)) return `${row?.title ?? "A clip"} is not ready yet`;
+    out[id] = sourceOf(id, row!.title, probe!, row!.kind);
   }
   return out;
 }
@@ -1334,13 +1659,18 @@ editorApp.post("/:id/drafts/:name/answers", async (c) => {
 });
 
 /** A cut kept as the draft (the one it replaces kept as a revision), with a note of what changed, so a later chat turn knows. */
-async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<ReturnType<typeof readDraft>>, timeline: Timeline, what: string) {
+async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<ReturnType<typeof readDraft>>, timeline: Timeline, what: string, expectedRev?: number) {
   // an AI tool or key's cut (a chat's editor_cut) is not the person's own; a paired device's session is
   const by = viaTool(c) ? AI_NOTE : HAND_NOTE;
   // the earlier cuts stay with it, the last five in all, so the chat knows every change, not only the newest
   const isCut = (n: string) => n.startsWith(HAND_NOTE) || n.startsWith(AI_NOTE);
   let older = d.notes.filter(isCut).length - 4;
-  await saveDraft(r.e.id, name, { timeline, notes: [...d.notes.filter((n) => !isCut(n) || --older < 0), `${by} ${what}`] });
+  await saveDraft(
+    r.e.id,
+    name,
+    { timeline, notes: [...d.notes.filter((n) => !isCut(n) || --older < 0), `${by} ${what}`] },
+    expectedRev !== undefined ? { expectedRev } : undefined,
+  );
 }
 
 /**
@@ -1354,13 +1684,21 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   const b = await body(c);
+  const expected = parseExpectedRev(c, b);
+  if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
+  const compose = b.compose === true;
+  const render = b.render !== false;
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
-  const nle = b.timeline as NleTimeline | undefined;
-  if (!nle || typeof nle !== "object" || typeof nle.tracks !== "object" || typeof nle.sources !== "object" || typeof nle.timeline !== "object") return bad("timeline is the editor's whole timeline");
+  const rawTl = b.timeline as NleTimeline | undefined;
+  if (!compose && (!rawTl || typeof rawTl !== "object" || typeof rawTl.tracks !== "object" || typeof rawTl.sources !== "object" || typeof rawTl.timeline !== "object")) {
+    return bad("timeline is the editor's whole timeline");
+  }
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    const nle = compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
+    if (!nle) return bad("timeline must be an object with tracks");
     // Library sources added (or previously local and now relinked) must pass editSources + SQLite probe;
     // local sources stay draft-local until ingested via the editor's Process & ingest funnel.
     // Never accept `file`, `alpha`, or `rev` from the client: only server-owned card sources already in `d.timeline.sources` may carry them.
@@ -1390,12 +1728,10 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
           }
         : rest;
     }
-    const probeReady = (row: { kind?: string } | undefined, probe: ProbeSummary | null) =>
-      !!row && !!probe && (probe.duration > 0 || (row.kind === "image" && probe.width > 0 && probe.height > 0));
     for (const k of addedLib) {
       const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(k) as { title: string; kind: string; probe: string | null } | undefined;
       const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
-      if (!probeReady(row, probe)) return bad(`${row?.title ?? "A clip"} is not ready yet`, "conflict");
+      if (!isProbeReady(row, probe)) return bad(`${row?.title ?? "A clip"} is not ready yet`, "conflict");
       const { file: _ignoredFile, local: _l, localPath: _lp, localSize: _ls, mediaKind: _mk, ...rest } = sources[k]!;
       sources[k] = { ...rest, ...sourceOf(k, row!.title, probe!, row!.kind) };
     }
@@ -1458,41 +1794,52 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
         ...(kind ? { mediaKind: kind } : {}),
       };
     }
-    // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
-    // The start and end snap on their own, so clips that touched still touch.
-    const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 0;
-    for (const tr of Object.values(nle.tracks)) for (const it of Array.isArray(tr?.items) ? tr.items : []) {
-      if (!it || ![it.rec, it.in, it.len].every(Number.isFinite) || [it.rec, it.in, it.len].every(Number.isInteger)) continue;
-      if (it.rec < 0 || it.in < 0 || it.len < 1) continue;
-      const origIn = it.in;
-      const origLen = it.len;
-      const end = Math.round(it.rec + origLen);
-      it.rec = Math.round(it.rec);
-      it.len = end - it.rec;
-      it.in = Math.round(origIn);
-      const src = sources[it.src];
-      const dur = typeof src?.dur === "number" && Number.isFinite(src.dur) ? src.dur : 0;
-      if (tlFps && src && dur > 0 && src.mediaKind !== "image" && !it.freeze) {
-        const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
-        const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
-        const rate = (srcFps / tlFps) * spd;
-        if (origIn + origLen * rate <= dur + 1e-3) {
-          const need = (l: number) => Math.ceil(l * rate - 1e-6);
-          if (it.in + need(it.len) > dur) it.in = Math.floor(origIn);
-          if (it.in + need(it.len) > dur && it.len > Math.floor(origLen)) it.len--;
+    if (compose) {
+      repairComposeTimeline(nle, sources);
+    } else {
+      // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
+      // The start and end snap on their own, so clips that touched still touch.
+      const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 0;
+      for (const tr of Object.values(nle.tracks)) for (const it of Array.isArray(tr?.items) ? tr.items : []) {
+        if (!it || ![it.rec, it.in, it.len].every(Number.isFinite) || [it.rec, it.in, it.len].every(Number.isInteger)) continue;
+        if (it.rec < 0 || it.in < 0 || it.len < 1) continue;
+        const origIn = it.in;
+        const origLen = it.len;
+        const end = Math.round(it.rec + origLen);
+        it.rec = Math.round(it.rec);
+        it.len = end - it.rec;
+        it.in = Math.round(origIn);
+        const src = sources[it.src];
+        const dur = typeof src?.dur === "number" && Number.isFinite(src.dur) ? src.dur : 0;
+        if (tlFps && src && dur > 0 && src.mediaKind !== "image" && !it.freeze) {
+          const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
+          const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
+          const rate = (srcFps / tlFps) * spd;
+          if (origIn + origLen * rate <= dur + 1e-3) {
+            const need = (l: number) => Math.ceil(l * rate - 1e-6);
+            if (it.in + need(it.len) > dur) it.in = Math.floor(origIn);
+            if (it.in + need(it.len) > dur && it.len > Math.floor(origLen)) it.len--;
+          }
         }
       }
     }
     // what the draft already had that the renders don't draw (a planned edit's speeds) stays; nothing new is added
-    const problems = handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));
+    const problems = compose
+      ? handCheck({ ...nle, sources }, COMPOSE_RENDERS)
+      : handCheck({ ...nle, sources }, rendersOf(d.timeline), toNle(d.timeline));
     if (problems.length) return bad(refusal(problems));
     const timeline = fromNle({ ...nle, sources });
-    // a draft keeps its five tracks, whatever the editor sent
-    for (const t of TRACKS) timeline.tracks[t] ??= { name: t, items: [] };
-    await saveCutDraft(c, r, name, d, timeline, "on the timeline: the whole timeline saved");
+    // a draft keeps its five base tracks, whatever the editor sent
+    for (const t of TRACKS) timeline.tracks[t] ??= { name: compose ? defaultTrackName(t) : t, items: [] };
+    try {
+      await saveCutDraft(c, r, name, d, timeline, compose ? "on the timeline: composed timeline" : "on the timeline: the whole timeline saved", expected.rev);
+    } catch (err) {
+      if (err instanceof VersionConflictError) return versionConflict(c, err);
+      throw err;
+    }
     await syncCardsAfterCut(r.e.id, name, timeline);
     if (addedLib.length) {
-      const updated = await serial(async () => {
+      const updated = await serialFor(r.e.id, async () => {
         const now = readEdit(r.e.id);
         if (!now) return null;
         const next = { ...now, sources: [...new Set([...now.sources, ...addedLib])] };
@@ -1501,11 +1848,13 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       });
       if (updated) r.e = updated;
     }
-    if (!hasLocalSources(timeline)) {
+    if (render && !hasLocalSources(timeline)) {
       await clearCritiqueOnly(r.e.id, name);
       enqueueJob(db, r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
     }
-    return c.json(viewFor(r));
+    const rev = draftRev(r.e.id, name);
+    c.header("ETag", `"rev-${rev}"`);
+    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }) });
   });
 });
 
@@ -1528,6 +1877,8 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   const b = await body(c).catch(() => ({} as Record<string, unknown>));
+  const expected = parseExpectedRev(c, b);
+  if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const render = b.render !== false;
   if (b.rev !== undefined && b.reviewVersion !== undefined) {
     return c.json({ error: "Specify either rev or reviewVersion, not both", code: "invalid" }, 400);
@@ -1544,26 +1895,32 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     let restoredRev: number | undefined;
     let restoredReviewVersion: number | undefined;
-    if (b.reviewVersion !== undefined) {
-      const reviewVersion = b.reviewVersion as number;
-      const assetId = typeof b.assetId === "string" && b.assetId.trim() ? b.assetId.trim() : readStep(r.e.id, "review")?.[name]?.assetId;
-      const target = assetId ? readFiled(r.e.id, assetId, reviewVersion) : null;
-      if (!target || target.variant !== name) return notFound(c);
-      if (render && hasLocalSources(target.timeline)) {
-        return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
+    const revOpts = expected.rev !== undefined ? { expectedRev: expected.rev } : undefined;
+    try {
+      if (b.reviewVersion !== undefined) {
+        const reviewVersion = b.reviewVersion as number;
+        const assetId = typeof b.assetId === "string" && b.assetId.trim() ? b.assetId.trim() : readStep(r.e.id, "review")?.[name]?.assetId;
+        const target = assetId ? readFiled(r.e.id, assetId, reviewVersion) : null;
+        if (!target || target.variant !== name) return notFound(c);
+        if (render && hasLocalSources(target.timeline)) {
+          return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
+        }
+        if (!(await restoreFiledVersion(r.e.id, name, assetId!, reviewVersion, revOpts))) return notFound(c);
+        restoredReviewVersion = reviewVersion;
+      } else {
+        const rev = b.rev !== undefined ? (b.rev as number) : handCut(r.e.id, name, d);
+        if (rev === null) return notFound(c);
+        const peeked = await readFile(path.join(editDir(r.e.id), "drafts", `${name}.r${rev}.json`), "utf8").then((s) => JSON.parse(s) as { timeline?: Timeline }, () => null);
+        if (!peeked) return notFound(c);
+        if (render && hasLocalSources(peeked.timeline)) {
+          return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
+        }
+        if (!(await restoreRevision(r.e.id, name, rev, revOpts))) return notFound(c);
+        restoredRev = rev;
       }
-      if (!(await restoreFiledVersion(r.e.id, name, assetId!, reviewVersion))) return notFound(c);
-      restoredReviewVersion = reviewVersion;
-    } else {
-      const rev = b.rev !== undefined ? (b.rev as number) : handCut(r.e.id, name, d);
-      if (rev === null) return notFound(c);
-      const peeked = await readFile(path.join(editDir(r.e.id), "drafts", `${name}.r${rev}.json`), "utf8").then((s) => JSON.parse(s) as { timeline?: Timeline }, () => null);
-      if (!peeked) return notFound(c);
-      if (render && hasLocalSources(peeked.timeline)) {
-        return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
-      }
-      if (!(await restoreRevision(r.e.id, name, rev))) return notFound(c);
-      restoredRev = rev;
+    } catch (err) {
+      if (err instanceof VersionConflictError) return versionConflict(c, err);
+      throw err;
     }
     let restored = readDraft(r.e.id, name);
     if (restored?.timeline) {
@@ -1594,10 +1951,13 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
       await clearCritiqueOnly(r.e.id, name);
       enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
     }
+    const newRev = draftRev(r.e.id, name);
+    c.header("ETag", `"rev-${newRev}"`);
     return c.json({
       ...viewFor(r),
       restored: true,
-      ...(restoredRev !== undefined ? { rev: restoredRev } : {}),
+      rev: newRev,
+      ...(restoredRev !== undefined ? { restoredFromRev: restoredRev } : {}),
       ...(restoredReviewVersion !== undefined ? { reviewVersion: restoredReviewVersion } : {}),
       queued,
       ...(render ? {} : { staged: true }),
@@ -1612,17 +1972,24 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
 editorApp.post("/:id/drafts/:name/duplicate", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
-  const d = r && readDraft(r.e.id, name);
-  if (!r || !d) return notFound(c);
-  const taken = new Set(draftNames(r.e.id));
-  const to = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `v${n}`).find((n) => !taken.has(n));
-  if (!to) return c.json({ error: "An edit has nine versions at most: delete one for good first", code: "conflict" }, 409);
-  const title = r.e.marks?.[name]?.label ?? readStep(r.e.id, "plan")?.plans.find((p) => p.name === name)?.title ?? name;
-  const tl = d.timeline;
-  await saveDraft(r.e.id, to, { timeline: { ...tl, name: tl.name?.endsWith(name) ? `${tl.name.slice(0, -name.length)}${to}` : tl.name }, notes: d.notes });
-  await saveEdit({ ...r.e, marks: { ...r.e.marks, [to]: { label: `${title} copy`.slice(0, 120) } } });
-  if (!hasLocalSources(tl)) enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${to}`, "post", r.user, true, "edit_jobs");
-  return c.json({ name: to }, 201);
+  if (!r) return notFound(c);
+  const outcome = await serialFor(r.e.id, async () => {
+    const cur = readEdit(r.e.id);
+    const d = cur && !cur.trashedAt ? readDraft(cur.id, name) : null;
+    if (!cur || !d) return { kind: "missing" as const };
+    const taken = new Set(draftNames(cur.id));
+    const to = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `v${n}`).find((n) => !taken.has(n));
+    if (!to) return { kind: "conflict" as const };
+    const title = cur.marks?.[name]?.label ?? readStep(cur.id, "plan")?.plans.find((p) => p.name === name)?.title ?? name;
+    const tl = d.timeline;
+    await saveDraft(cur.id, to, { timeline: { ...tl, name: tl.name?.endsWith(name) ? `${tl.name.slice(0, -name.length)}${to}` : tl.name }, notes: d.notes });
+    await saveEdit({ ...cur, marks: { ...cur.marks, [to]: { label: `${title} copy`.slice(0, 120) } } });
+    if (!hasLocalSources(tl)) enqueueJob(libraryDb(), cur.workspaceId, `${cur.id}:${to}`, "post", r.user, true, "edit_jobs");
+    return { kind: "ok" as const, to };
+  });
+  if (outcome.kind === "missing") return notFound(c);
+  if (outcome.kind === "conflict") return c.json({ error: "An edit has nine versions at most: delete one for good first", code: "conflict" }, 409);
+  return c.json({ name: outcome.to }, 201);
 });
 
 /**
@@ -1694,13 +2061,21 @@ editorApp.get("/:id/drafts/:name", async (c) => {
   const timeline = redactLocalPaths(d.timeline, r.user === ownerOf(r.e));
   const spoken = wordsFor(d.timeline);
   const size = previewSize(d.timeline);
-  const rhythm = rhythmReport(d.timeline, spoken).summary;
-  return c.json({ ...d, timeline, size, rhythm, qa: qaOf(d.timeline, others), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
+  const endFrames = Math.max(0, ...Object.values(d.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? []));
+  const policy = resolveEditPolicy(r.e, {
+    plan: Boolean(d.timeline.plan),
+    portrait: d.timeline.height > d.timeline.width,
+    ...(d.timeline.fps > 0 && endFrames > 0 ? { totalSourceDurationS: endFrames / d.timeline.fps } : {}),
+  });
+  const rhythm = rhythmReport(d.timeline, spoken, policy).summary;
+  const rev = d.rev ?? 0;
+  c.header("ETag", `"rev-${rev}"`);
+  return c.json({ ...d, rev, timeline, size, rhythm, qa: qaOf(d.timeline, others, policy), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
 });
 
 /**
  * The draft for the user's own editor: OTIO, FCPXML, FCP 7 XML (`xml`, Premiere), CMX3600 EDL (`edl`, the speaker's
- * track), or all of them in a zip with a README of what each carries (with download links when the footage is in a bucket).
+ * track), renewable download/path manifest (`manifest`), or all of them in a zip with a README and bundled cards/post clips.
  */
 editorApp.get("/:id/drafts/:name/export", async (c) => {
   const r = await load(c, true);
@@ -1708,7 +2083,7 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
   const format = c.req.query("format") ?? "zip";
-  if (!["otio", "fcpxml", "xml", "edl", "zip"].includes(format)) return c.json({ error: "format is otio, fcpxml, xml, edl or zip", code: "invalid" }, 400);
+  if (!["otio", "fcpxml", "xml", "edl", "zip", "manifest"].includes(format)) return c.json({ error: "format is otio, fcpxml, xml, edl, manifest or zip", code: "invalid" }, 400);
   const tl = d.timeline;
   if (hasLocalSources(tl)) return c.json({ error: "Process and ingest local clips to Media Library before exporting", code: "local_unprocessed" }, 409);
   // read again, as the worker does: footage trashed or a library left since means no new links or download URLs
@@ -1717,9 +2092,31 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   if (footage.length && (await editSources(r.user, footage)) !== r.e.workspaceId) return notFound(c);
   if (postUnfinished(r.e.id, name)) return c.json({ error: POST_UNFINISHED, code: "post_unfinished" }, 409);
   const asker = c.req.query("device");
-  const m = await mediaPaths(r.e, Object.keys(tl.sources), tl.sources, format === "zip", asker && deviceOf(asker)?.owner === r.user ? asker : undefined);
+  const ttlDays = clampManifestTtlDays(c.req.query("ttlDays"));
+  const relative = c.req.query("relative") === "1" || c.req.query("relative") === "true";
+  const m = await mediaPaths(
+    r.e,
+    Object.keys(tl.sources),
+    tl.sources,
+    format === "zip",
+    asker && deviceOf(asker)?.owner === r.user ? asker : undefined,
+    { ttlDays, relative },
+  );
   if (m.refused && !m.refused.ok) return c.json(m.refused.body, m.refused.status);
-  Object.assign(m.files, postFiles(r.e.id, name));   // the post-processing copies, as the preview plays them
+  // Bundle post-processing copies under media/post/... in zip/relative exports instead of leaking server-disk paths
+  applyPostFiles(m, postFiles(r.e.id, name), { zip: format === "zip", relative });
+  const manifest = handoverManifest({
+    editId: r.e.id,
+    variant: name,
+    ttlDays,
+    own: m.own,
+    downloads: m.downloads,
+    relativeMap: m.relativeMap,
+  });
+  if (format === "manifest") {
+    c.header("Cache-Control", "no-store");
+    return c.json(manifest);
+  }
   const base = `${r.e.name} ${name}`.replace(/[^\w .-]+/g, "_").trim() || name;
   const otio = async () => otioText(toOtio(tl, m.files, await gradeOf(ownerOf(r.e), r.e.bundle)));
   const send = (body: string | Buffer | ReadableStream, file: string, type: string) =>
@@ -1736,9 +2133,9 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   for (const t of edlTracks(tl)) zip.addBuffer(Buffer.from(toEdl(tl, m.files, t)), `${base}/${base}${t === "V1" ? "" : `.${t}`}.edl`, at);
   zip.addBuffer(Buffer.from(handoverReadme(base, tl, exportGaps(tl, !!(await gradeOf(ownerOf(r.e), r.e.bundle))))), `${base}/README.txt`, at);
   for (const o of m.own) zip.addFile(o.file, `${base}/media/${o.name}`, at);
+  zip.addBuffer(Buffer.from(JSON.stringify(manifest, null, 2)), `${base}/media/manifest.json`, at);
   if (m.downloads.length) {
-    const hours = LINK_TTL_S / 3600;
-    const list = [`Download these into the media folder next to the timeline, then open the timeline (links work for ${hours} hours):`, ""];
+    const list = [`Download these into the media folder next to the timeline, then open the timeline (manifest TTL: ${ttlDays} days; renew via ${manifest.renewPath}):`, ""];
     for (const x of m.downloads) list.push(x.name, x.url, "");
     zip.addBuffer(Buffer.from(list.join("\n")), `${base}/media/Download media.txt`, at);
   }
@@ -1756,6 +2153,8 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   const b = await body(c);
+  const expected = parseExpectedRev(c, b);
+  if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
   const file = typeof b.file === "string" && b.file.trim() ? b.file.trim().slice(0, 200) : "timeline";
   if (typeof b.text !== "string" || !b.text.trim()) return bad("text is the timeline file's contents");
@@ -1777,23 +2176,37 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
       if (e instanceof SentBackRefused || e instanceof TimelineError) return bad(e.message);
       throw e;
     }
-    await saveCutDraft(c, r, name, d, timeline, `in another editing app: ${file} sent back (${sentBackSummary(d.timeline, timeline)})`);
+    try {
+      await saveCutDraft(c, r, name, d, timeline, `in another editing app: ${file} sent back (${sentBackSummary(d.timeline, timeline)})`, expected.rev);
+    } catch (err) {
+      if (err instanceof VersionConflictError) return versionConflict(c, err);
+      throw err;
+    }
     await syncCardsAfterCut(r.e.id, name, timeline);
     await clearCritiqueOnly(r.e.id, name);
     enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
-    return c.json(viewFor(r));
+    const rev = draftRev(r.e.id, name);
+    c.header("ETag", `"rev-${rev}"`);
+    return c.json({ ...viewFor(r), rev });
   });
 });
 
 /** Out of the trash again: the Undo of DELETE, for the same people. */
 editorApp.post("/:id/restore", async (c) => {
   const user = c.get("user").username;
-  const e = readEdit(c.req.param("id"));
+  const id = c.req.param("id");
+  const e = readEdit(id);
   const role = e?.trashedAt ? await editRole(user, { ...e, trashedAt: undefined }) : null;
   if (!e || !role) return notFound(c);
   if (!mayRename(user, e, role)) return c.json(NOT_YOURS, 403);
-  const { trashedAt: _, ...rest } = e;
-  await saveEdit(rest);
+  const restored = await serialFor(e.id, async () => {
+    const cur = readEdit(e.id);
+    if (!cur || !cur.trashedAt) return false;
+    const { trashedAt: _, ...rest } = cur;
+    await saveEdit(rest);
+    return true;
+  });
+  if (!restored) return notFound(c);
   emitEvent("editor.changed", { edit: e.id });
   return c.json({ ok: true });
 });
@@ -1804,22 +2217,28 @@ editorApp.patch("/:id/versions/:name", async (c) => {
   const name = c.req.param("name");
   if (!r || !draftNames(r.e.id).includes(name)) return notFound(c);
   const b = await body(c);
-  const m: VersionMark = { ...r.e.marks?.[name] };
-  if (b.label !== undefined) {
-    if (typeof b.label !== "string") return c.json({ error: "label is the version's name", code: "invalid" }, 400);
-    const label = b.label.trim().slice(0, 120);
-    if (label) m.label = label;
-    else delete m.label;
-  }
-  if (b.trashed !== undefined) {
-    if (typeof b.trashed !== "boolean") return c.json({ error: "trashed is true or false", code: "invalid" }, 400);
-    if (b.trashed) m.trashedAt = Date.now();
-    else delete m.trashedAt;
-  }
-  const marks = { ...r.e.marks };
-  if (Object.keys(m).length) marks[name] = m;
-  else delete marks[name];
-  await saveEdit({ ...r.e, marks });
+  if (b.label !== undefined && typeof b.label !== "string") return c.json({ error: "label is the version's name", code: "invalid" }, 400);
+  if (b.trashed !== undefined && typeof b.trashed !== "boolean") return c.json({ error: "trashed is true or false", code: "invalid" }, 400);
+  const marks = await serialFor(r.e.id, async () => {
+    const cur = readEdit(r.e.id);
+    if (!cur || cur.trashedAt) return null;
+    const m: VersionMark = { ...cur.marks?.[name] };
+    if (b.label !== undefined) {
+      const label = (b.label as string).trim().slice(0, 120);
+      if (label) m.label = label;
+      else delete m.label;
+    }
+    if (b.trashed !== undefined) {
+      if (b.trashed) m.trashedAt = Date.now();
+      else delete m.trashedAt;
+    }
+    const nextMarks = { ...cur.marks };
+    if (Object.keys(m).length) nextMarks[name] = m;
+    else delete nextMarks[name];
+    await saveEdit({ ...cur, marks: nextMarks });
+    return nextMarks;
+  });
+  if (!marks) return notFound(c);
   return c.json(marks);
 });
 
@@ -1827,8 +2246,14 @@ editorApp.delete("/:id", async (c) => {
   const r = await load(c);
   if (!r) return notFound(c);
   if (!mayRename(r.user, r.e, r.role)) return c.json(NOT_YOURS, 403);
-  stopEdit(r.e.id);
-  await saveEdit({ ...r.e, trashedAt: Date.now() });
+  const deleted = await serialFor(r.e.id, async () => {
+    const cur = readEdit(r.e.id);
+    if (!cur || cur.trashedAt) return false;
+    stopEdit(cur.id);
+    await saveEdit({ ...cur, trashedAt: Date.now() });
+    return true;
+  });
+  if (!deleted) return notFound(c);
   emitEvent("editor.changed", { edit: r.e.id });
   return c.json({ ok: true });
 });

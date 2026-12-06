@@ -110,19 +110,48 @@ describe("next round from a timeline sent back", () => {
     expect(shape(back("Tiny.xml", text))).toEqual(shape(draft()));
   });
 
-  it("refuses a clip that isn't the draft's footage, another frame rate, and a third picture track, saying what to do", () => {
-    const other = otioText(toOtio(draft(), { ...files, ver_c: "/Users/tiny/Footage/Holiday.mov" }));
-    expect(() => back("Tiny.otio", other)).toThrow(/Not footage of this draft: Holiday\.mov/);
+  it("refuses another frame rate, while accepting newly added clips and V3..V9 / A4..A9 tracks cleanly", () => {
     const fast = { ...draft(), fps: 25 };
     expect(() => back("Tiny.otio", writers["Tiny.otio"](draft()), fast)).toThrow(SentBackRefused);
     expect(() => back("Tiny.otio", writers["Tiny.otio"](draft()), fast)).toThrow(/29\.97 fps and the draft at 25/);
+
+    // Newly added local clip from the NLE is registered cleanly in sources instead of throwing
+    const other = otioText(toOtio(draft(), { ...files, ver_c: "/Users/tiny/Footage/Holiday.mov" }));
+    const withNew = back("Tiny.otio", other);
+    const addedSrc = Object.values(withNew.sources).find((s) => s.name === "Holiday");
+    expect(addedSrc).toBeDefined();
+    expect(addedSrc?.local).toBe(true);
+    expect(addedSrc?.localPath).toBe("/Users/tiny/Footage/Holiday.mov");
+    expect(withNew.tracks.V2.items[0]?.src).toBe(addedSrc?.versionId);
+
+    // Extra tracks V3 and A4 round-trip cleanly without throwing
     const otio = JSON.parse(writers["Tiny.otio"](draft()));
     const v2 = otio.tracks.children.find((t: { name: string }) => t.name === draft().tracks.V2.name);
-    otio.tracks.children.splice(2, 0, JSON.parse(JSON.stringify(v2)));
-    expect(() => back("Tiny.otio", JSON.stringify(otio))).toThrow(/clips on V3/);
+    const v3 = { ...JSON.parse(JSON.stringify(v2)), name: "Video 3" };
+    otio.tracks.children.splice(2, 0, v3);
+    const withV3 = back("Tiny.otio", JSON.stringify(otio));
+    expect(withV3.tracks.V3?.items).toHaveLength(1);
+    expect(withV3.tracks.V3?.items[0]?.src).toBe("ver_c");
   });
 
-  it("a track the format never carried keeps the draft's clips (FCPXML: the shots with their own sound)", () => {
+  it("multi-track V1..V3 + A1..A3 round-trips cleanly through OTIO, FCPXML, and FCP 7 XML", () => {
+    const tl = draft();
+    tl.tracks.V3 = { name: "Video 3", items: [{ src: "ver_a", in: 5, len: 15, rec: 10 }] };
+    tl.tracks.A2.items = [{ src: "ver_b", in: 0, len: 60, rec: 0, gainDb: -12 }];
+    tl.tracks.A3.items = [{ src: "ver_c", in: 0, len: 15, rec: 45, gainDb: -6 }];
+    for (const [name, write] of [["Multi.otio", writers["Tiny.otio"]], ["Multi.fcpxml", writers["Tiny.fcpxml"]], ["Multi.xml", writers["Tiny.xml"]]] as const) {
+      const rt = back(name, write(tl), tl);
+      expect(rt.tracks.V1.items).toHaveLength(2);
+      expect(rt.tracks.V2.items).toHaveLength(1);
+      expect(rt.tracks.V3?.items).toHaveLength(1);
+      expect(rt.tracks.A2.items).toHaveLength(1);
+      expect(rt.tracks.A2.items[0]?.gainDb).toBe(-12);
+      expect(rt.tracks.A3.items).toHaveLength(1);
+      expect(rt.tracks.A3.items[0]?.gainDb).toBe(-6);
+    }
+  });
+
+  it("a track the format never carried keeps the draft's clips (EDL keeps V2; FCPXML carries V1/V2)", () => {
     const changed = draft();
     changed.tracks.V1.items = [{ src: "ver_b", in: 300, len: 60, rec: 0, link: "c2" }];
     const tl = back("Tiny.fcpxml", writers["Tiny.fcpxml"](changed));
@@ -172,7 +201,37 @@ describe("next round from a timeline sent back", () => {
     expect(tl.markers).toEqual(draft().markers);
   });
 
-  it("a planned edit's next round stays in the app", () => {
-    expect(() => back("Tiny.otio", writers["Tiny.otio"](draft()), { ...draft(), plan: { song: null } as unknown as Timeline["plan"] })).toThrow(/planned edit/);
+  it("accepts planned/direct edits on round-trip and preserves plan metadata and carried shot effects", () => {
+    const plannedDraft: Timeline = {
+      ...draft(),
+      plan: { kind: "reel", texts: [{ at: 0, dur: 1, text: "Hook", place: "middle" }] },
+    };
+    plannedDraft.tracks.V1.items[0] = { ...plannedDraft.tracks.V1.items[0]!, speed: 1.5, fx: [{ type: "punch", at: 0.2, amount: 1.2 }] };
+    const rt = back("Tiny.otio", writers["Tiny.otio"](plannedDraft), plannedDraft);
+    expect(rt.plan).toEqual(plannedDraft.plan);
+    expect(rt.tracks.V1.items[0]?.fx).toEqual([{ type: "punch", at: 0.2, amount: 1.2 }]);
+  });
+
+  it("handles literal % characters in filenames without throwing URIError and refuses missing sources cleanly", async () => {
+    const { otioText, toOtio } = await import("./otio");
+    const d = draft();
+    d.sources.ver_a = { ...d.sources.ver_a!, name: "Take 100% Raw.mov" };
+    const pctFiles = { ...files, ver_a: "/Users/tiny/Footage/Take 100% Raw.mov" };
+    const otio = otioText(toOtio(d, pctFiles));
+    const rt = fromSentBack(d, pctFiles, importTimeline("Tiny.otio", otio, d.fps), timelineSources("Tiny.otio", otio, d.fps), "otio");
+    expect(rt.tracks.V1.items[0]?.src).toBe("ver_a");
+
+    // Missing source entry in draft.sources/paths throws SentBackRefused instead of crashing on s.fps
+    const badView = {
+      ...importTimeline("Tiny.otio", otio, d.fps),
+      tracks: [
+        {
+          id: "V1",
+          name: "V1",
+          items: [{ key: "V1:0", track: "V1", label: "Missing Clip", src: "unmapped_key", ins: 0, len: 30, rec: 0 }],
+        },
+      ],
+    };
+    expect(() => fromSentBack(d, pctFiles, badView, {}, "otio")).toThrow(SentBackRefused);
   });
 });

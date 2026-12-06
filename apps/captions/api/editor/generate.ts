@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
 import type { GenSpec } from "../../contracts/edit-plan";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { atomically, ffmpegSlot } from "../library/media/run";
@@ -18,12 +20,23 @@ import { atomically, ffmpegSlot } from "../library/media/run";
  * is held in memory. A caller must not hold an ffmpeg slot while it waits here.
  */
 
+export const MIN_VISUAL_SECONDS = 0.2;
+export const MAX_VISUAL_SECONDS = 300;
+
+export type AudioEnvelope = CardAudioSignal;
+
+export interface GenerateSpec extends GenSpec {
+  /** true: encode WebM VP9 yuva420p with luminance/mask-to-alpha so the visualizer composites cleanly over V1..V9 */
+  alpha?: boolean;
+}
+
 export interface GenClip {
   path: string;
   w: number;
   h: number;
   fps: number;
   seconds: number;
+  alpha?: boolean;
 }
 
 /** What one style's graph is built from. Inputs: [0:a] the sound, [1:v] the level video (3×1 grey: L, K, G). */
@@ -435,11 +448,17 @@ function run(args: string[], signal?: AbortSignal, onData?: (b: Buffer) => void)
 
 const SR = 11025;
 
+interface RawEnvelope {
+  rms: Float32Array;
+  bass: Float32Array;
+  beats: Float32Array;
+}
+
 /**
- * The sound's level for each frame, as bytes for a 3×1 grey video: L how loud (smoothed), K how hard the low end just
- * hit (decays fast), G the brightness a pulsing style takes from both.
+ * Streaming per-frame audio envelope analyzer: reads mono + 150 Hz low-passed f32le samples from ffmpeg in one pass
+ * and computes normalized 0..1 rms (smoothed loudness), bass (smoothed low end), and beats (fast-decaying onset flux).
  */
-async function levels(input: string[], seconds: number, n: number, fps: number, signal?: AbortSignal): Promise<Buffer> {
+async function measureEnvelope(input: string[], seconds: number, n: number, fps: number, signal?: AbortSignal): Promise<RawEnvelope> {
   const rms = new Float32Array(n);
   const low = new Float32Array(n);
   let i = 0; // sample index
@@ -496,15 +515,70 @@ async function levels(input: string[], seconds: number, n: number, fps: number, 
   // against the clip's own loud parts, but never below a floor (about -26 dBFS): a shot from a quiet stretch of a
   // song stays calm instead of pulsing as hard as the drop
   const rRef = Math.max(ref(rms, 0.95), 0.05);
+  const bRef = Math.max(ref(low, 0.95), 0.05);
   const fRef = Math.max(ref(flux, 0.97), 0.05);
   const release = 0.85 ** (30 / fps);
   const hitDecay = 0.65 ** (30 / fps);
-  const out = Buffer.alloc(n * 3);
+  const rmsOut = new Float32Array(n);
+  const bassOut = new Float32Array(n);
+  const beatsOut = new Float32Array(n);
   let l = 0;
+  let b = 0;
   let h = 0;
   for (let k = 0; k < n; k++) {
     l = Math.max(Math.min(1, rms[k]! / rRef) ** 0.8, l * release);
+    b = Math.max(Math.min(1, low[k]! / bRef) ** 0.8, b * release);
     h = Math.max(Math.min(1, flux[k]! / fRef), h * hitDecay);
+    rmsOut[k] = l;
+    bassOut[k] = b;
+    beatsOut[k] = h;
+  }
+  return { rms: rmsOut, bass: bassOut, beats: beatsOut };
+}
+
+/**
+ * Fast streaming audio envelope extractor shared by `generate.ts` and `cards/*`.
+ * Returns normalized 0..1 per-frame `{ rms, bass, beats, fps }` over `[fromS, fromS + durS]`.
+ */
+export async function extractAudioEnvelope(
+  filePath: string,
+  fps: number,
+  fromS = 0,
+  durS = 5,
+  signal?: AbortSignal,
+): Promise<AudioEnvelope> {
+  const file = path.resolve(filePath);
+  const st = await stat(file).catch(() => null);
+  if (!st?.isFile()) throw new Error(`extractAudioEnvelope: the sound is not a file on this server: ${filePath}`);
+  const cleanFps = Math.round(num(fps, 1, 60, 30));
+  const start = num(fromS, 0, 1e6, 0);
+  const seconds = num(durS, 0.05, 3600, 5);
+  const n = Math.max(1, Math.round(seconds * cleanFps));
+  const input = ["-ss", f(start), "-t", f(seconds), "-i", file];
+  const env = await measureEnvelope(input, n / cleanFps, n, cleanFps, signal);
+  const round3 = (a: Float32Array): number[] => {
+    const out = new Array<number>(a.length);
+    for (let k = 0; k < a.length; k++) out[k] = Math.round(a[k]! * 1000) / 1000;
+    return out;
+  };
+  return {
+    rms: round3(env.rms),
+    bass: round3(env.bass),
+    beats: round3(env.beats),
+    fps: cleanFps,
+  };
+}
+
+/**
+ * The sound's level for each frame, as bytes for a 3×1 grey video: L how loud (smoothed), K how hard the low end just
+ * hit (decays fast), G the brightness a pulsing style takes from both.
+ */
+async function levels(input: string[], seconds: number, n: number, fps: number, signal?: AbortSignal): Promise<Buffer> {
+  const env = await measureEnvelope(input, seconds, n, fps, signal);
+  const out = Buffer.alloc(n * 3);
+  for (let k = 0; k < n; k++) {
+    const l = env.rms[k]!;
+    const h = env.beats[k]!;
     out[k * 3] = Math.round(l * 255);
     out[k * 3 + 1] = Math.round(h * 255);
     out[k * 3 + 2] = Math.round(Math.min(1, 0.45 + 0.4 * l + 0.3 * h) * 255);
@@ -513,18 +587,19 @@ async function levels(input: string[], seconds: number, n: number, fps: number, 
 }
 
 /**
- * Draws one clip as an H.264 file in `outDir` and says what it is. w, h and fps come from `params` (default 1080×1920
- * at 30). `audio` is a sound file on this server (the caller turns a source id into its file); anything else throws.
- * A sound that ends before the clip does goes quiet for the rest: the clip is always `seconds` long.
+ * Draws one clip as an H.264 `.mp4` (default) or transparent WebM VP9 `yuva420p` `.webm` (`alpha: true`) in `outDir`.
+ * w, h and fps come from `params` (default 1080×1920 at 30). `audio` is a sound file on this server (the caller turns
+ * a source id into its file); anything else throws. Supports 0.2 s up to 300 s+ via streaming two-pass encoding.
  */
-export async function generateClip(spec: GenSpec, outDir: string, signal?: AbortSignal): Promise<GenClip> {
+export async function generateClip(spec: GenerateSpec, outDir: string, signal?: AbortSignal): Promise<GenClip> {
   const p = spec.params ?? {};
   const w = even(num(p.w ?? p.width, 64, 3840, 1080));
   const h = even(num(p.h ?? p.height, 64, 3840, 1920));
   const fps = Math.round(num(p.fps, 1, 60, 30));
-  const n = Math.max(1, Math.round(num(spec.seconds, 0, 3600, 5) * fps));
+  const n = Math.max(1, Math.round(num(spec.seconds, MIN_VISUAL_SECONDS, 3600, 5) * fps));
   const seconds = n / fps;
   const seed = Math.floor(num(spec.seed, 0, 2 ** 31 - 1, 1));
+  const alpha = spec.alpha === true || p.alpha === "1" || p.alpha === "true" || p.alpha === 1;
   const style = styleFor(String(spec.style ?? ""));
   const colours = (spec.palette ?? []).map((c) => parseHex(String(c))).filter((c): c is Rgb => !!c);
   const own = style.palette.map((c) => parseHex(c)!);
@@ -542,16 +617,31 @@ export async function generateClip(spec: GenSpec, outDir: string, signal?: Abort
     input = ["-ss", f(num(spec.audioStartS, 0, 1e6, 0)), "-t", f(seconds), "-i", file];
   } else input = ["-f", "lavfi", "-i", madeUpBeat(seed, seconds)];
 
-  const out = path.join(outDir, `gen-${style.id}-${randomUUID().slice(0, 8)}.mp4`);
+  const ext = alpha ? "webm" : "mp4";
+  const out = path.join(outDir, `gen-${style.id}-${randomUUID().slice(0, 8)}.${ext}`);
   const lvl = `${out}.lvl`;
   await mkdir(outDir, { recursive: true });
   try {
     await writeFile(lvl, await levels(input, seconds, n, fps, signal));
-    const tail = style.pulse
-      ? `[1:v]crop=1:1:2:0,scale=${w}:${h}:flags=neighbor,format=gbrp[gn];[pc]format=gbrp[pg];[pg][gn]lut2=c0='x*y/255':c1='x*y/255':c2='x*y/255',format=yuv420p[v]`
-      : `[pc]format=yuv420p[v]`;
     const body = style.graph(ctx);
-    const colour = `;[g]format=rgb24,${paletteLut(ctx.stops)}[pc]`;
+    let colour: string;
+    let tail: string;
+    let codecArgs: string[];
+    if (alpha) {
+      // Derive alpha directly from the pre-palette grayscale luminance [g] so dark background pixels become fully
+      // transparent (alpha = 0), soft glows remain semi-transparent, and active visualizer elements stay crisp/opaque.
+      colour = `;[g]split[gc][ga];[gc]format=rgb24,${paletteLut(ctx.stops)}[pc];[ga]lut=y='if(lt(val,6),0,min(255,(val-6)*255/160))'[am]`;
+      tail = style.pulse
+        ? `[1:v]crop=1:1:2:0,scale=${w}:${h}:flags=neighbor,format=gbrp[gn];[pc]format=gbrp[pg];[pg][gn]lut2=c0='x*y/255':c1='x*y/255':c2='x*y/255',format=rgba[rgba];[rgba][am]alphamerge,format=yuva420p[v]`
+        : `[pc]format=rgba[rgba];[rgba][am]alphamerge,format=yuva420p[v]`;
+      codecArgs = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30", "-deadline", "realtime", "-cpu-used", "6"];
+    } else {
+      colour = `;[g]format=rgb24,${paletteLut(ctx.stops)}[pc]`;
+      tail = style.pulse
+        ? `[1:v]crop=1:1:2:0,scale=${w}:${h}:flags=neighbor,format=gbrp[gn];[pc]format=gbrp[pg];[pg][gn]lut2=c0='x*y/255':c1='x*y/255':c2='x*y/255',format=yuv420p[v]`
+        : `[pc]format=yuv420p[v]`;
+      codecArgs = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"];
+    }
     await atomically(out, (tmp) =>
       run(
         [
@@ -559,7 +649,7 @@ export async function generateClip(spec: GenSpec, outDir: string, signal?: Abort
           "-f", "rawvideo", "-pix_fmt", "gray", "-s", "3x1", "-framerate", String(fps), "-i", lvl,
           "-filter_complex", `${body}${colour};${tail}`,
           "-map", "[v]", "-frames:v", String(n), "-r", String(fps), "-an",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+          ...codecArgs,
           tmp,
         ],
         signal,
@@ -568,5 +658,429 @@ export async function generateClip(spec: GenSpec, outDir: string, signal?: Abort
   } finally {
     await rm(lvl, { force: true });
   }
-  return { path: out, w, h, fps, seconds };
+  return { path: out, w, h, fps, seconds, ...(alpha ? { alpha: true } : {}) };
 }
+
+// ——— Headless server card renderer (Playwright Chromium with @napi-rs/canvas + ffmpeg fallback) ———
+
+export interface ServerCardRenderResult {
+  arrived: string[];
+  engine: "playwright" | "canvas-fallback";
+  error?: string;
+}
+
+export interface ServerCardRenderOptions {
+  /** Skip Playwright launch and force the pure Node Canvas + ffmpeg fallback (useful for tests/minimal servers). */
+  forceFallback?: boolean;
+  /** Per-frame script/screenshot timeout in ms (defaults to 5000). */
+  frameTimeoutMs?: number;
+  /** Total per-card timeout in ms (defaults to 120000). */
+  cardTimeoutMs?: number;
+}
+
+/** Streams PNG frame buffers generated by `renderFrame(frameIdx)` into ffmpeg (WebM VP9 yuva420p or H.264 MP4) and saves first/middle/last PNG stills. */
+async function encodeStreamedPngCard(
+  outDir: string,
+  cardId: string,
+  fps: number,
+  totalFrames: number,
+  transparent: boolean,
+  renderFrame: (frameIdx: number) => Promise<Buffer>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const ext = transparent ? "webm" : "mp4";
+  const clipPath = path.join(outDir, `${cardId}.${ext}`);
+  const midIdx = Math.floor(totalFrames / 2);
+  const lastIdx = Math.max(0, totalFrames - 1);
+  let firstPng: Buffer | null = null;
+  let middlePng: Buffer | null = null;
+  let lastPng: Buffer | null = null;
+
+  const codecArgs = transparent
+    ? ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30", "-deadline", "realtime", "-cpu-used", "6"]
+    : ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"];
+
+  await atomically(clipPath, (tmp) =>
+    ffmpegSlot(async () => {
+      if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+      const child = spawn(
+        ffmpegCommand(),
+        [
+          "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+          "-f", "image2pipe", "-vcodec", "png", "-framerate", String(fps), "-i", "pipe:0",
+          "-frames:v", String(totalFrames), "-r", String(fps), "-an",
+          ...codecArgs,
+          tmp,
+        ],
+        { signal, stdio: ["pipe", "ignore", "pipe"] },
+      );
+      let err = "";
+      child.stderr!.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+      const done = new Promise<void>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (code) => {
+          if (signal?.aborted) reject(signal.reason ?? new Error("aborted"));
+          else if (code === 0) resolve();
+          else reject(new Error(err.trim() || `ffmpeg exited ${code}`));
+        });
+      });
+      // prevent unhandled EPIPE if ffmpeg exits early
+      child.stdin!.on("error", () => {});
+
+      try {
+        for (let i = 0; i < totalFrames; i++) {
+          if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+          const png = await renderFrame(i);
+          if (i === 0) firstPng = png;
+          if (i === midIdx) middlePng = png;
+          if (i === lastIdx) lastPng = png;
+          if (!child.stdin!.destroyed && !child.stdin!.writableEnded) {
+            if (!child.stdin!.write(png)) {
+              await Promise.race([once(child.stdin!, "drain"), done.catch(() => {})]);
+            }
+          }
+        }
+        child.stdin!.end();
+      } catch (e) {
+        child.stdin!.destroy();
+        child.kill("SIGKILL");
+        await done.catch(() => {});
+        throw e;
+      }
+      await done;
+    }),
+  );
+
+  await writeFile(path.join(outDir, `${cardId}.first.png`), firstPng ?? Buffer.alloc(0));
+  await writeFile(path.join(outDir, `${cardId}.middle.png`), middlePng ?? firstPng ?? Buffer.alloc(0));
+  await writeFile(path.join(outDir, `${cardId}.last.png`), lastPng ?? middlePng ?? firstPng ?? Buffer.alloc(0));
+}
+
+/** Pure Node `@napi-rs/canvas` fallback frame painter when Chromium binary is unavailable on the server. */
+async function renderCardsWithCanvasFallback(
+  draw: CardsDraw,
+  outDir: string,
+  signal?: AbortSignal,
+): Promise<ServerCardRenderResult> {
+  const { createCanvas } = await import("@napi-rs/canvas");
+  const arrived: string[] = [];
+  const w = even(draw.width);
+  const h = even(draw.height);
+  const fps = Math.max(1, Math.min(60, Math.round(draw.fps || 30)));
+  for (const card of draw.cards) {
+    const totalFrames = Math.max(1, Math.round(card.seconds * fps));
+    const transparent = Boolean(card.transparent);
+    const canvas = createCanvas(w, h);
+    const ctx = canvas.getContext("2d");
+    const audio = card.content.audio;
+    const text = (card.content.text ?? "").trim();
+
+    await encodeStreamedPngCard(
+      outDir,
+      card.id,
+      fps,
+      totalFrames,
+      transparent,
+      async (frameIdx) => {
+        const t = frameIdx / fps;
+        const dur = Math.max(0.05, card.seconds);
+        const p = Math.min(1, t / dur);
+        const fadeIn = Math.min(1, t / Math.min(0.18, dur * 0.35));
+        const fadeOut = Math.min(1, (dur - t) / Math.min(0.18, dur * 0.35));
+        const alpha = transparent ? Math.max(0.15, Math.min(fadeIn, fadeOut)) : 1;
+        const aIdx = audio ? Math.min(audio.rms.length - 1, Math.max(0, Math.round(t * audio.fps))) : -1;
+        const rms = aIdx >= 0 ? (audio!.rms[aIdx] ?? 0) : 0;
+        const beat = aIdx >= 0 ? (audio!.beats[aIdx] ?? 0) : 0;
+
+        ctx.clearRect(0, 0, w, h);
+        if (!transparent) {
+          ctx.fillStyle = "#0e1018";
+          ctx.fillRect(0, 0, w, h);
+        }
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        const scale = 1 + beat * 0.08;
+        ctx.translate(w / 2, h / 2);
+        ctx.scale(scale, scale);
+        ctx.translate(-w / 2, -h / 2);
+
+        if (audio && audio.rms.length > 0) {
+          const bars = 12;
+          const barW = Math.max(6, Math.round((w * 0.5) / (bars * 1.6)));
+          const gap = Math.round(barW * 0.6);
+          const totalW = bars * barW + (bars - 1) * gap;
+          const x0 = (w - totalW) / 2;
+          const baseY = text ? h * 0.72 : h * 0.58;
+          for (let b = 0; b < bars; b++) {
+            const phase = Math.sin(t * 7 + b * 0.7) * 0.25 + 0.75;
+            const level = Math.max(0.12, Math.min(1, (rms * 0.7 + beat * 0.5) * phase));
+            const bh = Math.max(8, level * h * 0.22);
+            ctx.fillStyle = b % 2 === 0 ? "#ff3d9a" : "#3de0ff";
+            ctx.fillRect(x0 + b * (barW + gap), baseY - bh, barW, bh);
+          }
+        }
+
+        if (text) {
+          const fontSize = Math.max(20, Math.round(Math.min(w, h) * 0.062));
+          ctx.font = `700 ${fontSize}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          const maxLineW = w * 0.78;
+          const words = text.split(/\s+/);
+          const lines: string[] = [];
+          let cur = "";
+          for (const word of words) {
+            const test = cur ? `${cur} ${word}` : word;
+            if (cur && ctx.measureText(test).width > maxLineW) {
+              lines.push(cur);
+              cur = word;
+            } else {
+              cur = test;
+            }
+          }
+          if (cur) lines.push(cur);
+          const lineH = Math.round(fontSize * 1.28);
+          const blockH = lines.length * lineH;
+          const padX = Math.round(fontSize * 0.75);
+          const padY = Math.round(fontSize * 0.45);
+          const widest = Math.min(maxLineW, Math.max(...lines.map((ln) => ctx.measureText(ln).width)));
+          const boxW = widest + padX * 2;
+          const boxH = blockH + padY * 2;
+          const cx = w / 2;
+          const cy = transparent ? h * 0.78 : h * 0.5;
+          if (transparent) {
+            ctx.fillStyle = "rgba(14, 16, 24, 0.84)";
+            ctx.beginPath();
+            ctx.roundRect(cx - boxW / 2, cy - boxH / 2, boxW, boxH, Math.round(fontSize * 0.35));
+            ctx.fill();
+          }
+          ctx.fillStyle = "#ffffff";
+          lines.forEach((ln, idx) => {
+            const y = cy - blockH / 2 + lineH * (idx + 0.5);
+            ctx.fillText(ln, cx, y);
+          });
+        } else if (!audio || !audio.rms.length) {
+          // Animated squiggle accent for text-free graphics/overlays
+          ctx.strokeStyle = "#ffd166";
+          ctx.lineWidth = Math.max(4, Math.round(Math.min(w, h) * 0.014));
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          const steps = 28;
+          const spanW = w * 0.5;
+          const sx = w * 0.25;
+          const sy = h * 0.5;
+          const progress = Math.min(1, p * 1.4);
+          const drawnSteps = Math.max(2, Math.round(steps * progress));
+          for (let s = 0; s <= drawnSteps; s++) {
+            const frac = s / steps;
+            const x = sx + spanW * frac;
+            const y = sy + Math.sin(frac * Math.PI * 5 + t * 10) * (h * 0.045);
+            if (s === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+        return canvas.toBuffer("image/png");
+      },
+      signal,
+    );
+    arrived.push(card.id);
+  }
+  return { arrived, engine: "canvas-fallback" };
+}
+
+/**
+ * Renders a `CardsDraw` batch directly on the server when no paired Mac is online.
+ * Prefers headless Playwright Chromium (executing `kitFrame(t, card)` in an offline-sandboxed page with
+ * streaming PNG-to-ffmpeg encoding so even 300 s cards stay O(1) memory), and falls back cleanly to a pure Node
+ * `@napi-rs/canvas` + ffmpeg renderer when the Playwright browser binary is not installed.
+ */
+export async function renderCardsOnServer(
+  draw: CardsDraw,
+  outDir: string,
+  signal?: AbortSignal,
+  opts?: ServerCardRenderOptions,
+): Promise<ServerCardRenderResult> {
+  await mkdir(outDir, { recursive: true });
+  if (opts?.forceFallback) {
+    return renderCardsWithCanvasFallback(draw, outDir, signal);
+  }
+
+  const w = even(draw.width);
+  const h = even(draw.height);
+  const fps = Math.max(1, Math.min(60, Math.round(draw.fps || 30)));
+
+  const noSandbox = process.getuid?.() === 0 || process.env.CT_CHROME_NO_SANDBOX === "1";
+  const frameTimeoutMs = Math.max(100, opts?.frameTimeoutMs ?? 5_000);
+  const cardTimeoutMs = Math.max(frameTimeoutMs, opts?.cardTimeoutMs ?? 120_000);
+
+  let browser: import("playwright-chromium").Browser | null = null;
+  try {
+    const { chromium } = await import("playwright-chromium");
+    browser = await chromium.launch({
+      headless: true,
+      args: [...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []), "--disable-dev-shm-usage"],
+    });
+  } catch {
+    return renderCardsWithCanvasFallback(draw, outDir, signal);
+  }
+
+  const killBrowser = () => {
+    try {
+      (browser as { process?: () => { kill: (sig: string) => void } | null } | null)?.process?.()?.kill("SIGKILL");
+    } catch {
+      /* ignore */
+    }
+  };
+  const closeSoon = async (close: () => Promise<void>, fallback?: () => void) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        close().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            fallback?.();
+            resolve();
+          }, 2_000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  const raceTimeout = async <T>(work: Promise<T>, ms: number, label: string, onTimeout: () => Promise<void>): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void onTimeout();
+            reject(new Error(`${label} timed out after ${ms}ms`));
+          }, ms);
+          if (signal) {
+            onAbort = () => {
+              void onTimeout();
+              reject(signal.reason ?? new Error("aborted"));
+            };
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  };
+
+  const arrived: string[] = [];
+  try {
+    const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1 });
+    try {
+      for (let idx = 0; idx < draw.cards.length; idx++) {
+        if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+        const card = draw.cards[idx]!;
+        const transparent = Boolean(card.transparent);
+        const script = card.script ?? draw.script;
+        const totalFrames = Math.max(1, Math.round(card.seconds * fps));
+        const bg = transparent ? "transparent" : "#000000";
+        const cardDeadline = Date.now() + cardTimeoutMs;
+
+        const page = await context.newPage();
+        page.setDefaultTimeout(frameTimeoutMs);
+        const killPage = () => closeSoon(() => page.close({ runBeforeUnload: false }), killBrowser);
+
+        try {
+          await page.route("**/*", (route) => route.abort());
+          await raceTimeout(
+            page.setContent(
+              `<!doctype html><html><head><meta charset="utf-8"><style>
+            html,body{margin:0;padding:0;width:${w}px;height:${h}px;overflow:hidden;background:${bg};}
+            #stage{position:relative;width:${w}px;height:${h}px;overflow:hidden;background:${bg};color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+          </style></head><body><div id="stage"></div></body></html>`,
+              { waitUntil: "domcontentloaded" },
+            ),
+            frameTimeoutMs,
+            "page setup",
+            killPage,
+          );
+
+          try {
+            await raceTimeout(page.addScriptTag({ content: script }), frameTimeoutMs, "script load", killPage);
+            const hasFn = await raceTimeout(
+              page.evaluate(() => typeof (globalThis as unknown as { kitFrame?: unknown }).kitFrame === "function"),
+              frameTimeoutMs,
+              "script check",
+              killPage,
+            );
+            if (!hasFn) throw new Error("kitFrame is not defined");
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            return { arrived, engine: "playwright", error: `Card ${idx + 1} of ${draw.cards.length} has a script that failed (${msg}).` };
+          }
+
+          try {
+            await encodeStreamedPngCard(
+              outDir,
+              card.id,
+              fps,
+              totalFrames,
+              transparent,
+              async (frameIdx) => {
+                const remaining = cardDeadline - Date.now();
+                if (remaining <= 0) {
+                  await killPage();
+                  throw new Error(`card render timed out after ${cardTimeoutMs}ms`);
+                }
+                const stepMs = Math.max(100, Math.min(frameTimeoutMs, remaining));
+                const t = frameIdx / fps;
+                await raceTimeout(
+                  page.evaluate(
+                    ({ time, payload }) => {
+                      const fn = (globalThis as unknown as { kitFrame: (t: number, c: unknown) => void }).kitFrame;
+                      fn(time, payload);
+                    },
+                    { time: t, payload: card.content },
+                  ),
+                  stepMs,
+                  `frame ${frameIdx} evaluation`,
+                  killPage,
+                );
+                const shotRemaining = cardDeadline - Date.now();
+                if (shotRemaining <= 0) {
+                  await killPage();
+                  throw new Error(`card render timed out after ${cardTimeoutMs}ms`);
+                }
+                return await raceTimeout(
+                  page.screenshot({ type: "png", omitBackground: transparent }),
+                  Math.max(100, Math.min(frameTimeoutMs, shotRemaining)),
+                  `frame ${frameIdx} screenshot`,
+                  killPage,
+                );
+              },
+              signal,
+            );
+            arrived.push(card.id);
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            const msg = err instanceof Error ? err.message : String(err);
+            return { arrived, engine: "playwright", error: `Card ${idx + 1} of ${draw.cards.length} has a script that failed (${msg}).` };
+          }
+        } finally {
+          await killPage();
+        }
+      }
+    } finally {
+      await closeSoon(() => context.close(), killBrowser);
+    }
+  } finally {
+    await closeSoon(() => browser.close(), killBrowser);
+  }
+  return { arrived, engine: "playwright" };
+}
+

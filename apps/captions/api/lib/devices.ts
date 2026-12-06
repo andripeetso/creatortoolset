@@ -4,10 +4,33 @@ import { hostname } from "node:os";
 import { rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Device, MacReport, Machine, ProviderSettings } from "../../contracts/providers";
+import type { Workspace } from "../../contracts/workspaces";
 import { env } from "./env";
 import { clearSignInChecks, dropOwnSettings, ownSettings, providerSettings, saveSettings } from "./providers";
 import { announce } from "./sync";
+import * as workspaces from "./workspaces";
 import { announceAdmins, findUser } from "../users";
+
+/**
+ * Who may claim work on a paired computer:
+ * - "personal" (default): only its owner.
+ * - "workspace": its owner plus members of the listed workspaces (`workspaceIds`).
+ * - "org": its owner plus anyone sharing a team workspace with its owner (or any non-visitor when owner is "workspace").
+ */
+export type DeviceScope = "personal" | "workspace" | "org";
+
+export const DEVICE_SCOPES: readonly DeviceScope[] = ["personal", "workspace", "org"];
+
+declare module "../../contracts/providers" {
+  interface Device {
+    /** Sharing scope for pooled compute & AI routing. Defaults to "personal". */
+    scope?: DeviceScope;
+    /** Team Workspace.id or Workshop project ids authorized when `scope === "workspace"`. */
+    workspaceIds?: string[];
+    /** Optional per-device concurrent AI/work slot ceiling (overrides MAC_SLOTS default). */
+    maxSlots?: number;
+  }
+}
 
 /**
  * The Macs that run AI jobs (contracts/providers.ts `Device`), in $DATA_DIR/devices.json. Any account pairs its
@@ -20,6 +43,10 @@ const ONLINE_MS = 40_000;
 /** A device of the same name quiet this long has left (pairDevice `left`). */
 const LEFT_MS = 24 * 3_600_000;
 const TOKEN_RE = /^ctd_[A-Za-z0-9_-]{43}$/;
+const WORKSPACE_ID_RE = /^[\w-]{1,100}$/;
+
+/** Default concurrent Mac AI slots when neither per-device `maxSlots` nor env overrides it. */
+export const DEFAULT_MAC_SLOTS = 4;
 
 type Stored = Device & { tokenHash?: string };
 
@@ -438,3 +465,238 @@ export function deviceByHost(owner: string, host: string): Device | undefined {
 export function reportOf(id: string): MacReport | null {
   return find(id)?.report ?? null;
 }
+
+/* ---- WS-15: Shared Agency Compute Pools & Configurable Slots ---- */
+
+export const isDeviceScope = (v: unknown): v is DeviceScope => v === "personal" || v === "workspace" || v === "org";
+
+/** Effective sharing scope of a device (defaults to "personal" for backwards compatibility). */
+export const deviceScopeOf = (d: Pick<Device, "scope">): DeviceScope => (isDeviceScope(d.scope) ? d.scope : "personal");
+
+/** Whether this device is shared beyond its owner ("workspace" or "org"). */
+export const isSharedDevice = (d: Pick<Device, "scope">): boolean => deviceScopeOf(d) !== "personal";
+
+/**
+ * Maximum concurrent AI/work slots for a device:
+ * 1. Explicit per-device `maxSlots` (clamped 1..64)
+ * 2. Environment override (`CT_MAC_SLOTS` or `MAC_SLOTS`, clamped 1..64)
+ * 3. Hardware auto-scale from reported CPU count (`floor(cpus / 2)` clamped 4..16 when `cpus >= 8`)
+ * 4. `DEFAULT_MAC_SLOTS` (4)
+ */
+export function deviceMaxSlots(deviceOrId?: Pick<Device, "maxSlots" | "report"> | string | null): number {
+  const d = typeof deviceOrId === "string" ? find(deviceOrId) : deviceOrId ?? undefined;
+  const clamp = (n: number) => Math.max(1, Math.min(64, Math.floor(n)));
+  if (typeof d?.maxSlots === "number" && Number.isFinite(d.maxSlots) && d.maxSlots >= 1) return clamp(d.maxSlots);
+  const rawEnv = process.env.CT_MAC_SLOTS ?? process.env.MAC_SLOTS;
+  if (rawEnv !== undefined && rawEnv.trim() !== "") {
+    const parsed = Number(rawEnv);
+    if (Number.isFinite(parsed) && parsed >= 1) return clamp(parsed);
+  }
+  const cpus = d?.report?.machine?.cpus;
+  if (typeof cpus === "number" && Number.isFinite(cpus) && cpus >= 8) {
+    return Math.max(DEFAULT_MAC_SLOTS, Math.min(16, Math.floor(cpus / 2)));
+  }
+  return DEFAULT_MAC_SLOTS;
+}
+
+export interface DevicePoolPatch {
+  scope?: DeviceScope;
+  workspaceIds?: string[];
+  maxSlots?: number | null;
+}
+
+/** Validates an untrusted pool configuration patch (scope, workspaceIds, maxSlots). */
+export function parseDevicePoolPatch(raw: unknown): DevicePoolPatch {
+  if (!raw || typeof raw !== "object") throw new Error("Send a device pool object");
+  const o = raw as Record<string, unknown>;
+  const out: DevicePoolPatch = {};
+  if (o.scope !== undefined) {
+    if (!isDeviceScope(o.scope)) throw new Error('Device scope must be "personal", "workspace", or "org"');
+    out.scope = o.scope;
+  }
+  if (o.workspaceIds !== undefined) {
+    if (!Array.isArray(o.workspaceIds)) throw new Error("workspaceIds must be an array of workspace ids");
+    const cleaned: string[] = [];
+    for (const item of o.workspaceIds) {
+      if (typeof item !== "string" || !WORKSPACE_ID_RE.test(item.trim())) throw new Error("Each workspace id must be 1–100 word or hyphen characters");
+      cleaned.push(item.trim());
+    }
+    out.workspaceIds = [...new Set(cleaned)];
+  }
+  if (o.maxSlots !== undefined) {
+    if (o.maxSlots === null) {
+      out.maxSlots = null;
+    } else if (typeof o.maxSlots === "number" && Number.isFinite(o.maxSlots) && o.maxSlots >= 1 && o.maxSlots <= 64) {
+      out.maxSlots = Math.floor(o.maxSlots);
+    } else {
+      throw new Error("maxSlots must be a number between 1 and 64, or null");
+    }
+  }
+  return out;
+}
+
+/** Updates a device's pool configuration (`scope`, `workspaceIds`, `maxSlots`) and persists it. */
+export function updateDevicePool(id: string, patch: DevicePoolPatch): Device | undefined {
+  const d = find(id);
+  if (!d) return undefined;
+  const wasShared = isSharedDevice(d);
+  if (patch.scope !== undefined) {
+    if (patch.scope === "personal") {
+      delete d.scope;
+      delete d.workspaceIds;
+    } else {
+      d.scope = patch.scope;
+      if (patch.scope === "org" && patch.workspaceIds === undefined) delete d.workspaceIds;
+    }
+  }
+  if (patch.workspaceIds !== undefined) {
+    if (deviceScopeOf(d) === "workspace" && patch.workspaceIds.length) d.workspaceIds = [...new Set(patch.workspaceIds)];
+    else delete d.workspaceIds;
+  }
+  if (patch.maxSlots !== undefined) {
+    if (patch.maxSlots === null) delete d.maxSlots;
+    else d.maxSlots = Math.max(1, Math.min(64, Math.floor(patch.maxSlots)));
+  }
+  persist();
+  tell(d.owner);
+  if (wasShared || isSharedDevice(d)) announceAdmins("devices");
+  return strip(d);
+}
+
+export const setDeviceScope = (id: string, scope: DeviceScope, workspaceIds?: string[]): Device | undefined =>
+  updateDevicePool(id, { scope, ...(workspaceIds !== undefined ? { workspaceIds } : {}) });
+
+export const setDeviceMaxSlots = (id: string, maxSlots: number | null): Device | undefined =>
+  updateDevicePool(id, { maxSlots });
+
+export interface DeviceJobClaim {
+  /** Account that asked for the job (editor/library/task `actor`). */
+  actor?: string | null;
+  /** Alias for `actor` when callers pass `{ owner }`. */
+  owner?: string | null;
+  /** Primary workspace id (team Workspace.id or brand/Workshop project id). */
+  workspaceId?: string | null;
+  /** Additional workspace ids associated with the job (e.g. both team workspace id and brand project id). */
+  workspaceIds?: ReadonlyArray<string | null | undefined>;
+}
+
+function workspacesForUser(username: string): Workspace[] {
+  try {
+    const mod = workspaces as typeof workspaces & { workspacesOf?: (u: string) => Workspace[] };
+    if (typeof mod.workspacesOf === "function") return mod.workspacesOf(username);
+    const w = workspaces.workspaceOf(username);
+    return w ? [w] : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeWorkspaceById(id: string): Workspace | null {
+  try {
+    return workspaces.workspaceById(id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shared compute pool predicate: whether `device` is authorized to claim or run `job`.
+ * - Owner match (`device.owner === jobActor`) always succeeds without touching workspaces.json.
+ * - `"personal"` devices only ever run their own owner's jobs.
+ * - `"workspace"` devices run jobs for actors in an authorized team workspace (`Workspace.id`) or brand project
+ *   listed in `device.workspaceIds`, enforcing strict cross-workspace isolation.
+ * - `"org"` devices run jobs for any actor sharing a team workspace with `device.owner` (or any non-visitor for
+ *   dedicated `"workspace"`-owned devices).
+ */
+export function canClaimFor(device: Pick<Device, "owner" | "scope" | "workspaceIds">, job: DeviceJobClaim): boolean {
+  const actor = job.actor ?? job.owner ?? null;
+  if (!actor) return false;
+  if ((findUser(actor)?.role as string | undefined) === "visitor") return false;
+  if (device.owner === actor) return true;
+
+  const scope = deviceScopeOf(device);
+  if (scope === "personal") return false;
+
+  const ownerIsSystem = device.owner === "workspace";
+  const actorTeams = workspacesForUser(actor);
+  const ownerTeams = ownerIsSystem ? [] : workspacesForUser(device.owner);
+  const sharedTeams = ownerIsSystem
+    ? actorTeams.filter((w) => w.members.some((m) => m.role === "owner" && findUser(m.username)?.role === "admin"))
+    : actorTeams.filter((aw) => ownerTeams.some((ow) => ow.id === aw.id));
+
+  const explicit = [...new Set([job.workspaceId, ...(job.workspaceIds ?? [])].filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const explicitTeamIds = explicit.filter((id) => !!safeWorkspaceById(id));
+
+  if (scope === "org") {
+    if (ownerIsSystem && findUser(actor)?.role === "admin") return true;
+    if (!sharedTeams.length) return false;
+    if (explicitTeamIds.length > 0) {
+      return explicitTeamIds.some((wsId) => sharedTeams.some((w) => w.id === wsId));
+    }
+    return true;
+  }
+
+  // scope === "workspace"
+  const allowed = (device.workspaceIds ?? []).filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (!allowed.length) return false;
+
+  if (explicitTeamIds.length > 0) {
+    return explicitTeamIds.some((wsId) => {
+      if (!allowed.includes(wsId)) return false;
+      const w = safeWorkspaceById(wsId);
+      if (!w) return false;
+      const actorIn = !!workspaces.memberIn(w, actor);
+      const ownerIn = ownerIsSystem || !!workspaces.memberIn(w, device.owner);
+      return actorIn && ownerIn;
+    });
+  }
+
+  const hasBrandInTeam = (w: (typeof sharedTeams)[number], wsId: string): boolean => {
+    const m = workspaces.memberIn(w, actor);
+    if (!m) return false;
+    if (m.workspaces?.includes(wsId) || m.workspaceRoles?.[wsId]) return true;
+    if (m.role === "owner" && workspaces.workspaceRoleOf(actor, wsId) === "owner") return true;
+    return false;
+  };
+
+  // Explicit brand/project targets (excluding the actor's own bare personal home id unless explicitly listed on the device)
+  const explicitTargets = explicit.filter((id) => id !== actor || allowed.includes(id));
+  if (explicitTargets.length > 0) {
+    return explicitTargets.some((wsId) => {
+      if (allowed.includes(wsId)) {
+        if (sharedTeams.some((w) => hasBrandInTeam(w, wsId))) return true;
+        if (ownerIsSystem && findUser(actor)?.role === "admin") return true;
+      }
+      // Team-level device serving a brand workspace that actor is explicitly authorized for inside that team
+      return sharedTeams.some((w) => allowed.includes(w.id) && hasBrandInTeam(w, wsId));
+    });
+  }
+
+  // No explicit target workspace named: allow when the device is scoped to a team Workspace.id shared by actor and owner
+  if (sharedTeams.some((w) => allowed.includes(w.id))) return true;
+
+  return false;
+}
+
+/** All devices authorized to claim work for `actor` in `workspace` (personal devices + authorized shared pool devices). */
+export function devicesForActor(
+  actor: string,
+  workspace?: string | null | ReadonlyArray<string | null | undefined>,
+  extra?: (d: Device) => boolean,
+): Device[] {
+  const claim: DeviceJobClaim = Array.isArray(workspace) ? { actor, workspaceIds: workspace } : { actor, workspaceId: (workspace as string | null | undefined) ?? null };
+  return listDevices((d) => canClaimFor(d, claim) && (!extra || extra(d)));
+}
+
+/** Whether at least one online device (personal or shared pool) can serve `actor` in `workspace`. */
+export function hasReachableDeviceFor(
+  actor: string,
+  workspace?: string | null | ReadonlyArray<string | null | undefined>,
+  extra?: (d: Device) => boolean,
+): boolean {
+  return devicesForActor(actor, workspace, (d) => isOnline(d.id) && (!extra || extra(d))).length > 0;
+}
+
+/** Whether `owner` owns at least one shared ("workspace" or "org") device. */
+export const ownerHasSharedDevice = (owner: string): boolean => all().some((d) => d.owner === owner && isSharedDevice(d));
+

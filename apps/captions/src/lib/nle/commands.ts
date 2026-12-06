@@ -1235,8 +1235,10 @@ export const commandLines = (): string =>
 /** Slim grouped command reference for the MCP `nle_run` tool description. */
 export const nleCommandSummary = (): string =>
   [
-    "Media & takes:",
+    "Media, graphics & takes:",
     "  placeClip(src, track?, at?, in?, len?, mode?: overwrite|insert|auto_track, withAudio?, gainDb?, coverZoom?) — place library/timeline clip (default V2 video/image, A3 audio)",
+    "  addGraphic(at?, len?, track?, mode?, name?, text?, layers?) — add native live-editable multi-layer graphic clip (text + shape layers, gradients, strokes, background pills, shadows, keyframes) on V2..V9",
+    "  editGraphic(name?, text?, layers?, replaceLayers?, removeLayers?) [ref: V2..V9] — surgically update/add/remove individual text or shape layers by uid, index, or name",
     "  placeSfx(prompt, at?, seconds?, track?, gainDb?) — find/generate sound effect and place on free A2..A9 track (default A3, max 5/batch)",
     "  swapTake(src, in?, len?, cuts?) [ref: V1:*] — replace V1 take, ripple downstream, sync linked A1",
     "Surgical clip edits (seconds; refs are pre-batch 'V1:2'):",

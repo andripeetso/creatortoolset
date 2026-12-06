@@ -9,12 +9,15 @@ import { localMediaFiles, localMediaUrl, placesState } from "@/lib/local-files";
 import { onDisk, type Exists } from "@/lib/relink";
 import { macPlaces } from "@/lib/thisMac";
 
-/** Whether the server serves `url` to this person: a one-byte read answered, or sent on elsewhere (a signed link). */
-export async function servedTo(url: string): Promise<boolean> {
+/** Whether the server serves `url` to this person: a one-byte read answered (following redirects, rejecting HTML/login bounces and opaque redirects). */
+export async function servedTo(url: string, signal?: AbortSignal): Promise<boolean> {
   try {
-    const r = await fetch(url, { headers: { Range: "bytes=0-0" }, redirect: "manual" });
+    const r = await fetch(url, { headers: { Range: "bytes=0-0" }, redirect: "follow", signal });
     void r.body?.cancel();
-    return r.ok || r.type === "opaqueredirect";
+    if (!r.ok || r.type === "opaqueredirect") return false;
+    const ct = (r.headers.get("content-type") ?? "").toLowerCase();
+    if (ct.includes("text/html")) return false;
+    return true;
   } catch {
     return false;
   }
@@ -46,10 +49,28 @@ export async function playFrom(
   if (typeof local === "string" && local.startsWith("ctlocal:")) return local;
   if (!localMediaFiles()) return server;
   const path = typeof local === "string" ? local : local.path;
-  // a version's own file only: a re-render at the same path that Review never filed as a newer version is another size
-  // the Mac app's quick answer first (a drive that stopped answering is away within seconds), then the size read
-  const here = (await isHere(path, said, exists)) && (typeof local === "string" || (await size(localMediaUrl(path))) === local.bytes);
-  return here && (await serves(server)) ? localMediaUrl(path) : server;
+  const url = localMediaUrl(path);
+  const ctl = new AbortController();
+  // Run local availability (placesState -> optional byte-size match) in parallel with server access check,
+  // short-circuiting and aborting the server probe as soon as either side fails.
+  const localCheck = isHere(path, said, exists).then((ok) =>
+    ok && (typeof local === "string" ? true : size(url).then((n) => n === local.bytes, () => false)),
+  );
+  const serverCheck = Promise.resolve(serves(server, ctl.signal)).catch(() => false);
+  const ok = await new Promise<boolean>((resolve) => {
+    let left = 2;
+    const done = (v: boolean) => {
+      if (!v) {
+        ctl.abort();
+        resolve(false);
+      } else if (--left === 0) {
+        resolve(true);
+      }
+    };
+    void localCheck.then(done, () => done(false));
+    void serverCheck.then(done, () => done(false));
+  });
+  return ok ? url : server;
 }
 
 async function isHere(path: string, said: typeof placesState, exists: Exists): Promise<boolean> {

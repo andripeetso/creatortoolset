@@ -42,7 +42,19 @@ const accountOf = async (handle: string, ctx: ToolContext) => {
   return String(found.id);
 };
 
-/** A saved post by its library id (or the app's link to it), its Instagram or YouTube link, or its shortcode. */
+const PLATFORMS = ["instagram", "youtube", "tiktok", "x", "linkedin", "web"] as const;
+const SEARCH_KINDS = ["reel", "carousel", "post", "youtube", "video", "web"] as const;
+
+const isHttpUrl = (s: string): boolean => {
+  try {
+    const u = new URL(s.trim());
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch {
+    return false;
+  }
+};
+
+/** A saved post by its library id (or the app's link to it), its Instagram/YouTube/web link, or its shortcode. */
 async function savedPost(given: string, ctx: ToolContext): Promise<Args> {
   if (!given) throw new ToolError("Give the post: its library id, its link or its shortcode.");
   const own = OWN_ID.exec(given.split(/[?#]/)[0]!);
@@ -59,8 +71,15 @@ async function savedPost(given: string, ctx: ToolContext): Promise<Args> {
       const link = ig ? bare(ig.kind === "share" ? ig.url : given) : "";
       match = (p) => (!!code && p.shortcode === code) || (!!link && [p.url, p.input].some((u) => bare(u) === link));
     } catch (e) {
-      if (e instanceof InstagramUrlError || e instanceof YoutubeUrlError) throw new ToolError(`"${given}" is not a post's library id, link or shortcode.`);
-      throw e;
+      if ((e instanceof InstagramUrlError || e instanceof YoutubeUrlError) && isHttpUrl(given)) {
+        const norm = (u: unknown) => String(u ?? "").trim().replace(/#.*$/, "").replace(/^https?:\/\/(?:www\.|m\.)?/i, "").replace(/\/+$/, "").toLowerCase();
+        const link = norm(given);
+        match = (p) => !!link && [p.url, p.input].some((u) => norm(u) === link);
+      } else if (e instanceof InstagramUrlError || e instanceof YoutubeUrlError) {
+        throw new ToolError(`"${given}" is not a post's library id, link or shortcode.`);
+      } else {
+        throw e;
+      }
     }
   }
   // ponytail: the whole library list is read to find one post; a lookup by shortcode on the route when libraries get big
@@ -74,14 +93,23 @@ export const analyzerTools: ToolModule = {
     {
       name: "instagram_post",
       description:
-        "One post saved in the Analyzer's library, by its library id, link or shortcode: who posted it, when, the counts, the whole post description, the idea, and per slide what is said and the text on screen (subtitles = that text only repeats what is said). pictures: true shows its slides too. state says when it is still being read; a link that is not saved yet goes to instagram_save.",
+        "One post saved in the Analyzer's library (Instagram, YouTube, or another saved reference), by its library id, link or shortcode: who posted it, when, the counts, the whole post description, the idea, and per slide what is said and the text on screen (subtitles = that text only repeats what is said). pictures: true shows its slides too. state says when it is still being read; a link that is not saved yet goes to instagram_save.",
       inputSchema: { type: "object", properties: { post: str, pictures: { type: "boolean" } }, required: ["post"] },
     },
     {
       name: "instagram_search",
       description:
-        "Find saved posts in the Analyzer's library by words (any of them, in what is said, on screen, the post description, the idea or the comments), best match first, each with the id instagram_post reads. kind = reel, carousel or post (with no words: that kind's most watched); account = a handle.",
-      inputSchema: { type: "object", properties: { q: str, kind: { type: "string", enum: ["reel", "carousel", "post"] }, account: str, limit: { type: "integer", description: "default 20, max 50" } } },
+        "Find saved posts in the Analyzer's library by words (any of them, in what is said, on screen, the post description, the idea or the comments), best match first, each with the id instagram_post reads. kind = reel, carousel, post, youtube, video, or web; platform = instagram, youtube, tiktok, x, linkedin, or web (with no words and a kind or platform: the most watched of that kind/platform); account = a handle.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          q: str,
+          kind: { type: "string", enum: [...SEARCH_KINDS] },
+          platform: { type: "string", enum: [...PLATFORMS] },
+          account: str,
+          limit: { type: "integer", description: "default 20, max 50" },
+        },
+      },
     },
     {
       name: "instagram_save",
@@ -147,16 +175,38 @@ export const analyzerTools: ToolModule = {
     instagram_search: async (a, ctx) => {
       const words = String(a.q ?? "").trim();
       const limit = Math.max(1, Math.min(Number(a.limit) || 20, 50));
-      // no words and a kind: that kind's most watched (with neither, the search's own refusal)
-      const listing = words.length < 2 && !!a.kind;
-      const q = new URLSearchParams(listing ? { shelf: "all", sort: "plays" } : { q: words, limit: String(limit) });
-      if (a.kind) q.set("kind", String(a.kind));
+      const rawKind = typeof a.kind === "string" ? a.kind.trim().toLowerCase() : "";
+      const platform =
+        typeof a.platform === "string" && a.platform.trim()
+          ? a.platform.trim().toLowerCase()
+          : rawKind === "youtube"
+            ? "youtube"
+            : "";
+      const kind = rawKind === "youtube" ? "" : rawKind;
+      // no words and a kind or platform: most watched of that slice (with neither, the search's own refusal)
+      const listing = words.length < 2 && (!!kind || !!platform);
+      const q = new URLSearchParams(listing ? { shelf: "all", sort: "plays" } : { q: words, limit: String(platform ? Math.min(50, limit * 3) : limit) });
+      if (kind === "reel" || kind === "carousel" || kind === "post") q.set("kind", kind);
       if (a.account) q.set("account", await accountOf(String(a.account), ctx));
       // as the page's search: the project the person is in
       const { currentProjectId } = await ctx.json<{ currentProjectId?: string | null }>("/api/workshop/workspace");
       if (currentProjectId) q.set("projectId", currentProjectId);
-      // a listing is the library's own list, most watched first (it takes no kind or limit of its own)
-      const hits = listing ? (await ctx.json<Args[]>(`/api/instagram?${q}`)).filter((p) => p.kind === a.kind).slice(0, limit).map((post) => ({ post })) : (await ctx.json<{ hits: Array<{ post: Args }> }>(`/api/instagram/find?${q}`)).hits;
+      const matches = (post: Args) => {
+        if (platform) {
+          const postPlatform = String(post.platform ?? "instagram").toLowerCase();
+          if (postPlatform !== platform) return false;
+        }
+        if (kind) {
+          if (kind === "video") return post.kind === "reel" || post.kind === "video" || post.platform === "youtube";
+          if (post.kind !== kind) return false;
+        }
+        return true;
+      };
+      // a listing is the library's own list, most watched first (it takes no kind/platform/limit of its own)
+      const rawHits = listing
+        ? (await ctx.json<Args[]>(`/api/instagram?${q}`)).map((post) => ({ post }))
+        : (await ctx.json<{ hits: Array<{ post: Args }> }>(`/api/instagram/find?${q}`)).hits;
+      const hits = rawHits.filter(({ post }) => matches(post)).slice(0, limit);
       return {
         posts: hits.map(({ post }) => {
           const text = String(post.caption ?? "").replace(/\s+/g, " ").trim();
@@ -186,7 +236,7 @@ export const analyzerTools: ToolModule = {
     },
   },
   steps: {
-    instagram_post: "Reading the Instagram post",
+    instagram_post: "Reading the saved post",
     instagram_search: "Searching your saved posts",
     instagram_save: "Saving to the Analyzer",
   },

@@ -1,12 +1,14 @@
 import { Hono, type Context } from "hono";
 import { mayChange } from "../users";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, open, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isPhoneSession, type AuthVars } from "../auth";
 import { env } from "../lib/env";
 import { appendBody, freeBytes, gbSetting, sha256File, shortOfReserve } from "../lib/uploads";
+import { wakeWorker } from "./wake";
+import { pinCache, pinResponseStream, unpinCache, withPinnedCache } from "./storage/cache";
 import { blurAtIntake, mayReceive, mayServe, REFUSED_COMPUTER_OFF, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
 import { intakeOf, retryHeld, settleHeldIn, settleHeldOf } from "./held";
 import { readerOf } from "./reader";
@@ -248,7 +250,8 @@ export function originalClipOf(d: DatabaseSync, libraryId: string, sha256: strin
     d
       .prepare(
         `SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-          WHERE a.library_id = ? AND (v.full_sha256 = ? OR v.sha256 = ?) AND v.blurred_of IS NULL AND a.trashed_at IS NULL LIMIT 1`,
+          WHERE a.library_id = ? AND (v.full_sha256 = ? OR v.sha256 = ?) AND v.blurred_of IS NULL AND a.trashed_at IS NULL
+          ORDER BY v.created_at DESC, v.rowid DESC LIMIT 1`,
       )
       .get(libraryId, sha256, sha256) as { id: string } | undefined
   )?.id;
@@ -612,8 +615,22 @@ function partsFrom(body: unknown): { number: number; etag: string }[] | null {
 }
 
 /**
- * Finishes a direct upload: the bucket joins the parts the browser PUT to their presigned URLs. The server checks the
- * size and hashes the object (for duplicates) before the version is recorded. A duplicate's object is removed.
+ * Deterministic provisional content hash derived from S3 multipart part ETags + declared byte size.
+ * Allows instant duplicate detection and non-blocking upload completion without a full S3 GET;
+ * the background `probe` job backfills the true full-file SHA-256 asynchronously.
+ */
+function provisionalDirectHash(size: number, parts: { number: number; etag: string }[]): string {
+  const ordered = [...parts]
+    .sort((a, b) => a.number - b.number)
+    .map((p) => `${p.number}:${p.etag.replace(/^"|"$/g, "")}`)
+    .join(",");
+  return `etag:${createHash("sha256").update(`${size}|${ordered}`).digest("hex")}`;
+}
+
+/**
+ * Finishes a direct upload: the bucket joins the parts the browser PUT to their presigned URLs. The server verifies
+ * the completed object size via HEAD (no full-file GET), computes a provisional ETag+size hash for instant duplicate
+ * checks, records the version + enqueues async probe/hashing, and responds 202 `{ assetId, versionId, processing: true }`.
  */
 async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow): Promise<Response> {
   const parts = partsFrom(await c.req.json().catch(() => null));
@@ -630,8 +647,12 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
     await store.delete(key);
     throw new Error("The bucket's copy is not the size that was declared");
   }
-  const sha256 = await sha256File(await store.localCopy(key));
-  const proof = receives(row, sha256);
+  const declaredProxySha = madeOf(row)?.proxy?.sha256;
+  const got = declaredProxySha
+    ? await withPinnedCache(key, async () => sha256File(await store.localCopy(key)))
+    : undefined;
+  const sha256 = got ?? provisionalDirectHash(row.size, parts);
+  const proof = receives(row, got);
   if (!proof.ok) {
     await store.delete(key); // not the copy it said it was: nothing of it is kept
     db().prepare("UPDATE uploads SET state = 'failed', made = NULL WHERE id = ?").run(row.id);
@@ -664,7 +685,8 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
         proxy: proxyAsked(row.proxy),
         modifiedAt: row.modified_at,
       });
-      if (row.made) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(row.id); // fileMade queues what it needs
+      // Keep the probe job when sha256 is still a provisional etag:... placeholder so the worker backfills the true SHA-256.
+      if (row.made && !sha256.startsWith("etag:")) d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'probe'").run(row.id); // fileMade queues what it needs
       d.prepare("UPDATE uploads SET state = 'done', received = size, version_id = id WHERE id = ?").run(row.id);
     }
     d.exec("COMMIT");
@@ -681,7 +703,8 @@ async function finishDirect(c: Context<{ Variables: AuthVars }>, row: UploadRow)
   meter(row.library_id, row.size); // the bytes went to the bucket around blobs.put, so the usage is counted here
   await fileMade(row, row.id);
   uploadDone(row.id, row.id);
-  return c.json({ assetId, versionId: row.id });
+  wakeWorker();
+  return c.json({ assetId, versionId: row.id, processing: true }, 202);
 }
 
 // POST /api/library/:id/uploads/check { size, sha256?, quick? } → { maybe } | { duplicateOf?, versionId? }: whether a file is
@@ -1123,6 +1146,7 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
     }
     await fileMade(row, versionId);
     uploadDone(row.id, versionId);
+    wakeWorker();
     return c.json({ assetId, versionId });
   } catch (e) {
     // only one still finishing: an upload whose file is already in the library stays done
@@ -1606,12 +1630,24 @@ export const hasProxy = (versionId: string): boolean =>
  * a redirect carries none and its signed address changes, so the browser would ask again on every screen.
  */
 export async function serveBlob(c: Context, key: string, type: string, download?: string, cache?: string): Promise<Response> {
+  pinCache(key);
+  let transferred = false;
   try {
     const at = await blobs.locate(key, 900, { contentType: type, download });
-    if (at.kind === "url" && cache) return await sendFile(c, await blobs.localCopy(key), type, download, cache);
-    return at.kind === "url" ? c.redirect(at.url, 302) : await sendFile(c, at.path, type, download, cache);
+    if (at.kind === "url" && !cache) {
+      return c.redirect(at.url, 302);
+    }
+    const p = at.kind === "url" ? await blobs.localCopy(key) : at.path;
+    const res = await sendFile(c, p, type, download, cache);
+    if (res.status >= 200 && res.status < 300 && res.body) {
+      transferred = true;
+      return pinResponseStream(res, key);
+    }
+    return res;
   } catch {
     return c.json({ error: "Not ready", code: "conflict" }, 409);
+  } finally {
+    if (!transferred) unpinCache(key);
   }
 }
 
@@ -1680,6 +1716,7 @@ export async function libraryMedia(c: Context, username: string, versionId: stri
   if (kind === "play" && unproxied(v.library_id, versionId).length) {
     enqueueJob(db(), v.library_id, versionId, "proxy", username, true);
     prepareFirst(versionId);
+    wakeWorker();
     libraryChanged(v.library_id);
   }
   // a Final plays from its playback copy once it is pushed (a plug-in's CDN); the footage never does (lib/play-copies.ts)

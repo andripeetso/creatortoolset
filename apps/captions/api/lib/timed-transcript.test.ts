@@ -64,3 +64,17 @@ describe("capChapters", () => {
     expect(thinned.map((c) => c.t)).toEqual([0, 180, 360, 540]);
   });
 });
+
+describe("chunkTimedTranscript", () => {
+  it("splits long transcripts into contiguous chunks preserving start, middle, and end words", async () => {
+    const { chunkTimedTranscript } = await import("./timed-transcript");
+    const longWords = wordsOver(30 * 60, 0.5); // 3600 words
+    const chunks = chunkTimedTranscript(longWords, 2000);
+    expect(chunks.length).toBeGreaterThan(3);
+    const joined = chunks.join("\n");
+    expect(joined).toContain("w0");
+    expect(joined).toContain(`w${Math.floor(longWords.length / 2)}`);
+    expect(joined).toContain(`w${longWords.length - 1}`);
+    for (const chunk of chunks) expect(chunk.length).toBeLessThanOrEqual(2000);
+  });
+});

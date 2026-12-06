@@ -516,4 +516,71 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(res.error).toBe(true);
     expect(res.value).toContain("folder_list is for the assistant only.");
   });
+
+  it("get_review omits invalid images on 503/409/500 or non-image frame responses and includes an HTTP status note", async () => {
+    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const assetId = "11111111-1111-4111-8111-111111111111";
+    const call = async (reqPath: string) => {
+      if (reqPath === `/api/review/assets/${assetId}`) {
+        return new Response(
+          JSON.stringify({
+            asset: {
+              id: assetId,
+              name: "Cut v1",
+              versions: [{ n: 1, name: "v1.mp4", duration: 30, fps: 30, width: 1920, height: 1080, status: "ready" }],
+            },
+            comments: [
+              { id: "c_ok", version: 1, text: "Good frame", author: "ana", t: 2, createdAt: 1000, resolved: false },
+              { id: "c_503", version: 1, text: "Mac offline", author: "ana", t: 5, createdAt: 1001, resolved: false },
+              { id: "c_409", version: 1, text: "Conflict", author: "ana", t: 10, createdAt: 1002, resolved: false },
+              { id: "c_500", version: 1, text: "Crash", author: "ana", t: 15, createdAt: 1003, resolved: false },
+              { id: "c_202", version: 1, text: "Rendering", author: "ana", t: 20, createdAt: 1004, resolved: false },
+              { id: "c_json200", version: 1, text: "Bad proxy", author: "ana", t: 25, createdAt: 1005, resolved: false },
+            ],
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      if (reqPath.includes("c=c_ok")) return new Response(fakeJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
+      if (reqPath.includes("c=c_503")) return new Response(JSON.stringify({ error: "offline" }), { status: 503, headers: { "content-type": "application/json" } });
+      if (reqPath.includes("c=c_409")) return new Response(JSON.stringify({ error: "not ready" }), { status: 409, headers: { "content-type": "application/json" } });
+      if (reqPath.includes("c=c_500")) return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
+      if (reqPath.includes("c=c_202")) return new Response(JSON.stringify({ line: "still making it" }), { status: 202, headers: { "content-type": "application/json" } });
+      if (reqPath.includes("c=c_json200")) return new Response(JSON.stringify({ error: "unexpected" }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response("not found", { status: 404 });
+    };
+    const res = (await handle(
+      call,
+      new Headers({ authorization: full }),
+      { jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "get_review", arguments: { link: assetId, frames: 6 } } },
+      "https://tools.example.com",
+      user,
+    )) as { result: { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }>; isError?: boolean } };
+
+    expect(res.result.isError).toBeUndefined();
+    const images = res.result.content.filter((c) => c.type === "image");
+    // Only c_ok produces an image block — never base64-encoded JSON from 503/409/500/202/json-200
+    expect(images).toHaveLength(1);
+    expect(images[0]).toEqual({ type: "image", mimeType: "image/jpeg", data: Buffer.from(fakeJpeg).toString("base64") });
+
+    const texts = res.result.content.filter((c) => c.type === "text").map((c) => c.text ?? "");
+    expect(texts).toContain("Frame at 0:05.00 unavailable (HTTP 503)");
+    expect(texts).toContain("Frame at 0:10.00 unavailable (HTTP 409)");
+    expect(texts).toContain("Frame at 0:15.00 unavailable (HTTP 500)");
+    expect(texts).toContain("Its frame: still making it");
+    expect(texts).toContain("Frame at 0:25.00 unavailable (HTTP 200)");
+  });
+
+  it("lists media_inspect and media_look with read-only annotations", async () => {
+    const { LABELLED, annotationsOf } = await import("./mcp");
+    const list = (await (await rpc("tools/list")).json()) as { result: { tools: Array<{ name: string; annotations?: { readOnlyHint: boolean; destructiveHint: boolean } }> } };
+    for (const name of ["media_inspect", "media_look"]) {
+      expect(LABELLED.has(name)).toBe(true);
+      expect(annotationsOf(name)).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+      const def = list.result.tools.find((t) => t.name === name);
+      expect(def).toBeDefined();
+      expect(def!.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    }
+  });
 });
+

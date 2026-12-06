@@ -15,8 +15,9 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { DEFAULT_WEIGHT, type Balance } from "../../contracts/providers";
+import { DEFAULT_WEIGHT, type Balance, type Device } from "../../contracts/providers";
 import { balanceFile } from "../lib/balance";
+import { hasReachableDeviceFor } from "../lib/devices";
 import { env, serverKind } from "../lib/env";
 import { pluginServerWork } from "../lib/plugin";
 import { libraryDb } from "../library/db";
@@ -143,8 +144,32 @@ export function stepWorkspace(versionId: string | null): string | null {
   return ID.test(id) ? (readJson<{ projectId?: string }>(path.join(env.dataDir, "editor", id, "edit.json"))?.projectId ?? null) : null;
 }
 
+/** All workspace identifiers associated with an edit step (brand projectId and team workspaceId). */
+export function stepWorkspaceIds(versionId: string | null): string[] {
+  const id = (versionId ?? "").split(":")[0]!;
+  if (!ID.test(id)) return [];
+  const meta = readJson<{ projectId?: string; workspaceId?: string }>(path.join(env.dataDir, "editor", id, "edit.json"));
+  return [...new Set([meta?.projectId, meta?.workspaceId].filter((x): x is string => typeof x === "string" && x.length > 0))];
+}
+
 /** The workspace a library job is in (its library's project). */
 export function libraryWorkspace(libraryId: string): string | null {
   const r = libraryDb().prepare("SELECT json_extract(settings, '$.projectId') AS ws FROM libraries WHERE id = ?").get(libraryId) as { ws: string | null } | undefined;
   return r?.ws ?? null;
 }
+
+/** All workspace identifiers associated with a library (brand projectId and team workspace_id). */
+export function libraryWorkspaceIds(libraryId: string): string[] {
+  const r = libraryDb()
+    .prepare("SELECT json_extract(settings, '$.projectId') AS projectId, workspace_id AS workspaceId FROM libraries WHERE id = ?")
+    .get(libraryId) as { projectId?: string | null; workspaceId?: string | null } | undefined;
+  return [...new Set([r?.projectId, r?.workspaceId].filter((x): x is string => typeof x === "string" && x.length > 0))];
+}
+
+/** Whether any online compute device (personal or authorized shared workspace/org pool) is available for `account` in `workspace`. */
+export const poolDeviceAvailable = (
+  workspace: string | null | undefined | ReadonlyArray<string | null | undefined>,
+  account: string | null,
+  extra?: (d: Device) => boolean,
+): boolean => !!account && hasReachableDeviceFor(account, workspace, extra);
+

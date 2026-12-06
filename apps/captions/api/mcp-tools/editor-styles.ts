@@ -1,4 +1,4 @@
-import type { AnimationStyle, AnimationStylesView, EditingStyle, EditingStylesView, StyleProposal } from "../../contracts/editor-styles";
+import { WORKING_SIZE_KEYS, type AnimationStyle, type AnimationStylesView, type EditingStyle, type EditingStylesView, type StyleProposal } from "../../contracts/editor-styles";
 import { briefNotTyped, type StyleKind } from "../editor/animation-styles";
 import { WORDS_FROM } from "../editor/own-words";
 import { stylesView } from "../editor/styles";
@@ -28,8 +28,12 @@ const FIELDS = { name: "name", versions: "versions", target_s: "targetS", pace: 
 
 const styles = async (ctx: ToolContext) => (await ctx.json<EditingStylesView>("/api/editor/styles")).styles;
 const out = (s: EditingStyle) => ({ id: s.id, name: s.name, versions: s.versions, target_s: s.targetS, pace: s.pace, punch: s.punch, size: s.size ? `${s.size.w}x${s.size.h}` : "footage", ...(s.animation ? { animation_style: s.animation } : {}), has_notes: !!s.notes, has_playbook: !!s.playbook });
-/** The tool's size, "1080x1920" or "footage" (the footage's own) → the route's. */
-const sizeOf = (v: unknown) => (v === "footage" ? null : { w: Number(String(v).split("x")[0]), h: Number(String(v).split("x")[1]) });
+/** The tool's size, e.g. "1920x1080", "1080x1920", "1080x1080", "1080x1350", or "footage" (the footage's own) → the route's. */
+const sizeOf = (v: unknown) => {
+  if (v === "footage" || v === null) return null;
+  const m = /^(\d+)x(\d+)$/i.exec(String(v).trim());
+  return m ? { w: Number(m[1]), h: Number(m[2]) } : { w: NaN, h: NaN };
+};
 const sheet = (ctx: ToolContext) => `${ctx.origin}/editor?tab=styles`;
 /** A save through a style's route: what it answers, and whether the style's words were taken from the person's pasted text. */
 async function saved<S>(ctx: ToolContext, route: string, method: string, body: Args): Promise<{ style: S; pasted: boolean }> {
@@ -134,7 +138,7 @@ export const editorStyleTools: ToolModule = {
           target_s: { type: "integer" },
           pace: { enum: ["tight", "natural"] },
           punch: { enum: [1, 1.15, 1.3] },
-          size: { enum: ["1080x1920", "2160x3840", "footage"] },
+          size: { enum: [...WORKING_SIZE_KEYS] },
           passes: { type: "boolean" },
           animation_style: str,
           from_edit: str,

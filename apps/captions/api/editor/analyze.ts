@@ -198,6 +198,26 @@ interface SourceRow {
   probe: string | null;
   state: string;
   title: string;
+  kind?: string | null;
+}
+
+/** A silent video clip or still image kept during analysis so downstream steps can place it on picture tracks. */
+export interface VisualSource {
+  id: string;
+  title: string;
+  mediaKind: "image" | "video";
+  w: number;
+  h: number;
+  duration: number;
+}
+
+/** Detects whether a probed asset carries visual frames (still image or silent video clip). */
+export function visualKindOf(row: Pick<SourceRow, "kind">, probe: ProbeSummary): "image" | "video" | null {
+  const hasDims = probe.width > 0 && probe.height > 0;
+  if (row.kind === "image" && (hasDims || !!probe.vcodec)) return "image";
+  if (probe.vcodec && !probe.cover && hasDims) return probe.duration <= 0 ? "image" : "video";
+  if (!probe.acodec && probe.duration <= 0 && hasDims) return "image";
+  return null;
 }
 
 /** Versions heard again in an edit's own languages ("<version>|<languages>"): each is asked once, not on every look. */
@@ -215,11 +235,12 @@ function editorWantsAgain(db: ReturnType<typeof libraryDb>, versionId: string, b
   return editorKey(versionId, want);
 }
 
-/** What the analyze gate hands the step's work: the sources ready to read, and what it noted of the rest. */
+/** What the analyze gate hands the step's work: the sources ready to read, visual-only sources, and what it noted of the rest. */
 export interface AnalyzeGate {
   planned: boolean;
   notes: string[];
   ready: { row: SourceRow; probe: ProbeSummary; words: TimedWord[] }[];
+  visual?: VisualSource[];
 }
 
 export async function analyzeStep(ctx: StepContext): Promise<void> {
@@ -240,7 +261,7 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     (id) =>
       db
         .prepare(
-          `SELECT v.id, a.library_id, v.source_key, v.probe, v.state, a.title FROM asset_versions v
+          `SELECT v.id, a.library_id, v.source_key, v.probe, v.state, a.title, a.kind FROM asset_versions v
            JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
         )
         .get(id) as unknown as SourceRow,
@@ -249,8 +270,14 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
   const explicitLang = !!edit.languages?.length;
   const spoken = explicitLang ? edit.languages : await videoLanguages(ownerOf(edit), edit.projectId);
   const notes: string[] = [];
-  const planned = !!edit.plan || allBroll(edit);
+  const planned =
+    edit.mode === "plan"
+      ? true
+      : edit.mode === "script" || edit.mode === "direct" || edit.mode === "moments"
+        ? false
+        : !!edit.plan || allBroll(edit);
   const ready: { row: SourceRow; probe: ProbeSummary; words: TimedWord[] }[] = [];
+  const visual: VisualSource[] = [];
   let wait = false;
   let waitingOn: string | undefined;
   const transcribeState = db.prepare("SELECT state, error, actor FROM jobs WHERE version_id = ? AND kind = 'transcribe'");
@@ -272,6 +299,17 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     }
     return false;
   };
+  const pushVisual = (row: SourceRow, probe: ProbeSummary, mediaKind: "image" | "video") => {
+    const turned = probe.rotation === 90 || probe.rotation === 270;
+    visual.push({
+      id: row.id,
+      title: row.title,
+      mediaKind,
+      w: turned ? probe.height : probe.width,
+      h: turned ? probe.width : probe.height,
+      duration: mediaKind === "image" ? 0 : Math.max(0, probe.duration || 0),
+    });
+  };
   for (const row of rows) {
     const probe = JSON.parse(row.probe ?? "null") as ProbeSummary | null;
     if (!probe) {
@@ -284,9 +322,17 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
     // a song is what the edit is cut to, not words (plan.ts)
     if (row.id === edit.song || isMusic(row.id)) continue;
     const words = wordsOf(db, row.id);
-    // never drop a take that already has transcribed words even if its probe lacks acodec
+    const vKind = visualKindOf(row, probe);
+    // still images (PNG/JPG/slides) have no speech to transcribe; keep them as first-class visual sources
+    if (vKind === "image" && !words?.length) {
+      pushVisual(row, probe, "image");
+      continue;
+    }
+    // never drop a take that already has transcribed words even if its probe lacks acodec;
+    // keep silent video clips (screen recordings, B-roll without audio) as first-class visual sources instead of dropping them
     if (!mayHaveAudio(probe) && !words?.length) {
-      notes.push(`“${row.title}” has no sound: left out`);
+      if (vKind) pushVisual(row, probe, vKind);
+      else notes.push(`“${row.title}” has no sound: left out`);
       continue;
     }
     if (planned) {
@@ -334,11 +380,11 @@ export async function analyzeGate({ edit, job }: Pick<StepContext, "edit" | "job
   // a transcript being made on this computer: the step says what it is doing while it waits (the worker clears it when the step is done)
   if (wait && waitingOn) db.prepare("UPDATE edit_jobs SET error = ? WHERE id = ?").run(waitingOn, job.id);
   if (wait) throw new Waiting();
-  return { planned, notes, ready };
+  return { planned, notes, ready, ...(visual.length ? { visual } : {}) };
 }
 
 /** The analyze step's work after its gate: sentences, loudness and eye line of the ready sources, saved as the analysis. */
-async function analyzeWork({ edit, signal }: StepContext, { planned, notes, ready }: AnalyzeGate): Promise<void> {
+async function analyzeWork({ edit, signal }: StepContext, { planned, notes, ready, visual = [] }: AnalyzeGate): Promise<void> {
   ready.sort((a, b) => (a.probe.capturedAt ?? Infinity) - (b.probe.capturedAt ?? Infinity) || a.row.title.localeCompare(b.row.title));
   // a separate mic and a second camera of one take: found by their sound (sync.ts), their own words no takes of their own
   const prev = readStep(edit.id, "analysis");
@@ -367,15 +413,17 @@ async function analyzeWork({ edit, signal }: StepContext, { planned, notes, read
   }
   if (!sentences.length && !planned)
     notes.push(edit.languages?.length ? NO_SPEECH : `${NO_SPEECH}. If someone does speak in it, pick the language on the edit and run it again`);
-  await saveStep(edit.id, "analysis", {
+  const analysis = {
     sentences,
     notes,
     sources: [...edit.sources],
     pairsV: PAIRS_VERSION,
+    ...(visual.length ? { visualSources: visual } : {}),
     ...(Object.keys(eyeline).length ? { eyeline } : {}),
     ...(Object.keys(rolls).length ? { rolls } : {}),
     ...(Object.keys(pairs).length ? { pairs } : {}),
-  });
+  };
+  await saveStep(edit.id, "analysis", analysis);
 }
 
 /** A source as pairing reads it (sync.ts PairSource). */

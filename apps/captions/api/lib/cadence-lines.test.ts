@@ -179,4 +179,13 @@ describe("split points for long thought lines", () => {
     ]);
     expect(longThoughts(w, marks, 30)).toEqual([]);
   });
+
+  it("supports broadcast subtitle cadence mode alongside social mode without niche examples", async () => {
+    const { cadenceSystem } = await import("./cadence-lines");
+    const social = cadenceSystem("social");
+    const broadcast = cadenceSystem("broadcast");
+    expect(social).not.toMatch(/a month old|floor time|morning stretch routine/i);
+    expect(broadcast).toContain("42 characters");
+    expect(broadcast).not.toBe(social);
+  });
 });

@@ -607,4 +607,147 @@ describe("the look's parts", () => {
     const { system } = critiquePrompt({ brief: "Short reel", notes: [], style: "", shots: ["1. 0.00–2.00 s · S1 · dolly-out"], sheets: 1, seconds: 2, song: false });
     expect(system).toMatch(/camera-movement clashes/i);
   });
+
+  it("critiqueOnly failure records unchecked, clears critiqueOnly and stale critique, and never files a duplicate Review version", async () => {
+    const { AiProviderError } = await import("../ai-complete");
+    const e = await planned();
+    // First run completes and files Review v1 with a passing critique
+    expect(await run(e, "draft")).toEqual(doneAll(["draft", "broll", "post", "preview", "critique", "file"]));
+    const revBefore = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
+    expect(revBefore.map((x) => x.n)).toEqual([1]);
+    expect(readDraft(e.id, "v1")!.critique).toMatchObject({ ok: true });
+
+    // Now trigger on-demand critiqueOnly when vision fails with non-retryable AUTH error
+    const cur = readDraft(e.id, "v1")!;
+    await saveDraft(e.id, "v1", { ...cur, critiqueOnly: true });
+    looks = [];
+    answers = [new AiProviderError("Invalid API key", "AUTH", false)];
+
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e, 1), variant: "v1", signal: new AbortController().signal });
+    expect(looks).toHaveLength(1);
+    const after = readDraft(e.id, "v1")!;
+    expect(after.critiqueOnly).toBeUndefined();
+    expect(after.critique).toBeUndefined();
+    expect(after.unchecked).toBe("Not checked before Review: Invalid API key");
+    // Review still has ONLY version 1 (never filed a duplicate version)
+    const revAfter = (await readMeta(readStep(e.id, "review")!.v1!.assetId))!.versions;
+    expect(revAfter.map((x) => x.n)).toEqual([1]);
+  }, 120_000);
+
+  it("records explicit unchecked reason when critiqueStep runs with !due && !critiqueOnly and no existing critique", async () => {
+    const e = await planned();
+    await renderDraftPreview(e);
+    const cur = readDraft(e.id, "v1")!;
+    const { due: _d, critique: _c, unchecked: _u, ...plain } = cur;
+    await saveDraft(e.id, "v1", plain);
+
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e, 1), variant: "v1", signal: new AbortController().signal });
+    const after = readDraft(e.id, "v1")!;
+    expect(after.critique).toBeUndefined();
+    expect(after.unchecked).toBe("Not checked before Review: critique was not due for this cut");
+  }, 120_000);
+
+  it("caps long-form vision review at <=4 sheets (<=32 shots), preserving opening/closing shots and anomalies", async () => {
+    const { MAX_VISION_SHEETS, MAX_VISION_SHOTS, cutSheets, selectCritiqueShots } = await import("./critique");
+    const shots = Array.from({ length: 120 }, (_, i) => ({ at: i * 5, dur: 5 }));
+    const shown = shots.map((_, i) => (i === 56 ? { a: 0, b: 5, motion: 0.5, flaws: ["blurry"] } : undefined));
+    const found = [{ rec: 88 * 5 * 30 + 15, why: "a flash" }];
+    const picked = selectCritiqueShots(shots, { shown, found, fps: 30 });
+    expect(picked.length).toBeLessThanOrEqual(MAX_VISION_SHOTS);
+    expect(picked.length).toBe(MAX_VISION_SHOTS);
+    // Opening 3, closing 3, and flagged anomalies (56 from shown flaws, 88 from found flash) are all included in ascending 0-based order
+    for (const must of [0, 1, 2, 56, 88, 117, 118, 119]) {
+      expect(picked).toContain(must);
+    }
+    for (let i = 1; i < picked.length; i++) {
+      expect(picked[i]!).toBeGreaterThan(picked[i - 1]!);
+    }
+
+    // cutSheets enforces maxSheets hard cap even when handed > 32 shots (80 frames = 40 shots -> 4 sheets max)
+    const video = path.join(dir, "long-sheets.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=s=160x90:r=10:d=10",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", video,
+    ]);
+    const frames = Array.from({ length: 80 }, (_, k) => k);
+    const outDir = mkdtempSync(path.join(dir, "sheets-cap-"));
+    const sheets = await cutSheets(video, frames, true, outDir);
+    expect(sheets.length).toBeLessThanOrEqual(MAX_VISION_SHEETS);
+    expect(sheets.length).toBe(MAX_VISION_SHEETS);
+  }, 60_000);
+
+  it("applies EditPolicy rules in critiqueSystem, withFlaws, and renderChecks (documentary, vlog POV, visualizer, allowFadeToBlack)", async () => {
+    const { defaultPolicyFor } = await import("../../contracts/editor");
+    const { critiqueSystem, exemptFlaw, renderChecks } = await import("./critique");
+
+    const doc = defaultPolicyFor("documentary");
+    const vlog = defaultPolicyFor("vlog_pov");
+    const vis = defaultPolicyFor("visualizer_graphic");
+
+    expect(critiqueSystem(doc)).toMatch(/long .*holds/i);
+    expect(critiqueSystem(doc)).toMatch(/fade-to-black/i);
+    expect(critiqueSystem(doc)).toMatch(/moody|low-light/i);
+    expect(critiqueSystem(vlog)).toMatch(/handheld|POV/i);
+    expect(critiqueSystem(vlog)).toMatch(/ambient/i);
+    expect(critiqueSystem(vis)).toMatch(/speech-free visualizer|do NOT expect spoken dialogue/i);
+
+    const shortPolicy = defaultPolicyFor("short_talking");
+    // Policy-aware flaw exemptions in withFlaws
+    expect(exemptFlaw("too dark", doc)).toBe(true);
+    expect(exemptFlaw("blurry", doc)).toBe(false);
+    expect(exemptFlaw("shaky", vlog)).toBe(true);
+    expect(exemptFlaw("too dark", shortPolicy)).toBe(false);
+    expect(exemptFlaw("shaky", shortPolicy)).toBe(false);
+
+    const shown = [
+      { a: 0, b: 2, motion: 0.5, flaws: ["too dark"] },
+      { a: 2, b: 4, motion: 0.5, flaws: ["shaky"] },
+      { a: 4, b: 6, motion: 0.5, flaws: ["blurry"] },
+    ];
+    const shortRes = withFlaws({ ok: true, fails: [], round: 1 }, shown, [{ at: 0, dur: 2 }, { at: 2, dur: 2 }, { at: 4, dur: 2 }], shortPolicy);
+    expect(shortRes.fails.map((f) => [f.n, f.why])).toEqual([[1, "too dark"], [2, "shaky"], [3, "blurry"]]);
+    const docRes = withFlaws({ ok: true, fails: [], round: 1 }, shown, [{ at: 0, dur: 2 }, { at: 2, dur: 2 }, { at: 4, dur: 2 }], doc);
+    expect(docRes.fails.map((f) => [f.n, f.why])).toEqual([[2, "shaky"], [3, "blurry"]]);
+    const vlogRes = withFlaws({ ok: true, fails: [], round: 1 }, shown, [{ at: 0, dur: 2 }, { at: 2, dur: 2 }, { at: 4, dur: 2 }], vlog);
+    expect(vlogRes.fails.map((f) => [f.n, f.why])).toEqual([[3, "blurry"]]);
+
+    // renderChecks: intentional fade-to-black (pictured V1 covers end) is exempted when policy.qaRules.allowFadeToBlack is true,
+    // while an audio-only missing-picture tail is STILL caught
+    const fadeFile = path.join(dir, "fade-end.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=blue:s=160x90:r=30:d=1",
+      "-f", "lavfi", "-i", "color=black:s=160x90:r=30:d=1",
+      "-filter_complex", "[0][1]concat=n=2:v=1[v]",
+      "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", fadeFile,
+    ]);
+    const picturedTl: Timeline = {
+      name: "doc",
+      fps: 30,
+      width: 160,
+      height: 90,
+      sources: { v: { versionId: "v", name: "V", fps: 30, tc: 0, dur: 300, w: 160, h: 90 } },
+      tracks: { ...emptyTracks(), V1: { name: "V1", items: [{ src: "v", in: 0, len: 60, rec: 0 }] } },
+      markers: [],
+    };
+    expect((await renderChecks(picturedTl, fadeFile, {}, undefined, shortPolicy)).some((f) => f.why === "the video ends on black")).toBe(true);
+    expect((await renderChecks(picturedTl, fadeFile, {}, undefined, doc)).some((f) => f.why === "the video ends on black")).toBe(false);
+
+    // Missing-picture audio-only tail is still flagged even under documentary allowFadeToBlack
+    const missingPicTl: Timeline = {
+      ...picturedTl,
+      sources: {
+        ...picturedTl.sources,
+        vo: { versionId: "vo", name: "VO", fps: 30, tc: 0, dur: 300, w: 0, h: 0, mediaKind: "audio" },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "V1", items: [{ src: "v", in: 0, len: 30, rec: 0 }, { src: "vo", in: 0, len: 30, rec: 30 }] },
+      },
+    };
+    expect((await renderChecks(missingPicTl, fadeFile, {}, undefined, doc)).some((f) => f.why === "the video ends on black")).toBe(true);
+  }, 60_000);
 });
+
+

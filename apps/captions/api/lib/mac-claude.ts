@@ -881,7 +881,7 @@ const pack = (r: Req) => ({
 });
 const body = (c: { req: { json: () => Promise<unknown> } }) =>
   c.req.json().then((b) => (b && typeof b === "object" ? (b as Record<string, unknown>) : {})).catch(() => ({}) as Record<string, unknown>);
-const askedModel = (r: Pick<Req, "model" | "provider">): string => (r.provider && r.provider.driver !== "claude" ? r.provider.model : (r.model ?? r.provider?.model ?? ""));
+const askedModel = (r: Pick<Req, "model" | "provider">): string => r.model || r.provider?.model || "";
 
 /** The usage a relay post carries (done or fail), or undefined. `asked`: the model the request named, picked out of the answer's models. */
 export function usageOf(raw: unknown, asked: string): MacUsage | undefined {

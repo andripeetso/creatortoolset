@@ -116,8 +116,8 @@ type Feature =
 /** What each editor's file carries (otio.ts: Resolve, toFcpxml: Final Cut, toFcp7Xml: Premiere). */
 export const CARRIES: Record<ExportEditor, Set<Feature>> = {
   resolve: new Set(["punch", "zoom", "shake", "whip", "broll", "music", "sfx", "grade", "dissolve"]),
-  "final-cut": new Set(["punch", "zoom", "shake", "whip", "dissolve", "reverse", "freeze", "ramp"]),
-  premiere: new Set(["punch", "zoom", "shake", "whip", "reverse"]),
+  "final-cut": new Set(["punch", "zoom", "shake", "whip", "broll", "music", "sfx", "dissolve", "reverse", "freeze", "ramp"]),
+  premiere: new Set(["punch", "zoom", "shake", "whip", "broll", "music", "sfx", "reverse"]),
 };
 
 /** The words for each, as the notice reads ("shake on 54 shots"). */
@@ -161,9 +161,9 @@ export function exportGaps(tl: Timeline, graded = false): ExportGaps {
 }
 
 const HANDOVER: [string, ExportEditor | null][] = [
-  ["{name}.otio: DaVinci Resolve (File > Import > Timeline). Cuts, every track, markers with their notes, framing and moves, B-roll, music and sound effects.", "resolve"],
-  ["{name}.fcpxml: Final Cut Pro (File > Import > XML). The speaker's cuts with their sound, framing, moves, speed and freezes.", "final-cut"],
-  ["{name}.xml: Premiere Pro (File > Import) or free Resolve (File > Import > Timeline). The speaker's cuts with their sound and framing.", "premiere"],
+  ["{name}.otio: DaVinci Resolve (File > Import > Timeline). Cuts, every track (V1–V9, A1–A9), audio gain, markers with their notes, framing and moves, B-roll, music and sound effects.", "resolve"],
+  ["{name}.fcpxml: Final Cut Pro (File > Import > XML). Every active track (V1–V9, A1–A9), audio gain, markers, framing, moves, speed and freezes.", "final-cut"],
+  ["{name}.xml: Premiere Pro (File > Import) or free Resolve (File > Import > Timeline). Every active track (V1–V9, A1–A9), audio gain, markers, framing and moves.", "premiere"],
   ["{name}.edl (and {edlOverlays}): any editor that reads CMX3600. Cuts and timecodes only, with the speaker's voice; no framing, effects, markers or music.", null],
 ];
 
@@ -185,4 +185,44 @@ export function handoverReadme(name: string, tl: Timeline, gaps: ExportGaps): st
   }
   lines.push("Keep the media folder next to the timeline files; an editor that asks where a clip is finds it there by name.", "");
   return lines.join("\n");
+}
+
+export interface HandoverManifest {
+  version: 1;
+  editId: string;
+  variant: string;
+  ttlDays: number;
+  generatedAt: string;
+  expiresAt: string;
+  renewable: true;
+  renewPath: string;
+  bundled: string[];
+  downloads: { name: string; url: string; expiresAt?: string }[];
+  relativeMap: Record<string, { relative: string; original: string; bundled?: boolean }>;
+}
+
+/** Builds a renewable download + relative-path handover manifest for multi-machine agency relinking. */
+export function handoverManifest(input: {
+  editId: string;
+  variant: string;
+  ttlDays: number;
+  own: { name: string; file: string }[];
+  downloads: { name: string; url: string; expiresAt?: string }[];
+  relativeMap?: Record<string, { relative: string; original: string; bundled?: boolean }>;
+  nowMs?: number;
+}): HandoverManifest {
+  const now = input.nowMs ?? Date.now();
+  return {
+    version: 1,
+    editId: input.editId,
+    variant: input.variant,
+    ttlDays: input.ttlDays,
+    generatedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + input.ttlDays * 86_400 * 1000).toISOString(),
+    renewable: true,
+    renewPath: `/api/editor/${encodeURIComponent(input.editId)}/drafts/${encodeURIComponent(input.variant)}/export?format=manifest&ttlDays=${input.ttlDays}`,
+    bundled: input.own.map((o) => `media/${o.name}`),
+    downloads: input.downloads,
+    relativeMap: input.relativeMap ?? {},
+  };
 }

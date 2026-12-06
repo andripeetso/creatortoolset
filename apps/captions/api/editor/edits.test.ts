@@ -36,8 +36,8 @@ describe("a draft on Review's timeline", () => {
     const shot = v.tracks[0]!.items[1]!;
     // the second shot starts 200 source frames in: 100 timeline frames of the take before it, the rest after
     expect(shot).toMatchObject({ key: "V1:30", rec: 30, len: 30, src: "A", ins: 3.333, before: 100, after: 4500 - 100 - 30, label: "later", detail: "Take A" });
-    // a voice can't be pulled past its shot
-    expect(v.tracks[2]!.items[1]).toMatchObject({ key: "A1:30", before: 0, after: 0 });
+    // A1 now exposes real source room for independent L/J-cuts
+    expect(v.tracks[2]!.items[1]).toMatchObject({ key: "A1:30", before: 100, after: 4500 - 100 - 30 });
     expect(v.tracks[1]!.items[0]).toMatchObject({ key: "V2:40", label: "Roll", before: 0, after: 860 });
     expect(v.words).toEqual([{ t: "Hello", rs: 0, re: 10 }, { t: "there", rs: 10, re: 25 }, { t: "later", rs: 33, re: 42 }]);
     expect(v.markers[0]).toEqual({ frame: 0, name: "L1", color: "Blue" });
@@ -89,11 +89,11 @@ describe("timeline edits made into a cut", () => {
     expect(t.processing).toEqual({ denoise: { on: true } });
   });
 
-  it("an edge pulled in takes those words out; B-roll over it gets shorter at its end, its clip unbroken", () => {
+  it("an edge pulled in takes those words out; B-roll spanning a middle skip splits cleanly around the cut", () => {
     const t = make(three(), { key: "V1:30", tail: -10 });
     expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 20, 200], [50, 30, 300]]);
     expect(at(t, "A1")).toEqual(at(t, "V1"));
-    expect(at(t, "V2")).toEqual([[40, 30, 0]]);
+    expect(at(t, "V2")).toEqual([[40, 10, 0], [50, 20, 20]]);
     const h = make(three(), { key: "V1:30", head: -10 });
     expect(at(h, "V1")).toEqual([[0, 30, 100], [30, 20, 220], [50, 30, 300]]);
   });
@@ -138,8 +138,10 @@ describe("timeline edits made into a cut", () => {
     expect(draftView(m).tracks[0]!.items[0]!.window!.crop).toEqual({ x: 0.25 });
 
     expect(() => make(three(), { key: "V1:0", crop: { x: 0.5 } })).toThrow("V1:0 is not reframed");
-    // a speed change: the draft's render plays none, so it's refused by name, never made without it
-    expect(() => make(three(), { key: "V1:0", speed: 1.5 })).toThrow("V1:0: a speed change can't be made into a version here");
+    // speed changes on V1 are now supported (1.5x turns 30 frames into 20 frames and ripples subsequent shots)
+    const sped = make(three(), { key: "V1:0", speed: 1.5 });
+    expect(at(sped, "V1")).toEqual([[0, 20, 100], [20, 30, 200], [50, 30, 300]]);
+    expect(sped.tracks.V1.items[0]!.speed).toBe(1.5);
     expect(() => make(t, { key: "V1:0", crop: { speaker: 3 } })).toThrow("Speaker 3 can't be followed in this shot");
     // as the server keeps them: a window on a talent shot only, x within the picture
     expect(cleanEdits([edit({ key: "V1:0", crop: { x: 1.5 } }), edit({ key: "A1:0", crop: { speaker: 1 } }), edit({ key: "V1:30", crop: { speaker: 1.5 } as never })])).toEqual([]);
@@ -169,8 +171,8 @@ describe("timeline edits made into a cut", () => {
     // 6 timeline frames earlier in a 60 fps take = 12 source frames
     expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 40, 188], [70, 30, 300]]);
     expect(at(t, "A1")).toEqual(at(t, "V1"));
-    // the B-roll that started 10 frames into that shot still does, and covers the frames gained under it
-    expect(at(t, "V2")).toEqual([[46, 44, 0]]);
+    // the B-roll that started 10 frames into that shot shifts with the head hold without stretching past its own length
+    expect(at(t, "V2")).toEqual([[46, 40, 0]]);
     expect(t.markers.map((m) => m.rec)).toEqual([0, 30, 70]);
   });
 
@@ -249,8 +251,8 @@ describe("timeline edits made into a cut", () => {
       return "";
     };
     expect(refused(edit({ key: "V1:31", label: "Old shot", remove: true }))).toBe("Old shot is not on this version's timeline");
-    expect(refused(edit({ key: "A1:30", label: "Voice", move: 4 }), edit({ key: "V2:40", label: "Roll", track: "V10" })))
-      .toBe("Voice: a voice stays with its picture, it can only be cut or removed. Roll: this editor has no layer V10");
+    expect(refused(edit({ key: "A1:30", label: "Voice", track: "A2" }), edit({ key: "V2:40", label: "Roll", track: "V10" })))
+      .toBe("Voice: a voice can't move to another lane. Roll: this editor has no layer V10");
     expect(refused(edit({ key: "V1:0", label: "Hook", grade: { exposure: 1 } as never }))).toContain("a colour change");
     expect(refused(edit({ key: "V1:0", label: "Hook", head: 60 }))).toBe("Hook: no more footage there");
     expect(refused(...["V1:0", "V1:30", "V1:60"].map((key) => edit({ key, remove: true })))).toBe("Nothing would be left of the cut");
@@ -381,7 +383,7 @@ describe("clips added and takes swapped by hand", () => {
       }
       return "";
     };
-    expect(refused(addRoll(0, 30, "V1"))).toBe("Logo: a clip can only be added to V2..V9 or A2..A9");
+    expect(refused(addRoll(0, 30, "V10"))).toBe("Logo: track must be V1..V9 or A1..A9");
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "Z", in: 0, rec: 0, len: 30 } }))).toBe("Logo: no source Z on this timeline");
     expect(refused(edit({ key: "V2:new0", label: "Logo", add: { track: "V2", src: "R", in: 890, rec: 0, len: 20 } }))).toBe("Logo: no more footage there");
     expect(refused(addRoll(-5, 30))).toBe("Logo starts before the timeline or has no valid frames");
@@ -394,7 +396,7 @@ describe("clips added and takes swapped by hand", () => {
     expect(at(t, "V1")).toEqual([[0, 30, 100], [30, 60, 1000], [90, 30, 300]]);
     expect(at(t, "A1")).toEqual(at(t, "V1"));
     expect(t.markers.map((m) => m.rec)).toEqual([0, 30, 90]);
-    expect(at(t, "V2")).toEqual([[40, 70, 0]]); // B-roll over the shot runs on through the longer take
+    expect(at(t, "V2")).toEqual([[40, 40, 0]]); // B-roll keeps its original 40-frame duration without stretching on V1 hold
     // a shorter take: what follows moves up
     const short = applyEdits(three(), [edit({ key: "V1:30", label: "Take A", take: { src: "A", in: 1000, len: 30 } })]);
     expect(at(short, "V1")).toEqual([[0, 30, 100], [30, 15, 1000], [45, 30, 300]]);
@@ -693,9 +695,139 @@ describe("clips added and takes swapped by hand", () => {
     expect(edited.tracks.A4?.items[0]?.gainDb).toBe(-4);
     expect(edited.tracks.A9?.items[0]?.enabled).toBe(false);
 
-    // Invalid track numbers (V10, A10, V1 add) are refused
+    // Invalid track numbers (V10, A10) are refused
     expect(() =>
       applyEdits(base, [edit({ key: "V10:new1", add: { track: "V10" as never, src: "R", in: 0, rec: 0, len: 10 } })]),
     ).toThrow(EditRefused);
+  });
+
+  it("supports V1 and A1 adds on a completely blank timeline (WS-07)", () => {
+    const blank: Timeline = {
+      name: "blank",
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      sources: {
+        V: { versionId: "V", name: "Clip", fps: 30, tc: 0, dur: 300, w: 1920, h: 1080 },
+        VO: { versionId: "VO", name: "Voiceover", fps: 30, tc: 0, dur: 300, w: 0, h: 0, mediaKind: "audio" },
+        IMG: { versionId: "IMG", name: "Overlay", fps: 30, tc: 0, dur: 0, w: 1920, h: 1080, mediaKind: "image" },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    const built = make(
+      blank,
+      { key: "V1:new1", add: { track: "V1", src: "V", in: 0, rec: 0, len: 60 }, fade_in: 6 },
+      { key: "A1:new1", add: { track: "A1", src: "VO", in: 0, rec: 10, len: 50 }, gain: -3 },
+      { key: "V2:new1", add: { track: "V2", src: "IMG", in: 0, rec: 15, len: 30 }, opacity: 0.8 },
+    );
+    expect(at(built, "V1")).toEqual([[0, 60, 0]]);
+    expect(built.tracks.V1.items[0]!.fade_in).toBe(6);
+    expect(at(built, "A1")).toEqual([[10, 50, 0]]);
+    expect(built.tracks.A1.items[0]!.gainDb).toBe(-3);
+    expect(at(built, "V2")).toEqual([[15, 30, 0]]);
+    expect((built.tracks.V2.items[0] as { opacity?: number }).opacity).toBe(0.8);
+  });
+
+  it("supports V1 reorder, move, speed, fades, transitions, rotation, opacity, and 4-edge crop (WS-07)", () => {
+    // Reorder: move shot 2 (in: 300) to index 0 -> order becomes [300, 100, 200], A1 follows
+    const reordered = make(three(), { key: "V1:60", reorder: 0 });
+    expect(at(reordered, "V1")).toEqual([[0, 30, 300], [30, 30, 100], [60, 30, 200]]);
+    expect(at(reordered, "A1")).toEqual([[0, 30, 300], [30, 30, 100], [60, 30, 200]]);
+
+    // V1 visual modifiers: rot, opacity, edgeCrop (via array crop), fade_in/out, trans
+    const styled = make(three(), {
+      key: "V1:0",
+      rot: 15,
+      opacity: 0.75,
+      crop: [0.1, 0.05, 0.1, 0.05] as never,
+      fade_in: 8,
+      fade_out: 6,
+      trans: { type: "dissolve", len: 10, at: "center" },
+    });
+    const v0 = styled.tracks.V1.items[0] as unknown as Record<string, unknown>;
+    expect(v0).toMatchObject({
+      rot: 15,
+      opacity: 0.75,
+      crop: [0.1, 0.05, 0.1, 0.05],
+      fade_in: 8,
+      fade_out: 6,
+      trans: { type: "dissolve", len: 10, at: "center" },
+    });
+    const diff = timelineDiff(three(), styled);
+    expect(diff[0]).toContain("rot 15°");
+    expect(diff[0]).toContain("opacity 0.75");
+    expect(diff[0]).toContain("crop [0.1,0.05,0.1,0.05]");
+    expect(diff[0]).toContain("transition dissolve");
+
+    // Reset modifiers back to defaults (trans: null, rot: 0, opacity: 1, zero edge crop)
+    const cleared = make(styled, {
+      key: "V1:0",
+      rot: 0,
+      opacity: 1,
+      edgeCrop: [0, 0, 0, 0],
+      fade_in: 0,
+      fade_out: 0,
+      trans: null,
+    });
+    const c0 = cleared.tracks.V1.items[0] as unknown as Record<string, unknown>;
+    expect(c0.rot).toBeUndefined();
+    expect(c0.opacity).toBeUndefined();
+    expect(c0.crop).toBeUndefined();
+    expect(c0.fade_in).toBeUndefined();
+    expect(c0.fade_out).toBeUndefined();
+    expect(c0.trans).toBeUndefined();
+
+    // V1 move shifts a shot without throwing
+    const moved = make(three(), { key: "V1:60", move: 15 });
+    expect(moved.tracks.V1.items.find((i) => i.in === 300)!.rec).toBe(75);
+  });
+
+  it("supports unified V2..V9 visual modifiers and independent A1 L/J-cut edits (WS-07)", () => {
+    const out = make(
+      three(),
+      {
+        key: "V2:40",
+        zoom: 0.5,
+        pan: 120,
+        tilt: -80,
+        rot: -5,
+        opacity: 0.85,
+        edgeCrop: [0.05, 0, 0.05, 0],
+        fade_in: 5,
+        fade_out: 5,
+        trans: { type: "dip_black", len: 6, at: "start" },
+        speed: 2,
+      },
+      { key: "A1:30", move: -10, tail: 5, slip: 10, fade_in: 4 },
+    );
+    const v2 = out.tracks.V2.items[0] as unknown as Record<string, unknown>;
+    expect(v2).toMatchObject({
+      len: 20, // 40 frames at 2x speed
+      zoom: 0.5,
+      pan: 120,
+      tilt: -80,
+      rot: -5,
+      opacity: 0.85,
+      crop: [0.05, 0, 0.05, 0],
+      fade_in: 5,
+      fade_out: 5,
+      trans: { type: "dip_black", len: 6, at: "start" },
+      speed: 2,
+    });
+    // Independent A1 L/J-cut shifted 10 frames earlier (rec 20), extended +5 (len 35), slipped +10 timeline frames (+20 source frames at 60fps), unlinked from V1
+    const a1Mid = out.tracks.A1.items.find((i) => i.rec === 20)!;
+    expect(a1Mid).toMatchObject({ rec: 20, len: 35, in: 220, fade_in: 4 });
+    expect(a1Mid.link).toBeUndefined();
+    // V1 shots stay untouched
+    expect(at(out, "V1")).toEqual([[0, 30, 100], [30, 30, 200], [60, 30, 300]]);
+  });
+
+  it("preserves fill aspect ratio via coverZoom when swapping a V1 take to a mismatched-aspect source (WS-07)", () => {
+    const t = three();
+    t.sources.WIDE = { versionId: "WIDE", name: "Landscape Take", fps: 60, tc: 0, dur: 600, w: 1920, h: 1080 };
+    const swapped = make(t, { key: "V1:30", take: { src: "WIDE", in: 0, len: 60 } });
+    // 1920x1080 on 1080x1920 timeline needs coverZoom > 3 so there are no black bars
+    expect(swapped.tracks.V1.items[1]!.zoom).toBeGreaterThan(3);
   });
 });

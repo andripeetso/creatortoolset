@@ -47,6 +47,7 @@ const DECODERS: Record<string, string> = {
   "api/editor/subject-engine.ts": "mayRunHere (placeOf); unverified",
   "api/editor/subject.ts": "mayRunHere (placeOf); unverified",
   "api/editor/sync.ts": "mayRunHere (placeOf)",
+  "api/effectcraft.ts": "EffectCraft local CLI/GUI runner (gated off on Cloud via isCloud(); runs only where EffectCraft is installed locally)",
   // processing with no gate yet: the phase that moves it to a computer
   "api/caption-frames.ts": "the frame browser, used only by the export and design-pages tasks (work/tasks.ts mayRunHere)",
   "api/review.ts": "serving (decision 5): the Review upload transcode",

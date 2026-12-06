@@ -51,9 +51,13 @@
 
 import type { EditStepChoice, EditStepDef } from "./editor-steps";
 import type { EditStyleCopy, WorkingSize } from "./editor-styles";
+import type { EditMode, EditPolicy } from "./editor-policy";
 import type { Coverage, Focus, PlanEffect, PlanFrame, PlanText } from "./edit-plan";
 import type { TimelineView } from "./edit-timeline";
 import type { Grade } from "./grade";
+
+export type { EditChronology, EditFormat, EditMode, EditPolicy, EditPolicyPatch, FramingMode, BrollPolicy, GraphicsStyle, SfxStyle } from "./editor-policy";
+export { EDIT_FORMATS, EDIT_MODES, defaultPolicyFor, inferEditPolicy, mergeEditPolicy, resolveEditPolicy } from "./editor-policy";
 
 export const EDIT_STEPS = ["analyze", "script", "draft", "broll", "cards"] as const;
 export type EditStep = (typeof EDIT_STEPS)[number];
@@ -107,6 +111,10 @@ export interface EditBrief {
    * way without it. Absent: cut around speech when someone speaks.
    */
   plan?: boolean;
+  /** explicit assembly engine choice by the orchestrator ("auto" | "direct" | "script" | "plan" | "moments") */
+  mode?: EditMode;
+  /** context-aware editing policy (format, chronology, silence cut, framing, B-roll, look-away, graphics, SFX, QA) */
+  policy?: EditPolicy;
   /** the song to cut to: a library version id (a Music item). Absent: one among the sources, else the library's, else none */
   song?: string | null;
   /** the voice of its recordings (api/editor/voice-mix.ts); absent = as recorded */
@@ -580,6 +588,8 @@ export interface EdjCamera { curve?: string; lut?: string; from?: "file"; on: bo
 export interface EdjSource { path?: string; fps?: number; dur?: number; w?: number; h?: number; camera?: EdjCamera; [k: string]: unknown }
 /** a Design frame as a clip: `path` is a content-hashed PNG with alpha (a new render is a new path) */
 export interface EdjDesignSource { kind: "design"; design: string; frame: string; path: string; w: number; h: number; camera?: undefined; [k: string]: unknown }
+/** a native FilmCraft multi-layer graphic clip (text + shape layers stored on EdjItem.graphic_layers) */
+export interface EdjGraphicSource { kind: "graphic"; name?: string; fps?: number; dur?: 0; w?: number; h?: number; alpha?: true; camera?: undefined; [k: string]: unknown }
 
 export interface EdjItem {
   src: string;
@@ -601,6 +611,10 @@ export interface EdjItem {
   grade?: Grade;
   /** the clip's own setting of a processing, by name; absent = the timeline's `timeline.processing` (src/lib/nle/model.ts processingOf) */
   processing?: Record<string, unknown>;
+  /** native FilmCraft graphic layers (`graphic_text` / `graphic_shape` effect instances) */
+  graphic_layers?: Record<string, unknown>[];
+  /** native FilmCraft graphic metadata (responsive timing, intro/outro pins) */
+  graphic_meta?: Record<string, unknown>;
   [k: string]: unknown;
 }
 
@@ -610,7 +624,7 @@ export interface EdjCaptions { project: string; clip: string; burn: boolean; fro
 export interface Edj {
   edj_version?: number;
   timeline: { fps: number; width?: number; height?: number; [k: string]: unknown };
-  sources: Record<string, EdjSource | EdjDesignSource>;
+  sources: Record<string, EdjSource | EdjDesignSource | EdjGraphicSource>;
   tracks: Record<string, { items: EdjItem[]; [k: string]: unknown }>;
   markers?: EdjMarker[];
   captions?: EdjCaptions;
@@ -620,8 +634,8 @@ export interface Edj {
 /** 2 when the file uses any version-2 field, else 1 (markers and grades were already in version 1). */
 export function edjVersion(edj: Edj): 1 | 2 {
   if (edj.captions) return 2;
-  if (Object.values(edj.sources ?? {}).some((s) => s.camera || s.kind === "design")) return 2;
-  const v2 = (it: EdjItem) => it.keys !== undefined || it.trans !== undefined || it.norm_db !== undefined;
+  if (Object.values(edj.sources ?? {}).some((s) => s.camera || s.kind === "design" || s.kind === "graphic")) return 2;
+  const v2 = (it: EdjItem) => it.keys !== undefined || it.trans !== undefined || it.norm_db !== undefined || (it.graphic_layers?.length ?? 0) > 0;
   return Object.values(edj.tracks ?? {}).some((t) => t.items.some(v2)) ? 2 : 1;
 }
 

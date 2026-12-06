@@ -4,8 +4,9 @@ import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import path from "node:path";
 import type { Critique } from "../../contracts/edit-plan";
-import { isLocalSource, isStillSource, timelineTrackIds, trackIdsOf, type Item, type Renders, type Timeline, type TimelineSource } from "../../contracts/editor";
-import { addVersion, fileTimelineView, readMeta, setApproval, toLibrary } from "../review";
+import { isLocalSource, isStillSource, timelineTrackIds, trackIdsOf, type EdjTrans, type Item, type Key, type KeyProp, type Renders, type Timeline, type TimelineSource, type TransType } from "../../contracts/editor";
+import { cdl as gradeToCdl, isNeutral as isNeutralGrade, type Grade } from "../../contracts/grade";
+import { addVersion, fileTimelineView, readMeta, setApproval, toLibrary, writeReviewPeaks } from "../review";
 import { fileStems, stemsFor } from "./voice-mix";
 import { wordsOf } from "../library/transcribe";
 import { draftView } from "./edits";
@@ -17,7 +18,7 @@ import { probe } from "../library/media/probe";
 import { makeThumb } from "../library/media/thumb";
 import { makeWave } from "../library/media/wave";
 import { ask, onComputer, pathOf } from "../work/on-computer";
-import { env } from "../lib/env";
+import { env, serverKind } from "../lib/env";
 import { checkRender } from "../library/media/probe";
 import { Waiting } from "./analyze";
 import { type Cdl, cdlFilter } from "./grade";
@@ -29,7 +30,7 @@ import { atempo, renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
-import type { Received } from "../library/upload-gate";
+import { refuse, type Received } from "../library/upload-gate";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
 import { emitEvent } from "../lib/events";
@@ -38,51 +39,71 @@ import type { StepContext } from "./worker";
 /**
  * The AI Editor's preview: a draft rendered by the server's own ffmpeg into a watchable video, filed in Review as a
  * new version of the draft's own Review video (the first preview makes it), so reviewers comment on it there. The draft's
- * timeline goes with it (Review draws it under the player, and its hand edits can be cut into the next version). Each
- * speaker shot is rendered on its own (its zoom and tilt), then joined without encoding the picture again, with the
- * sound brought to -14 LUFS. The `file` step then marks the Review video's library version as made from the footage
- * (derived_from).
+ * timeline goes with it (Review draws it under the player, and its hand edits can be cut into the next version). Adjacent
+ * pieces batch into chunked filter graphs using lossless ALAC in `.mov` containers, then concat-copied with sound levelled
+ * to -14 LUFS. The `file` step then marks the Review video's library version as made from the footage (`derived_from`).
  */
 
 /**
- * The highest timeline version (contracts/editor.ts edj_version) these renders take. Version 2's keys, transitions,
- * camera conversions, design clips, captions and norm_db are not drawn here yet, so the editor greys them and the save
- * refuses them. Raise it only once every version-2 field renders.
+ * The highest timeline version (`contracts/editor.ts` `edj_version`) these renders take.
+ * Unified Edj v2: keyframes, transitions, rotation, opacity, 4-edge crop, flip, blend modes, grades, and norm_db all render.
  */
-export const RENDERS_EDJ = 1;
+export const RENDERS_EDJ = 2;
 
-const SOUND = ["gain_db", "fade_in", "fade_out", "enabled", "mute"];
-const SOUND_SPEED = [...SOUND, "speed"];
-const VIDEO_OVERLAY = ["zoom", "tilt", "pan", "enabled", "hidden"];
+/** Maximum pieces batched into a single chunked FFmpeg pass to eliminate N-process explosion on long timelines. */
+export const CHUNK_CLIPS = 12;
+/** Maximum `-i` inputs per chunked FFmpeg pass to stay comfortably within OS/FFmpeg graph limits. */
+const CHUNK_MAX_INPUTS = 32;
+
+const SOUND = ["gain_db", "speed", "fade_in", "fade_out", "enabled", "mute"];
+const VIDEO_ALL = ["zoom", "pan", "tilt", "rot", "opacity", "speed", "fade_in", "fade_out", "enabled", "flip", "crop", "freeze", "hidden"];
 const OVERLAY_VIDEO_TRACKS = ["V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9"] as const;
 const OVERLAY_AUDIO_TRACKS = ["A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
+
+/** Four-edge fractional crop `[left, top, right, bottom]` carried by Edj v2 items at runtime. */
+export type EdgeCrop = [number, number, number, number];
+
+/** Runtime timeline item carrying Edj v2 fields passed through `fromNle()`. */
+export type RenderItem = Omit<Item, "crop"> & {
+  crop?: Item["crop"] | EdgeCrop;
+  rot?: number;
+  opacity?: number;
+  flip?: "" | "h" | "v" | "hv";
+  gain_db?: number;
+  norm_db?: number;
+  keys?: Partial<Record<KeyProp, Key[]>>;
+  trans?: EdjTrans;
+  grade?: Grade;
+  blend_mode?: string;
+};
+
 /**
- * What renderPreview (or, for a planned edit, plan-render.ts) draws of a draft, per track (contracts/editor.ts Renders):
- * the draft's GET hands it to the editor, which greys the rest, and the save refuses a timeline that adds the rest.
- * Change it with the render: a field listed here and not drawn would vanish from the render without a word.
+ * What `renderPreview` (and `plan-render.ts`) draws of a draft, per track (`contracts/editor.ts` `Renders`):
+ * full unified V1..V9 / A1..A9 Edj v2 capability set.
  */
-export function rendersOf(tl: Timeline): Renders {
+export function rendersOf(_tl: Timeline): Renders {
   const overlays: Record<string, string[]> = {
-    ...Object.fromEntries(OVERLAY_VIDEO_TRACKS.map((t) => [t, VIDEO_OVERLAY])),
-    ...Object.fromEntries(OVERLAY_AUDIO_TRACKS.map((t) => [t, tl.plan && t === "A2" ? ["gain_db"] : SOUND])),
+    ...Object.fromEntries(OVERLAY_VIDEO_TRACKS.map((t) => [t, VIDEO_ALL])),
+    ...Object.fromEntries(OVERLAY_AUDIO_TRACKS.map((t) => [t, SOUND])),
   };
   return {
     edj_version: RENDERS_EDJ,
-    tracks: tl.plan
-      ? { V1: ["zoom", "speed"], A1: ["gain_db"], ...overlays }
-      : { V1: ["zoom", "tilt", "pan", "fade_in", "fade_out", "enabled", "freeze", "speed"], A1: SOUND_SPEED, ...overlays },
+    tracks: { V1: VIDEO_ALL, A1: SOUND, ...overlays },
   };
 }
 
+const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
+
 /** A clip's fade as an ffmpeg filter over one piece of it: the piece starts `k` frames into the clip and is `frames` long. */
-export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: number, frames: number, fps: number, sound = false): string[] {
+export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: number, frames: number, fps: number, sound = false, alpha = false): string[] {
   const out: string[] = [];
   const fi = it.fade_in ?? 0;
   const fo = it.fade_out ?? 0;
+  const aFlag = !sound && alpha ? ":alpha=1" : "";
   // shortcut: a piece that starts inside a fade (a cutaway ended there) fades from its own start; split pieces at fades if that shows
-  if (fi > k) out.push(sound ? `afade=t=in:st=0:d=${((fi - k) / fps).toFixed(6)}` : `fade=t=in:s=0:n=${fi - k}`);
+  if (fi > k) out.push(sound ? `afade=t=in:st=0:d=${((fi - k) / fps).toFixed(6)}` : `fade=t=in:s=0:n=${fi - k}${aFlag}`);
   const s = it.len - fo - k;
-  if (fo && s < frames) out.push(sound ? `afade=t=out:st=${(Math.max(0, s) / fps).toFixed(6)}:d=${((fo + Math.min(0, s)) / fps).toFixed(6)}` : `fade=t=out:s=${Math.max(0, s)}:n=${fo + Math.min(0, s)}`);
+  if (fo && s < frames) out.push(sound ? `afade=t=out:st=${(Math.max(0, s) / fps).toFixed(6)}:d=${((fo + Math.min(0, s)) / fps).toFixed(6)}` : `fade=t=out:s=${Math.max(0, s)}:n=${fo + Math.min(0, s)}${aFlag}`);
   return out;
 }
 
@@ -94,6 +115,211 @@ const even = (x: number) => Math.max(2, Math.round(x / 2) * 2);
 export function previewSize(tl: Pick<Timeline, "width" | "height">): { w: number; h: number; k: number } {
   const k = Math.min(1, MAX_SIDE / Math.max(tl.width, tl.height));
   return { w: even(tl.width * k), h: even(tl.height * k), k };
+}
+
+/**
+ * Extracts a normalized 4-edge crop `[l, t, r, b]` from an item if any edge is positive, else null.
+ * Distinguishes NLE 4-edge array crops from Review's object `WindowCrop`.
+ */
+export function edgeCropOf(it: RenderItem): EdgeCrop | null {
+  const c = it.crop;
+  if (!Array.isArray(c) || c.length !== 4) return null;
+  const [l, t, r, b] = c.map((v) => Math.max(0, Math.min(0.99, Number(v) || 0))) as EdgeCrop;
+  if (l + r >= 0.999 || t + b >= 0.999) return null;
+  if (l <= 1e-4 && t <= 1e-4 && r <= 1e-4 && b <= 1e-4) return null;
+  return [l, t, r, b];
+}
+
+const BLEND_MODE_MAP: Record<string, string> = {
+  add: "addition",
+  addition: "addition",
+  linear_dodge: "addition",
+  lineardodge: "addition",
+  screen: "screen",
+  multiply: "multiply",
+  overlay: "overlay",
+  darken: "darken",
+  lighten: "lighten",
+  soft_light: "softlight",
+  softlight: "softlight",
+  hard_light: "hardlight",
+  hardlight: "hardlight",
+  difference: "difference",
+  exclusion: "exclusion",
+  burn: "burn",
+  color_burn: "burn",
+  colorburn: "burn",
+  dodge: "dodge",
+  color_dodge: "dodge",
+  colordodge: "dodge",
+};
+
+/** Maps an Edj `blend_mode` string to its FFmpeg `blend=all_mode=...` value, or null for normal blending. */
+export function normalizeBlendMode(mode?: string): string | null {
+  if (!mode) return null;
+  const key = mode.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!key || key === "normal") return null;
+  return BLEND_MODE_MAP[key] ?? null;
+}
+
+/** True when an item animates spatial framing (`zoom`, `pan`, or `tilt`) via Edj v2 keyframes. */
+export function hasDynamicSpatialKeys(it: RenderItem): boolean {
+  const k = it.keys;
+  return !!(k && (k.zoom?.length || k.pan?.length || k.tilt?.length));
+}
+
+/**
+ * Compiles sorted Edj v2 `[srcFrame, value, ease]` keyframes into a balanced binary-tree FFmpeg expression
+ * (`O(log N)` depth so 200+ keyframes never hit FFmpeg parser recursion limits).
+ * Caller should wrap the expression in single quotes (`'...'`) inside FFmpeg filter options.
+ */
+export function keyExpr(
+  keys: Key[],
+  startSrcFrame: number,
+  srcFramesPerSec: number,
+  windowFrames?: [number, number],
+  timeVar = "t",
+): string {
+  const sorted = [...keys].sort((a, b) => a[0] - b[0]);
+  if (!sorted.length) return "0";
+  let ks = sorted;
+  if (windowFrames && sorted.length > 2) {
+    const [w0, w1] = windowFrames;
+    let lo = 0;
+    for (let i = 0; i < sorted.length; i++) if (sorted[i]![0] <= w0) lo = i;
+    let hi = sorted.length - 1;
+    for (let i = sorted.length - 1; i >= 0; i--) if (sorted[i]![0] >= w1) hi = i;
+    ks = sorted.slice(lo, Math.max(lo + 1, hi + 1));
+  }
+  if (ks.length === 1) return String(r4(ks[0]![1]));
+
+  const F = startSrcFrame === 0
+    ? `(${timeVar}*${r4(srcFramesPerSec)})`
+    : `(${r4(startSrcFrame)}+${timeVar}*${r4(srcFramesPerSec)})`;
+
+  const segs: string[] = [String(r4(ks[0]![1]))];
+  for (let i = 0; i < ks.length - 1; i++) {
+    const [f0, v0, how] = ks[i]!;
+    const [f1, v1] = ks[i + 1]!;
+    const span = f1 - f0;
+    const dv = v1 - v0;
+    if (how === "hold" || span <= 1e-6 || Math.abs(dv) <= 1e-6) {
+      segs.push(String(r4(v0)));
+    } else {
+      const u = `clip((${F}-${r4(f0)})/${r4(span)},0,1)`;
+      const curve = how === "linear" ? u : `(pow(${u},2)*(3-2*${u}))`;
+      segs.push(`(${r4(v0)}+(${r4(dv)})*${curve})`);
+    }
+  }
+  segs.push(String(r4(ks[ks.length - 1]![1])));
+  const bounds = ks.map((k) => r4(k[0]));
+
+  const build = (lo: number, hi: number): string => {
+    if (lo === hi) return segs[lo]!;
+    const mid = (lo + hi) >> 1;
+    return `if(lt(${F},${bounds[mid]!}),${build(lo, mid)},${build(mid + 1, hi)})`;
+  };
+  return build(0, segs.length - 1);
+}
+
+/**
+ * Compiles an audio clip's static gain (`gainDb` / `gain_db`), `norm_db`, and/or `keys.gain_db` into an FFmpeg
+ * `volume` filter string, or null when gain is 0 dB.
+ */
+export function gainFilter(it: RenderItem, startSrcFrame: number, srcFramesPerSec: number, pieceDurSec?: number): string | null {
+  const normDb = typeof it.norm_db === "number" && Number.isFinite(it.norm_db) ? it.norm_db : 0;
+  const gainKeys = it.keys?.gain_db;
+  if (gainKeys?.length) {
+    const win: [number, number] | undefined =
+      pieceDurSec !== undefined ? [startSrcFrame, startSrcFrame + pieceDurSec * srcFramesPerSec] : undefined;
+    const expr = keyExpr(gainKeys, startSrcFrame, srcFramesPerSec, win);
+    const totalDb = Math.abs(normDb) > 1e-4 ? `((${expr})+(${r4(normDb)}))` : `(${expr})`;
+    return `volume='pow(10,${totalDb}/20)':eval=frame`;
+  }
+  const baseRaw = it.gainDb ?? it.gain_db ?? 0;
+  const baseDb = typeof baseRaw === "number" && Number.isFinite(baseRaw) ? baseRaw : 0;
+  const total = baseDb + normDb;
+  if (Math.abs(total) <= 1e-4) return null;
+  const rounded = Math.abs(normDb) <= 1e-4 ? baseDb : r4(total);
+  return `volume=${rounded}dB`;
+}
+
+/**
+ * True ONLY when a V2..V9 overlay completely and opaquely fills the `W×H` preview frame (so V1 underneath is 100%
+ * invisible and can be skipped). Any alpha source, transparency, fade, crop, rotation, blend mode, transition,
+ * visual keyframes, or partial/letterboxed/shifted framing returns `false` so V1 remains visible underneath.
+ */
+export function isOpaqueFullFrame(tl: Timeline, item: RenderItem): boolean {
+  const src = tl.sources[item.src];
+  if (!src || !src.w || !src.h || src.alpha) return false;
+  if ((item.opacity ?? 1) < 0.999) return false;
+  if ((item.fade_in ?? 0) > 0 || (item.fade_out ?? 0) > 0) return false;
+  if (edgeCropOf(item)) return false;
+  if (Math.abs(item.rot ?? 0) > 1e-3) return false;
+  if (normalizeBlendMode(item.blend_mode)) return false;
+  if (item.trans && item.trans.len >= 1) return false;
+  const ks = item.keys;
+  if (ks && (ks.zoom?.length || ks.pan?.length || ks.tilt?.length || ks.rot?.length || ks.opacity?.length)) return false;
+  const { w: PW, h: PH, k } = previewSize(tl);
+  const f = fitted(src, tl.width, tl.height);
+  const z = item.zoom ?? 1;
+  const sw = even(f.w * k * z);
+  const sh = even(f.h * k * z);
+  if (sw < PW || sh < PH) return false;
+  const fx = item.path?.length && sw > PW ? item.path[0]!.x : item.focus && sw > PW ? item.focus.x : 0.5;
+  const fy = item.focus && sh > PH ? item.focus.y : 0.5;
+  const x = Math.round(-(sw - PW) * fx + (item.pan ?? 0) * k);
+  const y = Math.round(-(sh - PH) * fy - (item.tilt ?? 0) * k);
+  return x <= 0 && y <= 0 && x + sw >= PW && y + sh >= PH;
+}
+
+/** Resolves per-item ASC CDL grade (from `item.grade`) into a `Cdl`, or undefined if neutral/absent. */
+function itemGradeCdl(g?: Grade): Cdl | undefined {
+  if (!g || isNeutralGrade(g)) return undefined;
+  const c = gradeToCdl(g);
+  return { slope: c.slope, offset: c.offset, power: c.power, saturation: c.sat };
+}
+
+/** Formats one `Cdl` as an FFmpeg filter chain; preserves alpha (`yuva420p`) when `clear` is true. */
+function alphaSafeCdl(cdl: Cdl | undefined, clear: boolean): string[] {
+  if (!cdl) return [];
+  if (!clear) {
+    const f = cdlFilter(cdl);
+    return f ? [f] : [];
+  }
+  const f = cdlFilter({ ...cdl, saturation: 1 });
+  const out: string[] = [];
+  if (f) out.push("format=rgba", f, "format=yuva420p");
+  if (Math.abs(cdl.saturation - 1) > 1e-4) out.push(`hue=s=${cdl.saturation.toFixed(6)}`);
+  return out;
+}
+
+function combinedCdlFilters(item: RenderItem, trackGrade: Cdl | undefined, clear: boolean): string[] {
+  const itemCdl = itemGradeCdl(item.grade);
+  return [...alphaSafeCdl(trackGrade, clear), ...alphaSafeCdl(itemCdl, clear)];
+}
+
+function flipFilters(flip?: string): string[] {
+  if (flip === "h") return ["hflip"];
+  if (flip === "v") return ["vflip"];
+  if (flip === "hv") return ["hflip", "vflip"];
+  return [];
+}
+
+export function opacityFilters(item: RenderItem, clear: boolean, startSf: number, sfPerSec: number, win?: [number, number]): string[] {
+  const opKeys = item.keys?.opacity;
+  if (opKeys?.length) {
+    const expr = `clip(${keyExpr(opKeys, startSf, sfPerSec, win, "T")},0,1)`;
+    if (clear) {
+      return ["format=yuva420p", `geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='alpha(X,Y)*${expr}'`];
+    }
+    return ["format=rgba", `geq=r='r(X,Y)*${expr}':g='g(X,Y)*${expr}':b='b(X,Y)*${expr}':a='255'`, "format=yuv420p"];
+  }
+  const op = item.opacity ?? 1;
+  if (op >= 0.999) return [];
+  const clamped = Math.max(0, Math.min(1, op)).toFixed(4);
+  if (clear) return ["format=rgba", `colorchannelmixer=aa=${clamped}`, "format=yuva420p"];
+  return ["format=rgba", `colorchannelmixer=rr=${clamped}:gg=${clamped}:bb=${clamped}`, "format=yuv420p"];
 }
 
 /**
@@ -114,18 +340,36 @@ export function pathExpr(keys: { t: number; x: number }[], from = 0, speed = 1):
 }
 
 /**
- * The video filter for one speaker shot: the source fitted into the frame, scaled by its zoom, moved up by its tilt
- * and right by its pan (timeline px), cut to what shows and padded black to the preview's size, at the timeline's rate,
- * then graded (if a grade is set). A reframed shot's window moves along its path; `from`: seconds into the item the
- * filter's time starts at. `clear`: padded with nothing (alpha) instead of black, for a picture laid over another.
+ * The video filter for one shot: the source fitted into the frame, flipped, edge-cropped, scaled by its zoom, rotated,
+ * moved up by its tilt and right by its pan (timeline px), cut to what shows and padded black (or transparent when
+ * `clear` is true) to the preview's size, at the timeline's rate, then graded and opacity-adjusted.
+ * Plain clips emit the exact compact `scale,crop,pad,setsar,fps,format` chain.
  */
-export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1): string {
+export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1): string {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const f = fitted(src, tl.width, tl.height);
   const z = item.zoom ?? 1;
   const sw = even(f.w * k * z);
   const sh = even(f.h * k * z);
+  const [num, den] = frameDuration(tl.fps);
+  const srcFps = src.fps || tl.fps;
+  const startSf = item.in + from * srcFps;
+  const sfPerSec = srcFps * speed;
+  const flips = flipFilters(item.flip);
+  const rawCrop = edgeCropOf(item);
+  // In picture.ts crop happens in source coords before flip, so flipping swaps the opposite cropped edges
+  const ec: EdgeCrop | null = rawCrop
+    ? [
+        item.flip === "h" || item.flip === "hv" ? rawCrop[2] : rawCrop[0],
+        item.flip === "v" || item.flip === "hv" ? rawCrop[3] : rawCrop[1],
+        item.flip === "h" || item.flip === "hv" ? rawCrop[0] : rawCrop[2],
+        item.flip === "v" || item.flip === "hv" ? rawCrop[1] : rawCrop[3],
+      ]
+    : null;
+  const hasRotKeys = !!item.keys?.rot?.length;
+  const staticRot = !hasRotKeys && Math.abs(item.rot ?? 0) > 1e-3 ? item.rot! : 0;
+
   // a planned shot's crop where its picture moves (item.focus), in the window it shows through: the frame, or a
   // letterbox's band of height `band`
   const wh = band ?? PH;
@@ -133,25 +377,224 @@ export function shotFilter(tl: Timeline, item: Item, grade?: Cdl, band?: number,
   const fy = item.focus && sh > wh ? item.focus.y : 0.5;
   const x = Math.round((sw > PW ? -(sw - PW) * fx : (PW - sw) / 2) + (item.pan ?? 0) * k);
   const y = Math.round((sh > wh ? (PH - wh) / 2 - (sh - wh) * fy : (PH - sh) / 2) - (item.tilt ?? 0) * k);
-  const cx = Math.max(0, -x);
-  const cy = Math.max(0, -y);
-  const cw = Math.min(sw - cx, PW - Math.max(0, x));
-  const ch = Math.min(sh - cy, PH - Math.max(0, y));
-  const [num, den] = frameDuration(tl.fps);
-  // moved wholly out of the frame by its pan or tilt: nothing of it shows, and ffmpeg takes no crop of no size
+
+  const colour = combinedCdlFilters(item, grade, clear);
+  const opFilters = opacityFilters(item, clear, startSf, sfPerSec);
+
+  // Static or animated rotation path
+  if (staticRot || hasRotKeys) {
+    const el = ec ? Math.round(sw * ec[0]) : 0;
+    const et = ec ? Math.round(sh * ec[1]) : 0;
+    const er = ec ? Math.round(sw * ec[2]) : 0;
+    const eb = ec ? Math.round(sh * ec[3]) : 0;
+    const ew = Math.max(2, sw - el - er);
+    const eh = Math.max(2, sh - et - eb);
+    const preCrop = ec ? [`crop=${ew}:${eh}:${el}:${et}`, "format=yuva420p", `pad=${sw}:${sh}:${el}:${et}:black@0`] : [];
+    const padBg = clear ? "black@0" : "black";
+    if (hasRotKeys) {
+      const rotExpr = keyExpr(item.keys!.rot!, startSf, sfPerSec);
+      const diag = even(Math.ceil(Math.hypot(sw, sh)));
+      const rx = Math.round((PW - diag) / 2 + (item.pan ?? 0) * k);
+      const ry = Math.round((PH - diag) / 2 - (item.tilt ?? 0) * k);
+      const rcx = Math.max(0, -rx);
+      const rcy = Math.max(0, -ry);
+      const rcw = Math.min(diag - rcx, PW - Math.max(0, rx));
+      const rch = Math.min(diag - rcy, PH - Math.max(0, ry));
+      if (rcw < 2 || rch < 2) {
+        return [`scale=${PW}:${PH}`, ...(clear ? ["format=yuva420p"] : []), `drawbox=c=${padBg}:t=fill:replace=1`, "setsar=1", `fps=${den}/${num}`, clear ? "format=yuva420p" : "format=yuv420p"].join(",");
+      }
+      return [
+        ...flips,
+        `scale=${sw}:${sh}`,
+        ...preCrop,
+        `fps=${den}/${num}`,
+        "format=yuva420p",
+        `rotate='-(${rotExpr})*PI/180':ow=${diag}:oh=${diag}:c=${padBg}`,
+        `crop=${rcw}:${rch}:${rcx}:${rcy}`,
+        `pad=${PW}:${PH}:${Math.max(0, rx)}:${Math.max(0, ry)}:${padBg}`,
+        "setsar=1",
+        ...colour,
+        ...opFilters,
+        ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
+      ].join(",");
+    }
+    const rad = (-staticRot * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const rw = even(Math.ceil(sw * cos + sh * sin));
+    const rh = even(Math.ceil(sw * sin + sh * cos));
+    const rx = Math.round((PW - rw) / 2 + (item.pan ?? 0) * k);
+    const ry = Math.round((PH - rh) / 2 - (item.tilt ?? 0) * k);
+    const rcx = Math.max(0, -rx);
+    const rcy = Math.max(0, -ry);
+    const rcw = Math.min(rw - rcx, PW - Math.max(0, rx));
+    const rch = Math.min(rh - rcy, PH - Math.max(0, ry));
+    if (rcw < 2 || rch < 2) {
+      return [`scale=${PW}:${PH}`, ...(clear ? ["format=yuva420p"] : []), `drawbox=c=${padBg}:t=fill:replace=1`, "setsar=1", `fps=${den}/${num}`, clear ? "format=yuva420p" : "format=yuv420p"].join(",");
+    }
+    return [
+      ...flips,
+      `scale=${sw}:${sh}`,
+      ...preCrop,
+      "format=yuva420p",
+      `rotate=${rad.toFixed(6)}:ow=${rw}:oh=${rh}:c=${padBg}`,
+      `crop=${rcw}:${rch}:${rcx}:${rcy}`,
+      `pad=${PW}:${PH}:${Math.max(0, rx)}:${Math.max(0, ry)}:${padBg}`,
+      "setsar=1",
+      `fps=${den}/${num}`,
+      ...colour,
+      ...opFilters,
+      ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
+    ].join(",");
+  }
+
+  // Non-rotated path (exact backwards-compatible output for plain clips!)
+  const el = ec ? Math.round(sw * ec[0]) : 0;
+  const et = ec ? Math.round(sh * ec[1]) : 0;
+  const er = ec ? Math.round(sw * ec[2]) : 0;
+  const eb = ec ? Math.round(sh * ec[3]) : 0;
+  const vx0 = Math.max(0, x + el);
+  const vy0 = Math.max(0, y + et);
+  const vx1 = Math.min(PW, x + sw - er);
+  const vy1 = Math.min(PH, y + sh - eb);
+  const cw = vx1 - vx0;
+  const ch = vy1 - vy0;
+  const cx = vx0 - x;
+  const cy = vy0 - y;
+  // moved wholly out of the frame by its pan, tilt or crop: nothing of it shows, and ffmpeg takes no crop of no size
   if (cw < 2 || ch < 2) return [`scale=${PW}:${PH}`, ...(clear ? ["format=yuva420p"] : []), `drawbox=c=black${clear ? "@0" : ""}:t=fill:replace=1`, "setsar=1", `fps=${den}/${num}`, clear ? "format=yuva420p" : "format=yuv420p"].join(",");
-  const colour = cdlFilter(grade);
-  const moving = item.path && item.path.length > 1 && sw > PW;
+  const moving = item.path && item.path.length > 1 && sw > PW && !ec;
   return [
+    ...flips,
     `scale=${sw}:${sh}`,
     moving ? `crop=${PW}:${ch}:${sw - PW}*${pathExpr(item.path!, from, speed)}:${cy}` : `crop=${cw}:${ch}:${cx}:${cy}`,
     ...(clear ? ["format=yuva420p"] : []),
-    `pad=${PW}:${PH}:${Math.max(0, x)}:${Math.max(0, y)}:${clear ? "black@0" : "black"}`,
+    `pad=${PW}:${PH}:${vx0}:${vy0}:${clear ? "black@0" : "black"}`,
     "setsar=1",
     `fps=${den}/${num}`,
-    ...(colour ? [colour] : []),
+    ...colour,
+    ...opFilters,
     ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
   ].join(",");
+}
+
+/**
+ * Builds filter_complex chain(s) for a visual clip with animated spatial keyframes (`zoom`, `pan`, `tilt`),
+ * using a background canvas + dynamic `scale=eval=frame` + `overlay=eval=frame` so Ken Burns on stills and
+ * screen-demo zoom-to-region render smoothly even when scale crosses 1.0.
+ */
+export function buildVisualChain(
+  inLabel: string,
+  outLabel: string,
+  tl: Timeline,
+  item: RenderItem,
+  opts: {
+    prep: string;
+    frames: number;
+    from: number;
+    speed: number;
+    clear: boolean;
+    grade?: Cdl;
+    prefix: string;
+    fadeArgs?: string[];
+  },
+): string[] {
+  const src = tl.sources[item.src]!;
+  const { w: PW, h: PH, k } = previewSize(tl);
+  const f = fitted(src, tl.width, tl.height);
+  const [num, den] = frameDuration(tl.fps);
+  const srcFps = src.fps || tl.fps;
+  const startSf = item.in + opts.from * srcFps;
+  const sfPerSec = srcFps * opts.speed;
+  const win: [number, number] = [startSf, startSf + (opts.frames / tl.fps) * sfPerSec];
+
+  const zoomExpr = item.keys?.zoom?.length ? keyExpr(item.keys.zoom, startSf, sfPerSec, win) : String(r4(item.zoom ?? 1));
+  const panExpr = item.keys?.pan?.length ? keyExpr(item.keys.pan, startSf, sfPerSec, win) : String(r4(item.pan ?? 0));
+  const tiltExpr = item.keys?.tilt?.length ? keyExpr(item.keys.tilt, startSf, sfPerSec, win) : String(r4(item.tilt ?? 0));
+
+  const flips = flipFilters(item.flip);
+  const rawCrop = edgeCropOf(item);
+  const ec: EdgeCrop | null = rawCrop
+    ? [
+        item.flip === "h" || item.flip === "hv" ? rawCrop[2] : rawCrop[0],
+        item.flip === "v" || item.flip === "hv" ? rawCrop[3] : rawCrop[1],
+        item.flip === "h" || item.flip === "hv" ? rawCrop[0] : rawCrop[2],
+        item.flip === "v" || item.flip === "hv" ? rawCrop[1] : rawCrop[3],
+      ]
+    : null;
+  const cropWFrac = ec ? 1 - ec[0] - ec[2] : 1;
+  const cropHFrac = ec ? 1 - ec[1] - ec[3] : 1;
+  const bw = f.w * k * cropWFrac;
+  const bh = f.h * k * cropHFrac;
+  const cropShiftX = ec ? ((ec[0] - ec[2]) / 2) * f.w * k : 0;
+  const cropShiftY = ec ? ((ec[1] - ec[3]) / 2) * f.h * k : 0;
+
+  const fgFilters: string[] = [];
+  if (opts.prep) fgFilters.push(opts.prep);
+  fgFilters.push(`fps=${den}/${num}`, `trim=end_frame=${opts.frames}`, "setpts=PTS-STARTPTS");
+  fgFilters.push(...flips);
+  if (ec) fgFilters.push(`crop=w='max(2,iw*${r4(cropWFrac)})':h='max(2,ih*${r4(cropHFrac)})':x='iw*${r4(ec[0])}':y='ih*${r4(ec[1])}'`);
+  fgFilters.push(`scale=w='trunc(max(2,${r4(bw)}*(${zoomExpr}))/2)*2':h='trunc(max(2,${r4(bh)}*(${zoomExpr}))/2)*2':eval=frame`, "setsar=1");
+
+  if (item.keys?.rot?.length) {
+    const rotExpr = keyExpr(item.keys.rot, startSf, sfPerSec, win);
+    fgFilters.push("format=yuva420p", `rotate='-(${rotExpr})*PI/180':ow='rotw(0)':oh='roth(0)':c=black@0`);
+  } else if (Math.abs(item.rot ?? 0) > 1e-3) {
+    const rad = (-item.rot! * Math.PI) / 180;
+    fgFilters.push("format=yuva420p", `rotate=${rad.toFixed(6)}:c=black@0`);
+  }
+  fgFilters.push(...combinedCdlFilters(item, opts.grade, true));
+  fgFilters.push(...opacityFilters(item, true, startSf, sfPerSec, win));
+  fgFilters.push("format=yuva420p");
+
+  const bgLabel = `${opts.prefix}_bg`;
+  const fgLabel = `${opts.prefix}_fg`;
+  const xExpr = Math.abs(cropShiftX) > 1e-3
+    ? `(W-w)/2+(${panExpr})*${r4(k)}+(${r4(cropShiftX)})*(${zoomExpr})`
+    : `(W-w)/2+(${panExpr})*${r4(k)}`;
+  const yExpr = Math.abs(cropShiftY) > 1e-3
+    ? `(H-h)/2-(${tiltExpr})*${r4(k)}+(${r4(cropShiftY)})*(${zoomExpr})`
+    : `(H-h)/2-(${tiltExpr})*${r4(k)}`;
+
+  const fadeTail = opts.fadeArgs?.length ? `,${opts.fadeArgs.join(",")}` : "";
+  const outFmt = opts.clear ? "yuva420p" : "yuv420p";
+  return [
+    `color=c=${opts.clear ? "black@0" : "black"}:s=${PW}x${PH}:r=${den}/${num},format=${outFmt},trim=end_frame=${opts.frames},setpts=PTS-STARTPTS[${bgLabel}]`,
+    `[${inLabel}]${fgFilters.join(",")}[${fgLabel}]`,
+    `[${bgLabel}][${fgLabel}]overlay=x='${xExpr}':y='${yExpr}':eval=frame:shortest=1${opts.clear ? ":format=auto" : ""}${fadeTail},format=${outFmt}[${outLabel}]`,
+  ];
+}
+
+/**
+ * Composites overlay `[overLabel]` onto base `[baseLabel]` into `[outLabel]`, using either standard `overlay`
+ * or alpha-preserving RGB `blend` + `alphamerge` + `overlay` when a non-normal `blendMode` is set.
+ */
+export function buildOverlayComposite(
+  baseLabel: string,
+  overLabel: string,
+  outLabel: string,
+  blendMode: string | null,
+  suffix: string,
+  tail = "",
+): string[] {
+  if (!blendMode) {
+    return [`[${baseLabel}][${overLabel}]overlay=0:0:shortest=1${tail}[${outLabel}]`];
+  }
+  const b1 = `bm_b1_${suffix}`;
+  const b2 = `bm_b2_${suffix}`;
+  const o1 = `bm_o1_${suffix}`;
+  const o2 = `bm_o2_${suffix}`;
+  const oa = `bm_oa_${suffix}`;
+  const bl = `bm_bl_${suffix}`;
+  const ba = `bm_ba_${suffix}`;
+  return [
+    `[${baseLabel}]format=rgba,split[${b1}][${b2}]`,
+    `[${overLabel}]format=rgba,split[${o1}][${o2}]`,
+    `[${b1}][${o1}]blend=all_mode=${blendMode}:shortest=1[${bl}]`,
+    `[${o2}]alphaextract[${oa}]`,
+    `[${bl}][${oa}]alphamerge[${ba}]`,
+    `[${b2}][${ba}]overlay=0:0:shortest=1:format=auto${tail}[${outLabel}]`,
+  ];
 }
 
 /** One stretch of a speaker shot: from timeline frame `at`, `frames` long; `cut` is the B-roll cutaway over it, if any. */
@@ -181,7 +624,7 @@ export function piecesOf(shot: Item, cutaways: Item[]): Piece[] {
   return out;
 }
 
-/** Visible overlay stack for one timeline interval: optional opaque cutaway base plus PiP layers above it (bottom-to-top). */
+/** Visible overlay stack for one timeline interval: optional opaque cutaway base plus PiP/alpha/FX layers above it (bottom-to-top). */
 export interface OverlaySpan {
   rec: number;
   len: number;
@@ -189,7 +632,7 @@ export interface OverlaySpan {
   overs: Item[];
 }
 
-const clipSpeed = (it: Item | undefined): number =>
+const clipSpeed = (it: Pick<RenderItem, "speed"> | undefined): number =>
   it && typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
 
 /** The clips a draft's render draws or plays: V1..V9 unless hidden, A1..A9 unless muted; never one switched off. */
@@ -204,8 +647,9 @@ const endOf = (tl: Timeline) => Math.max(0, ...played(tl).map((i) => i.rec + i.l
 
 /**
  * Build non-overlapping overlay stacks across visible V2..V9 tracks (skipping audio-only or missing-file items).
- * Walks top-down until the first opaque overlay ((zoom ?? 1) >= 1 and not alpha), keeping all PiP and alpha overlays
- * above it in ascending track order so ffmpeg composites them faithfully.
+ * Walks top-down until the first truly opaque full-frame overlay (`isOpaqueFullFrame`), keeping all PiP, alpha,
+ * faded, cropped, rotated, blended, keyed, or letterboxed overlays above it in ascending track order so FFmpeg
+ * composites them faithfully over V1.
  */
 export function overlaySpans(tl: Timeline, files: Record<string, string>): OverlaySpan[] {
   const tracks = trackIdsOf(tl.tracks, "V", true).filter((t) => !tl.tracks[t]?.hidden).reverse();
@@ -227,11 +671,11 @@ export function overlaySpans(tl: Timeline, files: Record<string, string>): Overl
     for (const layer of layers) {
       const hit = layer.find((i) => i.rec <= a && a < i.rec + i.len);
       if (!hit) continue;
-      if ((hit.zoom ?? 1) < 1 || !!tl.sources[hit.src]?.alpha) topDownOvers.push(hit);
-      else {
+      if (isOpaqueFullFrame(tl, hit as RenderItem)) {
         base = hit;
         break;
       }
+      topDownOvers.push(hit);
     }
     if (!base && !topDownOvers.length) continue;
     const overs = topDownOvers.reverse();
@@ -340,7 +784,7 @@ export function extractOverlayPng(
   );
 }
 
-function shotPieces(shot: Item, spans: OverlaySpan[]): { at: number; frames: number; base?: Item; overs: Item[] }[] {
+function shotPieces(shot: Pick<RenderItem, "rec" | "len">, spans: OverlaySpan[]): { at: number; frames: number; base?: Item; overs: Item[] }[] {
   const end = shot.rec + shot.len;
   const out: { at: number; frames: number; base?: Item; overs: Item[] }[] = [];
   let at = shot.rec;
@@ -356,15 +800,69 @@ function shotPieces(shot: Item, spans: OverlaySpan[]): { at: number; frames: num
   return out;
 }
 
+/** One piece prepared for chunked FFmpeg rendering. */
+export interface RenderPiece {
+  v: RenderItem;
+  a?: RenderItem;
+  at: number;
+  frames: number;
+  base?: RenderItem;
+  overs: RenderItem[];
+  /** Extra frames appended to the end of this piece to overlap into the next piece's transition. */
+  tailPad: number;
+  /** Extra frames prepended before the start of this piece to overlap from the previous piece's transition. */
+  headPad: number;
+  /** Transition joining the previous piece into this piece (guaranteed to stay in the same chunk). */
+  transFromPrev?: { type: TransType; len: number };
+}
+
+/** Splits `pieces` into bounded chunks (`maxClips` pieces and `maxInputs` FFmpeg inputs), keeping transition pairs together. */
+export function planRenderChunks<T extends { overs: unknown[]; transFromPrev?: unknown }>(
+  pieces: T[],
+  maxClips = CHUNK_CLIPS,
+  maxInputs = CHUNK_MAX_INPUTS,
+): T[][] {
+  const chunks: T[][] = [];
+  let cur: T[] = [];
+  let curInputs = 0;
+  for (const p of pieces) {
+    const needInputs = 2 + p.overs.length;
+    const mustKeepWithPrev = !!p.transFromPrev && cur.length > 0;
+    if (cur.length > 0 && !mustKeepWithPrev && (cur.length >= maxClips || curInputs + needInputs > maxInputs)) {
+      chunks.push(cur);
+      cur = [];
+      curInputs = 0;
+    }
+    cur.push(p);
+    curInputs += needInputs;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
+function xfadeName(type: TransType): string {
+  if (type === "dip_black") return "fadeblack";
+  if (type === "dip_white") return "fadewhite";
+  return "fade";
+}
+
+function transSplit(tr: EdjTrans): { pre: number; post: number } {
+  const len = Math.max(1, Math.round(tr.len));
+  if (tr.at === "start") return { pre: 0, post: len };
+  if (tr.at === "end") return { pre: len, post: 0 };
+  const pre = Math.floor(len / 2);
+  return { pre, post: len - pre };
+}
+
 let tool: Promise<string> | null = null;
 /** The encoder's version line: a cached segment another build made is not reused (segcache.ts). */
 const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-version"]).then((r) => r.stdout.split("\n", 1)[0] ?? "", () => ""));
 
 /**
- * Renders the speaker track V1 with its voice from A1, and the B-roll cutaways (V2..V9) laid over it, into `out`
- * (an .mp4), to where the last clip on any track ends. A cutaway shows its own clip's picture and keeps his voice
- * underneath, as the timeline does. `files`: source key → a local file. `grade` (optional) colours his shots, not the
- * cutaways (the Resolve grade is on V1 only).
+ * Renders the speaker track V1 with its voice from A1, and overlays (V2..V9) laid over it, into `out` (.mp4),
+ * to where the last clip on any track ends. Adjacent pieces batch into chunked FFmpeg filter graphs using
+ * compressed lossless ALAC audio in `.mov` chunks (1-second scrub GOP, 90 kHz timescale), then concat-copied
+ * with A2..A9 / unlinked A1 mixed and levelled to -14 LUFS.
  */
 export async function renderPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
@@ -374,7 +872,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
   const parts = `${out}.parts`;
   await rm(parts, { recursive: true, force: true });
   await mkdir(parts, { recursive: true });
-  // on the person's Mac a shot that did not change comes from the segment cache (segcache.ts)
+  // on the person's Mac a chunk that did not change comes from the segment cache (segcache.ts)
   const cache = segDir();
   const seen = new Map<string, string>();
   const version = cache ? await toolVersion() : "";
@@ -382,17 +880,17 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
     const list: string[] = [];
     // a clip switched off is not there; a hidden B-roll track and a muted voice track neither
     const on = (it: Item) => it.enabled !== false;
-    const shots = tl.tracks.V1.items.filter(on).sort((a, b) => a.rec - b.rec);
+    const shots = tl.tracks.V1.items.filter(on).sort((a, b) => a.rec - b.rec) as RenderItem[];
     const overlays = overlaySpans(tl, files);
     // his voice goes with his shot where it lies exactly under it; any other clip on A1 (unlinked, or slid or trimmed
     // apart from its picture: an L or a J cut) is mixed in at its own place, as the music is
     const silent = await soundless(tl, files);
-    const a1 = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => on(x) && !silent.has(x.src));
-    const voiceOf = (v: Item) => (v.src && v.link ? a1.find((x) => x.link === v.link && x.rec === v.rec && x.len === v.len) : undefined);
+    const a1 = tl.tracks.A1.mute ? [] : (tl.tracks.A1.items.filter((x) => on(x) && !silent.has(x.src)) as RenderItem[]);
+    const voiceOf = (v: Pick<RenderItem, "src" | "link" | "rec" | "len">) => (v.src && v.link ? a1.find((x) => x.link === v.link && x.rec === v.rec && x.len === v.len) : undefined);
     const under = new Set(shots.map(voiceOf));
     // a gap on V1 (a clip taken out or switched off) is black under silence, with any cutaway over it, as the editor
     // plays it; so is what a cutaway or a sound runs on for past the last shot
-    const spans: Item[] = [];
+    const spans: RenderItem[] = [];
     const gapTo = (f: number) => {
       const at = spans.length ? spans.at(-1)!.rec + spans.at(-1)!.len : 0;
       if (f > at) spans.push({ src: "", in: 0, len: f - at, rec: at });
@@ -402,108 +900,285 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
       spans.push(v);
     }
     gapTo(endOf(tl));
+
     let heard = false;
+    const allPieces: RenderPiece[] = [];
     for (const v of spans) {
       const a = voiceOf(v);
-      const vs = v.src ? tl.sources[v.src]! : { fps: tl.fps, w: 0 };
-      const vSpeed = clipSpeed(v);
-      const aSpeed = a && typeof a.speed === "number" && Number.isFinite(a.speed) && a.speed > 0 ? a.speed : vSpeed;
       heard ||= !!a;
       for (const p of shotPieces(v, overlays)) {
-        if (signal?.aborted) throw new Error("Stopped");
-        // seconds into the shot, which the voice and the picture both advance by (scaled by clip speed)
-        const off = ((p.at - v.rec) / tl.fps) * vSpeed;
-        const aOff = ((p.at - v.rec) / tl.fps) * aSpeed;
-        const voice = a
-          ? ["-ss", (a.in / tl.sources[a.src]!.fps + aOff).toFixed(6), "-i", files[a.src]!]
-          : ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"];
-        // opaque cutaway replaces V1; PiP overlays stack bottom-to-top over whichever base (cutaway or V1) is visible
+        allPieces.push({
+          v,
+          a,
+          at: p.at,
+          frames: p.frames,
+          base: p.base as RenderItem | undefined,
+          overs: p.overs as RenderItem[],
+          tailPad: 0,
+          headPad: 0,
+        });
+      }
+    }
+    if (!allPieces.length) throw new Error("The draft has no clip switched on");
+
+    // Wire V1 transitions (`Item.trans`) between abutting pieces of adjacent V1 shots
+    for (let i = 1; i < allPieces.length; i++) {
+      const prev = allPieces[i - 1]!;
+      const curr = allPieces[i]!;
+      const tr = curr.v.trans;
+      if (!tr || tr.len < 1) continue;
+      if (!prev.v.src || !curr.v.src || prev.v === curr.v) continue;
+      if (curr.at !== curr.v.rec || prev.at + prev.frames !== curr.at) continue;
+      const { pre: rawPre, post: rawPost } = transSplit(tr);
+      const maxPre = Math.max(0, prev.frames - 1 - prev.headPad);
+      const maxPost = Math.max(0, curr.frames - 1);
+      const pre = Math.min(rawPre, maxPre);
+      const post = Math.min(rawPost, maxPost);
+      const tLen = pre + post;
+      if (tLen < 1) continue;
+      prev.tailPad = post;
+      curr.headPad = pre;
+      curr.transFromPrev = { type: tr.type, len: tLen };
+    }
+
+    const inputArgs = (file: string, atSec: number, still: boolean, src?: TimelineSource) => [
+      ...alphaDecoderArgs(src, file),
+      ...(still ? ["-i", file] : ["-ss", Math.max(0, atSec).toFixed(6), "-i", file]),
+    ];
+
+    const gop = Math.max(15, Math.round(tl.fps || 30));
+    // When the local segment cache is active, cache each piece individually (transition pairs still stay together via transFromPrev)
+    // so editing one shot reuses every unchanged shot's cached segment; non-cached renders batch up to CHUNK_CLIPS pieces per pass.
+    const chunks = planRenderChunks(allPieces, cache ? 1 : CHUNK_CLIPS);
+    const { w: PW, h: PH } = previewSize(tl);
+
+    for (const chunk of chunks) {
+      if (signal?.aborted) throw new Error("Stopped");
+      const cmdInputs: string[] = [];
+      const cacheFiles: string[] = [];
+      const chains: string[] = [];
+      let nextIn = 0;
+
+      const addInput = (args: string[], file?: string): number => {
+        const idx = nextIn++;
+        cmdInputs.push(...args);
+        if (file) cacheFiles.push(file);
+        return idx;
+      };
+
+      const pieceRenderedFrames: number[] = [];
+      for (let pi = 0; pi < chunk.length; pi++) {
+        const p = chunk[pi]!;
+        const v = p.v;
+        const a = p.a;
+        const vs = v.src ? tl.sources[v.src]! : { fps: tl.fps, w: 0 };
+        const vSpeed = clipSpeed(v);
+        const aSpeed = a && typeof a.speed === "number" && Number.isFinite(a.speed) && a.speed > 0 ? a.speed : vSpeed;
+        const effAt = p.at - p.headPad;
+        const effFrames = p.frames + p.headPad + p.tailPad;
+        pieceRenderedFrames.push(effFrames);
+
+        const off = ((effAt - v.rec) / tl.fps) * vSpeed;
+        const aOff = ((effAt - v.rec) / tl.fps) * aSpeed;
+
+        // 1. Base picture input + filter chain -> [b0_{pi}] (or [pv{pi}] if no overlays)
         const c = p.base;
         const cStill = !!c && isStillSource(tl.sources[c.src]);
         const cSpeed = clipSpeed(c);
-        const cOff = c ? ((p.at - c.rec) / tl.fps) * cSpeed : 0;
+        const cOff = c ? ((effAt - c.rec) / tl.fps) * cSpeed : 0;
         const vStill = isStillSource(vs);
-        const pic = c
-          ? {
-            file: files[c.src]!,
-            src: tl.sources[c.src],
-            still: cStill,
-            at: cStill ? 0 : c.in / tl.sources[c.src]!.fps + cOff,
-            filter: `${cStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : cSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${cSpeed}` : "setpts=PTS-STARTPTS"},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)}`,
+        const needTailHold = p.tailPad > 0;
+        const tailPadFilter = needTailHold ? `tpad=stop_mode=clone:stop_duration=${secs(p.tailPad + 2)}` : "";
+
+        const baseTarget = p.overs.length ? `b_${pi}_0` : `pv${pi}`;
+        if (c) {
+          const cSrc = tl.sources[c.src]!;
+          const cInIdx = addInput(inputArgs(files[c.src]!, cStill ? 0 : c.in / cSrc.fps + cOff, cStill, cSrc), files[c.src]!);
+          const cPrep = [
+            cStill || c.freeze ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : cSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${cSpeed}` : "setpts=PTS-STARTPTS",
+            ...(tailPadFilter && !cStill && !c.freeze ? [tailPadFilter] : []),
+          ].join(",");
+          if (hasDynamicSpatialKeys(c)) {
+            chains.push(
+              ...buildVisualChain(`${cInIdx}:v`, `raw_${baseTarget}`, tl, c, {
+                prep: cPrep,
+                frames: effFrames,
+                from: cOff,
+                speed: cSpeed,
+                clear: false,
+                prefix: `c${pi}`,
+              }),
+              `[raw_${baseTarget}]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`,
+            );
+          } else {
+            chains.push(
+              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)},trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`,
+            );
           }
-          : vs.w > 0 ? {
-            file: files[v.src]!,
-            src: tl.sources[v.src],
-            still: vStill,
-            // a freeze or still holds its single frame, repeated (tpad+fps already produces clean CFR frames)
-            at: vStill ? 0 : v.in / vs.fps + (v.freeze ? 0 : off),
-            filter: [
-              ...(v.freeze || vStill ? ["trim=end_frame=1", "tpad=stop=-1:stop_mode=clone"] : [vSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${vSpeed}` : "setpts=PTS-STARTPTS"]),
-              shotFilter(tl, v, grade, undefined, off, false, vSpeed),
-              ...fadeFilter(v, p.at - v.rec, p.frames, tl.fps),
-            ].join(","),
-          } : null;
+        } else if (vs.w > 0) {
+          const vInIdx = addInput(inputArgs(files[v.src]!, vStill ? 0 : v.in / vs.fps + (v.freeze ? 0 : off), vStill, tl.sources[v.src]), files[v.src]!);
+          const vPrep = [
+            v.freeze || vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : vSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${vSpeed}` : "setpts=PTS-STARTPTS",
+            ...(tailPadFilter && !vStill && !v.freeze ? [tailPadFilter] : []),
+          ].join(",");
+          // Skip clip fade on an edge taken over by a transition (picture.ts: a transition replaces the fade on its edge)
+          const fadeItem: Pick<Item, "len" | "fade_in" | "fade_out"> = {
+            len: v.len,
+            fade_in: p.transFromPrev ? 0 : v.fade_in,
+            fade_out: p.tailPad > 0 ? 0 : v.fade_out,
+          };
+          const vFades = fadeFilter(fadeItem, Math.max(0, effAt - v.rec), effFrames, tl.fps);
+          if (hasDynamicSpatialKeys(v)) {
+            chains.push(
+              ...buildVisualChain(`${vInIdx}:v`, `raw_${baseTarget}`, tl, v, {
+                prep: vPrep,
+                frames: effFrames,
+                from: off,
+                speed: vSpeed,
+                clear: false,
+                grade,
+                prefix: `v${pi}`,
+                fadeArgs: vFades,
+              }),
+              `[raw_${baseTarget}]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`,
+            );
+          } else {
+            chains.push(
+              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed), ...vFades, `trim=end_frame=${effFrames}`, "setpts=PTS-STARTPTS", `fps=${den}/${num}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
+            );
+          }
+        } else {
+          const blkIdx = addInput(["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`]);
+          chains.push(`[${blkIdx}:v]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`);
+        }
+
+        // 2. Voice input + filter chain -> [pa{pi}]
+        const aSrc = a ? tl.sources[a.src]! : undefined;
+        const aInIdx = a
+          ? addInput(["-ss", Math.max(0, a.in / aSrc!.fps + aOff).toFixed(6), "-i", files[a.src]!], files[a.src]!)
+          : addInput(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
+        const aStartSf = a ? a.in + aOff * aSrc!.fps : 0;
+        const aGain = a ? gainFilter(a, aStartSf, aSrc!.fps * aSpeed, effFrames / tl.fps) : null;
+        const aFadeItem: Pick<Item, "len" | "fade_in" | "fade_out"> | undefined = a
+          ? { len: a.len, fade_in: p.transFromPrev ? 0 : a.fade_in, fade_out: p.tailPad > 0 ? 0 : a.fade_out }
+          : undefined;
         const voiceAf = a
           ? [
-            ...(aSpeed !== 1 ? atempo(aSpeed) : []),
-            ...(a.gainDb ? [`volume=${a.gainDb}dB`] : []),
-            ...fadeFilter(a, p.at - a.rec, p.frames, tl.fps, true),
-          ]
+              ...(aSpeed !== 1 ? atempo(aSpeed) : []),
+              ...(aGain ? [aGain] : []),
+              ...fadeFilter(aFadeItem!, Math.max(0, effAt - a.rec), effFrames, tl.fps, true),
+            ]
           : [];
-        const inputArgs = (file: string, atSec: number, still: boolean, src?: TimelineSource) => [
-          ...alphaDecoderArgs(src, file),
-          ...(still ? ["-i", file] : ["-ss", atSec.toFixed(6), "-i", file]),
-        ];
-        // a take with no picture (a voice recording) under no cutaway: black, as a gap in the picture is
-        const picture = pic ? inputArgs(pic.file, pic.at, pic.still, pic.src) : ["-f", "lavfi", "-i", `color=c=black:s=${previewSize(tl).w}x${previewSize(tl).h}:r=${den}/${num}`];
-        // reset PTS and lock CFR + 90 kHz timescale on every segment so VFR/OBS sources join cleanly under concat -c:v copy
-        const vf = pic ? pic.filter : "format=yuv420p";
-        const overInputs: string[] = [];
-        const overChains: string[] = [];
+        const aDur = secs(effFrames);
+        chains.push(
+          `[${aInIdx}:a:0]${["asetpts=PTS-STARTPTS", ...voiceAf, "aresample=48000", "aformat=channel_layouts=stereo", `apad=whole_dur=${aDur}`, `atrim=0:${aDur}`, "asetpts=PTS-STARTPTS"].join(",")}[pa${pi}]`,
+        );
+
+        // 3. Overlay stack V2..V9 (bottom-to-top) -> [pv{pi}]
         if (p.overs.length) {
-          overChains.push(`[0:v]${vf}[b0]`);
-          p.overs.forEach((over, idx) => {
-            const overSrc = tl.sources[over.src];
+          for (let oi = 0; oi < p.overs.length; oi++) {
+            const over = p.overs[oi]!;
+            const overSrc = tl.sources[over.src]!;
             const overStill = isStillSource(overSrc);
             const overSpeed = clipSpeed(over);
-            const overOff = ((p.at - over.rec) / tl.fps) * overSpeed;
-            overInputs.push(...inputArgs(files[over.src]!, overStill ? 0 : over.in / overSrc!.fps + overOff, overStill, overSrc));
-            const overPrep = overStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : overSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${overSpeed}` : "setpts=PTS-STARTPTS";
-            overChains.push(`[${2 + idx}:v]${overPrep},${shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed)}[o${idx}]`);
-            overChains.push(`[b${idx}][o${idx}]overlay=0:0${idx === p.overs.length - 1 ? ",format=yuv420p[v]" : `[b${idx + 1}]`}`);
-          });
+            const overOff = ((effAt - over.rec) / tl.fps) * overSpeed;
+            const oInIdx = addInput(inputArgs(files[over.src]!, overStill ? 0 : over.in / overSrc.fps + overOff, overStill, overSrc), files[over.src]!);
+            const overPrep = overStill || over.freeze
+              ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone"
+              : overSpeed !== 1
+                ? `setpts=(PTS-STARTPTS)/${overSpeed}`
+                : "setpts=PTS-STARTPTS";
+            const overFades = fadeFilter(over, Math.max(0, effAt - over.rec), effFrames, tl.fps, false, true);
+            const oLabel = `o_${pi}_${oi}`;
+            if (hasDynamicSpatialKeys(over)) {
+              chains.push(
+                ...buildVisualChain(`${oInIdx}:v`, `raw_${oLabel}`, tl, over, {
+                  prep: overPrep,
+                  frames: effFrames,
+                  from: overOff,
+                  speed: overSpeed,
+                  clear: true,
+                  prefix: `o${pi}_${oi}`,
+                  fadeArgs: overFades,
+                }),
+                `[raw_${oLabel}]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuva420p[${oLabel}]`,
+              );
+            } else {
+              chains.push(
+                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed), ...overFades, `trim=end_frame=${effFrames}`, "setpts=PTS-STARTPTS", `fps=${den}/${num}`, "format=yuva420p"].join(",")}[${oLabel}]`,
+              );
+            }
+            const isLast = oi === p.overs.length - 1;
+            const outLbl = isLast ? `pv${pi}` : `b_${pi}_${oi + 1}`;
+            const tail = isLast ? `,setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p` : "";
+            chains.push(...buildOverlayComposite(`b_${pi}_${oi}`, oLabel, outLbl, normalizeBlendMode(over.blend_mode), `${pi}_${oi}`, tail));
+          }
         }
-        const args = [
-          ...picture,
-          ...voice,
-          ...(p.overs.length
-            ? [
-              ...overInputs,
-              "-filter_complex", overChains.join(";"),
-              "-map", "[v]", "-map", "1:a:0",
-            ]
-            : ["-map", "0:v:0", "-map", "1:a:0", "-vf", vf]),
-          // padded to the piece's length: a voice that ends before its picture (the file's last frames) left every later shot's sound early
-          "-af", ["asetpts=PTS-STARTPTS", ...voiceAf, "aresample=48000", "aformat=channel_layouts=stereo", "apad"].join(","),
-          "-frames:v", String(p.frames), "-t", secs(p.frames),
-          "-fps_mode", "cfr", "-video_track_timescale", "90000",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-          "-c:a", "pcm_s16le",
-        ];
-        const inputs = [pic?.file, a ? files[a.src] : undefined, ...p.overs.map((o) => files[o.src])].filter((f): f is string => !!f);
-        const seg = cache
-          ? await cachedSegment(cache, args, inputs, seen, (o) => ffmpeg([...args, "-f", "mov", o]), version)
-          : path.join(parts, `${String(list.length).padStart(4, "0")}.mov`);
-        if (!cache) await ffmpeg([...args, seg]);
-        list.push(`file '${seg.replace(/'/g, "'\\''")}'`);
       }
+
+      // 4. Join pieces inside the chunk via concat / xfade + acrossfade
+      const hasTrans = chunk.some((p) => !!p.transFromPrev);
+      let finalV = "pv0";
+      let finalA = "pa0";
+      let chunkFrames = 0;
+      if (chunk.length === 1) {
+        chunkFrames = pieceRenderedFrames[0]!;
+      } else if (!hasTrans) {
+        chunkFrames = pieceRenderedFrames.reduce((s, n) => s + n, 0);
+        chains.push(`${chunk.map((_, i) => `[pv${i}]`).join("")}concat=n=${chunk.length}:v=1:a=0,fps=${den}/${num}[cv]`);
+        chains.push(`${chunk.map((_, i) => `[pa${i}]`).join("")}concat=n=${chunk.length}:v=0:a=1[ca]`);
+        finalV = "cv";
+        finalA = "ca";
+      } else {
+        let curV = "pv0";
+        let curA = "pa0";
+        let acc = pieceRenderedFrames[0]!;
+        for (let i = 1; i < chunk.length; i++) {
+          const tr = chunk[i]!.transFromPrev;
+          const nextV = `xv${i}`;
+          const nextA = `xa${i}`;
+          if (tr) {
+            const offset = Math.max(0, acc - tr.len);
+            chains.push(`[${curV}][pv${i}]xfade=transition=${xfadeName(tr.type)}:duration=${secs(tr.len)}:offset=${secs(offset)},fps=${den}/${num}[${nextV}]`);
+            chains.push(`[${curA}][pa${i}]acrossfade=d=${secs(tr.len)}:c1=qsin:c2=qsin[${nextA}]`);
+            acc = acc + pieceRenderedFrames[i]! - tr.len;
+          } else {
+            chains.push(`[${curV}][pv${i}]concat=n=2:v=1:a=0,fps=${den}/${num}[${nextV}]`);
+            chains.push(`[${curA}][pa${i}]concat=n=2:v=0:a=1[${nextA}]`);
+            acc += pieceRenderedFrames[i]!;
+          }
+          curV = nextV;
+          curA = nextA;
+        }
+        finalV = curV;
+        finalA = curA;
+        chunkFrames = acc;
+      }
+
+      const args = [
+        ...cmdInputs,
+        "-filter_complex", chains.join(";"),
+        "-map", `[${finalV}]`, "-map", `[${finalA}]`,
+        "-frames:v", String(chunkFrames), "-t", secs(chunkFrames),
+        "-fps_mode", "cfr", "-video_track_timescale", "90000",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-g", String(gop),
+        "-keyint_min", String(gop),
+        "-sc_threshold", "0",
+        "-c:a", "pcm_s16le",
+      ];
+      const seg = cache
+        ? await cachedSegment(cache, args, cacheFiles, seen, (o) => ffmpeg([...args, "-f", "mov", o]), version)
+        : path.join(parts, `${String(list.length).padStart(4, "0")}.mov`);
+      if (!cache) await ffmpeg([...args, seg]);
+      list.push(`file '${seg.replace(/'/g, "'\\''")}'`);
     }
-    if (!list.length) throw new Error("The draft has no clip switched on");
+
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
     // the music on A2, the sound effects on A3..A9 and the rest of A1 mix under the speaker's sound (sfxMix); with none the sound is levelled as before
     const audioTracks = trackIdsOf(tl.tracks, "A");
-    const sfx = sfxMix(tl, files, 1, "[0:a]", audioTracks, (it) => !under.has(it) && !silent.has(it.src));
+    const sfx = sfxMix(tl, files, 1, "[0:a]", audioTracks, (it) => !under.has(it as RenderItem) && !silent.has(it.src));
     // nothing heard at all: silence stays silence, as levelling it divides by zero (plan-render.ts does the same)
     const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
     await ffmpegTo(out, [
@@ -713,7 +1388,7 @@ export function saidWords(fails: Critique["fails"]): string {
  * made). It is filed in the Review of the edit's workspace (ownerOf), so its owner sees and comments on a teammate's
  * edit as on their own; `by`: who asked for this version, kept on it.
  */
-export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { thumb?: string; wave?: string } = {}): Promise<void> {
+export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { thumb?: string; wave?: string; local?: string; localDeviceId?: string } = {}): Promise<void> {
   const out = previewFile(edit.id, variant);
   // on a computer: the server files it (work/result.ts), with Review's thumbnail and the library's waveform made here
   if (onComputer.on) {
@@ -730,8 +1405,11 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   // an edit in passes: approving this cut starts the version's next pass (passes.ts approvePass)
   const pass = nextPass(edit, variant);
   const title = edit.moments ? readStep(edit.id, "plan")?.plans.find((p) => p.name === variant)?.title.replace(/[/\\]/g, " ") : undefined;
+  const local: string | true | undefined = given.local ?? (serverKind() === "mac" ? true : undefined);
   // a new Review video is in the edit's workspace (a step runs outside the window's request)
   const v = { owner: ownerOf(edit), name: `${edit.name} ${title || variant}.mp4`, mime: "video/mp4", bytes: (await stat(out)).size, draft: { edit: edit.id, name: variant, ...(by ? { by } : {}), ...(fails.length ? { fails } : {}) }, workspace: edit.projectId, ...(pass ? { next: PASS_WORD[pass] } : {}),
+    ...(local ? { local } : {}),
+    ...(given.localDeviceId ? { localDeviceId: given.localDeviceId } : {}),
     // honest marks (SPEC), computed here, never a computer's word: blurred only when every picture is a blurred render;
     // a cut with nothing left to blur but some of it as filmed passes as asFilmed; one still waiting for a blur, neither
     ...markOf(edit.id, variant) };
@@ -739,8 +1417,14 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   // and the library take them instead of decoding the preview again
   const place = async (dest: string) => {
     await rename(out, dest);
-    if (given.thumb) await rename(given.thumb, path.join(path.dirname(dest), "thumb.jpg"));
-    if (given.wave) await rename(given.wave, path.join(path.dirname(dest), "wave.json"));
+    const dir = path.dirname(dest);
+    if (given.thumb) await rename(given.thumb, path.join(dir, "thumb.jpg"));
+    if (given.wave) await rename(given.wave, path.join(dir, "wave.json"));
+    else {
+      const p = await probe(dest).catch(() => null);
+      if (p) await makeWave(dest, path.join(dir, "wave.json"), !!p.acodec).catch(() => {});
+      await writeReviewPeaks(dest, path.join(dir, "peaks.json")).catch(() => {});
+    }
   };
   const filed = readStep(edit.id, "review") ?? {};
   // the same Review video every time, so a re-run is its next version; one deleted from Review gets a new video

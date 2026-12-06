@@ -1,4 +1,5 @@
 import { trackIdsOf, type Item, type Timeline } from "../../contracts/editor";
+import type { EditPolicy } from "../../contracts/editor-policy";
 import type { TimedWord } from "../library/transcribe";
 import { clock } from "../library/look";
 
@@ -110,27 +111,13 @@ export function timelineWords(tl: Timeline, spoken: Record<string, TimedWord[]>)
 const PAUSE_BREAK_S = 0.2;
 const STRONG_PAUSE_S = 0.35;
 const CLAUSE_MIN_S = 0.75;
-const HARD_PUNCT = /[.?!;:—–]$/;
-const SOFT_PUNCT = /,$/;
-const PIVOT_WORDS = new Set([
-  "but",
-  "because",
-  "so",
-  "instead",
-  "however",
-  "then",
-  "when",
-  "while",
-  "until",
-  "unless",
-  "yet",
-  "now",
-  "and",
-]);
+/** Multilingual sentence/clause boundaries (Latin, CJK, Arabic, Devanagari, ellipsis, optional closing quotes/brackets). */
+const HARD_PUNCT = /[.?!;:—–。？！；：।؟…]["'”’»」』)\]]*$/u;
+const SOFT_PUNCT = /[,،、，]["'”’»」』)\]]*$/u;
+/** True when a word begins a new sentence/clause after punctuation or uppercase turn (works across bicameral scripts). */
+const STARTS_CLAUSE = /^["'“‘«「『(\[]*\p{Lu}/u;
 
-const cleanToken = (w: string) => w.toLowerCase().replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "");
-
-/** Groups timeline words into natural spoken phrases split on breath pauses and clause/sentence boundaries. */
+/** Groups timeline words into natural spoken phrases split on breath pauses and multilingual clause/sentence punctuation. */
 export function speechPhrases(words: TimelineWord[], endS: number): SpeechPhrase[] {
   if (!words.length) return [];
   const phrases: SpeechPhrase[] = [];
@@ -173,7 +160,7 @@ interface CutPoint {
 
 /**
  * Varied-tempo, speech-synced cover windows for voiceover-only timelines:
- * - Every internal cut snaps cleanly to a breath pause or word/clause boundary (never mid-word).
+ * - Every internal cut snaps cleanly to a breath pause or multilingual punctuation/clause boundary (never mid-word).
  * - Hook (first ~5 s) runs snappier (~1.6 s target) than body (~2.5 s target).
  * - Anti-monotony modulation prevents flat identical-length runs (like 2.4 s / 2.4 s / 2.4 s).
  * Returns null when no spoken words map onto A1 so callers can fall back cleanly to marker-based slicing.
@@ -182,6 +169,7 @@ export function rhythmicCoverWindows(
   tl: Timeline,
   spoken: Record<string, TimedWord[]>,
   minFrames: number,
+  policy?: Pick<EditPolicy, "brollCadence" | "qaRules"> | null,
 ): CoverSlot[] | null {
   const end = Math.max(0, ...tl.tracks.V1.items.map((i) => i.rec + i.len), ...(tl.tracks.A1?.items ?? []).map((i) => i.rec + i.len));
   if (end <= 0 || tl.fps <= 0) return null;
@@ -197,7 +185,8 @@ export function rhythmicCoverWindows(
   const markerFrames = tl.markers.map((m) => m.rec);
   const nearMarker = (f: number) => markerFrames.some((m) => Math.abs(m - f) <= Math.round(0.25 * fps));
 
-  // Build strictly ascending candidate cut frames between non-overlapping consecutive words
+  // Build strictly ascending candidate cut frames between non-overlapping consecutive words using language-agnostic
+  // pauses, multilingual sentence/clause punctuation, and timeline markers (never relying on English-only pivot words)
   const cuts: CutPoint[] = [];
   for (let i = 0; i < words.length - 1; i++) {
     const prev = words[i]!;
@@ -212,10 +201,11 @@ export function rhythmicCoverWindows(
     let score = 0;
     if (gap >= STRONG_PAUSE_S) score += 6;
     else if (gap >= PAUSE_BREAK_S) score += 4;
+    else if (gap >= 0.12) score += 2.2;
     else if (gap >= 0.08) score += 1.5;
     if (HARD_PUNCT.test(prev.w)) score += 5;
     else if (SOFT_PUNCT.test(prev.w)) score += 3;
-    if (PIVOT_WORDS.has(cleanToken(next.w))) score += 1.5;
+    else if (gap >= 0.08 && STARTS_CLAUSE.test(next.w)) score += 1.2;
     if (nearMarker(frame)) score += 2;
     cuts.push({ frame, score });
   }
@@ -235,13 +225,15 @@ export function rhythmicCoverWindows(
   const slots: CoverSlot[] = [];
   const durs: number[] = [];
   let cur = 0;
+  const cadMinS = policy?.brollCadence?.minS;
+  const cadMaxS = policy?.brollCadence?.maxS;
 
   while (cur < end) {
     const rem = end - cur;
     const curS = cur / fps;
     const inHook = curS < 5;
-    const minWindowF = Math.max(minF, Math.round((inHook ? 0.85 : 0.95) * fps));
-    const maxWindowF = Math.max(minWindowF + 1, Math.round((inHook ? 2.4 : 4.2) * fps));
+    const minWindowF = Math.max(minF, Math.round((cadMinS ?? (inHook ? 0.85 : 0.95)) * fps));
+    const maxWindowF = Math.max(minWindowF + 1, Math.round((cadMaxS ?? (inHook ? 2.4 : 4.2)) * fps));
 
     // If remaining span fits comfortably in one final shot (or cannot split without creating a tiny tail), take it all
     if (rem <= maxWindowF || rem < minWindowF * 2) {
@@ -362,8 +354,14 @@ const STATIC_MAX_S = 5.0;
 /**
  * Deterministic rhythm diagnostics for any timeline + spoken transcript:
  * detects flat metronomic pacing, mid-word visual cuts, long static stretches, and builds a spoken beat sheet.
+ * Honors `policy.qaRules.allowBeatMetronome` (skips FLAT_MIN_RUN warnings) and `policy.qaRules.allowLongHolds`
+ * (skips STATIC_MAX_S warnings).
  */
-export function rhythmReport(tl: Timeline, spoken: Record<string, TimedWord[]> = {}): RhythmReport {
+export function rhythmReport(
+  tl: Timeline,
+  spoken: Record<string, TimedWord[]> = {},
+  policy?: Pick<EditPolicy, "qaRules"> | null,
+): RhythmReport {
   const fps = tl.fps || 30;
   const shots = visualShots(tl);
   const endFrame = Math.max(
@@ -381,39 +379,42 @@ export function rhythmReport(tl: Timeline, spoken: Record<string, TimedWord[]> =
   const maxShotS = durs.length ? round2(Math.max(...durs)) : 0;
 
   // 1) Flat-pacing runs: >= 4 consecutive visual shots with nearly identical length (excluding rapid <1.25s montages)
+  // Skipped when policy.qaRules.allowBeatMetronome is true (e.g. music montages, visualizers, slideshows)
   const flatRuns: FlatRun[] = [];
-  let i = 0;
-  while (i <= shots.length - FLAT_MIN_RUN) {
-    let j = i;
-    let lo = shots[i]!.durS;
-    let hi = shots[i]!.durS;
-    while (j + 1 < shots.length) {
-      const d = shots[j + 1]!.durS;
-      const nLo = Math.min(lo, d);
-      const nHi = Math.max(hi, d);
-      if (nHi - nLo <= FLAT_MAX_SPREAD_S) {
-        lo = nLo;
-        hi = nHi;
-        j++;
-      } else {
-        break;
+  if (!policy?.qaRules.allowBeatMetronome) {
+    let i = 0;
+    while (i <= shots.length - FLAT_MIN_RUN) {
+      let j = i;
+      let lo = shots[i]!.durS;
+      let hi = shots[i]!.durS;
+      while (j + 1 < shots.length) {
+        const d = shots[j + 1]!.durS;
+        const nLo = Math.min(lo, d);
+        const nHi = Math.max(hi, d);
+        if (nHi - nLo <= FLAT_MAX_SPREAD_S) {
+          lo = nLo;
+          hi = nHi;
+          j++;
+        } else {
+          break;
+        }
       }
-    }
-    const count = j - i + 1;
-    if (count >= FLAT_MIN_RUN) {
-      const avg = shots.slice(i, j + 1).reduce((s, x) => s + x.durS, 0) / count;
-      if (avg >= FLAT_MIN_AVG_S) {
-        flatRuns.push({
-          from: round2(shots[i]!.from),
-          to: round2(shots[j]!.to),
-          count,
-          avgS: round2(avg),
-        });
-        i = j + 1;
-        continue;
+      const count = j - i + 1;
+      if (count >= FLAT_MIN_RUN) {
+        const avg = shots.slice(i, j + 1).reduce((s, x) => s + x.durS, 0) / count;
+        if (avg >= FLAT_MIN_AVG_S) {
+          flatRuns.push({
+            from: round2(shots[i]!.from),
+            to: round2(shots[j]!.to),
+            count,
+            avgS: round2(avg),
+          });
+          i = j + 1;
+          continue;
+        }
       }
+      i++;
     }
-    i++;
   }
 
   // 2) Mid-word visual cuts on V2..V9 (cutaways/cards slicing through the middle of a spoken word)
@@ -443,8 +444,9 @@ export function rhythmReport(tl: Timeline, spoken: Record<string, TimedWord[]> =
   }
 
   // 3) Static stretches (>= 5 s with no visual cut, overlay start/end, or SFX on short-form cuts <= 180 s)
+  // Skipped when policy.qaRules.allowLongHolds is true (e.g. vlogs, YouTube, documentaries, podcasts, screen demos)
   const staticStretches: StaticStretch[] = [];
-  if (durationS > 0 && durationS <= 180) {
+  if (!policy?.qaRules.allowLongHolds && durationS > 0 && durationS <= 180) {
     const events = new Set<number>([0, durationS]);
     for (const s of shots) {
       events.add(round2(s.from));

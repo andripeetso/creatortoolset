@@ -1,14 +1,15 @@
 import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { CARDS_DRAW_KIND, type CardsDraw } from "../../../contracts/devices";
+import { CARDS_DRAW_KIND, type CardAudioSignal, type CardsDraw } from "../../../contracts/devices";
+import type { Timeline } from "../../../contracts/editor";
 import { animatorCardsDraw, animatorUploadMode, isAnimatorVersion, saveAnimatorCard } from "../../animator-store";
 import { libraryDb } from "../../library/db";
 import { wordsFor } from "../revise";
 import { timelineWords, type TimelineWord } from "../rhythm";
 import { readDraft, readStep } from "../store";
 import { cardWindow, placeAt } from "./place";
-import { cardClipFile, cardFile, cardScriptFile, MAX_CARD_SECONDS, readCards, scriptFile, STILLS, type PlannedCard } from "./state";
+import { cardAudioFile, cardClipFile, cardFile, cardScriptFile, MAX_CARD_SECONDS, MIN_CARD_SECONDS, readCards, scriptFile, STILLS, type CardsState, type PlannedCard } from "./state";
 
 /**
  * The server's side of a `cards-draw` step (contracts/devices.ts): what the Mac that holds the step is to draw, and
@@ -17,8 +18,8 @@ import { cardClipFile, cardFile, cardScriptFile, MAX_CARD_SECONDS, readCards, sc
  * card step takes it up when the draw ends (step.ts).
  */
 
-/** A clip is a few megabytes at most (about 1 MB for 2.4 s of 1080 × 1920); the request's own cap is 50 MB. */
-const CLIP_MAX = 40 * 1024 * 1024;
+/** A clip is a few megabytes for short cards, up to ~200 MB for a full 300 s visualizer/motion graphic. */
+const CLIP_MAX = 200 * 1024 * 1024;
 const STILL_MAX = 5 * 1024 * 1024;
 const CARD_WORDS_MAX = 200;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
@@ -69,25 +70,44 @@ function cardWordsIn(allWords: TimelineWord[], startS: number, endS: number, car
   return out;
 }
 
-/** GET …/job/:id/cards: the shared/per-card scripts and the cards to draw. */
-export function cardsDraw(device: string, job: number): CardsDraw | null {
-  const vid = heldVersion(device, job);
-  if (isAnimatorVersion(vid)) return animatorCardsDraw(vid!);
-  const at = held(device, job);
-  const st = at && readCards(at.editId, at.variant);
-  const todo = (st && st.cards?.filter((c) => !st.kept?.includes(c.id))) || [];
-  if (!at || !st || !todo.length || !st.width || !st.height || !st.fps) return null;
+/** Synchronously reads a card's precomputed audio envelope sidecar (`cards/<variant>/audio/<id>.json`), or undefined. */
+function readCardAudio(editId: string, variant: string, cardId: string): CardAudioSignal | undefined {
+  const file = cardAudioFile(editId, variant, cardId);
+  if (!file) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<CardAudioSignal> | null;
+    if (
+      raw &&
+      Array.isArray(raw.rms) &&
+      raw.rms.length > 0 &&
+      Array.isArray(raw.bass) &&
+      Array.isArray(raw.beats) &&
+      typeof raw.fps === "number" &&
+      Number.isFinite(raw.fps) &&
+      raw.fps > 0
+    ) {
+      return { rms: raw.rms, bass: raw.bass, beats: raw.beats, fps: raw.fps };
+    }
+  } catch {
+    /* missing or unreadable audio sidecar */
+  }
+  return undefined;
+}
+
+/** Builds a `CardsDraw` payload for the pending cards of an edit version (shared by Mac `cardsDraw` and server fallback). */
+export function buildCardsDraw(editId: string, variant: string, st: CardsState, tlOverride?: Timeline): CardsDraw | null {
+  const todo = (st.cards?.filter((c) => !st.kept?.includes(c.id))) || [];
+  if (!todo.length || !st.width || !st.height || !st.fps) return null;
   let script = "";
   try {
-    script = readFileSync(scriptFile(at.editId, at.variant), "utf8");
+    script = readFileSync(scriptFile(editId, variant), "utf8");
   } catch {
     /* missing shared script is allowed when every pending card has its own per-card script */
   }
   const hasShared = script.trim().length > 0;
-  const draft = readDraft(at.editId, at.variant);
-  const tl = draft?.timeline;
+  const tl = tlOverride ?? readDraft(editId, variant)?.timeline;
   const allWords = tl ? timelineWords(tl, wordsFor(tl)) : [];
-  const planLines = tl && todo.some((c) => !c.at) ? (readStep(at.editId, "plan")?.plans.find((p) => p.name === at.variant)?.lines ?? []) : [];
+  const planLines = tl && todo.some((c) => !c.at) ? (readStep(editId, "plan")?.plans.find((p) => p.name === variant)?.lines ?? []) : [];
   const windowOf = (c: PlannedCard): { from: number; to: number } | null => {
     if (!tl) return null;
     if (c.at) return placeAt(tl, c.at, c.anchor);
@@ -99,7 +119,7 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
   for (const c of todo) {
     let cardScript: string | undefined;
     if (c.customScript === true) {
-      const sf = cardScriptFile(at.editId, at.variant, c.id);
+      const sf = cardScriptFile(editId, variant, c.id);
       if (sf) {
         try {
           const text = readFileSync(sf, "utf8");
@@ -112,9 +132,10 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
     } else if (!hasShared) {
       return null;
     }
-    const cardSeconds = Math.min(MAX_CARD_SECONDS, Math.max(1.2, c.seconds));
+    const cardSeconds = Math.min(MAX_CARD_SECONDS, Math.max(MIN_CARD_SECONDS, c.seconds));
     const win = windowOf(c);
     const words = win ? cardWordsIn(allWords, win.from, win.to, cardSeconds) : [];
+    const audio = readCardAudio(editId, variant, c.id);
     cards.push({
       id: c.id,
       seconds: cardSeconds,
@@ -129,6 +150,7 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
         height: st.height,
         fps: st.fps,
         words,
+        ...(audio ? { audio } : {}),
         ...(c.mode ? { mode: c.mode } : {}),
         ...(c.note ? { note: c.note } : {}),
       },
@@ -141,6 +163,16 @@ export function cardsDraw(device: string, job: number): CardsDraw | null {
     script,
     cards,
   };
+}
+
+/** GET …/job/:id/cards: the shared/per-card scripts and the cards to draw. */
+export function cardsDraw(device: string, job: number): CardsDraw | null {
+  const vid = heldVersion(device, job);
+  if (isAnimatorVersion(vid)) return animatorCardsDraw(vid!);
+  const at = held(device, job);
+  const st = at && readCards(at.editId, at.variant);
+  if (!at || !st) return null;
+  return buildCardsDraw(at.editId, at.variant, st);
 }
 
 /** Validates clip + 3 PNG still uploads shared by Editor cards and standalone Animator jobs. */

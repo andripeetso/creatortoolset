@@ -10,10 +10,11 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-bed-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "editor-bed-test-secret";
-const { asksMusic, BED_DB, cutEnd, cutMoments, layBed, laySfx, laySound, MUSIC_NOTE, SFX_NOTE } = await import("./bed");
+const { asksMusic, BED_BASE_DB, BED_DB, cutEnd, cutMoments, duckKeyframes, layBed, laySfx, laySound, MUSIC_NOTE, SFX_NOTE, speechSpansOf } = await import("./bed");
 const { SFX_DB } = await import("./sfx");
 const { emptyTracks } = await import("./timeline");
 type EditMeta = import("./store").EditMeta;
+type KeyedItem = import("./bed").KeyedItem;
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const FPS = 30;
@@ -28,7 +29,7 @@ function cut(): Timeline {
   tracks.V2.items = [it_("b1", 4 * FPS, 2 * FPS), it_("b2", 6 * FPS + 1, 2 * FPS), it_("card", 12 * FPS, FPS), it_("b3", 17 * FPS, 3 * FPS)];
   return { name: "v1", fps: FPS, width: 1080, height: 1920, sources: { rec: src("rec", 30), b1: src("b1", 5), b2: src("b2", 5), b3: src("b3", 5), card: src("card", 1, 1080, "cards/v1/c1.mov") }, tracks, markers: [] };
 }
-const sound = (id: string, type: SfxSound["type"]): SfxSound => ({ type, src: src(id, 1.5, 0) });
+const sound = (id: string, type: SfxSound["type"], durS = 1.5): SfxSound => ({ type, src: src(id, durS, 0) });
 
 describe("the sound of a cut around speech", () => {
   it("marks a B-roll run where it comes in and where it leaves, a card where it comes in, never the cut's start or end", () => {
@@ -41,21 +42,91 @@ describe("the sound of a cut around speech", () => {
     expect(cutMoments(tl)[0]!.at).toBeCloseTo((6 * FPS + 1) / FPS);
   });
 
-  it("lays the bed on A2 from the song's start, as long as the cut or the song, under the voice, fading out", () => {
+  it("lays the bed on A2 with dynamic gain_db ducking keyframes under speech and fading out", () => {
     const long = layBed(cut(), src("song", 60, 0));
-    expect(long.tracks.A2.items).toEqual([{ src: "song", in: 0, len: 20 * FPS, rec: 0, gainDb: BED_DB, fade_out: 45 }]);
+    const bed = long.tracks.A2.items[0] as KeyedItem;
+    expect(bed).toEqual({
+      src: "song",
+      in: 0,
+      len: 20 * FPS,
+      rec: 0,
+      gainDb: BED_BASE_DB,
+      fade_out: 45,
+      keys: {
+        gain_db: [
+          [0, BED_DB, "linear"],
+          [20 * FPS, BED_DB, "linear"],
+        ],
+      },
+    });
     expect(long.sources.song?.w).toBe(0);
     expect(layBed(cut(), src("song", 10, 0)).tracks.A2.items[0]!.len).toBe(10 * FPS);
     expect(cut().tracks.A2.items).toEqual([]); // the draft it was given is not changed
   });
 
-  it("lays sound effects on A3 at the moments, under the voice, each from a sound of the moment's type", () => {
+  it("ducks -12 dB under speech across A1 + speech-tagged A* tracks with 150 ms attack / 400 ms release and swells during silence", () => {
+    const tl = cut();
+    // Host speaks 2-5 s on A1; silence 5-10 s; Guest speaks 10-14 s on speech-tagged A4; music holds base -10 dB in gaps
+    tl.tracks.A1.items = [it_("rec", 2 * FPS, 3 * FPS)];
+    tl.tracks.A4 = { name: "Guest Voice", items: [it_("guest", 10 * FPS, 4 * FPS)] };
+    tl.tracks.A5 = { name: "SFX Layer", items: [it_("fx", 6 * FPS, 1 * FPS)] }; // non-speech A* track ignored
+    tl.sources.guest = src("guest", 10, 0);
+    tl.sources.fx = src("fx", 2, 0);
+
+    expect(speechSpansOf(tl)).toEqual([[2 * FPS, 5 * FPS], [10 * FPS, 14 * FPS]]);
+
+    const laid = layBed(tl, src("song", 60, 0));
+    const bed = laid.tracks.A2.items[0] as KeyedItem;
+    expect(bed.gainDb).toBe(-10);
+    // 150 ms at 30 fps = 4.5 frames attack; 400 ms at 30 fps = 12 frames release
+    expect(bed.keys?.gain_db).toEqual([
+      [55.5, -10, "linear"],
+      [60, -22, "linear"],
+      [150, -22, "linear"],
+      [162, -10, "linear"],
+      [295.5, -10, "linear"],
+      [300, -22, "linear"],
+      [420, -22, "linear"],
+      [432, -10, "linear"],
+    ]);
+
+    // Policy tuning (podcast_interview ducks deeper: base -12, duck -14 -> -26 dB)
+    const pod = layBed(tl, src("song", 60, 0), { policy: { format: "podcast_interview" } });
+    const podBed = pod.tracks.A2.items[0] as KeyedItem;
+    expect(podBed.gainDb).toBe(-12);
+    expect(podBed.keys?.gain_db?.[1]).toEqual([60, -26, "linear"]);
+
+    // Short pause (< attack + release) stays ducked to avoid pumping
+    const noPump = duckKeyframes([[60, 120], [130, 200]], { in: 0, len: 300, rec: 0 }, FPS, FPS);
+    expect(noPump).toEqual([
+      [55.5, -10, "linear"],
+      [60, -22, "linear"],
+      [200, -22, "linear"],
+      [212, -10, "linear"],
+    ]);
+  });
+
+  it("lays sound effects on A3 at the moments, and layers overlapping cues across A3..A9 respecting sfxStyle", () => {
     const tl = laySfx(cut(), [sound("w1", "whoosh"), sound("w2", "whoosh"), sound("p1", "pop")]);
     expect(tl.tracks.A3.items.map((i) => [i.src, i.rec, i.gainDb])).toEqual([
       ["w1", 4 * FPS, SFX_DB], ["w2", Math.round(8.03 * FPS), SFX_DB], ["p1", 12 * FPS, SFX_DB], ["w1", 17 * FPS, SFX_DB],
     ]);
     expect(Object.keys(tl.sources)).toEqual(expect.arrayContaining(["w1", "w2", "p1"]));
     expect(laySfx(cut(), [sound("x", "hit")]).tracks.A3.items).toEqual([]); // no sound of a type a moment takes: none
+
+    // Layered riser (6 s on A3) + impact hit at 5.8 s (on A4) with cinematic gain
+    const layered = laySfx(cut(), [sound("r1", "riser", 6), sound("h1", "hit", 0.4)], {
+      style: "cinematic",
+      moments: [
+        { at: 0, prio: 3, types: ["riser"], maxS: 6 },
+        { at: 5.8, prio: 4, types: ["hit"], maxS: 0.4 },
+      ],
+    });
+    expect(layered.tracks.A3.items).toEqual([{ src: "r1", in: 0, len: 6 * FPS, rec: 0, gainDb: -14 }]);
+    expect(layered.tracks.A4?.items).toEqual([{ src: "h1", in: 0, len: Math.round(0.4 * FPS), rec: Math.round(5.8 * FPS), gainDb: -8 }]);
+
+    // style: "none" skips all SFX
+    expect(laySfx(cut(), [sound("w1", "whoosh")], { style: "none" }).tracks.A3.items).toEqual([]);
   });
 
   it("hears a brief ask for music, and not one that says no music", () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { MAX_VERSIONS } from "../../contracts/editor";
 import {
@@ -24,23 +24,29 @@ import {
   WORKING_SIZES,
 } from "../../contracts/editor-styles";
 import { env } from "../lib/env";
-import { libraryRole } from "../library/access";
+import { workspaceScope } from "../lib/workspace-scope";
+import { workspaceOwnerFor } from "../lib/workspaces";
+import { canReferenceLibraryFromWorkspace, libraryRole } from "../library/access";
 import { libraryDb } from "../library/db";
 import { cleanSteps } from "./steps";
 import { animationOf, ownerOf, type EditMeta } from "./store";
 import { ask, onComputer } from "../work/on-computer";
 
 /**
- * Editing styles (contracts/editor-styles.ts): one file per account, $DATA_DIR/editor-styles/<username>.json, holding
- * `editing` (the styles) and `last` (the one the last new edit was made with). Other keys in that file are kept as
- * they are. A style is what the person typed and chose. Two parts are kept apart from that and never mixed into it: the
- * playbook an AI researched (marked as such until the person changes it) and what finished edits taught (finished.ts
- * keepLearned, the person's own lines and numbers measured by code). What an edit does with a style is in store.ts
- * (styleFields), script.ts and plan.ts (styleLayers) and timeline.ts (the pace).
+ * Editing styles (contracts/editor-styles.ts):
+ * - Workspace-scoped styles live in $DATA_DIR/workspaces/<workspaceId>/styles.json so every member of that workspace
+ *   shares the same editing styles with an independent per-workspace cap (MAX_EDITING_STYLES).
+ * - Solo/legacy account styles live in $DATA_DIR/editor-styles/<username>.json, holding `editing`, `last`, `defaults`,
+ *   `proposals`, `asked`, `voice`, and legacy `animation`/`carousel` lists. Reading a workspace transparently includes
+ *   matching legacy entries (by `projectId`) without duplicating ids.
  */
 
 const USER = /^[a-zA-Z0-9._-]{1,64}$/;
+const SAFE_WS = /^[a-zA-Z0-9._-]{1,128}$/;
+const isSafeWs = (ws: string | undefined): ws is string => !!ws && SAFE_WS.test(ws) && !ws.includes("..");
 const fileOf = (username: string) => path.join(env.dataDir, "editor-styles", `${username}.json`);
+export const workspaceStylesFile = (workspaceId: string) => path.join(env.dataDir, "workspaces", workspaceId, "styles.json");
+const workspaceAnimFile = (workspaceId: string) => path.join(env.dataDir, "workspaces", workspaceId, "animation-styles.json");
 
 export interface Saved {
   last?: string;
@@ -70,6 +76,53 @@ export function read(username: string): Saved {
   }
 }
 
+/** All brand/client workspaces owned by `username` ($DATA_DIR/workshop/projects/<id>.json). */
+export function ownedWorkspaceIds(username: string): string[] {
+  if (!USER.test(username)) return [];
+  const dir = path.join(env.dataDir, "workshop", "projects");
+  try {
+    const out: string[] = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!isSafeWs(id)) continue;
+      try {
+        const p = JSON.parse(readFileSync(path.join(dir, name), "utf8")) as { owner?: unknown };
+        if (p.owner === username) out.push(id);
+      } catch {
+        /* ignore unreadable project file */
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** Reads workspace-scoped editing styles from $DATA_DIR/workspaces/<wsId>/styles.json. */
+export function readWorkspaceStyles(workspaceId: string): Saved {
+  try {
+    if (!isSafeWs(workspaceId)) return { editing: [] };
+    const f = JSON.parse(readFileSync(workspaceStylesFile(workspaceId), "utf8")) as Saved;
+    return { ...f, editing: Array.isArray(f.editing) ? f.editing : [] };
+  } catch {
+    return { editing: [] };
+  }
+}
+
+/** Atomically reads, mutates, and persists $DATA_DIR/workspaces/<wsId>/styles.json. */
+export function changeWorkspaceStyles<T>(workspaceId: string, fn: (f: Saved) => T): T {
+  if (!isSafeWs(workspaceId)) throw new Error("Bad workspace id");
+  const f = readWorkspaceStyles(workspaceId);
+  const out = fn(f);
+  if (typeof out === "string") return out;
+  const file = workspaceStylesFile(workspaceId);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(`${file}.tmp`, JSON.stringify(f, null, 2));
+  renameSync(`${file}.tmp`, file);
+  return out;
+}
+
 /** Read, change and write with nothing awaited in between, so two requests of one account never lose each other's change. */
 export function change<T>(username: string, fn: (f: Saved) => T): T {
   if (!USER.test(username)) throw new Error("Bad account name");
@@ -87,20 +140,59 @@ export function change<T>(username: string, fn: (f: Saved) => T): T {
 export const listedIn = (ws: string | undefined) => (s: { projectId?: string }): boolean => ws === undefined || !s.projectId || s.projectId === ws;
 
 /**
+ * Merges workspace-scoped editing styles with any matching legacy account styles (workspace file wins on id).
+ */
+function mergedStylesForWorkspace(username: string, ws: string): { styles: EditingStyle[]; wsFile: Saved; legacy: Saved } {
+  const wsFile = readWorkspaceStyles(ws);
+  const owner = workspaceOwnerFor(username, ws) ?? username;
+  const legacy = read(owner);
+  const seen = new Set(wsFile.editing.map((s) => s.id));
+  const styles = [...wsFile.editing];
+  for (const s of legacy.editing.filter(listedIn(ws))) {
+    if (!seen.has(s.id)) {
+      seen.add(s.id);
+      styles.push(s);
+    }
+  }
+  return { styles, wsFile, legacy };
+}
+
+/**
  * The styles listed in workspace `ws` (undefined: all) of `username` (the workspace's, routes.ts settingsOf), and the
  * default (for workspace `home`) and proposals of `me`, the caller, who sets and keeps them in their own file.
  */
 export function stylesView(username: string, ws?: string, me = username, home = ws ?? ""): EditingStylesView {
-  const f = read(username);
-  const mine = me === username ? f : read(me);
-  const styles = f.editing.filter(listedIn(ws));
+  const mine = read(me);
+  if (isSafeWs(ws)) {
+    const { styles, wsFile, legacy } = mergedStylesForWorkspace(username, ws);
+    const has = (id: string | undefined) => !!id && styles.some((s) => s.id === id);
+    const def = mine.defaults?.[home];
+    const proposals = (mine.proposals ?? []).filter(listedIn(ws));
+    const lastId = has(wsFile.last) ? wsFile.last! : has(legacy.last) ? legacy.last! : null;
+    const asked = wsFile.asked || legacy.asked || mine.asked;
+    return {
+      styles,
+      last: lastId,
+      ...(asked ? { asked: true as const } : {}),
+      ...(has(def) ? { default: def } : {}),
+      ...(proposals.length ? { proposals } : {}),
+    };
+  }
+  const f = me === username ? mine : read(username);
+  const wsFiles = ownedWorkspaceIds(username).map(readWorkspaceStyles);
+  const byId = new Map<string, EditingStyle>();
+  for (const s of f.editing.filter(listedIn(ws))) byId.set(s.id, s);
+  for (const wf of wsFiles) for (const s of wf.editing) byId.set(s.id, s);
+  const styles = [...byId.values()];
   const has = (id: string | undefined) => !!id && styles.some((s) => s.id === id);
   const def = mine.defaults?.[home];
   const proposals = (mine.proposals ?? []).filter(listedIn(ws));
+  const lastId = has(f.last) ? f.last! : (wsFiles.find((wf) => has(wf.last))?.last ?? null);
+  const asked = f.asked || wsFiles.some((wf) => wf.asked);
   return {
     styles,
-    last: has(f.last) ? f.last! : null,
-    ...(f.asked ? { asked: true as const } : {}),
+    last: lastId,
+    ...(asked ? { asked: true as const } : {}),
     ...(has(def) ? { default: def } : {}),
     ...(proposals.length ? { proposals } : {}),
   };
@@ -121,14 +213,41 @@ export const markAsked = (username: string): void =>
     f.asked = true;
   });
 
-export const findStyle = (username: string, id: string): EditingStyle | null => read(username).editing.find((s) => s.id === id) ?? null;
+export function findStyle(username: string, id: string, workspaceId?: string): EditingStyle | null {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  if (isSafeWs(ws)) {
+    const hit = readWorkspaceStyles(ws).editing.find((s) => s.id === id);
+    if (hit) return hit;
+    const owner = workspaceOwnerFor(username, ws);
+    if (owner && owner !== username) {
+      const ownerHit = read(owner).editing.find((s) => s.id === id && listedIn(ws)(s));
+      if (ownerHit) return ownerHit;
+    }
+  }
+  const legacyHit = read(username).editing.find((s) => s.id === id);
+  if (legacyHit) return legacyHit;
+  for (const projId of ownedWorkspaceIds(username)) {
+    if (projId === ws) continue;
+    const hit = readWorkspaceStyles(projId).editing.find((s) => s.id === id);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 /** The style the next New edit opens with: the one just used, or none. */
-export const rememberStyle = (username: string, id: string | null): void =>
+export function rememberStyle(username: string, id: string | null, workspaceId?: string): void {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  if (isSafeWs(ws)) {
+    changeWorkspaceStyles(ws, (f) => {
+      if (id) f.last = id;
+      else delete f.last;
+    });
+  }
   change(username, (f) => {
     if (id) f.last = id;
     else delete f.last;
   });
+}
 
 /** What a new style has when nothing is said: the choices a plain new edit gets. */
 const PLAIN: Omit<EditingStyle, "id" | "name" | "createdAt" | "updatedAt"> = { notes: "", versions: 1, targetS: 0, pace: "tight", punch: 1.15, grade: null, brollCollectionId: null, steps: null };
@@ -136,16 +255,36 @@ const PLAIN: Omit<EditingStyle, "id" | "name" | "createdAt" | "updatedAt"> = { n
 /** The nearest of the three punch-ins a style can have (an edit's own zoom can be any number). */
 const punchOf = (n: number): number => PUNCHES.map((p) => p.value).reduce((a, b) => (Math.abs(b - n) < Math.abs(a - n) ? b : a));
 
-/** A Media Library folder the person can read, in any library of theirs. */
-function folderOk(username: string, id: string): boolean {
+/** A Media Library folder the person can read, in any library of theirs, their workspace, or an org-shared library. */
+function folderOk(username: string, id: string, workspaceId?: string): boolean {
   const row = libraryDb().prepare("SELECT library_id FROM collections WHERE id = ?").get(id) as { library_id: string } | undefined;
-  return !!row && !!libraryRole(username, row.library_id);
+  if (!row) return false;
+  return !!libraryRole(username, row.library_id) || canReferenceLibraryFromWorkspace(username, row.library_id, workspaceId);
+}
+
+/** Whether `animId` is a known animation style in the workspace or legacy account file. */
+function animationExists(username: string, animId: string, workspaceId?: string): boolean {
+  const hasInWs = (wsId: string): boolean => {
+    try {
+      const wsAnim = JSON.parse(readFileSync(workspaceAnimFile(wsId), "utf8")) as { animation?: AnimationStyle[] };
+      return !!wsAnim.animation?.some((a) => a.id === animId);
+    } catch {
+      return false;
+    }
+  };
+  if (isSafeWs(workspaceId)) {
+    if (hasInWs(workspaceId)) return true;
+    const owner = workspaceOwnerFor(username, workspaceId);
+    if (owner && owner !== username && read(owner).animation?.some((a) => a.id === animId)) return true;
+  }
+  if (read(username).animation?.some((a) => a.id === animId)) return true;
+  return ownedWorkspaceIds(username).some((projId) => projId !== workspaceId && hasInWs(projId));
 }
 
 const short = (v: unknown, max: number): v is string => typeof v === "string" && v.length <= max;
 
 /** The style fields a body carries, checked. A string is what is wrong with it. */
-function clean(username: string, body: Record<string, unknown>): EditingStyleInput | string {
+function clean(username: string, body: Record<string, unknown>, workspaceId?: string): EditingStyleInput | string {
   const out: EditingStyleInput = {};
   if (body.name !== undefined) {
     const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -181,7 +320,7 @@ function clean(username: string, body: Record<string, unknown>): EditingStyleInp
     out.grade = body.grade as string | null;
   }
   if (body.brollCollectionId !== undefined) {
-    if (body.brollCollectionId !== null && (typeof body.brollCollectionId !== "string" || !folderOk(username, body.brollCollectionId))) return "Folder not found in the Media Library";
+    if (body.brollCollectionId !== null && (typeof body.brollCollectionId !== "string" || !folderOk(username, body.brollCollectionId, workspaceId))) return "Folder not found in the Media Library";
     out.brollCollectionId = body.brollCollectionId as string | null;
   }
   if (body.steps !== undefined) {
@@ -190,7 +329,7 @@ function clean(username: string, body: Record<string, unknown>): EditingStyleInp
     out.steps = steps;
   }
   if (body.animation !== undefined) {
-    if (body.animation !== null && !read(username).animation?.some((a) => a.id === body.animation)) return "Animation style not found";
+    if (body.animation !== null && (typeof body.animation !== "string" || !animationExists(username, body.animation, workspaceId))) return "Animation style not found";
     out.animation = body.animation as string | null;
   }
   // one of the person's skills, by id; one that is not there (or is switched off) when an edit's script step runs adds nothing
@@ -199,10 +338,14 @@ function clean(username: string, body: Record<string, unknown>): EditingStyleInp
     out.skill = body.skill as string | null;
   }
   if (body.size !== undefined) {
-    const z = body.size as { w?: unknown; h?: unknown } | null;
-    const known = z && WORKING_SIZES.find((s) => s.w === z.w && s.h === z.h);
-    if (z !== null && !known) return `size is null (the footage's own) or one of ${WORKING_SIZES.map((s) => `${s.w}x${s.h}`).join(", ")}`;
-    out.size = known ? { w: known.w, h: known.h } : null;
+    if (body.size === null || body.size === "footage") {
+      out.size = null;
+    } else {
+      const z = body.size as { w?: unknown; h?: unknown };
+      const known = z && typeof z === "object" && WORKING_SIZES.find((s) => s.w === z.w && s.h === z.h);
+      if (!known) return `size is null/"footage" (the footage's own) or one of ${WORKING_SIZES.map((s) => `${s.w}x${s.h}`).join(", ")}`;
+      out.size = { w: known.w, h: known.h };
+    }
   }
   if (body.passes !== undefined) {
     if (typeof body.passes !== "boolean") return "passes is true or false";
@@ -242,8 +385,16 @@ export function cleanPlaybook(v: unknown): StylePlaybook | null | string {
  * with), never its brief, script or footage. `first`: New edit's "How do you like to work?" made it, so it is the one
  * New edit opens on and that screen is not shown again. A string is why it was refused.
  */
-export function createStyle(username: string, body: Record<string, unknown>, from?: EditMeta, first = false, projectId?: string): EditingStyle | string {
-  const given = clean(username, body);
+export function createStyle(
+  username: string,
+  body: Record<string, unknown>,
+  from?: EditMeta,
+  first = false,
+  projectId?: string,
+  workspaceId?: string,
+): EditingStyle | string {
+  const ws = workspaceId ?? projectId;
+  const given = clean(username, body, ws);
   if (typeof given === "string") return given;
   if (!given.name) return "Give the style a name";
   const fromAnim = from ? animationOf(from) : undefined;
@@ -251,7 +402,25 @@ export function createStyle(username: string, body: Record<string, unknown>, fro
     ? { notes: from.style?.notes ?? "", versions: from.versions, targetS: from.targetS, pace: from.style?.pace ?? "tight", punch: punchOf(from.framing.punch), grade: from.bundle.grade, brollCollectionId: from.brollCollectionId, steps: from.steps ?? null, size: from.size ?? null, ...(fromAnim ? { animation: fromAnim } : {}), ...(from.style?.skill ? { skill: from.style.skill } : {}), ...(from.style?.passes ? { passes: true } : {}) }
     : PLAIN;
   const now = Date.now();
-  const style: EditingStyle = { ...base, ...given, name: given.name, id: randomUUID(), ...(projectId ? { projectId } : {}), createdAt: now, updatedAt: now };
+  const style: EditingStyle = { ...base, ...given, name: given.name, id: randomUUID(), ...(ws ? { projectId: ws } : {}), createdAt: now, updatedAt: now };
+  if (isSafeWs(ws)) {
+    const out = changeWorkspaceStyles(ws, (f) => {
+      if (f.editing.length >= MAX_EDITING_STYLES) return `A workspace keeps at most ${MAX_EDITING_STYLES} editing styles: delete one first`;
+      f.editing.push(style);
+      if (first) {
+        f.last = style.id;
+        f.asked = true;
+      }
+      return style;
+    });
+    if (typeof out !== "string" && first) {
+      change(username, (f) => {
+        f.last = style.id;
+        f.asked = true;
+      });
+    }
+    return out;
+  }
   return change(username, (f) => {
     if (f.editing.length >= MAX_EDITING_STYLES) return `An account keeps at most ${MAX_EDITING_STYLES} editing styles: delete one first`;
     f.editing.push(style);
@@ -263,26 +432,72 @@ export function createStyle(username: string, body: Record<string, unknown>, fro
   });
 }
 
+/** Workspace id holding editing style `id`, or null when stored in legacy account file or absent. */
+function styleWorkspaceFor(username: string, id: string, ws?: string): string | null {
+  if (isSafeWs(ws) && readWorkspaceStyles(ws).editing.some((s) => s.id === id)) return ws;
+  if (read(username).editing.some((s) => s.id === id)) return null;
+  for (const projId of ownedWorkspaceIds(username)) {
+    if (projId === ws) continue;
+    if (readWorkspaceStyles(projId).editing.some((s) => s.id === id)) return projId;
+  }
+  return null;
+}
+
+/** Mutates an editing style in whichever workspace or account file owns it. False: no such style or callback skipped. */
+export function mutateStyle(username: string, id: string, fn: (s: EditingStyle) => boolean | void, workspaceId?: string): boolean {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const targetWs = styleWorkspaceFor(username, id, ws);
+  const run = (f: Saved): boolean | string => {
+    const s = f.editing.find((x) => x.id === id);
+    if (!s) return "gone";
+    if (fn(s) === false) return "skip";
+    return true;
+  };
+  const out = targetWs ? changeWorkspaceStyles(targetWs, run) : change(username, run);
+  return out === true;
+}
+
 /** Changes the fields sent. Null: no such style. A string is why it was refused. */
-export function updateStyle(username: string, id: string, body: Record<string, unknown>): EditingStyle | string | null {
-  const given = clean(username, body);
+export function updateStyle(username: string, id: string, body: Record<string, unknown>, workspaceId?: string): EditingStyle | string | null {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const given = clean(username, body, ws);
   if (typeof given === "string") return given;
-  return change(username, (f) => {
+  const targetWs = styleWorkspaceFor(username, id, ws);
+  const apply = (f: Saved): EditingStyle | null => {
     const at = f.editing.findIndex((s) => s.id === id);
     if (at < 0) return null;
     return (f.editing[at] = { ...f.editing[at]!, ...given, updatedAt: Date.now() });
-  });
+  };
+  return targetWs ? changeWorkspaceStyles(targetWs, apply) : change(username, apply);
 }
 
 /** False: no such style. */
-export const deleteStyle = (username: string, id: string): boolean =>
-  change(username, (f) => {
+export function deleteStyle(username: string, id: string, workspaceId?: string): boolean {
+  const ws = workspaceId ?? workspaceScope.getStore()?.id;
+  const targetWs = styleWorkspaceFor(username, id, ws);
+  if (targetWs) {
+    const removedWs = changeWorkspaceStyles(targetWs, (f) => {
+      const n = f.editing.length;
+      f.editing = f.editing.filter((s) => s.id !== id);
+      if (f.last === id) delete f.last;
+      return f.editing.length < n;
+    });
+    if (removedWs) {
+      change(username, (f) => {
+        if (f.last === id) delete f.last;
+        if (f.defaults) f.defaults = Object.fromEntries(Object.entries(f.defaults).filter(([, v]) => v !== id));
+      });
+      return true;
+    }
+  }
+  return change(username, (f) => {
     const n = f.editing.length;
     f.editing = f.editing.filter((s) => s.id !== id);
     if (f.last === id) delete f.last;
     if (f.defaults) f.defaults = Object.fromEntries(Object.entries(f.defaults).filter(([, v]) => v !== id));
     return f.editing.length < n;
   });
+}
 
 /** What an edit keeps of its style. */
 export const styleCopy = (s: EditingStyle): EditStyleCopy => ({ id: s.id, name: s.name, notes: s.notes, pace: s.pace, ...(s.animation ? { animation: s.animation } : {}), ...(s.skill ? { skill: s.skill } : {}), ...(s.passes ? { passes: true as const } : {}) });
@@ -308,14 +523,18 @@ const notesBlock = (style: Pick<EditStyleCopy, "name" | "notes"> | undefined): s
 
 /** × on one of the style's learned entries, for good: the edit is kept on the style's `unlearned`, so approving it again
  * teaches nothing (finished.ts keepLearned). False: no such style or entry. */
-export const removeLearned = (username: string, styleId: string, editId: string): boolean =>
-  change(username, (f) => {
-    const s = f.editing.find((x) => x.id === styleId);
-    if (!s?.learned?.some((l) => l.editId === editId)) return false;
-    s.learned = s.learned.filter((l) => l.editId !== editId);
-    s.unlearned = [...(s.unlearned ?? []), editId];
-    return true;
-  });
+export function removeLearned(username: string, styleId: string, editId: string, workspaceId?: string): boolean {
+  return mutateStyle(
+    username,
+    styleId,
+    (s) => {
+      if (!s.learned?.some((l) => l.editId === editId)) return false;
+      s.learned = s.learned.filter((l) => l.editId !== editId);
+      s.unlearned = [...(s.unlearned ?? []), editId];
+    },
+    workspaceId,
+  );
+}
 
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
 const clip = (s: string, max: number) => (s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`);
@@ -365,7 +584,7 @@ export function learnedBlock(list: StyleLearned[]): string {
  */
 export function styleLayers(edit: Pick<EditMeta, "id" | "createdBy" | "projectId"> & { workspaceId?: string; style?: EditStyleCopy }): string {
   // the style is the workspace's (store.ts ownerOf), also on an edit a teammate made
-  return layersOf(edit.style, edit.style ? findStyle(ownerOf(edit), edit.style.id) : null, edit);
+  return layersOf(edit.style, edit.style ? findStyle(ownerOf(edit), edit.style.id, edit.projectId) : null, edit);
 }
 
 /**
@@ -388,8 +607,18 @@ export function layersOf(
  */
 export async function finishedProfile(username: string, workspaceId: string): Promise<string> {
   if (onComputer.on) return ask("finishedProfile");
-  const parts = read(username)
-    .editing.map((s) => {
+  const byId = new Map<string, EditingStyle>();
+  const base = isSafeWs(workspaceId) ? mergedStylesForWorkspace(username, workspaceId).styles : read(username).editing;
+  for (const s of base) byId.set(s.id, s);
+  for (const projId of ownedWorkspaceIds(username)) {
+    if (projId === workspaceId) continue;
+    for (const s of readWorkspaceStyles(projId).editing) {
+      if (!byId.has(s.id)) byId.set(s.id, s);
+    }
+  }
+  const list = [...byId.values()];
+  const parts = list
+    .map((s) => {
       const here = (s.learned ?? []).filter((l) => l.workspaceId === workspaceId);
       const secs = here.map((l) => l.cut.seconds).filter((n) => n > 0);
       const lo = Math.min(...secs);

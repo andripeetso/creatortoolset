@@ -352,10 +352,11 @@ describe("a video dropped in the chat and sent to Caption Studio", () => {
     await until(async () => expect(noticesSince(heard).at(-1)?.captioning.includes(refused.sent.id)).toBe(false));
 
     engine.fail = "";
+    const cloudBeforeMute = engine.cloud.length;
     const mute = await captionThis(cookie, "Mute", muteClip);
     await mute.end();
     await until(async () => expect(await mute.card()).toMatchObject({ status: "failed", detail: "This file has no audio track" }));
-    expect(engine.cloud).toHaveLength(1);
+    expect(engine.cloud).toHaveLength(cloudBeforeMute);
 
     engine.words = [];
     const quiet = await captionThis(cookie, "Quiet");

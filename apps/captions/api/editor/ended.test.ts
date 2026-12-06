@@ -325,4 +325,159 @@ describe("a version's cut card ends by its own version's work", () => {
     expect(dirTurn.user).toContain("Director's pass");
     await finish(dirTurn.id);
   });
+
+  it("variant-scoped critique completion ends ONLY that variant's critique card and never fires another variant's resume", async () => {
+    const { noteWork } = await import("../assistant");
+    const { saveDraft } = await import("./store");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Critique v1 and v2");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork(
+      "rita",
+      reply,
+      { id: `edit:${id}:v1:critique:101`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running", detail: "Looking at the cut" },
+      false,
+      "The look at v1 is done.",
+    );
+    noteWork(
+      "rita",
+      reply,
+      { id: `edit:${id}:v2:critique:102`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running", detail: "Looking at the cut" },
+      false,
+      "The look at v2 is done.",
+    );
+    await finish(t.id);
+
+    await saveDraft(id, "v1", { timeline: { name: "v1", fps: 30, width: 1080, height: 1920, sources: {}, tracks: {} as any, markers: [] }, notes: [], critique: { ok: true, fails: [], round: 1 } });
+    // v2 critique is still running while v1 critique finishes
+    jobFor(id, "v2", "critique", "running");
+    runEnded(jobFor(id, "v1", "critique", "done"));
+
+    const msgs = await messagesOf(cookie);
+    const v1Card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `edit:${id}:v1:critique:101`);
+    const v2Card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `edit:${id}:v2:critique:102`);
+    expect(v1Card).toMatchObject({ status: "done", detail: "Look passed" });
+    expect(v2Card).toMatchObject({ status: "running" });
+    expect(msgs.some((m) => m.role === "user" && m.text === "The look at v1 is done.")).toBe(true);
+    expect(msgs.some((m) => m.role === "user" && m.text === "The look at v2 is done.")).toBe(false);
+
+    // Drain v1's resume turn cleanly
+    const resumed = await claim();
+    await finish(resumed.id);
+  });
+
+  it("skipped/unchecked critique ends as failed without triggering a fake 'done' resume loop", async () => {
+    const { noteWork } = await import("../assistant");
+    const { saveDraft } = await import("./store");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Skipped critique test");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork(
+      "rita",
+      reply,
+      { id: `edit:${id}:v2:critique:202`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running", detail: "Looking at the cut" },
+      false,
+      "The look at v2 is done.",
+    );
+    await finish(t.id);
+
+    await saveDraft(id, "v2", {
+      timeline: { name: "v2", fps: 30, width: 1080, height: 1920, sources: {}, tracks: {} as any, markers: [] },
+      notes: [],
+      unchecked: "Not checked before Review: No AI connected",
+    });
+    runEnded(jobFor(id, "v2", "critique", "done"));
+
+    const msgs = await messagesOf(cookie);
+    const v2Card = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `edit:${id}:v2:critique:202`);
+    expect(v2Card).toMatchObject({ status: "failed", detail: "Not checked before Review: No AI connected" });
+    expect(msgs.some((m) => m.text?.includes("Could not check"))).toBe(true);
+    expect(msgs.some((m) => m.role === "user" && m.text === "The look at v2 is done.")).toBe(false);
+  });
+
+  it("prevents two concurrently finishing variants from both claiming Director's pass", async () => {
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita", { byTool: ["brief"], directorPending: true, flags: { director: true } });
+    const t = await sent(cookie, "Two variants finish concurrently");
+    await cutWork(t.token, id, "A");
+    await cutWork(t.token, id, "B");
+    await finish(t.id);
+    const before = (await messagesOf(cookie)).length;
+
+    const jobA = jobFor(id, "A", "file", "done");
+    const jobB = jobFor(id, "B", "file", "done");
+    // Fire both synchronously before async directorPass updates edit.json
+    runEnded(jobA);
+    runEnded(jobB);
+    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
+
+    const msgs = await messagesOf(cookie);
+    const added = msgs.slice(before);
+    const cardA = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:A`);
+    const cardB = msgs.flatMap((m) => m.work ?? []).find((w) => w.id === `cut:${id}:B`);
+    expect(cardA).toMatchObject({ status: "done", detail: "Director's pass" });
+    expect(cardB).toMatchObject({ status: "done", detail: "In Review" });
+    expect(added.filter((m) => m.text?.includes("running Director's pass now"))).toHaveLength(1);
+
+    const dirTurn = await claim();
+    await finish(dirTurn.id);
+  });
+
+  it("does not fire Director's pass on pass 1 when edit.style.passes is true and B-roll/cards have not run yet", async () => {
+    const id = await editWith("rita", {
+      byTool: ["brief"],
+      directorPending: true,
+      flags: { director: true },
+      brollCollectionId: "col_a",
+      style: { id: "s1", name: "Passes", notes: "", pace: "tight", passes: true },
+    });
+    newEditChat("rita", id, "Tiny edit");
+
+    // Pass 1 finishes: broll pass is still pending -> directorPass MUST NOT fire yet
+    runEnded(jobFor(id, "v1", "file", "done"));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(readEdit(id)?.directed).toBeUndefined();
+    expect(readEdit(id)?.directorPending).toBe(true);
+
+    // Once broll pass has run (no nextPass left), filing triggers Director's pass
+    const { markPasses } = await import("./passes");
+    await markPasses(id, { v1: "broll" });
+    runEnded(jobFor(id, "v1", "file", "done"));
+    for (let i = 0; i < 20 && !readEdit(id)?.directed; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(readEdit(id)?.directed).toBe(true);
+    const dirTurn = await claim();
+    await finish(dirTurn.id);
+  });
+
+  it("checkWork handles jobId-scoped cut cards and variant-scoped unchecked critique cards", async () => {
+    const { noteWork } = await import("../assistant");
+    const { saveDraft } = await import("./store");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    const t = await sent(cookie, "Sweep jobId-scoped cards");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork("rita", reply, { id: `cut:${id}:v1:901`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running" });
+    noteWork("rita", reply, { id: `edit:${id}:v2:critique:902`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running" });
+    await finish(t.id);
+
+    await saveDraft(id, "v2", {
+      timeline: { name: "v2", fps: 30, width: 1080, height: 1920, sources: {}, tracks: {} as any, markers: [] },
+      notes: [],
+      unchecked: "Not checked before Review: rate limited",
+    });
+    jobFor(id, "v1", "file", "done");
+    jobFor(id, "v2", "critique", "done");
+
+    await sweepWork();
+    await sweepWork();
+
+    const work = (await messagesOf(cookie)).flatMap((m) => m.work ?? []);
+    expect(work.find((w) => w.id === `cut:${id}:v1:901`)).toMatchObject({ status: "done" });
+    expect(work.find((w) => w.id === `edit:${id}:v2:critique:902`)).toMatchObject({
+      status: "failed",
+      detail: "Not checked before Review: rate limited",
+    });
+  });
 });

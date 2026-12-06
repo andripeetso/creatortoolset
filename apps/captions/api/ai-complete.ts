@@ -9,11 +9,11 @@ import { DRIVERS, EFFORTS, type JobId, type ProviderInstance, type Selection } f
 import type { WorkAiReq } from "../contracts/work";
 import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKind, type MacOpts, type MacUsage } from "./lib/mac-claude";
 import { recordService } from "./lib/service-usage";
-import { capEffort, instanceIn, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields } from "./lib/providers";
+import { capEffort, hasWorkspaceProviderFor, instanceIn, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields, workspaceSpendRefusal } from "./lib/providers";
 import { completeLocal } from "./lib/local-claude";
 import { hasTeam } from "./lib/env";
-import { addSpend, budgetLeft } from "./lib/workspaces";
-import { keyFor, teamAiKey } from "./my-keys";
+import { addSpend, budgetLeft, reserveBudget, workspaceOf, type BudgetReservation } from "./lib/workspaces";
+import { keyFor, myKeys, teamAiKey, workspaceKeyOf } from "./my-keys";
 import { fewestTokens, localModelOf, tooLongFor } from "./local-model";
 import type { LocalModel } from "../contracts/service-keys";
 import { PRICE_PER_MTOK } from "../contracts/model-prices";
@@ -83,8 +83,12 @@ export type ProviderOpts = {
   model?: string;
   /** The Anthropic API key this call runs on (keyFor's: the caller's own, or the server's where it serves them). */
   apiKey?: string;
-  /** A workspace member on an API budget (hosted only): the API answer's cost goes on their month. */
+  /** A workspace member on an API budget or workspace key: the API answer's cost goes on their month and workspace. */
   bill?: string;
+  /** The actor running this AI call (forwarded to limitFallbacks for workspace/device isolation). */
+  actor?: string;
+  /** The workspace id for this AI call (forwarded to budget reservation, spend tracking, and device pool fallbacks). */
+  workspaceId?: string;
   /** The model server a "localModel" call goes to (aiFor's: the caller's own, from Settings → API keys). */
   localModel?: LocalModel;
   /** Why there is no provider for this caller: the call fails with it. */
@@ -103,13 +107,30 @@ type Who = Pick<SessionUser, "username" | "role"> | string | undefined;
 /** The name a Mac answer carries: the CLI that ran it ("Codex (Mac)"), Claude when the call names none. */
 export const macLabelOf = (opts: ProviderOpts): string => `${DRIVERS.find((d) => d.id === opts.mac?.provider?.driver)?.label ?? "Claude"} (Mac)`;
 
+/** Lightweight background labels (e.g. auto-titling chats) that should not consume interactive/render Mac CLI slots. */
+export const LIGHTWEIGHT_LABELS = ["Chat names", "nameChat"] as const;
+
+/** Whether `label` is a lightweight background AI task (such as chat auto-titling). */
+export function isLightweightLabel(label: string): boolean {
+  const lower = label.trim().toLowerCase();
+  return LIGHTWEIGHT_LABELS.some((l) => l.toLowerCase() === lower);
+}
+
 /**
  * Where one AI call goes. Accounts: the job's provider (the session's own pick first), with the label for the
  * usage tally. Its scope (lib/providers.ts routeFor): the account's own providers when it has a runnable one on its
- * own Macs, else, for an admin, the workspace's providers on the admin's own Macs. A member with neither gets its own
- * Anthropic key or no AI. Nobody named: no AI.
+ * own Macs, else workspace-level shared providers for authorized members (respecting spend caps), else, for an admin,
+ * the workspace's providers on the admin's own Macs. A member with neither gets its own Anthropic key or team budget.
+ * Lightweight calls (like chat auto-titling) prefer non-slot-blocking API/local routes, or fall back to low-effort
+ * background Mac execution so they never stall interactive/render slots. Nobody named: no AI.
  */
-export function aiFor(who: Who, job: JobId, label: string, own?: Selection, opts?: { maxEffort?: Effort }): ProviderOpts {
+export function aiFor(
+  who: Who,
+  job: JobId,
+  label: string,
+  own?: Selection,
+  opts?: { maxEffort?: Effort; workspaceId?: string | null },
+): ProviderOpts {
   // on a computer: the server answers as the job's account (work/serve.ts); the package says whether it has AI for this
   if (onComputer.on) {
     const off = (job === "analyzer" || job === "library" ? onComputer.pkg!.ai.analyzer : onComputer.pkg!.ai.editor) ?? undefined;
@@ -119,37 +140,66 @@ export function aiFor(who: Who, job: JobId, label: string, own?: Selection, opts
   const role = typeof who === "string" ? findUser(who)?.role : who?.role;
   // nobody named: never the server's providers (background work names whose work it is)
   if (!name || role === "visitor") return { only: [], off: "This AI call names no account" };
-  const r = routeFor(name, role === "admin", job, own ?? aiScope.getStore());
-  if (!r) {
-    const apiCeiling = opts?.maxEffort ?? (job === "editor" ? "high" : undefined);
-    return onLocalModel(name, job, label) || onApiKey(name, job, label, apiCeiling) || onBudget(name, job, label, apiCeiling) || { only: [], off: "No AI for your account: add one in Settings → Providers, or your Anthropic key in Settings → API keys" };
+
+  const lightweight = isLightweightLabel(label);
+  const lightEffort: Effort = opts?.maxEffort ?? "low";
+  if (lightweight) {
+    const direct =
+      onLocalModel(name, job, label) ||
+      onApiKey(name, job, label, lightEffort, opts?.workspaceId) ||
+      onBudget(name, job, label, lightEffort, opts?.workspaceId);
+    if (direct && !direct.off) return direct;
   }
-  const ceiling = opts?.maxEffort ?? (job === "editor" && r.source !== "job" ? "high" : undefined);
+
+  const r = routeFor(name, role === "admin", job, own ?? aiScope.getStore(), opts?.workspaceId);
+  if (!r) {
+    const apiCeiling = lightweight ? lightEffort : opts?.maxEffort;
+    const direct =
+      onLocalModel(name, job, label) ||
+      onApiKey(name, job, label, apiCeiling, opts?.workspaceId);
+    if (direct) return direct;
+    const spendRefusal = workspaceSpendRefusal(name, job, opts?.workspaceId);
+    if (spendRefusal && hasWorkspaceProviderFor(name, role === "admin", job, opts?.workspaceId)) {
+      return { only: [], off: spendRefusal };
+    }
+    const budget = onBudget(name, job, label, apiCeiling, opts?.workspaceId);
+    if (budget) return budget;
+    return { only: [], off: "No AI for your account: add one in Settings → Providers, or your Anthropic key in Settings → API keys" };
+  }
+  const ceiling = lightweight ? lightEffort : opts?.maxEffort;
   const { selection, instance } = r;
   const effort = ceiling ? capEffort(selection.effort, ceiling) : selection.effort;
   return {
     only: ["mac"],
+    actor: name,
+    ...(opts?.workspaceId ? { workspaceId: opts.workspaceId } : {}),
     ...(ceiling ? { maxEffort: ceiling } : {}),
-    mac: { label, provider: { instance: instance.id, driver: instance.driver, home: instance.home, model: selection.model, effort, device: r.device, scope: r.scope, ...runFields(instance) } },
+    mac: {
+      label,
+      ...(lightweight ? { background: true } : {}),
+      provider: { instance: instance.id, driver: instance.driver, home: instance.home, model: selection.model, effort, device: r.device, scope: r.scope, ...runFields(instance) },
+    },
   };
 }
 
 /**
- * An account with no provider (or bulk work that asks for the key first: the Media Library's descriptions): its own
- * Anthropic key from Settings → API keys (keyFor), at anthropicParams' model
- * and effort. Never the Workshop: a Workshop turn is Claude Code reading the session's folder, which a plain API call
- * can't (it needs their own AI).
+ * An account with no provider (or bulk/lightweight work that asks for the key first): its own
+ * Anthropic key from Settings → API keys (keyFor), at anthropicParams' model and effort.
+ * When served by a workspace-scoped key (rather than the user's own personal key), marks `bill` and `workspaceId`
+ * so monthly caps and per-workspace spend are enforced and recorded.
  */
-export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Effort): ProviderOpts | null {
-  const k = keyFor(name, "ANTHROPIC_API_KEY");
+export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Effort, workspaceId?: string | null): ProviderOpts | null {
+  const wsArg = workspaceId ?? undefined;
+  const k = keyFor(name, "ANTHROPIC_API_KEY", wsArg);
   if (!k.key) return null;
-  if (job === "workshop") return { only: [], off: "Content Workshop runs on your own AI (it reads the whole project folder): connect yours in Settings → Providers" };
+  const usingWorkspaceKey = !myKeys(name).ANTHROPIC_API_KEY;
+  const wsHit = usingWorkspaceKey ? workspaceKeyOf(name, "ANTHROPIC_API_KEY", wsArg) : null;
   // the Media Library's Descriptions model, when the person chose a Claude one there (UNIFIED-PRD §4.8); other picks stay on the default
   const own = job === "library" ? ownSettings(name) : null;
   const pick = own?.jobs.library;
   const claude = pick && own?.instances.find((i) => i.id === pick.instance)?.driver === "claude";
   const baseEffort = pick && claude ? pick.effort : undefined;
-  const envEffort = (process.env.ANTHROPIC_EFFORT || "low") as Effort;
+  const envEffort = (process.env.ANTHROPIC_EFFORT || "high") as Effort;
   const effort = baseEffort
     ? (maxEffort ? capEffort(baseEffort, maxEffort) : baseEffort)
     : (maxEffort && capEffort(envEffort, maxEffort) !== envEffort ? capEffort(envEffort, maxEffort) : undefined);
@@ -157,6 +207,7 @@ export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Ef
     only: ["anthropic"],
     retries: 1,
     apiKey: k.key,
+    ...(wsHit ? { bill: name, workspaceId: wsHit.workspaceId } : {}),
     mac: { label },
     ...(pick && claude ? { model: pick.model } : {}),
     ...(effort ? { effort } : {}),
@@ -166,7 +217,8 @@ export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Ef
 /**
  * An account with no provider that typed a local model (localModelOf: an install's own admin, never a hosted server):
  * its text jobs go to that address, before its Anthropic key. The route carries no key and no retry, and names one
- * provider, so a local model that is down fails the call and nothing else answers it. Never the Workshop, as above.
+ * provider, so a local model that is down fails the call and nothing else answers it. Never the Workshop: a Workshop
+ * turn reads the session's folder, which a plain request can't (it needs their own AI).
  */
 function onLocalModel(name: string, job: JobId, label: string): ProviderOpts | null {
   const localModel = localModelOf(name);
@@ -176,19 +228,30 @@ function onLocalModel(name: string, job: JobId, label: string): ProviderOpts | n
 }
 
 /**
- * A member on a monthly API budget (a Server or Cloud, Settings → Team), with no provider or key of their own: the server's
- * Anthropic key, billed to them, when the admin's Team use switch is on (teamAiKey). Never the Workshop: a Workshop turn
- * reads the session's folder, which a plain API call can't (it needs their own AI).
+ * A member on a monthly API budget (a Server or Cloud, Settings → Team), with no provider or key of their own: the
+ * workspace's or server's Anthropic key, billed to them and tracked per workspace (teamAiKey). Never the Workshop: a
+ * Workshop turn reads the session's folder, which a plain API call can't (it needs their own AI).
  */
-function onBudget(name: string, job: JobId, label: string, maxEffort?: Effort): ProviderOpts | null {
+function onBudget(name: string, job: JobId, label: string, maxEffort?: Effort, workspaceId?: string | null): ProviderOpts | null {
   if (!hasTeam()) return null;
-  if (budgetLeft(name) === null) return null;
+  const wsArg = workspaceId ?? undefined;
+  const wsHit = workspaceKeyOf(name, "ANTHROPIC_API_KEY", wsArg);
+  if (budgetLeft(name, wsArg) === null && !wsHit) return null;
   if (job === "workshop") return { only: [], off: "Content Workshop runs on your own AI (it reads the whole project folder): connect yours in Settings → Providers" };
-  const route = teamAiKey(name, job);
+  const route = teamAiKey(name, job, wsArg);
   if (route.missing) return { only: [], off: route.missing };
-  const envEffort = (process.env.ANTHROPIC_EFFORT || "low") as Effort;
+  const envEffort = (process.env.ANTHROPIC_EFFORT || "high") as Effort;
   const effort = maxEffort && capEffort(envEffort, maxEffort) !== envEffort ? capEffort(envEffort, maxEffort) : undefined;
-  return { only: ["anthropic"], retries: 1, apiKey: route.key, bill: name, mac: { label }, ...(effort ? { effort } : {}) };
+  const resolvedWsId = wsHit?.workspaceId ?? wsArg ?? workspaceOf(name)?.id;
+  return {
+    only: ["anthropic"],
+    retries: 1,
+    apiKey: route.key,
+    bill: name,
+    ...(resolvedWsId ? { workspaceId: resolvedWsId } : {}),
+    mac: { label },
+    ...(effort ? { effort } : {}),
+  };
 }
 
 /** Order the configured providers: exactly `only`, in its order. */
@@ -245,37 +308,73 @@ export function apiUsage(u: AnthropicUsage, model: string): MacUsage {
 }
 
 /** An API answer's usage: the same hourly tally as the Mac's, under "<label> (API)" so the two stay apart. */
-function reportApi(label: string | undefined, usage: MacUsage, onUsage?: (u: MacUsage) => void, bill?: string, apiKey?: string) {
+function reportApi(
+  label: string | undefined,
+  usage: MacUsage,
+  onUsage?: (u: MacUsage) => void,
+  bill?: string,
+  apiKey?: string,
+  workspaceId?: string,
+  reservation?: BudgetReservation,
+) {
   void recordUsage(`${label ?? "other"} (API)`, usage);
   // and on the key's own usage (Settings → API keys): a team budget's call is the team's
   if (apiKey) void recordService({ service: "ANTHROPIC_API_KEY", key: apiKey, actor: bill, label: label ?? "other", units: usage.tokens, unit: "tokens", costUsd: usage.costUsd, ...(bill ? { whose: "team" as const } : {}) });
-  if (bill) addSpend(bill, usage.costUsd);
+  if (reservation) reservation.commit(usage.costUsd);
+  else if (bill) workspaceId ? addSpend(bill, usage.costUsd, workspaceId) : addSpend(bill, usage.costUsd);
   onUsage?.(usage);
+}
+
+/** Estimates an Anthropic call's USD cost conservatively and atomically reserves it against member + team caps when billed. */
+function reserveAnthropicBudget(opts: ProviderOpts, system: string, user: string, model: string): BudgetReservation | undefined {
+  if (!opts.bill) return undefined;
+  const wsId = opts.workspaceId ?? workspaceOf(opts.bill)?.id;
+  if (!wsId) return undefined;
+  const p = PRICE_PER_MTOK[model];
+  const inputTokens = Math.ceil((system.length + user.length) / 4);
+  const est = p ? (inputTokens * p.input + 2048 * p.output) / 1e6 : 0.01;
+  let reserved = Math.max(0.01, est);
+  let res = reserveBudget(wsId, opts.bill, reserved);
+  for (let i = 0; i < 2 && !res.ok && res.leftUsd > 0 && res.leftUsd < reserved; i++) {
+    reserved = res.leftUsd;
+    res = reserveBudget(wsId, opts.bill, reserved);
+  }
+  if (!res.ok) {
+    const msg =
+      res.reason === "team budget"
+        ? "Team budget used up this month: ask the workspace owner"
+        : "Budget used up this month: ask the workspace owner";
+    throw new AiProviderError(msg, OUT_OF_TOKENS_CODE, false);
+  }
+  return res.reservation;
 }
 
 /**
  * Model and effort for every Anthropic request. Claude Opus 5.5 always
  * thinks (it can't be turned off, and thinking counts toward max_tokens);
- * effort sets how much: the request's own, else ANTHROPIC_EFFORT, else low.
+ * effort sets how much: the request's own, else ANTHROPIC_EFFORT, else high.
  */
 export function anthropicParams(effort?: Effort, model?: string) {
   return {
     model: model || process.env.ANTHROPIC_MODEL || "claude-opus-5-5",
-    output_config: { effort: effort ?? (process.env.ANTHROPIC_EFFORT || "low") },
+    output_config: { effort: effort ?? (process.env.ANTHROPIC_EFFORT || "high") },
   };
+}
+
+/** Output token headroom above extended thinking for Anthropic Messages calls. */
+function anthropicMaxTokens(effort: string, streaming: boolean): number {
+  if (effort === "max" || effort === "xhigh") return 64000;
+  return streaming ? 48000 : 32000;
 }
 
 const SINGLE_SHOT_BUDGET_MS = 18 * 60_000;
 const PRIMARY_TIMEOUT_MS = 9 * 60_000;
 const STEPDOWN_TIMEOUT_MS = 6 * 60_000;
 const MIN_RETRY_MS = 3 * 60_000;
-const LARGE_PROMPT_CHARS = 30_000;
 
-function effectiveApiEffort(opts: ProviderOpts, user: string): Effort | undefined {
-  const singleShot = !opts.fixed && !opts.mac?.session && !opts.mac?.mcp;
+function effectiveApiEffort(opts: ProviderOpts): Effort | undefined {
   let effort = opts.effort;
-  if (opts.maxEffort) effort = capEffort(effort ?? ((process.env.ANTHROPIC_EFFORT || "low") as Effort), opts.maxEffort);
-  if (singleShot && user.length > LARGE_PROMPT_CHARS) effort = capEffort(effort ?? ((process.env.ANTHROPIC_EFFORT || "low") as Effort), "medium");
+  if (opts.maxEffort) effort = capEffort(effort ?? ((process.env.ANTHROPIC_EFFORT || "high") as Effort), opts.maxEffort);
   return effort;
 }
 
@@ -297,8 +396,8 @@ function providers(opts?: ProviderOpts): Provider[] {
 
 /**
  * A provider on the Mac. Usage limits move the call to the next runnable provider of the same owner.
- * Pure single-shot calls also step down effort on large prompts (>30k chars) and recover from silent timeouts
- * within an 18-minute combined budget (9m primary -> 6m medium step-down -> 1 fallback at <= medium).
+ * Pure single-shot calls recover from silent timeouts within an 18-minute combined budget
+ * (9m primary -> 6m medium step-down -> 1 fallback at <= medium).
  */
 async function streamMac(system: string, user: string, cancel: AbortSignal | undefined, onDelta: (t: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, opts: ProviderOpts): Promise<string> {
   const mac = opts.mac ?? {};
@@ -308,15 +407,13 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
   const singleShot = !opts.fixed && !mac.session && !mac.mcp;
   let primaryEffort: Effort = p.effort;
   if (opts.maxEffort) primaryEffort = capEffort(primaryEffort, opts.maxEffort);
-  if (singleShot && user.length > LARGE_PROMPT_CHARS) primaryEffort = capEffort(primaryEffort, "medium");
 
   const scope = p.scope ?? "workspace";
   const inst = instanceIn(scope, p.instance);
-  const fallbacks = inst ? limitFallbacks(scope, inst, p.model) : [];
+  const fallbacks = inst ? limitFallbacks(scope, inst, p.model, opts.actor, opts.workspaceId) : [];
   const fallbackEffortFor = (nextInst: ProviderInstance): Effort => {
     let e: Effort = nextInst.effort ?? primaryEffort;
     if (opts.maxEffort) e = capEffort(e, opts.maxEffort);
-    if (singleShot && user.length > LARGE_PROMPT_CHARS) e = capEffort(e, "medium");
     return capEffort(e, primaryEffort);
   };
 
@@ -523,31 +620,38 @@ async function completeAnthropic(
     /\/$/,
     ""
   );
-  const params = anthropicParams(effectiveApiEffort(opts, user), opts.model);
-  let resp: Response;
+  const params = anthropicParams(effectiveApiEffort(opts), opts.model);
+  const reservation = reserveAnthropicBudget(opts, system, user, params.model);
   try {
-    resp = await fetch(`${base}/v1/messages`, {
-      method: "POST",
-      headers: {
-        "x-api-key": opts.apiKey ?? "",
-        "anthropic-version": "2023-06-01",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        ...params,
-        max_tokens: 16000,
-        system,
-        messages: [{ role: "user", content: user }],
-      }),
-      signal: requestSignal(cancelSignal),
-    });
-  } catch (e: unknown) {
-    wrapFetchError(e, cancelSignal);
+    let resp: Response;
+    try {
+      resp = await fetch(`${base}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "x-api-key": opts.apiKey ?? "",
+          "anthropic-version": "2023-06-01",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...params,
+          max_tokens: anthropicMaxTokens(params.output_config.effort, false),
+          system,
+          messages: [{ role: "user", content: user }],
+        }),
+        signal: requestSignal(cancelSignal),
+      });
+    } catch (e: unknown) {
+      wrapFetchError(e, cancelSignal);
+    }
+    const body = await readBody(resp);
+    if (!resp.ok) throw classifyHttpError(resp.status, body, "Anthropic", opts.apiKey);
+    creditBack("ANTHROPIC_API_KEY", opts.apiKey ?? "");
+    return contentFromAnthropic(body, (u) =>
+      reportApi(opts.mac?.label, apiUsage(u, params.model), opts.onUsage, opts.bill, opts.apiKey, opts.workspaceId, reservation),
+    );
+  } finally {
+    reservation?.release();
   }
-  const body = await readBody(resp);
-  if (!resp.ok) throw classifyHttpError(resp.status, body, "Anthropic", opts.apiKey);
-  creditBack("ANTHROPIC_API_KEY", opts.apiKey ?? "");
-  return contentFromAnthropic(body, (u) => reportApi(opts.mac?.label, apiUsage(u, params.model), opts.onUsage, opts.bill, opts.apiKey));
 }
 
 export function contentFromAnthropic(body: string, onUsage?: (u: AnthropicUsage) => void): string {
@@ -916,50 +1020,57 @@ function streamSignal(cancelSignal: AbortSignal | undefined, ctrl: AbortControll
  */
 async function streamAnthropic(system: string, user: string, cancelSignal: AbortSignal | undefined, onDelta: (t: string) => Promise<void> | void, onUsage?: (u: MacUsage) => void, opts: ProviderOpts = {}): Promise<string> {
   const base = (process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/$/, "");
-  const params = anthropicParams(effectiveApiEffort(opts, user), opts.model);
+  const params = anthropicParams(effectiveApiEffort(opts), opts.model);
   const content = opts.images?.length
     ? [...opts.images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.type, data: im.data } })), { type: "text", text: user }]
     : user;
-  const ctrl = new AbortController();
-  let resp: Response;
+  const reservation = reserveAnthropicBudget(opts, system, user, params.model);
   try {
-    resp = await fetch(`${base}/v1/messages`, {
-      method: "POST",
-      headers: { "x-api-key": opts.apiKey ?? "", "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
-      body: JSON.stringify({ ...params, max_tokens: 32000, system, messages: [{ role: "user", content }], stream: true }),
-      signal: streamSignal(cancelSignal, ctrl),
-    });
-  } catch (e: unknown) {
-    wrapFetchError(e, cancelSignal);
-  }
-  if (!resp.ok) throw classifyHttpError(resp.status, await readBody(resp), "Anthropic", opts.apiKey);
-  creditBack("ANTHROPIC_API_KEY", opts.apiKey ?? "");
-  let text = "";
-  const usage: AnthropicUsage = {};
-  try {
-    await readSse(resp, ctrl, async (payload) => {
-      let data: { type?: string; message?: { usage?: AnthropicUsage }; usage?: AnthropicUsage; delta?: { type?: string; text?: string }; error?: { message?: string } };
-      try {
-        data = JSON.parse(payload) as typeof data;
-      } catch {
-        return;
+    const ctrl = new AbortController();
+    let resp: Response;
+    try {
+      resp = await fetch(`${base}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": opts.apiKey ?? "", "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
+        body: JSON.stringify({ ...params, max_tokens: anthropicMaxTokens(params.output_config.effort, true), system, messages: [{ role: "user", content }], stream: true }),
+        signal: streamSignal(cancelSignal, ctrl),
+      });
+    } catch (e: unknown) {
+      wrapFetchError(e, cancelSignal);
+    }
+    if (!resp.ok) throw classifyHttpError(resp.status, await readBody(resp), "Anthropic", opts.apiKey);
+    creditBack("ANTHROPIC_API_KEY", opts.apiKey ?? "");
+    let text = "";
+    const usage: AnthropicUsage = {};
+    try {
+      await readSse(resp, ctrl, async (payload) => {
+        let data: { type?: string; message?: { usage?: AnthropicUsage }; usage?: AnthropicUsage; delta?: { type?: string; text?: string }; error?: { message?: string } };
+        try {
+          data = JSON.parse(payload) as typeof data;
+        } catch {
+          return;
+        }
+        if (data.type === "message_start") Object.assign(usage, data.message?.usage);
+        if (data.type === "message_delta") Object.assign(usage, data.usage);
+        if (data.type === "error" || data.error) throw classifyHttpError(400, data.error?.message || "unknown error", "Anthropic");
+        if (data.type === "message_stop") return false;
+        if (data.type === "content_block_delta" && data.delta?.type === "text_delta" && data.delta.text) {
+          text += data.delta.text;
+          await onDelta(text);
+        }
+      });
+    } catch (e: unknown) {
+      wrapFetchError(e, cancelSignal);
+    } finally {
+      if (Object.keys(usage).length) {
+        reportApi(opts.mac?.label, apiUsage(usage, params.model), onUsage, opts.bill, opts.apiKey, opts.workspaceId, reservation);
       }
-      if (data.type === "message_start") Object.assign(usage, data.message?.usage);
-      if (data.type === "message_delta") Object.assign(usage, data.usage);
-      if (data.type === "error" || data.error) throw classifyHttpError(400, data.error?.message || "unknown error", "Anthropic");
-      if (data.type === "message_stop") return false;
-      if (data.type === "content_block_delta" && data.delta?.type === "text_delta" && data.delta.text) {
-        text += data.delta.text;
-        await onDelta(text);
-      }
-    });
-  } catch (e: unknown) {
-    wrapFetchError(e, cancelSignal);
+    }
+    if (!text.trim()) throw new AiProviderError("The model returned an empty answer", "FAILED", true);
+    return text;
   } finally {
-    if (Object.keys(usage).length) reportApi(opts.mac?.label, apiUsage(usage, params.model), onUsage, opts.bill, opts.apiKey);
+    reservation?.release();
   }
-  if (!text.trim()) throw new AiProviderError("The model returned an empty answer", "FAILED", true);
-  return text;
 }
 
 /** A Mac answer that does not parse is Claude's failure, not a miss: the API key must not run the same request again. */

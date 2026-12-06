@@ -497,15 +497,16 @@ describe.skipIf(rootReplaced)("1. Cards placement, mixed FPS, whole: true split 
     expect(laid.timeline.tracks.V2.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 135 }]);
   });
 
-  it("whole: true card spans split V1 items and clamps duration cleanly within [1.2s, 30s]", () => {
+  it("whole: true card spans split V1 items and clamps duration cleanly within [1.2s, 300s]", () => {
     const tl = makeTimeline({
       fps: 30,
       v1: [
-        { rec: 0, in: 0, len: 24 },       // L1: 0.8s (< 1.2s floor -> rejected)
-        { rec: 24, in: 24, len: 150 },    // L2 part 1: 5.0s
-        { rec: 174, in: 174, len: 180 },  // L2 part 2: 6.0s -> 11.0s (330f)
-        { rec: 354, in: 354, len: 500 },  // L3 part 1: 16.67s
-        { rec: 854, in: 854, len: 600 },  // L3 part 2: 20.0s -> 36.67s, clamped to 30.0s (900f)
+        { rec: 0, in: 0, len: 24 },        // L1: 0.8s (< 1.2s floor -> rejected)
+        { rec: 24, in: 24, len: 150 },     // L2 part 1: 5.0s
+        { rec: 174, in: 174, len: 180 },   // L2 part 2: 6.0s -> 11.0s (330f)
+        { rec: 354, in: 354, len: 500 },   // L3 part 1: 16.67s
+        { rec: 854, in: 854, len: 600 },   // L3 part 2: 20.0s -> 36.67s (1100f, under 300s cap)
+        { rec: 1454, in: 1454, len: 9600 }, // L4: 320.0s -> clamped to 300.0s (9000f)
       ],
       withV2: false,
     });
@@ -513,21 +514,25 @@ describe.skipIf(rootReplaced)("1. Cards placement, mixed FPS, whole: true split 
       { rec: 0, name: "L1", color: "BLUE", note: "" },
       { rec: 24, name: "L2", color: "BLUE", note: "" },
       { rec: 354, name: "L3", color: "BLUE", note: "" },
+      { rec: 1454, name: "L4", color: "BLUE", note: "" },
     ];
 
     expect(cardWindow(tl, "L1", true)).toBeNull();
     expect(cardWindow(tl, "L2", true)).toEqual({ rec: 24, len: 330 });
-    expect(cardWindow(tl, "L3", true)).toEqual({ rec: 354, len: 900 });
+    expect(cardWindow(tl, "L3", true)).toEqual({ rec: 354, len: 1100 });
+    expect(cardWindow(tl, "L4", true)).toEqual({ rec: 1454, len: 9000 });
 
     const laid = placeCards(tl, [
       { key: "card-c1", text: "Short", line: "L1", whole: true, source: { versionId: "card-c1", name: "C1", fps: 30, tc: 0, dur: 24, w: 360, h: 640, file: "cards/v1/c1.mp4" } },
       { key: "card-c2", text: "Spanned", line: "L2", whole: true, source: { versionId: "card-c2", name: "C2", fps: 30, tc: 0, dur: 330, w: 360, h: 640, file: "cards/v1/c2.mp4" } },
-      { key: "card-c3", text: "Clamped", line: "L3", whole: true, source: { versionId: "card-c3", name: "C3", fps: 30, tc: 0, dur: 900, w: 360, h: 640, file: "cards/v1/c3.mp4" } },
+      { key: "card-c3", text: "Long", line: "L3", whole: true, source: { versionId: "card-c3", name: "C3", fps: 30, tc: 0, dur: 1100, w: 360, h: 640, file: "cards/v1/c3.mp4" } },
+      { key: "card-c4", text: "Clamped", line: "L4", whole: true, source: { versionId: "card-c4", name: "C4", fps: 30, tc: 0, dur: 9000, w: 360, h: 640, file: "cards/v1/c4.mp4" } },
     ]);
     expect(laid.notes).toEqual(["no room for “Short” in this cut"]);
     expect(laid.timeline.tracks.V2.items).toEqual([
       { src: "card-c2", in: 0, len: 330, rec: 24 },
-      { src: "card-c3", in: 0, len: 900, rec: 354 },
+      { src: "card-c3", in: 0, len: 1100, rec: 354 },
+      { src: "card-c4", in: 0, len: 9000, rec: 1454 },
     ]);
   });
 

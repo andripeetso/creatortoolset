@@ -21,7 +21,7 @@ import { tfidf } from "../lib/workshop/posted";
 import { typedIn } from "./own-words";
 import { nextPass } from "./passes";
 import { allEdits, ownerOf, readDraft, readEdit, readStep, saveStep, type EditMeta } from "./store";
-import { change, findStyle } from "./styles";
+import { findStyle, mutateStyle } from "./styles";
 import { ask, onComputer } from "../work/on-computer";
 
 /**
@@ -115,7 +115,7 @@ export function keepFinished(e: EditMeta, variant: string): void {
   const style = e.style?.id;
   // the style is the workspace's (store.ts ownerOf), also on an edit a teammate made
   const owner = ownerOf(e);
-  if (!style || !findStyle(owner, style) || readStep(e.id, "finished")?.removed) return;
+  if (!style || !findStyle(owner, style, e.projectId) || readStep(e.id, "finished")?.removed) return;
   const rec = finishedRecord(e, variant);
   if (rec) write(owner, style, [rec, ...finishedOf(owner, style).filter((r) => r.editId !== e.id)].slice(0, FINISHED_MAX));
 }
@@ -173,12 +173,15 @@ export function keepLearned(e: EditMeta, variant: string): void {
     notes: (e.feedback ?? []).filter((f) => f.by === ownerOf(e)).map((f) => f.text),
     cut: cutOf(readDraft(e.id, variant)?.timeline),
   };
-  change(ownerOf(e), (f) => {
-    const s = f.editing.find((x) => x.id === id);
-    if (!s) return "gone";
-    if (s.unlearned?.includes(e.id)) return;
-    s.learned = [entry, ...(s.learned ?? []).filter((l) => l.editId !== e.id)].slice(0, LEARNED_MAX);
-  });
+  mutateStyle(
+    ownerOf(e),
+    id,
+    (s) => {
+      if (s.unlearned?.includes(e.id)) return false;
+      s.learned = [entry, ...(s.learned ?? []).filter((l) => l.editId !== e.id)].slice(0, LEARNED_MAX);
+    },
+    e.projectId,
+  );
 }
 
 // ponytail: every edit on the server is read to find the one a Review video belongs to (one small file each, once per approval); an index by video when that is slow

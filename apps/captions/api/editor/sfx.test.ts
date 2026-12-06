@@ -6,7 +6,7 @@ import type { EditPlan } from "../../contracts/edit-plan";
 import type { TimelineSource } from "../../contracts/editor";
 import { exportGaps } from "./carry";
 import { toOtio } from "./otio";
-import { placeSfx, SFX_DB, SFX_GAP_S, sfxMoments, typeOf, type SfxSound } from "./sfx";
+import { placeSfx, SFX_DB, SFX_GAP_S, SFX_MAX_CUE_S, sfxGainDb, sfxMoments, typeOf, type SfxSound } from "./sfx";
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
@@ -76,6 +76,54 @@ describe("where sounds go", () => {
     const [end] = placeSfx([{ at: 3.5, prio: 1, types: ["hit"] }], [sound("h", "hit", 5)], FPS, 4 * FPS);
     expect(end!.len).toBe(Math.round(0.5 * FPS));
   });
+
+  it("supports per-cue maxS up to 30 s for risers, swells, ambiences, and drones without truncating at 2 s", () => {
+    const [riser] = placeSfx([{ at: 0, prio: 3, types: ["riser"] }], [sound("r1", "riser", 6)], FPS, 40 * FPS);
+    expect(riser!.len).toBe(6 * FPS);
+    const [drone] = placeSfx([{ at: 0, prio: 2, types: ["transition"], maxS: 25 }], [sound("d1", "transition", 28)], FPS, 40 * FPS);
+    expect(drone!.len).toBe(25 * FPS);
+    const [capped] = placeSfx([{ at: 0, prio: 2, types: ["riser"], maxS: 60 }], [sound("r2", "riser", 45)], FPS, 60 * FPS);
+    expect(capped!.len).toBe(SFX_MAX_CUE_S * FPS);
+  });
+
+  it("layers overlapping cues cleanly across A3..A9 (e.g. 6 s riser + 0.3 s impact hit + simultaneous swell)", () => {
+    const sounds = [sound("r1", "riser", 6), sound("h1", "hit", 0.3), sound("w1", "whoosh", 1.2)];
+    const placed = placeSfx(
+      [
+        { at: 0, prio: 3, types: ["riser"], maxS: 6 },
+        { at: 5.8, prio: 4, types: ["hit"], maxS: 0.3 },
+        { at: 5.8, prio: 2, types: ["whoosh"], layer: true },
+      ],
+      sounds,
+      FPS,
+      15 * FPS,
+    );
+    expect(placed.map((p) => [p.sound.versionId, p.track, p.rec, p.len])).toEqual([
+      ["r1", "A3", 0, 6 * FPS],
+      ["h1", "A4", Math.round(5.8 * FPS), Math.round(0.3 * FPS)],
+      ["w1", "A5", Math.round(5.8 * FPS), Math.round(1.2 * FPS)],
+    ]);
+  });
+
+  it("scales SFX gain per policy sfxStyle (none, subtle, cinematic, punchy_shortform) and honors per-cue gainDb", () => {
+    const sounds = [sound("h1", "hit", 0.5), sound("p1", "pop", 0.5)];
+    const moments = [
+      { at: 1, prio: 4, types: ["hit"] as const },
+      { at: 4, prio: 3, types: ["pop"] as const },
+    ];
+    expect(placeSfx(moments, sounds, FPS, 10 * FPS, { style: "none" })).toEqual([]);
+    expect(sfxGainDb({ style: "none", type: "hit" })).toBeNull();
+
+    const subtle = placeSfx(moments, sounds, FPS, 10 * FPS, { style: "subtle" });
+    const cinematic = placeSfx(moments, sounds, FPS, 10 * FPS, { style: "cinematic" });
+    const punchy = placeSfx(moments, sounds, FPS, 10 * FPS, { style: "punchy_shortform" });
+    expect(subtle.every((p) => p.gainDb < SFX_DB)).toBe(true);
+    expect(cinematic[0]!.gainDb).toBeGreaterThan(cinematic[1]!.gainDb); // hit louder than pop in cinematic
+    expect(punchy.every((p) => p.gainDb > SFX_DB)).toBe(true);
+
+    const [custom] = placeSfx([{ at: 1, prio: 4, types: ["hit"], gainDb: -4 }], sounds, FPS, 10 * FPS, { style: "subtle" });
+    expect(custom!.gainDb).toBe(-4);
+  });
 });
 
 describe("the moments a plan marks", () => {
@@ -131,14 +179,16 @@ describe("the timeline's sound effects", () => {
     expect(Object.keys(tl.sources)).toEqual(["game"]);
   });
 
-  it("carries A3 into the OTIO export (Resolve), which the notice does not list as a gap", () => {
+  it("carries A3 into OTIO (Resolve) and FCPXML (Final Cut), which the notice does not list as a gap", async () => {
+    const { toFcpxml } = await import("./fcpxml");
     const tl = planTimeline(plan, { game }, "Run v1", { sounds, broll: new Set() });
     const files = { game: "/tiny/game.mp4", s_pop: "/tiny/sfx-pop.wav", s_hit: "/tiny/sfx-hit.wav", s_whoosh: "/tiny/sfx-whoosh.wav" };
     expect(JSON.stringify(toOtio(tl, files))).toContain("sfx-whoosh.wav");
+    expect(toFcpxml(tl, files)).toContain("sfx-whoosh.wav");
     const gaps = exportGaps(tl);
     expect(gaps.resolve ?? []).not.toContain("sound effects");
-    // the FCPXML writer has no A3 yet: Final Cut and Premiere are told
-    expect(gaps["final-cut"]).toContain("sound effects");
+    expect(gaps["final-cut"] ?? []).not.toContain("sound effects");
+    expect(gaps.premiere ?? []).not.toContain("sound effects");
   });
 });
 

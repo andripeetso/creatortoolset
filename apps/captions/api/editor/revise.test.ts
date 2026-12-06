@@ -55,8 +55,14 @@ vi.mock("../ai-complete", () => ({
   completeWithFallback: async (_s: string, user: string, _x: unknown, parse: (t: string) => unknown) => (w.asked.push(user), parse(w.answer)),
 }));
 vi.mock("../ai-vision", () => ({ completeVisionWithFallback: async () => { throw new Error("no pictures in this test"); } }));
-vi.mock("../library/jobs", () => ({ enqueueJob: (...a: unknown[]) => void w.queued.push(a.slice(2, 4)) }));
-vi.mock("../library/db", () => ({ libraryDb: () => ({}) }));
+vi.mock("../library/jobs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../library/jobs")>()),
+  enqueueJob: (...a: unknown[]) => void w.queued.push(a.slice(2, 4)),
+}));
+vi.mock("../library/db", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../library/db")>()),
+  libraryDb: () => ({}),
+}));
 vi.mock("../library/describe", () => ({ whoFor: (u: string) => ({ username: u, role: "user" }) }));
 vi.mock("../library/transcribe", () => ({
   NeedsKey: class extends Error {},
@@ -328,4 +334,154 @@ describe("revise from Review comments", () => {
     if (typeof res === "string") throw new Error(res);
     expect(res.open.map((c) => c.id)).toEqual(["c-draw", "c-ref", "c-parent"]);
   });
+
+  it("windowWordsForComments & reviseText include exact surrounding words at 18:00 of a 20-minute (4000-word) video without truncation", async () => {
+    const { windowWordsForComments } = await import("./revise");
+    const fps = 30;
+    // 4,000 words across 1,200 s (20 minutes): 0.3s per word
+    const longWords = Array.from({ length: 4000 }, (_, i) => ({
+      t: i === 3600 ? "NEEDLE_AT_18_MIN" : `w${i}`,
+      rs: Math.round(i * 0.3 * fps),
+      re: Math.round((i + 1) * 0.3 * fps),
+    }));
+    const longView = {
+      ...draftView(cut()),
+      fps,
+      duration: 1200 * fps,
+      words: longWords,
+    };
+    const comments = [{ ...base, id: "c-late", t: 1080, text: "cut NEEDLE_AT_18_MIN" }];
+    const win = windowWordsForComments(longView, comments);
+    expect(win.windowed).toBe(true);
+    expect(win.words.some((w) => w.t === "NEEDLE_AT_18_MIN")).toBe(true);
+    // Words from minute 0 are outside the ±30s window
+    expect(win.words.some((w) => w.t === "w0")).toBe(false);
+
+    const txt = reviseText(longView, comments);
+    expect(txt).toContain("NEEDLE_AT_18_MIN@32400");
+    expect(txt).not.toContain("w0@0");
+  });
+
+  it("planRevision merges non-conflicting multi-property edits on the same clip (zoom + tail) while rejecting true conflicts", async () => {
+    const { editsConflict } = await import("./revise");
+    expect(editsConflict({ key: "V1:30", label: "s", zoom: 1.25 }, { key: "V1:30", label: "s", tail: -5 })).toBe(false);
+    expect(editsConflict({ key: "V1:30", label: "s", zoom: 1.25 }, { key: "V1:30", label: "s", zoom: 1.4 })).toBe(true);
+    expect(editsConflict({ key: "V1:30", label: "s", remove: true }, { key: "V1:30", label: "s", tail: -5 })).toBe(true);
+
+    const tl = cut();
+    const view = draftView(tl);
+    const comments = [
+      { ...base, id: "c1", t: 1.5, text: "punch in on this shot" },
+      { ...base, id: "c2", t: 1.5, text: "trim 5 frames off the end" },
+      { ...base, id: "c3", t: 1.5, text: "actually zoom in to 1.6x instead" },
+    ];
+    const answers = [
+      { comment: "c1", reply: "Punched in 1.25x.", edits: [{ key: "V1:30", label: "Second shot", zoom: 1.25 }] },
+      { comment: "c2", reply: "Trimmed 5 frames off the tail.", edits: [{ key: "V1:30", label: "Second shot", tail: -5 }] },
+      { comment: "c3", reply: "Zoomed to 1.6x.", edits: [{ key: "V1:30", label: "Second shot", zoom: 1.6 }] },
+    ];
+    const plan = planRevision(tl, view, comments, answers);
+    // c1 (zoom) and c2 (tail) BOTH apply cleanly and resolve; c3 conflicts on zoom and stays open
+    expect(plan.replies.map((r) => [r.id, r.resolve])).toEqual([["c1", true], ["c2", true], ["c3", false]]);
+    expect(plan.replies[2]!.reply).toMatch(/earlier comment changed/i);
+    const second = plan.timeline!.tracks.V1.items[1]!;
+    expect(second.len).toBe(25);
+    expect(second.zoom).toBe(1.25);
+  });
+
+  it("applyCommentEdits returns a TimelineRemap and remapPendingComments shifts downstream comment timestamps and anchors", async () => {
+    const { remapPendingComments } = await import("./revise");
+    const tl = cut(); // three 30-frame (1s) V1 shots at rec 0, 30, 60
+    const comments = [
+      { ...base, id: "c1", t: 0.5, text: "remove opening shot", edits: [{ key: "V1:0", label: "First shot", remove: true }] },
+      { ...base, id: "c2", t: 2.2, tEnd: 2.6, text: "fix third shot", anchors: [{ track: "V1", rec: 60, len: 30, label: "Third shot" }] },
+    ];
+    const applied = applyCommentEdits(tl, comments);
+    expect(applied.changed).toBe(true);
+    expect(applied.remap.identity).toBe(false);
+    expect(applied.remap.frame(60)).toBe(30);
+    expect(applied.remap.time(2.2)).toBeCloseTo(1.2, 2);
+
+    const remapped = remapPendingComments(comments, applied.remap);
+    expect(remapped[1]!.t).toBeCloseTo(1.2, 2);
+    expect(remapped[1]!.tEnd).toBeCloseTo(1.6, 2);
+    expect(remapped[1]!.anchors[0]!.rec).toBe(30);
+  });
+
+  it("canonicalReviseHash is key-order invariant and openComments recovers cleanly on retry when hand edits were already applied", async () => {
+    const { canonicalReviseHash } = await import("./revise");
+    expect(canonicalReviseHash({ b: 2, a: { y: 1, x: [3, { d: 4, c: 5 }] } })).toBe(
+      canonicalReviseHash({ a: { x: [3, { c: 5, d: 4 }], y: 1 }, b: 2 }),
+    );
+
+    const filedTl = cut();
+    w.timeline = filedTl;
+    w.comments = [
+      {
+        id: "c-hand",
+        version: 2,
+        t: 1.5,
+        text: "also tighten voice",
+        author: "Tiny",
+        createdAt: 1,
+        plugins: { "timeline-edits": { edits: [{ key: "V2:35", label: "Mat", remove: true }] } },
+      },
+    ];
+    // Simulate a previous interrupted /revise attempt that already saved the hand-edited timeline with reordered top-level keys
+    const afterHand = applyCommentEdits(filedTl, [
+      { ...base, id: "c-hand", t: 1.5, text: "also tighten voice", edits: [{ key: "V2:35", label: "Mat", remove: true }] },
+    ]).timeline;
+    const reorderedAfterHand = {
+      markers: afterHand.markers,
+      tracks: afterHand.tracks,
+      sources: afterHand.sources,
+      height: afterHand.height,
+      width: afterHand.width,
+      fps: afterHand.fps,
+      name: afterHand.name,
+    } as Timeline;
+
+    const retryRes = await openComments("e1", "v1", reorderedAfterHand);
+    expect(typeof retryRes).toBe("object");
+    if (typeof retryRes === "string") throw new Error(retryRes);
+    expect(retryRes.handAlreadyApplied).toBe(true);
+    expect(retryRes.open.map((c) => c.id)).toEqual(["c-hand"]);
+
+    // Meanwhile a genuinely different hand-edited draft is still rejected
+    const unrelated = { ...filedTl, name: "Edited by hand differently" };
+    const refused = await openComments("e1", "v1", unrelated);
+    expect(typeof refused).toBe("string");
+    expect(refused).toMatch(/changed since it was filed/i);
+  });
+
+  it("reviseImages allocates all drawings first and caps refs per comment so one comment cannot starve later drawings", async () => {
+    w.refs = Array.from({ length: 5 }, (_, i) => ({
+      name: `ref-${i + 1}.png`,
+      kind: "image" as const,
+      image: Buffer.from(`ref-${i + 1}`).toString("base64"),
+    }));
+    const out = await reviseImages(
+      { assetId: "rev-1", n: 2 },
+      [
+        {
+          id: "c1",
+          t: 0.5,
+          refs: Array.from({ length: 5 }, (_, i) => ({ id: `r${i + 1}`, name: `ref-${i + 1}.png`, kind: "image" })),
+        },
+        { id: "c2", t: 1.0, drawing: [{ points: [[0, 0], [1, 1]] }] },
+        { id: "c3", t: 2.0, drawing: [{ points: [[0.2, 0.2], [0.8, 0.8]] }] },
+      ] as never,
+      "maker",
+      4, // tight total budget of 4 images: both drawings + max 2 refs from c1
+    );
+    w.refs = [];
+    expect(out.images).toHaveLength(4);
+    // Drawings come first (Pass 1) and are NEVER starved by c1's 5 refs
+    expect(out.images[0]!.name).toBe("comment-c2-drawing.jpg");
+    expect(out.images[1]!.name).toBe("comment-c3-drawing.jpg");
+    // Pass 2 caps c1 at MAX_REFS_PER_COMMENT = 2
+    expect(out.shown.filter((s) => s.includes("comment c1 attached"))).toHaveLength(2);
+    expect(out.shown.filter((s) => s.includes("drew on its frame"))).toHaveLength(2);
+  });
 });
+

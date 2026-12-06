@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::edj::{
-    EdjCaptions, EdjGrade, EdjItem, EdjKey, EdjLink, EdjMarker, EdjSource, EdjTimeline, EdjTimelineHeader, EdjTrack, EdjTransition, KeyEase, KeyProp,
+    EdjCaptions, EdjCrop, EdjGrade, EdjItem, EdjKey, EdjLink, EdjMarker, EdjSource, EdjTimeline, EdjTimelineHeader, EdjTrack, EdjTransition, KeyEase, KeyProp,
     TransAlign, TransType, is_video_track, round3, track_number, trans_span,
 };
 use crate::relink::{LOCAL_PREFIX, referenced_sources};
@@ -183,9 +183,19 @@ struct OrigKeyframeSnap {
     ease: KeyEase,
 }
 
+fn default_scale_overscan() -> f64 {
+    1.0
+}
+
+fn sanitize_scale_overscan(v: f64) -> f64 {
+    if v.is_finite() && v > 1e-6 { v } else { 1.0 }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EdjClipSidecar {
     item: EdjItem,
+    #[serde(default)]
+    orig_tid: String,
     orig_in_tick: i64,
     orig_speed: f64,
     orig_reverse: bool,
@@ -194,9 +204,13 @@ struct EdjClipSidecar {
     orig_gain_db: f64,
     orig_link: Option<u64>,
     orig_scale: f64,
+    #[serde(default = "default_scale_overscan")]
+    orig_scale_overscan: f64,
     orig_pos: [f64; 2],
     orig_rot: f64,
     orig_opacity: f64,
+    #[serde(default)]
+    orig_blend: u32,
     #[serde(default)]
     orig_keys: BTreeMap<String, Vec<OrigKeyframeSnap>>,
     #[serde(default)]
@@ -277,6 +291,7 @@ pub fn edj_to_project_with_seq(
             src,
             media_map.get(src_key),
             fps,
+            (width, height),
             audio_used_srcs.contains(src_key),
         )?;
         src_item_ids.insert(src_key.clone(), item_id);
@@ -501,11 +516,24 @@ fn ensure_referenced_sources(
     src_item_ids: &mut BTreeMap<String, ItemId>,
 ) -> Result<(), ConvertError> {
     let fps = edj.fps();
+    let tl_size = (edj.width(), edj.height());
     for tr in edj.tracks.values() {
         for it in &tr.items {
             if !src_item_ids.contains_key(&it.src) {
-                let stub = EdjSource { path: Some(it.src.clone()), ..EdjSource::default() };
-                let id = add_media_item(project, &it.src, &stub, media_map.get(&it.src), fps, audio_used_srcs.contains(&it.src))?;
+                let stub = if !it.graphic_layers.is_empty() {
+                    EdjSource {
+                        name: it.extra.get("name").and_then(Value::as_str).map(str::to_string),
+                        kind: Some("graphic".to_string()),
+                        w: Some(tl_size.0),
+                        h: Some(tl_size.1),
+                        fps: Some(fps),
+                        dur: Some(0),
+                        ..EdjSource::default()
+                    }
+                } else {
+                    EdjSource { path: Some(it.src.clone()), ..EdjSource::default() }
+                };
+                let id = add_media_item(project, &it.src, &stub, media_map.get(&it.src), fps, tl_size, audio_used_srcs.contains(&it.src))?;
                 src_item_ids.insert(it.src.clone(), id);
             }
         }
@@ -519,8 +547,30 @@ fn add_media_item(
     src: &EdjSource,
     binding: Option<&MediaBinding>,
     tl_fps: f64,
+    tl_size: (u32, u32),
     used_on_audio: bool,
 ) -> Result<ItemId, ConvertError> {
+    let src_fps = src.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(tl_fps);
+    let rate = fps_to_frame_rate(src_fps);
+
+    if src.is_graphic() {
+        let display_name = src
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(src_key)
+            .to_string();
+        let width = src.w.filter(|&w| w > 0).unwrap_or(tl_size.0.max(1));
+        let height = src.h.filter(|&h| h > 0).unwrap_or(tl_size.1.max(1));
+        let item_id = project.add_item(&display_name, Label::Rose, ItemKind::Graphic { width, height, rate }, None);
+        let src_json = serde_json::to_string(src)?;
+        if let Some(pi) = project.item_mut(item_id) {
+            pi.metadata.insert(META_SRC_KEY.to_string(), src_key.to_string());
+            pi.metadata.insert(META_SOURCE_JSON.to_string(), src_json);
+        }
+        return Ok(item_id);
+    }
+
     let file_path = binding
         .map(|b| b.file_path.as_str())
         .filter(|s| !s.is_empty())
@@ -537,8 +587,6 @@ fn add_media_item(
         .unwrap_or_else(|| file_path.rsplit(['/', '\\']).next().unwrap_or(src_key))
         .to_string();
 
-    let src_fps = src.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(tl_fps);
-    let rate = fps_to_frame_rate(src_fps);
     let is_still = src.is_still() || src.is_design();
     let is_audio_only = !is_still && (src.media_kind.as_deref() == Some("audio") || (src.w == Some(0) && src.h.unwrap_or(0) == 0));
 
@@ -567,7 +615,9 @@ fn add_media_item(
             codec: String::new(),
             pixel_format: String::new(),
             color: ColorInfo::REC709,
-            has_alpha: src.is_design(),
+            has_alpha: src.is_design()
+                || src.alpha.unwrap_or(false)
+                || src.extra.get("alpha").and_then(Value::as_bool).unwrap_or(false),
             bitrate: None,
             hdr: None,
             color_assumed: None,
@@ -723,16 +773,21 @@ fn build_track_item(
         .map(edj_color_to_label)
         .unwrap_or(if kind == TrackKind::Audio { Label::Caribbean } else { Label::Iris });
 
-    let (effects, orig_scale, orig_pos, orig_rot, orig_opacity) = match kind {
-        TrackKind::Video => build_video_effects(edj, it, src_fps),
-        TrackKind::Audio => (build_audio_effects(it, src_fps), 100.0, [0.0, 0.0], 0.0, 100.0),
+    let (mut effects, orig_scale, orig_scale_overscan, orig_pos, orig_rot, orig_opacity, orig_blend, scale_to_frame) = match kind {
+        TrackKind::Video => build_video_effects(edj, it, src_fps, speed),
+        TrackKind::Audio => (build_audio_effects(edj, it, src_fps, speed), 100.0, 1.0, [0.0, 0.0], 0.0, 100.0, 0, false),
     };
+    if kind == TrackKind::Video && !it.graphic_layers.is_empty() {
+        effects.extend(it.graphic_layers.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).cloned());
+        filmcraft_project::graphic::ensure_layer_uids(&mut effects);
+    }
 
     let orig_keys = capture_orig_keyframes(&effects);
     let (orig_lumetri_contrast, orig_lumetri_sat) = capture_orig_lumetri(&effects);
 
     let clip_sc = EdjClipSidecar {
         item: it.clone(),
+        orig_tid: tid.to_string(),
         orig_in_tick: source_in.0,
         orig_speed: speed,
         orig_reverse: reverse,
@@ -741,9 +796,11 @@ fn build_track_item(
         orig_gain_db: total_gain_db,
         orig_link: link_u64,
         orig_scale,
+        orig_scale_overscan,
         orig_pos,
         orig_rot,
         orig_opacity,
+        orig_blend,
         orig_keys,
         orig_lumetri_contrast,
         orig_lumetri_sat,
@@ -772,7 +829,7 @@ fn build_track_item(
         markers: Vec::new(),
         gain_db: total_gain_db,
         frame_hold: if freeze { Some(source_in) } else { None },
-        scale_to_frame: false,
+        scale_to_frame,
         essential: None,
         multicam: None,
         time_interpolation: filmcraft_project::TimeInterpolation::default(),
@@ -781,19 +838,176 @@ fn build_track_item(
         field_options: None,
         source_channels: Vec::new(),
         audio_stream: 0,
-        graphic: None,
+        graphic: it.graphic_meta.clone().map(Box::new),
     }
 }
 
-fn build_video_effects(edj: &EdjTimeline, it: &EdjItem, src_fps: f64) -> (Vec<EffectInstance>, f64, [f64; 2], f64, f64) {
+/// Map a Creator Toolset / CSS-style blend mode string to a FilmCraft `BLEND_MODES` choice index.
+pub fn blend_mode_to_choice(mode: &str) -> Option<u32> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some(0),
+        "dissolve" => Some(1),
+        "darken" => Some(2),
+        "multiply" => Some(3),
+        "color_burn" | "color burn" => Some(4),
+        "linear_burn" | "linear burn" => Some(5),
+        "darker_color" | "darker color" => Some(6),
+        "lighten" => Some(7),
+        "screen" => Some(8),
+        "color_dodge" | "color dodge" => Some(9),
+        "add" | "addition" | "linear_dodge" | "linear dodge" | "linear dodge (add)" => Some(10),
+        "lighter_color" | "lighter color" => Some(11),
+        "overlay" => Some(12),
+        "soft_light" | "softlight" | "soft light" => Some(13),
+        "hard_light" | "hardlight" | "hard light" => Some(14),
+        "vivid_light" | "vivid light" => Some(15),
+        "linear_light" | "linear light" => Some(16),
+        "pin_light" | "pin light" => Some(17),
+        "hard_mix" | "hard mix" => Some(18),
+        "difference" => Some(19),
+        "exclusion" => Some(20),
+        "subtract" => Some(21),
+        "divide" => Some(22),
+        "hue" => Some(23),
+        "saturation" => Some(24),
+        "color" => Some(25),
+        "luminosity" => Some(26),
+        _ => None,
+    }
+}
+
+/// Map a FilmCraft `BLEND_MODES` choice index back to a canonical EDJ `blend_mode` string (`None` for Normal).
+pub fn choice_to_blend_mode(choice: u32) -> Option<&'static str> {
+    match choice {
+        0 => None,
+        1 => Some("dissolve"),
+        2 => Some("darken"),
+        3 => Some("multiply"),
+        4 => Some("color_burn"),
+        5 => Some("linear_burn"),
+        6 => Some("darker_color"),
+        7 => Some("lighten"),
+        8 => Some("screen"),
+        9 => Some("color_dodge"),
+        10 => Some("add"),
+        11 => Some("lighter_color"),
+        12 => Some("overlay"),
+        13 => Some("soft_light"),
+        14 => Some("hard_light"),
+        15 => Some("vivid_light"),
+        16 => Some("linear_light"),
+        17 => Some("pin_light"),
+        18 => Some("hard_mix"),
+        19 => Some("difference"),
+        20 => Some("exclusion"),
+        21 => Some("subtract"),
+        22 => Some("divide"),
+        23 => Some("hue"),
+        24 => Some("saturation"),
+        25 => Some("color"),
+        26 => Some("luminosity"),
+        _ => None,
+    }
+}
+
+fn push_linear_kf(param: &mut filmcraft_project::Param, time: Tick, val: f64, interp: Interpolation) {
+    let mut kf = Keyframe::new(time, ParamValue::Float(val));
+    kf.interp = interp;
+    param.keyframes.push(kf);
+}
+
+fn apply_fade_keyframes(
+    param: &mut filmcraft_project::Param,
+    it: &EdjItem,
+    seq_fps: f64,
+    src_fps: f64,
+    speed: f64,
+    off_val: f64,
+    on_val: f64,
+) {
+    let fi = it.fade_in.unwrap_or(0).max(0);
+    let fo = it.fade_out.unwrap_or(0).max(0);
+    if fi == 0 && fo == 0 {
+        return;
+    }
+    let rate = (src_fps / seq_fps.max(1e-3)) * speed.max(1e-3);
+    let t_start = fractional_frame_to_tick(it.in_frame, src_fps);
+    let clip_src_frames = (it.len.max(1) as f64) * rate;
+    let t_end = fractional_frame_to_tick(it.in_frame + clip_src_frames, src_fps);
+    if fi > 0 {
+        let t_in = fractional_frame_to_tick(it.in_frame + (fi as f64) * rate, src_fps);
+        push_linear_kf(param, t_start, off_val, Interpolation::Linear);
+        push_linear_kf(param, t_in.min(t_end), on_val, Interpolation::Linear);
+    }
+    if fo > 0 {
+        let out_start_sf = (it.in_frame + clip_src_frames - (fo as f64) * rate).max(it.in_frame);
+        let t_out_start = fractional_frame_to_tick(out_start_sf, src_fps);
+        if fi == 0 || t_out_start > fractional_frame_to_tick(it.in_frame + (fi as f64) * rate, src_fps) {
+            push_linear_kf(param, t_out_start, on_val, Interpolation::Linear);
+        }
+        push_linear_kf(param, t_end, off_val, Interpolation::Linear);
+    }
+    param.keyframes.sort_by_key(|k| k.time);
+    param.keyframes.dedup_by(|a, b| a.time == b.time);
+}
+
+fn resolve_frame_mode_scale(
+    edj: &EdjTimeline,
+    it: &EdjItem,
+    frame_mode: Option<&str>,
+    w: f64,
+    h: f64,
+) -> (f64, bool) {
+    let mut scale_to_frame = false;
+    let mut scale = it.zoom.unwrap_or(1.0) * 100.0;
+    if it.zoom.is_none()
+        && let Some(mode) = frame_mode
+    {
+        match mode {
+            "fit" | "blur" => scale_to_frame = true,
+            "fill" => {
+                if let Some(src) = edj.sources.get(&it.src)
+                    && let (Some(sw), Some(sh)) = (src.w.filter(|&v| v > 0), src.h.filter(|&v| v > 0))
+                {
+                    let rw = w / f64::from(sw);
+                    let rh = h / f64::from(sh);
+                    let ratio = rw.max(rh) / rw.min(rh);
+                    if (ratio - 1.0).abs() > 1e-3 {
+                        scale = round3(ratio * 100.0);
+                    }
+                }
+            }
+            "inset" => scale = 75.0,
+            _ => {}
+        }
+    }
+    (scale, scale_to_frame)
+}
+
+fn build_video_effects(
+    edj: &EdjTimeline,
+    it: &EdjItem,
+    src_fps: f64,
+    speed: f64,
+) -> (Vec<EffectInstance>, f64, f64, [f64; 2], f64, f64, u32, bool) {
     let mut effects = effect::intrinsic_video();
+    let seq_fps = edj.fps();
     let w = f64::from(edj.width());
     let h = f64::from(edj.height());
-    let scale = it.zoom.unwrap_or(1.0) * 100.0;
+    let frame_mode = it.extra.get("frame").and_then(Value::as_str);
+
+    // Bridge plan framing ("fill" / "fit" / "blur" / "letterbox" / "inset")
+    let (scale, scale_to_frame) = resolve_frame_mode_scale(edj, it, frame_mode, w, h);
+
     let pos_x = w / 2.0 + it.pan.unwrap_or(0.0);
     let pos_y = h / 2.0 - it.tilt.unwrap_or(0.0);
     let rot = -it.rot.unwrap_or(0.0);
     let opacity = it.opacity.unwrap_or(1.0) * 100.0;
+    let blend_choice = it
+        .blend_mode
+        .as_deref()
+        .and_then(blend_mode_to_choice)
+        .unwrap_or(0);
 
     if let Some(motion) = effects.iter_mut().find(|e| e.effect == "motion") {
         if let Some(p) = motion.param_mut("scale") {
@@ -810,11 +1024,83 @@ fn build_video_effects(edj: &EdjTimeline, it: &EdjItem, src_fps: f64) -> (Vec<Ef
         }
     }
 
-    if let Some(op_eff) = effects.iter_mut().find(|e| e.effect == "opacity")
-        && let Some(p) = op_eff.param_mut("opacity")
+    if let Some(op_eff) = effects.iter_mut().find(|e| e.effect == "opacity") {
+        if let Some(p) = op_eff.param_mut("opacity") {
+            p.value = ParamValue::Float(opacity);
+            let has_opacity_keys = it.keys.as_ref().is_some_and(|m| m.contains_key(&KeyProp::Opacity));
+            if has_opacity_keys {
+                apply_scalar_keyframes(p, it, KeyProp::Opacity, src_fps, |v| v * 100.0);
+            } else {
+                apply_fade_keyframes(p, it, seq_fps, src_fps, speed, 0.0, opacity);
+            }
+        }
+        if let Some(p) = op_eff.param_mut("blend") {
+            p.value = ParamValue::Choice(blend_choice);
+        }
+    }
+
+    // Bridge 4-edge rect crop or letterbox framing into FilmCraft's Crop effect
+    let mut pushed_crop = false;
+    if let Some(EdjCrop::Rect([l, t, r, b])) = &it.crop
+        && (*l > 0.0 || *t > 0.0 || *r > 0.0 || *b > 0.0)
+        && let Some(mut crop_eff) = find_effect("crop").map(|d| d.instance())
     {
-        p.value = ParamValue::Float(opacity);
-        apply_scalar_keyframes(p, it, KeyProp::Opacity, src_fps, |v| v * 100.0);
+        if let Some(p) = crop_eff.param_mut("left") {
+            p.value = ParamValue::Float((*l * 100.0).clamp(0.0, 100.0));
+        }
+        if let Some(p) = crop_eff.param_mut("top") {
+            p.value = ParamValue::Float((*t * 100.0).clamp(0.0, 100.0));
+        }
+        if let Some(p) = crop_eff.param_mut("right") {
+            p.value = ParamValue::Float((*r * 100.0).clamp(0.0, 100.0));
+        }
+        if let Some(p) = crop_eff.param_mut("bottom") {
+            p.value = ParamValue::Float((*b * 100.0).clamp(0.0, 100.0));
+        }
+        effects.push(crop_eff);
+        pushed_crop = true;
+    }
+    if !pushed_crop
+        && frame_mode == Some("letterbox")
+        && h > 0.0
+        && (w / h) < 2.39
+        && let Some(mut crop_eff) = find_effect("crop").map(|d| d.instance())
+    {
+        let bar_pct = round3((((1.0 - (w / 2.39) / h) / 2.0) * 100.0).clamp(0.0, 45.0));
+        if bar_pct > 0.0 {
+            if let Some(p) = crop_eff.param_mut("top") {
+                p.value = ParamValue::Float(bar_pct);
+            }
+            if let Some(p) = crop_eff.param_mut("bottom") {
+                p.value = ParamValue::Float(bar_pct);
+            }
+            effects.push(crop_eff);
+        }
+    }
+    if matches!(frame_mode, Some("inset" | "blur"))
+        && let Some(mut shadow) = find_effect("drop_shadow").map(|d| d.instance())
+    {
+        if let Some(p) = shadow.param_mut("opacity") {
+            p.value = ParamValue::Float(60.0);
+        }
+        if let Some(p) = shadow.param_mut("softness") {
+            p.value = ParamValue::Float(24.0);
+        }
+        effects.push(shadow);
+    }
+
+    // Bridge flip ("h" / "v" / "hv")
+    if let Some(flip) = it.flip.as_deref() {
+        if flip.contains('h')
+            && let Some(def) = find_effect("horizontal_flip")
+        {
+            effects.push(def.instance());
+        }
+        if flip.contains('v')
+            && let Some(def) = find_effect("vertical_flip")
+        {
+            effects.push(def.instance());
+        }
     }
 
     if let Some(grade) = &it.grade
@@ -823,15 +1109,145 @@ fn build_video_effects(edj: &EdjTimeline, it: &EdjItem, src_fps: f64) -> (Vec<Ef
         effects.push(lumetri);
     }
 
-    (effects, scale, [pos_x, pos_y], rot, opacity)
+    // Bridge common plan FX ("punch", "zoom", "flash", "shake", "blur") into FilmCraft effects/keyframes
+    let scale_overscan = apply_plan_fx_to_effects(&mut effects, it, src_fps, speed, w, h, scale, [pos_x, pos_y]);
+    let effective_scale = effects
+        .iter()
+        .find(|e| e.effect == "motion")
+        .and_then(|e| e.param("scale"))
+        .and_then(|p| p.value.as_f64())
+        .unwrap_or(scale);
+
+    (effects, effective_scale, scale_overscan, [pos_x, pos_y], rot, opacity, blend_choice, scale_to_frame)
 }
 
-fn build_audio_effects(it: &EdjItem, src_fps: f64) -> Vec<EffectInstance> {
+#[allow(clippy::too_many_arguments)]
+fn apply_plan_fx_to_effects(
+    effects: &mut Vec<EffectInstance>,
+    it: &EdjItem,
+    src_fps: f64,
+    speed: f64,
+    w: f64,
+    h: f64,
+    base_scale: f64,
+    base_pos: [f64; 2],
+) -> f64 {
+    let Some(fx_list) = it.extra.get("fx").and_then(Value::as_array) else {
+        return 1.0;
+    };
+    let mut shake_overscan = 1.0_f64;
+    let has_zoom_keys = it.keys.as_ref().is_some_and(|m| m.contains_key(&KeyProp::Zoom));
+    let has_pos_keys = it
+        .keys
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&KeyProp::Pan) || m.contains_key(&KeyProp::Tilt));
+    let tick_at_sec = |sec: f64| fractional_frame_to_tick(it.in_frame + sec.max(0.0) * src_fps * speed.max(1e-3), src_fps);
+
+    for fx in fx_list {
+        let Some(kind) = fx.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let at = fx.get("at").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+        match kind {
+            "punch" if !has_zoom_keys => {
+                let amount = fx.get("amount").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.2);
+                let dur = fx.get("dur").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.3);
+                if let Some(p) = effects.iter_mut().find(|e| e.effect == "motion").and_then(|e| e.param_mut("scale")) {
+                    if at > 0.0 {
+                        push_linear_kf(p, tick_at_sec((at - 0.001).max(0.0)), base_scale, Interpolation::Hold);
+                    }
+                    push_linear_kf(p, tick_at_sec(at), base_scale * amount, Interpolation::Bezier);
+                    push_linear_kf(p, tick_at_sec(at + dur), base_scale, Interpolation::Linear);
+                    p.keyframes.sort_by_key(|k| k.time);
+                }
+            }
+            "zoom" if !has_zoom_keys => {
+                let from = fx.get("from").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+                let to = fx.get("to").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.2);
+                let dur = fx.get("dur").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+                if let Some(p) = effects.iter_mut().find(|e| e.effect == "motion").and_then(|e| e.param_mut("scale")) {
+                    push_linear_kf(p, tick_at_sec(at), base_scale * from, Interpolation::Bezier);
+                    push_linear_kf(p, tick_at_sec(at + dur), base_scale * to, Interpolation::Linear);
+                    p.keyframes.sort_by_key(|k| k.time);
+                }
+            }
+            "shake" if !has_pos_keys => {
+                let dur = fx.get("dur").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.3);
+                let amount = fx.get("amount").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.5);
+                let margin = 0.02 + 0.06 * amount;
+                if let Some(motion) = effects.iter_mut().find(|e| e.effect == "motion") {
+                    if !has_zoom_keys
+                        && let Some(sp) = motion.param_mut("scale")
+                        && sp.keyframes.is_empty()
+                    {
+                        shake_overscan = shake_overscan.max(1.0 + 2.0 * margin);
+                        sp.value = ParamValue::Float(round3(base_scale * shake_overscan));
+                    }
+                    if let Some(pp) = motion.param_mut("position") {
+                        let steps = ((dur * 16.0).round() as usize).clamp(3, 12);
+                        for i in 0..=steps {
+                            let frac = i as f64 / steps as f64;
+                            let t = at + frac * dur;
+                            let (dx, dy) = if i == 0 || i == steps {
+                                (0.0, 0.0)
+                            } else {
+                                (margin * w * (t * 83.0).sin(), margin * h * (t * 71.0).cos())
+                            };
+                            let mut kf = Keyframe::new(tick_at_sec(t), ParamValue::Vec2(Vec2::new(base_pos[0] + dx, base_pos[1] + dy)));
+                            kf.interp = Interpolation::Linear;
+                            pp.keyframes.push(kf);
+                        }
+                        pp.keyframes.sort_by_key(|k| k.time);
+                    }
+                }
+            }
+            "flash" => {
+                let dur = fx.get("dur").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.15);
+                if let Some(mut bc) = find_effect("brightness_contrast").map(|d| d.instance()) {
+                    if let Some(p) = bc.param_mut("brightness") {
+                        if at > 0.0 {
+                            push_linear_kf(p, tick_at_sec((at - 0.001).max(0.0)), 0.0, Interpolation::Hold);
+                        }
+                        push_linear_kf(p, tick_at_sec(at), 100.0, Interpolation::Linear);
+                        push_linear_kf(p, tick_at_sec(at + dur), 0.0, Interpolation::Linear);
+                        p.keyframes.sort_by_key(|k| k.time);
+                    }
+                    effects.push(bc);
+                }
+            }
+            "blur" => {
+                let dur = fx.get("dur").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.3);
+                let amount = fx.get("amount").and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.5);
+                let sigma = (1.0 + 24.0 * amount).clamp(0.0, 300.0);
+                if let Some(mut gb) = find_effect("gaussian_blur").map(|d| d.instance()) {
+                    if let Some(p) = gb.param_mut("blurriness") {
+                        if at > 0.0 {
+                            push_linear_kf(p, tick_at_sec((at - 0.001).max(0.0)), 0.0, Interpolation::Hold);
+                        }
+                        push_linear_kf(p, tick_at_sec(at), sigma, Interpolation::Hold);
+                        push_linear_kf(p, tick_at_sec(at + dur), 0.0, Interpolation::Linear);
+                        p.keyframes.sort_by_key(|k| k.time);
+                    }
+                    effects.push(gb);
+                }
+            }
+            _ => {}
+        }
+    }
+    shake_overscan
+}
+
+fn build_audio_effects(edj: &EdjTimeline, it: &EdjItem, src_fps: f64, speed: f64) -> Vec<EffectInstance> {
     let mut effects = effect::intrinsic_audio();
     if let Some(vol) = effects.iter_mut().find(|e| e.effect == "volume")
         && let Some(p) = vol.param_mut("level")
     {
-        apply_scalar_keyframes(p, it, KeyProp::GainDb, src_fps, |v| v);
+        let has_gain_keys = it.keys.as_ref().is_some_and(|m| m.contains_key(&KeyProp::GainDb));
+        if has_gain_keys {
+            apply_scalar_keyframes(p, it, KeyProp::GainDb, src_fps, |v| v);
+        } else {
+            apply_fade_keyframes(p, it, edj.fps(), src_fps, speed, -60.0, 0.0);
+        }
     }
     effects
 }
@@ -913,6 +1329,14 @@ fn eval_key_list(keys: Option<&Vec<EdjKey>>, sf: f64, fallback: f64) -> f64 {
     last.1
 }
 
+/// Decompose an RGB triple into Rec.709 luma and normalized wheel chroma `(cb, cr)` matching `contracts/grade.ts`.
+fn rgb_to_wheel(rgb: [f64; 3]) -> (f64, Vec2) {
+    let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    let cb = ((rgb[2] - y) / 1.8556).clamp(-1.0, 1.0);
+    let cr = ((rgb[0] - y) / 1.5748).clamp(-1.0, 1.0);
+    (y, Vec2::new(cb, cr))
+}
+
 fn build_lumetri_from_grade(grade: &EdjGrade) -> Option<EffectInstance> {
     let mut inst = find_effect("lumetri")?.instance();
     if let Some(p) = inst.param_mut("contrast") {
@@ -920,6 +1344,33 @@ fn build_lumetri_from_grade(grade: &EdjGrade) -> Option<EffectInstance> {
     }
     if let Some(p) = inst.param_mut("saturation") {
         p.value = ParamValue::Float((grade.sat * 100.0).clamp(0.0, 200.0));
+    }
+    let (lift_l, lift_w) = rgb_to_wheel(grade.lift);
+    if let Some(p) = inst.param_mut("wheel_shadows") {
+        p.value = ParamValue::Vec2(lift_w);
+    }
+    if let Some(p) = inst.param_mut("wheel_shadows_l") {
+        p.value = ParamValue::Float((lift_l * 100.0).clamp(-100.0, 100.0));
+    }
+    let (gamma_l, gamma_w) = rgb_to_wheel(grade.gamma);
+    if let Some(p) = inst.param_mut("wheel_midtones") {
+        p.value = ParamValue::Vec2(gamma_w);
+    }
+    if let Some(p) = inst.param_mut("wheel_midtones_l") {
+        p.value = ParamValue::Float((gamma_l * 100.0).clamp(-100.0, 100.0));
+    }
+    let (gain_l, gain_w) = rgb_to_wheel([grade.gain[0] - 1.0, grade.gain[1] - 1.0, grade.gain[2] - 1.0]);
+    if let Some(p) = inst.param_mut("wheel_highlights") {
+        p.value = ParamValue::Vec2(gain_w);
+    }
+    if let Some(p) = inst.param_mut("wheel_highlights_l") {
+        p.value = ParamValue::Float((gain_l * 100.0).clamp(-100.0, 100.0));
+    }
+    let (off_l, _) = rgb_to_wheel(grade.offset);
+    if off_l.abs() > 1e-6
+        && let Some(p) = inst.param_mut("exposure")
+    {
+        p.value = ParamValue::Float((off_l * 5.0).clamp(-5.0, 5.0));
     }
     Some(inst)
 }
@@ -1050,14 +1501,35 @@ fn capture_orig_lumetri(effects: &[EffectInstance]) -> (Option<f64>, Option<f64>
     (contrast, sat)
 }
 
+fn graphic_item_to_edj_source(name: &str, width: u32, height: u32, rate: FrameRate) -> EdjSource {
+    EdjSource {
+        name: (!name.is_empty()).then(|| name.to_string()),
+        kind: Some("graphic".to_string()),
+        fps: Some(rate.as_f64()),
+        dur: Some(0),
+        w: Some(width),
+        h: Some(height),
+        alpha: Some(true),
+        ..EdjSource::default()
+    }
+}
+
 fn rebuild_sources(project: &Project, seq_fps: f64) -> (BTreeMap<String, EdjSource>, BTreeMap<ItemId, String>) {
     let mut sources: BTreeMap<String, EdjSource> = BTreeMap::new();
     let mut item_to_key: BTreeMap<ItemId, String> = BTreeMap::new();
 
     for (item_id, item) in &project.items {
-        let ItemKind::Media(mc) = &item.kind else { continue };
-        let has_meta_source = item.metadata.contains_key(META_SOURCE_JSON);
-        let is_local_file = !has_meta_source && matches!(&mc.media, MediaRef::File { .. });
+        let (is_local_file, fallback_src) = match &item.kind {
+            ItemKind::Media(mc) => {
+                let has_meta_source = item.metadata.contains_key(META_SOURCE_JSON);
+                let is_local = !has_meta_source && matches!(&mc.media, MediaRef::File { .. });
+                (is_local, media_clip_to_edj_source(item, mc, seq_fps))
+            }
+            ItemKind::Graphic { width, height, rate } => {
+                (false, graphic_item_to_edj_source(&item.name, *width, *height, *rate))
+            }
+            _ => continue,
+        };
         let key = if let Some(k) = item.metadata.get(META_SRC_KEY) {
             k.clone()
         } else {
@@ -1067,7 +1539,7 @@ fn rebuild_sources(project: &Project, seq_fps: f64) -> (BTreeMap<String, EdjSour
             .metadata
             .get(META_SOURCE_JSON)
             .and_then(|raw| serde_json::from_str::<EdjSource>(raw).ok())
-            .unwrap_or_else(|| media_clip_to_edj_source(item, mc, seq_fps));
+            .unwrap_or(fallback_src);
         sources.insert(key.clone(), src);
         item_to_key.insert(*item_id, key);
     }
@@ -1122,6 +1594,7 @@ fn media_clip_to_edj_source(item: &filmcraft_project::ProjectItem, mc: &MediaCli
         .as_ref()
         .map(|v| v.height)
         .or(if is_audio || is_local_file { Some(0) } else { None });
+    let alpha = mc.info.video.as_ref().and_then(|v| v.has_alpha.then_some(true));
     EdjSource {
         path: file_path.clone(),
         name: Some(item.name.clone()),
@@ -1130,6 +1603,7 @@ fn media_clip_to_edj_source(item: &filmcraft_project::ProjectItem, mc: &MediaCli
         dur,
         w,
         h,
+        alpha,
         local: is_local_file.then_some(true),
         local_path: file_path,
         local_size,
@@ -1177,7 +1651,8 @@ fn export_track_group(
         let mut sorted_items = tr.items.clone();
         sorted_items.sort_by_key(|c| c.start);
 
-        let mut edj_items = Vec::with_capacity(sorted_items.len());
+        let mut edj_items: Vec<EdjItem> = Vec::with_capacity(sorted_items.len());
+        let mut prev_clip_info: Option<(&TrackItem, Option<&EdjClipSidecar>, bool)> = None;
         for clip in &sorted_items {
             let src_key = resolve_clip_source_key(project, clip, item_to_src_key, sources, seq_fps);
             let src_entry = sources.get(&src_key);
@@ -1188,9 +1663,46 @@ fn export_track_group(
             let src_dur = src_entry
                 .filter(|s| s.media_kind.as_deref() != Some("image"))
                 .and_then(|s| s.dur);
-            let mut item = clip_to_edj_item(clip, &tid, &src_key, seq, src_fps, src_dur, sidecar);
+            let is_still = src_entry.is_some_and(|s| s.is_still() || s.is_design());
+            let exact_sc = sidecar.and_then(|s| s.clips.get(&clip.id.0));
+            let curr_rec = tick_to_frame(clip.start, seq_fps);
+
+            let split_parent_sc = match (prev_clip_info, edj_items.last()) {
+                (Some((prev_clip, prev_sc, prev_was_split)), Some(prev_item))
+                    if is_split_continuation(
+                        prev_clip,
+                        prev_item,
+                        prev_sc,
+                        prev_was_split,
+                        clip,
+                        &src_key,
+                        curr_rec,
+                        exact_sc,
+                        src_fps,
+                        is_still,
+                    ) =>
+                {
+                    Some(prev_sc)
+                }
+                _ => None,
+            };
+            let is_split = split_parent_sc.is_some();
+            let resolved_sc = exact_sc.or_else(|| {
+                resolve_fallback_sidecar(clip, &tid, &src_key, sidecar, split_parent_sc.flatten())
+            });
+
+            let mut item = clip_to_edj_item(clip, &tid, &src_key, seq, src_fps, src_dur, sidecar, exact_sc, resolved_sc);
             item.trans = trans_by_to.get(&clip.id).and_then(|t| transition_to_edj(t, seq_fps, kind));
+            if is_split {
+                if let Some(prev_item) = edj_items.last_mut() {
+                    prev_item.fade_out = None;
+                    prev_item.fade_in = prev_item.fade_in.map(|f| f.min(prev_item.len)).filter(|&f| f > 0);
+                }
+                item.fade_in = None;
+                item.fade_out = item.fade_out.map(|f| f.min(item.len)).filter(|&f| f > 0);
+            }
             edj_items.push(item);
+            prev_clip_info = Some((clip, resolved_sc, is_split));
         }
 
         let name = if tr_sc.is_some_and(|sc| !sc.had_name) && tr.name == tid {
@@ -1258,7 +1770,11 @@ fn resolve_clip_source_key(
     });
     let key = allocate_source_key(sources, &clip.name, clip.item.0, is_local_file);
     let src = pi_opt
-        .and_then(|pi| pi.as_media().map(|mc| media_clip_to_edj_source(pi, mc, seq_fps)))
+        .and_then(|pi| match &pi.kind {
+            ItemKind::Media(mc) => Some(media_clip_to_edj_source(pi, mc, seq_fps)),
+            ItemKind::Graphic { width, height, rate } => Some(graphic_item_to_edj_source(&pi.name, *width, *height, *rate)),
+            _ => None,
+        })
         .unwrap_or_else(|| EdjSource { name: Some(clip.name.clone()), ..EdjSource::default() });
     sources.insert(key.clone(), src);
     key
@@ -1284,21 +1800,97 @@ fn whole_source_in(tick: Tick, src_fps: f64, len: i64, speed: f64, seq_fps: f64,
     f as f64
 }
 
-fn clip_to_edj_item(
+fn extract_graphic_layers(clip: &TrackItem) -> (Vec<EffectInstance>, Option<filmcraft_project::graphic_design::GraphicMeta>) {
+    let layers: Vec<EffectInstance> = clip.effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).cloned().collect();
+    let meta = clip.graphic.as_deref().filter(|m| !m.is_empty()).cloned();
+    (layers, meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_split_continuation(
+    prev_clip: &TrackItem,
+    prev_item: &EdjItem,
+    prev_sc: Option<&EdjClipSidecar>,
+    prev_was_split: bool,
+    curr_clip: &TrackItem,
+    curr_src_key: &str,
+    curr_rec: i64,
+    curr_exact_sc: Option<&EdjClipSidecar>,
+    src_fps: f64,
+    is_still: bool,
+) -> bool {
+    if curr_exact_sc.is_some() || prev_item.src != curr_src_key {
+        return false;
+    }
+    if (prev_clip.speed - curr_clip.speed).abs() > 1e-6
+        || prev_clip.reverse != curr_clip.reverse
+        || prev_clip.frame_hold.is_some() != curr_clip.frame_hold.is_some()
+    {
+        return false;
+    }
+    if curr_rec < prev_item.end() {
+        return false;
+    }
+    let src_frame_ticks = fps_to_frame_rate(src_fps).frame_duration().0.max(1);
+    let shortened = prev_was_split || prev_sc.is_some_and(|sc| prev_item.len < sc.item.len);
+    if prev_clip.frame_hold.is_some() {
+        return curr_rec == prev_item.end() && prev_clip.frame_hold == curr_clip.frame_hold && shortened;
+    }
+    if is_still && curr_clip.source_in == prev_clip.source_in {
+        return curr_rec == prev_item.end() && shortened;
+    }
+    let speed = prev_clip.speed.abs();
+    if prev_clip.reverse {
+        let right_consumed = (curr_clip.duration.0 as f64 * speed).round() as i64;
+        let expected_prev_in = curr_clip.source_in.0.saturating_add(right_consumed);
+        prev_clip.source_in > curr_clip.source_in && (prev_clip.source_in.0 - expected_prev_in).abs() <= src_frame_ticks
+    } else {
+        let left_consumed = (prev_clip.duration.0 as f64 * speed).round() as i64;
+        let expected_curr_in = prev_clip.source_in.0.saturating_add(left_consumed);
+        curr_clip.source_in > prev_clip.source_in && (curr_clip.source_in.0 - expected_curr_in).abs() <= src_frame_ticks
+    }
+}
+
+fn resolve_fallback_sidecar<'a>(
     clip: &TrackItem,
     tid: &str,
+    src_key: &str,
+    sidecar: Option<&'a EdjSidecar>,
+    split_parent_sc: Option<&'a EdjClipSidecar>,
+) -> Option<&'a EdjClipSidecar> {
+    if let Some(sc) = split_parent_sc {
+        return Some(sc);
+    }
+    let sc = sidecar?;
+    if let Some(matched) = sc
+        .clips
+        .values()
+        .find(|c| c.orig_tid == tid && c.item.src == src_key && c.orig_in_tick == clip.source_in.0)
+    {
+        return Some(matched);
+    }
+    sc.clip_fallbacks.get(&clip_fallback_key(tid, src_key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_to_edj_item(
+    clip: &TrackItem,
+    _tid: &str,
     src_key: &str,
     seq: &Sequence,
     src_fps: f64,
     src_dur: Option<i64>,
     sidecar: Option<&EdjSidecar>,
+    exact_sc: Option<&EdjClipSidecar>,
+    fallback_sc: Option<&EdjClipSidecar>,
 ) -> EdjItem {
     let seq_fps = seq.settings.frame_rate.as_f64();
     let rec = tick_to_frame(clip.start, seq_fps);
     let len = tick_to_frame(clip.duration, seq_fps).max(1);
     let snapped_in = whole_source_in(clip.source_in, src_fps, len, clip.speed, seq_fps, src_dur, clip.frame_hold.is_some());
+    let (graphic_layers, graphic_meta) = extract_graphic_layers(clip);
 
-    if let Some(clip_sc) = sidecar.and_then(|s| s.clips.get(&clip.id.0)) {
+    if let Some(clip_sc) = exact_sc {
         let mut item = clip_sc.item.clone();
         item.src = src_key.to_string();
         item.rec = rec;
@@ -1328,15 +1920,18 @@ fn clip_to_edj_item(
         }
         sync_edited_motion_opacity(clip, clip_sc, seq, src_fps, &mut item);
         sync_edited_grade(clip, Some(clip_sc), &mut item);
+        item.graphic_layers = graphic_layers;
+        item.graphic_meta = graphic_meta;
         return item;
     }
 
-    let fb = sidecar.and_then(|s| s.clip_fallbacks.get(&clip_fallback_key(tid, src_key)));
+    let fb = fallback_sc;
     let mut item = EdjItem::new(src_key, rec, len, snapped_in);
     if let Some(fb_sc) = fb {
         item.grade = fb_sc.item.grade.clone();
         item.crop = fb_sc.item.crop.clone();
         item.flip = fb_sc.item.flip.clone();
+        item.blend_mode = fb_sc.item.blend_mode.clone();
         item.color = fb_sc.item.color.clone();
         item.fade_in = fb_sc.item.fade_in;
         item.fade_out = fb_sc.item.fade_out;
@@ -1362,8 +1957,10 @@ fn clip_to_edj_item(
         item.gain_db = Some(user_gain);
     }
     item.link = resolve_edj_link(clip.link, sidecar);
-    extract_fresh_motion_opacity(clip, seq, src_fps, &mut item);
+    extract_fresh_motion_opacity(clip, seq, src_fps, fb, &mut item);
     sync_edited_grade(clip, fb, &mut item);
+    item.graphic_layers = graphic_layers;
+    item.graphic_meta = graphic_meta;
     item
 }
 
@@ -1377,7 +1974,16 @@ fn resolve_edj_link(link: Option<u64>, sidecar: Option<&EdjSidecar>) -> Option<E
 
 fn keyframes_changed(param_name: &str, keyframes: &[Keyframe], clip_sc: &EdjClipSidecar) -> bool {
     let orig = clip_sc.orig_keys.get(param_name).map(Vec::as_slice).unwrap_or(&[]);
-    snap_keyframes(keyframes) != orig
+    let cur = snap_keyframes(keyframes);
+    if cur.len() != orig.len() {
+        return true;
+    }
+    cur.iter().zip(orig.iter()).any(|(a, b)| {
+        a.time != b.time
+            || a.ease != b.ease
+            || (a.v0 - b.v0).abs() > 1e-4
+            || (a.v1 - b.v1).abs() > 1e-4
+    })
 }
 
 fn extract_scalar_keyframes(
@@ -1427,6 +2033,21 @@ fn set_or_prune_key_prop(item: &mut EdjItem, prop: KeyProp, keys: Vec<EdjKey>) {
     }
 }
 
+fn scale_to_edj_zoom(scale: f64, overscan: f64, item: &EdjItem) -> Option<f64> {
+    let z = round3(scale / (100.0 * sanitize_scale_overscan(overscan)));
+    let framing_uses_none = matches!(
+        item.extra.get("frame").and_then(Value::as_str),
+        Some("inset" | "fill")
+    );
+    if !framing_uses_none && (z - 1.0).abs() < 1e-6 { None } else { Some(z) }
+}
+
+fn restore_orig_key_prop(fb_sc: &EdjClipSidecar, item: &mut EdjItem, prop: KeyProp) {
+    if let Some(orig_keys) = fb_sc.item.keys.as_ref().and_then(|m| m.get(&prop)) {
+        set_or_prune_key_prop(item, prop, orig_keys.clone());
+    }
+}
+
 fn sync_edited_motion_opacity(
     clip: &TrackItem,
     clip_sc: &EdjClipSidecar,
@@ -1441,8 +2062,7 @@ fn sync_edited_motion_opacity(
             if let Some(scale) = p.value.as_f64()
                 && (scale - clip_sc.orig_scale).abs() > 1e-4
             {
-                let z = round3(scale / 100.0);
-                item.zoom = if (z - 1.0).abs() < 1e-6 { None } else { Some(z) };
+                item.zoom = scale_to_edj_zoom(scale, clip_sc.orig_scale_overscan, item);
             }
             if keyframes_changed("scale", &p.keyframes, clip_sc) {
                 let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| v / 100.0);
@@ -1482,18 +2102,24 @@ fn sync_edited_motion_opacity(
             }
         }
     }
-    if let Some(op_eff) = clip.effect("opacity")
-        && let Some(p) = op_eff.param("opacity")
-    {
-        if let Some(op) = p.value.as_f64()
-            && (op - clip_sc.orig_opacity).abs() > 1e-4
-        {
-            let o = round3((op / 100.0).clamp(0.0, 1.0));
-            item.opacity = if (o - 1.0).abs() < 1e-6 { None } else { Some(o) };
+    if let Some(op_eff) = clip.effect("opacity") {
+        if let Some(p) = op_eff.param("opacity") {
+            if let Some(op) = p.value.as_f64()
+                && (op - clip_sc.orig_opacity).abs() > 1e-4
+            {
+                let o = round3((op / 100.0).clamp(0.0, 1.0));
+                item.opacity = if (o - 1.0).abs() < 1e-6 { None } else { Some(o) };
+            }
+            if keyframes_changed("opacity", &p.keyframes, clip_sc) {
+                let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| (v / 100.0).clamp(0.0, 1.0));
+                set_or_prune_key_prop(item, KeyProp::Opacity, keys);
+            }
         }
-        if keyframes_changed("opacity", &p.keyframes, clip_sc) {
-            let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| (v / 100.0).clamp(0.0, 1.0));
-            set_or_prune_key_prop(item, KeyProp::Opacity, keys);
+        if let Some(p) = op_eff.param("blend")
+            && let ParamValue::Choice(choice) = p.value
+            && choice != clip_sc.orig_blend
+        {
+            item.blend_mode = choice_to_blend_mode(choice).map(str::to_string);
         }
     }
     if let Some(vol) = clip.effect("volume")
@@ -1541,20 +2167,48 @@ fn prune_key_prop(item: &mut EdjItem, prop: KeyProp) {
     }
 }
 
-fn extract_fresh_motion_opacity(clip: &TrackItem, seq: &Sequence, src_fps: f64, item: &mut EdjItem) {
+fn sync_fresh_scalar_keyframes(
+    param_name: &str,
+    keyframes: &[Keyframe],
+    src_fps: f64,
+    fb: Option<&EdjClipSidecar>,
+    item: &mut EdjItem,
+    prop: KeyProp,
+    map_val: impl Fn(f64) -> f64,
+) {
+    if let Some(fb_sc) = fb
+        && !keyframes_changed(param_name, keyframes, fb_sc)
+    {
+        restore_orig_key_prop(fb_sc, item, prop);
+    } else if !keyframes.is_empty() {
+        let keys = extract_scalar_keyframes(keyframes, src_fps, map_val);
+        set_or_prune_key_prop(item, prop, keys);
+    }
+}
+
+fn extract_fresh_motion_opacity(
+    clip: &TrackItem,
+    seq: &Sequence,
+    src_fps: f64,
+    fb: Option<&EdjClipSidecar>,
+    item: &mut EdjItem,
+) {
     let w = f64::from(seq.settings.width);
     let h = f64::from(seq.settings.height);
     if let Some(motion) = clip.effect("motion") {
         if let Some(p) = motion.param("scale") {
-            if let Some(scale) = p.value.as_f64()
-                && (scale - 100.0).abs() > 1e-4
-            {
-                item.zoom = Some(round3(scale / 100.0));
+            if let Some(scale) = p.value.as_f64() {
+                if let Some(fb_sc) = fb {
+                    item.zoom = if (scale - fb_sc.orig_scale).abs() <= 1e-4 {
+                        fb_sc.item.zoom
+                    } else {
+                        scale_to_edj_zoom(scale, fb_sc.orig_scale_overscan, item)
+                    };
+                } else if (scale - 100.0).abs() > 1e-4 {
+                    item.zoom = Some(round3(scale / 100.0));
+                }
             }
-            if !p.keyframes.is_empty() {
-                let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| v / 100.0);
-                set_or_prune_key_prop(item, KeyProp::Zoom, keys);
-            }
+            sync_fresh_scalar_keyframes("scale", &p.keyframes, src_fps, fb, item, KeyProp::Zoom, |v| v / 100.0);
         }
         if let Some(p) = motion.param("position") {
             if let Some(pos) = p.value.as_vec2()
@@ -1570,7 +2224,12 @@ fn extract_fresh_motion_opacity(clip: &TrackItem, seq: &Sequence, src_fps: f64, 
                     item.tilt = Some(tilt);
                 }
             }
-            if !p.keyframes.is_empty() {
+            if let Some(fb_sc) = fb
+                && !keyframes_changed("position", &p.keyframes, fb_sc)
+            {
+                restore_orig_key_prop(fb_sc, item, KeyProp::Pan);
+                restore_orig_key_prop(fb_sc, item, KeyProp::Tilt);
+            } else if !p.keyframes.is_empty() {
                 let (pan_keys, tilt_keys) = extract_position_keyframes(&p.keyframes, src_fps, w, h);
                 set_or_prune_key_prop(item, KeyProp::Pan, pan_keys);
                 set_or_prune_key_prop(item, KeyProp::Tilt, tilt_keys);
@@ -1582,31 +2241,36 @@ fn extract_fresh_motion_opacity(clip: &TrackItem, seq: &Sequence, src_fps: f64, 
             {
                 item.rot = Some(round3(-rot));
             }
-            if !p.keyframes.is_empty() {
-                let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| -v);
-                set_or_prune_key_prop(item, KeyProp::Rot, keys);
-            }
+            sync_fresh_scalar_keyframes("rotation", &p.keyframes, src_fps, fb, item, KeyProp::Rot, |v| -v);
         }
     }
-    if let Some(op_eff) = clip.effect("opacity")
-        && let Some(p) = op_eff.param("opacity")
-    {
-        if let Some(op) = p.value.as_f64()
-            && (op - 100.0).abs() > 1e-4
-        {
-            item.opacity = Some(round3((op / 100.0).clamp(0.0, 1.0)));
+    if let Some(op_eff) = clip.effect("opacity") {
+        if let Some(p) = op_eff.param("opacity") {
+            if let Some(op) = p.value.as_f64()
+                && (op - 100.0).abs() > 1e-4
+            {
+                item.opacity = Some(round3((op / 100.0).clamp(0.0, 1.0)));
+            }
+            sync_fresh_scalar_keyframes("opacity", &p.keyframes, src_fps, fb, item, KeyProp::Opacity, |v| {
+                (v / 100.0).clamp(0.0, 1.0)
+            });
         }
-        if !p.keyframes.is_empty() {
-            let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| (v / 100.0).clamp(0.0, 1.0));
-            set_or_prune_key_prop(item, KeyProp::Opacity, keys);
+        if let Some(p) = op_eff.param("blend")
+            && let ParamValue::Choice(choice) = p.value
+        {
+            if let Some(fb_sc) = fb {
+                if choice != fb_sc.orig_blend {
+                    item.blend_mode = choice_to_blend_mode(choice).map(str::to_string);
+                }
+            } else if let Some(mode) = choice_to_blend_mode(choice) {
+                item.blend_mode = Some(mode.to_string());
+            }
         }
     }
     if let Some(vol) = clip.effect("volume")
         && let Some(p) = vol.param("level")
-        && !p.keyframes.is_empty()
     {
-        let keys = extract_scalar_keyframes(&p.keyframes, src_fps, |v| v);
-        set_or_prune_key_prop(item, KeyProp::GainDb, keys);
+        sync_fresh_scalar_keyframes("level", &p.keyframes, src_fps, fb, item, KeyProp::GainDb, |v| v);
     }
 }
 
@@ -1667,3 +2331,454 @@ fn rebuild_markers(markers: &[Marker], seq_fps: f64, sidecar: Option<&EdjSidecar
     out.sort_by_key(|m| m.frame);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edj::{EdjTimeline, EdjTimelineHeader, EdjTrack};
+    use serde_json::json;
+
+    fn base_timeline() -> EdjTimeline {
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "a".to_string(),
+            EdjSource {
+                name: Some("clip_a.mp4".to_string()),
+                fps: Some(30.0),
+                dur: Some(300),
+                w: Some(1920),
+                h: Some(1080),
+                ..EdjSource::default()
+            },
+        );
+        sources.insert(
+            "ov".to_string(),
+            EdjSource {
+                name: Some("card.webm".to_string()),
+                fps: Some(30.0),
+                dur: Some(150),
+                w: Some(1080),
+                h: Some(1920),
+                alpha: Some(true),
+                ..EdjSource::default()
+            },
+        );
+        let mut tracks = BTreeMap::new();
+        tracks.insert("V1".to_string(), EdjTrack::default());
+        tracks.insert("V2".to_string(), EdjTrack::default());
+        tracks.insert("A1".to_string(), EdjTrack::default());
+        EdjTimeline {
+            edj_version: Some(2),
+            timeline: EdjTimelineHeader {
+                name: Some("WS-13 test".to_string()),
+                fps: 30.0,
+                width: Some(1080),
+                height: Some(1920),
+                duration: None,
+                processing: None,
+                extra: BTreeMap::new(),
+            },
+            sources,
+            tracks,
+            markers: Vec::new(),
+            captions: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn alpha_source_sets_has_alpha_and_exports_back() {
+        let mut tl = base_timeline();
+        tl.tracks.get_mut("V2").unwrap().items.push(EdjItem::new("ov", 0, 90, 0.0));
+        let (project, _) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "test").unwrap();
+
+        let ov_item = project
+            .items
+            .values()
+            .find(|it| it.metadata.get(META_SRC_KEY).map(String::as_str) == Some("ov"))
+            .expect("ov media item");
+        let ItemKind::Media(mc) = &ov_item.kind else { panic!("expected Media") };
+        assert!(mc.info.video.as_ref().unwrap().has_alpha);
+
+        let a_item = project
+            .items
+            .values()
+            .find(|it| it.metadata.get(META_SRC_KEY).map(String::as_str) == Some("a"))
+            .expect("a media item");
+        let ItemKind::Media(mc_a) = &a_item.kind else { panic!("expected Media") };
+        assert!(!mc_a.info.video.as_ref().unwrap().has_alpha);
+
+        let rebuilt = media_clip_to_edj_source(ov_item, mc, 30.0);
+        assert_eq!(rebuilt.alpha, Some(true));
+    }
+
+    #[test]
+    fn blend_mode_imports_and_roundtrips_after_edit() {
+        let mut tl = base_timeline();
+        let mut item = EdjItem::new("ov", 0, 90, 0.0);
+        item.blend_mode = Some("screen".to_string());
+        tl.tracks.get_mut("V2").unwrap().items.push(item);
+
+        let (mut project, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "test").unwrap();
+        {
+            let seq = project.item(seq_id).unwrap().as_sequence().unwrap();
+            let v2_clip = &seq.video_tracks[1].items[0];
+            let op = v2_clip.effect("opacity").expect("opacity effect");
+            assert_eq!(op.param("blend").unwrap().value, ParamValue::Choice(8)); // Screen
+        }
+
+        // Unedited roundtrip keeps "screen".
+        let exported = project_to_edj(&project, seq_id, None).unwrap();
+        assert_eq!(exported.tracks["V2"].items[0].blend_mode.as_deref(), Some("screen"));
+
+        // Editing blend choice in FilmCraft to Multiply (3) syncs back to "multiply".
+        if let Some(ItemKind::Sequence(seq_arc)) = project.item_mut(seq_id).map(|i| &mut i.kind) {
+            let seq = Arc::make_mut(seq_arc);
+            seq.video_tracks[1].items[0]
+                .effect_mut("opacity")
+                .unwrap()
+                .param_mut("blend")
+                .unwrap()
+                .value = ParamValue::Choice(3);
+        }
+        let exported2 = project_to_edj(&project, seq_id, None).unwrap();
+        assert_eq!(exported2.tracks["V2"].items[0].blend_mode.as_deref(), Some("multiply"));
+    }
+
+    #[test]
+    fn fade_in_and_fade_out_generate_video_and_audio_keyframes() {
+        let mut tl = base_timeline();
+        let mut v = EdjItem::new("a", 0, 90, 0.0);
+        v.opacity = Some(0.8);
+        v.fade_in = Some(15);
+        v.fade_out = Some(15);
+        tl.tracks.get_mut("V1").unwrap().items.push(v);
+
+        let mut a = EdjItem::new("a", 0, 90, 0.0);
+        a.fade_in = Some(10);
+        a.fade_out = Some(20);
+        tl.tracks.get_mut("A1").unwrap().items.push(a);
+
+        let (project, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "test").unwrap();
+        let seq = project.item(seq_id).unwrap().as_sequence().unwrap();
+
+        let op_kfs = &seq.video_tracks[0].items[0].effect("opacity").unwrap().param("opacity").unwrap().keyframes;
+        assert_eq!(op_kfs.len(), 4);
+        assert_eq!(op_kfs[0].value.as_f64(), Some(0.0));
+        assert!((op_kfs[1].value.as_f64().unwrap() - 80.0).abs() < 1e-6);
+        assert!((op_kfs[2].value.as_f64().unwrap() - 80.0).abs() < 1e-6);
+        assert_eq!(op_kfs[3].value.as_f64(), Some(0.0));
+
+        let vol_kfs = &seq.audio_tracks[0].items[0].effect("volume").unwrap().param("level").unwrap().keyframes;
+        assert_eq!(vol_kfs.len(), 4);
+        assert_eq!(vol_kfs[0].value.as_f64(), Some(-60.0));
+        assert_eq!(vol_kfs[1].value.as_f64(), Some(0.0));
+        assert_eq!(vol_kfs[3].value.as_f64(), Some(-60.0));
+    }
+
+    #[test]
+    fn asc_cdl_grade_crop_and_flip_bridge_to_effects() {
+        let mut tl = base_timeline();
+        let mut v = EdjItem::new("a", 0, 90, 0.0);
+        v.grade = Some(EdjGrade {
+            lift: [0.05, 0.0, -0.05],
+            gamma: [1.0, 1.05, 0.95],
+            gain: [1.2, 1.0, 0.9],
+            offset: [0.05, 0.05, 0.05],
+            contrast: 1.15,
+            sat: 1.25,
+            ..EdjGrade::default()
+        });
+        v.crop = Some(EdjCrop::Rect([0.1, 0.05, 0.1, 0.05]));
+        v.flip = Some("h".to_string());
+        tl.tracks.get_mut("V1").unwrap().items.push(v);
+
+        let (project, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "test").unwrap();
+        let clip = &project.item(seq_id).unwrap().as_sequence().unwrap().video_tracks[0].items[0];
+
+        let lum = clip.effect("lumetri").expect("lumetri effect");
+        assert!((lum.param("contrast").unwrap().value.as_f64().unwrap() - 15.0).abs() < 1e-4);
+        assert!((lum.param("saturation").unwrap().value.as_f64().unwrap() - 125.0).abs() < 1e-4);
+        assert!(lum.param("exposure").unwrap().value.as_f64().unwrap() > 0.1);
+        assert!(lum.param("wheel_shadows").unwrap().value.as_vec2().is_some());
+
+        let crop = clip.effect("crop").expect("crop effect");
+        assert!((crop.param("left").unwrap().value.as_f64().unwrap() - 10.0).abs() < 1e-4);
+        assert!((crop.param("top").unwrap().value.as_f64().unwrap() - 5.0).abs() < 1e-4);
+
+        assert!(clip.effect("horizontal_flip").is_some());
+    }
+
+    #[test]
+    fn plan_framing_and_fx_bridge_to_filmcraft_effects() {
+        let mut tl = base_timeline();
+        let mut v = EdjItem::new("a", 0, 90, 0.0);
+        v.extra.insert("frame".to_string(), json!("letterbox"));
+        v.extra.insert(
+            "fx".to_string(),
+            json!([
+                { "type": "punch", "at": 0.5, "amount": 1.25 },
+                { "type": "blur", "at": 1.0, "dur": 0.5, "amount": 0.5 },
+                { "type": "flash", "at": 0.0, "dur": 0.2 }
+            ]),
+        );
+        tl.tracks.get_mut("V1").unwrap().items.push(v);
+
+        let (project, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "test").unwrap();
+        let clip = &project.item(seq_id).unwrap().as_sequence().unwrap().video_tracks[0].items[0];
+
+        let crop = clip.effect("crop").expect("letterbox crop");
+        assert!(crop.param("top").unwrap().value.as_f64().unwrap() > 0.0);
+        assert!(crop.param("bottom").unwrap().value.as_f64().unwrap() > 0.0);
+
+        let scale_kfs = &clip.effect("motion").unwrap().param("scale").unwrap().keyframes;
+        assert!(scale_kfs.len() >= 2, "punch should emit scale keyframes");
+        assert!(clip.effect("gaussian_blur").is_some());
+        assert!(clip.effect("brightness_contrast").is_some());
+    }
+
+    #[test]
+    fn shake_fx_roundtrip_is_idempotent_without_zoom_compounding() {
+        let mut tl = base_timeline();
+        let mut c0 = EdjItem::new("a", 0, 90, 0.0);
+        c0.extra.insert(
+            "fx".to_string(),
+            json!([{ "type": "shake", "at": 0.2, "dur": 0.3, "amount": 0.5 }]),
+        );
+        let mut c1 = EdjItem::new("a", 90, 90, 90.0);
+        c1.zoom = Some(1.25);
+        c1.extra.insert(
+            "fx".to_string(),
+            json!([{ "type": "shake", "at": 0.1, "dur": 0.4, "amount": 0.75 }]),
+        );
+        tl.tracks.get_mut("V1").unwrap().items.extend([c0, c1]);
+
+        let mut cur = tl;
+        for round in 0..3 {
+            let (project, seq_id) = edj_to_project_with_seq(&cur, &BTreeMap::new(), "shake").unwrap();
+            let seq = project.item(seq_id).unwrap().as_sequence().unwrap();
+            let s0 = seq.video_tracks[0].items[0]
+                .effect("motion")
+                .unwrap()
+                .param("scale")
+                .unwrap()
+                .value
+                .as_f64()
+                .unwrap();
+            let s1 = seq.video_tracks[0].items[1]
+                .effect("motion")
+                .unwrap()
+                .param("scale")
+                .unwrap()
+                .value
+                .as_f64()
+                .unwrap();
+            assert!((s0 - 110.0).abs() < 1e-4, "round {round}: clip 0 scale compounded to {s0}");
+            assert!((s1 - 141.25).abs() < 1e-4, "round {round}: clip 1 scale compounded to {s1}");
+
+            let saved = project_to_edj(&project, seq_id, Some(&cur)).unwrap();
+            assert_eq!(saved.tracks["V1"].items[0].zoom, None, "round {round}: clip 0 base zoom drifted");
+            assert_eq!(saved.tracks["V1"].items[0].keys, None, "round {round}: clip 0 synthetic shake keys leaked");
+            assert_eq!(saved.tracks["V1"].items[1].zoom, Some(1.25), "round {round}: clip 1 base zoom drifted");
+            assert_eq!(saved.tracks["V1"].items[1].keys, None, "round {round}: clip 1 synthetic shake keys leaked");
+            cur = saved;
+        }
+
+        // Editing scale on a shake clip saves base zoom (dividing out shake overscan) and stays idempotent on reload.
+        let (mut project, seq_id) = edj_to_project_with_seq(&cur, &BTreeMap::new(), "shake-edit").unwrap();
+        if let Some(ItemKind::Sequence(seq_arc)) = project.item_mut(seq_id).map(|i| &mut i.kind) {
+            let seq = Arc::make_mut(seq_arc);
+            seq.video_tracks[0].items[0]
+                .effect_mut("motion")
+                .unwrap()
+                .param_mut("scale")
+                .unwrap()
+                .value = ParamValue::Float(132.0); // 1.2 base zoom * 1.1 shake overscan
+        }
+        let saved_after_edit = project_to_edj(&project, seq_id, Some(&cur)).unwrap();
+        assert_eq!(saved_after_edit.tracks["V1"].items[0].zoom, Some(1.2));
+
+        let (reloaded, reloaded_seq) = edj_to_project_with_seq(&saved_after_edit, &BTreeMap::new(), "shake-reload").unwrap();
+        let reloaded_scale = reloaded
+            .item(reloaded_seq)
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .video_tracks[0]
+            .items[0]
+            .effect("motion")
+            .unwrap()
+            .param("scale")
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap();
+        assert!((reloaded_scale - 132.0).abs() < 1e-4, "reloaded scale was {reloaded_scale}");
+        let resaved = project_to_edj(&reloaded, reloaded_seq, Some(&saved_after_edit)).unwrap();
+        assert_eq!(resaved.tracks["V1"].items[0].zoom, Some(1.2));
+    }
+
+    #[test]
+    fn split_clip_keeps_fade_in_on_left_fade_out_on_right_and_does_not_double_fades_or_insets() {
+        let mut tl = base_timeline();
+        let mut v = EdjItem::new("a", 0, 90, 0.0);
+        v.fade_in = Some(15);
+        v.fade_out = Some(20);
+        v.extra.insert("frame".to_string(), json!("inset"));
+        tl.tracks.get_mut("V1").unwrap().items.push(v);
+
+        let mut a = EdjItem::new("a", 0, 90, 0.0);
+        a.fade_in = Some(10);
+        a.fade_out = Some(18);
+        tl.tracks.get_mut("A1").unwrap().items.push(a);
+
+        let (mut project, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "split-test").unwrap();
+        let fps = tl.fps();
+
+        // Simulate FilmCraft razor split at frame 45 on both V1[0] and A1[0].
+        let right_v_id = ClipId(project.alloc_id());
+        let right_a_id = ClipId(project.alloc_id());
+        {
+            let seq = project.sequence_mut(seq_id).unwrap();
+            let cut = frame_to_tick(45, fps);
+
+            let mut right_v = seq.video_tracks[0].items[0].clone();
+            seq.video_tracks[0].items[0].duration = cut;
+            right_v.id = right_v_id;
+            right_v.start = cut;
+            right_v.duration = frame_to_tick(45, fps);
+            right_v.source_in = Tick(right_v.source_in.0 + cut.0);
+            seq.video_tracks[0].items.insert(1, right_v);
+
+            let mut right_a = seq.audio_tracks[0].items[0].clone();
+            seq.audio_tracks[0].items[0].duration = cut;
+            right_a.id = right_a_id;
+            right_a.start = cut;
+            right_a.duration = frame_to_tick(45, fps);
+            right_a.source_in = Tick(right_a.source_in.0 + cut.0);
+            seq.audio_tracks[0].items.insert(1, right_a);
+        }
+
+        let exported = project_to_edj(&project, seq_id, Some(&tl)).unwrap();
+        let v_items = &exported.tracks["V1"].items;
+        assert_eq!(v_items.len(), 2);
+        assert_eq!(v_items[0].fade_in, Some(15));
+        assert_eq!(v_items[0].fade_out, None, "left split half must drop fade_out");
+        assert_eq!(v_items[0].keys, None, "left split half must not duplicate fades into keys");
+        assert_eq!(v_items[0].extra.get("frame"), Some(&json!("inset")));
+        assert_eq!(v_items[0].zoom, None, "left split half must not write zoom on top of inset");
+
+        assert_eq!(v_items[1].fade_in, None, "right split half must drop fade_in");
+        assert_eq!(v_items[1].fade_out, Some(20));
+        assert_eq!(v_items[1].keys, None, "right split half must not duplicate fades into keys");
+        assert_eq!(v_items[1].extra.get("frame"), Some(&json!("inset")));
+        assert_eq!(v_items[1].zoom, None, "right split half must not write zoom=0.75 on top of inset");
+
+        let a_items = &exported.tracks["A1"].items;
+        assert_eq!(a_items.len(), 2);
+        assert_eq!(a_items[0].fade_in, Some(10));
+        assert_eq!(a_items[0].fade_out, None, "left audio split half must drop fade_out");
+        assert_eq!(a_items[0].keys, None);
+        assert_eq!(a_items[1].fade_in, None, "right audio split half must drop fade_in");
+        assert_eq!(a_items[1].fade_out, Some(18));
+        assert_eq!(a_items[1].keys, None, "right audio split half must not duplicate fades into keys");
+
+        // Reloading and splitting into 3 pieces keeps fade_in on piece 0, neither on piece 1, fade_out on piece 2.
+        let (reloaded, r_seq_id) = edj_to_project_with_seq(&exported, &BTreeMap::new(), "split-reload").unwrap();
+        let r_seq = reloaded.item(r_seq_id).unwrap().as_sequence().unwrap();
+        assert_eq!(r_seq.video_tracks[0].items[0].effect("opacity").unwrap().param("opacity").unwrap().keyframes.len(), 2);
+        assert_eq!(r_seq.video_tracks[0].items[1].effect("opacity").unwrap().param("opacity").unwrap().keyframes.len(), 2);
+        assert!((r_seq.video_tracks[0].items[1].effect("motion").unwrap().param("scale").unwrap().value.as_f64().unwrap() - 75.0).abs() < 1e-4);
+
+        // 3-way split on original project (split right half again at frame 70)
+        let third_v_id = ClipId(project.alloc_id());
+        {
+            let seq = project.sequence_mut(seq_id).unwrap();
+            let mid_len = frame_to_tick(25, fps);
+            let mut third_v = seq.video_tracks[0].items[1].clone();
+            seq.video_tracks[0].items[1].duration = mid_len;
+            third_v.id = third_v_id;
+            third_v.start = frame_to_tick(70, fps);
+            third_v.duration = frame_to_tick(20, fps);
+            third_v.source_in = Tick(third_v.source_in.0 + mid_len.0);
+            seq.video_tracks[0].items.insert(2, third_v);
+        }
+        let exported3 = project_to_edj(&project, seq_id, Some(&tl)).unwrap();
+        let v3 = &exported3.tracks["V1"].items;
+        assert_eq!(v3.len(), 3);
+        assert_eq!((v3[0].fade_in, v3[0].fade_out, v3[0].zoom), (Some(15), None, None));
+        assert_eq!((v3[1].fade_in, v3[1].fade_out, v3[1].zoom), (None, None, None));
+        assert_eq!((v3[2].fade_in, v3[2].fade_out, v3[2].zoom), (None, Some(20), None));
+    }
+
+    #[test]
+    fn duplicate_clip_preserves_fades_insets_and_shake_without_doubling() {
+        let mut tl = base_timeline();
+        let mut v = EdjItem::new("a", 0, 90, 0.0);
+        v.fade_in = Some(12);
+        v.fade_out = Some(15);
+        v.extra.insert("frame".to_string(), json!("inset"));
+        v.extra.insert(
+            "fx".to_string(),
+            json!([{ "type": "shake", "at": 0.1, "dur": 0.3, "amount": 0.5 }]),
+        );
+        tl.tracks.get_mut("V1").unwrap().items.push(v);
+
+        let mut a = EdjItem::new("a", 0, 90, 0.0);
+        a.fade_in = Some(10);
+        a.fade_out = Some(12);
+        tl.tracks.get_mut("A1").unwrap().items.push(a);
+
+        let (mut project, seq_id) = edj_to_project_with_seq(&tl, &BTreeMap::new(), "dup-test").unwrap();
+        let fps = tl.fps();
+
+        // Simulate FilmCraft duplicate (Option-drag / copy_items) placed immediately adjacent at rec = 90.
+        let dup_v_id = ClipId(project.alloc_id());
+        let dup_a_id = ClipId(project.alloc_id());
+        {
+            let seq = project.sequence_mut(seq_id).unwrap();
+            let mut dup_v = seq.video_tracks[0].items[0].clone();
+            dup_v.id = dup_v_id;
+            dup_v.start = frame_to_tick(90, fps);
+            seq.video_tracks[0].items.push(dup_v);
+
+            let mut dup_a = seq.audio_tracks[0].items[0].clone();
+            dup_a.id = dup_a_id;
+            dup_a.start = frame_to_tick(90, fps);
+            seq.audio_tracks[0].items.push(dup_a);
+        }
+
+        let exported = project_to_edj(&project, seq_id, Some(&tl)).unwrap();
+        let v_items = &exported.tracks["V1"].items;
+        assert_eq!(v_items.len(), 2);
+        for (idx, it) in v_items.iter().enumerate() {
+            assert_eq!(it.fade_in, Some(12), "V1[{idx}] fade_in");
+            assert_eq!(it.fade_out, Some(15), "V1[{idx}] fade_out");
+            assert_eq!(it.keys, None, "V1[{idx}] must not double fades or shake into keys");
+            assert_eq!(it.extra.get("frame"), Some(&json!("inset")), "V1[{idx}] frame");
+            assert_eq!(it.zoom, None, "V1[{idx}] must not write inset/shake scale into zoom");
+        }
+
+        let a_items = &exported.tracks["A1"].items;
+        assert_eq!(a_items.len(), 2);
+        for (idx, it) in a_items.iter().enumerate() {
+            assert_eq!(it.fade_in, Some(10), "A1[{idx}] fade_in");
+            assert_eq!(it.fade_out, Some(12), "A1[{idx}] fade_out");
+            assert_eq!(it.keys, None, "A1[{idx}] must not double audio fades into keys");
+        }
+
+        // Reload -> Save again stays idempotent (75.0 inset * 1.1 shake = 82.5 scale on both clips).
+        let (reloaded, r_seq_id) = edj_to_project_with_seq(&exported, &BTreeMap::new(), "dup-reload").unwrap();
+        let r_seq = reloaded.item(r_seq_id).unwrap().as_sequence().unwrap();
+        for (idx, clip) in r_seq.video_tracks[0].items.iter().enumerate() {
+            let s = clip.effect("motion").unwrap().param("scale").unwrap().value.as_f64().unwrap();
+            assert!((s - 82.5).abs() < 1e-4, "reloaded V1[{idx}] scale was {s}");
+        }
+        let resaved = project_to_edj(&reloaded, r_seq_id, Some(&exported)).unwrap();
+        for (idx, it) in resaved.tracks["V1"].items.iter().enumerate() {
+            assert_eq!(it.zoom, None, "resaved V1[{idx}] zoom");
+            assert_eq!(it.keys, None, "resaved V1[{idx}] keys");
+        }
+    }
+}
+

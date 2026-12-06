@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { AuthVars } from "./auth";
 import { env } from "./lib/env";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
+import { writeJsonAtomic } from "./lib/write-json";
 import type { SessionUser } from "./users";
 
 /**
@@ -48,8 +49,7 @@ async function read(id: string): Promise<StorySplit | null> {
 }
 
 async function save(split: StorySplit) {
-  await mkdir(DIR, { recursive: true });
-  await writeFile(file(split.id), JSON.stringify(split));
+  await writeJsonAtomic(file(split.id), split);
 }
 
 /** Own splits; admins reach anyone's by id, as in the other apps. */

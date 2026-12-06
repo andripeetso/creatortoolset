@@ -28,21 +28,37 @@ import {
   type Selection,
 } from "../../contracts/providers";
 import { env, serverKind } from "./env";
-import { deviceExists, deviceOf, isThisMachine } from "./devices";
+import { canClaimFor, deviceExists, deviceOf, deviceScopeOf, isSharedDevice, isThisMachine } from "./devices";
 import { agyModels, agyModelsCached } from "./antigravity";
 import { claudeLoginModels, claudeModelsCached } from "./local-ai";
+import * as workspaces from "./workspaces";
+import type { Workspace } from "../../contracts/workspaces";
 import { USERNAME_RE, announceAdmins, findUser } from "../users";
 import { driverKinds, providerPresets } from "./plugin";
 import { announce } from "./sync";
 
 /**
  * The AI providers (contracts/providers.ts): which coding-agent CLI on a Mac answers each job, signed in as which
- * identity, with which model and effort. Two scopes of settings: the workspace's ($DATA_DIR/ai-providers.json, the
- * admins') and each account's own ($DATA_DIR/ai-providers/<username>.json). An instance runs on a device
- * (devices.ts); one with no device runs nowhere until a Mac is picked.
+ * identity, with which model and effort. Three scopes of settings: the global workspace's ($DATA_DIR/ai-providers.json,
+ * the admins'), per-workspace shared pools ($DATA_DIR/ai-providers/ws-<id>.json, scope "ws:<id>"), and each account's
+ * own ($DATA_DIR/ai-providers/<username>.json). An instance runs on a device (devices.ts); one with no device runs
+ * nowhere until a Mac is picked.
  */
 
-const FILE = (scope: Scope) => (scope === "workspace" ? path.join(env.dataDir, "ai-providers.json") : path.join(env.dataDir, "ai-providers", `${scope}.json`));
+const WS_SCOPE_RE = /^ws:([\w-]{1,100})$/;
+
+/** Builds the provider settings scope for a specific workspace id (`ws:<id>`). */
+export const workspaceScope = (workspaceId: string): Scope => `ws:${workspaceId}`;
+
+/** Extracts the workspace id from a `ws:<id>` provider scope, or null for global/user scopes. */
+export const workspaceIdOfScope = (scope: Scope): string | null => WS_SCOPE_RE.exec(scope)?.[1] ?? null;
+
+const FILE = (scope: Scope) => {
+  if (scope === "workspace") return path.join(env.dataDir, "ai-providers.json");
+  const wsId = workspaceIdOfScope(scope);
+  if (wsId) return path.join(env.dataDir, "ai-providers", `ws-${wsId}.json`);
+  return path.join(env.dataDir, "ai-providers", `${scope}.json`);
+};
 
 const saved = new Map<Scope, ProviderSettings | null>();
 const checks: Record<string, ProviderCheck> = {};
@@ -68,8 +84,8 @@ function writeAtomic(file: string, data: unknown): Promise<void> {
   return run;
 }
 
-/** "workspace", or a username (its own). Anything else (a path, a reserved word) has no settings. */
-const validScope = (scope: Scope) => scope === "workspace" || USERNAME_RE.test(scope);
+/** "workspace", "ws:<workspaceId>", or a username (its own). Anything else (a path, a reserved word) has no settings. */
+const validScope = (scope: Scope) => scope === "workspace" || WS_SCOPE_RE.test(scope) || USERNAME_RE.test(scope);
 
 /** What is saved for a scope, read once; null = nothing saved (the workspace then uses DEFAULT_SETTINGS). */
 function savedFor(scope: Scope): ProviderSettings | null {
@@ -98,6 +114,9 @@ export function providerSettings(): ProviderSettings {
   return savedFor("workspace") ?? structuredClone(DEFAULT_SETTINGS);
 }
 
+/** Per-workspace provider settings (`ws:<workspaceId>`), or null when none are saved. */
+export const workspaceProviderSettings = (workspaceId: string): ProviderSettings | null => savedFor(workspaceScope(workspaceId));
+
 /** An account's own settings, or null when it has none. */
 export const ownSettings = (username: string): ProviderSettings | null => savedFor(username);
 
@@ -125,11 +144,23 @@ export async function saveSettings(s: ProviderSettings, scope: Scope = "workspac
   for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`) && !keptIds.has(k.slice(scope.length + 1))) delete checks[k];
 }
 
+/** Saves per-workspace shared provider settings (`ws:<workspaceId>`). */
+export const saveWorkspaceSettings = (workspaceId: string, s: ProviderSettings): Promise<void> => saveSettings(s, workspaceScope(workspaceId));
+
+/** Drops per-workspace shared provider settings (`ws:<workspaceId>`). */
+export async function dropWorkspaceSettings(workspaceId: string): Promise<void> {
+  const scope = workspaceScope(workspaceId);
+  if (!validScope(scope)) throw new Error("Not a provider scope");
+  await rm(FILE(scope), { force: true });
+  saved.delete(scope);
+  for (const k of Object.keys(checks)) if (k.startsWith(`${scope}:`)) delete checks[k];
+}
+
 /** Setup's "Connected": an enabled instance of this account's own whose last check passed. Survives a restart. */
 export const connectedOwn = (username: string): boolean => (ownSettings(username)?.instances ?? []).some((i) => i.enabled && i.lastCheck?.ok);
 
 export async function dropOwnSettings(username: string): Promise<void> {
-  if (!validScope(username) || username === "workspace") throw new Error("Not a provider scope");
+  if (!validScope(username) || username === "workspace" || WS_SCOPE_RE.test(username)) throw new Error("Not a provider scope");
   await rm(FILE(username), { force: true });
   saved.delete(username);
   for (const k of Object.keys(checks)) if (k.startsWith(`${username}:`)) delete checks[k];
@@ -146,8 +177,8 @@ const NOTE_MS = 10 * 60_000;
  */
 export async function noteCallOutcome(scope: Scope, instance: string, ok: boolean, error?: string, note?: string): Promise<void> {
   const key = `${scope}:${instance}`;
-  const saved = (scope === "workspace" ? providerSettings() : ownSettings(scope))?.instances.find((i) => i.id === instance)?.lastCheck;
-  const prev = checks[key] ?? saved;
+  const savedCheck = (scope === "workspace" ? providerSettings() : savedFor(scope))?.instances.find((i) => i.id === instance)?.lastCheck;
+  const prev = checks[key] ?? savedCheck;
   const sameResult = prev?.ok === ok && (prev.note ?? "") === (note ?? "") && (ok || (checks[key]?.error ?? "") === (error ?? "").slice(0, 300));
   if (prev && sameResult && Date.now() - prev.at < NOTE_MS) return;
   await recordCheck(key, { ok, ms: 0, at: Date.now(), ...(error ? { error: error.slice(0, 300) } : {}), ...(note ? { note } : {}) });
@@ -155,10 +186,10 @@ export async function noteCallOutcome(scope: Scope, instance: string, ok: boolea
 /** Keeps a check (Settings shows it) and, on the instance it was for, its `lastCheck` (kept across restarts). */
 export async function recordCheck(key: string, c: ProviderCheck): Promise<void> {
   checks[key] = c;
-  const at = key.indexOf(":");
+  const at = key.lastIndexOf(":");
   const scope: Scope = at < 0 ? "workspace" : key.slice(0, at);
   const id = at < 0 ? key : key.slice(at + 1);
-  const s = scope === "workspace" ? providerSettings() : ownSettings(scope);
+  const s = scope === "workspace" ? providerSettings() : savedFor(scope);
   if (!s?.instances.some((i) => i.id === id)) return;
   const was = s.instances.find((i) => i.id === id)?.lastCheck;
   const instances = s.instances.map((i) => (i.id === id ? { ...i, lastCheck: { ok: c.ok, at: c.at, ms: c.ms, ...(c.note ? { note: c.note.slice(0, 200) } : {}) } } : i));
@@ -167,7 +198,7 @@ export async function recordCheck(key: string, c: ProviderCheck): Promise<void> 
   // team's AI is shown to the admins only (api/providers.ts viewFor), so they are the ones told
   // a plan's limit reached or over (the note) is news too
   if (was?.ok === c.ok && (was.note ?? "") === (c.note ?? "")) return;
-  if (scope === "workspace") announceAdmins("providers");
+  if (scope === "workspace" || WS_SCOPE_RE.test(scope)) announceAdmins("providers");
   else announce(scope, "providers");
 }
 
@@ -216,12 +247,40 @@ export const MODEL_RE = /^[A-Za-z0-9._/:-]{1,80}$/;
 export const deviceIdOf = (i: ProviderInstance): string => i.device ?? "";
 
 /**
- * Whether a device may run a scope's providers: the workspace's are an admin's Macs; an account's own are its own Macs.
+ * Whether a device may run a scope's providers:
+ * - "workspace": the workspace's own Mac, an admin's Mac, or a shared pool device.
+ * - "ws:<workspaceId>": a shared pool device authorized for that workspace, an admin's Mac, or the workspace's own Mac.
+ * - "<username>": that account's own Macs.
  */
-export function belongsTo(scope: Scope, deviceId: string): boolean {
+export function belongsTo(scope: Scope, deviceId: string, actor?: string): boolean {
   const d = deviceOf(deviceId);
   if (!d) return false;
-  if (scope === "workspace") return d.owner === "workspace" || findUser(d.owner)?.role === "admin";
+  if (scope === "workspace") {
+    if (actor !== undefined) {
+      if (d.owner === actor) return true;
+      if (isSharedDevice(d)) return canClaimFor(d, { actor });
+      return (d.owner === "workspace" || findUser(d.owner)?.role === "admin") && findUser(actor)?.role === "admin";
+    }
+    return d.owner === "workspace" || findUser(d.owner)?.role === "admin" || isSharedDevice(d);
+  }
+  const wsId = workspaceIdOfScope(scope);
+  if (wsId) {
+    if (actor !== undefined) {
+      if (isSharedDevice(d)) return canClaimFor(d, { actor, workspaceId: wsId });
+      if (d.owner === "workspace") return findUser(actor)?.role === "admin";
+      return d.owner === actor && workspaces.workspaceRoleOf(actor, wsId) !== null;
+    }
+    if (d.owner === "workspace") return true;
+    if (isSharedDevice(d)) {
+      if (deviceScopeOf(d) === "workspace") {
+        const allowed = d.workspaceIds ?? [];
+        if (allowed.includes(wsId)) return true;
+        return workspacesForMember(d.owner).some((w) => allowed.includes(w.id) && workspaces.workspaceRoleOf(d.owner, wsId) !== null);
+      }
+      return workspaces.workspaceRoleOf(d.owner, wsId) !== null;
+    }
+    return false;
+  }
   return d.owner === scope;
 }
 
@@ -428,6 +487,67 @@ export interface Route {
   source: "own" | "job" | "default" | "fallback";
 }
 
+function workspacesForMember(username: string): Workspace[] {
+  try {
+    const mod = workspaces as typeof workspaces & { workspacesOf?: (u: string) => Workspace[] };
+    if (typeof mod.workspacesOf === "function") return mod.workspacesOf(username);
+    const w = workspaces.workspaceOf(username);
+    return w ? [w] : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeWorkspaceById(id: string): Workspace | null {
+  try {
+    return workspaces.workspaceById(id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether workspace spend caps or tool restrictions block `name` from using a workspace-level shared AI provider.
+ * Returns a plain refusal reason when blocked, or null when allowed.
+ */
+export function workspaceSpendRefusal(name: string, job: JobId, workspaceId?: string | null): string | null {
+  try {
+    const left = workspaces.budgetLeft(name, workspaceId ?? undefined);
+    if (left !== null && left <= 0) return "Budget used up this month: ask the admin";
+    const team = (workspaceId ? safeWorkspaceById(workspaceId) : null) ?? workspaces.workspaceOf(name);
+    if (!team) return null;
+    const held = typeof workspaces.reservedSpend === "function" ? workspaces.reservedSpend(team.id) : 0;
+    if (team.budgetUsd !== undefined && team.budgetUsd - (workspaces.teamSpentThisMonth(team) + held) <= 0) {
+      return "Team budget used up this month: ask the admin";
+    }
+    if (team.aiTools && !team.aiTools.includes(job)) {
+      return `${JOBS.find((j) => j.id === job)?.label ?? job} is disabled for this workspace's AI: ask the admin`;
+    }
+  } catch {
+    // corrupt workspaces.json: refuse nothing here so personal routes stay intact
+  }
+  return null;
+}
+
+/** Workspace ids whose per-workspace provider settings (`ws:<id>`) `name` is authorized to access. */
+function authorizedWorkspaceIds(name: string, admin: boolean, workspaceId?: string | null): string[] {
+  const out: string[] = [];
+  const add = (id: string | null | undefined) => {
+    if (id && !out.includes(id)) out.push(id);
+  };
+  const teams = workspacesForMember(name);
+  if (workspaceId) {
+    const team = safeWorkspaceById(workspaceId);
+    if (team) {
+      if (workspaces.memberIn(team, name)) add(workspaceId);
+    } else if (admin || workspaces.workspaceRoleOf(name, workspaceId) !== null) {
+      add(workspaceId);
+    }
+  }
+  for (const w of teams) add(w.id);
+  return out;
+}
+
 /**
  * An instance can run for a scope: on, a CLI that runs, and a Mac that exists and belongs to that scope. With `owner`,
  * only a Mac that account paired or the workspace's own Mac (an admin's workspace providers, never another admin's).
@@ -435,8 +555,17 @@ export interface Route {
 const usable = (scope: Scope, i: ProviderInstance, owner?: string): boolean =>
   i.enabled && runs(i.driver) && !!deviceIdOf(i) && belongsTo(scope, deviceIdOf(i)) && (owner === undefined || [owner, "workspace"].includes(deviceOf(deviceIdOf(i))?.owner ?? ""));
 
-function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, owner?: string): Route | null {
-  const runnable = s.instances.filter((i) => usable(scope, i, owner));
+/** Whether an instance on a shared pool device may answer `name` (authorized via `canClaimFor`). */
+const usableShared = (scope: Scope, i: ProviderInstance, name: string, workspaceId?: string | null): boolean => {
+  if (!i.enabled || !runs(i.driver)) return false;
+  const devId = deviceIdOf(i);
+  if (!devId || !belongsTo(scope, devId, name)) return false;
+  const dev = deviceOf(devId);
+  if (!dev || !isSharedDevice(dev)) return false;
+  return canClaimFor(dev, { actor: name, workspaceId: workspaceId ?? workspaceIdOfScope(scope) });
+};
+
+function pickFrom(scope: Scope, s: ProviderSettings, runnable: ProviderInstance[], job: JobId, own?: Selection): Route | null {
   if (!runnable.length) return null;
   const candidates: Array<readonly [Selection | undefined, Route["source"]]> = [
     [own, "own"],
@@ -457,50 +586,122 @@ function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, ow
   return { scope, selection: { instance: instance.id, model, effort }, instance, device, source: "fallback" };
 }
 
+function pick(scope: Scope, s: ProviderSettings, job: JobId, own?: Selection, owner?: string): Route | null {
+  return pickFrom(scope, s, s.instances.filter((i) => usable(scope, i, owner)), job, own);
+}
+
+function pickSharedWorkspaceRoute(name: string, admin: boolean, job: JobId, own?: Selection, workspaceId?: string | null): Route | null {
+  // 1. Per-workspace provider settings (`ws:<workspaceId>`) on shared pool devices
+  for (const wsId of authorizedWorkspaceIds(name, admin, workspaceId)) {
+    const scope = workspaceScope(wsId);
+    const s = savedFor(scope);
+    if (!s) continue;
+    const runnable = s.instances.filter((i) => usableShared(scope, i, name, wsId));
+    const hit = pickFrom(scope, s, runnable, job, own);
+    if (hit) return hit;
+  }
+  // 2. Global "workspace" settings on explicitly shared ("workspace" | "org") compute pool devices
+  const ws = providerSettings();
+  const sharedRunnable = ws.instances.filter((i) => usableShared("workspace", i, name, workspaceId));
+  return pickFrom("workspace", ws, sharedRunnable, job, own);
+}
+
+/** Whether a workspace-level shared provider exists for `name` (ignoring spend caps), used to surface budget refusals cleanly. */
+export function hasWorkspaceProviderFor(name: string, admin: boolean, job: JobId, workspaceId?: string | null): boolean {
+  return !!pickSharedWorkspaceRoute(name, admin, job, undefined, workspaceId);
+}
+
 /**
- * Who answers an account's job (aiFor): its own providers when it has a runnable one on its own Macs; else, for an
- * admin only, the workspace's providers that run on the admin's own Macs. Nobody named = null: background work always
- * names whose work it is. Never another person's logins: a member gets null here and runs on its own key or not at all
- * (aiFor), since a subscription login serves only the person who signed in to it (Anthropic's terms).
- * Null = no provider for this account.
+ * Who answers an account's job (aiFor):
+ * 1. Explicit `own` selection (if authorized in personal, workspace-pool, or admin workspace settings).
+ * 2. Account's own providers on its own Macs.
+ * 3. Workspace-level shared providers (per-workspace `ws:<id>` or shared-scope devices in `"workspace"` settings)
+ *    for authorized workspace members, respecting per-member and per-workspace spend caps.
+ * 4. Admin fallback on `"workspace"` settings (the admin's own Macs or `"workspace"`-owned Macs).
+ * Personal Macs (scope "personal", default) are never routed to another account.
  */
-export function routeFor(name: string | undefined, admin: boolean, job: JobId, own?: Selection): Route | null {
+export function routeFor(name: string | undefined, admin: boolean, job: JobId, own?: Selection, workspaceId?: string | null): Route | null {
   if (!name) return null;
   if (own) {
-    const chosen = routeForInstance(name, admin, job, own);
+    const chosen = routeForInstance(name, admin, job, own, workspaceId);
     if (chosen?.instance.id === own.instance) return chosen;
   }
   const mine = ownSettings(name);
   const r = mine && pick(name, mine, job, own);
   if (r) return r;
+  if (!workspaceSpendRefusal(name, job, workspaceId)) {
+    const shared = pickSharedWorkspaceRoute(name, admin, job, own, workspaceId);
+    if (shared) return shared;
+  }
   if (!admin) return null;
   return pick("workspace", providerSettings(), job, own, name);
 }
 
 /**
- * The route for one chosen AI (a scheduled task's): the set that holds that instance, the account's own or, for an
- * admin, the workspace's. The caller checks the instance it got back: pick() moves on to another AI when the chosen
- * one can't run, and a task must not.
+ * The route for one chosen AI (a scheduled task's): the set that holds that instance, the account's own, an authorized
+ * workspace shared pool, or (for an admin) the global workspace's. The caller checks the instance it got back: pick()
+ * moves on to another AI when the chosen one can't run, and a task must not.
  */
-export function routeForInstance(name: string, admin: boolean, job: JobId, sel: Selection): Route | null {
+export function routeForInstance(name: string, admin: boolean, job: JobId, sel: Selection, workspaceId?: string | null): Route | null {
   const mine = ownSettings(name);
   if (mine?.instances.some((i) => i.id === sel.instance)) return pick(name, mine, job, sel);
+  if (!workspaceSpendRefusal(name, job, workspaceId)) {
+    for (const wsId of authorizedWorkspaceIds(name, admin, workspaceId)) {
+      const scope = workspaceScope(wsId);
+      const s = savedFor(scope);
+      if (s?.instances.some((i) => i.id === sel.instance)) {
+        return pickFrom(scope, s, s.instances.filter((i) => usableShared(scope, i, name, wsId)), job, sel);
+      }
+    }
+    const ws = providerSettings();
+    if (ws.instances.some((i) => i.id === sel.instance && usableShared("workspace", i, name, workspaceId))) {
+      return pickFrom("workspace", ws, ws.instances.filter((i) => usableShared("workspace", i, name, workspaceId)), job, sel);
+    }
+  }
   return admin ? pick("workspace", providerSettings(), job, sel, name) : null;
 }
 
 /**
  * The other instances a job may move to when its own hits a usage limit (only an exhausted usage window falls back).
- * They stay on the same Mac owner's logins as the instance that hit the limit, so a workspace call never moves to
- * another admin's subscription.
+ * For personal devices, they stay on the same Mac owner's logins; for shared pool devices in a workspace scope,
+ * they may fall back to other shared pool devices in the same scope.
  */
-export function limitFallbacks(scope: Scope, after: ProviderInstance, model: string): Array<{ instance: ProviderInstance; model: string; device: string }> {
-  const s = scope === "workspace" ? providerSettings() : ownSettings(scope);
+export function limitFallbacks(
+  scope: Scope,
+  after: ProviderInstance,
+  model: string,
+  actor?: string,
+  workspaceId?: string | null,
+): Array<{ instance: ProviderInstance; model: string; device: string }> {
+  const s = scope === "workspace" ? providerSettings() : savedFor(scope);
   if (!s) return [];
-  const owner = deviceOf(deviceIdOf(after))?.owner;
+  const afterDev = deviceOf(deviceIdOf(after));
+  const owner = afterDev?.owner;
   if (!owner) return [];
+  const afterShared = isSharedDevice(afterDev);
+  const targetWsId = workspaceId ?? workspaceIdOfScope(scope);
+  const afterWsIds = new Set(afterDev.workspaceIds ?? []);
   const picked = (id: string) => [s.default, ...Object.values(s.jobs)].find((x) => x?.instance === id)?.model;
   return s.instances
-    .filter((i) => i.id !== after.id && usable(scope, i, owner))
+    .filter((i) => {
+      if (i.id === after.id) return false;
+      const d = deviceOf(deviceIdOf(i));
+      if (!d) return false;
+      if (!afterShared) {
+        if (actor && actor !== owner) return false;
+        return usable(scope, i, owner);
+      }
+      if (!isSharedDevice(d) || !i.enabled || !runs(i.driver)) return false;
+      if (!belongsTo(scope, d.id, actor)) return false;
+      if (actor) {
+        return canClaimFor(d, { actor, workspaceId: targetWsId });
+      }
+      // Without explicit actor (legacy caller): prevent cross-workspace fallback between differently scoped devices
+      if (deviceScopeOf(afterDev) === "workspace" && deviceScopeOf(d) === "workspace") {
+        return (d.workspaceIds ?? []).some((id) => afterWsIds.has(id));
+      }
+      return true;
+    })
     .map((i) => {
       const device = deviceIdOf(i);
       return { instance: i, device, model: i.driver === after.driver ? model : (picked(i.id) ?? modelsFor(i)[0] ?? "") };
@@ -509,7 +710,7 @@ export function limitFallbacks(scope: Scope, after: ProviderInstance, model: str
 }
 
 /** The instance of a scope's settings a check runs on (admins: any scope; others: their own). */
-export const instanceIn = (scope: Scope, id: string): ProviderInstance | undefined => (scope === "workspace" ? providerSettings() : ownSettings(scope))?.instances.find((i) => i.id === id);
+export const instanceIn = (scope: Scope, id: string): ProviderInstance | undefined => (scope === "workspace" ? providerSettings() : savedFor(scope))?.instances.find((i) => i.id === id);
 
 /**
  * The instance fields a job carries to its Mac, each only when set: the plug-in endpoint, the environment names, the

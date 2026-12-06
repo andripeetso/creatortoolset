@@ -104,8 +104,12 @@ async function projectUpdate(a: Args, ctx: ToolContext) {
   // the instructions are one text: the old audience, voice and CTA fields are folded into it, as the form does
   if (instructions !== undefined) Object.assign(body, { notes: instructions, audience: "", voice: "", cta: "" });
   if (a.color !== undefined) body.color = a.color;
-  if (a.language !== undefined) body.languages = a.language ? [a.language] : [];
-  if (!Object.keys(body).length) throw new ToolError("Nothing to change: give name, instructions, draft_from, color or language.");
+  if (a.languages !== undefined) {
+    body.languages = Array.isArray(a.languages) ? a.languages.map((l) => String(l).trim()).filter(Boolean) : [];
+  } else if (a.language !== undefined) {
+    body.languages = a.language ? [String(a.language).trim()] : [];
+  }
+  if (!Object.keys(body).length) throw new ToolError("Nothing to change: give name, instructions, draft_from, color, language, or languages.");
   const next = await ctx.json<Args>(`/api/workshop/projects/${encodeURIComponent(id)}`, "PATCH", body);
   return { project: pick({ ...next, instructions: next.notes }, ["id", "name", "instructions", "color", "languages"]) };
 }
@@ -130,10 +134,10 @@ export const workshopTools: ToolModule = {
     {
       name: "workshop_project_update",
       description:
-        'Change a workspace (one brand; the API calls it a project): its name, its instructions (the text always in its prompt; this replaces it whole, so read it with workshop_projects first and keep what holds: the user\'s own words, or draft_from = what they gave about the workspace, written into facts as the form\'s Write it for me does), its colour, or the language spoken in its videos (a two-letter code, "" = the person\'s own). Only what you give changes. No project (id) = the current workspace.',
+        'Change a workspace (one brand; the API calls it a project): its name, its instructions (the text always in its prompt; this replaces it whole, so read it with workshop_projects first and keep what holds: the user\'s own words, or draft_from = what they gave about the workspace, written into facts as the form\'s Write it for me does), its colour, or the languages spoken in its videos (languages: list of two-letter codes, [] clears to the person\'s own; language: single code also accepted). Only what you give changes. No project (id) = the current workspace.',
       inputSchema: {
         type: "object",
-        properties: { project: str, name: str, instructions: str, theirs: { type: "boolean", description: "instructions are the user's own words" }, draft_from: str, color: { type: "string", enum: [...PROJECT_COLORS] }, language: str },
+        properties: { project: str, name: str, instructions: str, theirs: { type: "boolean", description: "instructions are the user's own words" }, draft_from: str, color: { type: "string", enum: [...PROJECT_COLORS] }, languages: { type: "array", items: str }, language: str },
       },
     },
   ],

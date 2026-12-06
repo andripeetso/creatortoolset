@@ -12,6 +12,8 @@ import {
   PUNCHES,
   STYLE_NAME_MAX,
   STYLE_NOTES_MAX,
+  WORKING_SIZE_KEYS,
+  matchWorkingSize,
   type EditingStyle,
   type Pace,
   type ProposalSource,
@@ -36,14 +38,15 @@ import { change, createStyle, listedIn, read } from "./styles";
 const USER = /^[a-zA-Z0-9._-]{1,64}$/;
 const dirOf = (username: string, id: string) => path.join(env.dataDir, "editor-styles", username, "proposals", id);
 
-export const SYSTEM = `You read a reference for a short video's editing style and propose settings for it. Answer with one JSON object and nothing else:
-{"name": "...", "seen": "...", "pace": "tight", "punch": 1.15, "versions": 1, "target_s": 0, "notes": "...", "cards": "..."}
+export const SYSTEM = `You read a reference for a video's editing style and propose settings for it. Answer with one JSON object and nothing else:
+{"name": "...", "seen": "...", "pace": "tight", "punch": 1.15, "versions": 1, "target_s": 0, "size": "footage", "notes": "...", "cards": "..."}
 - name: two to four words for the style.
 - seen: two to four plain sentences on what you saw: the cut rhythm, the pauses, the B-roll, the captions, the music and sound, the titles and their motion. Only what is there.
 - pace: "tight" when pauses are cut out and cuts come fast, "natural" when short pauses stay.
 - punch: the zoom-in on every other shot: 1 none, 1.15 light, 1.3 strong.
 - versions: how many versions to cut, 1 unless the reference asks for more.
 - target_s: the length in seconds it runs to, 0 when you cannot tell.
+- size: canvas size, one of ${WORKING_SIZE_KEYS.map((k) => `"${k}"`).join(", ")}. Default to "footage" (match primary source) unless the reference clearly targets a specific fixed aspect ratio.
 - notes: how to cut a video in this style, as short lines an editor follows (at most 1200 characters): pace, pauses, B-roll density, captions look, music and sound effects.
 - cards: how its titles and animated cards look and move, at most 400 characters; "" when there are none or you read no pictures.`;
 
@@ -58,6 +61,7 @@ export function parseProposal(text: string): Pick<StyleProposal, "seen" | "style
   const seen = str(o.seen, 1000);
   if (!seen) throw new Error("The AI's answer said nothing it saw");
   const punch = num(o.punch, 1, 1.3, 1.15);
+  const parsedSize = o.size !== undefined ? matchWorkingSize(o.size) : undefined;
   return {
     seen,
     style: {
@@ -67,6 +71,7 @@ export function parseProposal(text: string): Pick<StyleProposal, "seen" | "style
       punch: PUNCHES.map((p) => p.value as number).reduce((a, b) => (Math.abs(b - punch) < Math.abs(a - punch) ? b : a)),
       versions: Math.round(num(o.versions, 1, MAX_VERSIONS, 1)),
       targetS: Math.round(num(o.target_s, 0, 3600, 0)),
+      ...(parsedSize !== undefined ? { size: parsedSize } : {}),
     },
     cards: str(o.cards, ANIMATION_BRIEF_MAX),
   };
@@ -85,7 +90,7 @@ export function finishedText(username: string, ws?: string): { text: string; cou
   const text = all
     .map((f, k) => [`Edit ${k + 1}: ${f.seconds} s${f.targetS ? ` (asked for ${f.targetS} s)` : ""}.`, f.brief && `Asked for: ${f.brief.slice(0, 300)}`, `Said, one line of the cut each:\n${f.said.slice(0, 600)}`, f.cut.length > 0 && `Lines taken out: ${f.cut.join(" | ").slice(0, 300)}`].filter(Boolean).join("\n"))
     .join("\n\n");
-  return { text: `These are short videos the person cut and approved. Propose the style they share; you read no pictures, so cards is "".\n\n${text}`, count: all.length };
+  return { text: `These are videos the person cut and approved. Propose the style they share; you read no pictures, so cards is "".\n\n${text}`, count: all.length };
 }
 
 /** `count` stills spread over a library video the person may read (designs.ts videoFrame: Blur Faces kept). `waiting`: a computer is still making them. */

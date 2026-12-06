@@ -164,10 +164,12 @@ describe("parseGenerateInput", () => {
 });
 
 describe("slugFilename", () => {
-  it("makes a safe file name", () => {
+  it("makes a safe Unicode-preserving file name", () => {
     expect(slugFilename("Pools & Swimming: Reel #1")).toBe("pools-swimming-reel-1.md");
     expect(slugFilename("   ")).toBe("workshop.md");
-    expect(slugFilename("Ärimees", "txt")).toBe("arimees.txt");
+    expect(slugFilename("Ärimees", "txt")).toBe("ärimees.txt");
+    expect(slugFilename("日本語のタイトル")).toBe("日本語のタイトル.md");
+    expect(slugFilename("Привет мир")).toBe("привет-мир.md");
   });
 });
 
@@ -179,6 +181,9 @@ describe("co-writing inputs", () => {
     expect(parseDocPatch({ blocks: [{ id: "b2", text: "x" }, { id: "nope", text: "y" }, "junk"], ruleIds: null })).toEqual({ blocks: [{ id: "b2", text: "x" }, { text: "y" }], ruleIds: null });
     expect(parseDocPatch({ blocks: [{ text: "x".repeat(5000) }] }).blocks?.[0]?.text).toHaveLength(4000);
     expect(parseDocPatch({ blocks: [{ text: "x".repeat(5000) }, { text: "y" }] }, "notes").blocks).toEqual([{ text: "x".repeat(5000) }]);
+    for (const kind of ["youtube", "newsletter", "article", "reel", "free"] as const) {
+      expect(parseDocPatch({ blocks: [{ text: "x".repeat(12_000) }] }, kind).blocks?.[0]?.text).toHaveLength(12_000);
+    }
     expect(() => parseDocPatch({ kind: "poem" })).toThrow(/Unknown document kind/);
     expect(parseDocPatch({ carouselType: "insight" })).toEqual({ carouselType: "insight" });
     expect(parseDocPatch({ carouselType: "" })).toEqual({ carouselType: null });

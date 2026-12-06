@@ -154,6 +154,8 @@ pub struct EdjSource {
     pub local_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mediaKind")]
     pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -167,6 +169,19 @@ impl EdjSource {
     /// True when this source is a rendered Design frame (`kind == "design"`).
     pub fn is_design(&self) -> bool {
         self.kind.as_deref() == Some("design")
+    }
+
+    /// True when this source is a native FilmCraft multi-layer Graphic clip (`kind == "graphic"`).
+    pub fn is_graphic(&self) -> bool {
+        self.kind.as_deref() == Some("graphic")
+    }
+
+    /// True when this source carries an alpha channel (`alpha: true`, Design frame, or native Graphic).
+    pub fn has_alpha(&self) -> bool {
+        self.alpha.unwrap_or(false)
+            || self.is_design()
+            || self.is_graphic()
+            || self.extra.get("alpha").and_then(Value::as_bool).unwrap_or(false)
     }
 
     /// Finite bounded duration in source frames, or `None` for stills and unknown-duration sources.
@@ -454,6 +469,8 @@ pub struct EdjItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<bool>,
@@ -479,6 +496,12 @@ pub struct EdjItem {
     pub grade: Option<EdjGrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing: Option<BTreeMap<String, Value>>,
+    /// Native FilmCraft graphic layers (`graphic_text` / `graphic_shape` effect instances), stored losslessly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphic_layers: Vec<filmcraft_project::EffectInstance>,
+    /// Native FilmCraft graphic-clip metadata (roll, responsive intro/outro, template link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic_meta: Option<filmcraft_project::graphic_design::GraphicMeta>,
     /// Transient editor clip handle (`_k`, stripped on save).
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "_k")]
     pub handle: Option<String>,
@@ -502,6 +525,7 @@ impl EdjItem {
             flip: None,
             crop: None,
             opacity: None,
+            blend_mode: None,
             speed: None,
             rev: None,
             gain_db: None,
@@ -515,6 +539,8 @@ impl EdjItem {
             trans: None,
             grade: None,
             processing: None,
+            graphic_layers: Vec::new(),
+            graphic_meta: None,
             handle: None,
             extra: BTreeMap::new(),
         }
@@ -1162,4 +1188,32 @@ pub fn draft_to_edj(draft: &DraftTimeline) -> EdjTimeline {
         extra: draft.extra.clone(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn source_alpha_and_item_blend_mode_serde_backwards_compatible() {
+        let legacy_src: EdjSource = serde_json::from_value(json!({ "path": "cam.mp4", "w": 1920, "h": 1080 })).unwrap();
+        assert_eq!(legacy_src.alpha, None);
+        assert!(!legacy_src.has_alpha());
+
+        let alpha_src: EdjSource = serde_json::from_value(json!({ "file": "cards/v1/c1.webm", "w": 1080, "h": 1920, "alpha": true })).unwrap();
+        assert_eq!(alpha_src.alpha, Some(true));
+        assert!(alpha_src.has_alpha());
+        let val = serde_json::to_value(&alpha_src).unwrap();
+        assert_eq!(val.get("alpha"), Some(&json!(true)));
+
+        let legacy_item: EdjItem = serde_json::from_value(json!({ "src": "cam", "rec": 0, "len": 30, "in": 0 })).unwrap();
+        assert_eq!(legacy_item.blend_mode, None);
+
+        let blended: EdjItem = serde_json::from_value(json!({ "src": "viz", "rec": 0, "len": 60, "in": 0, "blend_mode": "screen" })).unwrap();
+        assert_eq!(blended.blend_mode.as_deref(), Some("screen"));
+        let item_val = serde_json::to_value(&blended).unwrap();
+        assert_eq!(item_val.get("blend_mode"), Some(&json!("screen")));
+    }
+}
+
 

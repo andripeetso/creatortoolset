@@ -51,57 +51,33 @@ export function askedForPinned(message: string): boolean {
   return /\b(pinned comment|pin(?:ned)? comment|pin it|pin this|the pin|in the pin|first comment)\b/i.test(message);
 }
 
-function askedForAnotherTake(message: string): boolean {
-  return /\b(another( one)?|different take|try again|not this|other angle)\b/i.test(message);
-}
-
-/** The message pastes or quotes the field — they are revising that text, even without naming it. */
-function quotesField(message: string, current: string): boolean {
-  const text = current.replace(/\s+/g, " ").trim();
-  if (text.length < 24) return false;
-  return message.replace(/\s+/g, " ").includes(text.slice(0, Math.min(80, text.length)));
-}
-
 /** Phrases that merely name the piece a caption is written for, not a request to edit that piece. */
 const CAPTION_TARGET_REF =
-  /\b(?:(?:for|about|matching|to\s+(?:go\s+with|match|accompany)|based\s+on)\s+(?:this|the|a|my|our|these|that)|(?:captions?|post\s+descriptions?)\s+of\s+(?:this|the|a|my|our|these|that))\s+(?:current\s+|whole\s+|entire\s+|full\s+)?(?:carousel|reels?|videos?|pieces?|drafts?|scripts?|slides?|posts?|threads?|articles?|newsletters?)\b/gi;
+  /\b(?:(?:for|about|matching|to\s+(?:go\s+with|match|accompany)|based\s+on)\s+(?:this|the|a|my|our|these|that)|(?:captions?|post\s+descriptions?)\s+of\s+(?:this|the|a|my|our|these|that))\s+(?:current\s+|whole\s+|entire\s+|full\s+)?(?:carousels?|reels?|videos?|pieces?|drafts?|scripts?|slides?|posts?|threads?|articles?|newsletters?|ads?)\b/gi;
+
+const NON_CAPTION_WORK =
+  /\b(?:slides?|blocks?|hooks?|scripts?|pieces?|carousels?|reels?|beats?|drafts?|body|paragraphs?|sections?|intro(?:duction)?|outro|headlines?|threads?|articles?|newsletters?|videos?|ads?|copy|scenes?|shots?|chapters?|voiceover|(?:main|body|piece|slide|script)\s+text)\b|\b(?:write|draft|rewrite|redo|shorten|tighten|edit|update|revise|trim|tweak|polish|fix|change|cut|expand|punch\s+up|add\s+to)\s+(?:the\s+|my\s+|this\s+|our\s+|each\s+|every\s+)?(?:opening|ending|title|first\s+line|last\s+line|text)\b/i;
 
 /** Asked for the caption and nothing about the slides/piece or the pin. */
 export function askedOnlyForCaption(message: string): boolean {
   if (!askedForCaption(message) || askedForPinned(message)) return false;
   const withoutTargetRef = message.replace(CAPTION_TARGET_REF, " ");
-  return !/\b(slides?|blocks?|hooks?|script|pieces?|carousel|reels?|beats?|draft)\b/i.test(withoutTargetRef);
+  return !NON_CAPTION_WORK.test(withoutTargetRef);
 }
 
 /**
- * Description and pin are opt-in: drafting the piece does not fill them,
- * and a caption-only turn does not touch the piece or pin.
+ * On an explicit caption-only turn, avoid touching the piece or pin;
+ * otherwise trust the model's tool/edit choices (including set_caption and
+ * set_pinned in any language or for any platform description).
  */
 export function gateCompanionEdits(
   edits: EditOp[],
   ctx: { message: string; caption: string; pinned: string },
 ): EditOp[] {
-  const captionOnly = askedOnlyForCaption(ctx.message);
-  const out: EditOp[] = [];
-  for (const e of edits) {
-    if (captionOnly && e.op !== "set_caption") continue;
-    if (e.op !== "set_caption" && e.op !== "set_pinned") {
-      out.push(e);
-      continue;
-    }
-    const next = e.text.trim();
-    if (!next) {
-      out.push(e);
-      continue;
-    }
-    const asked =
-      e.op === "set_caption"
-        ? askedForCaption(ctx.message) || (!!ctx.caption.trim() && (askedForAnotherTake(ctx.message) || quotesField(ctx.message, ctx.caption)))
-        : askedForPinned(ctx.message) || quotesField(ctx.message, ctx.pinned);
-    if (!asked) continue;
-    out.push(e);
+  if (askedOnlyForCaption(ctx.message)) {
+    return edits.filter((e) => e.op === "set_caption");
   }
-  return out;
+  return edits;
 }
 
 /**
@@ -132,11 +108,13 @@ export function editsForNewDocument(edits: EditOp[]): EditOp[] {
   return out;
 }
 
+const EDIT_BODY_MAX = 200_000;
+
 export function parseEditOp(raw: unknown): EditOp | undefined {
   if (!isRec(raw)) return undefined;
   const op = str(raw.op ?? raw.type, 20);
   const id = str(raw.id ?? raw.block ?? raw.blockId, 12);
-  const body = str(raw.text ?? raw.content, 4000);
+  const body = str(raw.text ?? raw.content, EDIT_BODY_MAX);
   if (op === "set_caption" || op === "caption") return { op: "set_caption", text: body };
   if (op === "set_pinned" || op === "pinned") return { op: "set_pinned", text: body };
   if (op === "replace" && (id === "caption" || id === "pinned")) return { op: id === "caption" ? "set_caption" : "set_pinned", text: body };
@@ -159,7 +137,7 @@ export function parseNewDocument(raw: unknown): TurnPlan["newDocument"] {
 
 export function parseTurn(text: string): TurnPlan {
   const o = jsonObject(text);
-  const reply = str(o.reply ?? o.message ?? o.answer, 4000);
+  const reply = str(o.reply ?? o.message ?? o.answer, 20_000);
   const rawEdits = Array.isArray(o.edits) ? o.edits : [];
   const edits: EditOp[] = [];
   for (const raw of rawEdits) {

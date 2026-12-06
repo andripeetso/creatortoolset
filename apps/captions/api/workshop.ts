@@ -25,7 +25,7 @@ import { type Folder, type OwnPost, frameworkFiles, libraryFiles, outsideWords, 
 import { linkCandidates, matchPosted, postingsOf, postText, postWords, postedFromUrl, setPostings, tfidf } from "./lib/workshop/posted";
 import { finished, keptByWeek, keptShare } from "./lib/workshop/kept";
 import { closestPairs, splitPosts } from "./lib/workshop/closest";
-import { PLAIN_VOICE } from "./lib/workshop/plain-voice";
+import { neutralVoiceGuidance } from "./lib/workshop/plain-voice";
 import { providerSettings, routeFor } from "./lib/providers";
 import { deviceOf, isOnline, isThisMachine } from "./lib/devices";
 import { readOfficialPacks } from "./official-packs";
@@ -93,7 +93,7 @@ import { askedForCaption, askedOnlyForCaption, editsForNewDocument, isAccountFet
 import { packInstructions, runsWithoutTools } from "./lib/packs";
 import { skillFiles, skillLines, skillsFor } from "./lib/skills";
 import { buildTurnPrompt, renderDocument, unansweredBefore, wantsComments } from "./lib/workshop/chat-prompt";
-import { PERSONAS_SYSTEM, REVIEW_MODEL, buildReviewPrompt, joinReads, parsePersonaDraft, renderAudienceComments, renderAudienceNumbers, type ReviewPost } from "./lib/workshop/review";
+import { PERSONAS_SYSTEM, buildReviewPrompt, joinReads, parsePersonaDraft, renderAudienceComments, renderAudienceNumbers, reviewModel, type ReviewPost } from "./lib/workshop/review";
 import { type EditPair, chatPairs, editsFile, mergeLog, pairsOf, renderPairs } from "./lib/workshop/edit-log";
 import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
@@ -1957,22 +1957,22 @@ async function bestPosts(user: SessionUser, project: Project | null, n: number):
 }
 
 /** A Claude provider for Fable: the Workshop's when it is Claude, else the first Claude that is on. */
-function fableProvider(user: SessionUser): MacOpts["provider"] {
+function fableProvider(user: SessionUser, model = reviewModel()): MacOpts["provider"] {
   const p = workshopAi(user).mac?.provider;
-  if (p?.driver === "claude") return { ...p, model: REVIEW_MODEL };
+  if (p?.driver === "claude") return { ...p, model };
   const ws = providerSettings();
   // the workspace's Claude answers admins only (lib/providers.ts routeFor), and only on a device they own
   if (user.role !== "admin") return p;
   const c = ws.instances.find((i) => i.enabled && i.driver === "claude" && (!i.device || deviceOf(i.device)?.owner === user.username));
-  return c ? { instance: c.id, driver: c.driver, home: c.home, device: c.device ?? "", scope: "workspace", model: REVIEW_MODEL, effort: p?.effort ?? "xhigh" } : p;
+  return c ? { instance: c.id, driver: c.driver, home: c.home, device: c.device ?? "", scope: "workspace", model, effort: p?.effort ?? "xhigh" } : p;
 }
 
-/** The name of the CLI that reads a follower's review: Claude Fable for a Claude, else that CLI ("Codex (Mac)"). */
-const readerName = (reader: MacOpts["provider"]): string =>
-  reader && reader.driver !== "claude" ? `${DRIVERS.find((d) => d.id === reader.driver)?.label ?? reader.driver} (Mac)` : "Claude Fable (Mac)";
+/** The name of the AI that reads a follower's review: Mac CLI when paired, else Cloud AI. */
+const readerName = (reader: MacOpts["provider"], useMac = true): string =>
+  !useMac ? "Cloud AI" : reader && reader.driver !== "claude" ? `${DRIVERS.find((d) => d.id === reader.driver)?.label ?? reader.driver} (Mac)` : "Claude Fable (Mac)";
 
-/** "Read as a follower": Fable on the Mac reads the piece once per persona, each with only the piece, that persona and the author's best posts (review.ts). */
-async function runReview(session: SessionMeta, user: SessionUser, messageId: string, docId: string): Promise<void> {
+/** "Read as a follower": reads the piece once per persona on the paired Mac CLI or via cloud API fallback. */
+async function runReview(session: SessionMeta, user: SessionUser, messageId: string, docId: string, modelOverride?: string): Promise<void> {
   const signal = stopSignal(messageId);
   try {
     const doc = await readDoc(session.id, docId);
@@ -1981,8 +1981,15 @@ async function runReview(session: SessionMeta, user: SessionUser, messageId: str
     const personas = project?.personas ?? [];
     if (!personas.length) throw new Error("Needs personas");
     const { handle, best } = await bestPosts(user, project, 8);
-    const reader = fableProvider(user);
-    const packText = await packInstructions(user.username, "workshop.review", project?.id ?? null, { ai: { only: ["mac"], mac: { label: "Workshop follower's read", provider: reader } } });
+    const model = reviewModel(modelOverride);
+    const useMac = onMac(user);
+    const reader = useMac ? fableProvider(user, model) : undefined;
+    const packText = await packInstructions(
+      user.username,
+      "workshop.review",
+      project?.id ?? null,
+      { ai: useMac ? { only: ["mac"], mac: { label: "Workshop follower's read", provider: reader } } : workshopAi(user, session.ai) },
+    );
     const write = progressWriter(session.id, messageId);
     // each persona reads on its own, so one read never colours another; the message shows them in order as they stream
     const reads = personas.map(() => "");
@@ -1991,8 +1998,23 @@ async function runReview(session: SessionMeta, user: SessionUser, messageId: str
     const settled = await Promise.allSettled(
       personas.map((persona, i) => {
         const { system, user: prompt } = buildReviewPrompt({ doc, handle, persona, best, packText });
-        return streamMacClaude(system, prompt, signal, (t) => ((reads[i] = t), write({ text: joined(), stage: "writing" })), (u) => usages.push(u), { label: "Workshop follower's read", provider: reader, model: REVIEW_MODEL }).then((t) => {
+        if (useMac) {
+          return streamMacClaude(system, prompt, signal, (t) => ((reads[i] = t), write({ text: joined(), stage: "writing" })), (u) => usages.push(u), { label: "Workshop follower's read", provider: reader, model }).then((t) => {
+            reads[i] = t;
+          });
+        }
+        return completeWithFallback(
+          system,
+          prompt,
+          signal,
+          (t) => {
+            if (!t.trim()) throw new Error("The reply was empty");
+            return t.trim();
+          },
+          { ...workshopAi(user, session.ai), onUsage: (u) => usages.push(u) },
+        ).then((t) => {
           reads[i] = t;
+          write({ text: joined(), stage: "writing" });
         });
       }),
     );
@@ -2002,8 +2024,8 @@ async function runReview(session: SessionMeta, user: SessionUser, messageId: str
     const text = joinReads(personas, reads, failed);
     const usage: MacUsage | undefined = usages.length ? { tokens: usages.reduce((n, u) => n + u.tokens, 0), costUsd: usages.reduce((n, u) => n + u.costUsd, 0) } : undefined;
     await write({}, true);
-    // a non-Claude reader (a member whose only AI is Codex) keeps its own model: name the CLI that actually read it
-    await patchMessage(session.id, messageId, { status: "done", stage: undefined, text: text.trim(), provider: readerName(reader), usage });
+    // a non-Claude reader (a member whose only AI is Codex) keeps its own model: name the CLI/cloud that actually read it
+    await patchMessage(session.id, messageId, { status: "done", stage: undefined, text: text.trim(), provider: readerName(reader, useMac), usage });
     bumpUsage(user.username, { aiRuns: 1 });
   } catch (e) {
     await patchMessage(session.id, messageId, { status: "error", stage: undefined, error: errorMessage(e).slice(0, 300) });
@@ -2083,8 +2105,8 @@ async function runAudit(session: SessionMeta, user: SessionUser, messageId: stri
 
 /** What a session makes, for the list: the kinds of
  * its pieces with words in them, else of all its pieces (a new session's empty reel). Notes are not a piece. */
-export function pieceKinds(docs: Array<{ kind: Document["kind"]; blocks: Array<{ text: string }>; caption?: { text: string } }>): DraftKind[] {
-  const pieces = docs.filter((d): d is typeof d & { kind: DraftKind } => d.kind !== "notes");
+export function pieceKinds(docs: Array<{ kind: Document["kind"]; blocks: Array<{ text: string }>; caption?: { text: string } }>): Exclude<DocKind, "notes">[] {
+  const pieces = docs.filter((d): d is typeof d & { kind: Exclude<DocKind, "notes"> } => d.kind !== "notes");
   const worded = pieces.filter((d) => d.blocks.some((b) => b.text.trim()) || !!d.caption?.text.trim());
   return [...new Set((worded.length ? worded : pieces).map((d) => d.kind))];
 }
@@ -2954,11 +2976,11 @@ workshopApp.get("/kept", async (c) => {
  * Every session at a glance, for the Workshop sidebar: asked every few seconds, so each session's pieces and chat are read again only when their
  * files changed (their mtimes are the cache key).
  */
-const kindsCache = new Map<string, { at: number; kinds: DraftKind[] }>();
+const kindsCache = new Map<string, { at: number; kinds: Exclude<DocKind, "notes">[] }>();
 const replyCache = new Map<string, { at: number; working: boolean; last?: string; lastAt?: number }>();
 /** Ready to post and the done states: nothing waits on you there, so no dot or badge. */
 const QUIET_STATUSES: SessionStatus[] = ["toPost", "published", "shelved"];
-async function summaryParts(meta: SessionMeta, username: string): Promise<{ kinds: DraftKind[]; working: boolean; ready: boolean; replyAt?: number }> {
+async function summaryParts(meta: SessionMeta, username: string): Promise<{ kinds: Exclude<DocKind, "notes">[]; working: boolean; ready: boolean; replyAt?: number }> {
   const [docsAt, chatAt] = await Promise.all([stat(docsDir(meta.id)).then((x) => x.mtimeMs, () => 0), stat(chatPath(meta.id)).then((x) => x.mtimeMs, () => 0)]);
   let k = kindsCache.get(meta.id);
   if (!k || k.at !== docsAt) kindsCache.set(meta.id, (k = { at: docsAt, kinds: pieceKinds(await listDocs(meta.id)) }));
@@ -4029,7 +4051,17 @@ workshopApp.post("/sessions/:id/docs/:docId/material", async (c) => {
     // topically overlapping posts already made — reference so the writer doesn't repeat them
     ...(alreadyPosted.length ? { already_posted: alreadyPosted.map(formatPost) } : {}),
     their_rewrites: rewrites.join("\n\n") || null,
-    ...(own?.posts.length ? {} : { plain_voice: PLAIN_VOICE }),
+    ...(own?.posts.length
+      ? {}
+      : {
+          plain_voice: neutralVoiceGuidance({
+            workspaceName: project?.name,
+            voice: project?.voice,
+            audience: project?.audience,
+            languages: project?.languages,
+            kind: doc.kind,
+          }),
+        }),
     ...(frameworks.length ? { frameworks: frameworks.map((f) => ({ name: f.name, steps: f.steps, when: f.whenToUse })) } : {}),
     ...(captions?.examples.length ? { their_captions: captions.examples.map((e) => e.text) } : {}),
   });
@@ -4213,7 +4245,7 @@ workshopApp.get("/sessions/:id/pasted/:pid", async (c) => {
   return c.text(text);
 });
 
-/** "Other ways to say this": three versions of the words the author selected on one slide; nothing else changes. */
+/** "Other ways to say this": three versions of the words the author selected on one block; nothing else changes. */
 workshopApp.post("/sessions/:id/docs/:docId/lines", async (c) => {
   const user = c.get("user");
   const meta = await ownedSession(c.req.param("id"), user);
@@ -4221,7 +4253,7 @@ workshopApp.post("/sessions/:id/docs/:docId/lines", async (c) => {
   const doc = await readDoc(meta.id, c.req.param("docId"));
   if (!doc || doc.kind === "notes") return c.json({ error: "Not found" }, 404);
   const body = (await c.req.json().catch(() => null)) as { blockId?: unknown; text?: unknown; start?: unknown; end?: unknown } | null;
-  const text = typeof body?.text === "string" ? body.text.slice(0, LIMITS.blockText) : "";
+  const text = typeof body?.text === "string" ? body.text.slice(0, LIMITS.notes) : "";
   const start = typeof body?.start === "number" ? Math.max(0, Math.floor(body.start)) : -1;
   const end = typeof body?.end === "number" ? Math.min(text.length, Math.floor(body.end)) : -1;
   if (start < 0 || end <= start || !text.slice(start, end).trim()) return c.json({ error: "Select the words to reword" }, 400);
@@ -4238,7 +4270,7 @@ workshopApp.post("/sessions/:id/docs/:docId/lines", async (c) => {
   }
 });
 
-/** "Ask about this": a side chat about one slide or a selection; it only answers, nothing is edited or added to the chat. */
+/** "Ask about this": a side chat about one block or a selection; it only answers, nothing is edited or added to the chat. */
 workshopApp.post("/sessions/:id/docs/:docId/ask", async (c) => {
   const user = c.get("user");
   const meta = await ownedSession(c.req.param("id"), user);
@@ -4246,16 +4278,16 @@ workshopApp.post("/sessions/:id/docs/:docId/ask", async (c) => {
   const doc = await readDoc(meta.id, c.req.param("docId"));
   if (!doc || doc.kind === "notes") return c.json({ error: "Not found" }, 404);
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
-  const text = typeof body?.text === "string" ? body.text.slice(0, LIMITS.blockText) : "";
+  const text = typeof body?.text === "string" ? body.text.slice(0, LIMITS.notes) : "";
   const question = typeof body?.question === "string" ? body.question.trim().slice(0, LIMITS.turnText) : "";
-  if (!text.trim() || !question) return c.json({ error: "Ask something about the slide" }, 400);
+  if (!text.trim() || !question) return c.json({ error: "Ask something about the selection" }, 400);
   if (!aiOn(user)) return c.json({ error: "Needs an AI provider" }, 503);
   const start = typeof body?.start === "number" ? Math.max(0, Math.floor(body.start)) : undefined;
   const end = typeof body?.end === "number" ? Math.min(text.length, Math.floor(body.end)) : undefined;
   const history = (Array.isArray(body?.history) ? body!.history : [])
     .filter((m): m is { role: "user" | "assistant"; text: string } => !!m && typeof m === "object" && ((m as { role?: unknown }).role === "user" || (m as { role?: unknown }).role === "assistant") && typeof (m as { text?: unknown }).text === "string")
     .slice(-20)
-    .map((m) => ({ role: m.role, text: m.text.slice(0, 4000) }));
+    .map((m) => ({ role: m.role, text: m.text.slice(0, LIMITS.notes) }));
   const project = await projectForAi(meta.projectId, user);
   const { best } = await bestPosts(user, project, 10);
   const { system, user: prompt } = buildAsidePrompt({ doc, blockId: typeof body?.blockId === "string" ? body.blockId : undefined, text, start, end, question, history, best, workspace: await contextOf(meta) });
@@ -4277,18 +4309,21 @@ workshopApp.post("/sessions/:id/reviews", async (c) => {
   const user = c.get("user");
   const meta = await ownedSession(c.req.param("id"), user);
   if (!meta) return c.json({ error: "Not found" }, 404);
-  const body = (await c.req.json().catch(() => null)) as { docId?: unknown } | null;
+  const body = (await c.req.json().catch(() => null)) as { docId?: unknown; model?: unknown } | null;
   const doc = typeof body?.docId === "string" ? await readDoc(meta.id, body.docId) : null;
   if (!doc || doc.kind === "notes" || !doc.blocks.length) return c.json({ error: "Open a piece with some text first" }, 400);
-  if (!onMac(user)) return c.json({ error: "Read as a follower needs an AI provider on a computer" }, 503);
+  if (!aiOn(user)) return c.json({ error: "Read as a follower needs an AI provider" }, 503);
   // the persona builder comes first (the page opens it); a read with no one to read it is refused
   if (!(meta.projectId && (await readProject(meta.projectId, user))?.personas?.length)) return c.json({ error: "Needs personas" }, 409);
+  const modelOverride = typeof body?.model === "string" && body.model.trim() ? body.model.trim().slice(0, 80) : undefined;
+  const model = reviewModel(modelOverride);
+  const useMac = onMac(user);
   await readChat(meta.id);
   const now = Date.now();
   const ask: ChatMessage = { id: randomUUID(), role: "user", text: "Read it as a follower would.", at: now, docId: doc.id, status: "done" };
-  const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: doc.id, status: "thinking", stage: "thinking", provider: readerName(fableProvider(user)), review: { model: REVIEW_MODEL } };
+  const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: doc.id, status: "thinking", stage: "thinking", provider: readerName(useMac ? fableProvider(user, model) : undefined, useMac), review: { model } };
   if (!(await startTurn(meta.id, [ask, reply]))) return c.json({ error: "Still working on the last message" }, 409);
-  void inJob([meta.owner, user.username], () => runReview(meta, user, reply.id, doc.id), meta.id);
+  void inJob([meta.owner, user.username], () => runReview(meta, user, reply.id, doc.id, modelOverride), meta.id);
   return c.json({ ask, reply }, 202);
 });
 

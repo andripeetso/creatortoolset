@@ -41,14 +41,14 @@ const MIN_SOUNDS_ALIKE = 0.5;
 /** A fix that changes the word count must sound closer still. */
 const MIN_SOUNDS_ALIKE_REGROUPED = 0.6;
 
-export const SCRIPT_CHECK_SYSTEM = `You proofread a speech-to-text transcript of a short video against the script the speaker wrote before filming.
+export const SCRIPT_CHECK_SYSTEM = `You proofread a speech-to-text transcript of a video or audio recording against the script the speaker wrote before filming.
 
-The video never matches the script word for word: the speaker ad-libs, rephrases, reorders, skips lines and adds new ones. The transcript is the truth about WHAT was said. The script only tells you which names, brand words, uncommon terms and phrases the speaker uses, so you can find the places where the speech engine mis-heard them.
+The recording never matches the script word for word: the speaker ad-libs, rephrases, reorders, skips lines and adds new ones. The transcript is the truth about WHAT was said. The script only tells you which names, brand words, uncommon terms and phrases the speaker uses, so you can find the places where the speech engine mis-heard them.
 
 Fix only mis-hearings: a word or a short run of words (up to 6) that sounds like a word, name or phrase in the script, where the words around it show the speaker said the script's version. Typical:
 - names and brands spelled wrong: "Jon Mcallen" → "John McAllan"
-- a name the engine didn't know, heard as ordinary words that sound like it, often more or fewer words than the name and sometimes with a sound run in from the word before: "the Monty Story method" → "the Montessori method" (replace "Monty Story" with "Montessori")
-- uncommon or technical words heard as common ones: "prawn position" → "prone position"
+- a name or term the engine didn't know, heard as ordinary words that sound like it, often more or fewer words than the term and sometimes with a sound run in from the word before: "the Con Ban board" → "the Kanban board" (replace "Con Ban" with "Kanban")
+- uncommon or technical words heard as common ones: "cash invalidation" → "cache invalidation"
 - homophones where the script has the same sentence: "their" → "there", "for" → "four"
 - one word heard as two, or two words heard as one
 
@@ -62,7 +62,7 @@ Never:
 
 Transcript lines are "index|word". A third field, where present, is the engine's confidence (0-1) for a word it was unsure of: look hardest there, but a confident word can still be wrong, names especially.
 
-Respond with only a JSON object: {"edits": [{"from": 12, "to": 13, "text": "Montessori"}]}. from and to are the first and last transcript index the edit replaces (the same index for one word). text is what the speaker said there, spelled as in the script; it may have more or fewer words than it replaces. Edits must not overlap. Answer {"edits": []} when nothing was mis-heard.`;
+Respond with only a JSON object: {"edits": [{"from": 12, "to": 13, "text": "Kanban"}]}. from and to are the first and last transcript index the edit replaces (the same index for one word). text is what the speaker said there, spelled as in the script; it may have more or fewer words than it replaces. Edits must not overlap. Answer {"edits": []} when nothing was mis-heard.`;
 
 /** The script, then the numbered transcript piece [a, b) with context around it. */
 export function scriptCheckPrompt(
@@ -123,6 +123,8 @@ function parts(token: string): [string, string, string] {
 
 /** Lowercase letters and digits only: "Mercer's," → "mercers". */
 const letters = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+/** Fold combining diacritics so accented Latin/Greek/Cyrillic letters compare cleanly. */
+const foldDiacritics = (s: string) => s.normalize("NFD").replace(/\p{M}+/gu, "");
 
 /** A word's spellings the script could hold it as (plural/possessive). */
 function forms(word: string): string[] {
@@ -174,31 +176,30 @@ const likeness = (a: string, b: string) => {
   return longest ? 1 - levenshtein(a, b) / longest : 1;
 };
 
-/** Consonant outline, so spellings of one sound compare equal-ish. */
+/** Consonant outline across Latin (with folded diacritics), Cyrillic, and Greek so spellings of one sound compare equal-ish. */
 const skeleton = (s: string) =>
-  s
+  foldDiacritics(s)
     .replace(/ph/g, "f")
     .replace(/x/g, "ks")
     .replace(/[ckq]/g, "k")
     .replace(/z/g, "s")
-    .replace(/[aeiouy]/g, "")
-    .replace(/(.)\1+/g, "$1");
+    .replace(/[aeiouyаеёиоуыэюяαεηιουω]/gu, "")
+    .replace(/(.)\1+/gu, "$1");
 
-const startsVowel = (s: string) => /^[aeiou]/.test(s);
-const startsConsonant = (s: string) => /^[b-df-hj-np-tv-xz]/.test(s);
+const startsVowel = (s: string) => /^[aeiouyаеёиоуыэюяαεηιουω]/u.test(foldDiacritics(s));
+const startsConsonant = (s: string) => /^\p{L}/u.test(s) && !startsVowel(s);
 
 /**
- * How alike two spellings sound, 0–1: the better of plain letter
- * likeness and consonant-outline likeness ("prawn" ~ "prone"). When one
- * side starts with a vowel and the other doesn't, the outlines also
- * compare without that first consonant: speech runs a sound across the
- * word gap (a name like "Acrobatics" heard as "…Back Rubber…"). Too-short
- * outlines ("a" vs "I") only count by letters.
+ * How alike two spellings sound, 0–1: the better of plain letter likeness,
+ * diacritic-folded letter likeness, and consonant-outline likeness ("cash" ~ "cache").
+ * When one side starts with a vowel and the other doesn't, the outlines also
+ * compare without that first consonant: speech runs a sound across the word gap.
+ * Too-short outlines ("a" vs "I") only count by letters.
  */
 export function soundsAlike(heard: string, fixed: string): number {
   const a = letters(heard);
   const b = letters(fixed);
-  const byLetters = likeness(a, b);
+  const byLetters = Math.max(likeness(a, b), likeness(foldDiacritics(a), foldDiacritics(b)));
   const outlines = (sa: string, sb: string) =>
     Math.min(sa.length, sb.length) < 2 ? 0 : likeness(sa, sb);
   const sa = skeleton(a);
@@ -212,8 +213,8 @@ export function soundsAlike(heard: string, fixed: string): number {
 const startsUpper = (s: string) => /^\p{Lu}/u.test(s);
 
 /**
- * Words the script capitalizes mid-sentence: names and brands ("at Tiny
- * Acrobatics we"), as opposed to ordinary words that only start a
+ * Words the script capitalizes mid-sentence: names and brands ("at Acme
+ * Studio we"), as opposed to ordinary words that only start a
  * sentence or a line there.
  */
 function namesIn(script: string): Set<string> {

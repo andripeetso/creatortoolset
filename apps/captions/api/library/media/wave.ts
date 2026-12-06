@@ -1,15 +1,16 @@
 import { ffmpegCommand } from "../../ffmpeg-runtime";
+import { audioMixArgs, decodableAudioStreams, firstDecodableAudioMap } from "./probe";
 import { ffmpeg, NO_DECODER, spawnKillable, writeJsonAtomic } from "./run";
 
 export const WAVE_PER_SECOND = 10;
 const RATE = 8000; // samples per second read from ffmpeg
 const PER_PEAK = RATE / WAVE_PER_SECOND;
 
-function readWave(src: string, out: string, mapFirst: boolean): Promise<void> {
+function readWave(src: string, out: string, mapArgs: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     const p = spawnKillable(ffmpegCommand(), [
       "-hide_banner", "-loglevel", "error", "-nostdin", "-i", src,
-      ...(mapFirst ? ["-map", "0:a:0"] : []),
+      ...mapArgs,
       "-vn", "-ac", "1", "-ar", String(RATE), "-f", "s16le", "pipe:1",
     ]);
     const peaks: number[] = [];
@@ -47,26 +48,35 @@ function readWave(src: string, out: string, mapFirst: boolean): Promise<void> {
 
 /**
  * Peaks of the audio stream: the largest absolute sample in each tenth of a second, 0..1, written as
- * `{ perSecond, peaks }`. A file with no audio writes an empty list. ffmpeg's raw s16le output is read in Node,
- * so no filter-graph output is parsed. Falls back to 0:a:0 when ffmpeg picks an undecodable spatial track (apac).
+ * `{ perSecond, peaks }`. A file with no audio writes an empty list. Multi-track sources mix all decodable
+ * audio streams via `amix` so mic + desktop/guest tracks are all represented. Falls back to the first
+ * decodable audio stream when ffmpeg hits an undecodable spatial track (`apac`).
  */
-export function makeWave(src: string, out: string, hasAudio: boolean): Promise<void> {
+export async function makeWave(src: string, out: string, hasAudio: boolean): Promise<void> {
   if (!hasAudio) return writeJsonAtomic(out, { perSecond: WAVE_PER_SECOND, peaks: [] });
-  return readWave(src, out, false).catch((e: unknown) => {
+  const streams = await decodableAudioStreams(src);
+  const mix = audioMixArgs(streams);
+  try {
+    await readWave(src, out, mix);
+  } catch (e: unknown) {
     if (!NO_DECODER.test(e instanceof Error ? e.message : String(e))) throw e;
-    return readWave(src, out, true);
-  });
+    await readWave(src, out, firstDecodableAudioMap(streams));
+  }
 }
 
 /** `len` seconds from the middle of `file`'s sound as a small mono mp3 at `out`: what sound-kind.ts lets Gemini hear. */
-export const soundMiddle = (file: string, seconds: number, len: number, out: string): Promise<void> => {
-  const args = (mapFirst: boolean) => [
+export async function soundMiddle(file: string, seconds: number, len: number, out: string): Promise<void> {
+  const streams = await decodableAudioStreams(file);
+  const mix = audioMixArgs(streams);
+  const args = (mapArgs: string[]) => [
     "-ss", String(Math.max(0, seconds / 2 - len / 2)), "-i", file, "-t", String(len),
-    ...(mapFirst ? ["-map", "0:a:0"] : []),
+    ...mapArgs,
     "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", out,
   ];
-  return ffmpeg(args(false)).catch((e: unknown) => {
+  try {
+    await ffmpeg(args(mix));
+  } catch (e: unknown) {
     if (!NO_DECODER.test(e instanceof Error ? e.message : String(e))) throw e;
-    return ffmpeg(args(true));
-  });
-};
+    await ffmpeg(args(firstDecodableAudioMap(streams)));
+  }
+}

@@ -15,26 +15,49 @@ const TRASH_DAYS = 5;
 /** What GET /api/library/workshop says of a piece linked to a Workshop session. */
 type Linked = { sessionId: string; status?: string; description?: string; versions?: Record<string, { text: string }> };
 
-/** The account's own Media Library (the first one), as the start of its routes: its Finals are the ones the Finals page shows. */
-const home = async (ctx: ToolContext): Promise<string> => {
-  const lib = (await ctx.json<{ libraries: Array<{ id: string }> }>("/api/library")).libraries[0];
-  if (!lib) throw new ToolError("This account has no Media Library yet.");
-  return `/api/library/${enc(lib.id)}`;
+/** All Media Libraries accessible to this account, as the start of their routes. */
+const allLibraries = async (ctx: ToolContext): Promise<string[]> => {
+  const libs = (await ctx.json<{ libraries: Array<{ id: string }> }>("/api/library")).libraries;
+  if (!libs.length) throw new ToolError("This account has no Media Library yet.");
+  return libs.map((lib) => `/api/library/${enc(lib.id)}`);
 };
 
-/** The pieces of the Finals folder, oldest first as the route gives them; none while nothing was ever sent to Finals. */
+/** The pieces of the Finals folder in one library, oldest first as the route gives them; none while nothing was ever sent to Finals. */
 const listed = async (ctx: ToolContext, lib: string, trash = false): Promise<Piece[]> => {
   const finals = (await ctx.json<{ collections: Collection[] }>(`${lib}/collections`)).collections.find(isFinals);
   return finals ? (await ctx.json<{ pieces: Piece[] }>(`${lib}/pieces?collectionId=${enc(finals.id)}${trash ? "&trash=1" : ""}`)).pieces : [];
 };
 
-/** One piece by its id, its own route, and whether it is in the trash (the piece itself does not say). */
-const one = async (ctx: ToolContext, lib: string, id: unknown) => {
+/** Gather Finals pieces across all accessible libraries (deduplicated by piece id). */
+const listedAll = async (ctx: ToolContext, libs: readonly string[], trash = false): Promise<Piece[]> => {
+  const groups = await Promise.all(libs.map((lib) => listed(ctx, lib, trash)));
+  const seen = new Set<string>();
+  const out: Piece[] = [];
+  for (const pieces of groups) {
+    for (const p of pieces) {
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      out.push(p);
+    }
+  }
+  return out;
+};
+
+/** One piece by its id, searched across all accessible libraries, with its own route and trash state. */
+const one = async (ctx: ToolContext, libs: readonly string[], id: unknown) => {
   const pid = typeof id === "string" ? id.trim() : "";
   if (!pid) throw new ToolError("Give piece: the piece's id (finals_pieces lists them).");
-  const at = `${lib}/pieces/${enc(pid)}`;
-  const [piece, trash] = await Promise.all([ctx.json<Piece>(at), ctx.json<{ pieces: Piece[] }>(`${lib}/pieces?trash=1`)]);
-  return { at, piece, trashed: trash.pieces.some((p) => p.id === pid) };
+  let firstError: unknown;
+  for (const lib of libs) {
+    const at = `${lib}/pieces/${enc(pid)}`;
+    try {
+      const [piece, trash] = await Promise.all([ctx.json<Piece>(at), ctx.json<{ pieces: Piece[] }>(`${lib}/pieces?trash=1`)]);
+      return { at, piece, trashed: trash.pieces.some((p) => p.id === pid) };
+    } catch (e) {
+      firstError ??= e;
+    }
+  }
+  throw firstError ?? new ToolError("Piece not found.");
 };
 
 /**
@@ -56,7 +79,7 @@ export const finalsTools: ToolModule = {
     {
       name: "finals_pieces",
       description:
-        "The user's Finals pieces (finished work, each kept in versions), newest first: id, name, each version's id and name, which is the winner, the Workshop project it is linked to, its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
+        "The user's Finals pieces (finished work across all workspace libraries, each kept in versions), newest first: id, name, each version's id and name, which is the winner, the Workshop project it is linked to, its link in the app. limit defaults to 20; piece (an id) gives that one in full, with each version's post description and where it was posted.",
       inputSchema: { type: "object", properties: { limit: { type: "integer" }, piece: str } },
     },
     {
@@ -77,10 +100,10 @@ export const finalsTools: ToolModule = {
   ],
   handlers: {
     finals_pieces: async (a, ctx) => {
-      const lib = await home(ctx);
+      const libs = await allLibraries(ctx);
       const links = (await ctx.json<{ pieces: Record<string, Linked> }>("/api/library/workshop")).pieces;
       if (a.piece) {
-        const { piece, trashed } = await one(ctx, lib, a.piece);
+        const { piece, trashed } = await one(ctx, libs, a.piece);
         const linked = links[piece.id];
         return {
           ...row(ctx, piece, linked, (i) => {
@@ -97,7 +120,7 @@ export const finalsTools: ToolModule = {
         };
       }
       const limit = Math.min(100, Math.max(1, Math.floor(Number(a.limit)) || 20));
-      const all = (await listed(ctx, lib)).reverse();
+      const all = (await listedAll(ctx, libs)).reverse();
       return {
         pieces: all.slice(0, limit).map((p) => row(ctx, p, links[p.id])),
         ...(all.length > limit ? { note: `The newest ${limit} of ${all.length}: give limit for more.` } : {}),
@@ -111,7 +134,7 @@ export const finalsTools: ToolModule = {
       const name = given(a, "name") ? String(a.name).trim() : undefined;
       if (name === "") throw new ToolError("A piece needs a name.");
       if (given(a, "order") && !Array.isArray(a.order)) throw new ToolError("order is a list of version ids.");
-      const { at, piece } = await one(ctx, await home(ctx), a.piece);
+      const { at, piece } = await one(ctx, await allLibraries(ctx), a.piece);
       if (piece.writable === false) throw new ToolError(READ_ONLY);
 
       // everything is checked against this one read before the first write, so a refusal changes nothing
@@ -167,9 +190,9 @@ export const finalsTools: ToolModule = {
       };
     },
     finals_piece_trash: async (a, ctx) => {
-      const lib = await home(ctx);
-      if (!a.piece) return { trash: (await listed(ctx, lib, true)).map((p) => ({ id: p.id, name: p.label, versions: p.items.length })) };
-      const { at, piece, trashed } = await one(ctx, lib, a.piece);
+      const libs = await allLibraries(ctx);
+      if (!a.piece) return { trash: (await listedAll(ctx, libs, true)).map((p) => ({ id: p.id, name: p.label, versions: p.items.length })) };
+      const { at, piece, trashed } = await one(ctx, libs, a.piece);
       const said = { id: piece.id, name: piece.label };
       if (a.restore === true) {
         if (!trashed) throw new ToolError(`"${piece.label}" isn't in the trash.`);

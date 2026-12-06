@@ -1,4 +1,5 @@
 import type { EditPlan } from "../../contracts/edit-plan";
+import type { SfxStyle } from "../../contracts/editor-policy";
 import { SFX_TYPES, type SfxType } from "../../contracts/sfx";
 import type { TimelineSource } from "../../contracts/editor";
 import { SOUNDS } from "../../contracts/library";
@@ -9,12 +10,19 @@ import { sourceOf } from "./timeline";
 
 const isType = (x: string): x is SfxType => (SFX_TYPES as readonly string[]).includes(x);
 
-/** Two sounds start at least this far apart: about one every 2 s */
+/** Default minimum spacing (seconds) between unlayered punctual auto-SFX cues. */
 export const SFX_GAP_S = 2;
-/** A sound is cut to this long at most */
+/** Default max length (seconds) for punctual short cues (whoosh, hit, pop, click) when no per-cue `maxS` is given. */
 export const SFX_MAX_S = 2;
-/** The level under the voice, a fixed gain on the A3 item */
+/** Upper bound (seconds) for per-cue `maxS` (risers, ambiences, swells, drones). */
+export const SFX_MAX_CUE_S = 30;
+/** Default level under the voice when no per-cue gain or sfxStyle is specified. */
 export const SFX_DB = -12;
+/** Audio tracks available for layered SFX placement. */
+export const SFX_TRACKS = ["A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
+export type SfxTrackId = (typeof SFX_TRACKS)[number];
+
+const SUSTAINED_TYPES = new Set<SfxType>(["riser"]);
 
 /** A library sound the Editor may place: its timeline source and type (null: a general sound, placed on no moment). */
 export interface SfxSound {
@@ -27,6 +35,49 @@ export interface SfxMoment {
   at: number;
   prio: number;
   types: readonly SfxType[];
+  /** Optional per-cue max length in seconds (clamped up to SFX_MAX_CUE_S = 30 for risers, ambiences, swells, drones). */
+  maxS?: number;
+  /** Optional per-cue gain override in dB (clamped to [-40, 6]). */
+  gainDb?: number;
+  /** Allow this cue to overlap other cues by layering onto the next free audio track (A3..A9). */
+  layer?: boolean;
+}
+
+/** Policy and layering options for `placeSfx`. */
+export interface PlaceSfxOptions {
+  /** Policy SFX style: "none" skips all cues, "subtle" quieter, "cinematic" dynamic, "punchy_shortform" punchy. */
+  style?: SfxStyle;
+  /** Allow overlapping cues to layer across A3..A9 instead of dropping within `minGapS`. */
+  allowOverlap?: boolean;
+  /** Minimum gap (seconds) between unlayered punctual cues (default SFX_GAP_S = 2). */
+  minGapS?: number;
+  /** Audio track pool for layered placement (default A3..A9). */
+  tracks?: readonly SfxTrackId[];
+}
+
+/** Resolves effective gain in dB for an SFX cue given policy `style`, per-cue `gainDb`, and cue type; null when style is "none". */
+export function sfxGainDb(opts?: { style?: SfxStyle; gainDb?: number; type?: SfxType | null; types?: readonly SfxType[] }): number | null {
+  if (opts?.style === "none") return null;
+  if (typeof opts?.gainDb === "number" && Number.isFinite(opts.gainDb)) {
+    return Math.max(-40, Math.min(6, opts.gainDb));
+  }
+  const t = opts?.type ?? opts?.types?.[0] ?? null;
+  switch (opts?.style) {
+    case "subtle":
+      return t === "riser" || t === "transition" ? -20 : -18;
+    case "cinematic":
+      if (t === "hit") return -8;
+      if (t === "riser") return -14;
+      if (t === "whoosh" || t === "swipe" || t === "transition") return -13;
+      if (t === "pop" || t === "click" || t === "ding") return -15;
+      return -12;
+    case "punchy_shortform":
+      if (t === "hit") return -7;
+      if (t === "riser") return -11;
+      return -9;
+    default:
+      return SFX_DB;
+  }
 }
 
 /** A sound's type: its type tag, else what the library's tagger reads from its name and length (a file not tagged yet). */
@@ -90,23 +141,65 @@ export interface SfxPlaced {
   sound: TimelineSource;
   rec: number;
   len: number;
+  /** Audio track assigned in A3..A9; overlapping cues layer cleanly onto separate free tracks. */
+  track: SfxTrackId;
+  /** Effective gain in dB (per-cue override or policy-aware sfxStyle gain). */
+  gainDb: number;
 }
 
+function cueMaxS(m: SfxMoment): number {
+  if (typeof m.maxS === "number" && Number.isFinite(m.maxS) && m.maxS > 0) {
+    return Math.min(SFX_MAX_CUE_S, m.maxS);
+  }
+  if (m.types.some((t) => SUSTAINED_TYPES.has(t))) return SFX_MAX_CUE_S;
+  return SFX_MAX_S;
+}
+
+const isSustainedCue = (m: SfxMoment): boolean =>
+  !!m.layer || (typeof m.maxS === "number" && Number.isFinite(m.maxS) && m.maxS > SFX_MAX_S) || m.types.some((t) => SUSTAINED_TYPES.has(t));
+
+const sharesType = (a: SfxMoment, b: SfxMoment): boolean => a.types.some((t) => b.types.includes(t));
+
 /**
- * Places sounds on the moments: the higher-priority moments win where two are within SFX_GAP_S; the kept ones, in time
- * order, each take a sound of their first type that has one, never the sound the moment before played. A sound runs
- * SFX_MAX_S at most and stops at the cut's end. Frames at `fps`; `endFrames`: the cut's length.
+ * Places sounds on the moments:
+ * - Honors `opts.style === "none"` by returning `[]`.
+ * - Supports per-cue `maxS` up to `SFX_MAX_CUE_S` (30 s) for risers, ambiences, swells, and drones (punctual cues default to `SFX_MAX_S = 2`).
+ * - Allows overlapping / layered cues across `A3..A9` (when `opts.allowOverlap`, `m.layer`, or sustained/riser cues overlap distinct cues such as a 6s riser + 0.3s impact hit), while keeping unlayered auto-transition spam spaced by `minGapS` (default `SFX_GAP_S = 2`).
+ * - Computes per-cue or `sfxStyle`-aware `gainDb`.
  */
-export function placeSfx(moments: SfxMoment[], sounds: SfxSound[], fps: number, endFrames: number): SfxPlaced[] {
+export function placeSfx(
+  moments: SfxMoment[],
+  sounds: SfxSound[],
+  fps: number,
+  endFrames: number,
+  opts?: PlaceSfxOptions,
+): SfxPlaced[] {
+  if (opts?.style === "none") return [];
+  const minGapS = opts?.minGapS ?? SFX_GAP_S;
+  const allowOverlap = !!opts?.allowOverlap;
+  const tracks = opts?.tracks?.length ? opts.tracks : SFX_TRACKS;
+
+  const canCoexist = (m: SfxMoment, k: SfxMoment): boolean => {
+    if (allowOverlap || m.layer || k.layer) return true;
+    if (isSustainedCue(m) || isSustainedCue(k)) {
+      // Sustained cues (e.g. riser/swell/drone) layer cleanly with distinct cues (e.g. impact hit)
+      if (!sharesType(m, k)) return true;
+    }
+    return Math.abs(k.at - m.at) >= minGapS;
+  };
+
   const kept: SfxMoment[] = [];
   for (const m of [...moments].sort((a, b) => b.prio - a.prio || a.at - b.at)) {
     if (m.at < 0 || Math.round(m.at * fps) >= endFrames) continue;
-    if (kept.every((k) => Math.abs(k.at - m.at) >= SFX_GAP_S)) kept.push(m);
+    if (kept.every((k) => canCoexist(m, k))) kept.push(m);
   }
-  kept.sort((a, b) => a.at - b.at);
+  kept.sort((a, b) => a.at - b.at || b.prio - a.prio);
+
+  const occupied = new Map<SfxTrackId, [number, number][]>(tracks.map((t) => [t, []]));
   const uses = new Map<string, number>();
   const out: SfxPlaced[] = [];
   let prev: string | null = null;
+
   for (const m of kept) {
     let pick: SfxSound | undefined;
     for (const t of m.types) {
@@ -117,11 +210,21 @@ export function placeSfx(moments: SfxMoment[], sounds: SfxSound[], fps: number, 
     }
     if (!pick) continue;
     const rec = Math.round(m.at * fps);
-    const len = Math.min(Math.round((pick.src.dur / pick.src.fps) * fps), Math.round(SFX_MAX_S * fps), endFrames - rec);
+    const maxS = cueMaxS(m);
+    const len = Math.min(Math.round((pick.src.dur / pick.src.fps) * fps), Math.round(maxS * fps), endFrames - rec);
     if (len <= 0) continue;
+
+    // Pick the first free track in A3..A9 that has no overlapping cue on [rec, rec + len)
+    const freeTrack = tracks.find((tr) => occupied.get(tr)!.every(([a, b]) => b <= rec || a >= rec + len));
+    if (!freeTrack) continue;
+
+    const gainDb = sfxGainDb({ style: opts?.style, gainDb: m.gainDb, type: pick.type, types: m.types });
+    if (gainDb === null) continue;
+
+    occupied.get(freeTrack)!.push([rec, rec + len]);
     uses.set(pick.src.versionId, (uses.get(pick.src.versionId) ?? 0) + 1);
     prev = pick.src.versionId;
-    out.push({ sound: pick.src, rec, len });
+    out.push({ sound: pick.src, rec, len, track: freeTrack, gainDb });
   }
   return out;
 }
