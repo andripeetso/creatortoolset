@@ -803,6 +803,8 @@ describe("WS-16: Workspace-scoped SSE live sync fan-out", () => {
     expect(workspaceSubscribers("agency_owner", BRAND_B).sort()).toEqual(["agency_owner", "teammate_b"]);
     expect(workspaceSubscribers("outsider", OTHER_TEAM_BRAND)).toEqual(["outsider"]);
 
+    await reviewJobsDone();
+
     const [sOwner, sTeamA, sTeamB, sOutsider] = await Promise.all([
       openStream("agency_owner"),
       openStream("teammate_a"),

@@ -559,9 +559,11 @@ export function buildVisualChain(
   const fadeTail = opts.fadeArgs?.length ? `,${opts.fadeArgs.join(",")}` : "";
   const outFmt = opts.clear ? "yuva420p" : "yuv420p";
   return [
-    `color=c=${opts.clear ? "black@0" : "black"}:s=${PW}x${PH}:r=${den}/${num},format=${outFmt},trim=end_frame=${opts.frames},setpts=PTS-STARTPTS[${bgLabel}]`,
+    `color=c=${opts.clear ? "black@0" : "black"}:s=${PW}x${PH}:r=${den}/${num},format=${outFmt},trim=end_frame=${opts.frames}[${bgLabel}]`,
     `[${inLabel}]${fgFilters.join(",")}[${fgLabel}]`,
-    `[${bgLabel}][${fgLabel}]overlay=x='${xExpr}':y='${yExpr}':eval=frame:shortest=1${opts.clear ? ":format=auto" : ""}${fadeTail},format=${outFmt}[${outLabel}]`,
+    // FFmpeg 6.1 overlay does not carry frame duration to EOF, so a bare downstream fps filter drops the last frame;
+    // cloning 1 tail frame before fps and trimming to exact opts.frames keeps frame count identical on FFmpeg 6 and 7+.
+    `[${bgLabel}][${fgLabel}]overlay=x='${xExpr}':y='${yExpr}':eval=frame:shortest=1${opts.clear ? ":format=auto" : ""}${fadeTail},tpad=stop_mode=clone:stop=1,fps=${den}/${num},trim=end_frame=${opts.frames},format=${outFmt}[${outLabel}]`,
   ];
 }
 
@@ -1000,7 +1002,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
           ].join(",");
           if (hasDynamicSpatialKeys(c)) {
             chains.push(
-              ...buildVisualChain(`${cInIdx}:v`, `raw_${baseTarget}`, tl, c, {
+              ...buildVisualChain(`${cInIdx}:v`, baseTarget, tl, c, {
                 prep: cPrep,
                 frames: effFrames,
                 from: cOff,
@@ -1008,11 +1010,10 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
                 clear: false,
                 prefix: `c${pi}`,
               }),
-              `[raw_${baseTarget}]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`,
             );
           } else {
             chains.push(
-              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)},trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`,
+              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)},trim=end_frame=${effFrames},format=yuv420p[${baseTarget}]`,
             );
           }
         } else if (vs.w > 0) {
@@ -1030,7 +1031,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
           const vFades = fadeFilter(fadeItem, Math.max(0, effAt - v.rec), effFrames, tl.fps);
           if (hasDynamicSpatialKeys(v)) {
             chains.push(
-              ...buildVisualChain(`${vInIdx}:v`, `raw_${baseTarget}`, tl, v, {
+              ...buildVisualChain(`${vInIdx}:v`, baseTarget, tl, v, {
                 prep: vPrep,
                 frames: effFrames,
                 from: off,
@@ -1040,16 +1041,15 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
                 prefix: `v${pi}`,
                 fadeArgs: vFades,
               }),
-              `[raw_${baseTarget}]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`,
             );
           } else {
             chains.push(
-              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed), ...vFades, `trim=end_frame=${effFrames}`, "setpts=PTS-STARTPTS", `fps=${den}/${num}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
+              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed), ...vFades, `trim=end_frame=${effFrames}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
             );
           }
         } else {
           const blkIdx = addInput(["-f", "lavfi", "-i", `color=c=black:s=${PW}x${PH}:r=${den}/${num}`]);
-          chains.push(`[${blkIdx}:v]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p[${baseTarget}]`);
+          chains.push(`[${blkIdx}:v]trim=end_frame=${effFrames},format=yuv420p[${baseTarget}]`);
         }
 
         // 2. Voice input + filter chain -> [pa{pi}]
@@ -1092,7 +1092,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
             const oLabel = `o_${pi}_${oi}`;
             if (hasDynamicSpatialKeys(over)) {
               chains.push(
-                ...buildVisualChain(`${oInIdx}:v`, `raw_${oLabel}`, tl, over, {
+                ...buildVisualChain(`${oInIdx}:v`, oLabel, tl, over, {
                   prep: overPrep,
                   frames: effFrames,
                   from: overOff,
@@ -1101,16 +1101,15 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
                   prefix: `o${pi}_${oi}`,
                   fadeArgs: overFades,
                 }),
-                `[raw_${oLabel}]trim=end_frame=${effFrames},setpts=PTS-STARTPTS,fps=${den}/${num},format=yuva420p[${oLabel}]`,
               );
             } else {
               chains.push(
-                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed), ...overFades, `trim=end_frame=${effFrames}`, "setpts=PTS-STARTPTS", `fps=${den}/${num}`, "format=yuva420p"].join(",")}[${oLabel}]`,
+                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed), ...overFades, `trim=end_frame=${effFrames}`, "format=yuva420p"].join(",")}[${oLabel}]`,
               );
             }
             const isLast = oi === p.overs.length - 1;
             const outLbl = isLast ? `pv${pi}` : `b_${pi}_${oi + 1}`;
-            const tail = isLast ? `,setpts=PTS-STARTPTS,fps=${den}/${num},format=yuv420p` : "";
+            const tail = isLast ? `,tpad=stop_mode=clone:stop=1,fps=${den}/${num},trim=end_frame=${effFrames},format=yuv420p` : "";
             chains.push(...buildOverlayComposite(`b_${pi}_${oi}`, oLabel, outLbl, normalizeBlendMode(over.blend_mode), `${pi}_${oi}`, tail));
           }
         }

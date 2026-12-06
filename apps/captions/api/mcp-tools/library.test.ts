@@ -192,6 +192,7 @@ describe("the media tools follow the install's library", () => {
   });
 
   it("a source that takes too long is named, and the library's own hits still come", async () => {
+    const seenBefore = tiny.seen.length;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     tiny.late = 120_000;
     try {
@@ -211,6 +212,11 @@ describe("the media tools follow the install's library", () => {
       tiny.late = 0;
       await vi.runAllTimersAsync();
       vi.useRealTimers();
+      // Wait for the timed-out in-flight request to reach tiny.list so it cannot land in the next test's tiny.seen.
+      for (let i = 0; i < 40 && tiny.seen.length === seenBefore; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setImmediate(r));
     }
   });
 
