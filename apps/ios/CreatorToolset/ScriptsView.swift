@@ -159,44 +159,32 @@ struct ScriptPrompterView: View {
     @Binding var speed: Double
     @Binding var marginX: Double
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var playing = false
     @State private var sizing = false
     @State private var controlsHidden = false
     @State private var resetToken = 0
     @State private var orientationToken = UUID()
 
+    private var landscape: Bool { verticalSizeClass == .compact }
+
     var body: some View {
-        GeometryReader { geo in
-            let landscape = geo.size.width > geo.size.height
-            ZStack {
-                Color.black.ignoresSafeArea()
-                ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed),
-                           marginX: CGFloat(marginX), prompter: true, resetToken: resetToken,
-                           onTap: { withAnimation(.easeInOut(duration: 0.2)) { controlsHidden.toggle() } }) {
-                    playing = false
-                }
-                .padding(geo.safeAreaInsets)
-            }
-            .overlay(alignment: landscape ? .leading : .top) {
-                utilityBar(landscape: landscape)
-                    .padding(.top, geo.safeAreaInsets.top)
-                    .padding(.leading, geo.safeAreaInsets.leading)
-                    .padding(.trailing, landscape ? 0 : geo.safeAreaInsets.trailing)
-                    .padding(.bottom, landscape ? geo.safeAreaInsets.bottom : 0)
-                    .opacity(controlsHidden ? 0 : 1)
-                    .allowsHitTesting(!controlsHidden)
-            }
-            .overlay(alignment: landscape ? .trailing : .bottom) {
-                playbackBar(landscape: landscape)
-                    .padding(.top, landscape ? geo.safeAreaInsets.top : 0)
-                    .padding(.leading, landscape ? 0 : geo.safeAreaInsets.leading)
-                    .padding(.trailing, geo.safeAreaInsets.trailing)
-                    .padding(.bottom, geo.safeAreaInsets.bottom)
-                    .opacity(controlsHidden ? 0 : 1)
-                    .allowsHitTesting(!controlsHidden)
-            }
-            .ignoresSafeArea()
+        ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed),
+                   marginX: CGFloat(marginX), prompter: true, resetToken: resetToken,
+                   onTap: { withAnimation(.easeInOut(duration: 0.2)) { controlsHidden.toggle() } }) {
+            playing = false
         }
+        .overlay(alignment: landscape ? .leading : .top) {
+            utilityBar(landscape: landscape)
+                .opacity(controlsHidden ? 0 : 1)
+                .allowsHitTesting(!controlsHidden)
+        }
+        .overlay(alignment: landscape ? .trailing : .bottom) {
+            playbackBar(landscape: landscape)
+                .opacity(controlsHidden ? 0 : 1)
+                .allowsHitTesting(!controlsHidden)
+        }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .statusBarHidden()
         .onAppear { ScriptSession.enter(orientationToken) }
@@ -263,14 +251,16 @@ enum ScriptSession {
     static func enter(_ token: UUID) {
         tokens.insert(token)
         UIApplication.shared.isIdleTimerDisabled = true
-        Orientation.allowLandscape(true, token: token)
+        Orientation.set(.allButUpsideDown)
     }
 
     static func leave(_ token: UUID) {
         tokens.remove(token)
-        Orientation.allowLandscape(false, token: token)
+        // wait a turn so a presented cover (PrompterRecorder / ScriptPrompterView) can claim its token before resetting
         Task { @MainActor in
-            if tokens.isEmpty { UIApplication.shared.isIdleTimerDisabled = false }
+            guard tokens.isEmpty else { return }
+            UIApplication.shared.isIdleTimerDisabled = false
+            Orientation.set(.portrait)
         }
     }
 }
@@ -422,7 +412,7 @@ struct ScriptText: UIViewRepresentable {
         func applyInsets() {
             guard bounds.width > 0 else { return }
             let x = ScriptLayout.horizontalInset(marginPercent: marginXPercent, width: bounds.width)
-            let top: CGFloat = prompterPadding ? 64 : 12
+            let top: CGFloat = prompterPadding ? (bounds.width > bounds.height ? 16 : 64) : 12
             let bottom: CGFloat = prompterPadding ? max(120, bounds.height * 0.45) : 40
             let inset = UIEdgeInsets(top: top, left: x, bottom: bottom, right: x)
             if textContainerInset != inset {
@@ -459,7 +449,7 @@ struct ScriptText: UIViewRepresentable {
         if coordinator.size != size || coordinator.docCount != docs.count {
             coordinator.size = size
             coordinator.docCount = docs.count
-            view.attributedText = Self.render(docs, size: size, onCamera: onCamera)
+            view.attributedText = Self.render(docs, size: size, onCamera: onCamera, prompter: prompter)
         }
         if coordinator.resetToken != resetToken {
             coordinator.resetToken = resetToken
@@ -482,7 +472,7 @@ struct ScriptText: UIViewRepresentable {
     }
 
     /// Hooks first (numbered), then each block; a carousel's blocks are numbered slides.
-    static func render(_ docs: [WorkshopDoc], size: CGFloat, onCamera: Bool = false) -> NSAttributedString {
+    static func render(_ docs: [WorkshopDoc], size: CGFloat, onCamera: Bool = false, prompter: Bool = false) -> NSAttributedString {
         let text = NSMutableAttributedString()
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = size * 0.15
@@ -492,10 +482,10 @@ struct ScriptText: UIViewRepresentable {
         shadow.shadowBlurRadius = 4
         func add(_ line: String, _ font: UIFont, _ color: UIColor = .label) {
             var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
-            if onCamera {
+            if onCamera || prompter {
                 attributes[.foregroundColor] = color == .label ? UIColor.white : UIColor.white.withAlphaComponent(0.7)
-                attributes[.shadow] = shadow
             }
+            if onCamera { attributes[.shadow] = shadow }
             text.append(NSAttributedString(string: line + "\n", attributes: attributes))
         }
         let body = UIFont.systemFont(ofSize: size)
@@ -528,6 +518,7 @@ struct ScriptText: UIViewRepresentable {
 
         /// One tick: the offset moves by the speed (points per second) over the frame.
         func step(_ view: UITextView) {
+            guard !view.isTracking, !view.isDecelerating else { return }
             let bottom = max(-view.adjustedContentInset.top, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
             let y = view.contentOffset.y + speed / 30
             if y >= bottom {

@@ -129,6 +129,7 @@ final class PrompterCamera: NSObject, ObservableObject, AVCaptureFileOutputRecor
             return
         }
         let mic = await AVCaptureDevice.requestAccess(for: .audio)
+        guard !Task.isCancelled else { return }
         session.beginConfiguration()
         session.sessionPreset = .high
         useCamera(front: front)

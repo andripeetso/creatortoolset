@@ -217,36 +217,12 @@ final class FinalsTests: XCTestCase {
     }
 
     @MainActor
-    func testScriptOrientationUnlocksLandscapeAndRestoresPortrait() async throws {
+    func testScriptSessionUnlocksLandscapeKeepsAwakeAndRendersPrompterWhite() async throws {
         let declared = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "UISupportedInterfaceOrientations") as? [String])
         XCTAssertTrue(declared.contains("UIInterfaceOrientationPortrait"))
         XCTAssertTrue(declared.contains("UIInterfaceOrientationLandscapeLeft"))
         XCTAssertTrue(declared.contains("UIInterfaceOrientationLandscapeRight"))
 
-        let delegate = AppDelegate()
-        let reader = UUID()
-        let recorder = UUID()
-
-        XCTAssertEqual(Orientation.allowed, .portrait)
-        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .portrait)
-
-        Orientation.allowLandscape(true, token: reader)
-        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
-        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .allButUpsideDown)
-
-        // fullScreenCover handoff: reader disappears while recorder is open, so landscape stays active
-        Orientation.allowLandscape(true, token: recorder)
-        Orientation.allowLandscape(false, token: reader)
-        await Task.yield()
-        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
-
-        Orientation.allowLandscape(false, token: recorder)
-        await Task.yield()
-        XCTAssertEqual(Orientation.allowed, .portrait)
-    }
-
-    @MainActor
-    func testScriptLayoutMarginsAndSessionAwakeHandoff() async {
         // landscape 800pt: 0% → 0, 25% → 200pt each side (400pt column), 35% → 280pt each side
         XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 0, width: 800), 0)
         XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 25, width: 800), 200)
@@ -257,11 +233,17 @@ final class FinalsTests: XCTestCase {
         XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: -10, width: 400), 0)
         XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 80, width: 800), 280)
 
+        let delegate = AppDelegate()
         let reader = UUID()
         let prompter = UUID()
+
+        XCTAssertEqual(Orientation.allowed, .portrait)
+        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .portrait)
+
         ScriptSession.enter(reader)
         XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
         XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
+        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .allButUpsideDown)
 
         // fullScreenCover handoff keeps both screen awake and landscape enabled
         ScriptSession.enter(prompter)
@@ -274,5 +256,15 @@ final class FinalsTests: XCTestCase {
         await Task.yield()
         XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
         XCTAssertEqual(Orientation.allowed, .portrait)
+        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .portrait)
+
+        // standalone prompter renders explicit white text (never light-mode black on black) without camera drop shadow
+        let doc = WorkshopDoc(id: "d1", kind: "reel", title: "Reel", blocks: [.init(id: "b1", text: "Hello")], hooks: nil, caption: nil, pinned: nil)
+        let prompterText = ScriptText.render([doc], size: 28, prompter: true)
+        XCTAssertEqual(prompterText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, .white)
+        XCTAssertNil(prompterText.attribute(.shadow, at: 0, effectiveRange: nil))
+        let cameraText = ScriptText.render([doc], size: 28, onCamera: true)
+        XCTAssertEqual(cameraText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, .white)
+        XCTAssertNotNil(cameraText.attribute(.shadow, at: 0, effectiveRange: nil))
     }
 }
