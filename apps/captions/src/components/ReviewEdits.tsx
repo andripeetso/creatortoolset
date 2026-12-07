@@ -84,7 +84,7 @@ export interface TimelinePins {
   onClearRange?: () => void;
 }
 
-export default function ReviewEdits(ctx: ReviewSlotContext & { hooks?: ReviewTimelineSlot; pin?: TimelinePins; faceAt?: number | null }) {
+export default function ReviewEdits(ctx: ReviewSlotContext & { hooks?: ReviewTimelineSlot; pin?: TimelinePins; faceAt?: number | null; playUrl?: string | null }) {
   const { version } = ctx;
   if (!version.timeline) return null;
   // a new version starts clean: the panel remounts per version
@@ -112,7 +112,7 @@ const toCard = (c: PlayCard, manage: boolean, clipSrc?: (clip: number) => string
   ...(manage && clipSrc && c.clip !== undefined ? { src: clipSrc(c.clip), at: c.at } : {}),
 });
 
-function Edits({ asset, version, api, reload, player, composer, history, preview, sent, edit, manage, hooks, pin, faceAt }: ReviewSlotContext & { edit?: ReviewEditRef; hooks: ReviewTimelineSlot; pin?: TimelinePins; faceAt?: number | null }) {
+function Edits({ asset, version, api, reload, player, composer, history, preview, sent, edit, manage, hooks, pin, faceAt, playUrl }: ReviewSlotContext & { edit?: ReviewEditRef; hooks: ReviewTimelineSlot; pin?: TimelinePins; faceAt?: number | null; playUrl?: string | null }) {
   const [view, setView] = useState<TimelineView | null>(null);
   const [hist, setHist] = useState<Hist<Pending>>(() => freshHist(EMPTY_PENDING));
   const [crop, setCrop] = useState<{ item: TimelineItem; box: CropBox } | null>(null);
@@ -231,6 +231,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   useEffect(() => {
     setWaves(null);
     if (!version.timeline || version.status !== "ready" || version.removed) return;
+    if (!stems && playUrl === null) return;
     let gone = false;
     const got = stems
       ? Promise.all([
@@ -238,16 +239,17 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         peaks(api.stem(version, "rest.m4a")),
       ]).then(([A1, rest]) => ({ A1, "*": rest }))
       : (() => {
-        const playUrl = api.media(version, "play");
-        const peaksUrl = playUrl.replace(/\/play(\?|$)/, "/peaks$1");
-        return (peaksUrl !== playUrl ? wavePeaks(peaksUrl).catch(() => peaks(playUrl)) : peaks(playUrl)).then((mix) => ({ "*": mix }));
+        const serverPlay = api.media(version, "play");
+        const peaksUrl = serverPlay.replace(/\/play(\?|$)/, "/peaks$1");
+        const fallbackPlay = playUrl || serverPlay;
+        return (peaksUrl !== serverPlay ? wavePeaks(peaksUrl).catch(() => peaks(fallbackPlay)) : peaks(fallbackPlay)).then((mix) => ({ "*": mix }));
       })();
     got.then((w) => !gone && setWaves(w), () => {});
     return () => {
       gone = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per version and its sound
-  }, [api, version.n, version.timeline, version.status, version.removed, stems]);
+  }, [api, version.n, version.timeline, version.status, version.removed, stems, playUrl]);
 
   // the playhead, for the timeline's cursor: event-driven when paused, 200ms ticks only while playing
   useEffect(() => {
@@ -281,6 +283,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         el.addEventListener("play", onPlay);
         el.addEventListener("pause", onPause);
         el.addEventListener("ended", onPause);
+        el.addEventListener("seeking", sync);
         el.addEventListener("seeked", sync);
         el.addEventListener("loadedmetadata", sync);
         if (!el.paused && !el.ended) startTick();
@@ -302,6 +305,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         attached.removeEventListener("play", onPlay);
         attached.removeEventListener("pause", onPause);
         attached.removeEventListener("ended", onPause);
+        attached.removeEventListener("seeking", sync);
         attached.removeEventListener("seeked", sync);
         attached.removeEventListener("loadedmetadata", sync);
       }
@@ -704,7 +708,10 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
       <EditTimeline
         view={shown}
         time={time}
-        onSeek={(t) => slots.current.player.seek(t)}
+        onSeek={(t, scrub) => {
+          setTime(t);
+          slots.current.player.seek(t, scrub);
+        }}
         edits={planEdits}
         waves={clipWaves ? { ...waves, ...clipWaves } : waves}
         placeholders={[...sentHoles, ...(hole ? [hole] : [])]}

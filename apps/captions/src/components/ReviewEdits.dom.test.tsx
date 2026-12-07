@@ -50,6 +50,8 @@ vi.mock("./EditTimeline", async () => {
     ...(await vi.importActual<typeof import("./EditTimeline")>("./EditTimeline")),
     EditTimeline: (p: {
       view: { tracks: { items: unknown[] }[] };
+      time: number;
+      onSeek: (t: number, scrub?: boolean) => void;
       waves?: Record<string, Float32Array> | null;
       onEdit: (c: [unknown, object][]) => void;
       onPlaceholder: (h: object | null) => void;
@@ -60,6 +62,8 @@ vi.mock("./EditTimeline", async () => {
       const first = p.view.tracks[0].items[0];
       return createElement("div", null,
         createElement("p", { "data-testid": "lanes" }, `lanes:${Object.keys(p.waves ?? {}).sort().join(",")}`),
+        createElement("p", { "data-testid": "time" }, String(p.time)),
+        createElement("button", { onClick: () => p.onSeek(4.5, true) }, "stub scrub"),
         p.onReframe && createElement("button", { onClick: () => p.onReframe!(first) }, "stub reframe"),
         createElement("button", { onClick: () => p.onEdit([[first, { remove: true }]]) }, "stub remove"),
         createElement("button", { onClick: () => p.onPlaceholder({ id: "h1", track: "V2", rec: 10, len: 20 }) }, "stub hole"),
@@ -715,5 +719,70 @@ describe("Face (the face refinement strength)", () => {
     expect(face.save).toHaveBeenCalledWith(edit, 0.8);
     expect(host.textContent).toContain("Making a new version with this strength");
     stage.remove();
+  });
+
+  it("updates the timeline playhead immediately on scrub and on video seeking events while paused", async () => {
+    const video = document.createElement("video");
+    const seek = vi.fn();
+    const bound = new ReviewSlotBridge().bind("tl");
+    const ctx = {
+      asset: { id: "rev-1" },
+      reload: vi.fn(async () => {}),
+      version: { n: 1, fps: 25, timeline: true, edit },
+      api: { timeline: async () => view },
+      player: { video: () => video, seek, pause: () => {} },
+      manage: true,
+      sent: [],
+      ...bound,
+    } as unknown as ReviewSlotContext;
+    await act(async () => root.render(<ReviewEdits {...ctx} />));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Scrubbing from the timeline updates time immediately and forwards scrub=true
+    await act(async () => button("stub scrub")!.click());
+    expect(host.querySelector("[data-testid='time']")?.textContent).toBe("4.5");
+    expect(seek).toHaveBeenCalledWith(4.5, true);
+
+    // Seeking on the paused video element (e.g. from the player scrub bar) syncs the timeline on "seeking" without waiting for "seeked"
+    await act(async () => {
+      video.currentTime = 7.25;
+      video.dispatchEvent(new Event("seeking"));
+    });
+    expect(host.querySelector("[data-testid='time']")?.textContent).toBe("7.25");
+  });
+
+  it("waits while playUrl is null before fetching /peaks and uses the resolved local playUrl on /peaks failure", async () => {
+    vi.mocked(wavePeaks).mockClear();
+    vi.mocked(peaks).mockClear();
+    vi.mocked(wavePeaks).mockRejectedValueOnce(new Error("no peaks"));
+    const bound = new ReviewSlotBridge().bind("tl");
+    const ctx = {
+      asset: { id: "rev-1" },
+      reload: vi.fn(async () => {}),
+      version: { n: 1, fps: 25, timeline: true, status: "ready", edit },
+      api: {
+        timeline: async () => view,
+        media: () => "/api/review/rev-1/v1/play",
+      },
+      player: { video: () => null, seek: () => {}, pause: () => {} },
+      manage: true,
+      sent: [],
+      ...bound,
+    } as unknown as ReviewSlotContext;
+
+    await act(async () => root.render(<ReviewEdits {...ctx} playUrl={null} />));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(wavePeaks).not.toHaveBeenCalled();
+    expect(peaks).not.toHaveBeenCalled();
+
+    await act(async () => root.render(<ReviewEdits {...ctx} playUrl="ctlocal://media/local-render.mp4" />));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(wavePeaks).toHaveBeenCalledTimes(1);
+    expect(wavePeaks).toHaveBeenCalledWith("/api/review/rev-1/v1/peaks");
+    expect(peaks).toHaveBeenCalledTimes(1);
+    expect(peaks).toHaveBeenCalledWith("ctlocal://media/local-render.mp4");
   });
 });

@@ -58,6 +58,8 @@ export interface WorkFile {
   quick?: string;
   /** the index's path for this computer, already translated */
   path?: string;
+  /** all candidate paths on this computer (in priority order) when more than one exists */
+  paths?: string[];
   /** the server has a proxy to download */
   proxy?: { bytes: number };
   /** the step needs the original (plug-in post steps): only a copy already on this computer will do */
@@ -295,8 +297,8 @@ export interface WorkResult {
   effects: {
     /** rows the step added to the local edit_jobs: this edit's versions and core kinds only */
     queue?: { version: string; kind: string }[];
-    /** file the uploaded preview in Review, with the thumbnail and waveform made here */
-    review?: { variant: string; fails: unknown[]; thumb: string; wave: string };
+    /** file the uploaded preview in Review, with the thumbnail and waveform made here, and an optional local cached copy on this computer */
+    review?: { variant: string; fails: unknown[]; thumb: string; wave: string; local?: string };
   };
 }
 

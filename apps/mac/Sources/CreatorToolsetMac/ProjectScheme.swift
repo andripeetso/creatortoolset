@@ -58,11 +58,26 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// (not private: the tests set their own)
     var gateKept: CFTimeInterval = 1
 
-    /// Folders the page of `page` may read media from: its granted folders plus that server's own assistant working folder.
+    /// This Mac's own local server stores Review renders under `<dataDir>/review`: allow reading them only when the
+    /// page itself is served by This Mac (`127.0.0.1` / `localhost`), never for a remote server.
+    static func localReviewFolder(page: URL?) -> String? {
+        guard let host = page?.host, host == "127.0.0.1" || host == "localhost" else { return nil }
+        return LocalServer.currentDataDir.appendingPathComponent("review").path
+    }
+
+    /// Extra folders this app allows beyond user-granted folders: the server's assistant working folder and (for This
+    /// Mac's own local server) its Review folder. Shared by serving (`defaultGranted`) and `placesState` so they stay in sync.
+    static func extraGranted(page: URL?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
+        let server = MediaFiles.serverKey(page)
+        return (assistantFolderPath(server: server, home: home).map { [$0] } ?? [])
+            + (localReviewFolder(page: page).map { [$0] } ?? [])
+    }
+
+    /// Folders the page of `page` may read media from: its granted folders plus `extraGranted`.
     @MainActor
     static func defaultGranted(page: URL?, workspace: String?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [String] {
         let server = MediaFiles.serverKey(page)
-        return MediaFiles.granted(server: server, workspace: workspace) + (assistantFolderPath(server: server, home: home).map { [$0] } ?? [])
+        return MediaFiles.granted(server: server, workspace: workspace) + extraGranted(page: page, home: home)
     }
 
     init(root: @escaping @MainActor () -> URL,
@@ -217,9 +232,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         if url.host == MediaFiles.host {
             guard let path = MediaFiles.path(from: url) else { return reply(task, url, 404) }
             switch MediaFiles.gate(path, granted: granted, cache: cache, firstRead: true) {
-            case .status(403) where ask != nil:
+            case .status(403) where ask != nil, .status(415) where ask != nil:
                 // the page marks a refused file bad for good, so the account is asked before answering (off this thread);
-                // the second try has no `ask`, so a file still refused is answered 403
+                // the second try has no `ask`, so a file still refused is answered with its real status (403 or 415)
                 nonisolated(unsafe) let task = task   // only answered through deliver, on the main thread
                 Task {
                     let cache = await ask!()

@@ -367,6 +367,9 @@ enum NativeEditorMedia {
         let cachedProxy = activeProxyFolder.flatMap {
             ProxyCache.file(rawVersion, in: URL(fileURLWithPath: $0))
         }
+        let cachedOriginal = activeProxyFolder.flatMap {
+            ProxyCache.original(rawVersion, in: URL(fileURLWithPath: $0))
+        }
 
         // 3. Check confirmed local original path or ProxyCache for this server/account
         var candidates: [String] = []
@@ -389,6 +392,10 @@ enum NativeEditorMedia {
             ) {
                 return ResolvedMedia(filePath: real, proxyPath: cachedProxy)
             }
+        }
+
+        if let cachedOriginal {
+            return ResolvedMedia(filePath: cachedOriginal, proxyPath: cachedProxy)
         }
 
         if let cachedProxy {
@@ -452,12 +459,28 @@ enum NativeEditorMedia {
     static func resolveThumb(
         versionId: String,
         site: Site,
-        cacheRoot: URL? = nil
+        cacheRoot: URL? = nil,
+        thumbCacheDir: URL? = nil,
+        proxyFolder: String? = nil
     ) async -> String? {
         guard isValidVersionID(versionId) else { return nil }
         let cacheDir = cacheDirectory(for: site.base, cacheRoot: cacheRoot)
         if let cached = cachedFile(versionId: versionId, in: cacheDir, isThumb: true) {
             return cached.path
+        }
+        if let origin = ThumbCache.origin(site.base),
+           let account = proxyFolder ?? ProxyCache.allowed(page: site.base) {
+            let shared = ThumbCache.file(
+                in: thumbCacheDir ?? ThumbCache.dir,
+                origin: origin,
+                account: account,
+                target: "/api/library/media/\(versionId)/thumb"
+            )
+            if FileManager.default.isReadableFile(atPath: shared.path),
+               let size = (try? FileManager.default.attributesOfItem(atPath: shared.path)[.size] as? NSNumber)?.int64Value,
+               size > 0 {
+                return shared.path
+            }
         }
         return await downloadMedia(
             versionId: versionId,

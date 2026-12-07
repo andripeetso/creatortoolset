@@ -15,6 +15,8 @@ import { askAbout } from "@/lib/assistant";
 import { canChange, useMe } from "@/lib/auth";
 import { confirmDialog, promptDialog } from "@/lib/dialogs";
 import { editorSource, useHere } from "@/lib/here";
+import { usePlayFrom } from "@/lib/play-here";
+import { isLocalOnThisMac } from "@/lib/providers";
 import { macPlaces } from "@/lib/thisMac";
 import {
   fetchNativeBundle,
@@ -183,6 +185,11 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   const files = useDraftFiles({ id, name, workspace, enabled: hasEdit, editable, control });
   const libraryIds = useMemo(() => (macPlaces() && files.libraries ? files.libraries.map((l) => l.id) : null), [files.libraries]);
   const [here, refreshHere] = useHere(libraryIds, versions);
+  const filedServer = filed ? `/api/review/assets/${filed.assetId}/v/${filed.n}/play` : "";
+  const filedLocal = filed && isLocalOnThisMac(filed) && filed.local
+    ? (typeof filed.bytes === "number" ? { path: filed.local, bytes: filed.bytes } : filed.local)
+    : undefined;
+  const filedPlay = usePlayFrom(filedServer, filedLocal);
   const refreshHereRef = useRef(refreshHere);
   refreshHereRef.current = refreshHere;
   const [retryRev, setRetryRev] = useState<Record<string, number>>({});
@@ -726,7 +733,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     const rev = retryRev[ver];
     const still = s.mediaKind === "image" || s.dur === 0;
     if (still) {
-      return { url: `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`, still: true };
+      const check = here?.[ver];
+      const localStill = check?.state === "here" && check.url ? check.url : null;
+      return { url: localStill ?? `/api/library/media/${enc}/play${rev ? `?r=${rev}` : ""}`, still: true };
     }
     // until the server answers, a clip that won't play may be one whose proxy is on its way: drawn as that, never a
     // flash of Media Offline
@@ -912,7 +921,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         ) : initial && draft ? (
           <NleEditor initial={initial} resetKey={reloadRev ? `${id}/${name}:${reloadRev}` : `${id}/${name}`} urlOf={urlOf} onSave={save} control={control}
             bar={e ? <Versions e={e} name={name} /> : undefined}
-            side={e?.lines.length ? (s) => <TakePicker key={name} s={s} e={e} name={name} title={title} /> : undefined}
+            side={e?.lines.length ? (s) => <TakePicker key={name} s={s} e={e} name={name} title={title} here={here} libraries={libraryIds} /> : undefined}
             foot={e && editable ? (f) => <ChatFoot f={f} e={e} name={name} unsaved={unsaved} filed={filed} busy={saving || !!making} /> : undefined}
             onChange={(now, was) => {
               setLiveTl(now);
@@ -930,7 +939,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
               }
             }}
             renders={draft.renders ?? OLD_SERVER}
-            rendered={filed ? { url: `/api/review/assets/${filed.assetId}/v/${filed.n}/play`, first: !!draft.timeline.plan || waiting.some((v) => proxies[v] === "making") } : null}
+            rendered={filed && filedPlay.src ? { url: filedPlay.src, first: !!draft.timeline.plan || waiting.some((v) => proxies[v] === "making"), onError: filedPlay.onError } : null}
             readOnly={!editable}
             saving={saving ? { line: "Saving" } : null}
             bin={editable && e ? <MediaBin library={files.library} onUse={(clip) => void dropOf(id, clip).then((d) => control.current?.put(d), (x) => toast.error(message(x)))} /> : undefined}

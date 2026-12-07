@@ -284,7 +284,7 @@ function Review({
   // plug-in slots: their chips above the box, their data for the next comment, their ⌘Z (see lib/review-slots.ts)
   const [, setSlotTick] = useState(0);
   const bridge = useMemo(() => new ReviewSlotBridge(() => setSlotTick((t) => t + 1)), []);
-  const slotCtx = { asset, version, manage: manage && !locked, api, reload, player: { video: () => video.current, seek: (t: number) => seek(t), pause: () => pause() } };
+  const slotCtx = { asset, version, manage: manage && !locked, api, reload, player: { video: () => video.current, seek: (t: number, scrub?: boolean) => seek(t, scrub), pause: () => pause() } };
   // each plug-in's slot functions, plus what its open comments on this version already sent (its panel shows them)
   const bindSlot = (pluginId: string) => ({
     ...bridge.bind(pluginId),
@@ -411,15 +411,47 @@ function Review({
     if (timecodeEl.current) timecodeEl.current.textContent = timecode(t, f);
   }, []);
 
+  const pendingSeek = useRef<number | null>(null);
+  const lastScrubSync = useRef(0);
+  const scrubTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (scrubTimer.current !== null) window.clearTimeout(scrubTimer.current);
+  }, []);
+
   const seek = useCallback(
-    (t: number) => {
+    (t: number, scrub = false) => {
       endHold();
       const el = video.current;
       if (!el) return;
       const clamped = Math.max(0, Math.min(t, (duration || el.duration || 0) - 0.001));
-      el.currentTime = clamped;
       paintClock(clamped);
-      setTime(clamped);
+      if (scrub && el.seeking) {
+        // Let the current decode/range request finish instead of aborting every frame on pointermove
+        pendingSeek.current = clamped;
+      } else {
+        pendingSeek.current = null;
+        el.currentTime = clamped;
+      }
+      if (!scrub) {
+        if (scrubTimer.current !== null) {
+          window.clearTimeout(scrubTimer.current);
+          scrubTimer.current = null;
+        }
+        lastScrubSync.current = performance.now();
+        setTime(clamped);
+      } else {
+        const now = performance.now();
+        if (now - lastScrubSync.current >= 60) {
+          lastScrubSync.current = now;
+          setTime(clamped);
+        } else if (scrubTimer.current === null) {
+          scrubTimer.current = window.setTimeout(() => {
+            scrubTimer.current = null;
+            lastScrubSync.current = performance.now();
+            setTime(pendingSeek.current ?? el.currentTime);
+          }, 60);
+        }
+      }
       setShuttle((sh) => (sh < 0 ? 0 : sh)); // a seek stops playing backwards
     },
     [duration, paintClock],
@@ -891,7 +923,7 @@ function Review({
       {screenEditor && (
         <ScreenRecordingEditor
           key={`${asset.id}:${version.n}`}
-          source={reviewSource(asset.id, version)}
+          source={reviewSource(asset.id, version, play.src)}
           meta={{ name: version.name, duration: version.duration, width: version.width, height: version.height }}
           onClose={() => setScreenEditor(false)}
           actions={[
@@ -1000,13 +1032,22 @@ function Review({
                     el.playbackRate = speed;
                   }}
                   onTimeUpdate={(e) => {
-                    if (playing) return;
+                    if (playing || pendingSeek.current !== null) return;
                     const t = e.currentTarget.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
                   onSeeked={(e) => {
-                    const t = e.currentTarget.currentTime;
+                    const el = e.currentTarget;
+                    const next = pendingSeek.current;
+                    if (next !== null) {
+                      pendingSeek.current = null;
+                      if (Math.abs(el.currentTime - next) > 0.005) {
+                        el.currentTime = next;
+                        return;
+                      }
+                    }
+                    const t = el.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
@@ -1086,9 +1127,9 @@ function Review({
             rangeOut={rangeOut}
             fillRef={fillEl}
             headRef={headEl}
-            onSeek={(t) => {
+            onSeek={(t, scrub) => {
               setSelected(null);
-              seek(t);
+              seek(t, scrub);
             }}
             onPick={focusComment}
           />
@@ -1143,7 +1184,7 @@ function Review({
 
           {/* the timeline on a version with a timeline, under play/pause, so the controls sit by the picture (everyone; its edit tools are the managers') */}
           {version.status === "ready" && !version.removed && (
-            <ReviewEdits {...slotCtx} {...bindSlot(REVIEW_TIMELINE_ID)} hooks={timelineHooks} pin={timelinePin} faceAt={faceAt} />
+            <ReviewEdits {...slotCtx} {...bindSlot(REVIEW_TIMELINE_ID)} hooks={timelineHooks} pin={timelinePin} faceAt={faceAt} playUrl={play.src ?? null} />
           )}
 
           {/* no enhanced voice in the set (none is made before the finish): no lone Off button. A set from before `fx` offers its one */}
@@ -1907,10 +1948,11 @@ function Timeline({
   inset?: { left: number; right: number };
   fillRef?: React.RefObject<HTMLDivElement | null>;
   headRef?: React.RefObject<HTMLDivElement | null>;
-  onSeek: (t: number) => void;
+  onSeek: (t: number, scrub?: boolean) => void;
   onPick: (c: ReviewComment) => void;
 }) {
   const bar = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
   const pct = (t: number) => `${duration ? Math.min(100, (t / duration) * 100) : 0}%`;
   const at = (e: ReactPointerEvent) => {
     const r = bar.current!.getBoundingClientRect();
@@ -1922,10 +1964,19 @@ function Timeline({
         ref={bar}
         className="group relative h-9 cursor-pointer touch-none"
         onPointerDown={(e) => {
+          dragging.current = true;
           e.currentTarget.setPointerCapture(e.pointerId);
-          onSeek(at(e));
+          onSeek(at(e), false);
         }}
-        onPointerMove={(e) => e.buttons === 1 && onSeek(at(e))}
+        onPointerMove={(e) => dragging.current && e.buttons === 1 && onSeek(at(e), true)}
+        onPointerUp={(e) => {
+          if (!dragging.current) return;
+          dragging.current = false;
+          onSeek(at(e), false);
+        }}
+        onPointerCancel={() => {
+          dragging.current = false;
+        }}
       >
         {/* markers */}
         {threads.map((c) =>

@@ -1,4 +1,5 @@
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, rename } from "node:fs/promises";
 import path from "node:path";
 import type { MadeProxy, WorkClaimBody, WorkOffline } from "../../contracts/work";
 import { PROXY_QUALITIES, type ProxyQuality } from "../../contracts/library";
@@ -84,6 +85,66 @@ export const proxiesDir = () => {
 
 /** The account's preview segments (editor/segcache.ts): counted and emptied with its proxies. A dot name is never an account's. */
 export const segmentsDir = () => path.join(proxiesDir(), ".segments");
+
+/** Rendered Review previews kept on this computer for instant local playback; counted and emptied with its proxies. */
+export const reviewsDir = () => path.join(proxiesDir(), ".reviews");
+
+/**
+ * Keeps a local copy of a rendered Review preview inside this account's cache so Review plays off disk instead of
+ * streaming back from the server. Each render gets a unique name so older versions stay intact for version switching
+ * and Compare. Respects the disk floor and cache size limit; returns undefined if no cache is ready or space is tight.
+ */
+export async function keepReviewPreview(editId: string, variant: string, file: string): Promise<string | undefined> {
+  if (!account || cacheAway() || !safeName(editId) || !safeName(variant)) return undefined;
+  const bytes = sizeOf(file);
+  if (bytes == null) return undefined;
+  try {
+    if (!roomFor(bytes)) return undefined;
+    const dir = reviewsDir();
+    await mkdir(dir, { recursive: true });
+    const dest = path.join(dir, `${editId}-${variant}-${Date.now().toString(36)}.mp4`);
+    const tmp = `${dest}.part`;
+    await copyFile(file, tmp);
+    await rename(tmp, dest);
+    trimReviews(cacheLimit(), dest);
+    return dest;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Evicts oldest cached Review previews (never `keep`) while total cache bytes exceed `limit`. */
+function trimReviews(limit: number, keep?: string): void {
+  if (!limit) return;
+  let total = entries().reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir());
+  if (total <= limit) return;
+  const dir = reviewsDir();
+  let names: string[] = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const files = names
+    .filter((n) => n.endsWith(".mp4"))
+    .flatMap((n) => {
+      const f = path.join(dir, n);
+      if (f === keep) return [];
+      try {
+        const s = statSync(f);
+        return s.isFile() ? [{ file: f, size: s.size, used: s.mtimeMs }] : [];
+      } catch {
+        return [];
+      }
+    })
+    .sort((a, b) => a.used - b.used);
+  for (const f of files) {
+    if (total <= limit) break;
+    rmSync(f.file, { force: true });
+    total -= f.size;
+  }
+  if (total > limit) trimCache(limit);
+}
 
 /** The bytes of the files in `dir` (none: 0). */
 function dirBytes(dir: string): number {
@@ -259,7 +320,7 @@ export function touchProxy(file: string): void {
 export function trimCache(limit = cacheLimit(), keep = protectedIds()): string[] {
   if (!limit) return [];
   const all = entries();
-  let bytes = all.reduce((n, e) => n + e.size, 0);
+  let bytes = all.reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir());
   const removed: string[] = [];
   for (const e of all.filter((e) => !e.part && !keep.has(e.id)).sort((a, b) => a.used - b.used)) {
     if (bytes <= limit) break;
@@ -275,6 +336,7 @@ export function emptyCache(keep = protectedIds()): void {
   if (cacheAway()) return;
   for (const e of entries()) if (!keep.has(e.id)) rmSync(e.file, { force: true });
   rmSync(segmentsDir(), { recursive: true, force: true });
+  rmSync(reviewsDir(), { recursive: true, force: true });
 }
 
 /**
@@ -307,7 +369,7 @@ export function cacheReport(): WorkClaimBody["cache"] {
   // the proxies only: an original kept offline is not a version the server knows as a proxy (its dropFor check)
   const versions = [...new Set(all.flatMap((e) => (e.part || e.ext !== "mp4" ? [] : [e.id])))];
   return {
-    bytes: all.reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()),
+    bytes: all.reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir()),
     ...(limit ? { limit } : {}),
     ...(offline.length ? { offline } : {}),
     versions,

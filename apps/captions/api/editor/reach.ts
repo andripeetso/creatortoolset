@@ -75,8 +75,8 @@ export function lightKey(r: FileRow): string | null {
   return null;
 }
 
-/** How a computer gets at one file: its own path, or the server's proxy (never the original: PRD 4.2). */
-export type FileAt = { path: string } | { copy: "proxy" };
+/** How a computer gets at one file: its own path (plus any fallback paths on it), or the server's proxy (never the original: PRD 4.2). */
+export type FileAt = { path: string; paths?: string[] } | { copy: "proxy" };
 
 /** How `host` gets at file `r`; null when it can't. */
 export function fileFor(r: FileRow, host: string, folders: StorageFolder[], here: (host: string) => boolean): FileAt | null {
@@ -85,10 +85,10 @@ export function fileFor(r: FileRow, host: string, folders: StorageFolder[], here
     const there = here(host) ? r.source_path : hostPath(r.source_path, folders, host);
     if (there) return { path: there };
   }
-  // a file on a computer: the first path this one tries (its own place, its root on this computer's disks, a shared
-  // folder, where it was indexed: library/places.ts placesFor)
-  const first = triesOn({ ...r, id: r.play ?? r.id }, host, folders)[0];
-  if (first) return { path: first };
+  // a file on a computer: every path this one can try in priority order (its own place, its root on this computer's disks,
+  // a shared folder, where it was indexed: library/places.ts placesFor)
+  const tries = triesOn({ ...r, id: r.play ?? r.id }, host, folders);
+  if (tries.length) return { path: tries[0]!, ...(tries.length > 1 ? { paths: tries } : {}) };
   // else the server's proxy; an original the server holds is never downloaded to analyse or cut
   return lightKey(r) ? { copy: "proxy" } : null;
 }

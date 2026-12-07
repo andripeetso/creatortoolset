@@ -30,8 +30,10 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    setWidth(el.clientWidth);
-    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    if (el.clientWidth > 0) setWidth(el.clientWidth);
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth > 0) setWidth(el.clientWidth);
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, [scroller]);
@@ -102,6 +104,10 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
       } else if (e.metaKey) { // ⌘ + scroll: left and right
         e.preventDefault();
         el.scrollLeft += e.deltaY + e.deltaX;
+      } else if (el.scrollWidth > el.clientWidth && el.scrollHeight <= el.clientHeight && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        // Horizontal-only timeline: let a vertical mouse wheel pan across time instead of doing nothing
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
       }
     };
     el.addEventListener("wheel", wheel, { passive: false });

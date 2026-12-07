@@ -13,7 +13,7 @@ import { NeedsKey } from "../library/transcribe";
 import type { SessionUser } from "../users";
 import { animatorExists, failAnimatorDraw, finishAnimatorDraw, isAnimatorVersion } from "../animator-store";
 import { Waiting } from "./analyze";
-import { scriptThrew } from "./cards/device";
+import { macRejectedLongCard, scriptThrew } from "./cards/device";
 import { readCards } from "./cards/state";
 import { editStopped, runEnded } from "./ended";
 import { claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
@@ -260,7 +260,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortCon
       return defer(db, job.id, hold.seconds, at, T), true;
     }
     if (e instanceof NeedsKey) parkJob(db, job.id, e.message, T);
-    else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T, undefined, isTerminalTimeout(e));
+    else finishJob(db, job.id, false, e instanceof Error ? e.message : String(e), Date.now(), T, undefined, isTerminalTimeout(e) || (e instanceof Error && (e as { terminal?: boolean }).terminal === true));
   } finally {
     clearInterval(beat);
   }
@@ -456,8 +456,8 @@ export function failForDevice(device: string, id: number, why: string, terminal 
   const job = heldBy(db, id, device);
   if (!job) return false;
   db.prepare("UPDATE edit_jobs SET device = NULL WHERE id = ?").run(id);
-  // a card script that threw would throw again: no retry, the card step asks the AI to fix it (cards/step.ts)
-  if (job.kind === CARDS_DRAW_KIND && scriptThrew(why)) {
+  // a card script that threw or an older Mac's >30 s card rejection would fail identically on retry (cards/step.ts fixes or falls back to server draw)
+  if (job.kind === CARDS_DRAW_KIND && (scriptThrew(why) || macRejectedLongCard(why))) {
     fail(db, job, why.slice(0, 500));
     if (isAnimatorVersion(job.version_id)) failAnimatorDraw(job.version_id!, why);
     wakeEditorWorkers();

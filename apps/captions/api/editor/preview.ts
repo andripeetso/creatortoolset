@@ -18,6 +18,7 @@ import { probe } from "../library/media/probe";
 import { makeThumb } from "../library/media/thumb";
 import { makeWave } from "../library/media/wave";
 import { ask, onComputer, pathOf } from "../work/on-computer";
+import { keepReviewPreview } from "../work/cache";
 import { env, serverKind } from "../lib/env";
 import { checkRender } from "../library/media/probe";
 import { Waiting } from "./analyze";
@@ -1384,8 +1385,10 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     const wave = out.replace(/\.mp4$/, ".wave.json");
     await makeThumb(out, thumb, p.duration);
     await makeWave(out, wave, !!p.acodec);
+    // keep a copy in this account's cache so Review plays off disk on this computer instead of streaming back from the server
+    const local = await keepReviewPreview(edit.id, variant, out);
     // paths relative to the data folder, as the result's uploads are (work/result.ts)
-    onComputer.server!.review({ variant, fails, thumb: path.relative(env.dataDir, thumb), wave: path.relative(env.dataDir, wave) });
+    onComputer.server!.review({ variant, fails, thumb: path.relative(env.dataDir, thumb), wave: path.relative(env.dataDir, wave), ...(local ? { local } : {}) });
     return;
   }
   // a moment of a long recording is filed under its own title, so twenty of them in Review can be told apart

@@ -540,7 +540,7 @@ final class Places: @unchecked Sendable {
         // asked first: an answer kept for one account is never handed to the next
         let (account, offline) = cache ? await ProxyCache.account(site) : (nil, false)
         let folder = account.flatMap { ProxyCache.folder(server: site.base, account: $0) }
-        let cached = { (v: String) in folder.flatMap { ProxyCache.file(v, in: $0) } }
+        let cached = { (v: String) in folder.flatMap { ProxyCache.file(v, in: $0) ?? ProxyCache.original(v, in: $0) } }
         let alone = { (vs: [String]) -> [String: Any] in
             ["versions": vs.reduce(into: [String: Any]()) { out, v in if let path = cached(v) { out[v] = Self.cachedAlone(path) } }]
         }

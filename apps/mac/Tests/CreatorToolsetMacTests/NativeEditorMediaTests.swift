@@ -230,4 +230,61 @@ final class NativeEditorMediaTests: XCTestCase {
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: cacheDir.path)) ?? []
         XCTAssertTrue(entries.isEmpty, "HTTP 404/500 must leave zero cached or .part files, found \(entries)")
     }
+
+    func testResolveSourcePrefersCachedOriginalBeforeProxyAndDownload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-media-orig-\(UUID().uuidString)")
+        let cacheRoot = root.appendingPathComponent("cache", isDirectory: true)
+        let proxyDir = root.appendingPathComponent("proxy", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let realProxyDir = try XCTUnwrap(MediaFiles.realPath(proxyDir.path))
+        let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+        let origFile = URL(fileURLWithPath: realProxyDir).appendingPathComponent("ver_off1.original")
+        let proxyFile = URL(fileURLWithPath: realProxyDir).appendingPathComponent("ver_off1.mp4")
+        try mp4Header.write(to: origFile)
+        try mp4Header.write(to: proxyFile)
+
+        let fake = FakeSite()
+        fake.answer = { _ in (500, "{}") }
+        let site = Site(base: fake.url, cookies: [])
+        let places = Places(diskList: { [] }, lookup: { _ in true })
+
+        let resolved = await NativeEditorMedia.resolveSourceMedia(
+            key: "ver_off1",
+            source: ["mediaKind": "video"],
+            site: site,
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: realProxyDir
+        )
+        XCTAssertEqual(resolved?.filePath, origFile.path)
+        XCTAssertEqual(resolved?.proxyPath, proxyFile.path)
+        XCTAssertTrue(fake.requests.isEmpty, "Cached offline original must resolve locally with zero HTTP requests")
+    }
+
+    func testResolveThumbReusesSharedThumbCacheBeforeDownloading() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-thumb-shared-\(UUID().uuidString)")
+        let cacheRoot = root.appendingPathComponent("cache", isDirectory: true)
+        let thumbDir = root.appendingPathComponent("thumbs", isDirectory: true)
+        let account = root.appendingPathComponent("proxies/alice", isDirectory: true).path
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fake = FakeSite()
+        fake.answer = { _ in (500, "{}") }
+        let site = Site(base: fake.url, cookies: [])
+        let origin = try XCTUnwrap(ThumbCache.origin(site.base))
+        let shared = ThumbCache.file(in: thumbDir, origin: origin, account: account, target: "/api/library/media/ver_t1/thumb")
+        try ThumbCache.write(Data([0xFF, 0xD8, 0xFF, 0xD9]), to: shared)
+
+        let resolved = await NativeEditorMedia.resolveThumb(
+            versionId: "ver_t1",
+            site: site,
+            cacheRoot: cacheRoot,
+            thumbCacheDir: thumbDir,
+            proxyFolder: account
+        )
+        XCTAssertEqual(resolved, shared.path)
+        XCTAssertTrue(fake.requests.isEmpty, "Shared ThumbCache hit must not make any HTTP request")
+    }
 }

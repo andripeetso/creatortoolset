@@ -171,6 +171,43 @@ final class ProxyCacheTests: XCTestCase {
         XCTAssertEqual(asks, 1)
     }
 
+    /// Cold-start .original file in ProxyCache: cache is nil so gate returns 415 (not yet inside cache),
+    /// serve asks for the account folder once and serves 200 on retry; an outside .original returns 415 without looping.
+    func testColdStartCachedOriginalRetriesAccountAskAndServes() throws {
+        let site = FakeSite()
+        site.answer = { _ in (200, #"{"authed":true,"user":{"username":"bob"},"viewedBy":null}"#) }
+        let folder = try XCTUnwrap(ProxyCache.folder(server: site.url, account: "bob"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+        let orig = folder.appendingPathComponent("ver_cold.original").path
+        try mp4Header.write(to: URL(fileURLWithPath: orig))
+        let page = site.url.appendingPathComponent("editor/p1")
+        XCTAssertNil(ProxyCache.allowed(page: page))
+
+        let scheme = ProjectScheme(root: { self.root })
+        var asks = 0
+        let served = run(scheme, orig, cache: nil) {
+            asks += 1
+            return await ProxyCache.allowed(page: page) { Site(base: page, cookies: []) }
+        }
+        XCTAssertEqual(served.status, 200)
+        XCTAssertEqual(served.bytes, mp4Header.count)
+        XCTAssertTrue(served.finished)
+        XCTAssertEqual(asks, 1)
+
+        // An .original file outside ProxyCache asks once and still replies 415 without looping
+        let outside = root.appendingPathComponent("outside.original").path
+        try mp4Header.write(to: URL(fileURLWithPath: outside))
+        asks = 0
+        let rejected = run(scheme, outside, cache: nil) {
+            asks += 1
+            return folder.path
+        }
+        XCTAssertEqual(rejected.status, 415)
+        XCTAssertTrue(rejected.finished)
+        XCTAssertEqual(asks, 1)
+    }
+
     /// A request WebKit stops while the account is being asked gets nothing more.
     func testARequestStoppedDuringTheAskGetsNothing() throws {
         let server = URL(string: "https://studio.example.com")!

@@ -119,12 +119,12 @@ let own: { at: number; p: Promise<boolean> } | null = null;
  * 2026-11-21: "local files on my Mac should always be played locally"). Calls at once share one ask; one that allowed
  * nothing (the Mac hasn't read the folder list yet) is asked again on the next call, one that allowed some not for 30 s.
  */
-function allowOwnFolders(): Promise<boolean> {
+export function allowOwnFolders(): Promise<boolean> {
   const me = typeof document === "undefined" ? undefined : document.documentElement.dataset.macDevice;
   if (!me) return Promise.resolve(false);
   if (own && Date.now() - own.at < 30_000) return own.p;
   const p = (async () => {
-    const r = await fetch("/api/devices/storage").catch(() => null);
+    const r = await fetch("/api/devices/storage?all=1").catch(() => null);
     const view = r?.ok ? ((await r.json().catch(() => null)) as { folders?: { id: string; origin: { host: string; path: string } }[] } | null) : null;
     let any = false;
     for (const f of view?.folders ?? []) if (f.origin?.host === me && (await folderGrant(f.origin.path, f.id))) any = true;

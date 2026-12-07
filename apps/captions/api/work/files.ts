@@ -4,7 +4,7 @@ import { constants, copyFile, mkdir, open, readdir, rename } from "node:fs/promi
 import path from "node:path";
 import type { WorkFile, WorkPackage } from "../../contracts/work";
 import { env } from "../lib/env";
-import { partPath, proxiesDir, proxyPath, safeName, sizeOf } from "./cache";
+import { originalPath, partPath, proxiesDir, proxyPath, safeName, sizeOf } from "./cache";
 
 /**
  * Where a step's file comes from on a computer (design 6.1), in this order: a copy already on it (the index's path for
@@ -89,11 +89,12 @@ async function filesIn(root: string, now = Date.now()): Promise<string[]> {
 export async function copyHere(f: WorkFile, folders: string[], may: (p: string) => Promise<boolean> = async () => true): Promise<string | null> {
   // `may`: whether this computer may read the file at all (work/library.ts mayReadHere), asked before its first byte
   const same = async (p: string) => sizeOf(p) === f.bytes && (await may(p)) && (!f.quick || (await quickPrint(p)) === f.quick);
-  if (f.path && (await same(f.path))) return f.path;
+  const direct = [...new Set([f.path, ...(f.paths ?? [])].filter((p): p is string => !!p))];
+  for (const p of direct) if (await same(p)) return p;
   if (!f.quick) return null;
   const found = readFound();
   if (found[f.id] && (await same(found[f.id]!))) return found[f.id]!;
-  const names = new Set([f.path && path.basename(f.path), f.title].filter(Boolean));
+  const names = new Set([...direct.map((p) => path.basename(p)), f.title].filter(Boolean));
   for (const root of folders) {
     // ponytail: a listing of each folder, by name only; a renamed file is found by Locate (phase 5)
     for (const p of await filesIn(root)) {
@@ -104,6 +105,19 @@ export async function copyHere(f: WorkFile, folders: string[], may: (p: string) 
     }
   }
   return null;
+}
+
+/** An offline-kept original (`<version>.original`) in this account's cache, verified by size (and quick print when known). */
+export async function cachedOriginalHere(f: Pick<WorkFile, "id" | "bytes" | "quick">): Promise<string | null> {
+  let orig: string;
+  try {
+    orig = originalPath(f.id);
+  } catch {
+    return null;
+  }
+  if (sizeOf(orig) !== f.bytes) return null;
+  if (f.quick && (await quickPrint(orig)) !== f.quick) return null;
+  return orig;
 }
 
 export const needsOriginal = (title: string) => `This step needs the original of ${title} on this computer: open Creator Toolset on the Mac that has it`;
@@ -129,7 +143,7 @@ export async function resolveFiles(pkg: Pick<WorkPackage, "files">, o: ResolveOp
   const fetch: WorkFile[] = [];
   for (const f of pkg.files) {
     if (!safeName(f.id)) throw new Error(`Not a file id: ${f.id}`);
-    const here = await copyHere(f, o.folders);
+    const here = (await copyHere(f, o.folders)) ?? (await cachedOriginalHere(f));
     if (here) out[f.id] = here;
     else if (f.original) throw new Error(needsOriginal(f.title));
     else if (sizeOf(proxyPath(f.id)) !== null && (!f.proxy?.bytes || sizeOf(proxyPath(f.id)) === f.proxy.bytes)) out[f.id] = proxyPath(f.id);

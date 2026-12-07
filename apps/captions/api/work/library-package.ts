@@ -498,12 +498,14 @@ const keptBeside = (upload: LibraryUpload | null | undefined): boolean => hostsO
 function packageOf(job: JobRow, r: LibRow, d: Device, folders: ReturnType<typeof foldersOf>, balance: Balance): LibraryPackage {
   const at = fileFor(where(r), d.id, folders, isThisMachine);
   const localPath = at && "path" in at && !missedOn(job.id, d.id) ? at.path : undefined;
+  const localPaths = at && "path" in at && !missedOn(job.id, d.id) ? at.paths : undefined;
   const file: WorkFile = {
     id: r.id,
     title: r.title,
     bytes: r.bytes,
     ...(r.quick ? { quick: r.quick } : r.sha256.startsWith("mac:") ? { quick: r.sha256.slice(4) } : {}),
     ...(localPath ? { path: localPath } : {}),
+    ...(localPaths?.length ? { paths: localPaths } : {}),
     ...(r.proxy && !["proxy", "probe", "send"].includes(job.kind) ? { proxy: { bytes: r.proxy_bytes ?? 0 } } : {}),
   };
   const upload = versionUpload(r.id);

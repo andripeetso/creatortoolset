@@ -134,3 +134,93 @@ it("draws clip waveforms on canvas without inline SVG paths, virtualizes off-scr
     removeSpy.mockRestore();
   }
 });
+
+it("fits a 34-minute timeline at 1x, collapses dense markers, virtualizes off-screen clips, and scrubs on pointer down/move/up", async () => {
+  useWorkPrefs.setState({ prefs: {} as never });
+  const fps = 30;
+  const count = 150;
+  const segFrames = 415; // 150 * 415 / 30 = 2075 s (~34m 35s)
+  const vlogView = {
+    name: "Costa Rica Vlog 2 v1",
+    fps,
+    duration: count * segFrames,
+    width: 1080,
+    height: 1920,
+    words: [],
+    flags: [],
+    markers: Array.from({ length: count }, (_, i) => ({
+      frame: i * segFrames,
+      name: `C${i + 1}_L1`,
+      color: "Blue",
+    })),
+    tracks: [
+      {
+        id: "V1",
+        name: "V1 Speaker",
+        items: Array.from({ length: count }, (_, i) => ({
+          key: `V1:${i * segFrames}`,
+          track: "V1",
+          rec: i * segFrames,
+          len: segFrames,
+          label: `Clip ${i + 1}`,
+        })),
+      },
+      {
+        id: "A1",
+        name: "A1 Voice",
+        items: Array.from({ length: count }, (_, i) => ({
+          key: `A1:${i * segFrames}`,
+          track: "A1",
+          rec: i * segFrames,
+          len: segFrames,
+          label: `Voice ${i + 1}`,
+        })),
+      },
+    ],
+  } as unknown as TimelineView;
+
+  const onSeek = vi.fn();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<EditTimeline view={vlogView} time={0} onSeek={onSeek} onEdit={() => {}} />));
+    // At 1x zoom with 600px fallback width, the entire 34-minute timeline fits without clamping to 2075px
+    const lane = host.querySelector<HTMLElement>("[data-lane='V1']")!;
+    const v1Clips = [...lane.querySelectorAll<HTMLElement>("[data-key]")];
+    expect(v1Clips.length).toBe(count);
+    const lastClip = v1Clips.at(-1)!;
+    expect(Number.parseFloat(lastClip.style.left) + Number.parseFloat(lastClip.style.width)).toBeLessThan(600);
+    // Dense markers (< 28px apart) collapse to thin ticks instead of 150 overlapping text labels
+    const markerLabels = [...host.querySelectorAll("span")].filter((s) => /^C\d+_L1$/.test(s.textContent ?? ""));
+    expect(markerLabels.length).toBeLessThan(30);
+
+    // Clicking & dragging on a clip outside Edit mode starts scrubbing immediately on down/move (scrub=true), and flushes exact frame on up (scrub=false)
+    const firstClip = v1Clips[0]!;
+    const scrollerEl = host.querySelector<HTMLElement>(".overflow-x-auto")!;
+    scrollerEl.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 120, right: 600, bottom: 120, x: 0, y: 0, toJSON: () => ({}) });
+    await act(async () => {
+      firstClip.dispatchEvent(new PointerEvent("pointerdown", { clientX: 200, button: 0, bubbles: true }));
+    });
+    expect(onSeek).toHaveBeenLastCalledWith(expect.any(Number), true);
+    await act(async () => {
+      firstClip.dispatchEvent(new PointerEvent("pointermove", { clientX: 260, bubbles: true }));
+    });
+    expect(onSeek).toHaveBeenLastCalledWith(expect.any(Number), true);
+    await act(async () => {
+      firstClip.dispatchEvent(new PointerEvent("pointerup", { clientX: 260, bubbles: true }));
+    });
+    expect(onSeek).toHaveBeenLastCalledWith(expect.any(Number), false);
+
+    // Zooming way in virtualizes off-screen clips instead of mounting all 300 clip nodes
+    for (let i = 0; i < 12; i++) {
+      act(() => void document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "=", code: "Equal", bubbles: true, cancelable: true })));
+    }
+    const mountedClips = host.querySelectorAll("[data-key]").length;
+    expect(mountedClips).toBeGreaterThan(0);
+    expect(mountedClips).toBeLessThan(count * 2);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+

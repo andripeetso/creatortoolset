@@ -38,12 +38,40 @@ export async function localBytes(url: string): Promise<number | null> {
   }
 }
 
+/** Why playFrom fell back from a local Mac path to the server HTTP copy. */
+export type PlayFallbackReason = "not_granted" | "needs_ok" | "disk_away" | "not_here" | "size_mismatch" | "server_probe_failed";
+
+export interface PlayFallbackInfo {
+  reason: PlayFallbackReason;
+  path: string;
+  server: string;
+  disk?: string;
+  expectedBytes?: number;
+  actualBytes?: number | null;
+}
+
+const warnFallback = (info: PlayFallbackInfo) => {
+  console.warn("[play-here] local playback fell back to HTTP", info);
+};
+
 /** The src to play: the Mac app's own URL, or the local path's when the Mac app says it is here (an older app: it answers a
  *  one-byte read; a path with its size: the file there is that size) and the server serves it to this person; else `server`. */
 export async function playFrom(
   server: string,
   local: Local | undefined,
-  { said = placesState, exists = onDisk as Exists, serves = servedTo, size = localBytes } = {},
+  {
+    said = placesState,
+    exists = onDisk as Exists,
+    serves = servedTo,
+    size = localBytes,
+    onFallback = warnFallback,
+  }: {
+    said?: typeof placesState;
+    exists?: Exists;
+    serves?: typeof servedTo;
+    size?: typeof localBytes;
+    onFallback?: (info: PlayFallbackInfo) => void;
+  } = {},
 ): Promise<string> {
   if (!local) return server;
   if (typeof local === "string" && local.startsWith("ctlocal:")) return local;
@@ -51,31 +79,53 @@ export async function playFrom(
   const path = typeof local === "string" ? local : local.path;
   const url = localMediaUrl(path);
   const ctl = new AbortController();
+  type CheckOutcome = { ok: true } | { ok: false; info: PlayFallbackInfo };
   // Run local availability (placesState -> optional byte-size match) in parallel with server access check,
   // short-circuiting and aborting the server probe as soon as either side fails.
-  const localCheck = isHere(path, said, exists).then((ok) =>
-    ok && (typeof local === "string" ? true : size(url).then((n) => n === local.bytes, () => false)),
-  );
-  const serverCheck = Promise.resolve(serves(server, ctl.signal)).catch(() => false);
-  const ok = await new Promise<boolean>((resolve) => {
+  const localCheck: Promise<CheckOutcome> = checkHere(path, said, exists).then(async (r) => {
+    if (!r.ok) return { ok: false, info: { reason: r.reason, path, server, ...(r.disk ? { disk: r.disk } : {}) } };
+    if (typeof local === "string") return { ok: true };
+    const n = await size(url).catch(() => null);
+    if (n === local.bytes) return { ok: true };
+    return { ok: false, info: { reason: "size_mismatch", path, server, expectedBytes: local.bytes, actualBytes: n } };
+  });
+  const serverCheck: Promise<CheckOutcome> = Promise.resolve(serves(server, ctl.signal))
+    .catch(() => false)
+    .then((ok): CheckOutcome => (ok ? { ok: true } : { ok: false, info: { reason: "server_probe_failed", path, server } }));
+
+  const outcome = await new Promise<CheckOutcome>((resolve) => {
     let left = 2;
-    const done = (v: boolean) => {
-      if (!v) {
+    let settled = false;
+    const done = (res: CheckOutcome) => {
+      if (settled) return;
+      if (!res.ok) {
+        settled = true;
         ctl.abort();
-        resolve(false);
+        resolve(res);
       } else if (--left === 0) {
-        resolve(true);
+        settled = true;
+        resolve({ ok: true });
       }
     };
-    void localCheck.then(done, () => done(false));
-    void serverCheck.then(done, () => done(false));
+    void localCheck.then(done, () => done({ ok: false, info: { reason: "not_here", path, server } }));
+    void serverCheck.then(done, () => done({ ok: false, info: { reason: "server_probe_failed", path, server } }));
   });
-  return ok ? url : server;
+  if (outcome.ok) return url;
+  onFallback(outcome.info);
+  return server;
 }
 
-async function isHere(path: string, said: typeof placesState, exists: Exists): Promise<boolean> {
+async function checkHere(
+  path: string,
+  said: typeof placesState,
+  exists: Exists,
+): Promise<{ ok: true } | { ok: false; reason: "not_granted" | "needs_ok" | "disk_away" | "not_here"; disk?: string }> {
   const s = await said([path]);
-  return s ? s.states[path] === "here" : exists(path);
+  if (!s) return (await exists(path)) ? { ok: true } : { ok: false, reason: "not_here" };
+  const state = s.states[path];
+  if (state === "here") return { ok: true };
+  const reason = state === "not_granted" || state === "needs_ok" || state === "disk_away" ? state : "not_here";
+  return { ok: false, reason, ...(s.disks[path] ? { disk: s.disks[path] } : {}) };
 }
 
 /**

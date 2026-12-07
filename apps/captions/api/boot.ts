@@ -224,7 +224,7 @@ app.use(async (c, next) => {
   // part, a Review reference) stalls after the first socket read (about 64 KB).
   const cap =
     c.req.method === "POST" && /^\/api\/devices\/relay\/editor\/job\/\d+\/cards\/c(?:[1-9]|1\d|2[0-4])$/.test(c.req.path)
-      ? 60 * 1024 * 1024
+      ? 220 * 1024 * 1024
       : c.req.method === "POST" && c.req.path === "/api/editor/nle/reply"
         ? 4 * 1024 * 1024
         : MAX_BODY;

@@ -558,19 +558,26 @@ extension AppWebView {
               let body = message.body as? [String: Any] else {
             return replyHandler(["granted": [String]()], nil)
         }
-        if let folder = body["remove"] as? String { MediaFiles.remove(folder, server: MediaFiles.serverKey(site())) }
+        if let folder = body["remove"] as? String {
+            MediaFiles.remove(folder, server: MediaFiles.serverKey(site()))
+            Places.shared.dropAnswers()
+        }
         if let folder = body["unchooseCopy"] as? String { Imports.unchoose(folder) }
         let server = MediaFiles.serverKey(site())
         // Settings → Folders' "Allow on this Mac" (a press on the page): a folder this server lists for this Mac
         if let ask = body["folderGrant"] as? [String: Any], let path = ask["path"] as? String {
             let granted = MediaFiles.allow(path, server: server)
-            if granted { LocationAgents.shared.poke() }
+            if granted {
+                Places.shared.dropAnswers()
+                LocationAgents.shared.poke()
+            }
             return replyHandler(["granted": granted], nil)
         }
         // a Settings → Folders folder just added on this page: the location agent reads the list again now, not at the next wake
         // an import's "Use where they are": only folders this Mac was given (a drop or a pick) go on the reading list
         if let paths = body["read"] as? [String] {
             let added = MediaFiles.allowReadGiven(Array(paths.prefix(500)), server: server)
+            if !added.isEmpty { Places.shared.dropAnswers() }
             var reply: [String: Any] = MediaFiles.readList(server: server)
             reply["added"] = added
             return replyHandler(reply, nil)
@@ -581,14 +588,31 @@ extension AppWebView {
         }
         if let ask = body["placesState"] as? [String: Any], let paths = ask["paths"] as? [String] {
             let list = Array(paths.prefix(500))
-            DispatchQueue.global(qos: .userInitiated).async {
-                var states: [String: String] = [:], disks: [String: String] = [:]
-                for p in list {
-                    let (state, disk) = MediaFiles.placeState(p, server: server)
-                    states[p] = state
-                    if let disk { disks[p] = disk }
+            let extra = ProjectScheme.extraGranted(page: page)
+            let cached = ProxyCache.allowed(page: page)
+            let needsAccount = list.contains { p in ProxyCache.holds(p, page: page) && cached.map { !MediaFiles.underByName(p, [$0]) } ?? true }
+            let resolve: @MainActor (String?) -> Void = { cache in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var states: [String: String] = [:], disks: [String: String] = [:]
+                    for p in list {
+                        let (state, disk) = MediaFiles.placeState(p, server: server, cache: cache, extraGranted: extra)
+                        states[p] = state
+                        if let disk { disks[p] = disk }
+                    }
+                    DispatchQueue.main.async { replyHandler(["states": states, "disks": disks], nil) }
                 }
-                DispatchQueue.main.async { replyHandler(["states": states, "disks": disks], nil) }
+            }
+            if needsAccount {
+                let store = configuration.websiteDataStore.httpCookieStore
+                Task { @MainActor in
+                    let cache = await ProxyCache.allowed(page: page) { @MainActor in
+                        let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
+                        return Site(base: page, cookies: cookies(for: page, in: all))
+                    }
+                    resolve(cache)
+                }
+            } else {
+                resolve(cached)
             }
             return
         }
@@ -613,6 +637,7 @@ extension AppWebView {
             self?.mediaPanelOpen = false
             guard answer == .OK, let chosen = panel.url else { return replyHandler(["granted": [String]()], nil) }
             MediaFiles.allowRead(chosen.path, server: server)
+            Places.shared.dropAnswers()
             replyHandler(["granted": MediaFiles.granted(server: server, workspace: nil)], nil)
         }
     }
@@ -629,6 +654,7 @@ extension AppWebView {
             droppedFiles = rememberPicks(items.compactMap { $0["folder"] as? Bool == false ? ($0["path"] as? String).map(URL.init(fileURLWithPath:)) : nil }, in: droppedFiles)
             droppedPlaces = rememberPicks(items.compactMap { ($0["path"] as? String).map(URL.init(fileURLWithPath:)) }, in: droppedPlaces)
             MediaFiles.grantDropped(items, server: MediaFiles.serverKey(site()))
+            Places.shared.dropAnswers()
             return replyHandler(["items": items], nil)
         }
         onThisMacAsk(ask) { replyHandler($0, nil) }

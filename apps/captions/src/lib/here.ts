@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AssetCard } from "@contracts/library";
 import { PLACES_MAX, type PlaceCheck, type RootLabel } from "@contracts/places";
+import { allowOwnFolders } from "@/lib/local-files";
 import { macPlaces, placesCheck } from "@/lib/thisMac";
 
 /** Each version's answer from this computer; a version it said nothing about is left out. */
@@ -66,21 +67,33 @@ const WAIT_MS = 5000;
 
 /** Every version's answer, from each library in turn (the first that knows it), PLACES_MAX at a time. */
 async function check(libraries: string[], ids: string[]): Promise<Here> {
-  const asks: Promise<Here>[] = [];
-  for (const library of libraries)
-    for (let i = 0; i < ids.length; i += PLACES_MAX) {
-      const ask = placesCheck({ library, versions: ids.slice(i, i + PLACES_MAX) }).catch(() => ({}));
-      asks.push(Promise.race([ask, new Promise<Here>((r) => setTimeout(() => r({}), WAIT_MS))]));
-    }
-  const out: Here = {};
-  for (const got of await Promise.all(asks)) for (const [id, c] of Object.entries(got)) out[id] ??= c;
+  const askAll = async (libs: string[], versions: string[]): Promise<Here> => {
+    const asks: Promise<Here>[] = [];
+    for (const library of libs)
+      for (let i = 0; i < versions.length; i += PLACES_MAX) {
+        const ask = placesCheck({ library, versions: versions.slice(i, i + PLACES_MAX) }).catch(() => ({}));
+        asks.push(Promise.race([ask, new Promise<Here>((r) => setTimeout(() => r({}), WAIT_MS))]));
+      }
+    const out: Here = {};
+    for (const got of await Promise.all(asks)) for (const [id, c] of Object.entries(got)) out[id] ??= c;
+    return out;
+  };
+  const out = await askAll(libraries, ids);
+  const blocked = Object.entries(out).filter(([, c]) => c.state === "here" && "needs" in c && c.needs === "access").map(([id]) => id);
+  if (blocked.length && (await allowOwnFolders())) {
+    const retried = await askAll(libraries, blocked);
+    for (const [id, c] of Object.entries(retried)) out[id] = c;
+  }
   return out;
 }
 
 /** A version's file on this computer for a player (lib/play-here.ts): its original or cached proxy, as pickSource picks it;
- *  undefined: none here, the server's plays. */
-export async function localOf(library: string, versionId: string): Promise<string | undefined> {
-  const { src } = pickSource((await check([library], [versionId]))[versionId], versionId);
+ *  `originalOnly`: only the original (never a 720p cached proxy, e.g. for Story Splitter exports). undefined: none here. */
+export async function localOf(library: string | string[], versionId: string, originalOnly = false): Promise<string | undefined> {
+  const libs = Array.isArray(library) ? library : [library];
+  if (!libs.length) return undefined;
+  const { src, badge } = pickSource((await check(libs, [versionId]))[versionId], versionId);
+  if (originalOnly && badge !== "Original") return undefined;
   return src.startsWith("ctlocal:") ? src : undefined;
 }
 

@@ -79,11 +79,11 @@ struct CardSheet {
     let script: String
     let cards: [Card]
 
-    /// What one step may ask of this Mac. The server's own limits are tighter (6 cards of at most 2.4 s).
-    static let maxBytes = 2_000_000
+    /// What one step may ask of this Mac (matches server MAX_CARDS = 24, MAX_CARD_SECONDS = 300).
+    static let maxBytes = 20_000_000
     static let maxCards = 24
     static let maxSide = 4096
-    static let maxSeconds = 30.0
+    static let maxSeconds = 300.0
     static let maxFps = 120.0
 
     init(json data: Data) throws {
@@ -319,7 +319,7 @@ struct CardJob {
                 + zip(["first", "middle", "last"], stills).map { FormPart(name: "still", filename: "\($0).png", type: "image/png", data: $1) }
             let safe = card.id.addingPercentEncoding(withAllowedCharacters: CardJob.idCharacters) ?? ""
             do {
-                let reply = try api.upload("\(base)/cards/\(safe)", parts, tries: 3)
+                let reply = try api.upload("\(base)/cards/\(safe)", parts, tries: 3, timeout: 300)
                 if reply.status == 401 { return .gone }
                 if reply.status != 200 { failed.append("\(name) could not be sent to the server (HTTP \(reply.status)).") }
             } catch {

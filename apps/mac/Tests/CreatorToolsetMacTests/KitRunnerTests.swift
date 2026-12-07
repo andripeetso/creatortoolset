@@ -169,8 +169,11 @@ final class KitRunnerTests: XCTestCase {
         // Medium 30fps × 10s = 300 frames: opaque = ceil(45)+15 = 60, transparent = ceil(75)+15 = 90
         XCTAssertEqual(KitRunner.limit(forFrames: 300), 60)
         XCTAssertEqual(KitRunner.limit(forFrames: 300, transparent: true), 90)
-        // Long 60fps × 30s = 1800 frames: opaque caps at 180, transparent caps at 300
-        XCTAssertEqual(KitRunner.limit(forFrames: 1800), 180)
-        XCTAssertEqual(KitRunner.limit(forFrames: 1800, transparent: true), 300)
+        // 60s @ 30fps = 1800 frames: opaque = ceil(270)+15 = 285, transparent = ceil(450)+15 = 465
+        XCTAssertEqual(KitRunner.limit(forFrames: 1800), 285)
+        XCTAssertEqual(KitRunner.limit(forFrames: 1800, transparent: true), 465)
+        // Very long 300s @ 30fps = 9000 frames: opaque caps at 900, transparent caps at 1140
+        XCTAssertEqual(KitRunner.limit(forFrames: 9000), 900)
+        XCTAssertEqual(KitRunner.limit(forFrames: 9000, transparent: true), 1140)
     }
 }

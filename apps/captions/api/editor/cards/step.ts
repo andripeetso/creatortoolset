@@ -26,7 +26,7 @@ import { notesPrompt, workspaceSetup } from "../plan";
 import { previewSize } from "../preview";
 import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readEdit, readStep, saveDraft } from "../store";
 import { sourceOf } from "../timeline";
-import { buildCardsDraw, scriptThrew } from "./device";
+import { buildCardsDraw, macRejectedLongCard, scriptThrew } from "./device";
 import { anchorOf, cardWindow, clipSpeed, isCardSource, placeAt, placeCards, type CardClip } from "./place";
 import { fixPrompt, lookPrompt, makePrompt, parseLook, parsePlan, parseScript, planPrompt, type FrameInput, type PlanLine } from "./prompts";
 import {
@@ -422,22 +422,22 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
   const { w: previewW, h: previewH } = previewSize(tl);
   const policy = resolveEditPolicy(edit, { portrait: previewH > previewW, plan: !!tl.plan });
 
-  /** Draws pending cards via paired Mac (preferred when online) or headless server renderer fallback when offline. */
-  const runDraw = async (script: string): Promise<Waiting | null> => {
+  /** Draws pending cards via paired Mac (preferred when online) or headless server renderer fallback when offline or when an older Mac rejects >30 s cards. */
+  const runDraw = async (script: string, forceServer = false): Promise<Waiting | null> => {
     await mkdir(cardsDir(edit.id, variant), { recursive: true });
     if (script) await writeFile(scriptFile(edit.id, variant), script);
     const drawDir = path.join(cardsDir(edit.id, variant), "draw");
     await rm(drawDir, { recursive: true, force: true });
     const requested = (st.cards ?? []).filter((c) => !st.kept?.includes(c.id));
     await prepareCardAudio(edit.id, variant, tl, requested, st.fps ?? Math.min(tl.fps, MAX_FPS), signal);
-    if (on) {
+    if (on && !forceServer) {
       withdraw(db, vid);
       enqueueJob(db, edit.workspaceId, vid, CARDS_DRAW_KIND, actor, true, "edit_jobs");
       await save({ ...st, draws: st.draws + 1, askedAt: clock.now(), threw: undefined });
       return new Waiting(WAKE_S);
     }
     withdraw(db, vid);
-    await save({ ...st, draws: st.draws + 1, askedAt: undefined, threw: undefined });
+    await save({ ...st, draws: forceServer ? st.draws : st.draws + 1, askedAt: undefined, threw: undefined });
     const payload = buildCardsDraw(edit.id, variant, st, tl);
     if (!payload) {
       await end("the cards could not be prepared for server rendering");
@@ -495,7 +495,14 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
     await save({ ...st, cards: nextCards, askedAt: undefined, drawn, threw });
     // the Mac's own words when it said why; else what the wait ran into
     const why = row?.error ? drawFailure(row.error) : !on ? macWhy : untaken ? "no Mac took the draw in 10 minutes" : out ? "the draw took over 20 minutes" : "the draw failed";
-    if (!whole && !threw) return end(st.looked ? `the corrected cards were not drawn (${why})` : why);
+    if (!whole && !threw) {
+      if (macRejectedLongCard(row?.error) && serverDraw.enabled) {
+        await runDraw("", true);
+        if (st.done) return st;
+      } else {
+        return end(st.looked ? `the corrected cards were not drawn (${why})` : why);
+      }
+    }
     if (whole && !arrived.length) return end(st.looked ? "the corrected cards were not drawn (the Mac sent no card)" : "the Mac sent no card");
     if (whole) {
       const missing = requested.filter((c) => !arrived.includes(c.id));
@@ -980,6 +987,21 @@ async function lookSheetWait(editId: string, variant: string, owner: string, st:
   throw now?.sheet ? new Waiting(SHEET_WAKE_S, SHEET_LINE) : new Waiting(1);
 }
 
+/** True when the timeline has at least one enabled non-card visual source or plan text so it won't render solid black without cards. */
+function hasVisualFootage(tl: Timeline): boolean {
+  if (tl.plan?.texts?.length) return true;
+  for (const tid of trackIdsOf(tl.tracks, "V")) {
+    const tr = tl.tracks[tid];
+    if (!tr || tr.mute) continue;
+    for (const item of tr.items) {
+      if (item.enabled === false) continue;
+      const src = tl.sources[item.src];
+      if (src && src.w > 0 && src.h > 0 && !isCardSource(item.src, src)) return true;
+    }
+  }
+  return false;
+}
+
 export async function cardsStep(ctx: StepContext): Promise<void> {
   const { edit, variant, signal } = ctx;
   if (!variant) return;
@@ -1061,15 +1083,23 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     if (!st) st = emptyCards(styleId);
     if (!st.done) st = await make(ctx, draft.timeline, st);
     if (signal.aborted) return;
+    // Never silently render and file a 100% black video when cards are the only visual on an audio-only timeline and 0 cards drew
+    if (!st.drawn.length && st.note && !hasVisualFootage(draft.timeline)) {
+      throw Object.assign(new Error(st.note), { terminal: true });
+    }
     // an edit in passes: the drawn cards wait on a look sheet for the person's go or note (todo.ts, POST …/jobs/:job/go)
     if (edit.style?.passes && st.drawn.length && !st.go && (st.sheet || macOn(ownerOf(edit)))) st = await lookSheetWait(edit.id, variant, ownerOf(edit), st);
     await place(edit.id, variant, st);
   } catch (e) {
-    if (e instanceof Waiting || signal.aborted) throw e;
-    // whatever went wrong, the version goes on to its preview: cards never hold an edit up
+    if (e instanceof Waiting || signal.aborted || (e instanceof Error && (e as { terminal?: boolean }).terminal === true)) throw e;
+    // whatever went wrong, the version goes on to its preview: cards never hold an edit up (unless there is no other visual footage)
     console.error("[editor] cards:", e);
     const st = readCards(edit.id, variant) ?? emptyCards(styleId);
     withdraw(libraryDb(), `${edit.id}:${variant}`);
-    await saveCards(edit.id, variant, { ...st, askedAt: undefined, note: reason(e), done: st.calls > 0 || st.draws > 0 }).catch(() => {});
+    const why = reason(e);
+    await saveCards(edit.id, variant, { ...st, askedAt: undefined, note: why, done: st.calls > 0 || st.draws > 0 }).catch(() => {});
+    if (!st.drawn.length && !hasVisualFootage(draft.timeline)) {
+      throw Object.assign(new Error(why), { terminal: true });
+    }
   }
 }

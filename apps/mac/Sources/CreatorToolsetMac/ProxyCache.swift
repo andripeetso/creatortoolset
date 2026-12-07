@@ -366,4 +366,12 @@ enum ProxyCache {
         guard case .file = MediaFiles.gate(file, granted: [], roots: [], cache: folder.path) else { return nil }
         return file
     }
+
+    /// The path of a version's offline original in `folder` (`<version>.original`), only when the media gate serves it from there.
+    static func original(_ version: String, in folder: URL) -> String? {
+        guard !version.isEmpty, !version.contains("/"), !version.hasPrefix(".") else { return nil }
+        let file = folder.appendingPathComponent("\(version).original").path
+        guard case .file = MediaFiles.gate(file, granted: [], roots: [], cache: folder.path) else { return nil }
+        return file
+    }
 }

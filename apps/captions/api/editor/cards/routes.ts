@@ -494,7 +494,7 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
       go: true,
     });
     if (render) enqueueJob(db, e.workspaceId, vid, "cards", user, true, "edit_jobs");
-    return c.json({ ...viewOf(e), ids: fresh.map((x) => x.id), ...(render ? { queued: true } : { staged: true }) });
+    return c.json({ ...viewOf(e, user), ids: fresh.map((x) => x.id), ...(render ? { queued: true } : { staged: true }) });
   });
 });
 
@@ -654,7 +654,7 @@ cardsApp.post("/:id/drafts/:variant/visual", async (c) => {
     }
 
     return c.json({
-      ...viewOf(e),
+      ...viewOf(e, user),
       id,
       draft: variant,
       key,
@@ -689,6 +689,6 @@ cardsApp.post("/:id/cards/:variant/again", async (c) => {
     withdraw(db, vid);
     await clearCards(id, variant);
     enqueueJob(db, e.workspaceId, vid, "broll", user, true, "edit_jobs");
-    return c.json(viewOf(e));
+    return c.json(viewOf(e, user));
   });
 });

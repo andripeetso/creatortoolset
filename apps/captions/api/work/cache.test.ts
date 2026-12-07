@@ -8,7 +8,7 @@ import type { WorkClaim, WorkPackage } from "../../contracts/work";
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-cache-"));
 process.env.DATA_DIR = dir;
 
-const { cacheReport, dropProxies, emptyCache, keepProxy, keptOffline, keptProxies, moveFile, proxiesDir, proxyPath, partPath, setCacheAccount, setKeptOffline, touchProxy, trimCache, trimOnFirstClaim } = await import("./cache");
+const { cacheReport, dropProxies, emptyCache, keepProxy, keepReviewPreview, keptOffline, keptProxies, moveFile, proxiesDir, proxyPath, partPath, reviewsDir, setCacheAccount, setKeptOffline, touchProxy, trimCache, trimOnFirstClaim } = await import("./cache");
 const { keepOffline, startComputerWorker } = await import("./computer");
 const { STEPS } = await import("../editor/worker");
 
@@ -218,5 +218,37 @@ describe("the worker and its cache", () => {
     expect(cached()).toEqual(["vk"]);
     // already there: nothing downloads again
     expect(await keepOffline([{ id: "vk", title: "kept.mov", bytes: 5 }], o)).toBe(false);
+  });
+
+  it("keeps rendered Review previews in .reviews/ without reporting them as library versions, and clears them on Empty", async () => {
+    const src = path.join(dir, "rendered-v1.mp4");
+    writeFileSync(src, Buffer.alloc(12, 1));
+    const kept1 = await keepReviewPreview(EDIT, "v1", src);
+    expect(kept1).toBeDefined();
+    expect(kept1!.startsWith(reviewsDir() + path.sep)).toBe(true);
+    expect(existsSync(kept1!)).toBe(true);
+    // counted in bytes so Storage shows it, never listed in versions so server dropFor doesn't delete it
+    const rep = cacheReport();
+    expect(rep?.bytes).toBe(12);
+    expect(rep?.versions).toEqual([]);
+    // tight limit evicts older review previews while keeping the newest one
+    process.env.CT_PROXY_LIMIT = "15";
+    const src2 = path.join(dir, "rendered-v2.mp4");
+    writeFileSync(src2, Buffer.alloc(12, 2));
+    const kept2 = await keepReviewPreview(EDIT, "v2", src2);
+    expect(kept2).toBeDefined();
+    expect(kept2).not.toBe(kept1);
+    expect(existsSync(kept2!)).toBe(true);
+    expect(existsSync(kept1!)).toBe(false);
+    // trimCache counts .reviews/ bytes so proxies + reviews stay under CT_PROXY_LIMIT
+    proxy("v_old", 8);
+    expect(cached()).toEqual(["v_old"]);
+    expect(trimCache()).toEqual(["v_old"]);
+    expect(cached()).toEqual([]);
+    expect(existsSync(kept2!)).toBe(true);
+    // Empty clears .reviews/ too
+    emptyCache();
+    expect(existsSync(kept2!)).toBe(false);
+    expect(cacheReport()?.bytes).toBe(0);
   });
 });

@@ -245,4 +245,48 @@ describe("a preview reported done", () => {
     expect(row(j.id).error).toBeNull();
     expect(existsSync(path.join(editDir, "previews/v2.mp4"))).toBe(false);
   });
+
+  it("saves the worker's cached local preview path and deviceId on the filed Review version and enriches previews for its owner only", async () => {
+    const { readMeta } = await import("../review");
+    const { enrichPreview } = await import("../editor/store");
+    const { keepReviewPreview, setCacheAccount } = await import("./cache");
+    setCacheAccount(me.owner);
+    const rendered = path.join(dir, "rendered-v2.mp4");
+    writeFileSync(rendered, Buffer.from("video"));
+    const cachedPath = await keepReviewPreview(EDIT, "v2", rendered);
+    expect(cachedPath).toBeTruthy();
+
+    const j = held("v2", "preview");
+    await buildPackage(j, me);
+    expect((await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.mp4`, Readable.from([Buffer.from("video")]))).ok).toBe(true);
+    expect((await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.jpg`, Readable.from([Buffer.from("jpg")]))).ok).toBe(true);
+    expect((await acceptUpload(j.id, me.id, `editor/${EDIT}/previews/v2.wave.json`, Readable.from([Buffer.from("{}")]))).ok).toBe(true);
+    put("drafts/v2.json", {
+      timeline: { fps: 25, w: 1080, h: 1920, sources: { ver_a1: { name: "Take 1.mp4", fps: 25, frames: 25, w: 1080, h: 1920 } }, tracks: { V1: { items: [] }, V2: { items: [] }, A1: { items: [] }, A2: { items: [] }, A3: { items: [] } }, markers: [] },
+      notes: ["cut 1"],
+    });
+    await applyResult(
+      j.id,
+      me.id,
+      result({
+        uploads: [`editor/${EDIT}/previews/v2.mp4`, `editor/${EDIT}/previews/v2.jpg`, `editor/${EDIT}/previews/v2.wave.json`],
+        effects: { review: { variant: "v2", fails: [], thumb: `editor/${EDIT}/previews/v2.jpg`, wave: `editor/${EDIT}/previews/v2.wave.json`, local: cachedPath } },
+      }),
+    );
+    expect(row(j.id).state).toBe("done");
+    const filed = read("review.json");
+    const meta = await readMeta(filed.v2.assetId);
+    const latest = meta?.versions.at(-1);
+    expect(latest?.local).toBe(cachedPath);
+    expect(latest?.localDeviceId).toBe(me.id);
+
+    // ProjectView / NleDraftPage receive local path + deviceId + bytes for the owner, never for another user
+    const forOwner = enrichPreview(filed.v2, me.owner, me.owner);
+    expect(forOwner.local).toBe(cachedPath);
+    expect(forOwner.localDeviceId).toBe(me.id);
+    expect(forOwner.bytes).toBe(5);
+    const forTeammate = enrichPreview(filed.v2, "teammate", me.owner);
+    expect(forTeammate.local).toBeUndefined();
+    expect(forTeammate.localDeviceId).toBeUndefined();
+  });
 });

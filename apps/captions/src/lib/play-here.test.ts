@@ -101,4 +101,36 @@ describe("where a file plays", () => {
     }));
     expect(await playFrom(SERVER, LOCAL, { said: says("here"), exists: never })).toBe(localMediaUrl(LOCAL));
   });
+
+  it("reports the exact fallback reason when local playback falls back to HTTP, and stays quiet on local hits", async () => {
+    mac("3");
+    const reasons: unknown[] = [];
+    const onFallback = (info: unknown) => reasons.push(info);
+    expect(await playFrom(SERVER, LOCAL, { said: says("here"), exists: never, serves, onFallback })).toBe(localMediaUrl(LOCAL));
+    expect(reasons).toEqual([]);
+
+    await playFrom(SERVER, LOCAL, { said: async () => ({ states: { [LOCAL]: "not_granted" }, disks: {} }), exists: never, serves, onFallback });
+    await playFrom(SERVER, LOCAL, { said: async () => ({ states: { [LOCAL]: "needs_ok" }, disks: {} }), exists: never, serves, onFallback });
+    await playFrom(SERVER, LOCAL, { said: async () => ({ states: { [LOCAL]: "disk_away" }, disks: { [LOCAL]: "Tiny Drive" } }), exists: never, serves, onFallback });
+    await playFrom(SERVER, LOCAL, { said: says("not_here"), exists: never, serves, onFallback });
+    await playFrom(SERVER, { path: LOCAL, bytes: 5_000 }, { said: says("here"), exists: never, serves, size: async () => 4_000, onFallback });
+    await playFrom(SERVER, LOCAL, { said: says("here"), exists: never, serves: async () => false, onFallback });
+
+    expect(reasons).toEqual([
+      { reason: "not_granted", path: LOCAL, server: SERVER },
+      { reason: "needs_ok", path: LOCAL, server: SERVER },
+      { reason: "disk_away", path: LOCAL, server: SERVER, disk: "Tiny Drive" },
+      { reason: "not_here", path: LOCAL, server: SERVER },
+      { reason: "size_mismatch", path: LOCAL, server: SERVER, expectedBytes: 5_000, actualBytes: 4_000 },
+      { reason: "server_probe_failed", path: LOCAL, server: SERVER },
+    ]);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await playFrom(SERVER, LOCAL, { said: says("needs_ok"), exists: never, serves });
+      expect(warn).toHaveBeenCalledWith("[play-here] local playback fell back to HTTP", { reason: "needs_ok", path: LOCAL, server: SERVER });
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

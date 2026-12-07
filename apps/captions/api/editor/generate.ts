@@ -914,7 +914,7 @@ export async function renderCardsOnServer(
 
   const noSandbox = process.getuid?.() === 0 || process.env.CT_CHROME_NO_SANDBOX === "1";
   const frameTimeoutMs = Math.max(100, opts?.frameTimeoutMs ?? 5_000);
-  const cardTimeoutMs = Math.max(frameTimeoutMs, opts?.cardTimeoutMs ?? 120_000);
+  const fixedCardTimeoutMs = opts?.cardTimeoutMs !== undefined ? Math.max(frameTimeoutMs, opts.cardTimeoutMs) : null;
 
   let browser: import("playwright-chromium").Browser | null = null;
   try {
@@ -988,6 +988,8 @@ export async function renderCardsOnServer(
         const script = card.script ?? draw.script;
         const totalFrames = Math.max(1, Math.round(card.seconds * fps));
         const bg = transparent ? "transparent" : "#000000";
+        const cardTimeoutMs =
+          fixedCardTimeoutMs ?? Math.min(transparent ? 1_140_000 : 900_000, Math.max(120_000, totalFrames * (transparent ? 250 : 150) + 15_000));
         const cardDeadline = Date.now() + cardTimeoutMs;
 
         const page = await context.newPage();

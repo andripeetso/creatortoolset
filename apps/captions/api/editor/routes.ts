@@ -17,7 +17,7 @@ import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, enrichPreview, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -2070,7 +2070,9 @@ editorApp.get("/:id/drafts/:name", async (c) => {
   const rhythm = rhythmReport(d.timeline, spoken, policy).summary;
   const rev = d.rev ?? 0;
   c.header("ETag", `"rev-${rev}"`);
-  return c.json({ ...d, rev, timeline, size, rhythm, qa: qaOf(d.timeline, others, policy), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed: filedAs(r.e.id, name, d.timeline), renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
+  const filedRaw = filedAs(r.e.id, name, d.timeline);
+  const filed = filedRaw ? enrichPreview(filedRaw, r.user, ownerOf(r.e)) : null;
+  return c.json({ ...d, rev, timeline, size, rhythm, qa: qaOf(d.timeline, others, policy), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed, renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
 });
 
 /**

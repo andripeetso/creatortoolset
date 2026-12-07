@@ -229,15 +229,17 @@ enum MediaFiles {
     }
 
     /// The page's placesState for one path on `server`: here | not_here | disk_away | not_granted | needs_ok, and the
-    /// drive's name for disk_away. The grants are serving's (`granted(server:workspace:)` and `roots`). Reads the file
-    /// only when it is granted and its disk is here.
+    /// drive's name for disk_away. The grants are serving's (`granted(server:workspace:)`, `extraGranted`, `cache`, and
+    /// `roots`). Reads the file only when it is granted and its disk is here.
     static func placeState(_ path: String, server: String, workspace: String? = nil, roots: [RootGrant] = rootGrants,
+                           cache: String? = nil, extraGranted: [String] = [],
                            places: Places = .shared) -> (state: String, disk: String?) {
         guard isPlain(path) else { return ("not_granted", nil) }
         let disks = places.diskList()
         let grants = granted(server: server, workspace: workspace)
+        let allowed = grants + extraGranted + (cache.map { [$0] } ?? [])
         let roots = roots.filter { grants.contains($0.path) }   // a root counts only for a folder this server was given
-        guard grantedByName(path, granted: grants, roots: roots, disks: disks) else {
+        guard grantedByName(path, granted: allowed, roots: roots, disks: disks) else {
             let listed = folderGrants(serverFolders(server), workspace: workspace, allowed: { _ in true })
             return underByName(path, listed) ? ("needs_ok", nil) : ("not_granted", nil)
         }
@@ -376,15 +378,62 @@ enum MediaFiles {
     static func gate(_ path: String, granted: [String], roots: [RootGrant] = rootGrants, cache: String? = nil, places: Places = .shared,
                      firstRead: Bool = false, look: @escaping (String, [String], [RootGrant], [PlaceDisk]) -> Gate = MediaFiles.look(_:granted:roots:disks:)) -> Gate {
         guard isPlain(path) else { return .status(403) }
-        guard type(of: path) != nil else { return .status(415) }
         let disks = places.diskList()
+        let cachedOriginal = cache.map { isCachedOriginal(path, cache: $0, disks: disks) } ?? false
+        guard type(of: path) != nil || cachedOriginal else { return .status(415) }
         let allowed = granted + (cache.map { [$0] } ?? [])
         let roots = roots.filter { granted.contains($0.path) }   // a root counts only for a folder this server was given
         // a drive that is not connected: granted is told by the folder's name (nothing on it can be resolved)
         if let disk = unmountedDisk(path, disks: disks) {
             return grantedByName(path, granted: allowed, roots: roots, disks: disks) ? .diskAway(disk) : .status(403)
         }
+        if cachedOriginal, let cache {
+            return places.guarded(path, firstRead: firstRead) { lookCachedOriginal(path, cache: cache, disks: disks) } ?? .status(503)
+        }
         return places.guarded(path, firstRead: firstRead) { look(path, allowed, roots, disks) } ?? .status(503)
+    }
+
+    private static func isCachedOriginal(_ path: String, cache: String, disks: [PlaceDisk]) -> Bool {
+        guard (path as NSString).pathExtension.lowercased() == "original" else { return false }
+        if underByName(path, [cache]) { return true }
+        guard unmountedDisk(path, disks: disks) == nil, Places.disk(of: path, in: disks)?.network != true else { return false }
+        guard let cacheReal = realPath(cache) else { return false }
+        if underByName(path, [cacheReal]) { return true }
+        guard let parentReal = realPath((path as NSString).deletingLastPathComponent) else { return false }
+        return underByName(parentReal, [cacheReal])
+    }
+
+    private static func lookCachedOriginal(_ path: String, cache: String, disks: [PlaceDisk]) -> Gate {
+        let folders = realFolders([cache], disks: disks)
+        let inside = { (p: String) in isGranted(p, folders: folders, roots: [], disks: disks) }
+        guard let real = realPath(path) else {
+            return .status(realPath(nearestExisting(path)).map(inside) == true ? 404 : 403)
+        }
+        guard inside(real) else { return .status(403) }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: real, isDirectory: &directory), !directory.boolValue else { return .status(404) }
+        let mime = type(of: real) ?? sniffMediaType(real)
+        return .file(real, type: mime)
+    }
+
+    /// Best-effort MIME type from the first 12 bytes for extensionless `.original` files kept in ProxyCache.
+    private static func sniffMediaType(_ path: String) -> String {
+        guard let fh = FileHandle(forReadingAtPath: path), let head = try? fh.read(upToCount: 12) else { return "video/mp4" }
+        try? fh.close()
+        let b = [UInt8](head)
+        if b.count >= 12, b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 { // ftyp
+            if b[8] == 0x71, b[9] == 0x74 { return "video/quicktime" } // qt
+            if b[8] == 0x4D, b[9] == 0x34, b[10] == 0x41 { return "audio/mp4" } // M4A
+            return "video/mp4"
+        }
+        if b.count >= 4, b[0] == 0x1A, b[1] == 0x45, b[2] == 0xDF, b[3] == 0xA3 { return "video/x-matroska" }
+        if b.count >= 12, b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46, b[8] == 0x57, b[9] == 0x41, b[10] == 0x56, b[11] == 0x45 { return "audio/wav" }
+        if b.count >= 4, b[0] == 0x66, b[1] == 0x4C, b[2] == 0x61, b[3] == 0x43 { return "audio/flac" }
+        if b.count >= 3, b[0] == 0x49, b[1] == 0x44, b[2] == 0x33 { return "audio/mpeg" }
+        if b.count >= 2, b[0] == 0xFF, (b[1] & 0xE0) == 0xE0 { return "audio/mpeg" }
+        if b.count >= 2, b[0] == 0xFF, b[1] == 0xD8 { return "image/jpeg" }
+        if b.count >= 4, b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return "image/png" }
+        return "video/mp4"
     }
 
     static func look(_ path: String, granted: [String], roots: [RootGrant], disks: [PlaceDisk]) -> Gate {

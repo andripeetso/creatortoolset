@@ -21,7 +21,7 @@ import { SHEET_FORMAT, type LookSheet } from "../library/shots";
 import { cacheAway, keepProxy, NEEDS_DISK, proxiesDir, proxyBytes, roomFor, sizeOf } from "./cache";
 import { machineDisks } from "./disks";
 import { client, type WorkerOptions } from "./computer";
-import { copyHere, quickPrint, resolveFiles, type Progress } from "./files";
+import { cachedOriginalHere, copyHere, quickPrint, resolveFiles, type Progress } from "./files";
 import { takeTurn, TURN_LINE } from "./turn";
 
 /**
@@ -268,7 +268,7 @@ async function runLibrary(lib: LibraryPackage, o: WorkerOptions): Promise<"done"
         return [];
       }
     })()];
-    let src = await copyHere(lib.file, lib.folders ?? [], (p) => mayReadHere(p, own));
+    let src = (await copyHere(lib.file, lib.folders ?? [], (p) => mayReadHere(p, own))) ?? (await cachedOriginalHere(lib.file));
     if (!src && lib.original) {
       src = path.join(dir, "original");
       const res = heardFrom(await c.raw(`${base}/original`, { signal: ctl.signal }));

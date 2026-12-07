@@ -35,6 +35,9 @@ export const scriptTimedOut = (why: string | null | undefined) => /\bCard \d+ of
  */
 export const scriptThrew = (why: string | null | undefined) => /\bCard \d+ of \d+ has a script that failed \(/.test(why ?? "") || scriptTimedOut(why);
 
+/** Whether an older Mac app rejected a >30 s card sheet (CardJobs.swift old maxSeconds = 30). */
+export const macRejectedLongCard = (why: string | null | undefined) => /a card's length must be up to \d+ seconds/i.test(why ?? "");
+
 /** The cards-draw step this device holds, as its raw version_id; null when it holds no such step. */
 function heldVersion(device: string, job: number): string | null {
   const row = libraryDb().prepare("SELECT version_id FROM edit_jobs WHERE id = ? AND device = ? AND state = 'running' AND kind = ?").get(job, device, CARDS_DRAW_KIND) as

@@ -85,13 +85,17 @@ final class CardJobsTests: XCTestCase {
         refused(sheet(["a"], height: 5000), "even numbers")
         refused(sheet(["a"], fps: 0), "frame rate")
         refused(sheet(["a"], fps: 500), "frame rate")
+        let longCard = try CardSheet(json: Data(sheet(["Long"], seconds: 50).utf8))
+        XCTAssertEqual(longCard.cards[0].seconds, 50)
+        let maxCard = try CardSheet(json: Data(sheet(["Max"], seconds: 300).utf8))
+        XCTAssertEqual(maxCard.cards[0].seconds, 300)
         refused(sheet(["a"], seconds: 0), "length")
-        refused(sheet(["a"], seconds: 31), "length")
+        refused(sheet(["a"], seconds: 301), "length")
         refused(sheet(["a"], script: ""), "no script")
         refused(sheet([]), "1 to 24 cards")
         refused(sheet(Array(repeating: "a", count: 25)), "1 to 24 cards")
         refused(#"{"width":320,"height":568,"fps":30,"script":"x","cards":[{"seconds":1}]}"#, "no id")
-        refused(sheet(["a"], script: String(repeating: "x", count: CardSheet.maxBytes)), "over 2 MB")
+        refused(sheet(["a"], script: String(repeating: "x", count: CardSheet.maxBytes)), "over \(CardSheet.maxBytes / 1_000_000) MB")
     }
 
     func testAFormBodyHoldsItsFilesInOrder() {

@@ -276,7 +276,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
   renders?: Renders;
   /** the render of the timeline as saved (its texts and effects drawn), played in the Viewer as Rendered while nothing is
    *  unsaved; `first`: the Viewer opens on it */
-  rendered?: { url: string; first?: boolean } | null;
+  rendered?: { url: string; first?: boolean; onError?: () => void } | null;
   /** the V1 ranges [rec, len] of the timeline as last saved that the render cache holds: the render bar under the ruler */
   cached?: readonly (readonly [number, number])[];
   /** beside the chats (chat mode): the page's bar over the viewer (its drafts and versions), in place of the panels' buttons */
@@ -1296,7 +1296,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
       over={
         <>
           {rendered && !renderStale && showingRendered && (
-            <NleRendered url={rendered.url} clock={tln.clock} playing={tln.playing} rate={tln.rate} visible />
+            <NleRendered url={rendered.url} clock={tln.clock} playing={tln.playing} rate={tln.rate} visible onError={rendered.onError} />
           )}
           {!showingRendered && cap?.clip && !captionsStale(shown) && (
             <CaptionsOver clip={cap.clip} clock={tln.clock} fps={fps} />

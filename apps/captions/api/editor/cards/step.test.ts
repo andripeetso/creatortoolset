@@ -2253,4 +2253,95 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       serverDraw.enabled = prevEnabled;
     }
   }, 60_000);
+
+  it("falls back to serverDraw on attempt 1 when an older Mac rejects a >30 s card sheet", async () => {
+    const prevEnabled = serverDraw.enabled;
+    const origRender = serverDraw.render;
+    serverDraw.enabled = true;
+    try {
+      const id = await newEdit();
+      await call("maker", "POST", `/api/editor/${id}/stop`);
+      const tl = readDraft(id, "v1")!.timeline;
+      // 60 s timeline so a 50 s card fits cleanly
+      tl.sources.ver_a!.dur = 1800;
+      tl.tracks.V1.items = [{ src: "ver_a", in: 0, len: 1800, rec: 0 }];
+      tl.tracks.A1.items = [{ src: "ver_a", in: 0, len: 1800, rec: 0 }];
+      tl.tracks.V2.items = [];
+      await saveDraft(id, "v1", { timeline: tl, notes: [] });
+
+      const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+        cards: [{ text: "Paper story", from: 0, to: 50, script: SCRIPT }],
+        render: true,
+      });
+      expect(req.status).toBe(200);
+      only(id);
+      await step();
+      expect(jobOf(id, CARDS_DRAW_KIND)).toMatchObject({ state: "queued" });
+
+      // Simulate an older Mac app rejecting the 50 s sheet: fails terminally on attempt 1 (no 3x retry loop)
+      await drawOnMac({
+        fail: "This edit's cards can't be drawn on this Mac: a card's length must be up to 30 seconds.",
+        skip: ["c1"],
+        pollBody: { blobs: true, editor: [CARDS_DRAW_KIND, CARDS_ALPHA_KIND] },
+      });
+      expect(jobOf(id, CARDS_DRAW_KIND)).toMatchObject({ state: "failed" });
+
+      // cardsStep wakes and transparently falls back to serverDraw
+      let serverCalls = 0;
+      serverDraw.render = async (draw, outDir) => {
+        serverCalls++;
+        expect(draw.cards[0]?.seconds).toBe(50);
+        const { copyFile, mkdir: mk } = await import("node:fs/promises");
+        await mk(outDir, { recursive: true });
+        await copyFile(path.join(dir, "card-red-2.4.mp4"), path.join(outDir, "c1.mp4"));
+        for (const s of ["first", "middle", "last"]) await copyFile(red, path.join(outDir, `c1.${s}.png`));
+        return { arrived: ["c1"], engine: "playwright" };
+      };
+      await step();
+      expect(serverCalls).toBe(1);
+      expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+      expect(jobOf(id, "post")).toMatchObject({ state: "queued" });
+      expect(readCards(id, "v1")).toMatchObject({ drawn: ["c1"], placed: ["c1"], done: true });
+      await call("maker", "POST", `/api/editor/${id}/stop`);
+    } finally {
+      serverDraw.render = origRender;
+      serverDraw.enabled = prevEnabled;
+    }
+  });
+
+  it("fails cards terminally instead of filing an all-black video when 0 cards draw on an audio-only timeline", async () => {
+    const prevEnabled = serverDraw.enabled;
+    serverDraw.enabled = false;
+    try {
+      const id = await newEdit();
+      await call("maker", "POST", `/api/editor/${id}/stop`);
+      const tl = readDraft(id, "v1")!.timeline;
+      // Audio-only voiceover: w=0, h=0 on V1, no B-roll or images
+      tl.sources.ver_a = { ...tl.sources.ver_a!, w: 0, h: 0 };
+      tl.tracks.V2.items = [];
+      await saveDraft(id, "v1", { timeline: tl, notes: [] });
+
+      const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+        cards: [{ text: "Paper story", from: 0, to: 10, script: SCRIPT }],
+        render: true,
+      });
+      expect(req.status).toBe(200);
+      only(id);
+      await step();
+
+      // Mac fails to draw the custom script
+      await drawOnMac({
+        fail: "Card 1 of 1 has a script that failed (ReferenceError: x is not defined).",
+        skip: ["c1"],
+        pollBody: { blobs: true, editor: [CARDS_DRAW_KIND, CARDS_ALPHA_KIND] },
+      });
+      await step();
+      expect(jobOf(id, "cards")).toMatchObject({ state: "failed", error: "Card 1 of 1 has a script that failed (ReferenceError: x is not defined)." });
+      // Must NOT queue post/preview/file to prevent overwriting Review with a 100% black video
+      expect(jobOf(id, "post")).toBeUndefined();
+      expect(jobOf(id, "preview")).toBeUndefined();
+    } finally {
+      serverDraw.enabled = prevEnabled;
+    }
+  });
 });

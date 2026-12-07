@@ -182,7 +182,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   view: TimelineView;
   /** seconds */
   time: number;
-  onSeek: (t: number) => void;
+  onSeek: (t: number, scrub?: boolean) => void;
   selected?: string | null;
   /** null = a click on empty space; `editing`: picked in Edit mode (keys like Delete act on it there);
    *  `group`: every clip picked with it (Shift/⌘-click, ⌘A), for one comment about them all */
@@ -269,7 +269,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   // a frame gets 16 px at most
   const timeNow = useRef(time);
   timeNow.current = time;
-  const { zoom, maxZoom, pps, zoomTo, zoomBy, follow } = useTimeAxis({ scroller, seconds, left: LW, right: RIGHT, maxPps: fps * 16, now: () => timeNow.current });
+  const { zoom, maxZoom, pps, zoomTo, zoomBy, follow } = useTimeAxis({ scroller, seconds, left: LW, right: RIGHT, maxPps: fps * 16, minPps: 0.01, now: () => timeNow.current });
   const x = (frames: number) => (frames / fps) * pps;
   const edit = (editing || !!nle) && !!onEdit;
   // the NLE's lanes no edit reaches, and how a clip's new span treats the rest of its lane
@@ -346,9 +346,13 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
     };
   }, [menu, layerMenu]);
 
+  const lastScrubFrame = useRef<number | null>(null);
   const frameAt = (clientX: number) =>
     Math.round(((clientX - inner.current!.getBoundingClientRect().left - LW) / pps) * fps);
-  const seekFrame = (f: number) => onSeek(Math.max(0, Math.min(seconds, f / fps)));
+  const seekFrame = (f: number, scrub = false) => {
+    lastScrubFrame.current = scrub ? f : null;
+    onSeek(Math.max(0, Math.min(seconds, f / fps)), scrub);
+  };
   const editable = (it: TimelineItem, mode: Mode) =>
     // the talent never moves; the voice moves sideways, never slips
     edit && !editOf[it.key]?.remove && unlocked(it) && !(it.track === "V1" && (mode === "move" || mode === "slip")) && !(it.track === "A1" && mode === "slip") &&
@@ -608,6 +612,8 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
       setHolePicked(false);
       const m = editable(it, mode) ? mode : null;
       const moving = m === "move" && picked.length > 1 && picked.includes(it.key) && !e.altKey;
+      // Non-editable click/drag scrubs immediately on press so the timeline feels responsive right away
+      if (!m && !e.shiftKey && !e.metaKey) seekFrame(f, true);
       setDrag({ kind: "item", it, mode: m, x0: e.clientX, f0: f, df: 0, moved: false, add: e.shiftKey || e.metaKey,
         dup: m === "move" && e.altKey && it.track !== "A1", // the voice is never copied
         group: moving ? items.filter((i) => picked.includes(i.key) && editable(i, "move")).map((i) => i.key) : undefined });
@@ -616,7 +622,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
     } else if (e.pointerType === "touch") { // a finger may be scrolling the lanes: seek when it lifts
       setDrag({ kind: "scrub", tap: f, lane: !!lane });
     } else {
-      seekFrame(f);
+      seekFrame(f, false);
       // the ruler scrubs; empty lane space scrubs on a click and draws a range on a drag
       // outside the range or not is decided now: the seek above moves the range's end (the playhead) here
       const outside = !!range && (f < Math.min(...range) * fps - 0.5 || f > Math.max(...range) * fps + 0.5);
@@ -637,12 +643,12 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
       if (scroller.current) scroller.current.scrollLeft = drag.left0 - (e.clientX - drag.x0);
       return;
     }
-    if (drag.kind === "scrub") return seekFrame(frameAt(e.clientX));
+    if (drag.kind === "scrub") return seekFrame(frameAt(e.clientX), true);
     if (!drag.moved && Math.abs(e.clientX - drag.x0) < 4 && drag.kind !== "item") return;
     if (drag.kind === "range") {
       const f = frameAt(e.clientX);
       const f1 = f + snap([f], 0);
-      seekFrame(f1);
+      seekFrame(f1, true);
       return setDrag({ ...drag, f1, moved: true });
     }
     // a hand never moves quite straight: under 4 px sideways is no move in time (a drag up or down keeps its timing)
@@ -655,7 +661,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
       const lane = over && drag.it.track !== "A1" && (over === drag.it.track || (layered && layerFor(drag.it.track, over))) ? over : drag.lane;
       if (!drag.moved && Math.abs(e.clientX - drag.x0) < 4 && lane === drag.lane) return;
       if (!drag.mode) { // not editable here: a drag from an item scrubs
-        seekFrame(frameAt(e.clientX));
+        seekFrame(frameAt(e.clientX), true);
         return setDrag({ ...drag, moved: true });
       }
       const { it } = drag;
@@ -684,17 +690,22 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   };
   const up = () => {
     const d = dragRef.current;
+    const flushF = lastScrubFrame.current;
+    lastScrubFrame.current = null;
     setDrag(null);
     if (d?.kind === "item" && d.mode && d.mode !== "move") onLive?.(null);
     if (!d || d.kind === "pan") return;
     if (d.kind === "scrub") {
-      if (d.tap !== undefined) seekFrame(d.tap);
+      if (d.tap !== undefined) seekFrame(d.tap, false);
+      else if (flushF !== null) seekFrame(flushF, false);
       if (d.lane) letGo();
       return;
     }
     if (d.kind === "range") {
-      if (d.moved && d.f1 !== d.f0) onRange?.(Math.max(0, d.f0) / fps, Math.max(0, d.f1) / fps);
-      else { // a click on empty space lets go of the picked item, and of the range when it's outside it
+      if (d.moved && d.f1 !== d.f0) {
+        if (flushF !== null) seekFrame(flushF, false);
+        onRange?.(Math.max(0, d.f0) / fps, Math.max(0, d.f1) / fps);
+      } else { // a click on empty space lets go of the picked item, and of the range when it's outside it
         letGo();
         if (d.outside) onClearRange?.();
       }
@@ -713,7 +724,9 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
         // the frame clicked, not the item's in point: a comment on an item can sit anywhere in it
         onSelect?.(d.it, edit);
         const span = editedSpan(d.it, editOf[d.it.key]);
-        seekFrame(Math.max(span.rec, Math.min(span.rec + span.len - 1, d.f0)));
+        seekFrame(Math.max(span.rec, Math.min(span.rec + span.len - 1, d.f0)), false);
+      } else if (!d.mode) {
+        if (flushF !== null) seekFrame(flushF, false);
       } else if (d.mode && d.dup) { // Option-drag: a copy where it was dropped, the original stays
         const e = editOf[d.it.key];
         place([{ it: d.it, start: spanOf(d.it).rec + d.df, head: e?.head ?? 0, tail: e?.tail ?? 0, track: d.lane ?? e?.track ?? d.it.track }]);
@@ -967,13 +980,28 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
         )}
         rulerChildren={(
             <>
-              {view.markers.map((m) => (
-                <span key={`${m.frame}-${m.name}`} title={m.name}
-                  className="absolute bottom-0 flex h-3.5 max-w-[140px] items-center truncate rounded-sm px-1 text-[9px] font-medium text-black"
-                  style={{ left: x(m.frame), background: MARKER_COLOR[m.color ?? ""] ?? "#a1a1aa" }}>
-                  {m.name}
-                </span>
-              ))}
+              {(() => {
+                // Cull off-screen markers and collapse dense overlapping labels into crisp ticks at wide zoom
+                let lastLabelLeft = -Infinity;
+                return view.markers.map((m) => {
+                  const ml = x(m.frame);
+                  if (ml + 140 < visLeft || ml > visRight) return null;
+                  const bg = MARKER_COLOR[m.color ?? ""] ?? "#a1a1aa";
+                  const dense = ml - lastLabelLeft < 28;
+                  if (!dense) lastLabelLeft = ml;
+                  return dense ? (
+                    <span key={`${m.frame}-${m.name}`} title={m.name}
+                      className="absolute bottom-0 h-2.5 w-[2px] rounded-t-sm opacity-85"
+                      style={{ left: ml, background: bg }} />
+                  ) : (
+                    <span key={`${m.frame}-${m.name}`} title={m.name}
+                      className="absolute bottom-0 flex h-3.5 max-w-[140px] items-center truncate rounded-sm px-1 text-[9px] font-medium text-black"
+                      style={{ left: ml, background: bg }}>
+                      {m.name}
+                    </span>
+                  );
+                });
+              })()}
               {showFlags && view.flags.map((f, i) => (
                 <span key={i} title={`${f.check}: ${f.what}`} className="absolute top-2 h-2 rounded-full bg-red-500"
                   style={{ left: x(f.rec), width: Math.max(4, x(f.len ?? 1)) }} />
@@ -1055,6 +1083,10 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   const e = editOf[it.key];
                   const v = shape(it);
                   const span = editedSpan(it, v);
+                  const clipLeft = x(span.rec);
+                  const clipW = Math.max(2, x(span.len) - 1);
+                  const keepMounted = selected === it.key || picked.includes(it.key) || (drag?.kind === "item" && drag.it.key === it.key);
+                  if (!keepMounted && (clipLeft + clipW < visLeft || clipLeft > visRight)) return null;
                   const changed = span.rec !== it.rec || span.len !== it.len || laneOf(it) !== it.track;
                   const blade = edit && tool === "blade";
                   const slipping = edit && tool === "slip" && editable(it, "slip");
@@ -1071,7 +1103,6 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   } else if (laneData?.length) {
                     wave = { data: laneData, peak: peakOf(laneData), fromSec: it.rec / fps, toSec: (it.rec + it.len) / fps, leftPx: x(v.head), widthPx: x(it.len) };
                   }
-                  const clipLeft = x(span.rec);
                   return (
                     <button key={it.key} data-key={it.key}
                       title={`${it.label}${it.detail ? `\n${it.detail}` : ""}`}
@@ -1081,7 +1112,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                         TRACK_COLOR[it.track] ?? TRACK_COLOR.V4
                       } ${selected === it.key || picked.includes(it.key) || marked?.includes(it.key) ? "z-10 ring-2 ring-white" : e || changed ? "ring-1 ring-amber-300" : ""} ${
                         edit && it.track !== "V1" && it.track !== "A1" && !e?.remove ? "cursor-grab" : ""}`}
-                      style={{ left: clipLeft, width: Math.max(2, x(span.len) - 1), ...(e?.remove ? { background: REMOVED } : {}),
+                      style={{ left: clipLeft, width: clipW, ...(e?.remove ? { background: REMOVED } : {}),
                         ...(it.off || e?.off ? { opacity: 0.35 } : {}),
                         ...(blade ? { cursor: RAZOR } : slipping ? { cursor: "ew-resize" } : {}) }}
                       onPointerLeave={() => blade && setBladeAt(null)}>
@@ -1135,7 +1166,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   </span>
                 )}
                 {/* where an edited item was */}
-                {items.filter((it) => it.track === t.id).map((it) => {
+                {(!!edits?.length || drag?.kind === "item") && items.filter((it) => it.track === t.id).map((it) => {
                   const span = editedSpan(it, shape(it));
                   const changed = span.rec !== it.rec || span.len !== it.len || laneOf(it) !== it.track;
                   return changed && (

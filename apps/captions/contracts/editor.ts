@@ -386,6 +386,12 @@ export interface ReviewPreview {
   n: number;
   /** who asked for this version (a teammate's next version is theirs); absent on one from before it was kept */
   by?: string;
+  /** absolute path on the rendering computer when this preview was kept locally (returned only to its owner) */
+  local?: string;
+  /** device id of the computer holding `local` */
+  localDeviceId?: string;
+  /** preview file size in bytes (used by playFrom to confirm the local file matches the server copy) */
+  bytes?: number;
 }
 
 /** PUT lines: the versions that change, each with its whole line order and the take each line uses (by first/last). */

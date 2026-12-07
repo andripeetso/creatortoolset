@@ -112,4 +112,24 @@ describe("resolveFiles", () => {
     await expect(keepIn(dest, "..", src)).rejects.toThrow("Invalid filename");
     await expect(keepIn(dest, ".", src)).rejects.toThrow("Invalid filename");
   });
+
+  it("copyHere tries every candidate in f.paths even when quick fingerprint is absent", async () => {
+    const { copyHere } = await import("./files");
+    const data = payload(64, 5);
+    const second = put(path.join(dir, "mounted-copy", "clip.mov"), data);
+    const stale = path.join(dir, "unmounted", "clip.mov");
+    const file: WorkFile = { id: "vpaths", title: "clip.mov", bytes: data.length, path: stale, paths: [stale, second] };
+    expect(await copyHere(file, [])).toBe(second);
+  });
+
+  it("resolveFiles reuses an offline-cached original (<version>.original) before downloading or failing original-only steps", async () => {
+    const { originalPath } = await import("./cache");
+    const data = payload(128, 9);
+    put(originalPath("vorig"), data);
+    const get = server({ vorig: payload(32, 1) });
+    const file: WorkFile = { id: "vorig", title: "master.mov", bytes: data.length, proxy: { bytes: 32 }, original: true };
+    const resolved = await resolveFiles({ files: [file] }, { folders: [], get, signal: new AbortController().signal });
+    expect(resolved.vorig).toBe(originalPath("vorig"));
+    expect(get).not.toHaveBeenCalled();
+  });
 });

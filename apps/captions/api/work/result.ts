@@ -202,7 +202,12 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
   const d = rv && edit && rv.variant === variant && readDraft(editId, rv.variant);
   if (rv && d && edit) {
     const given = (rel: string) => (rel && allowed(jobId, rel) ? path.join(env.dataDir, rel) : undefined);
-    await fileInReview(edit, rv.variant, d.timeline, rv.fails as Critique["fails"], job.actor, { thumb: given(rv.thumb), wave: given(rv.wave) });
+    const local = typeof rv.local === "string" && path.isAbsolute(rv.local) ? rv.local : undefined;
+    await fileInReview(edit, rv.variant, d.timeline, rv.fails as Critique["fails"], job.actor, {
+      thumb: given(rv.thumb),
+      wave: given(rv.wave),
+      ...(local ? { local, localDeviceId: deviceId } : {}),
+    });
   }
 
   // 5. what the step queued: this edit's versions and core kinds only

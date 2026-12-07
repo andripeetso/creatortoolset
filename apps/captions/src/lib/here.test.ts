@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaceCheck } from "@contracts/places";
-import { awayLine, editorProxy, editorSource, pickSource, type Here, useHere } from "./here";
+import { awayLine, editorProxy, editorSource, localOf, pickSource, type Here, useHere } from "./here";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -127,5 +127,58 @@ describe("useHere", () => {
     post.mockRejectedValueOnce(new Error("no"));
     await show("lib", ["v1"]);
     expect(last()).toEqual({});
+  });
+
+  it("auto-allows this Mac's own folders and retries when placesCheck returns needs=access", async () => {
+    let granted = false;
+    document.documentElement.dataset.macDevice = "mac_auto_1";
+    const mediaPost = vi.fn(async (b: Record<string, unknown>) => {
+      if (b.folderGrant) {
+        granted = true;
+        return { granted: true };
+      }
+      return { granted: [] };
+    });
+    (window as unknown as { webkit: { messageHandlers: Record<string, { postMessage: unknown }> } }).webkit.messageHandlers.mediaAccess = {
+      postMessage: mediaPost,
+    };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url: string | URL | Request) =>
+      ({ ok: String(url) === "/api/devices/storage?all=1", json: async () => ({ folders: [{ id: "f1", origin: { host: "mac_auto_1", path: "/Volumes/Drive/Clips" } }] }) }) as Response,
+    );
+    answer = ({ versions }) =>
+      Object.fromEntries(
+        versions.map((v) => [
+          v,
+          granted
+            ? ({ state: "here", path: `/Volumes/Drive/Clips/${v}.mp4`, url: `ctlocal://media/${v}` } as PlaceCheck)
+            : ({ state: "here", path: `/Volumes/Drive/Clips/${v}.mp4`, needs: "access", folder: "/Volumes/Drive/Clips" } as PlaceCheck),
+        ]),
+      );
+    try {
+      await show("lib", ["v_auto"]);
+      expect(mediaPost).toHaveBeenCalledWith({ folderGrant: { path: "/Volumes/Drive/Clips", folder: "f1" } });
+      expect(last()?.v_auto).toEqual({ state: "here", path: "/Volumes/Drive/Clips/v_auto.mp4", url: "ctlocal://media/v_auto" });
+    } finally {
+      globalThis.fetch = origFetch;
+      delete document.documentElement.dataset.macDevice;
+    }
+  });
+
+  it("localOf with originalOnly returns only local originals and skips cached proxies", async () => {
+    answer = ({ versions }) =>
+      Object.fromEntries(
+        versions.map((v) => {
+          if (v === "v_orig") return [v, { state: "here", path: "/f/orig.mov", url: "ctlocal://media/orig" }];
+          if (v === "v_cached") return [v, { state: "cached", url: "ctlocal://media/proxy" }];
+          return [v, { state: "away", root, cached: "ctlocal://media/proxy2" }];
+        }),
+      );
+    expect(await localOf(["lib"], "v_orig", true)).toBe("ctlocal://media/orig");
+    expect(await localOf(["lib"], "v_cached", true)).toBeUndefined();
+    expect(await localOf(["lib"], "v_away_cached", true)).toBeUndefined();
+    // default (originalOnly = false) still returns cached proxies for playback
+    expect(await localOf(["lib"], "v_cached")).toBe("ctlocal://media/proxy");
+    expect(await localOf(["lib"], "v_away_cached")).toBe("ctlocal://media/proxy2");
   });
 });

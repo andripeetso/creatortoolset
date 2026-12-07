@@ -88,10 +88,10 @@ struct KitWalls: OptionSet {
 enum KitRunner {
     /// Minimum time one card gets (and the probe limit). Longer cards scale up via `limit(forFrames:)`.
     static let cardLimit: TimeInterval = 20
-    /// Time limit for one card scaled by its frame count (20 s minimum; up to 180 s opaque, 300 s transparent VP9+alpha).
+    /// Time limit for one card scaled by its frame count (20 s minimum; up to 900 s opaque, 1140 s transparent VP9+alpha).
     static func limit(forFrames frames: Int, transparent: Bool = false) -> TimeInterval {
         let perFrame = transparent ? 0.25 : 0.15
-        let cap: TimeInterval = transparent ? 300 : 180
+        let cap: TimeInterval = transparent ? 1140 : 900
         return min(cap, max(cardLimit, ceil(Double(frames) * perFrame) + 15))
     }
     /// Nothing loads but the page's own inline script and style, and `data:` images.

@@ -89,10 +89,10 @@ final class CardClipWriter {
     /// 1000 ticks a frame, so a rate like 29.97 keeps its length
     private let timescale: Int32
 
-    /// Target bitrate for a card: 0.15 bits/pixel/frame capped so clips up to 30 s stay safely under the 40 MiB server limit.
+    /// Target bitrate for a card: 0.15 bits/pixel/frame capped so clips up to 300 s stay safely under the 200 MiB server limit.
     static func bitrate(width: Int, height: Int, fps: Double, seconds: Double) -> Int {
         let rawBitrate = Double(width * height) * fps * 0.15
-        let maxBitrateForSize = (32.0 * 1024 * 1024 * 8) / max(1.0, seconds)
+        let maxBitrateForSize = (160.0 * 1024 * 1024 * 8) / max(1.0, seconds)
         return max(1, Int(min(rawBitrate, max(2_000_000, maxBitrateForSize))))
     }
 

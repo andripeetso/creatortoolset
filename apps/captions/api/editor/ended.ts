@@ -1,4 +1,5 @@
 import type { AssistantMedia } from "../../contracts/assistant";
+import { CARDS_DRAW_KIND } from "../../contracts/devices";
 import { draftName } from "../../contracts/editor";
 import { canStartEditTurn, isAdminHere, workEnded } from "../assistant";
 import { libraryDb } from "../library/db";
@@ -151,6 +152,8 @@ export function runEnded(job: JobRow): void {
     let waits: string | null = null; // the line the person's phones get, when the run left them something
     const ownFailedBy = new Set<string>(); // the version's own card ended with the failure (and said it) for that user, so that user's edit card says none
     if (bad(row)) {
+      // cards-draw is a child of an active cards step (which may fix the script, fall back to server draw, or fail cards itself)
+      if (row.kind === CARDS_DRAW_KIND && rows.some((r) => variantOf(r) === variant && r.kind === "cards" && (r.state === "queued" || r.state === "running"))) return;
       // the step's own line; what a program printed (an encoder's lines, a path) is never said, and goes in the person's next report only
       const why = plainWhy(row.error)?.slice(0, 200);
       const what = `“${variant ? `${edit.name} ${variant}` : edit.name}”`;

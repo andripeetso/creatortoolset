@@ -33,6 +33,7 @@ import { writeJsonAtomic } from "../library/media/run";
 import { libraryHasSounds } from "../library/sfx";
 import { pluginsOffIn } from "../lib/plugin-workspaces";
 import { currentWorkspaceId } from "../lib/workspace-scope";
+import { readMetaSync } from "../review";
 import { findUser, pictureOf, shownName, type SessionUser } from "../users";
 import { tallyInto, type Tally } from "../lib/mac-claude";
 import type { Selection } from "../../contracts/providers";
@@ -1169,6 +1170,21 @@ const nameOf = (username: string) => {
   return user ? shownName(user) : username;
 };
 
+/** Attaches local Review preview path/device/size from Review metadata when `viewer` is the person who filed it. */
+export function enrichPreview(p: ReviewPreview, viewer: string, owner: string): ReviewPreview {
+  if (viewer !== (p.by ?? owner)) return p;
+  const m = readMetaSync(p.assetId);
+  const v = m?.versions.find((x) => x.n === p.n);
+  if (!v || v.removed || !v.local) return p;
+  if (m!.versions.some((x) => x.n > v.n && x.local === v.local && x.localDeviceId === v.localDeviceId)) return p;
+  return {
+    ...p,
+    local: v.local,
+    ...(v.localDeviceId ? { localDeviceId: v.localDeviceId } : {}),
+    ...(typeof v.bytes === "number" ? { bytes: v.bytes } : {}),
+  };
+}
+
 export function viewOf(e: EditMeta, viewer = ownerOf(e)): Edit {
   const { trashedAt: _, ...meta } = e;
   delete meta.byTool; // the server's own mark (finished.ts): `meta` is this call's own copy
@@ -1179,6 +1195,9 @@ export function viewOf(e: EditMeta, viewer = ownerOf(e)): Edit {
   const jobs = jobsOf(e.id);
   const passes = passesView(e, drafts, jobs.some((j) => j.state === "queued" || j.state === "running"));
   const stepDefs = availableSteps(viewer);
+  const owner = ownerOf(e);
+  const rawPreviews = readStep(e.id, "review") ?? {};
+  const previews = Object.fromEntries(Object.entries(rawPreviews).map(([k, pv]) => [k, enrichPreview(pv, viewer, owner)]));
   return {
     ...meta,
     ...summaryOf(e, drafts),
@@ -1191,7 +1210,7 @@ export function viewOf(e: EditMeta, viewer = ownerOf(e)): Edit {
     plans: p?.plans ?? [],
     notes: [...(a?.notes ?? []), ...(p?.notes ?? [])],
     ...(p?.coverage ? { coverage: p.coverage } : {}),
-    previews: readStep(e.id, "review") ?? {},
+    previews,
     ...askedBy(e),
     flagDefs: allFlags(),
     ...(stepDefs.length ? { stepDefs } : {}),

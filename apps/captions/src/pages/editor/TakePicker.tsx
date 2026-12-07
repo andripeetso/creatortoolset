@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { toast } from "sonner";
 import { MessageSquareText } from "lucide-react";
 import type { Edit, LineTakes } from "@contracts/editor";
@@ -6,7 +6,9 @@ import type { NleSide } from "@/components/nle/NleEditor";
 import { askAbout } from "@/lib/assistant";
 import { getLineTakes } from "@/lib/editor";
 import { clipFor, lineOf, lineSpan, swapTake, takeRows, type TakeRow } from "@/lib/editor-takes";
+import { pickSource, useHere, type Here } from "@/lib/here";
 import { trim, withLinked } from "@/lib/nle/model";
+import { macPlaces } from "@/lib/thisMac";
 import { cn } from "@/lib/utils";
 
 /**
@@ -26,7 +28,7 @@ const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60))
 type Tried = { take: number; line: string };
 const isTried = (x: unknown): x is Tried => !!x && typeof x === "object" && "take" in x && "line" in x;
 
-export function TakePicker({ s, e, name, title }: { s: NleSide; e: Edit; name: string; title: string }) {
+export function TakePicker({ s, e, name, title, here, libraries }: { s: NleSide; e: Edit; name: string; title: string; here?: Here | null; libraries?: string[] | null }) {
   const ids = e.lines.map((l) => l.id);
   const fps = s.tl.timeline.fps;
   const tried = s.trying && isTried(s.tried) ? s.tried : null;
@@ -44,6 +46,17 @@ export function TakePicker({ s, e, name, title }: { s: NleSide; e: Edit; name: s
   }, [e.id, line, takes]);
   const got = lt && !(lt instanceof Error) ? lt : null;
   const rows = got && clip ? takeRows(e, name, s.tl, clip.item, got) : [];
+  const missingTakeVersions = useMemo(() => {
+    if (!got || !libraries?.length) return [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const src = got.sources[row.take.src];
+      const ver = String(src?.versionId || row.take.src);
+      if (ver && !here?.[ver]) seen.add(ver);
+    }
+    return [...seen];
+  }, [got, rows, here, libraries]);
+  const [extraHere] = useHere(libraries ?? null, missingTakeVersions);
 
   // always from the timeline as kept, so trying 3, then 2, then 5 never stacks them
   const tryTake = (row: TakeRow) => {
@@ -88,14 +101,18 @@ export function TakePicker({ s, e, name, title }: { s: NleSide; e: Edit; name: s
             <ul className="mt-3 flex flex-wrap gap-3">
               {rows.map((row) => {
                 const src = got.sources[row.take.src];
+                const ver = String(src?.versionId || row.take.src);
+                const place = here?.[ver] ?? extraHere?.[ver];
+                const waitingHere = macPlaces() && missingTakeVersions.length > 0 && extraHere === null && !here?.[ver];
+                const baseSrc = place ? pickSource(place, encodeURIComponent(ver)).src : `/api/library/media/${encodeURIComponent(ver)}/play`;
                 return (
                   <li key={`${row.take.first}-${row.take.last}`} className="flex w-[92px] flex-col items-center gap-1.5">
                     <button type="button" onMouseDown={noFocus} onClick={() => tryTake(row)} title={`Try take ${row.n} on the timeline`}
                       className={cn("relative aspect-[9/16] w-full overflow-hidden rounded-md border bg-zinc-800", row.here ? "border-zinc-100" : "border-zinc-700 hover:border-zinc-400")}>
                       <span className="absolute inset-0 flex items-center justify-center font-mono text-[18px] text-zinc-500">{row.n}</span>
                       {/* its first frame over the number (the browser shows the frame at #t); none, or it fails: the number shows */}
-                      {src?.w ? (
-                        <video src={`/api/library/media/${encodeURIComponent(src.versionId || row.take.src)}/play#t=${(row.take.cut[0]![0] / (src.fps || fps) + 0.1).toFixed(2)}`}
+                      {src?.w && !waitingHere ? (
+                        <video src={`${baseSrc}#t=${(row.take.cut[0]![0] / (src.fps || fps) + 0.1).toFixed(2)}`}
                           preload="metadata" muted playsInline aria-hidden onError={(x) => void (x.currentTarget.style.display = "none")}
                           className="pointer-events-none absolute inset-0 size-full object-cover" />
                       ) : null}

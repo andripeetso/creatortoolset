@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { Check, CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, RotateCcw, Rows3, Send, ThumbsUp, Trash2, Upload } from "lucide-react";
-import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice } from "@contracts/editor";
+import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice, type ReviewPreview } from "@contracts/editor";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
 import { AppBar } from "@/components/AppBar";
@@ -13,6 +13,8 @@ import { LanguageSelect } from "@/components/LanguageSelect";
 import { Picture } from "@/components/Picture";
 import { ExportGapsNote, gapsLine } from "@/components/ExportGapsNote";
 import { APPROVAL, type Approval, type ReviewView } from "@/lib/review";
+import { usePlayFrom } from "@/lib/play-here";
+import { isLocalOnThisMac } from "@/lib/providers";
 import { ENGINES, getAvailability, type EnhanceAvailability } from "@/lib/enhance";
 import { openAssistant } from "@/lib/assistant";
 import { canChange, useMe } from "@/lib/auth";
@@ -392,6 +394,24 @@ const acts = (...a: (Act | false | null | undefined)[]) => a.filter((x): x is Ac
 type MenuLine = ComponentType<{ disabled?: boolean; title?: string; onSelect?: () => void; className?: string; children?: ReactNode }>;
 const EXPORT_LABEL = { otio: "Timeline (.otio)", fcpxml: "Final Cut (.fcpxml)", edl: "Any editor (.edl)", zip: "All of them (.zip)" } as const;
 
+function PreviewVideo({ pv }: { pv: ReviewPreview }) {
+  const server = `/api/review/assets/${pv.assetId}/v/${pv.n}/play`;
+  const local = isLocalOnThisMac(pv) && pv.local
+    ? (typeof pv.bytes === "number" ? { path: pv.local, bytes: pv.bytes } : pv.local)
+    : undefined;
+  const play = usePlayFrom(server, local);
+  return (
+    <video
+      src={play.src ? `${play.src}#t=1` : undefined}
+      onError={play.onError}
+      controls
+      playsInline
+      preload="metadata"
+      className="aspect-[9/16] w-full rounded-lg bg-black object-contain"
+    />
+  );
+}
+
 /** One version: its preview playing, its name and length, where it stands in Review, then Open timeline, Review, Download and More. */
 function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, header, footer, onEdit, refresh, onError }: {
   e: Edit;
@@ -534,8 +554,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
       <div className="relative">
         {pv ? (
           <>
-            <video src={`/api/review/assets/${pv.assetId}/v/${pv.n}/play#t=1`} controls playsInline preload="metadata"
-              className="aspect-[9/16] w-full rounded-lg bg-black object-contain" />
+            <PreviewVideo pv={pv} />
             {/* when a preview already exists, a subtle pill notes what is updating it */}
             {job && (
               <div className="pointer-events-none absolute inset-x-2 top-2 flex min-w-0 items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-[11px] text-white/90 backdrop-blur-sm">

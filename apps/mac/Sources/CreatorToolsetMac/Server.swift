@@ -176,9 +176,11 @@ final class LocalServer: ObservableObject {
     static let defaultDataDir = appSupport.appendingPathComponent("data")
 
     /// The data folder (DATA_DIR): Application Support by default, anywhere after Move… (This Mac → Data location).
-    var dataDir: URL {
-        UserDefaults.standard.string(forKey: "dataFolder").map { URL(fileURLWithPath: $0) } ?? Self.defaultDataDir
+    nonisolated static var currentDataDir: URL {
+        UserDefaults.standard.string(forKey: "dataFolder").map { URL(fileURLWithPath: $0) } ?? defaultDataDir
     }
+
+    var dataDir: URL { Self.currentDataDir }
 
     /// The copy a move to another disk left behind, until Remove old copy.
     var oldDataDir: URL? {

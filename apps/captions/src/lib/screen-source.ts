@@ -25,10 +25,10 @@ export type ScreenSource = {
   findFaces?(part: (p: number) => void): Promise<FaceTrack | null>;
 };
 
-/** A Review video version: the play URL, the pointer log and look kept on the server. */
-export function reviewSource(assetId: string, version: ReviewVersion): ScreenSource {
+/** A Review video version: the play URL (local when already resolved), the pointer log and look kept on the server. */
+export function reviewSource(assetId: string, version: ReviewVersion, playUrl?: string): ScreenSource {
   return {
-    url: reviewApi(`/api/review/assets/${assetId}`).media(version, "play"),
+    url: playUrl || reviewApi(`/api/review/assets/${assetId}`).media(version, "play"),
     cameraUrl: null,
     name: version.name,
     load: () => getScreenRecording(assetId, version.n),

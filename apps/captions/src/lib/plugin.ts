@@ -109,7 +109,7 @@ export interface PluginItemAction {
 /** The player under the version on screen: its <video> element (null until it is mounted), seek and pause. */
 export interface ReviewPlayerSlot {
   video: () => HTMLVideoElement | null;
-  seek: (seconds: number) => void;
+  seek: (seconds: number, scrub?: boolean) => void;
   pause: () => void;
 }
 

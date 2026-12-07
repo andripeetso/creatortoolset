@@ -1513,26 +1513,23 @@ final class NativeEditorBridge {
             return (hints, localOnly)
         }
 
-        let libs = libraryIds.isEmpty ? await discoverLibraryIds(site: site) : libraryIds
-        guard !libs.isEmpty else {
-            AppLog.write("[native-editor] places skipped: no libraries for \(MediaFiles.serverKey(site.base))")
-            return (hints, localOnly)
-        }
-
+        let serverKey = MediaFiles.serverKey(site.base)
         // Match Shell.swift places:check: all allowed folders for this server (server /places enforces ACLs).
-        let granted = MediaFiles.granted(server: MediaFiles.serverKey(site.base), workspace: nil) + extraGranted
+        var granted = MediaFiles.granted(server: serverKey, workspace: nil) + extraGranted
         var answered = Set<String>()
-        for libId in libs where isValidNativeEditorID(libId) {
-            guard !remaining.isEmpty else { break }
-            for start in stride(from: 0, to: remaining.count, by: 200) {
-                let batch = Array(remaining[start..<min(start + 200, remaining.count)])
+        var needsAccessByLib: [String: [String]] = [:]
+        var unresolvedLog: [(ver: String, libId: String, state: String, needs: String?)] = []
+
+        func queryLibrary(_ libId: String, versions batchAll: [String], grantedList: [String], recordNeedsAccess: Bool) async {
+            for start in stride(from: 0, to: batchAll.count, by: 200) {
+                let batch = Array(batchAll[start..<min(start + 200, batchAll.count)])
                 let reply = await places.answerCheck(
                     library: libId,
                     versions: batch,
                     site: site,
                     device: device,
                     cache: false,
-                    granted: granted,
+                    granted: grantedList,
                     firstRead: true
                 )
                 let versions = (reply["versions"] as? [String: [String: Any]]) ?? [:]
@@ -1542,22 +1539,95 @@ final class NativeEditorBridge {
                 }
                 for (ver, entry) in versions {
                     answered.insert(ver)
-                    if (entry["state"] as? String) == "here",
-                       entry["needs"] == nil,
+                    let state = (entry["state"] as? String) ?? "unknown"
+                    let needs = entry["needs"] as? String
+                    if state == "here",
+                       needs == nil,
                        let path = entry["path"] as? String,
                        !path.isEmpty {
                         hints[ver] = path
+                    } else if recordNeedsAccess, state == "here", needs == "access" {
+                        needsAccessByLib[libId, default: []].append(ver)
                     } else {
-                        let state = (entry["state"] as? String) ?? "unknown"
-                        let needs = (entry["needs"] as? String).map { " needs=\($0)" } ?? ""
-                        let localTag = localOnly.contains(ver) ? " localOnly=true" : ""
-                        AppLog.write("[native-editor] local media unresolved for \(ver) in \(libId): state=\(state)\(needs)\(localTag)")
+                        unresolvedLog.append((ver, libId, state, needs))
                     }
                 }
             }
+        }
+
+        let initialLibs = libraryIds.isEmpty ? await discoverLibraryIds(site: site) : libraryIds
+        var queriedLibs = Set<String>()
+        for libId in initialLibs where isValidNativeEditorID(libId) && queriedLibs.insert(libId).inserted {
+            guard !remaining.isEmpty else { break }
+            await queryLibrary(libId, versions: remaining, grantedList: granted, recordNeedsAccess: true)
             remaining.removeAll { answered.contains($0) }
         }
+
+        // Cross-workspace / multi-library edits: if any versions weren't in edit.projectId's library, check all libraries.
+        if !remaining.isEmpty && !libraryIds.isEmpty {
+            let discovered = await discoverLibraryIds(site: site)
+            for libId in discovered where isValidNativeEditorID(libId) && queriedLibs.insert(libId).inserted {
+                guard !remaining.isEmpty else { break }
+                await queryLibrary(libId, versions: remaining, grantedList: granted, recordNeedsAccess: true)
+                remaining.removeAll { answered.contains($0) }
+            }
+        }
+
+        // Auto-allow this Mac's own Settings → Folders folders (matching web allowOwnFolders) and retry once.
+        if !needsAccessByLib.isEmpty {
+            let newlyAllowed = await allowOwnFolders(site: site, device: device)
+            if newlyAllowed {
+                places.dropAnswers()
+                granted = MediaFiles.granted(server: serverKey, workspace: nil) + extraGranted
+                for (libId, vers) in needsAccessByLib {
+                    await queryLibrary(libId, versions: vers, grantedList: granted, recordNeedsAccess: false)
+                }
+            } else {
+                for (libId, vers) in needsAccessByLib {
+                    for ver in vers {
+                        unresolvedLog.append((ver, libId, "here", "access"))
+                    }
+                }
+            }
+        }
+
+        for item in unresolvedLog {
+            let needsTag = item.needs.map { " needs=\($0)" } ?? ""
+            let localTag = localOnly.contains(item.ver) ? " localOnly=true" : ""
+            AppLog.write("[native-editor] local media unresolved for \(item.ver) in \(item.libId): state=\(item.state)\(needsTag)\(localTag)")
+        }
+
         return (hints, localOnly)
+    }
+
+    /// Whether a storage folder's `origin.host` belongs to this Mac on `siteBase` ("this-computer" is only this Mac when
+    /// talking to This Mac's own local server, matching Shell.swift's `runsHere` rule).
+    nonisolated static func isOwnFolderHost(_ host: String, device: String, siteBase: URL) -> Bool {
+        if host == device { return true }
+        let localServer = siteBase.host == "127.0.0.1" || siteBase.host == "localhost"
+        return localServer && host == "this-computer"
+    }
+
+    /// Auto-allows Settings → Folders folders owned by this Mac on `site` (same rule as web `allowOwnFolders`).
+    private func allowOwnFolders(site: Site, device: String) async -> Bool {
+        guard let data = try? await site.getData("/api/devices/storage?all=1"),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let folders = json["folders"] as? [[String: Any]] else {
+            return false
+        }
+        let serverKey = MediaFiles.serverKey(site.base)
+        var any = false
+        for folder in folders {
+            guard let origin = folder["origin"] as? [String: Any],
+                  let host = origin["host"] as? String,
+                  Self.isOwnFolderHost(host, device: device, siteBase: site.base),
+                  let path = origin["path"] as? String, !path.isEmpty else { continue }
+            if !MediaFiles.isAllowed(path, server: serverKey), MediaFiles.allow(path, server: serverKey) {
+                any = true
+            }
+        }
+        if any { LocationAgents.shared.poke() }
+        return any
     }
 
     /// Resolves timeline/take/drop/relink sources via local-first `Places` hints then `NativeEditorMedia`.

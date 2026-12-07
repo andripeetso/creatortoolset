@@ -255,4 +255,79 @@ final class MediaFilesGateTests: XCTestCase {
         XCTAssertFalse(served("A", []))
         XCTAssertEqual(MediaFiles.placeState(file, server: s, workspace: "A", roots: [], places: places).state, "not_granted")
     }
+
+    func testPlaceStateAllowsCacheAndLocalReviewFolder() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("place-cache-\(UUID().uuidString)")
+        let cache = dir.appendingPathComponent("proxies/alice", isDirectory: true)
+        let reviews = cache.appendingPathComponent(".reviews", isDirectory: true)
+        try FileManager.default.createDirectory(at: reviews, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let preview = reviews.appendingPathComponent("ed1-v1-abc.mp4").path
+        FileManager.default.createFile(atPath: preview, contents: Data("mp4".utf8))
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] }, lookup: { _ in true })
+        let s = "studio.example.com"
+
+        // Without cache grant, a cached Review preview reports not_granted
+        XCTAssertEqual(MediaFiles.placeState(preview, server: s, roots: [], places: places).state, "not_granted")
+        // With cache grant (ProxyCache.allowed), it reports here and the media gate serves it
+        XCTAssertEqual(MediaFiles.placeState(preview, server: s, roots: [], cache: cache.path, places: places).state, "here")
+        if case .file = MediaFiles.gate(preview, granted: [], roots: [], cache: cache.path, places: places) {
+            // ok
+        } else {
+            XCTFail("Expected MediaFiles.gate to serve cached Review preview under .reviews/")
+        }
+        // With extraGranted (local server review folder), it also reports here
+        XCTAssertEqual(MediaFiles.placeState(preview, server: "127.0.0.1:4173", roots: [], extraGranted: [reviews.path], places: places).state, "here")
+        // ProjectScheme.localReviewFolder only grants This Mac's review folder to localhost/127.0.0.1 pages, never remote hosts
+        XCTAssertEqual(ProjectScheme.localReviewFolder(page: URL(string: "http://127.0.0.1:4173/review/a")),
+                       LocalServer.currentDataDir.appendingPathComponent("review").path)
+        XCTAssertEqual(ProjectScheme.localReviewFolder(page: URL(string: "http://localhost:4173/review/a")),
+                       LocalServer.currentDataDir.appendingPathComponent("review").path)
+        XCTAssertNil(ProjectScheme.localReviewFolder(page: URL(string: "https://studio.example.com/review/a")))
+        // ProjectScheme.extraGranted keeps placesState and defaultGranted in sync: assistant folder + local review (loopback only)
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let localPage = URL(string: "http://127.0.0.1:4173/review/a")
+        let remotePage = URL(string: "https://studio.example.com/review/a")
+        let localExtra = ProjectScheme.extraGranted(page: localPage, home: fakeHome)
+        let remoteExtra = ProjectScheme.extraGranted(page: remotePage, home: fakeHome)
+        XCTAssertEqual(localExtra.count, 2)
+        XCTAssertTrue(localExtra.contains(LocalServer.currentDataDir.appendingPathComponent("review").path))
+        XCTAssertEqual(remoteExtra.count, 1)
+        XCTAssertFalse(remoteExtra.contains(LocalServer.currentDataDir.appendingPathComponent("review").path))
+        XCTAssertEqual(remoteExtra.first, assistantFolderPath(server: MediaFiles.serverKey(remotePage), home: fakeHome))
+    }
+
+    func testCachedOriginalAllowedOnlyInsideProxyCache() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("orig-cache-\(UUID().uuidString)")
+        let cache = dir.appendingPathComponent("proxies/alice", isDirectory: true)
+        let outside = dir.appendingPathComponent("granted", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Minimal ISO BMFF / MP4 ftyp header so sniffMediaType identifies video/mp4
+        let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+        let inCache = cache.appendingPathComponent("ver_123.original").path
+        let outFile = outside.appendingPathComponent("ver_123.original").path
+        let escapingLink = cache.appendingPathComponent("ver_escape.original").path
+        try mp4Header.write(to: URL(fileURLWithPath: inCache))
+        try mp4Header.write(to: URL(fileURLWithPath: outFile))
+        try FileManager.default.createSymbolicLink(atPath: escapingLink, withDestinationPath: outFile)
+
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system")] }, lookup: { _ in true })
+        let realCache = try XCTUnwrap(MediaFiles.realPath(cache.path))
+        let realInCache = try XCTUnwrap(MediaFiles.realPath(inCache))
+
+        // Inside ProxyCache: served with sniffed MIME type and discovered by ProxyCache.original
+        XCTAssertEqual(MediaFiles.gate(inCache, granted: [], roots: [], cache: realCache, places: places), .file(realInCache, type: "video/mp4"))
+        XCTAssertEqual(ProxyCache.original("ver_123", in: URL(fileURLWithPath: realCache)), realInCache)
+
+        // Outside ProxyCache (even inside a granted folder): rejected with 415
+        XCTAssertEqual(MediaFiles.gate(outFile, granted: [outside.path], roots: [], cache: realCache, places: places), .status(415))
+
+        // Symlink inside ProxyCache escaping outside ProxyCache: rejected with 403 (even if target is granted) and ignored by ProxyCache.original
+        XCTAssertEqual(MediaFiles.gate(escapingLink, granted: [outside.path], roots: [], cache: realCache, places: places), .status(403))
+        XCTAssertEqual(MediaFiles.gate(escapingLink, granted: [], roots: [], cache: realCache, places: places), .status(403))
+        XCTAssertNil(ProxyCache.original("ver_escape", in: URL(fileURLWithPath: realCache)))
+    }
 }

@@ -37,14 +37,18 @@ export function NleRendered({
   playing,
   rate = 1,
   visible = true,
+  onError: onMediaError,
 }: {
   url: string;
   clock: NleClock;
   playing: boolean;
   rate?: number;
   visible?: boolean;
+  onError?: () => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
+  const onMediaErrorRef = useRef(onMediaError);
+  onMediaErrorRef.current = onMediaError;
   const pendingSeek = useRef(false);
   const [ready, setReady] = useState(false);
   const [buffering, setBuffering] = useState(false);
@@ -73,6 +77,7 @@ export function NleRendered({
       setErr(true);
       setBuffering(false);
       if (clock.state === "waiting") clock.ready();
+      onMediaErrorRef.current?.();
     } else if (v.readyState >= 2) {
       setReady(true);
       setBuffering(false);
@@ -150,6 +155,7 @@ export function NleRendered({
       setErr(true);
       setBuffering(false);
       if (clock.state === "waiting") clock.ready();
+      onMediaErrorRef.current?.();
     };
 
     if (!forwardPlay && !v.paused) v.pause();

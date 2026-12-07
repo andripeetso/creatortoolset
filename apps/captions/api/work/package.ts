@@ -154,7 +154,7 @@ export async function buildPackage(job: JobRow, device: { id: string; owner: str
         title: r.title,
         bytes: r.bytes,
         ...(r.quick ? { quick: r.quick } : {}),
-        ...(at && "path" in at ? { path: at.path } : {}),
+        ...(at && "path" in at ? { path: at.path, ...(at.paths?.length ? { paths: at.paths } : {}) } : {}),
         ...(proxy ? { proxy } : {}),
         ...(post ? { original: true as const } : {}),
       },

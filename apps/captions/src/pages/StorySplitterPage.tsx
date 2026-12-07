@@ -13,6 +13,9 @@ import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { canChange, useMe } from "@/lib/auth";
 import { downloadBlob } from "@/lib/download";
+import { localOf } from "@/lib/here";
+import { listLibraries } from "@/lib/library";
+import { macPlaces } from "@/lib/thisMac";
 import {
   analyse,
   MAX_STORY,
@@ -133,7 +136,15 @@ export default function StorySplitterPage() {
         const split = splitId
           ? await fetch(`/api/stories/${splitId}`).then((r) => (r.ok ? (r.json() as Promise<Split>) : undefined))
           : undefined;
-        const res = await fetch(`/api/library/media/${encodeURIComponent(clip)}/source`);
+        let localUrl: string | undefined;
+        if (macPlaces()) {
+          const libs = await listLibraries().then((ls) => ls.map((l) => l.id), () => []);
+          if (libs.length) localUrl = await localOf(libs, clip, true).catch(() => undefined);
+        }
+        let res = localUrl ? await fetch(localUrl).catch(() => null) : null;
+        if (!res?.ok || !res.body) {
+          res = await fetch(`/api/library/media/${encodeURIComponent(clip)}/source`);
+        }
         if (!res.ok || !res.body)
           throw new Error((await res.json().catch(() => null))?.error || "Could not load the video from the Media Library");
         const total = Number(res.headers.get("content-length")) || 0;
