@@ -1,20 +1,22 @@
 import { existsSync } from "node:fs";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import path from "node:path";
 import { SOUNDS } from "../../../contracts/library";
-import { libraryRole } from "../../library/access";
 import { libraryDb, playOf } from "../../library/db";
 import { probeShortAudioMetrics, type ProbeSummary } from "../../library/media/probe";
 import { wordsOf } from "../../library/transcribe";
 import { resolveSourceKeyLocalFile } from "../preview";
+import { seesClip } from "../store";
 
 /**
  * Deterministic precomputed context packager for the Universal Render Sandbox (`GAP-15`).
  *
  * Mounts only workspace-authorized Media Library assets into `<workdir>/assets/` as read-only
- * aliases (`$ASSET_0`, `$ASSET_1`, ...) and writes `context.json` with precomputed durations,
- * dimensions, FPS, word timestamps, and SFX catalog onset/RMS metrics.
+ * aliases (`$ASSET_0`, `$ASSET_1`, ...) and builds an in-memory context pack with precomputed
+ * durations, dimensions, FPS, word timestamps, and SFX catalog onset/RMS metrics.
  */
+
+export const SANDBOX_MAX_ASSETS = 32;
 
 export interface SandboxAssetEntry {
   alias: string;
@@ -64,7 +66,6 @@ export interface MountedSandboxContext {
   /** Map from alias (`$ASSET_0`, `ASSET_0`, or `versionId`) to full entry metadata. */
   byAlias: Record<string, SandboxAssetEntry>;
   entries: SandboxAssetEntry[];
-  contextJsonPath: string;
 }
 
 const VALID_ID = /^[A-Za-z0-9_-]{2,80}$/;
@@ -107,6 +108,9 @@ export async function buildSandboxContext(opts: {
   await mkdir(assetsDir, { recursive: true });
 
   const requested = [...new Set((opts.assetIds ?? []).map((x) => x.trim()).filter(Boolean))];
+  if (requested.length > SANDBOX_MAX_ASSETS) {
+    throw new Error(`Sandbox request exceeds ${SANDBOX_MAX_ASSETS} asset limit (got ${requested.length}).`);
+  }
   for (const id of requested) {
     if (!VALID_ID.test(id) || id.includes("..") || id.includes("/") || id.includes("\\")) {
       throw new Error(`Invalid asset ID "${id}" — only Media Library version IDs are allowed in render_sandbox.`);
@@ -117,7 +121,7 @@ export async function buildSandboxContext(opts: {
     `SELECT v.id, v.source_key, v.probe, a.library_id, a.kind, a.title
      FROM asset_versions v
      JOIN assets a ON a.id = v.asset_id
-     WHERE v.id = ? AND a.trashed_at IS NULL`,
+     WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
   );
 
   const entries: SandboxAssetEntry[] = [];
@@ -135,7 +139,7 @@ export async function buildSandboxContext(opts: {
     if (!row) {
       throw new Error(`Asset version "${versionId}" was not found in the Media Library.`);
     }
-    if (!libraryRole(opts.actor, row.library_id)) {
+    if (!(await seesClip(opts.actor, playId))) {
       throw new Error(`Access denied for asset version "${versionId}".`);
     }
     if (!primaryLibraryId) primaryLibraryId = row.library_id;
@@ -251,8 +255,5 @@ export async function buildSandboxContext(opts: {
     sfxCatalog,
   };
 
-  const contextJsonPath = path.join(opts.workdir, "context.json");
-  await writeFile(contextJsonPath, JSON.stringify(context, null, 2), "utf8");
-
-  return { context, aliasPaths, byAlias, entries, contextJsonPath };
+  return { context, aliasPaths, byAlias, entries };
 }

@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { SANDBOX_MODE_HTML, SANDBOX_MODE_HYBRID } from "../../../contracts/sandbox";
+import { SANDBOX_MODE_GRAPH, SANDBOX_MODE_HTML, SANDBOX_MODE_HYBRID } from "../../../contracts/sandbox";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-sandbox-e2e-"));
 process.env.DATA_DIR = dir;
@@ -18,6 +18,7 @@ vi.mock("../../assistant", async (real) => {
 });
 
 const { createUser, setOff } = await import("../../users");
+const { canStartEditTurn, startEditTurn } = await import("../../assistant");
 await import("../../boot");
 const { blobs, libraryDb } = await import("../../library/db");
 const { ffmpeg } = await import("../../library/media/run");
@@ -28,6 +29,7 @@ const { reviseStep } = await import("../revise");
 const { editDir, readDraft, readEdit, readStep } = await import("../store");
 const { draftManifestPath, readClosedManifest } = await import("../symbolic");
 const { runRenderSandbox } = await import("./pipeline");
+const { normalizeSandboxRecipe } = await import("./runtime");
 
 const fixturesDir = path.join(dir, "fixtures");
 let footageVerId = "ver_sb_footage";
@@ -131,7 +133,7 @@ const ALPHA_BADGE_HTML = `<!doctype html>
 </html>`;
 
 describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
-  it("E2E-1: html_canvas stage_only returns inspection _images + Audio QC without filing, then file_to_review emits ClosedManifest + Review Map", async () => {
+  it("E2E-1: html_canvas stage_only returns inspection _images + Audio QC without filing, then file_to_review emits ClosedManifest and materializes after fileInReview moves previews/v1.mp4", async () => {
     const recipe = {
       mode: SANDBOX_MODE_HTML,
       width: 360,
@@ -175,16 +177,28 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     expect(filed.audioQc.unchecked).toBeFalsy();
     expect(filed.audioQc.issues).toEqual([]);
 
-    const manifest = readClosedManifest(draftManifestPath(filed.editId!, filed.variant));
-    expect(manifest?.generator).toBe("render_sandbox");
-    expect(manifest?.recipeRef).toBe("drafts/v1.recipe.json");
-    expect(manifest?.symbols.some((s) => s.track === "V1")).toBe(true);
-    expect(manifest?.symbols.some((s) => s.track === "A1")).toBe(true);
-    expect(manifest?.symbols.some((s) => s.track === "A2")).toBe(true);
+    const manifest = readClosedManifest(draftManifestPath(filed.editId!, filed.variant))!;
+    expect(manifest.generator).toBe("render_sandbox");
+    expect(manifest.recipeRef).toBe("drafts/v1.recipe.json");
+    expect(manifest.symbols.some((s) => s.track === "V1")).toBe(true);
+    expect(manifest.symbols.some((s) => s.track === "A1")).toBe(true);
+    expect(manifest.symbols.some((s) => s.track === "A2")).toBe(true);
 
     const revMeta = await readMeta(filed.assetId!);
     expect(revMeta?.versions[0]?.symbolic?.generator).toBe("render_sandbox");
     expect(revMeta?.versions[0]?.symbolic?.materialized).toBe(false);
+
+    // Post-Review materialization succeeds even after fileInReview renamed previews/v1.mp4 into Review
+    const mat = await decomposeManifestToTimeline(manifest, {
+      editId: filed.editId!,
+      variant: filed.variant,
+    });
+    expect(mat.timeline.tracks.V1.items).toHaveLength(1);
+    const v1Src = mat.timeline.sources[mat.timeline.tracks.V1.items[0]!.src];
+    expect(v1Src?.file).toBe("baked/v1/scene_1.mp4");
+    expect(existsSync(path.join(editDir(filed.editId!), v1Src!.file!))).toBe(true);
+    expect(mat.timeline.tracks.A1.items).toHaveLength(1);
+    expect(mat.timeline.tracks.A2.items).toHaveLength(1);
   }, 90_000);
 
   it("E2E-2: hybrid footage + real VP9+alpha WebM overlay + audio-bus materializes cleanly into editable V1/V2/A1/A2/A3 tracks with zero placeholders", async () => {
@@ -203,7 +217,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
         audio: [
           { asset: "$ASSET_1", kind: "voice", atS: 0, durS: 1.5 },
           { asset: "$ASSET_2", kind: "music", atS: 0, durS: 1.5 },
-          { asset: "$ASSET_3", kind: "sfx", atS: 0.5, durS: 0.5 },
+          { asset: "$ASSET_3", kind: "sfx", atS: 0.5, durS: 0.5, gainDb: -10 },
         ],
       },
       stageOnly: false,
@@ -236,7 +250,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     expect(mat.warnings.some((w) => w.includes("baked_plate"))).toBe(false);
   }, 90_000);
 
-  it("E2E-3: Closed Symbolic Revise round-trip regenerates v2 from recipeRef and resolves comment ONLY after v2 lands", async () => {
+  it("E2E-3: Closed Symbolic Revise fails fast without resolving comments when no AI turn can start, and resolves ONLY after real v2 lands", async () => {
     const filed = await runRenderSandbox({
       actor: "maker",
       title: "Sandbox Revise Loop",
@@ -263,41 +277,63 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
       JSON.stringify([{ id: cmtId, version: 1, author: "reviewer", text: "Make hook punchier", t: 0.4, createdAt: 1000, resolved: false }]),
     );
 
-    // Run reviseStep: worker fallback reloads recipeRef, re-renders v2, files v2, and resolves the v1 comment
-    await reviseStep({
-      edit: readEdit(editId)!,
-      job: {
-        id: 202,
-        workspace_id: "maker",
-        edit_id: editId,
-        version_id: `${editId}:v1`,
-        kind: "revise",
-        state: "running",
-        actor: "maker",
-        attempts: 1,
-        error: null,
-        created_at: 0,
-        lease_until: null,
-        line: null,
-      } as never,
-      variant: "v1",
-      signal: new AbortController().signal,
-    });
+    const job = {
+      id: 202,
+      workspace_id: "maker",
+      edit_id: editId,
+      version_id: `${editId}:v1`,
+      kind: "revise",
+      state: "running",
+      actor: "maker",
+      attempts: 1,
+      error: null,
+      created_at: 0,
+      lease_until: null,
+      line: null,
+    } as never;
 
-    const afterStep = readStep(editId, "review")!.v1!;
-    expect(afterStep.n).toBe(2);
+    // 1. No AI turn available -> fail fast, never file an unchanged v2, keep comment open
+    await expect(
+      reviseStep({ edit: readEdit(editId)!, job, variant: "v1", signal: new AbortController().signal }),
+    ).rejects.toThrow(/no AI assistant session is available/i);
+    expect(readStep(editId, "review")!.v1!.n).toBe(1);
+    expect((await readComments(assetId)).find((c) => c.id === cmtId)?.resolved).toBe(false);
+    expect(readDraft(editId, "v1")?.symbolic?.pendingRevision).toBeUndefined();
+
+    // 2. AI turn starts -> pendingRevision is persisted while comment remains open until v2 lands
+    vi.mocked(canStartEditTurn).mockReturnValueOnce(true);
+    vi.mocked(startEditTurn).mockReturnValueOnce("chat_sb_1");
+    await reviseStep({ edit: readEdit(editId)!, job, variant: "v1", signal: new AbortController().signal });
+    expect(readStep(editId, "review")!.v1!.n).toBe(1);
+    expect(readDraft(editId, "v1")?.symbolic?.pendingRevision?.commentIds).toEqual([cmtId]);
+    expect((await readComments(assetId)).find((c) => c.id === cmtId)?.resolved).toBe(false);
+
+    // 3. AI turn applies patched recipe via render_sandbox(file_to_review: true) -> v2 lands and resolves comment
+    const revised = await runRenderSandbox({
+      actor: "maker",
+      editId,
+      variant: "v1",
+      title: "Sandbox Revise Loop",
+      assets: [voiceVerId],
+      recipe: {
+        mode: SANDBOX_MODE_HTML,
+        width: 360,
+        height: 640,
+        fps: 12,
+        durationS: 1.0,
+        html: { html: KINETIC_HTML.replace("HOOK ", "PUNCHY HOOK ") },
+        audio: [{ asset: "$ASSET_0", kind: "voice", atS: 0, durS: 1.0 }],
+      },
+      stageOnly: false,
+      fileToReview: true,
+    });
+    expect(revised.versionN).toBe(2);
 
     const comments = await readComments(assetId);
     const root = comments.find((c) => c.id === cmtId);
     expect(root?.resolved).toBe(true);
     expect(comments.some((c) => c.parentId === cmtId && c.text.includes("Applied in v2."))).toBe(true);
     expect(readDraft(editId, "v1")?.symbolic?.pendingRevision).toBeUndefined();
-
-    // Persisted recipe carries the revision note
-    const savedRecipe = JSON.parse(readFileSync(path.join(editDir(editId), "drafts/v1.recipe.json"), "utf8")) as {
-      recipe: { revisionNote?: string };
-    };
-    expect(savedRecipe.recipe.revisionNote).toContain("Make hook punchier");
   }, 90_000);
 
   it("E2E-4: Security & Quality Gate enforcement blocks external network egress, rejects path traversal, and refuses solid-black renders", async () => {
@@ -360,4 +396,84 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
       }),
     ).rejects.toThrow(/black/i);
   }, 90_000);
+
+  it("E2E-5: ffmpeg_graph renders real footage cleanly and rejects file-reading filter bypasses, bad maps, and oversized recipes", async () => {
+    // Hardened filtergraph & map rejections
+    for (const badFilter of [
+      "lut3d=/etc/passwd[v]",
+      "curves=psfile=/app/data/users.json[v]",
+      "haldclut[v]",
+      "[0:v]drawtext=fontfile=/etc/passwd:text='hi'[v]",
+      "[0:v]scale=360:640,movie=/etc/passwd[v]",
+    ]) {
+      expect(() =>
+        normalizeSandboxRecipe({
+          mode: SANDBOX_MODE_GRAPH,
+          width: 360,
+          height: 640,
+          fps: 15,
+          durationS: 1.0,
+          ffmpeg: { inputs: ["$ASSET_0"], filterComplex: badFilter, videoMap: "[v]" },
+        }),
+      ).toThrow(/unsafe file\/network directive/i);
+    }
+
+    expect(() =>
+      normalizeSandboxRecipe({
+        mode: SANDBOX_MODE_GRAPH,
+        width: 360,
+        height: 640,
+        fps: 15,
+        durationS: 1.0,
+        ffmpeg: { inputs: ["$ASSET_0"], filterComplex: "[0:v]scale=360:640[v]", videoMap: "[v];evil" },
+      }),
+    ).toThrow(/invalid videoMap/i);
+
+    // Layer and audio cue caps
+    expect(() =>
+      normalizeSandboxRecipe({
+        mode: SANDBOX_MODE_HYBRID,
+        width: 360,
+        height: 640,
+        fps: 15,
+        durationS: 1.0,
+        layers: Array.from({ length: 13 }, (_, i) => ({ name: `L${i}`, html: ALPHA_BADGE_HTML })),
+      }),
+    ).toThrow(/layer limit/i);
+
+    expect(() =>
+      normalizeSandboxRecipe({
+        mode: SANDBOX_MODE_HTML,
+        width: 360,
+        height: 640,
+        fps: 15,
+        durationS: 1.0,
+        html: { html: KINETIC_HTML },
+        audio: Array.from({ length: 49 }, () => ({ asset: "$ASSET_0", kind: "sfx" as const, atS: 0 })),
+      }),
+    ).toThrow(/audio cue limit/i);
+
+    // Real ffmpeg_graph stage_only execution
+    const res = await runRenderSandbox({
+      actor: "maker",
+      assets: [footageVerId, voiceVerId],
+      recipe: {
+        mode: SANDBOX_MODE_GRAPH,
+        width: 360,
+        height: 640,
+        fps: 15,
+        durationS: 1.0,
+        ffmpeg: {
+          inputs: ["$ASSET_0"],
+          filterComplex: "[0:v]scale=360:640,eq=saturation=1.25[v]",
+          videoMap: "[v]",
+        },
+        audio: [{ asset: "$ASSET_1", kind: "voice", atS: 0, durS: 1.0 }],
+      },
+      stageOnly: true,
+    });
+    expect(res.staged).toBe(true);
+    expect(res.frames?.length).toBeGreaterThanOrEqual(3);
+    expect(res.audioQc.issues).toEqual([]);
+  }, 60_000);
 });

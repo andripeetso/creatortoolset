@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,7 +12,18 @@ import { checkRender } from "../../library/media/probe";
 import { runMediaBuffer } from "../../library/media/run";
 import { analyzeAudioQc, type AudioQcReport } from "../audio-qc";
 import { fileInReview, previewFile } from "../preview";
-import { createEdit, editDir, readDraft, readEdit, readStep, saveDraft, type EditMeta } from "../store";
+import {
+  createEdit,
+  editDir,
+  editRole,
+  markDraft,
+  readDraft,
+  readEdit,
+  readStep,
+  saveDraft,
+  seesEdit,
+  type EditMeta,
+} from "../store";
 import { buildClosedManifest, draftManifestPath, writeClosedManifest } from "../symbolic";
 import { emptyTracks } from "../timeline";
 import { buildSandboxContext, type MountedSandboxContext } from "./context";
@@ -130,7 +141,7 @@ function buildSandboxSymbols(
         id: "scene:1",
         kind: "scene",
         track: "V1",
-        label: recipe.mode === "html_canvas" ? "Canvas Scene" : "Sandbox Scene",
+        label: recipe.mode === SANDBOX_MODE_HTML ? "Canvas Scene" : "Sandbox Scene",
         startFrame: 0,
         durationFrames: totalFrames,
         requiresBake: true,
@@ -245,7 +256,8 @@ export async function runRenderSandbox(opts: RunRenderSandboxOptions): Promise<R
   if (opts.editId) {
     edit = readEdit(opts.editId);
     if (!edit) throw new Error(`Edit "${opts.editId}" was not found.`);
-    if (edit.workspaceId !== opts.actor && edit.createdBy !== opts.actor) {
+    const role = await editRole(opts.actor, edit);
+    if (!role || !(await seesEdit(opts.actor, edit))) {
       throw new Error(`Access denied for edit "${opts.editId}".`);
     }
   }
@@ -407,8 +419,8 @@ export async function runRenderSandbox(opts: RunRenderSandboxOptions): Promise<R
 
 /**
  * Symbolic Revise dispatcher for `generator: "render_sandbox" | "unified_canvas"` (`GAP-12` / `GAP-15`).
- * Starts an AI chat turn when available so the model can patch the recipe and re-render,
- * or falls back to re-running the persisted `recipeRef` directly so `v(N+1)` lands and resolves comments.
+ * Starts an AI chat turn so the model patches `recipeRef` and re-renders `v(N+1)`.
+ * Fails fast without filing an unchanged duplicate if no AI turn is available.
  */
 export async function reviseSandboxFromSymbolic(opts: {
   actor: string;
@@ -418,6 +430,13 @@ export async function reviseSandboxFromSymbolic(opts: {
   feedback: string;
   signal?: AbortSignal;
 }): Promise<void> {
+  const root = path.resolve(editDir(opts.edit.id));
+  const resolved = path.resolve(root, opts.recipeRef);
+  const rel = path.relative(root, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || !existsSync(resolved)) {
+    throw new Error(`Sandbox recipe "${opts.recipeRef}" not found for edit ${opts.edit.id}.`);
+  }
+
   const { canStartEditTurn, startEditTurn } = await import("../../assistant");
   if (canStartEditTurn(opts.actor, opts.edit.id, false)) {
     const prompt = [
@@ -430,29 +449,13 @@ export async function reviseSandboxFromSymbolic(opts: {
     if (chatId) return;
   }
 
-  // Headless/worker fallback: reload persisted recipeRef safely inside editDir and re-render v(N+1)
-  const root = path.resolve(editDir(opts.edit.id));
-  const resolved = path.resolve(root, opts.recipeRef);
-  const rel = path.relative(root, resolved);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || !existsSync(resolved)) {
-    throw new Error(`Sandbox recipe "${opts.recipeRef}" not found for edit ${opts.edit.id}.`);
+  // Never file an unchanged duplicate render that would falsely resolve reviewer comments
+  const curDraft = readDraft(opts.edit.id, opts.variant);
+  if (curDraft?.symbolic?.pendingRevision) {
+    const { pendingRevision: _pr, ...cleanSymbolic } = curDraft.symbolic;
+    await markDraft(opts.edit.id, opts.variant, { ...curDraft, symbolic: cleanSymbolic }).catch(() => {});
   }
-  const saved = JSON.parse(readFileSync(resolved, "utf8")) as {
-    assets?: string[];
-    recipe?: SandboxRecipe;
-  };
-  if (!saved?.recipe) {
-    throw new Error(`Sandbox recipe "${opts.recipeRef}" is invalid.`);
-  }
-  await runRenderSandbox({
-    actor: opts.actor,
-    editId: opts.edit.id,
-    variant: opts.variant,
-    title: opts.edit.name,
-    assets: saved.assets,
-    recipe: { ...saved.recipe, revisionNote: opts.feedback.slice(0, 2000) },
-    stageOnly: false,
-    fileToReview: true,
-    signal: opts.signal,
-  });
+  throw new Error(
+    `Cannot automatically revise sandbox edit ${opts.edit.id} (${opts.variant}): no AI assistant session is available right now. Connect an AI provider or run render_sandbox manually.`,
+  );
 }

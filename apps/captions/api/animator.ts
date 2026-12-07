@@ -1125,13 +1125,16 @@ export async function reviseAnimatorFromSymbolic(
     const chatId = startEditTurn(owner, edit, prompt, false, undefined);
     if (chatId) return;
   }
-  // Fallback when no AI chat session is configured: persist feedback note and re-render existing project into Review
-  meta.note = feedbackText.slice(0, ANIMATOR_NOTE_MAX);
-  meta.updatedAt = Date.now();
-  writeAnimatorMetaSync(meta);
-  const rendered = await runEffectCraftRender(owner, animId);
-  const outClip = animatorClipPath(owner, animId, rendered.meta.mode, false);
-  await fileAnimatorRenderToReview(owner, rendered.meta, outClip);
+  // Never file an unchanged duplicate render that would falsely resolve reviewer comments
+  const { markDraft, readDraft } = await import("./editor/store");
+  const curDraft = readDraft(editId, variant);
+  if (curDraft?.symbolic?.pendingRevision) {
+    const { pendingRevision: _pr, ...cleanSymbolic } = curDraft.symbolic;
+    await markDraft(editId, variant, { ...curDraft, symbolic: cleanSymbolic }).catch(() => {});
+  }
+  throw new Error(
+    `Cannot automatically revise Animator composition "${meta.name}": no AI assistant session is available right now. Connect an AI provider or revise the composition in Animator.`,
+  );
 }
 
 animatorApp.post("/:id/render", async (c) => {

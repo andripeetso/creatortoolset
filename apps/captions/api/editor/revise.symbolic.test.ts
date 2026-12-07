@@ -598,12 +598,21 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     };
     const filedCut = await fileAnimatorRenderToReview("maker", meta as never, cutawayMp4);
     expect(filedCut.versionN).toBe(1);
-    const cutManifest = readClosedManifest(draftManifestPath(filedCut.editId, filedCut.variant));
-    expect(cutManifest?.generator).toBe("animator");
-    expect(cutManifest?.recipeRef).toBe("animator:anim_cut_1");
-    expect(cutManifest?.symbols).toHaveLength(1);
+    const cutManifest = readClosedManifest(draftManifestPath(filedCut.editId, filedCut.variant))!;
+    expect(cutManifest.generator).toBe("animator");
+    expect(cutManifest.recipeRef).toBe("animator:anim_cut_1");
+    expect(cutManifest.symbols).toHaveLength(1);
 
-    // Overlay mode with real VP9+alpha WebM preserves bakedAssetRef and transcodes playable MP4
+    // Cutaway materializes cleanly after fileInReview moved previews/v1.mp4 into Review
+    const { decomposeManifestToTimeline } = await import("./materialize");
+    const matCut = await decomposeManifestToTimeline(cutManifest, {
+      editId: filedCut.editId,
+      variant: filedCut.variant,
+    });
+    expect(matCut.timeline.tracks.V1.items).toHaveLength(1);
+    expect(matCut.timeline.sources[matCut.timeline.tracks.V1.items[0]!.src]?.file).toBe("baked/v1/layer_1.mp4");
+
+    // Multi-layer overlay with real VP9+alpha WebM preserves bakedAssetRef and materializes onto V2 cleanly
     const overlayWebm = path.join(animDir, "overlay.webm");
     await ffmpeg([
       "-y",
@@ -616,12 +625,78 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
       id: "anim_ov_1",
       name: "Alpha Badge",
       mode: "overlay" as const,
+      layers: [
+        { index: 1, name: "Badge Fill", kind: "shape", inPoint: 0, outPoint: 1, enabled: true },
+        { index: 2, name: "Badge Label", kind: "text", inPoint: 0.1, outPoint: 1, enabled: true },
+      ],
       linkedEdit: undefined,
     };
     const filedOv = await fileAnimatorRenderToReview("maker", overlayMeta as never, overlayWebm);
-    const ovManifest = readClosedManifest(draftManifestPath(filedOv.editId, filedOv.variant));
-    expect(ovManifest?.generator).toBe("animator");
-    expect(ovManifest?.symbols[0]?.bakedAssetRef).toBe("generated/animator-anim_ov_1.webm");
+    const ovManifest = readClosedManifest(draftManifestPath(filedOv.editId, filedOv.variant))!;
+    expect(ovManifest.generator).toBe("animator");
+    expect(ovManifest.symbols).toHaveLength(1);
+    expect(ovManifest.symbols[0]?.bakedAssetRef).toBe("generated/animator-anim_ov_1.webm");
+
+    const matOv = await decomposeManifestToTimeline(ovManifest, {
+      editId: filedOv.editId,
+      variant: filedOv.variant,
+    });
+    expect(matOv.timeline.tracks.V2.items).toHaveLength(1);
+    const ovSrc = matOv.timeline.sources[matOv.timeline.tracks.V2.items[0]!.src];
+    expect(ovSrc?.file).toBe("generated/animator-anim_ov_1.webm");
+    expect(ovSrc?.alpha).toBe(true);
+  });
+
+  it("GAP-12/13 regression: plan_render reviseStep enqueues registered 'script' step on edit.id (never unregistered 'plan')", async () => {
+    const { reviseStep } = await import("./revise");
+    const { coreKinds } = await import("./engine");
+    const { draftManifestPath, writeClosedManifest } = await import("./symbolic");
+
+    const createRes = await call("POST", "/api/editor", { name: "Planned Symbolic Revise", sources: ["ver_a1"] });
+    const { id } = (await createRes.json()) as { id: string };
+    const tl = stubTimeline();
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: { generator: "plan_render", materialized: false, manifestRef: "drafts/v1.manifest.json" },
+    });
+    await writeClosedManifest(draftManifestPath(id, "v1"), {
+      version: 1,
+      generator: "plan_render",
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 250,
+      recipeRef: "shots.json",
+      symbols: [],
+      createdAt: Date.now(),
+    });
+
+    await reviseStep({
+      edit: readEdit(id)!,
+      job: {
+        id: 303,
+        workspace_id: "maker",
+        edit_id: id,
+        version_id: `${id}:v1`,
+        kind: "revise",
+        state: "running",
+        actor: "maker",
+        attempts: 1,
+        error: null,
+        created_at: 0,
+        lease_until: null,
+        line: null,
+      } as never,
+      variant: "v1",
+      signal: new AbortController().signal,
+    });
+
+    const queued = libraryDb()
+      .prepare("SELECT version_id, kind, state FROM edit_jobs WHERE version_id = ? ORDER BY id DESC LIMIT 1")
+      .get(id) as { version_id: string; kind: string; state: string } | undefined;
+    expect(queued).toEqual({ version_id: id, kind: "script", state: "queued" });
+    expect(coreKinds()).toContain(queued!.kind);
   });
 
   it("REM-15 & REM-16: POST /api/review/assets/:id/v/:n/materialize reuses version.symbolic.editId without duplicating Edit, and syncReviewMaterializingFlag syncs Review meta", async () => {

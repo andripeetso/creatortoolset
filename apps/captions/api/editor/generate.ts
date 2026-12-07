@@ -1242,169 +1242,210 @@ export async function renderHtmlFramesToVideo(opts: {
   const noSandbox = process.getuid?.() === 0 || process.env.CT_CHROME_NO_SANDBOX === "1";
 
   const { chromium } = await import("playwright-chromium");
-  const browser = await chromium.launch({
-    headless: true,
-    env: scrubbedEnv,
-    args: [
-      ...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-      "--disable-dev-shm-usage",
-      "--disable-background-networking",
-      "--disable-component-update",
-    ],
-  });
-
-  try {
-    const context = await browser.newContext({
-      viewport: { width: w, height: h },
-      deviceScaleFactor: 1,
-      offline: true,
+  await heavyMediaSlot(async () => {
+    const browser = await chromium.launch({
+      headless: true,
+      env: scrubbedEnv,
+      args: [
+        ...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+        "--disable-dev-shm-usage",
+        "--disable-background-networking",
+        "--disable-component-update",
+      ],
     });
+
     try {
-      const page = await context.newPage();
-      await page.route("**/*", (route) => {
-        const url = route.request().url();
-        if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) {
-          return route.continue();
-        }
-        if (url.startsWith("file://")) {
-          try {
-            const fsPath = decodeURIComponent(new URL(url).pathname);
-            if (within(fsPath, opts.workdir) || (existsSync(fontsDir) && within(fsPath, fontsDir))) {
-              return route.continue();
-            }
-          } catch {
-            /* fall through */
+      const context = await browser.newContext({
+        viewport: { width: w, height: h },
+        deviceScaleFactor: 1,
+        offline: true,
+      });
+      try {
+        // Intercept ALL frames, popups, and workers in the context (not just the initial page)
+        await context.route("**/*", (route) => {
+          const url = route.request().url();
+          if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) {
+            return route.continue();
           }
-        }
-        blockedRequests.push(url);
-        return route.abort("blockedbyclient");
-      });
-
-      await page.addInitScript((ctxPack) => {
-        (globalThis as unknown as Record<string, unknown>).__SANDBOX_CONTEXT__ = ctxPack;
-      }, opts.contextPack);
-
-      await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded", timeout: Math.min(15_000, opts.timeoutMs) });
-      await page.evaluate(() => {
-        const doc = (globalThis as unknown as { document?: { fonts?: { ready?: Promise<unknown> } } }).document;
-        return doc?.fonts?.ready?.catch(() => {});
-      });
-
-      const encArgs = opts.transparent
-        ? [
-            "-y",
-            "-f", "image2pipe",
-            "-vcodec", "png",
-            "-framerate", String(opts.fps),
-            "-i", "pipe:0",
-            "-c:v", "libvpx-vp9",
-            "-pix_fmt", "yuva420p",
-            "-auto-alt-ref", "0",
-            "-b:v", "1500k",
-            "-deadline", "realtime",
-            "-cpu-used", "6",
-            opts.outPath,
-          ]
-        : [
-            "-y",
-            "-f", "image2pipe",
-            "-vcodec", "png",
-            "-framerate", String(opts.fps),
-            "-i", "pipe:0",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "20",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            opts.outPath,
-          ];
-
-      await heavyMediaSlot(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            const child = spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...encArgs], {
-              cwd: opts.workdir,
-              env: scrubbedEnv,
-              stdio: ["pipe", "ignore", "pipe"],
-            });
-            let stderr = "";
-            let settled = false;
-            const done = (err?: Error) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              if (err) {
-                try {
-                  child.kill("SIGKILL");
-                } catch {
-                  /* ignore */
-                }
-                reject(err);
-              } else {
-                resolve();
+          if (url.startsWith("file://")) {
+            try {
+              const fsPath = decodeURIComponent(new URL(url).pathname);
+              if (within(fsPath, opts.workdir) || (existsSync(fontsDir) && within(fsPath, fontsDir))) {
+                return route.continue();
               }
-            };
-            const timer = setTimeout(() => done(new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
-            child.stderr.on("data", (chunk: Buffer) => {
-              stderr += chunk.toString("utf8");
-              if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
-            });
-            child.on("error", (err) => done(err));
-            child.on("close", (code) => {
-              if (code === 0) done();
-              else done(new Error(`Sandbox encoder exited ${code}: ${stderr.trim().split(/\r?\n/).slice(-3).join(" | ")}`));
-            });
+            } catch {
+              /* fall through */
+            }
+          }
+          blockedRequests.push(url);
+          return route.abort("blockedbyclient");
+        });
 
-            (async () => {
+        const page = await context.newPage();
+        await page.addInitScript((ctxPack) => {
+          (globalThis as unknown as Record<string, unknown>).__SANDBOX_CONTEXT__ = ctxPack;
+        }, opts.contextPack);
+
+        await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded", timeout: Math.min(15_000, opts.timeoutMs) });
+        await page.evaluate(() => {
+          const doc = (globalThis as unknown as { document?: { fonts?: { ready?: Promise<unknown> } } }).document;
+          return doc?.fonts?.ready?.catch(() => {});
+        });
+
+        const encArgs = opts.transparent
+          ? [
+              "-y",
+              "-f", "image2pipe",
+              "-vcodec", "png",
+              "-framerate", String(opts.fps),
+              "-i", "pipe:0",
+              "-c:v", "libvpx-vp9",
+              "-pix_fmt", "yuva420p",
+              "-auto-alt-ref", "0",
+              "-b:v", "1500k",
+              "-deadline", "realtime",
+              "-cpu-used", "6",
+              opts.outPath,
+            ]
+          : [
+              "-y",
+              "-f", "image2pipe",
+              "-vcodec", "png",
+              "-framerate", String(opts.fps),
+              "-i", "pipe:0",
+              "-c:v", "libx264",
+              "-preset", "veryfast",
+              "-crf", "20",
+              "-pix_fmt", "yuv420p",
+              "-movflags", "+faststart",
+              opts.outPath,
+            ];
+
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...encArgs], {
+            cwd: opts.workdir,
+            env: scrubbedEnv,
+            stdio: ["pipe", "ignore", "pipe"],
+          });
+          let stderr = "";
+          let settled = false;
+          const done = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) {
               try {
-                for (let f = 0; f < totalFrames; f++) {
-                  if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
-                  if (settled) return;
-                  const timeS = f / opts.fps;
-                  await page.evaluate(
-                    ({ frameIdx, t, dur, fps }) => {
-                      const g = globalThis as unknown as {
-                        __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
-                        document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
-                      };
-                      if (typeof g.__SANDBOX_FRAME__ === "function") {
-                        g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
-                      } else if (typeof g.document?.getAnimations === "function") {
-                        for (const anim of g.document.getAnimations()) {
-                          anim.pause();
-                          anim.currentTime = t * 1000;
-                        }
-                      }
-                    },
-                    { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
-                  );
-                  const png = await page.screenshot({
-                    type: "png",
-                    omitBackground: opts.transparent,
-                    animations: "allow",
-                  });
-                  if (!child.stdin.write(png)) {
-                    await new Promise<void>((res) => child.stdin.once("drain", res));
-                  }
-                }
-                child.stdin.end();
-              } catch (err) {
-                try {
-                  child.stdin.destroy();
-                } catch {
-                  /* ignore */
-                }
-                done(err instanceof Error ? err : new Error(String(err)));
+                child.kill("SIGKILL");
+              } catch {
+                /* ignore */
               }
-            })();
-          }),
-      );
+              reject(err);
+            } else {
+              resolve();
+            }
+          };
+          const timer = setTimeout(() => done(new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
+          child.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+            if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
+          });
+          // Always catch pipe errors (e.g. EPIPE when encoder exits early) so Node never crashes
+          child.stdin.on("error", (err) => {
+            if (!settled) done(err);
+          });
+          child.on("error", (err) => done(err));
+          child.on("close", (code) => {
+            if (code === 0) done();
+            else done(new Error(`Sandbox encoder exited ${code}: ${stderr.trim().split(/\r?\n/).slice(-3).join(" | ")}`));
+          });
+
+          const writeFrame = (png: Buffer): Promise<void> => {
+            if (settled || child.stdin.destroyed || child.stdin.writableEnded) {
+              return Promise.reject(new Error("Sandbox encoder closed before all frames were written"));
+            }
+            if (child.stdin.write(png)) return Promise.resolve();
+            return new Promise<void>((res, rej) => {
+              const cleanup = () => {
+                child.stdin.off("drain", onDrain);
+                child.stdin.off("error", onErr);
+                child.stdin.off("close", onClose);
+                child.off("close", onClose);
+                child.off("error", onErr);
+                opts.signal?.removeEventListener("abort", onAbort);
+              };
+              const onDrain = () => {
+                cleanup();
+                res();
+              };
+              const onErr = (err: Error) => {
+                cleanup();
+                rej(err);
+              };
+              const onClose = () => {
+                cleanup();
+                rej(new Error("Sandbox encoder closed during frame write"));
+              };
+              const onAbort = () => {
+                cleanup();
+                rej(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("aborted"));
+              };
+              child.stdin.once("drain", onDrain);
+              child.stdin.once("error", onErr);
+              child.stdin.once("close", onClose);
+              child.once("close", onClose);
+              child.once("error", onErr);
+              opts.signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          };
+
+          (async () => {
+            try {
+              for (let f = 0; f < totalFrames; f++) {
+                if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+                if (settled) return;
+                const timeS = f / opts.fps;
+                await page.evaluate(
+                  ({ frameIdx, t, dur, fps }) => {
+                    const g = globalThis as unknown as {
+                      __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
+                      document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
+                    };
+                    if (typeof g.__SANDBOX_FRAME__ === "function") {
+                      g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
+                    } else if (typeof g.document?.getAnimations === "function") {
+                      for (const anim of g.document.getAnimations()) {
+                        anim.pause();
+                        anim.currentTime = t * 1000;
+                      }
+                    }
+                  },
+                  { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
+                );
+                const png = await page.screenshot({
+                  type: "png",
+                  omitBackground: opts.transparent,
+                  animations: "allow",
+                });
+                await writeFrame(png);
+              }
+              if (!settled && !child.stdin.destroyed) child.stdin.end();
+            } catch (err) {
+              try {
+                child.stdin.destroy();
+              } catch {
+                /* ignore */
+              }
+              done(err instanceof Error ? err : new Error(String(err)));
+            }
+          })();
+        });
+      } finally {
+        await context.close().catch(() => {});
+      }
     } finally {
-      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
     }
-  } finally {
-    await browser.close().catch(() => {});
-  }
+  });
 
   return { blockedRequests };
 }

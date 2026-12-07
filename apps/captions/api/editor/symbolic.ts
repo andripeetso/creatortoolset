@@ -519,7 +519,6 @@ export function buildPlanClosedManifest(
         ...(item.src ? { src: item.src } : {}),
         ...(Number.isFinite(inSec) && inSec > 0 ? { inSec } : {}),
         ...(gainDb !== undefined ? { gainDb } : {}),
-        ...(src?.file ? { meta: { bakedAssetRef: src.file } } : {}),
       });
     });
   }
@@ -576,7 +575,7 @@ export interface AnimatorManifestLayer {
 }
 
 /**
- * Producer 2 (`animator`, GAP-14): projects an Animator / EffectCraft composition's layers into a
+ * Producer 2 (`animator`, GAP-14): projects an Animator / EffectCraft composition into a
  * `ClosedManifest` (`generator: "animator"`, `recipeRef: "animator:<id>"`) so rendered compositions
  * file into Review with symbolic tracks, support Symbolic Revise via `anim_patch`/`anim_render`, and
  * preserve transparent VP9+alpha WebM layers as `bakedAssetRef` for honest NLE materialization.
@@ -596,44 +595,36 @@ export function buildAnimatorClosedManifest(
 ): ClosedManifest {
   const fps = Number.isFinite(meta.fps) && meta.fps > 0 ? meta.fps : 30;
   const durationFrames = Math.max(1, Math.round(meta.seconds * fps));
-  const symbols: ClosedSymbol[] = [];
-
   const visibleLayers = (meta.layers ?? []).filter((l) => l.enabled !== false);
-  if (visibleLayers.length > 0) {
-    visibleLayers.forEach((layer, idx) => {
-      const startFrame = Math.max(0, Math.min(durationFrames - 1, Math.round((layer.inPoint ?? 0) * fps)));
-      const endFrame = Math.max(
-        startFrame + 1,
-        Math.min(durationFrames, Math.round((layer.outPoint ?? meta.seconds) * fps)),
-      );
-      const track = idx === 0 ? "V1" : `V${Math.min(9, idx + 1)}`;
-      const isEffect = layer.type === "adjustment" || layer.type === "camera" || layer.type === "light";
-      symbols.push({
-        id: `layer:${layer.index ?? idx + 1}`,
-        kind: isEffect ? "effect" : idx === 0 && meta.mode === "cutaway" ? "scene" : "graphic",
-        track,
-        label: layer.name || `Layer ${idx + 1}`,
-        startFrame,
-        durationFrames: endFrame - startFrame,
-        requiresBake: true,
-        ...(opts?.bakedAssetRef && idx === 0 ? { bakedAssetRef: opts.bakedAssetRef } : {}),
-        ...(opts?.bakedAssetRef && idx === 0 ? { meta: { bakedAssetRef: opts.bakedAssetRef, layerType: layer.type } } : layer.type ? { meta: { layerType: layer.type } } : {}),
-      });
-    });
-  } else {
-    symbols.push({
-      id: "scene:1",
-      kind: meta.mode === "overlay" ? "graphic" : "scene",
-      track: meta.mode === "overlay" ? "V2" : "V1",
-      label: meta.name || "Animation",
-      startFrame: 0,
-      durationFrames,
-      requiresBake: true,
-      ...(opts?.bakedAssetRef ? { bakedAssetRef: opts.bakedAssetRef, meta: { bakedAssetRef: opts.bakedAssetRef } } : {}),
-    });
-  }
+  const singleLayer = visibleLayers.length === 1 ? visibleLayers[0] : undefined;
+  const startFrame = singleLayer
+    ? Math.max(0, Math.min(durationFrames - 1, Math.round((singleLayer.inPoint ?? 0) * fps)))
+    : 0;
+  const endFrame = singleLayer
+    ? Math.max(startFrame + 1, Math.min(durationFrames, Math.round((singleLayer.outPoint ?? meta.seconds) * fps)))
+    : durationFrames;
+  const isOverlay = meta.mode === "overlay";
+  const layerSummary = visibleLayers.map((layer, idx) => ({
+    index: layer.index ?? idx + 1,
+    name: layer.name || `Layer ${idx + 1}`,
+    ...(layer.type ? { type: layer.type } : {}),
+    inPoint: layer.inPoint ?? 0,
+    outPoint: layer.outPoint ?? meta.seconds,
+  }));
 
-  symbols.sort((a, b) => compareTrackIds(a.track, b.track) || a.startFrame - b.startFrame || a.id.localeCompare(b.id));
+  const symbols: ClosedSymbol[] = [
+    {
+      id: singleLayer ? `layer:${singleLayer.index ?? 1}` : "scene:1",
+      kind: isOverlay ? "graphic" : "scene",
+      track: isOverlay ? "V2" : "V1",
+      label: singleLayer?.name || meta.name || "Animation",
+      startFrame,
+      durationFrames: endFrame - startFrame,
+      requiresBake: true,
+      ...(opts?.bakedAssetRef ? { bakedAssetRef: opts.bakedAssetRef } : {}),
+      ...(layerSummary.length ? { meta: { layers: layerSummary } } : {}),
+    },
+  ];
 
   return {
     version: 1,

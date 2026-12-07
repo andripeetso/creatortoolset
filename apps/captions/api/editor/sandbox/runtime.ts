@@ -29,6 +29,9 @@ import type { MountedSandboxContext } from "./context";
 export const SANDBOX_MAX_DURATION_S = 180;
 export const SANDBOX_MIN_DURATION_S = 0.5;
 export const SANDBOX_MAX_FRAMES = 5400;
+export const SANDBOX_MAX_LAYERS = 12;
+export const SANDBOX_MAX_AUDIO_CUES = 48;
+export const SANDBOX_MAX_GRAPH_INPUTS = 16;
 export const SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
 export const SANDBOX_DEFAULT_TIMEOUT_MS = 120_000;
 export const SANDBOX_MAX_TIMEOUT_MS = 300_000;
@@ -55,7 +58,10 @@ export interface SandboxRuntimeResult {
 const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
 
 const UNSAFE_ALIAS_RE = /(?:^|[\\/])\.\.(?:$|[\\/])|^[\\/]|^[a-zA-Z]:[\\/]|^(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|data):/i;
-const FORBIDDEN_FILTER_RE = /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lavfi|subtitles|ass)\s*=|(?:textfile|fontfile)\s*=|(?:file|http|https|ftp|pipe|concat):\/\//i;
+// Block file-reading/network/command filters, protocol URLs, and filesystem path arguments inside filter_complex
+const FORBIDDEN_FILTER_RE =
+  /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lavfi|subtitles|ass|lut3d|haldclut|curves|afir|sofalizer|libplacebo|remap|opencl)\b|\b(?:textfile|fontfile|psfile|file|filename|f|preset|cmd|commands)\s*=|(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):|[=:]\s*['"]?(?:\/|\\|[a-zA-Z]:[\\/])/i;
+const SAFE_MAP_RE = /^(?:\[[a-zA-Z0-9_:]+\]|\d+:[va](?::\d+)?)$/;
 const HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
 
 /** Normalizes and validates recipe geometry, timing, and security constraints before execution. */
@@ -76,6 +82,12 @@ export function normalizeSandboxRecipe(raw: SandboxRecipe): SandboxRecipe {
   if (totalFrames > SANDBOX_MAX_FRAMES) {
     throw new Error(`Render exceeds ${SANDBOX_MAX_FRAMES} frame cap (${totalFrames} frames at ${fps} fps).`);
   }
+  if (raw.layers && raw.layers.length > SANDBOX_MAX_LAYERS) {
+    throw new Error(`Sandbox recipe exceeds ${SANDBOX_MAX_LAYERS} layer limit (got ${raw.layers.length}).`);
+  }
+  if (raw.audio && raw.audio.length > SANDBOX_MAX_AUDIO_CUES) {
+    throw new Error(`Sandbox recipe exceeds ${SANDBOX_MAX_AUDIO_CUES} audio cue limit (got ${raw.audio.length}).`);
+  }
   if (mode === SANDBOX_MODE_HTML && (!raw.html || typeof raw.html.html !== "string" || !raw.html.html.trim())) {
     throw new Error(`mode="${SANDBOX_MODE_HTML}" requires recipe.html.html content.`);
   }
@@ -84,8 +96,17 @@ export function normalizeSandboxRecipe(raw: SandboxRecipe): SandboxRecipe {
     if (!spec || !Array.isArray(spec.inputs) || typeof spec.filterComplex !== "string" || !spec.filterComplex.trim()) {
       throw new Error(`mode="${SANDBOX_MODE_GRAPH}" requires graph inputs and filterComplex.`);
     }
+    if (spec.inputs.length > SANDBOX_MAX_GRAPH_INPUTS) {
+      throw new Error(`Sandbox graph exceeds ${SANDBOX_MAX_GRAPH_INPUTS} input limit (got ${spec.inputs.length}).`);
+    }
     if (FORBIDDEN_FILTER_RE.test(spec.filterComplex) || spec.filterComplex.includes("..")) {
       throw new Error("Sandbox rejected unsafe file/network directive in filterComplex.");
+    }
+    if (spec.videoMap?.trim() && !SAFE_MAP_RE.test(spec.videoMap.trim())) {
+      throw new Error(`Sandbox rejected invalid videoMap "${spec.videoMap}".`);
+    }
+    if (spec.audioMap?.trim() && !SAFE_MAP_RE.test(spec.audioMap.trim())) {
+      throw new Error(`Sandbox rejected invalid audioMap "${spec.audioMap}".`);
     }
   }
   if (mode === SANDBOX_MODE_HYBRID && !raw.layers?.length && !raw.baseVideo?.asset) {
@@ -154,7 +175,7 @@ async function renderSandboxAudioBus(opts: {
   mounted: MountedSandboxContext;
   workdir: string;
   outWavPath: string;
-  timeoutMs: number;
+  remainingMs: () => number;
   signal?: AbortSignal;
 }): Promise<void> {
   const hasVoice = opts.cues.some((c) => c.kind === "voice");
@@ -174,7 +195,7 @@ async function renderSandboxAudioBus(opts: {
 
     let gainDb = 0;
     if (cue.kind === "voice") {
-      const measured = await measureCueLufs(filePath, inS, durS, opts.workdir, opts.timeoutMs, opts.signal);
+      const measured = await measureCueLufs(filePath, inS, durS, opts.workdir, opts.remainingMs(), opts.signal);
       gainDb = voiceBusGainDb(measured, VOICE_TARGET_LUFS) + (typeof cue.gainDb === "number" ? cue.gainDb : 0);
     } else if (cue.kind === "music") {
       const base = typeof cue.gainDb === "number" ? cue.gainDb : -18;
@@ -190,8 +211,9 @@ async function renderSandboxAudioBus(opts: {
           atS = 0;
         }
       }
-      const normDb = cue.rawGain ? 0 : sfxNormalizationDb(meta?.activeRmsDbfs, meta?.peakDbfs);
-      gainDb = (typeof cue.gainDb === "number" ? cue.gainDb : -12) + normDb;
+      const explicitGain = typeof cue.gainDb === "number" && Number.isFinite(cue.gainDb);
+      const normDb = cue.rawGain || explicitGain ? 0 : sfxNormalizationDb(meta?.activeRmsDbfs, meta?.peakDbfs);
+      gainDb = (explicitGain ? cue.gainDb! : -12) + normDb;
     }
 
     const clampedGain = Math.max(-48, Math.min(24, Math.round(gainDb * 100) / 100));
@@ -232,7 +254,7 @@ async function renderSandboxAudioBus(opts: {
       "-ac", "2",
       opts.outWavPath,
     ],
-    { workdir: opts.workdir, timeoutMs: opts.timeoutMs, signal: opts.signal },
+    { workdir: opts.workdir, timeoutMs: opts.remainingMs(), signal: opts.signal },
   );
 }
 
@@ -249,6 +271,12 @@ export async function executeSandboxRecipe(opts: {
 }): Promise<SandboxRuntimeResult> {
   const recipe = normalizeSandboxRecipe(opts.recipe);
   const timeoutMs = Math.max(5_000, Math.min(SANDBOX_MAX_TIMEOUT_MS, opts.timeoutMs ?? SANDBOX_DEFAULT_TIMEOUT_MS));
+  const deadline = Date.now() + timeoutMs;
+  const remainingMs = () => {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error(`Sandbox render exceeded total timeout of ${timeoutMs}ms.`);
+    return left;
+  };
   const blockedRequests: string[] = [];
   const layers: RenderedAlphaLayer[] = [];
 
@@ -268,7 +296,7 @@ export async function executeSandboxRecipe(opts: {
       outPath: videoOnlyPath,
       workdir: opts.workdir,
       contextPack: opts.mounted.context,
-      timeoutMs,
+      timeoutMs: remainingMs(),
       signal: opts.signal,
     });
     blockedRequests.push(...res.blockedRequests);
@@ -297,7 +325,7 @@ export async function executeSandboxRecipe(opts: {
         "-movflags", "+faststart",
         videoOnlyPath,
       ],
-      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+      { workdir: opts.workdir, timeoutMs: remainingMs(), signal: opts.signal },
     );
   } else {
     // hybrid: render transparent VP9+alpha WebM layers, then composite over baseVideo
@@ -320,7 +348,7 @@ export async function executeSandboxRecipe(opts: {
         outPath: workdirPath,
         workdir: opts.workdir,
         contextPack: opts.mounted.context,
-        timeoutMs,
+        timeoutMs: remainingMs(),
         signal: opts.signal,
       });
       blockedRequests.push(...res.blockedRequests);
@@ -380,7 +408,7 @@ export async function executeSandboxRecipe(opts: {
         "-movflags", "+faststart",
         videoOnlyPath,
       ],
-      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+      { workdir: opts.workdir, timeoutMs: remainingMs(), signal: opts.signal },
     );
   }
 
@@ -393,7 +421,7 @@ export async function executeSandboxRecipe(opts: {
       mounted: opts.mounted,
       workdir: opts.workdir,
       outWavPath: audioWav,
-      timeoutMs,
+      remainingMs,
       signal: opts.signal,
     });
     await runScrubbedMediaTool(
@@ -410,12 +438,12 @@ export async function executeSandboxRecipe(opts: {
         "-movflags", "+faststart",
         masterPath,
       ],
-      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+      { workdir: opts.workdir, timeoutMs: remainingMs(), signal: opts.signal },
     );
   } else {
     await runScrubbedMediaTool(
       ["-y", "-i", videoOnlyPath, "-c", "copy", "-movflags", "+faststart", masterPath],
-      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+      { workdir: opts.workdir, timeoutMs: remainingMs(), signal: opts.signal },
     );
   }
 

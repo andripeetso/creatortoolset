@@ -1076,7 +1076,7 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
       return;
     }
     if (hasPlanRegen) {
-      enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "plan", job.actor, true, "edit_jobs");
+      enqueueJob(libraryDb(), edit.workspaceId, edit.id, "script", job.actor, true, "edit_jobs");
       return;
     }
     if (hasClosedPipeline) {

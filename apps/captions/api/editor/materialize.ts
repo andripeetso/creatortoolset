@@ -27,7 +27,7 @@ import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { probe, type ProbeSummary } from "../library/media/probe";
 import { runMediaTool } from "../library/media/run";
-import { fileTimelineView } from "../review";
+import { fileTimelineView, sourcePath as reviewSourcePath } from "../review";
 import { renderAudioMixdown } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
 import { BED_BASE_DB, cutEnd, duckKeyframes, resolveDuckParams, speechSpansOf } from "./bed";
@@ -341,6 +341,36 @@ export function resolveManifestForDraft(
 }
 
 /**
+ * Resolves a closed manifest's master video file path on disk:
+ * 1. Exact path if it already exists (e.g. absolute path in unit tests),
+ * 2. Relative path confined to `editDir(editId)` (e.g. `previews/v1.mp4` before filing),
+ * 3. Filed Review version's source video (`review/<assetId>/v<n>/source`) after `fileInReview` moves `previews/v1.mp4`.
+ */
+export function resolveClosedMasterPath(
+  editId: string | undefined,
+  variant: string,
+  masterPath?: string,
+): string | undefined {
+  if (masterPath && existsSync(masterPath)) return masterPath;
+  if (editId && masterPath && !path.isAbsolute(masterPath)) {
+    try {
+      const abs = safeEditFile(editId, masterPath);
+      if (existsSync(abs)) return abs;
+    } catch {
+      /* ignore unsafe path */
+    }
+  }
+  if (editId) {
+    const rev = readStep(editId, "review")?.[variant];
+    if (rev) {
+      const revSrc = reviewSourcePath(rev.assetId, rev.n);
+      if (existsSync(revSrc)) return revSrc;
+    }
+  }
+  return masterPath;
+}
+
+/**
  * Pure/async core decomposer: turns a `ClosedManifest` into a full multi-track editable `Timeline`
  * with lossless baked-layer fallback for non-native symbols, `frameForMode` framing for native V1/B-roll,
  * dynamic `gain_db` ducking on `A2` under `A1` speech, and strict `A3..A9` SFX lane placement.
@@ -353,6 +383,7 @@ export async function decomposeManifestToTimeline(
   const width = manifest.width > 0 ? manifest.width : (opts?.existingTimeline?.width ?? 1080);
   const height = manifest.height > 0 ? manifest.height : (opts?.existingTimeline?.height ?? 1920);
   const variant = opts?.variant || "v1";
+  const resolvedMasterPath = resolveClosedMasterPath(opts?.editId, variant, manifest.masterPath);
   const framingMode: FramingMode = opts?.framingMode ?? "fill";
   const manifestRef = opts?.manifestRef ?? (opts?.variant ? `drafts/${opts.variant}.manifest.json` : manifest.recipeRef);
 
@@ -441,9 +472,9 @@ export async function decomposeManifestToTimeline(
       }
     }
 
-    if (!opts?.editId || !manifest.masterPath || !existsSync(manifest.masterPath)) {
+    if (!opts?.editId || !resolvedMasterPath || !existsSync(resolvedMasterPath)) {
       const err = new Error(
-        `Materialization failed: closed master file is missing (${manifest.masterPath ?? "none"}) — cannot bake symbol ${sym.id}`,
+        `Materialization failed: closed master file is missing (${resolvedMasterPath ?? "none"}) — cannot bake symbol ${sym.id}`,
       ) as Error & { terminal?: boolean };
       err.terminal = true;
       throw err;
@@ -456,7 +487,7 @@ export async function decomposeManifestToTimeline(
     let sliced = false;
     try {
       sliced = await runFfmpegSlice(
-        manifest.masterPath,
+        resolvedMasterPath,
         absOut,
         startFrame / fps,
         durationFrames / fps,
@@ -468,7 +499,7 @@ export async function decomposeManifestToTimeline(
     }
     if (!sliced || !existsSync(absOut) || statSync(absOut).size === 0) {
       const err = new Error(
-        `Materialization failed: could not slice ${sym.id} from master (${manifest.masterPath})`,
+        `Materialization failed: could not slice ${sym.id} from master (${resolvedMasterPath})`,
       ) as Error & { terminal?: boolean };
       err.terminal = true;
       throw err;
@@ -812,8 +843,8 @@ export async function decomposeManifestToTimeline(
   const hasAnyAudioItems = Object.entries(tracks).some(
     ([tid, tr]) => tid.startsWith("A") && (tr?.items.length ?? 0) > 0,
   );
-  if (!hasAnyAudioItems && manifest.masterPath && existsSync(manifest.masterPath) && opts?.editId && !opts?.signal?.aborted) {
-    const probed = await probe(manifest.masterPath).catch(() => null);
+  if (!hasAnyAudioItems && resolvedMasterPath && existsSync(resolvedMasterPath) && opts?.editId && !opts?.signal?.aborted) {
+    const probed = await probe(resolvedMasterPath).catch(() => null);
     if (probed?.acodec) {
       const masterAudioSym: ClosedSymbol = {
         id: "voice:master",
@@ -1295,7 +1326,7 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
     const parity = await verifyMaterializeParity({
       expectedFrames: manifest.durationFrames,
       actualFrames: result.durationFrames,
-      masterPath: manifest.masterPath,
+      masterPath: resolveClosedMasterPath(editId, variant, manifest.masterPath),
       timeline: result.timeline,
       editId,
       signal: ctx.signal,
