@@ -197,7 +197,7 @@ export function ObsidianSettings() {
     () => () => {
       const pending = cancelPending();
       if (pending) {
-        void markSave(saveObsidianFormat({ customFrontmatter: true, format: pending })).catch(() => {});
+        void saveObsidianFormat({ customFrontmatter: true, format: pending }).catch((e) => saveFailed(msg(e)));
       }
     },
     [],
@@ -228,7 +228,7 @@ export function ObsidianSettings() {
       (res) => {
         if (seqRef.current !== seq) return;
         setState(res);
-        if (!pending) setDraft(res.format);
+        setDraft(res.format);
         setError(null);
       },
       (e) => {

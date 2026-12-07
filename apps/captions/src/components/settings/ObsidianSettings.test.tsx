@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ObsidianFormatResponse, ObsidianFormatSettings } from "@/lib/workshop";
 import { ObsidianSettings } from "./ObsidianSettings";
@@ -62,6 +63,7 @@ afterEach(() => {
   host?.remove();
   host = undefined;
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -183,5 +185,102 @@ describe("ObsidianSettings", () => {
 
     expect(textarea.value).toBe("   ");
     expect(host!.textContent).toContain("Frontmatter is empty");
+  });
+
+  it("shows an error toast when an unmount flush fails instead of swallowing it", async () => {
+    vi.useFakeTimers();
+    const errSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    await mount((method) => {
+      if (method === "GET") return { json: INITIAL };
+      return { status: 400, json: { error: "Leave out the --- lines" } };
+    });
+
+    const textarea = host!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Frontmatter"]')!;
+    setTextarea(textarea, "---\nstatus: {{status}}");
+
+    act(() => root!.unmount());
+    root = undefined;
+    await flushMicrotasks();
+
+    expect(errSpy).toHaveBeenCalledWith("Leave out the --- lines");
+  });
+
+  it("folds a valid pending draft into a switch toggle and resets draft when an invalid pending draft is skipped", async () => {
+    vi.useFakeTimers();
+    let stored = BASE_FORMAT;
+    const calls = await mount((method, body) => {
+      if (method === "GET") return { json: INITIAL };
+      const b = body as { customFrontmatter?: boolean; format?: ObsidianFormatSettings };
+      if (b.format) stored = b.format;
+      return { json: { enabled: true, customFrontmatter: b.customFrontmatter ?? true, format: stored } };
+    });
+
+    const toggleSwitch = () => host!.querySelector<HTMLButtonElement>('[aria-label="Custom frontmatter"]')!;
+    const textarea = () => host!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Frontmatter"]')!;
+
+    // valid pending edit is folded into the switch-off request
+    const valid = "selector.Status: {{status}}";
+    setTextarea(textarea(), valid);
+    act(() => toggleSwitch().click());
+    await flushMicrotasks();
+
+    const putsAfterValid = calls.filter((c) => c.method === "PUT");
+    expect(putsAfterValid).toHaveLength(1);
+    expect(putsAfterValid[0]!.body).toEqual({ customFrontmatter: false, format: { ...BASE_FORMAT, template: valid } });
+
+    // turn back on, type an invalid draft, then toggle off before debounce fires
+    act(() => toggleSwitch().click());
+    await flushMicrotasks();
+    expect(textarea().value).toBe(valid);
+
+    setTextarea(textarea(), "---");
+    act(() => toggleSwitch().click());
+    await flushMicrotasks();
+
+    const putsAfterInvalid = calls.filter((c) => c.method === "PUT");
+    expect(putsAfterInvalid[2]!.body).toEqual({ customFrontmatter: false });
+
+    // turning back on shows the server's saved valid template, not the discarded invalid draft
+    act(() => toggleSwitch().click());
+    expect(textarea().value).toBe(valid);
+    await flushMicrotasks();
+    expect(textarea().value).toBe(valid);
+  });
+
+  it("ignores a slow older PUT error after a newer edit has already saved", async () => {
+    vi.useFakeTimers();
+    let resolveFirst!: (v: { status?: number; json: unknown }) => void;
+    let putCount = 0;
+    await mount((method, body) => {
+      if (method === "GET") return { json: INITIAL };
+      putCount += 1;
+      if (putCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      const b = body as { format: ObsidianFormatSettings };
+      return { json: { enabled: true, customFrontmatter: true, format: b.format } };
+    });
+
+    const textarea = host!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Frontmatter"]')!;
+    setTextarea(textarea, "---");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+    });
+    expect(putCount).toBe(1);
+
+    setTextarea(textarea, "selector.Status: {{status}}");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+    });
+    expect(putCount).toBe(2);
+
+    // first (stale) PUT now fails — must be dropped so it does not show an error
+    resolveFirst({ status: 400, json: { error: "Leave out the --- lines" } });
+    await flushMicrotasks();
+
+    expect(host!.textContent).not.toContain("Leave out the --- lines");
+    expect(textarea.value).toBe("selector.Status: {{status}}");
   });
 });
