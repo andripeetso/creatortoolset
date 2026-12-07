@@ -254,6 +254,11 @@ enum NativeEditorMedia {
     ) -> String? {
         let serverKey = MediaFiles.serverKey(server)
         guard MediaFiles.isPlain(path) else { return nil }
+        if let disk = Places.disk(of: path, in: places.diskList()), disk.network, places.isAway(mount: disk.path) {
+            guard places.answers(disk.path, fresh: true, deadline: places.firstReadDeadline, markAwayOnTimeout: false) else {
+                return nil
+            }
+        }
         let granted = MediaFiles.granted(server: serverKey, workspace: workspace) + extraGranted
         guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places, firstRead: true) else {
             return nil
@@ -278,7 +283,6 @@ enum NativeEditorMedia {
         source: [String: Any],
         site: Site,
         workspace: String? = nil,
-        libraryId: String? = nil,
         libraryIds: [String] = [],
         editId: String? = nil,
         hintedOriginalPath: String? = nil,
@@ -367,18 +371,18 @@ enum NativeEditorMedia {
         // 3. Check confirmed local original path or ProxyCache for this server/account
         var candidates: [String] = []
         if let hintedOriginalPath { candidates.append(hintedOriginalPath) }
-        var seenLibs = Set<String>()
-        for lib in (libraryId.map { [$0] } ?? []) + libraryIds where seenLibs.insert(lib).inserted {
+        for lib in libraryIds {
             if let confirmed = places.confirmed(server: site.base, library: lib, version: rawVersion),
                !candidates.contains(confirmed) {
                 candidates.append(confirmed)
             }
         }
         for candidate in candidates {
+            // Server-sourced /places paths already passed server ACLs; scope grants to this server (matching places:check).
             if let real = resolveLocalOriginal(
                 candidate,
                 server: site.base,
-                workspace: workspace,
+                workspace: nil,
                 extraGranted: extraGranted,
                 proxyCacheFolder: activeProxyFolder,
                 places: places
@@ -419,7 +423,6 @@ enum NativeEditorMedia {
         source: [String: Any],
         site: Site,
         workspace: String? = nil,
-        libraryId: String? = nil,
         libraryIds: [String] = [],
         editId: String? = nil,
         hintedOriginalPath: String? = nil,
@@ -434,7 +437,6 @@ enum NativeEditorMedia {
             source: source,
             site: site,
             workspace: workspace,
-            libraryId: libraryId,
             libraryIds: libraryIds,
             editId: editId,
             hintedOriginalPath: hintedOriginalPath,
@@ -472,7 +474,6 @@ enum NativeEditorMedia {
         _ sources: [String: [String: Any]],
         site: Site,
         workspace: String? = nil,
-        libraryId: String? = nil,
         libraryIds: [String] = [],
         editId: String? = nil,
         hintedPaths: [String: String] = [:],
@@ -517,7 +518,6 @@ enum NativeEditorMedia {
                         source: dict,
                         site: site,
                         workspace: workspace,
-                        libraryId: libraryId,
                         libraryIds: libraryIds,
                         editId: editId,
                         hintedOriginalPath: item.hint,
@@ -545,7 +545,6 @@ enum NativeEditorMedia {
         _ sources: [String: [String: Any]],
         site: Site,
         workspace: String? = nil,
-        libraryId: String? = nil,
         libraryIds: [String] = [],
         editId: String? = nil,
         hintedPaths: [String: String] = [:],
@@ -560,7 +559,6 @@ enum NativeEditorMedia {
             sources,
             site: site,
             workspace: workspace,
-            libraryId: libraryId,
             libraryIds: libraryIds,
             editId: editId,
             hintedPaths: hintedPaths,

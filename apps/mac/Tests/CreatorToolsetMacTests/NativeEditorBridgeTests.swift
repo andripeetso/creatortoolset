@@ -1675,6 +1675,130 @@ final class NativeEditorBridgeTests: XCTestCase {
 
         bridge.terminateSynchronously()
     }
+
+    @MainActor
+    func testProvidedBundleEnforcesWorkspaceIsolationAndLocalStagedWakesAwayShare() async throws {
+        let dir = testFolder("native-editor-ws-iso")
+        let wsADir = dir.appendingPathComponent("ws-a-share", isDirectory: true)
+        let wsBDir = dir.appendingPathComponent("ws-b-local", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsADir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wsBDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "native-editor-ws-iso-\(UUID().uuidString)"
+        let savedDefaults = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer {
+            MediaFiles.defaults = savedDefaults
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let wsAClip = wsADir.appendingPathComponent("staged.mp4")
+        let wsBClip = wsBDir.appendingPathComponent("secret.mp4")
+        try Data(repeating: 0x31, count: 256).write(to: wsAClip)
+        try Data(repeating: 0x32, count: 256).write(to: wsBClip)
+
+        let fake = FakeSite()
+        let serverKey = MediaFiles.serverKey(fake.url)
+        MediaFiles.setServerFolders([
+            .init(id: "f_a", path: wsADir.path, workspaces: ["ws_a"], use: "media"),
+            .init(id: "f_b", path: wsBDir.path, workspaces: ["ws_b"], use: "media"),
+        ], server: serverKey)
+        MediaFiles.allow(wsADir.path, server: serverKey)
+        MediaFiles.allow(wsBDir.path, server: serverKey)
+
+        fake.answer = { req in
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/places?") {
+                return (200, #"{"versions":{}}"#)
+            }
+            return (404, "{}")
+        }
+
+        var shareReachable = false
+        let realWsADir = try XCTUnwrap(MediaFiles.realPath(wsADir.path))
+        let places = Places(
+            diskList: { [PlaceDisk(path: "/", key: "system"), PlaceDisk(path: realWsADir, key: "smb://office-nas/ws-a", network: true, name: "ws-a", server: "office-nas")] },
+            lookup: { _ in shareReachable }
+        )
+        XCTAssertFalse(places.answers(realWsADir, fresh: true))
+        XCTAssertTrue(places.isAway(mount: realWsADir))
+        shareReachable = true
+
+        let token = try NativeEditorRPC.generateToken()
+        let control = MockControlServer(token: token) { _ in ["ok": true, "result": [:]] }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        bridge.places = places
+        bridge.deviceIdForServer = { _ in "dev_test_mac" }
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.getBaseURL = { fake.url }
+        bridge.getWorkspace = { "ws_a" }
+        bridge.attachForTesting(port: control.port, token: token)
+
+        let payload: [String: Any] = [
+            "editId": "ed_ws_iso",
+            "draftName": "v1",
+            "rect": ["visible": true, "x": 0, "y": 96, "width": 1200, "height": 700, "interactive": true, "holes": []],
+            "bundle": [
+                "editId": "ed_ws_iso",
+                "draftName": "v1",
+                "projectId": "ws_a",
+                "libraries": [["id": "lib_1", "name": "Main"]],
+                "places": ["ver_smuggled": wsBClip.path],
+                "draft": [
+                    "timeline": [
+                        "version": 1,
+                        "sources": [
+                            "local_ok": ["local": true, "localPath": wsAClip.path, "mediaKind": "video"],
+                            "local_other_ws": ["local": true, "localPath": wsBClip.path, "mediaKind": "video"],
+                            "card_other_ws": ["file": "card.mp4", "file_path": wsBClip.path, "mediaKind": "video"],
+                            "ver_smuggled": ["versionId": "ver_smuggled", "mediaKind": "video"],
+                        ],
+                        "tracks": [],
+                    ],
+                ],
+            ],
+        ]
+        let payloadData = try JSONSerialization.data(withJSONObject: payload)
+        let ask = "native-editor:open:" + String(decoding: payloadData, as: UTF8.self)
+
+        let openReply = await bridge.handleAsk(ask)
+        XCTAssertEqual(openReply["ok"] as? Bool, true)
+        bridge.stopPolling()
+
+        let openCall = try XCTUnwrap(control.calls.first { $0.method == "ct.session.open" })
+        let mediaMap = try XCTUnwrap(openCall.params["mediaMap"] as? [String: [String: Any]])
+        // Local-staged clip in ws_a wakes the away network share and resolves.
+        XCTAssertEqual(mediaMap["local_ok"]?["file_path"] as? String, wsAClip.resolvingSymlinksInPath().path)
+        XCTAssertFalse(places.isAway(mount: realWsADir))
+        // Page-supplied paths pointing into ws_b (localPath, file_path, bundle["places"]) are rejected.
+        XCTAssertNil(mediaMap["local_other_ws"])
+        XCTAssertNil(mediaMap["card_other_ws"])
+        XCTAssertNil(mediaMap["ver_smuggled"])
+
+        bridge.terminateSynchronously()
+    }
+
+    func testIsOwnFolderHostRestrictsThisComputerToLoopback() {
+        let local127 = URL(string: "http://127.0.0.1:4173")!
+        let localHost = URL(string: "http://localhost:4173")!
+        let remote = URL(string: "https://studio.example.com")!
+
+        // Exact device match is allowed on both local and remote servers
+        XCTAssertTrue(NativeEditorBridge.isOwnFolderHost("mac_1", device: "mac_1", siteBase: local127))
+        XCTAssertTrue(NativeEditorBridge.isOwnFolderHost("mac_1", device: "mac_1", siteBase: remote))
+
+        // "this-computer" only matches loopback servers, never a remote server
+        XCTAssertTrue(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: local127))
+        XCTAssertTrue(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: localHost))
+        XCTAssertFalse(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: remote))
+
+        // Other device ids are never matched
+        XCTAssertFalse(NativeEditorBridge.isOwnFolderHost("mac_other", device: "mac_1", siteBase: local127))
+        XCTAssertFalse(NativeEditorBridge.isOwnFolderHost("mac_other", device: "mac_1", siteBase: remote))
+    }
 }
 
 

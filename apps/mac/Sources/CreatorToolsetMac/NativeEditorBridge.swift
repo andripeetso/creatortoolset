@@ -630,7 +630,7 @@ final class NativeEditorBridge {
                 return ["ok": false, "error": "Editor session was superseded."]
             }
         }
-        let hintedPaths = (bundle["places"] as? [String: String]) ?? [:]
+        let hintedPaths = providedBundle == nil ? ((bundle["places"] as? [String: String]) ?? [:]) : [:]
 
         // 2. Resolve all timeline media sources via Places (local originals first) + NativeEditorMedia
         if let sources = (((bundle["draft"] as? [String: Any])?["timeline"] as? [String: Any])?["sources"] as? [String: [String: Any]]),
@@ -1565,7 +1565,7 @@ final class NativeEditorBridge {
         _ sources: [String: [String: Any]],
         existingHints: [String: String] = [:],
         site: Site,
-        workspace _: String?,
+        workspace: String?,
         libraryIds: [String],
         editId: String?,
         generation: UInt64
@@ -1583,7 +1583,7 @@ final class NativeEditorBridge {
         return await NativeEditorMedia.resolveSourcesMedia(
             sources,
             site: site,
-            workspace: nil,
+            workspace: workspace,
             libraryIds: libraryIds,
             editId: editId,
             hintedPaths: placesResult.hints,

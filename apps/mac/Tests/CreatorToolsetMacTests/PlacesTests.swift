@@ -493,4 +493,93 @@ final class PlacesTests: XCTestCase {
         XCTAssertEqual(entry["path"] as? String, orig.path)
         XCTAssertFalse(places.isAway(mount: root.path))
     }
+
+    func testFirstReadCheckDoesNotWaitPerClipWhenNetworkDiskStalls() throws {
+        var versions: [String: VersionPlaces] = [:]
+        for i in 1...4 {
+            let clip = root.appendingPathComponent("clip\(i).mp4")
+            try Data(repeating: 0x22, count: 64).write(to: clip)
+            versions["v\(i)"] = VersionPlaces(tries: [clip.path], bytes: 64)
+        }
+        let disk = PlaceDisk(path: root.path, key: share, network: true, name: "footage", server: "office-nas")
+        let places = Places(diskList: { [disk] }, lookup: { _ in true })
+        places.firstReadDeadline = 0.12
+
+        let lock = NSLock()
+        var sizeCalls = 0
+        let started = Date()
+        let checked = places.check(versions, granted: [root.path], roots: [], firstRead: true, size: { _ in
+            lock.withLock { sizeCalls += 1 }
+            Thread.sleep(forTimeInterval: 0.3)
+            return 64
+        })
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(sizeCalls, 1, "A stalling network share must short-circuit remaining clips in the batch")
+        XCTAssertLessThan(elapsed, 0.4, "Batch must not stall firstReadDeadline per clip")
+        for i in 1...4 {
+            let state = checked.answer["v\(i)"]?["state"] as? String
+            XCTAssertEqual(state, "away")
+        }
+    }
+
+    func testLocalOnlyClearedOnErrorsDropAnswersAndNonObjectProxy() async throws {
+        let site = FakeSite()
+        var mode = "ok"
+        site.answer = { req in
+            guard req.path.hasPrefix("/api/library/lib1/places?") else { return (200, "{}") }
+            if mode == "error" { return (500, #"{"error":"boom"}"#) }
+            return (200, #"{"versions":{"v_null":{"tries":[],"bytes":10,"proxy":null},"v_str":{"tries":[],"bytes":10,"proxy":"ready"}}}"#)
+        }
+        let mac = Site(base: site.url, cookies: [])
+        let places = Places(diskList: { [] }, lookup: { _ in true })
+
+        _ = await places.answerCheck(library: "lib1", versions: ["v_null", "v_str"], site: mac, device: "dev1", granted: [], roots: [], firstRead: true)
+        XCTAssertTrue(places.isLocalOnly(server: site.url, library: "lib1", version: "v_null"))
+        XCTAssertFalse(places.isLocalOnly(server: site.url, library: "lib1", version: "v_str"))
+
+        // HTTP error on a fresh check must clear stale localOnlyKnown.
+        mode = "error"
+        _ = await places.answerCheck(library: "lib1", versions: ["v_null"], site: mac, device: "dev1", granted: [], roots: [], firstRead: true)
+        XCTAssertFalse(places.isLocalOnly(server: site.url, library: "lib1", version: "v_null"))
+
+        // Re-populate, then verify dropAnswers clears localOnlyKnown.
+        mode = "ok"
+        _ = await places.answerCheck(library: "lib1", versions: ["v_null"], site: mac, device: "dev1", granted: [], roots: [], firstRead: true)
+        XCTAssertTrue(places.isLocalOnly(server: site.url, library: "lib1", version: "v_null"))
+        places.dropAnswers()
+        XCTAssertFalse(places.isLocalOnly(server: site.url, library: "lib1", version: "v_null"))
+
+        // One-shot loopback server: serves one proxy: null response, then closes so the next check hits URLError.
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, len) } }
+        _ = withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+        let port = UInt16(bigEndian: addr.sin_port)
+        listen(fd, 4)
+        let serverDone = Task.detached {
+            let c = accept(fd, nil, nil)
+            if c >= 0 {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                _ = recv(c, &buf, buf.count, 0)
+                let body = #"{"versions":{"v_net":{"tries":[],"bytes":10,"proxy":null}}}"#
+                let resp = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
+                resp.withUnsafeBytes { _ = send(c, $0.baseAddress, resp.count, 0) }
+                close(c)
+            }
+            close(fd)
+        }
+
+        let oneShotURL = URL(string: "http://127.0.0.1:\(port)")!
+        let oneShotSite = Site(base: oneShotURL, cookies: [])
+        _ = await places.answerCheck(library: "lib1", versions: ["v_net"], site: oneShotSite, device: "dev1", granted: [], roots: [], firstRead: true)
+        XCTAssertTrue(places.isLocalOnly(server: oneShotURL, library: "lib1", version: "v_net"))
+        await serverDone.value
+        _ = await places.answerCheck(library: "lib1", versions: ["v_net"], site: oneShotSite, device: "dev1", granted: [], roots: [], firstRead: true)
+        XCTAssertFalse(places.isLocalOnly(server: oneShotURL, library: "lib1", version: "v_net"))
+    }
 }

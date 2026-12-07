@@ -182,7 +182,6 @@ struct VersionPlaces: Decodable {
         var label: [String: Any] { server.map { ["key": key, "name": name, "server": $0] } ?? ["key": key, "name": name] }
     }
 
-    private struct Proxy: Decodable { let bytes: Int64? }
     private enum CodingKeys: String, CodingKey { case tries, bytes, quick, root, cached, proxy }
 
     init(from decoder: Decoder) throws {
@@ -192,11 +191,7 @@ struct VersionPlaces: Decodable {
         quick = try c.decodeIfPresent(String.self, forKey: .quick)
         root = try c.decodeIfPresent(Root.self, forKey: .root)
         cached = try c.decodeIfPresent(Bool.self, forKey: .cached)
-        if c.contains(.proxy) {
-            hasServerPlay = (try? c.decodeIfPresent(Proxy.self, forKey: .proxy)) != nil
-        } else {
-            hasServerPlay = nil
-        }
+        hasServerPlay = c.contains(.proxy) ? !(try c.decodeNil(forKey: .proxy)) : nil
     }
 
     init(tries: [String], bytes: Int64, quick: String? = nil, root: Root? = nil, cached: Bool? = nil, hasServerPlay: Bool? = nil) {
@@ -464,15 +459,22 @@ final class Places: @unchecked Sendable {
                     if !ok { sawAway = true; continue }
                 }
                 let place = disk ?? PlaceDisk(path: "/", key: nil, name: "System disk")
+                func markStalled(_ stalledPath: String) {
+                    sawAway = true
+                    if let disk, disk.network { checkedDisks[disk.path] = false }
+                    if stalledPath != path, let target = Self.disk(of: stalledPath, in: disks), target.network {
+                        checkedDisks[target.path] = false
+                    }
+                }
                 switch MediaFiles.gate(path, granted: granted, roots: roots, places: self, firstRead: firstRead) {
                 case .file(let real, _):
-                    guard let bytes = guarded(real, firstRead: firstRead, { size(real) }) else { sawAway = true; continue }
+                    guard let bytes = guarded(real, firstRead: firstRead, { size(real) }) else { markStalled(real); continue }
                     if bytes == v.bytes { found = (path, place, true) }
-                case .status(503), .diskAway: sawAway = true
+                case .status(503), .diskAway: markStalled(path)
                 case .status(404): break   // inside the granted folders, not there
                 case .status(403):
                     allGranted = false
-                    guard let bytes = guarded(path, firstRead: firstRead, { size(path) }) else { sawAway = true; continue }
+                    guard let bytes = guarded(path, firstRead: firstRead, { size(path) }) else { markStalled(path); continue }
                     if bytes == v.bytes { found = (path, place, false) }
                 case .status: break   // 415: a media name for another kind of file
                 }
@@ -578,7 +580,13 @@ final class Places: @unchecked Sendable {
         let list: PlacesList?
         do {
             list = try await site.get("/api/library/\(library)/places?device=\(encoded)&versions=\(ask.joined(separator: ","))", timeout: firstRead ? 10 : 4)
-        } catch is URLError {
+        } catch let err as URLError {
+            if firstRead {
+                AppLog.write("[places] GET /api/library/\(library)/places failed: \(err.localizedDescription)")
+            }
+            lock.withLock {
+                for v in ask { localOnlyKnown.removeValue(forKey: "\(site.base.absoluteString)|\(library)|\(v)") }
+            }
             return alone(versions)
         } catch {
             AppLog.write("[places] GET /api/library/\(library)/places failed: \(error.localizedDescription)")
@@ -589,6 +597,9 @@ final class Places: @unchecked Sendable {
             calls.async { c.resume(returning: self.check(tries, granted: granted, roots: roots, firstRead: firstRead, cached: cached)) }
         }
         lock.withLock {
+            for v in ask {
+                localOnlyKnown.removeValue(forKey: "\(site.base.absoluteString)|\(library)|\(v)")
+            }
             for (v, vp) in tries {
                 localOnlyKnown["\(site.base.absoluteString)|\(library)|\(v)"] = (vp.hasServerPlay == false)
             }
@@ -856,6 +867,7 @@ final class Places: @unchecked Sendable {
     func dropAnswers() {
         lock.lock()
         kept = [:]
+        localOnlyKnown = [:]
         lock.unlock()
     }
 
