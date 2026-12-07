@@ -670,14 +670,19 @@ describe.skipIf(rootReplaced)("Editor V2 + Agent Core E2E Suite", () => {
     await saveDraft(id, "v1", { timeline: tl, notes: ["Filed cut"] });
     const { assetId } = await fileInReviewFixture(id, "v1", tl, 1);
 
-    // Generate a tiny real 2-second non-black MP4 at the filed Review video path (no preview file exists -> exercises C3 fallback)
+    // Generate a tiny real 2-second non-black MP4 with clean -14 LUFS audio at the filed Review video path
     const videoFile = sourcePath(assetId, 1);
     execFileSync(ffmpegCommand(), [
       "-v", "error",
       "-f", "lavfi",
       "-i", "color=c=0x2266cc:s=320x180:d=2:r=30",
+      "-f", "lavfi",
+      "-i", "sine=frequency=440:duration=2",
       "-c:v", "libx264",
       "-pix_fmt", "yuv420p",
+      "-af", "volume=+6dB",
+      "-c:a", "aac",
+      "-shortest",
       "-y",
       "-f", "mp4",
       videoFile,

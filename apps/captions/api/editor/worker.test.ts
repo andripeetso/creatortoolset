@@ -62,7 +62,8 @@ async function waitUntil(pred: () => boolean, timeoutMs = 4000): Promise<void> {
 const origSteps = { ...STEPS };
 const origWorkersEnv = process.env.CT_EDITOR_WORKERS;
 
-afterEach(() => {
+afterEach(async () => {
+  await waitUntil(() => editorStepsAtRisk() === 0, 5000);
   Object.assign(STEPS, origSteps);
   if (origWorkersEnv === undefined) delete process.env.CT_EDITOR_WORKERS;
   else process.env.CT_EDITOR_WORKERS = origWorkersEnv;
