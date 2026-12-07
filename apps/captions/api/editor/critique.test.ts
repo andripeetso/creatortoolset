@@ -29,7 +29,7 @@ const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { NeedsKey } = await import("../library/transcribe");
 const { readMeta } = await import("../review");
-const { critiquePrompt, critiqueStep, described, parseCritique, shotFrames, withFlaws } = await import("./critique");
+const { critiquePrompt, critiqueStep, described, parseCritique, pictureShots, sampleShotFrames, shotFrames, talkLines, withFlaws } = await import("./critique");
 const { nextFor, placeOf } = await import("./engine");
 const { keepBeats, shotLog } = await import("./index");
 const { fixPlannedCut } = await import("./plan-fix");
@@ -416,6 +416,71 @@ describe("the look's parts", () => {
     expect(f).toEqual([8, 21, 32, 33, 36, 67, 306]);
     // a 1-frame shot at the end of a cut stays within its single frame instead of pushing past the end
     expect(shotFrames({ fps: 30, shots: [{ at: 0, dur: 1 / 30 }] as EditPlan["shots"] })).toEqual([0]);
+  });
+
+  it("densely samples long animated cards inside the Vision tile budget while preserving 2-frame short shots", () => {
+    // Short shots (<= 4.5s) keep exact classic 2-frame behavior
+    const shortShots = [{ at: 0, dur: 1 }, { at: 1, dur: 3 }, { at: 4, dur: 4.5 }];
+    const shortSample = sampleShotFrames({ fps: 30, shots: shortShots });
+    expect(shortSample.counts).toEqual([2, 2, 2]);
+    expect(shortSample.frames).toEqual(shotFrames({ fps: 30, shots: shortShots }));
+
+    // 4 long animated cards (15s, 12s, 9s, 14s = 50s): samples interior beats (~every 2s) within 64-tile cap
+    const cards = [{ at: 0, dur: 15 }, { at: 15, dur: 12 }, { at: 27, dur: 9 }, { at: 36, dur: 14 }];
+    const sampled = sampleShotFrames({ fps: 30, shots: cards }, 64);
+    expect(sampled.counts.every((c) => c >= 5)).toBe(true);
+    expect(sampled.frames.length).toBe(sampled.counts.reduce((a, b) => a + b, 0));
+    expect(sampled.frames.length).toBeLessThanOrEqual(64);
+    // Strictly increasing and catches both opening (~0.25s) and middle beats (e.g. ~31s inside 27..36s Card 3)
+    for (let i = 1; i < sampled.frames.length; i++) expect(sampled.frames[i]!).toBeGreaterThan(sampled.frames[i - 1]!);
+    const timesS = sampled.frames.map((f) => f / 30);
+    expect(timesS[0]!).toBeLessThan(0.5);
+    expect(timesS.some((t) => t >= 30 && t <= 32.5)).toBe(true);
+
+    // Dense critiquePrompt emits exact per-sheet tile maps with shot numbers and timestamps
+    const { user, system } = critiquePrompt({
+      brief: "Papercraft video",
+      notes: [],
+      style: "",
+      shots: cards.map((c, i) => `${i + 1}. ${c.at.toFixed(2)}–${(c.at + c.dur).toFixed(2)} s · animated card · "Card ${i + 1}"`),
+      sheets: Math.ceil(sampled.frames.length / 16),
+      seconds: 50,
+      song: false,
+      tileCounts: sampled.counts,
+      tileTimes: timesS,
+    });
+    expect(user).toContain("picture 1 holds shot 1 (tiles 1–");
+    expect(user).toContain("shot 3 (tiles");
+    expect(user).toContain("Longer shots and animated cards have multiple evenly-spaced tiles");
+    expect(system).toContain("do NOT call a card frozen if its frames clearly progress");
+  });
+
+  it("tags non-frozen edit-owned card clips as animated card in pictureShots and talkLines", () => {
+    const tl = {
+      name: "Cards",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: {
+        spk: { versionId: "spk", name: "Speaker", fps: 30, tc: 0, dur: 600, w: 1080, h: 1920 },
+        c1: { versionId: "c1", name: "Card 1", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920, file: "cards/v1/c1.webm" },
+        b1: { versionId: "b1", name: "B-roll", fps: 30, tc: 0, dur: 150, w: 1080, h: 1920 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "V1", items: [{ src: "spk", in: 0, len: 600, rec: 0 }] },
+        V2: { name: "V2", items: [{ src: "c1", in: 0, len: 300, rec: 0 }, { src: "b1", in: 0, len: 150, rec: 300 }] },
+      },
+      markers: [],
+    };
+    const shots = pictureShots(tl);
+    expect(shots[0]?.animated).toBe(true);
+    expect(shots[1]?.animated).toBeUndefined();
+    expect(shots[2]?.animated).toBeUndefined();
+    const lines = talkLines(shots, { spk: "Speaker", c1: "Card 1", b1: "B-roll" }, () => "");
+    expect(lines[0]).toContain("· animated card ·");
+    expect(lines[1]).toContain("· cutaway ·");
+    expect(lines[2]).toContain("· speaker ·");
   });
 
   it("reads only shots of the cut, each once with a reason, and passes when none is named", () => {
@@ -861,6 +926,48 @@ describe("the look's parts", () => {
       .get(`${e.id}:v1`) as { kind: string } | undefined;
     expect(queued?.kind).toBe("preview");
   }, 60_000);
+
+  it("densely samples an 8s animated card end-to-end in critiqueStep without flagging a false static stretch", async () => {
+    const e = (await createEdit("mem-a", { name: "Animated Card Critique", sources: ["ver_a"] }))!;
+    const tl: Timeline = {
+      name: "Animated Card Cut",
+      fps: 30,
+      width: 160,
+      height: 90,
+      sources: {
+        vo: { versionId: "vo", name: "Voiceover", fps: 30, tc: 0, dur: 240, w: 0, h: 0, mediaKind: "audio" },
+        card1: { versionId: "card1", name: "Card 1", fps: 30, tc: 0, dur: 240, w: 160, h: 90, file: "cards/v1/card1.webm" },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V2: { name: "V2", items: [{ src: "card1", in: 0, len: 240, rec: 0 }] },
+        A1: { name: "A1", items: [{ src: "vo", in: 0, len: 240, rec: 0 }] },
+      },
+      markers: [],
+    };
+    await saveDraft(e.id, "v1", { timeline: tl, notes: [], due: 1 });
+    const prev = previewFile(e.id, "v1");
+    mkdirSync(path.dirname(prev), { recursive: true });
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=s=160x90:r=30:d=8",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*440*t)|sin(2*PI*440*t):s=48000:d=8",
+      "-filter_complex", "[1:a]volume=-15.5dB[a]",
+      "-map", "0:v", "-map", "[a]",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest",
+      prev,
+    ]);
+
+    answers = [{ ok: true, fails: [] }];
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
+
+    expect(looks).toHaveLength(1);
+    expect(looks[0]!.images).toHaveLength(1);
+    expect(looks[0]!.user).toContain("· animated card ·");
+    expect(looks[0]!.user).toMatch(/picture 1 holds shot 1 \(tiles 1–([3-9]|1[0-2])\b/);
+    expect(looks[0]!.user).not.toContain("long static stretch");
+  }, 60_000);
 });
+
 
 

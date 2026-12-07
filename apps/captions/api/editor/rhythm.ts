@@ -1,7 +1,13 @@
-import { trackIdsOf, type Item, type Timeline } from "../../contracts/editor";
+import { isStillSource, trackIdsOf, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { EditPolicy } from "../../contracts/editor-policy";
 import type { TimedWord } from "../library/transcribe";
 import { clock } from "../library/look";
+
+/** True when a clip is an edit-owned animated card/visualizer video (not a still, freeze, or flattened baked plate). */
+export function isAnimatedGraphicSource(src: Pick<TimelineSource, "file" | "dur" | "mediaKind"> | undefined, item?: Pick<Item, "freeze">): boolean {
+  if (item?.freeze || !src?.file || isStillSource(src)) return false;
+  return !src.file.startsWith("baked/");
+}
 
 /**
  * Speech-synced editing rhythm: word/pause beat extraction, varied-tempo cover windowing (replacing robotic
@@ -445,29 +451,52 @@ export function rhythmReport(
 
   // 3) Static stretches (>= 5 s with no visual cut, overlay start/end, or SFX on short-form cuts <= 180 s)
   // Skipped when policy.qaRules.allowLongHolds is true (e.g. vlogs, YouTube, documentaries, podcasts, screen demos)
+  // and on spans covered by a visible animated card/visualizer (internal animation is checked directly by dense Vision critique).
   const staticStretches: StaticStretch[] = [];
   if (!policy?.qaRules.allowLongHolds && durationS > 0 && durationS <= 180) {
+    const vTracks = trackIdsOf(tl.tracks, "V");
+    const trackRank = (t: string) => vTracks.indexOf(t as (typeof vTracks)[number]);
     const events = new Set<number>([0, durationS]);
+    const animatedSpans: { rank: number; fromS: number; toS: number }[] = [];
     for (const s of shots) {
       events.add(round2(s.from));
       events.add(round2(s.to));
     }
-    for (const t of trackIdsOf(tl.tracks, "V", true)) {
+    for (const t of vTracks) {
+      const rank = trackRank(t);
       for (const item of tl.tracks[t]?.items ?? []) {
         if (isHiddenOrOff(tl, t, item)) continue;
-        events.add(round2(item.rec / fps));
-        events.add(round2((item.rec + item.len) / fps));
+        const fromS = round2(item.rec / fps);
+        const toS = round2((item.rec + item.len) / fps);
+        if (t !== "V1") {
+          events.add(fromS);
+          events.add(toS);
+        }
+        if (isAnimatedGraphicSource(tl.sources[item.src], item)) {
+          animatedSpans.push({ rank, fromS, toS });
+        }
       }
     }
-    for (const sfx of tl.tracks.A3?.items ?? []) {
-      if (isHiddenOrOff(tl, "A3", sfx)) continue;
-      events.add(round2(sfx.rec / fps));
+    for (const t of trackIdsOf(tl.tracks, "A")) {
+      if (t === "A1" || t === "A2") continue;
+      for (const sfx of tl.tracks[t]?.items ?? []) {
+        if (isHiddenOrOff(tl, t, sfx)) continue;
+        events.add(round2(sfx.rec / fps));
+      }
     }
+    const coveredByAnimation = (a: number, b: number) => {
+      const mid = (a + b) / 2;
+      const top = shots.find((s) => s.from <= mid + 0.05 && s.to >= mid - 0.05);
+      const topRank = top ? trackRank(top.track) : -1;
+      return animatedSpans.some((sp) => sp.rank >= topRank && sp.fromS <= a + 0.05 && sp.toS >= b - 0.05);
+    };
     const pts = [...events].sort((a, b) => a - b);
     for (let k = 0; k < pts.length - 1; k++) {
       const a = pts[k]!;
       const b = pts[k + 1]!;
-      if (b - a >= STATIC_MAX_S) staticStretches.push({ from: a, to: b, durS: round2(b - a) });
+      if (b - a >= STATIC_MAX_S && !coveredByAnimation(a, b)) {
+        staticStretches.push({ from: a, to: b, durS: round2(b - a) });
+      }
     }
   }
 

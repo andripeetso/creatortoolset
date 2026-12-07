@@ -30,7 +30,7 @@ import { saidUnder } from "./broll";
 import { macAway } from "./script";
 import { editDir, markDraft, plainWhy, readDraft, readStep, saveDraft, saveStep, type DraftFile, type EditMeta } from "./store";
 import { styleBlock } from "./styles";
-import { rhythmReport } from "./rhythm";
+import { isAnimatedGraphicSource, rhythmReport } from "./rhythm";
 
 /**
  * The look at a planned cut before the person sees it (tasks/flywheel/PLAN.md stage 4). Two frames of every shot, from
@@ -133,16 +133,105 @@ export function selectCritiqueShots(
 }
 
 /** Two frames of each shot of the cut (frame numbers): a little after it starts and a little before it ends, always increasing. */
-export function shotFrames(plan: { fps: number; shots: { at: number; dur: number }[] }): number[] {
-  const out: number[] = [];
-  for (const s of plan.shots) {
-    const a = Math.round(s.at * plan.fps);
-    const len = Math.max(1, Math.round((s.at + s.dur) * plan.fps) - a);
-    const inset = Math.min(Math.round(len / 4), Math.round(plan.fps), Math.floor((len - 1) / 2));
-    const picks = len === 1 ? [a] : [a + inset, a + len - 1 - inset];
-    for (const f of picks) out.push(Math.max(f, (out.at(-1) ?? -1) + 1));
+export const shotFrames = (plan: { fps: number; shots: { at: number; dur: number }[] }): number[] => sampleShotFrames(plan, 0).frames;
+
+/** Minimum shot duration (seconds) that receives extra interior frames beyond the default start/end pair. */
+const DENSE_SHOT_MIN_S = 4.5;
+/** Target spacing (seconds) between sampled frames inside a long shot or multi-beat animated card. */
+const DENSE_SHOT_STEP_S = 2.0;
+/** Per-shot cap when sampling densely so one long clip cannot crowd out sibling shots. */
+const DENSE_SHOT_MAX_TILES = 12;
+
+export interface ShotFrameSample {
+  /** Strictly increasing 0-based video frame indices across all shots. */
+  frames: number[];
+  /** Number of extracted frames per shot (aligned with `plan.shots`). */
+  counts: number[];
+}
+
+/**
+ * Dense multi-frame sampling inside `maxTiles` total tiles:
+ * - Short shots (<= 4.5 s) keep the classic 2 frames (start + end, or 1 for a 1-frame shot).
+ * - Long shots (> 4.5 s, e.g. 9–15 s multi-beat animated cards) receive evenly-spaced interior frames (~every 2 s,
+ *   starting ~0.25 s after onset so blank intros are caught) using spare tile budget inside `maxTiles`.
+ */
+export function sampleShotFrames(
+  plan: { fps: number; shots: { at: number; dur: number }[] },
+  maxTiles = MAX_VISION_SHEETS * COLS * ROWS,
+): ShotFrameSample {
+  const { fps, shots } = plan;
+  if (!shots.length) return { frames: [], counts: [] };
+
+  const baseCounts = shots.map((s) => {
+    const a = Math.round(s.at * fps);
+    const len = Math.max(1, Math.round((s.at + s.dur) * fps) - a);
+    return len === 1 ? 1 : 2;
+  });
+  const baseTotal = baseCounts.reduce((acc, c) => acc + c, 0);
+  const finiteBudget = Number.isFinite(maxTiles) ? Math.max(baseTotal, Math.floor(maxTiles)) : Infinity;
+  const spare = Number.isFinite(finiteBudget) ? Math.max(0, finiteBudget - baseTotal) : Infinity;
+
+  const wantedExtra = shots.map((s, i) => {
+    if (baseCounts[i]! < 2 || s.dur <= DENSE_SHOT_MIN_S) return 0;
+    const totalWanted = Math.min(DENSE_SHOT_MAX_TILES, Math.max(3, Math.ceil(s.dur / DENSE_SHOT_STEP_S) + 1));
+    return totalWanted - 2;
+  });
+  const totalWantedExtra = wantedExtra.reduce((acc, e) => acc + e, 0);
+
+  const counts = baseCounts.map((base, i) => {
+    const want = wantedExtra[i]!;
+    if (!want || spare <= 0) return base;
+    if (!Number.isFinite(spare) || totalWantedExtra <= spare) return base + want;
+    const share = Math.max(1, Math.floor((want * spare) / totalWantedExtra));
+    return base + Math.min(want, share);
+  });
+
+  if (Number.isFinite(finiteBudget)) {
+    let over = counts.reduce((acc, c) => acc + c, 0) - finiteBudget;
+    for (let i = counts.length - 1; over > 0 && i >= 0; i--) {
+      const canDrop = counts[i]! - baseCounts[i]!;
+      if (canDrop > 0) {
+        const drop = Math.min(canDrop, over);
+        counts[i] = counts[i]! - drop;
+        over -= drop;
+      }
+    }
   }
-  return out;
+
+  const frames: number[] = [];
+  const actualCounts: number[] = [];
+  for (let idx = 0; idx < shots.length; idx++) {
+    const s = shots[idx]!;
+    const a = Math.round(s.at * fps);
+    const len = Math.max(1, Math.round((s.at + s.dur) * fps) - a);
+    const k = Math.min(len, counts[idx]!);
+    let picks: number[];
+    if (k === 1) {
+      picks = [a];
+    } else if (k === 2) {
+      const inset = Math.min(Math.round(len / 4), Math.round(fps), Math.floor((len - 1) / 2));
+      picks = [a + inset, a + len - 1 - inset];
+    } else {
+      const edgeInset = Math.min(Math.round(fps * 0.25), Math.floor((len - 1) / 2));
+      const startF = a + edgeInset;
+      const endF = Math.max(startF + 1, a + len - 1 - edgeInset);
+      picks = [];
+      for (let j = 0; j < k; j++) {
+        picks.push(Math.round(startF + (j * (endF - startF)) / (k - 1)));
+      }
+    }
+    let added = 0;
+    for (const f of picks) {
+      const prev = frames.at(-1) ?? -1;
+      const clamped = Math.min(a + len - 1, Math.max(f, prev + 1));
+      if (clamped > prev) {
+        frames.push(clamped);
+        added++;
+      }
+    }
+    actualCounts.push(added);
+  }
+  return { frames, counts: actualCounts };
 }
 
 /**
@@ -534,13 +623,14 @@ export async function renderChecks(
   return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black, ...audioFound].sort((a, b) => a.rec - b.rec);
 }
 
-/** One shot of a cut as the picture shows it: when it plays (seconds), which footage and where in it, and whether it is a cutaway. */
+/** One shot of a cut as the picture shows it: when it plays (seconds), which footage and where in it, and whether it is a cutaway or animated card. */
 export interface PictureShot {
   at: number;
   dur: number;
   src: string;
   inS: number;
   cutaway: boolean;
+  animated?: boolean;
 }
 
 /** The shots a cut's picture shows, in order: highest V2..V9 cutaway over the speaker (V1) is what plays where it lies. */
@@ -582,7 +672,8 @@ export function pictureShots(tl: Timeline): PictureShot[] {
         inS = Math.min(inS, Math.max(0, (src.dur - 1) / sfps));
       }
     }
-    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS, cutaway: overlaySet.has(item) });
+    const animated = isAnimatedGraphicSource(src, item);
+    out.push({ item, at: a / tl.fps, dur: (b - a) / tl.fps, src: item.src, inS, cutaway: overlaySet.has(item), ...(animated ? { animated: true } : {}) });
   }
   return out.map(({ item: _, ...s }) => s);
 }
@@ -591,7 +682,8 @@ export function pictureShots(tl: Timeline): PictureShot[] {
 export function talkLines(shots: PictureShot[], titles: Record<string, string>, said: (at: number, dur: number) => string): string[] {
   return shots.map((s, k) => {
     const words = said(s.at, s.dur).trim().slice(0, LINE_TEXT * 2);
-    return `${k + 1}. ${s.at.toFixed(2)}–${(s.at + s.dur).toFixed(2)} s · ${s.cutaway ? "cutaway" : "speaker"} · ${JSON.stringify(titles[s.src] ?? s.src)} at ${clock(s.inS)}${words ? ` · says: ${JSON.stringify(words)}` : ""}`;
+    const kind = s.animated ? "animated card" : s.cutaway ? "cutaway" : "speaker";
+    return `${k + 1}. ${s.at.toFixed(2)}–${(s.at + s.dur).toFixed(2)} s · ${kind} · ${JSON.stringify(titles[s.src] ?? s.src)} at ${clock(s.inS)}${words ? ` · says: ${JSON.stringify(words)}` : ""}`;
   });
 }
 
@@ -601,7 +693,7 @@ const spokenOf = async (tl: Timeline): Promise<Record<string, { w: string; s: nu
     ? ask("editorWords")
     : Object.fromEntries([...new Set([...tl.tracks.A1.items, ...tl.tracks.V1.items].map((i) => i.src))].filter((id) => !tl.sources[id]?.file).map((id) => [id, wordsOf(libraryDb(), id) ?? []]));
 
-export const CRITIQUE_SYSTEM = `You watch a cut of a video before the person who asked for it does. You get what they asked for (the brief), their own words on earlier versions when there are any, the editing style, a line for each shot (when it plays, which footage it is and where in it, what that stretch of footage is described as, and why it was picked), and pictures of the cut: two frames of every shot, one just after it starts and one just before it ends.
+export const CRITIQUE_SYSTEM = `You watch a cut of a video before the person who asked for it does. You get what they asked for (the brief), their own words on earlier versions when there are any, the editing style, a line for each shot (when it plays, which footage it is and where in it, what that stretch of footage is described as, and why it was picked), and pictures of the cut: two frames of each short shot, and multiple evenly-spaced frames across longer shots and animated cards.
 
 Evaluate BOTH individual shot quality AND narrative flow as a viewer watches from start to finish:
 - Opening hook & establishing context: does the cut open cleanly and pull the viewer in?
@@ -609,7 +701,7 @@ Evaluate BOTH individual shot quality AND narrative flow as a viewer watches fro
 - Visual variety: flag adjacent jump cuts, duplicate framings of the same beat or action, or jarring camera-movement clashes across cuts (e.g. a dolly-out cutting into a closer dolly-out).
 - Clean footage: flag shaky/camera-drop tails, obstructed/blurry/dark frames, menus/junk, or stretches of dead air where nothing happens.
 - B-roll fit & framing (when cutaways play over speech): flag cutaways that contradict or fail to match what is being said (including showing an activity the speaker says does not happen, or wrong subject/age), black letterbox/pillarbox bars from uncropped landscape footage in a vertical frame, or jarring sub-second flashes. Use "fix": "drop" when returning to the speaker is better than forcing bad B-roll, or "fix": "replace" with a specific "want" when a different clip is needed.
-- Editing rhythm & pacing: flag flat metronomic runs where consecutive shots all have nearly identical duration, jarring mid-word visual cuts, or stretches where visuals stall while the voice moves through multiple beats.
+- Editing rhythm & pacing: flag flat metronomic runs where consecutive shots all have nearly identical duration, jarring mid-word visual cuts, or stretches where visuals stall while the voice moves through multiple beats. For animated cards with multiple sampled frames, judge actual visual progression across their frames: flag genuinely blank/empty openings, tiny/unreadable text, or key visual beats that vanish too briefly, and do NOT call a card frozen if its frames clearly progress across beats.
 - Clean ending / payoff: does the cut land on a satisfying beat rather than cutting off abruptly mid-action or ending on a camera drop?
 
 Name only the shots that fail, by number, each with:
@@ -681,6 +773,10 @@ export interface CritiqueInput {
   shotNumbers?: number[];
   /** total shot count in the full cut when stratified */
   totalShots?: number;
+  /** when long shots/cards were densely sampled (> 2 frames): number of tiles extracted per shot, aligned with `shots` */
+  tileCounts?: number[];
+  /** optional timestamp (seconds) for each extracted tile, aligned with the flattened `tileCounts` */
+  tileTimes?: number[];
 }
 
 export function critiquePrompt(i: CritiqueInput): { system: string; user: string } {
@@ -694,15 +790,55 @@ export function critiquePrompt(i: CritiqueInput): { system: string; user: string
     ? `${i.totalShots} shots (showing ${i.shotNumbers!.length} stratified shots: opening, closing, anomalies, and evenly spaced checkpoints)`
     : `${i.shots.length} shots`;
   parts.push(`The cut: ${i.seconds.toFixed(1)} s, ${countLabel}, ${i.song ? "cut to a song" : "with the footage's own sound"}. Its shots, by number:\n${i.shots.join("\n")}`);
-  const sheets = Array.from({ length: i.sheets }, (_, k) => {
-    if (stratified) {
-      const slice = i.shotNumbers!.slice(k * PER_SHEET, (k + 1) * PER_SHEET);
-      return `picture ${k + 1} holds ${slice.length === 1 ? `shot ${slice[0]}` : `shots ${slice.join(", ")}`}`;
+  const dense = Boolean(i.tileCounts?.length === i.shots.length && i.tileCounts.some((c) => c > 2));
+  if (dense) {
+    const tilesPerSheet = COLS * ROWS;
+    const flat: { shotNum: number; timeS?: number }[] = [];
+    let tIdx = 0;
+    for (let s = 0; s < i.shots.length; s++) {
+      const shotNum = stratified ? i.shotNumbers![s]! : s + 1;
+      const count = i.tileCounts![s]!;
+      for (let j = 0; j < count; j++) {
+        flat.push({ shotNum, timeS: i.tileTimes?.[tIdx] });
+        tIdx++;
+      }
     }
-    const [a, b] = [k * PER_SHEET + 1, Math.min(i.shots.length, (k + 1) * PER_SHEET)];
-    return `picture ${k + 1} holds ${a === b ? `shot ${a}` : `shots ${a}–${b}`}`;
-  });
-  parts.push(`The pictures, in order: ${sheets.join(", ")}. Each row is two shots, each shot two tiles side by side: just after it starts, then just before it ends.`);
+    const sheetDesc = Array.from({ length: i.sheets }, (_, k) => {
+      const slice = flat.slice(k * tilesPerSheet, (k + 1) * tilesPerSheet);
+      const runs: { shotNum: number; start: number; end: number; times: string[] }[] = [];
+      for (let idx = 0; idx < slice.length; idx++) {
+        const entry = slice[idx]!;
+        const last = runs.at(-1);
+        const timeStr = entry.timeS !== undefined ? `${entry.timeS.toFixed(1)}s` : "";
+        if (last && last.shotNum === entry.shotNum) {
+          last.end = idx + 1;
+          if (timeStr) last.times.push(timeStr);
+        } else {
+          runs.push({ shotNum: entry.shotNum, start: idx + 1, end: idx + 1, times: timeStr ? [timeStr] : [] });
+        }
+      }
+      const desc = runs
+        .map((r) => {
+          const span = r.start === r.end ? `tile ${r.start}` : `tiles ${r.start}–${r.end}`;
+          return `shot ${r.shotNum} (${span}${r.times.length ? `: ${r.times.join(", ")}` : ""})`;
+        })
+        .join("; ");
+      return `picture ${k + 1} holds ${desc}`;
+    });
+    parts.push(
+      `The pictures, in order (${COLS}×${ROWS} grid per picture, reading left-to-right, top-to-bottom): ${sheetDesc.join(" | ")}. Longer shots and animated cards have multiple evenly-spaced tiles across their duration — judge actual visual progression, legibility, and beat timing across every tile of each shot.`,
+    );
+  } else {
+    const sheets = Array.from({ length: i.sheets }, (_, k) => {
+      if (stratified) {
+        const slice = i.shotNumbers!.slice(k * PER_SHEET, (k + 1) * PER_SHEET);
+        return `picture ${k + 1} holds ${slice.length === 1 ? `shot ${slice[0]}` : `shots ${slice.join(", ")}`}`;
+      }
+      const [a, b] = [k * PER_SHEET + 1, Math.min(i.shots.length, (k + 1) * PER_SHEET)];
+      return `picture ${k + 1} holds ${a === b ? `shot ${a}` : `shots ${a}–${b}`}`;
+    });
+    parts.push(`The pictures, in order: ${sheets.join(", ")}. Each row is two shots, each shot two tiles side by side: just after it starts, then just before it ends.`);
+  }
   return { system: critiqueSystem(i.policy), user: parts.join("\n\n") };
 }
 
@@ -794,8 +930,10 @@ async function look(
     const sampledShots = pickedIdx.map((k) => cut.shots[k]!);
     const sampledLines = pickedIdx.map((k) => cut.lines[k]!);
     const sampledNumbers = pickedIdx.map((k) => k + 1);
-    const sheets = await cutSheets(videoFile, shotFrames({ fps: cut.fps, shots: sampledShots }), cut.landscape, dir, MAX_VISION_SHEETS);
+    const sampled = sampleShotFrames({ fps: cut.fps, shots: sampledShots }, MAX_VISION_SHEETS * COLS * ROWS);
+    const sheets = await cutSheets(videoFile, sampled.frames, cut.landscape, dir, MAX_VISION_SHEETS);
     const images = await Promise.all(sheets.map(async (f) => ({ jpegBase64: (await readFile(f)).toString("base64") })));
+    const dense = sampled.counts.some((c) => c > 2);
     const { system, user } = critiquePrompt({
       brief: edit.brief,
       workspace: await workspaceSetup(edit, 6000),
@@ -808,6 +946,7 @@ async function look(
       rhythm,
       policy,
       ...(pickedIdx.length < cut.shots.length ? { shotNumbers: sampledNumbers, totalShots: cut.shots.length } : {}),
+      ...(dense ? { tileCounts: sampled.counts, tileTimes: sampled.frames.map((f) => f / cut.fps) } : {}),
     });
     const c = (await completeVisionWithFallback(system, user, images, signal, (t) => parseCritique(t, cut.shots, round), who, { label: LABEL, job: "editor" })).value;
     return cut.shown ? withFlaws(c, cut.shown, cut.shots, policy) : c;

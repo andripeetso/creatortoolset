@@ -3,6 +3,7 @@ import { MAC_NOTE, SYSTEM } from "./assistant";
 import { directorPrompt } from "./editor/chat";
 import { EDITOR_GUIDE } from "./mcp";
 import { RETIRED_TOOL_ALIASES } from "./mcp-tools";
+import { editorAgentTools } from "./mcp-tools/editor-agent";
 
 describe("Prompt hygiene (REM-03)", () => {
   const surfaces: Array<{ name: string; text: string }> = [
@@ -36,5 +37,18 @@ describe("Prompt hygiene (REM-03)", () => {
     expect(MAC_NOTE).toContain("All edits, cards, renders, animations, library imports, styles, and reviews must go through Creator Toolset MCP tools");
     expect(EDITOR_GUIDE).toContain("All edits, cards, and renders");
     expect(EDITOR_GUIDE).toContain("Creator Toolset MCP tools");
+  });
+
+  it("forbids procedural local SFX synthesis and closes the editor_critique self-grading loophole", () => {
+    expect(MAC_NOTE).not.toContain("to synthesize a local sound effect");
+    expect(MAC_NOTE).not.toContain("before synthesizing files locally");
+    expect(MAC_NOTE).toContain("never procedurally synthesize local sound effects");
+    expect(SYSTEM).toContain("never procedurally synthesize local WAV sound effects");
+
+    const critiqueWork = editorAgentTools.work!("editor_critique", {}, { id: "ed1", name: "Test", draft: "v1", queued: true });
+    expect(critiqueWork?.resume).toBeDefined();
+    expect(critiqueWork!.resume).not.toContain("fix any real issues");
+    expect(critiqueWork!.resume).toContain("Address every flagged issue");
+    expect(critiqueWork!.resume).toContain("fix it now instead of only offering to");
   });
 });

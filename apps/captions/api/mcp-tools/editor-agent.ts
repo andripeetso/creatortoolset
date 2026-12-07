@@ -701,7 +701,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_critique",
       description:
-        "The verdict on a version's cut (what the look found wrong, with times), or it queues one when there is none for the cut as it is. Fix what it finds with editor_patch, at most two rounds.",
+        "The verdict on a version's cut (what the look found wrong, with times), or it queues one when there is none for the cut as it is. Fix what it finds with editor_patch, card_make, sfx_add, or timeline_audio_mix (at most two rounds). Do not dismiss a flagged issue without verifying its exact timestamps in editor_look; if inspecting it shows it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to.",
       inputSchema: { type: "object", properties: { edit, version }, required: ["edit", "version"] },
     },
     {
@@ -1742,7 +1742,7 @@ export const editorAgentTools: ToolModule = {
       const draft = String(r.draft);
       return {
         card: { ...card(`${draft}:critique${jobSuffix}`, "Looking at the cut"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        resume: `The look at ${draft} is done. Read its verdict with editor_critique, fix any real issues with editor_patch (at most two fix rounds), and report the outcome.`,
+        resume: `The look at ${draft} is done. Read its verdict with editor_critique. Address every flagged issue with editor_patch, card_make, sfx_add, or timeline_audio_mix (at most two fix rounds). Never dismiss a flagged issue without verifying its exact timestamps with editor_look; if inspecting it reveals it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to. Report what you fixed or verified.`,
       };
     }
     if (name === "editor_step_use" && r.queued === true) {

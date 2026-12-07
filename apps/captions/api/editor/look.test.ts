@@ -206,7 +206,44 @@ describe("lookTimes and spreadTimes", () => {
     expect(keys).toEqual(["V1:0", "V1:0", "V1:75", "V1:75", "V1:150", "V1:150"]);
     expect(times.every((t) => visibleAt(tl, t)?.overlays?.[0] === "V3:0")).toBe(true);
   });
+
+  it("densely samples long animated cards up to LOOK_MAX instead of only 2 frames per card", () => {
+    const tl = timeline();
+    tl.fps = 30;
+    tl.sources.c1 = { name: "Card 1", fps: 30, versionId: "c1", tc: 0, dur: 450, w: 1080, h: 1920, file: "cards/v1/c1.webm" };
+    tl.sources.c2 = { name: "Card 2", fps: 30, versionId: "c2", tc: 0, dur: 360, w: 1080, h: 1920, file: "cards/v1/c2.webm" };
+    tl.sources.c3 = { name: "Card 3", fps: 30, versionId: "c3", tc: 0, dur: 270, w: 1080, h: 1920, file: "cards/v1/c3.webm" };
+    tl.sources.c4 = { name: "Card 4", fps: 30, versionId: "c4", tc: 0, dur: 420, w: 1080, h: 1920, file: "cards/v1/c4.webm" };
+    tl.tracks.V1.items = [];
+    tl.tracks.V2.items = [item("c1", 0, 450, 0), item("c2", 450, 360, 0), item("c3", 810, 270, 0), item("c4", 1080, 420, 0)];
+    const times = lookTimes(tl);
+    expect(times.length).toBeGreaterThan(8);
+    expect(times.length).toBeLessThanOrEqual(LOOK_MAX);
+    // Catches both opening (~0.25s) and middle of Card 3 (27..36s)
+    expect(times[0]!).toBeLessThan(0.5);
+    expect(times.some((t) => t >= 30 && t <= 33)).toBe(true);
+  });
+
+  it("preserves short-shot coverage in mixed cuts when long cards share a capped frame budget", () => {
+    const tl = timeline();
+    tl.fps = 30;
+    tl.sources.cam = { name: "Cam", fps: 30, versionId: "cam", tc: 0, dur: 1200, w: 1080, h: 1920 };
+    tl.sources.c1 = { name: "Card 1", fps: 30, versionId: "c1", tc: 0, dur: 450, w: 1080, h: 1920, file: "cards/v1/c1.webm" };
+    tl.sources.c2 = { name: "Card 2", fps: 30, versionId: "c2", tc: 0, dur: 450, w: 1080, h: 1920, file: "cards/v1/c2.webm" };
+    // 10 short 2s shots (0..20s) followed by 2 long 15s animated cards (20..50s)
+    tl.tracks.V1.items = Array.from({ length: 10 }, (_, i) => item("cam", i * 60, 60, i * 60));
+    tl.tracks.V2.items = [item("c1", 600, 450, 0), item("c2", 1050, 450, 0)];
+
+    const times = lookTimes(tl, 24);
+    expect(times).toHaveLength(24);
+    // Every short shot retains its 2 frames instead of being crowded out by dense sampling of the 15s cards
+    const shortShotTimes = times.filter((t) => t < 20);
+    expect(shortShotTimes).toHaveLength(20);
+    expect(times.filter((t) => t >= 20 && t < 35)).toHaveLength(2);
+    expect(times.filter((t) => t >= 35)).toHaveLength(2);
+  });
 });
+
 
 describe("tileLabel", () => {
   it("names the time, the track key and the clip at its clock, marking a card", () => {

@@ -270,4 +270,60 @@ describe("speech-synced rhythm engine (rhythm.ts)", () => {
     const phrases = speechPhrases(multiWords, 3.0);
     expect(phrases.map((p) => p.text)).toEqual(["今日は 晴れています。", "هل أنت مستعد؟", "Allons-y!"]);
   });
+
+  it("does not falsely flag active animated cards as staticStretches, while still flagging frozen/baked/camera holds and honoring A4..A9 SFX", () => {
+    const tl = voiceOnlyTimeline(1500, 30); // 50s cut with 4 long animated cards (15s, 12s, 9s, 14s)
+    tl.sources.card1 = { ...src("card1", "Card 1", 1080, 1920, 450, 30), file: "cards/v1/card1.webm" };
+    tl.sources.card2 = { ...src("card2", "Card 2", 1080, 1920, 360, 30), file: "cards/v1/card2.webm" };
+    tl.sources.card3 = { ...src("card3", "Card 3", 1080, 1920, 270, 30), file: "cards/v1/card3.webm" };
+    tl.sources.card4 = { ...src("card4", "Card 4", 1080, 1920, 420, 30), file: "cards/v1/card4.webm" };
+    tl.tracks.V2.items = [
+      { src: "card1", in: 0, len: 450, rec: 0 },
+      { src: "card2", in: 0, len: 360, rec: 450 },
+      { src: "card3", in: 0, len: 270, rec: 810 },
+      { src: "card4", in: 0, len: 420, rec: 1080 },
+    ];
+    expect(rhythmReport(tl).staticStretches).toEqual([]);
+
+    // Frozen card, baked plate, or still image MUST still be flagged as a static stretch
+    const tlFrozen = voiceOnlyTimeline(240, 30); // 8s
+    tlFrozen.sources.card1 = { ...src("card1", "Frozen Card", 1080, 1920, 240, 30), file: "cards/v1/card1.webm" };
+    tlFrozen.tracks.V2.items = [{ src: "card1", in: 0, len: 240, rec: 0, freeze: true }];
+    expect(rhythmReport(tlFrozen).staticStretches).toHaveLength(1);
+
+    const tlBaked = voiceOnlyTimeline(240, 30); // 8s
+    tlBaked.sources.plate = { ...src("plate", "Baked Plate", 1080, 1920, 240, 30), file: "baked/v1/plate.mp4" };
+    tlBaked.tracks.V2.items = [{ src: "plate", in: 0, len: 240, rec: 0 }];
+    expect(rhythmReport(tlBaked).staticStretches).toHaveLength(1);
+
+    // SFX stacked on A4 (not only A3) splits an 8s camera hold into two 4s stretches (< 5s threshold)
+    const tlSfxA4 = voiceOnlyTimeline(240, 30); // 8s
+    tlSfxA4.sources.cam = src("cam", "Camera", 1080, 1920, 240, 30);
+    tlSfxA4.sources.pop = src("pop", "Pop", 0, 0, 15, 30);
+    tlSfxA4.tracks.V2.items = [{ src: "cam", in: 0, len: 240, rec: 0 }];
+    tlSfxA4.tracks.A4 = { name: "SFX 2", items: [{ src: "pop", in: 0, len: 15, rec: 120 }] };
+    expect(rhythmReport(tlSfxA4).staticStretches).toEqual([]);
+  });
+
+  it("still flags a static stretch when an animated card on V2 is occluded by an opaque static clip on V3, while allowing a visible V3 alpha animated overlay", () => {
+    // Animated card spans 0..12s on V2, but an opaque static B-roll clip on V3 covers 2..10s (8s hold)
+    const tlOccluded = voiceOnlyTimeline(360, 30); // 12s
+    tlOccluded.sources.card = { ...src("card", "Card", 1080, 1920, 360, 30), file: "cards/v1/card.webm" };
+    tlOccluded.sources.broll = src("broll", "Static B-roll", 1080, 1920, 240, 30);
+    tlOccluded.tracks.V2.items = [{ src: "card", in: 0, len: 360, rec: 0 }];
+    tlOccluded.tracks.V3 = { name: "V3", items: [{ src: "broll", in: 0, len: 240, rec: 60 }] };
+    const occludedRep = rhythmReport(tlOccluded);
+    expect(occludedRep.staticStretches).toHaveLength(1);
+    expect(occludedRep.staticStretches[0]!.from).toBeCloseTo(2, 2);
+    expect(occludedRep.staticStretches[0]!.to).toBeCloseTo(10, 2);
+
+    // Visible transparent alpha animated overlay on V3 above static V1 clip still counts as visible motion
+    const tlAlphaOverlay = voiceOnlyTimeline(240, 30); // 8s
+    tlAlphaOverlay.sources.cam = src("cam", "Camera", 1080, 1920, 240, 30);
+    tlAlphaOverlay.sources.ov = { ...src("ov", "Animated Overlay", 1080, 1920, 240, 30), file: "cards/v1/ov.webm", alpha: true };
+    tlAlphaOverlay.tracks.V1.items = [{ src: "cam", in: 0, len: 240, rec: 0 }];
+    tlAlphaOverlay.tracks.V3 = { name: "V3", items: [{ src: "ov", in: 0, len: 240, rec: 0 }] };
+    expect(rhythmReport(tlAlphaOverlay).staticStretches).toEqual([]);
+  });
 });
+

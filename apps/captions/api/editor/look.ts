@@ -13,7 +13,7 @@ import { libraryDb, playOf } from "../library/db";
 import { clock } from "../library/look";
 import { runMediaTool } from "../library/media/run";
 import { sourcePath } from "../review";
-import { shotFrames } from "./critique";
+import { sampleShotFrames } from "./critique";
 import { fillZoom, fitted, pathAt } from "./framing";
 import { alphaDecoderArgs, edgeCropOf, extractOverlayPng, isOpaqueFullFrame, localFiles, previewFile, previewSigPath, timelineSignature, type EdgeCrop, type RenderItem, type TimelineSignatureOptions } from "./preview";
 import { fileFor, foldersOf, type FileRow } from "./reach";
@@ -198,7 +198,7 @@ export function lookTimes(tl: Timeline, max = LOOK_MAX): number[] {
     shots.push({ start: a, end: b, sig, at: a / tl.fps, dur: (b - a) / tl.fps });
   }
   // unrounded: a time rounded to ms can fall just before its frame (at 30 fps, 10 frames → 0.333 s → frame 9)
-  const frames = shotFrames({ fps: tl.fps, shots });
+  const { frames } = sampleShotFrames({ fps: tl.fps, shots }, max);
   return spreadTimes(
     frames.map((f) => f / tl.fps),
     max,
@@ -646,7 +646,7 @@ export async function lookAt(
   const tl = d.timeline;
   const max = Math.max(1, Math.floor(opts.max ?? LOOK_MAX));
   const times = spreadTimes(
-    (opts.times ?? lookTimes(tl, Infinity)).filter((t) => Number.isFinite(t) && t >= 0),
+    (opts.times ?? lookTimes(tl, max)).filter((t) => Number.isFinite(t) && t >= 0),
     max,
   );
   if (!times.length) return { images: [], tiles: [], note: "Nothing plays on the cut to look at" };
