@@ -1345,12 +1345,14 @@ export const editorAgentTools: ToolModule = {
       if (busy) return { draft, queued: false, note: "Work is already running on this version. End your reply rather than polling — the chat reports when it finishes." };
       const queuedEdit = await ctx.json<Edit>(`${draftOf(path, draft)}/critique`, "POST");
       const jobId = (queuedEdit?.jobs ?? []).find((j) => j.kind === "critique" && j.variant === draft && (j.state === "queued" || j.state === "running"))?.id;
+      const p = queuedEdit?.previews?.[draft] ?? e.previews?.[draft];
       return {
         id: e.id ?? a.edit,
         name: e.name,
         draft,
         queued: true,
         ...(jobId != null ? { jobId } : {}),
+        ...(p ? { link: `${ctx.origin}/review/${p.assetId}?v=${p.n}` } : {}),
         note: "The look is queued and its verdict is filed on the version in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
       };
     },
@@ -1544,7 +1546,7 @@ export const editorAgentTools: ToolModule = {
     if (name === "editor_critique" && r.queued === true && r.draft) {
       const draft = String(r.draft);
       return {
-        card: card(`${draft}:critique${jobSuffix}`, "Looking at the cut"),
+        card: { ...card(`${draft}:critique${jobSuffix}`, "Looking at the cut"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
         resume: `The look at ${draft} is done. Read its verdict with editor_critique, fix any real issues with editor_patch (at most two fix rounds), and report the outcome.`,
       };
     }

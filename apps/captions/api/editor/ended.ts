@@ -120,6 +120,8 @@ export function runEnded(job: JobRow): void {
       const draft = readDraft(edit.id, variant);
       const skipped = draft?.unchecked || (!draft?.critique ? "Critique did not produce a verdict" : undefined);
       const skippedWhy = skipped?.replace(/^Not checked before Review(?::\s*)?/i, "").trim().slice(0, 200);
+      const cut = cutsOf(edit, [variant]);
+      const cutHref = cut[0]?.href;
       const critEnd = skipped
         ? {
             status: "failed" as const,
@@ -128,6 +130,7 @@ export function runEnded(job: JobRow): void {
               ? `Could not check ${cutName(edit, variant)} of “${edit.name}”: ${skippedWhy}.`
               : `Could not check ${cutName(edit, variant)} of “${edit.name}” — the draft is still ready in Review.`,
             error: skipped,
+            ...(cutHref ? { href: cutHref } : {}),
           }
         : {
             status: "done" as const,
@@ -135,6 +138,8 @@ export function runEnded(job: JobRow): void {
               ? "Look passed"
               : `Found ${draft!.critique!.fails.length || 1} issue${draft!.critique!.fails.length === 1 ? "" : "s"}`,
             say: `The look at ${cutName(edit, variant)} of “${edit.name}” is done.`,
+            ...(cutHref ? { href: cutHref } : {}),
+            ...(draft!.critique!.ok && cut.length ? { media: cut } : {}),
           };
       for (const user of recipients) {
         if (workEnded(user, `edit:${edit.id}:${variant}:critique`, critEnd)) critiqueEndedBy.add(user);

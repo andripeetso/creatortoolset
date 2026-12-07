@@ -1025,13 +1025,13 @@ function Review({
                 onPointerCancel={() => (panFrom.current = null)}>
                 <video
                   ref={video}
+                  // the Mac app's files are another origin: set crossOrigin before src so WebKit opens ctlocal:// with CORS enabled
+                  crossOrigin={play.src?.startsWith("ctlocal:") ? "anonymous" : undefined}
                   src={play.src}
                   onError={() => {
                     setBuffering(false);
                     play.onError();
                   }}
-                  // the Mac app's files are another origin: the colour panel reads this player's frames (its scheme allows it)
-                  crossOrigin={play.src?.startsWith("ctlocal:") ? "anonymous" : undefined}
                   className="h-full w-full"
                   playsInline
                   preload="auto"

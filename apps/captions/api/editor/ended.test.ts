@@ -507,5 +507,38 @@ describe("a version's cut card ends by its own version's work", () => {
     const msgs = (await messagesOf(cookie)).slice(before);
     const line = msgs.find((m) => m.text?.includes("Could not check"));
     expect(line?.text).toBe("Could not check Draft 1 · v1 of “Tiny edit” — the draft is still ready in Review.");
+    expect(line?.work?.[0]?.href).toBe("/review/ast_1?v=1");
+  });
+
+  it("links passed critique card to the exact Review version and attaches its Review Draft card", async () => {
+    const { noteWork } = await import("../assistant");
+    const { saveDraft, saveStep } = await import("./store");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    await saveStep(id, "review", { v1: { assetId: "ast_4", n: 4 } });
+
+    const t = await sent(cookie, "Passed critique review card test");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork("rita", reply, { id: `edit:${id}:v1:critique:404`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running", detail: "Looking at the cut" });
+    await finish(t.id);
+
+    await saveDraft(id, "v1", {
+      timeline: { name: "v1", fps: 30, width: 1080, height: 1920, sources: {}, tracks: {} as any, markers: [] },
+      notes: [],
+      critique: { ok: true, fails: [], round: 1 },
+    });
+    const before = (await messagesOf(cookie)).length;
+    runEnded(jobFor(id, "v1", "critique", "done"));
+
+    const msgs = (await messagesOf(cookie)).slice(before);
+    const line = msgs.find((m) => m.text?.includes("The look at Draft 4"));
+    expect(line?.work?.[0]).toMatchObject({ status: "done", detail: "Look passed", href: "/review/ast_4?v=4" });
+    expect(line?.media).toEqual([
+      expect.objectContaining({
+        id: "review:ast_4:4",
+        href: "/review/ast_4?v=4",
+        cut: expect.objectContaining({ asset: "ast_4", n: 4, editor: `/editor/${id}/v1` }),
+      }),
+    ]);
   });
 });
