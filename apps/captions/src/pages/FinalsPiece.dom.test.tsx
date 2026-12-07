@@ -2,8 +2,9 @@
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router";
 import type { AssetCard, Piece, PieceItem } from "@contracts/library";
-import { addPieceItem, getAsset, reorderPieceItems, uploadFile } from "@/lib/library";
+import { addPieceItem, describeFinalsPiece, getAsset, reorderPieceItems, uploadFile } from "@/lib/library";
 import { PieceEditor } from "./FinalsPiece";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -14,6 +15,8 @@ vi.mock("@/lib/library", async (real) => ({
   getAsset: vi.fn(),
   addPieceItem: vi.fn(),
   reorderPieceItems: vi.fn(),
+  describeFinalsPiece: vi.fn(),
+  getFinalsDescribeStatus: vi.fn(async () => ({ status: "idle", targets: [], completed: [] })),
 }));
 
 vi.mock("@/lib/play-here", () => ({
@@ -330,5 +333,72 @@ describe("PieceEditor interactions", () => {
     await Promise.resolve();
     expect(uploadFile).toHaveBeenCalledTimes(1);
     expect(addPieceItem).not.toHaveBeenCalled();
+  });
+
+  it("shows synced Workshop descriptions and triggers Write description / Write all", async () => {
+    const piece: Piece = {
+      id: "pce_desc",
+      label: "Promo",
+      collectionId: "col_f",
+      createdBy: "owner",
+      items: [item("i1", "v1", 1, "Promo_v1"), item("i2", "v2", 2, "Promo_v2")],
+    };
+    const linked = {
+      sessionId: "ses_1",
+      status: "toPost",
+      description: "Main workshop caption",
+      versions: {
+        i1: { text: "Version one synced caption", author: "ai" as const },
+      },
+    };
+    vi.mocked(describeFinalsPiece).mockResolvedValue({
+      status: "done",
+      targets: ["i1"],
+      completed: ["i1"],
+      sessionId: "ses_1",
+    });
+    const onReload = vi.fn();
+
+    activeRoot = createRoot(host);
+    await act(async () =>
+      activeRoot!.render(
+        <MemoryRouter>
+          <PieceEditor
+            libraryId="lib_tiny"
+            piece={piece}
+            cards={[card("v1", "Promo_v1"), card("v2", "Promo_v2")]}
+            linked={linked}
+            onOpenSession={() => {}}
+            onPiece={() => {}}
+            onReload={onReload}
+            onGone={() => {}}
+          />
+        </MemoryRouter>,
+      ),
+    );
+
+    const textarea = () => host.querySelector('textarea[aria-label^="Post description"]') as HTMLTextAreaElement;
+    expect(textarea().value).toBe("Version one synced caption");
+
+    // Version 1 already has its own synced description -> Rewrite button + Write all button
+    const rewriteBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Rewrite")!;
+    expect(rewriteBtn).toBeTruthy();
+    const writeAllBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Write all")!;
+    expect(writeAllBtn).toBeTruthy();
+
+    await act(async () => rewriteBtn.click());
+    expect(describeFinalsPiece).toHaveBeenCalledWith("pce_desc", { versionKey: "i1", rewrite: true, sessionId: "ses_1" });
+    expect(onReload).toHaveBeenCalled();
+
+    // Select version 2 -> inherits Main description from Workshop and shows Write description
+    const v2Btn = [...host.querySelectorAll('ol[aria-label="Versions"] button')].find((b) => b.textContent?.includes("Promo_v2"))!;
+    await act(async () => v2Btn.click());
+    expect(textarea().value).toBe("Main workshop caption");
+    expect(host.textContent).toContain("Main description");
+
+    const writeAllBtnAfter = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Write all")!;
+    await act(async () => writeAllBtnAfter.click());
+    expect(describeFinalsPiece).toHaveBeenLastCalledWith("pce_desc", { all: true, rewrite: false, sessionId: "ses_1" });
+    expect(describeFinalsPiece).toHaveBeenCalledTimes(2);
   });
 });

@@ -29,6 +29,8 @@ export interface CoreEvents {
   "session.status": { id: string; owner: string; from: SessionStatus; to: SessionStatus };
   /** Something in a Media Library changed (a piece, an item, a collection, a file): open Finals and Library pages refetch. */
   "library.changed": Record<string, never>;
+  /** A Finals item's post description changed on a piece linked to a Workshop session: Workshop mirrors it into doc.captions. */
+  "finals.caption.changed": { sessionId: string; docId: string | null; itemId: string; owner: string; text: string };
   /** A file came into a built-in Media Library and was read (its probe is done): `owner` is who added it. Again when it is read again. */
   "library.version.probed": { libraryId: string; versionId: string; owner: string };
   /** A file was marked to blur after it came in (PUT /api/library/:id/assets/:assetId/blur), or a Mac indexed one marked Blur faces (on-mac.ts): Face Blur queues its version. */

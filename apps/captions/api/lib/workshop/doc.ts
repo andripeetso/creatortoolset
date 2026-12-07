@@ -637,6 +637,7 @@ export function markEditsSeen(doc: Document, upTo = Infinity): void {
  */
 export function onVersion<T>(doc: Document, key: string | undefined, fn: () => T): T {
   if (!key) return fn();
+  const main = doc.caption;
   const mine = doc.captions?.[key];
   if (mine) doc.caption = { text: mine.text, author: mine.author, at: mine.at };
   else delete doc.caption;
@@ -644,6 +645,8 @@ export function onVersion<T>(doc: Document, key: string | undefined, fn: () => T
     return fn();
   } finally {
     const set = doc.caption;
+    if (main) doc.caption = main;
+    else delete doc.caption;
     if (set && (set.text !== mine?.text || set.author !== mine?.author)) {
       doc.captions = { ...doc.captions, [key]: { ...set, ...(mine?.label ? { label: mine.label } : {}) } as VersionCaption };
     } else if (!set && mine) {

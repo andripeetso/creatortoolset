@@ -179,9 +179,8 @@ export interface TurnPromptInput {
   closestPosts?: Array<{ date: string; keptPer1k?: number; text: string }>;
   /** No posts of the author's own in this project: plain spoken examples stand in for them (plain-voice.ts). */
   plainVoice?: boolean;
-  /** Asked for the post description: the author's own posted captions, most saved first, and how long theirs run. */
-  /** A turn for one Finals version (captionFor): every version of the piece with its facts (finals.ts); `current` is the one this turn writes. */
-  captionVersion?: { current: string; versions: Array<{ key: string; label: string; facts: string }> };
+  /** A turn for one version's post description (captionFor): every version with its facts and any already-written descriptions; `current` is the one this turn writes. */
+  captionVersion?: { current: string; versions: Array<{ key: string; label: string; facts: string; description?: string }>; mainDescription?: string };
   captionExamples?: { examples: Array<{ text: string; keptPer1k: number }>; saved?: string[]; median: number; p90: number };
   /** A web search the author approved for this turn: the Mac session has WebSearch/WebFetch for it. */
   web?: string;
@@ -337,7 +336,7 @@ export function unansweredBefore(messages: ChatMessage[], ask: ChatMessage): Cha
 }
 
 export function buildTurnPrompt(input: TurnPromptInput): { system: string; user: string } {
-  const captionOnly = askedOnlyForCaption(input.message);
+  const captionOnly = !!input.captionVersion || askedOnlyForCaption(input.message);
   const folder = input.folder;
   const systemBits: string[] = [chatSystemFor(input.doc.kind, !!folder)];
   const p = input.project;
@@ -373,11 +372,28 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
   else blocks.push(folder ? renderDocument(input.doc) : cut(renderDocument(input.doc), TURN_BUDGET.document));
   if (input.captionVersion) {
     const cv = input.captionVersion;
-    blocks.push(
-      `The post description this turn writes is for version ${cv.versions.find((v) => v.key === cv.current)?.label ?? cv.current} of this piece in Finals. The piece's versions in Finals:\n${cv.versions
-        .map((v) => `- ${v.label}: ${v.facts}${v.key === cv.current ? " (this one)" : ""}`)
-        .join("\n")}`,
-    );
+    const currentLabel = cv.versions.find((v) => v.key === cv.current)?.label ?? cv.current;
+    const lines = [
+      `The post description this turn writes is for version ${currentLabel} of this piece.`,
+      ...(cv.versions.length
+        ? [
+            "Versions of this piece:",
+            ...cv.versions.map((v) => `- ${v.label}${v.facts ? `: ${v.facts}` : ""}${v.key === cv.current ? " (this one)" : ""}`),
+          ]
+        : []),
+    ];
+    const others = [
+      ...(cv.mainDescription?.trim() ? [{ label: "Main", text: cv.mainDescription.trim() }] : []),
+      ...cv.versions.filter((v) => v.key !== cv.current && v.description?.trim()).map((v) => ({ label: v.label, text: v.description!.trim() })),
+    ];
+    if (others.length) {
+      lines.push(
+        "",
+        "Post descriptions already written for other versions (give this version its own distinct angle and opening rather than repeating them):",
+        ...others.map((o) => `[${o.label}]\n${o.text.slice(0, 600)}`),
+      );
+    }
+    blocks.push(lines.join("\n"));
   }
   if (input.doc.userEdits?.length) blocks.push(renderUserEdits(input.doc.userEdits));
   if (input.pinned.length) {

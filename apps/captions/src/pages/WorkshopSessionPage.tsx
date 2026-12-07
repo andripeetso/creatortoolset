@@ -49,6 +49,7 @@ import {
   listProjects,
   listRules,
   listFinalsForDoc,
+  describeDocVersions,
   listSessions,
   moveId,
   patchDocument,
@@ -523,6 +524,7 @@ export default function WorkshopSessionPage() {
   const replaceDoc = (doc: WorkshopDocument) => setDocs((ds) => (ds.some((d) => d.id === doc.id) ? ds.map((d) => (d.id === doc.id ? doc : d)) : [...ds, doc]));
   // the Finals versions linked to the active piece: one post-description tab each (Finals → Workshop session link)
   const [finalsTabs, setFinalsTabs] = useState<{ docId: string; versions: { key: string; label: string }[] } | null>(null);
+  const [extraCaptionVersions, setExtraCaptionVersions] = useState<Record<string, { key: string; label: string }[]>>({});
   useEffect(() => {
     if (!session || !activeDoc) return;
     let live = true;
@@ -535,6 +537,36 @@ export default function WorkshopSessionPage() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the session and the piece id are the keys
   }, [session?.id, activeDoc?.id]);
+  const captionVersions = useMemo(() => {
+    if (!activeDoc) return [];
+    const base = finalsTabs?.docId === activeDoc.id ? finalsTabs.versions : [];
+    const seen = new Set(base.map((v) => v.key));
+    const merged = [...base];
+    for (const [key, entry] of Object.entries(activeDoc.captions ?? {})) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const m = /^v(\d+)$/i.exec(key);
+      merged.push({ key, label: entry.label?.trim() || (m ? `v${m[1]}` : key) });
+    }
+    for (const extra of extraCaptionVersions[activeDoc.id] ?? []) {
+      if (seen.has(extra.key)) continue;
+      seen.add(extra.key);
+      merged.push(extra);
+    }
+    return merged;
+  }, [activeDoc, finalsTabs, extraCaptionVersions]);
+  const addCaptionVersion = () => {
+    if (!activeDoc) return;
+    const taken = new Set(captionVersions.map((v) => v.key));
+    let n = 1;
+    while (taken.has(`v${n}`)) n++;
+    const key = `v${n}`;
+    setExtraCaptionVersions((cur) => ({
+      ...cur,
+      [activeDoc.id]: [...(cur[activeDoc.id] ?? []), { key, label: key }],
+    }));
+    return key;
+  };
   const saveVersionCaption = async (key: string, text: string) => {
     if (!session || !activeDoc) return;
     try {
@@ -741,7 +773,7 @@ export default function WorkshopSessionPage() {
   // ---- the conversation
   // Resolves true once the server has taken the message. A refused send (4xx) changes nothing; after a
   // network error or a 5xx the chat is read back, and the words are only given up if the message is not there.
-  const send = async (text: string, opts?: { deep?: false; keepContext?: boolean; pasted?: Array<{ name: string; text: string }>; images?: TurnInput["images"]; files?: TurnInput["files"]; quotes?: PieceQuote[] }): Promise<boolean> => {
+  const send = async (text: string, opts?: { deep?: false; keepContext?: boolean; captionFor?: string; pasted?: Array<{ name: string; text: string }>; images?: TurnInput["images"]; files?: TurnInput["files"]; quotes?: PieceQuote[] }): Promise<boolean> => {
     if (!session || !activeDoc) return false;
     setError(null);
     if (!(await flushBlocks())) {
@@ -759,6 +791,7 @@ export default function WorkshopSessionPage() {
         deep: opts?.deep === false ? undefined : deep || undefined,
         mine: opts?.deep === false ? undefined : wordsOnly || undefined,
         scope: opts?.deep === false ? undefined : scope,
+        captionFor: opts?.captionFor,
         // the message box sends its own citations, in the order they stand (the box clears them once sent)
         quotes: opts?.quotes?.length ? opts.quotes : undefined,
         pasted: opts?.pasted,
@@ -802,9 +835,38 @@ export default function WorkshopSessionPage() {
   };
   // Write/Rewrite stay off from the click until the reply runs, so a double-click sends once
   const [captionSending, setCaptionSending] = useState(false);
-  const generateCaption = (another: boolean) => {
+  const generateCaption = (another: boolean, version?: string) => {
     setCaptionSending(true);
-    void send(another ? ANOTHER_POST_DESCRIPTION : WRITE_POST_DESCRIPTION, { deep: false, keepContext: true }).finally(() => setCaptionSending(false));
+    const label = version ? (captionVersions.find((v) => v.key === version)?.label ?? version) : "";
+    const text = version
+      ? another
+        ? `Rewrite the post description for ${label}`
+        : `Write the post description for ${label}`
+      : another
+        ? ANOTHER_POST_DESCRIPTION
+        : WRITE_POST_DESCRIPTION;
+    void send(text, { deep: false, keepContext: true, captionFor: version }).finally(() => setCaptionSending(false));
+  };
+  const generateAllCaptions = async (keys: string[], rewrite: boolean) => {
+    if (!session || !activeDoc || !keys.length) return;
+    setCaptionSending(true);
+    setError(null);
+    try {
+      if (!(await flushBlocks())) {
+        setError("Could not save the last edits, so nothing was sent");
+        return;
+      }
+      const res = await describeDocVersions(session.id, activeDoc.id, { keys, rewrite });
+      if (res.keys.length) {
+        patchSummary(session.id, { working: true, ready: false });
+        // pull chat right away so the first version's thinking turn is visible
+        void listChat(session.id).then(setMessages).catch(() => {});
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      setCaptionSending(false);
+    }
   };
   // Retry sends the question once more and removes the failed pair in the same server write, so a failed retry loses nothing.
   const retry = async (m: ChatMessage) => {
@@ -821,7 +883,7 @@ export default function WorkshopSessionPage() {
         setMessages((ms) => [...ms.filter((x) => x.id !== m.id && x.id !== ask.id), res.ask, res.reply]);
         return;
       }
-      const res = await sendTurn(session.id, { docId: ask.docId, text: ask.text, context: ask.context, reading: ask.reading, deep: ask.deep, comments: ask.comments, mine: ask.mine, scope: ask.scope, quotes: ask.quotes, pastedRefs: ask.pasted, imageRefs: ask.images, fileRefs: ask.files, library: ask.library, web: ask.web, found: ask.found, retryOf: [m.id, ask.id] });
+      const res = await sendTurn(session.id, { docId: ask.docId, text: ask.text, context: ask.context, reading: ask.reading, deep: ask.deep, comments: ask.comments, mine: ask.mine, scope: ask.scope, quotes: ask.quotes, pastedRefs: ask.pasted, imageRefs: ask.images, fileRefs: ask.files, library: ask.library, web: ask.web, found: ask.found, captionFor: ask.captionFor, retryOf: [m.id, ask.id] });
       setMessages((ms) => [...ms.filter((x) => x.id !== m.id && x.id !== ask.id), res.ask, res.reply]);
     } catch (e) {
       fail(e);
@@ -1300,12 +1362,14 @@ export default function WorkshopSessionPage() {
                       aiAvailable={aiAvailable}
                       onChange={(b, c) => onBlocks(activeDoc.id, b, c)}
                       onGenerateCaption={readOnly ? undefined : generateCaption}
+                      onGenerateAllCaptions={readOnly ? undefined : (keys, rewrite) => void generateAllCaptions(keys, rewrite)}
+                      onAddCaptionVersion={readOnly ? undefined : addCaptionVersion}
                       captionHistory={
                         readOnly
                           ? undefined
                           : { load: () => listCaptionTakes(session.id, activeDoc.id), onUse: (versionId) => bringBackCaption(activeDoc.id, versionId) }
                       }
-                      finalsVersions={finalsTabs?.docId === activeDoc.id && finalsTabs.versions.length ? finalsTabs.versions : undefined}
+                      finalsVersions={captionVersions.length ? captionVersions : undefined}
                       onVersionCaption={readOnly ? undefined : saveVersionCaption}
                       onCarouselType={readOnly ? undefined : (id) => void patchSettings({ carouselType: id })}
                       onLayouts={readOnly ? undefined : async (opts) => {

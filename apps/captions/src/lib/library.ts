@@ -356,8 +356,27 @@ export interface WorkshopFinal {
   versions: Record<string, { text: string; label?: string; author: "ai" | "user" }>;
   sessionId: string;
   status?: string;
+  describing?: string[];
 }
 export const getWorkshopFinals = () => send<{ pieces: Record<string, WorkshopFinal> }>("/api/library/workshop", "GET").then((r) => r.pieces);
+
+export interface FinalsDescribeStatus {
+  status: "idle" | "running" | "done" | "error";
+  targets: string[];
+  completed: string[];
+  current?: string;
+  error?: string;
+  sessionId?: string;
+}
+
+/** Request AI-written post description(s) for a Finals piece (one version or all). */
+export const describeFinalsPiece = (
+  pieceId: string,
+  input: { versionKey?: string; all?: boolean; rewrite?: boolean; sessionId?: string; docId?: string } = {},
+) => send<FinalsDescribeStatus & { ok: true }>(`/api/library/finals/${pieceId}/describe`, "POST", input);
+
+export const getFinalsDescribeStatus = (pieceId: string) =>
+  send<FinalsDescribeStatus>(`/api/library/finals/${pieceId}/describe`, "GET");
 
 /** The pieces of one collection (Finals is one): versions grouped with a winner, postings and a post description. */
 export const listPieces = (libraryId: string, collectionId: string) =>

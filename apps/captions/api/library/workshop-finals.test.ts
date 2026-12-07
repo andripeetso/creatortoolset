@@ -30,6 +30,7 @@ function session(id: string, owner: string) {
     path.join(base, "docs", "doc_1.json"),
     JSON.stringify({
       id: "doc_1",
+      sessionId: id,
       kind: "reel",
       title: "Tiny reel",
       blocks: [{ id: "b1", text: "Tiny reel words" }],
@@ -114,5 +115,53 @@ describe("Finals pieces from a Workshop share", () => {
     );
     const pieces = await workshopFinalsFor("tiny-owner");
     expect(pieces["pce_share"]).toMatchObject({ token: "tok_share", files: [{ name: "1 slide.jpg" }, { name: "2 slide.jpg" }] });
+  });
+});
+
+describe("Two-way Finals <-> Workshop post description sync", () => {
+  it("preserves valid captionFor on chat turn input and mirrors edits both ways", async () => {
+    const { parseTurnInput } = await import("../lib/workshop/validate");
+    const parsed = parseTurnInput({ docId: "doc-123456", text: "Write caption", captionFor: "pci_1" });
+    expect(parsed.captionFor).toBe("pci_1");
+    expect(parseTurnInput({ docId: "doc-123456", text: "Write caption", captionFor: "../escape" }).captionFor).toBeUndefined();
+
+    const { syncFinalsItemDescription, finalsPieceForDescribe } = await import("./finals");
+    expect(syncFinalsItemDescription("pci_1", "someone-else", "Should not write")).toBe(false);
+    expect(syncFinalsItemDescription("pci_1", "tiny-owner", "Synced from workshop")).toBe(true);
+
+    const loaded = await finalsPieceForDescribe("pce_own", "tiny-owner");
+    expect(loaded?.items[0]?.postDescription).toBe("Synced from workshop");
+
+    // Emitting finals.caption.changed mirrors manual Finals edits back into the Workshop doc's captions map
+    const { emitEvent } = await import("../lib/events");
+    const { readFileSync } = await import("node:fs");
+    const syncDocId = "doc-sync-1";
+    const docPath = path.join(dir, "workshop", "sessions", "ses-own-1", "docs", `${syncDocId}.json`);
+    writeFileSync(
+      docPath,
+      JSON.stringify({
+        id: syncDocId,
+        sessionId: "ses-own-1",
+        kind: "reel",
+        title: "Tiny reel",
+        blocks: [{ id: "b1", text: "Tiny reel words" }],
+        captions: { pci_1: { text: "Tiny version text", label: "A", author: "user", at: 0 } },
+        versions: [],
+      }),
+    );
+    emitEvent("finals.caption.changed", {
+      sessionId: "ses-own-1",
+      docId: syncDocId,
+      itemId: "pci_1",
+      owner: "tiny-owner",
+      text: "Edited inside Finals",
+    });
+    let synced = "";
+    for (let i = 0; i < 40; i++) {
+      synced = JSON.parse(readFileSync(docPath, "utf8")).captions?.pci_1?.text ?? "";
+      if (synced === "Edited inside Finals") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(synced).toBe("Edited inside Finals");
   });
 });

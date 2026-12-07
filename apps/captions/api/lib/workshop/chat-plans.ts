@@ -72,9 +72,9 @@ export function askedOnlyForCaption(message: string): boolean {
  */
 export function gateCompanionEdits(
   edits: EditOp[],
-  ctx: { message: string; caption: string; pinned: string },
+  ctx: { message: string; caption: string; pinned: string; captionOnly?: boolean },
 ): EditOp[] {
-  if (askedOnlyForCaption(ctx.message)) {
+  if (ctx.captionOnly || askedOnlyForCaption(ctx.message)) {
     return edits.filter((e) => e.op === "set_caption");
   }
   return edits;

@@ -367,6 +367,8 @@ export function DocumentEditor({
   aiAvailable = true,
   onChange,
   onGenerateCaption,
+  onGenerateAllCaptions,
+  onAddCaptionVersion,
   captionHistory,
   onCarouselType,
   onLayouts,
@@ -409,6 +411,10 @@ export function DocumentEditor({
   ) => void;
   /** Caption-only turn: Generate when empty, Another when a caption is already saved. */
   onGenerateCaption?: (another: boolean, version?: string) => void;
+  /** Write or rewrite post descriptions for all versions in sequence. */
+  onGenerateAllCaptions?: (keys: string[], rewrite: boolean) => void;
+  /** Add a custom post description version tab (v1, v2, v3...) and return its key. */
+  onAddCaptionVersion?: () => string | void;
   /** The post description's earlier takes and bringing one back (CaptionHistory). */
   captionHistory?: { load: () => Promise<CaptionTake[]>; onUse: (versionId: string) => Promise<void> };
   /** Persist the visual carousel recipe (explainer, conversation, …). */
@@ -433,6 +439,8 @@ export function DocumentEditor({
       aiAvailable={aiAvailable}
       onChange={onChange}
       onGenerateCaption={onGenerateCaption}
+      onGenerateAllCaptions={onGenerateAllCaptions}
+      onAddCaptionVersion={onAddCaptionVersion}
       captionHistory={captionHistory}
       onCarouselType={onCarouselType}
       onLayouts={onLayouts}
@@ -624,6 +632,8 @@ function PieceEditor({
   aiAvailable = true,
   onChange,
   onGenerateCaption,
+  onGenerateAllCaptions,
+  onAddCaptionVersion,
   captionHistory,
   onCarouselType,
   onLayouts,
@@ -658,6 +668,8 @@ function PieceEditor({
     companions: { caption: string; pinned: string; hooks?: Array<{ id?: string; text: string }> },
   ) => void;
   onGenerateCaption?: (another: boolean, version?: string) => void;
+  onGenerateAllCaptions?: (keys: string[], rewrite: boolean) => void;
+  onAddCaptionVersion?: () => string | void;
   /** The post description's earlier takes and bringing one back (CaptionHistory). */
   captionHistory?: { load: () => Promise<CaptionTake[]>; onUse: (versionId: string) => Promise<void> };
   onCarouselType?: (id: CarouselTypeId) => void;
@@ -1097,6 +1109,34 @@ function PieceEditor({
                           {v.key !== "main" && !doc.captions?.[v.key]?.text ? <span className="text-muted-foreground/60"> · main</span> : null}
                         </button>
                       ))}
+                      {onAddCaptionVersion && !locked ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const key = onAddCaptionVersion();
+                            if (key) setCaptionTab(key);
+                          }}
+                          title="Add another post description version"
+                          aria-label="Add post description version"
+                          className="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                      {onGenerateAllCaptions && finalsVersions.length > 1 ? (() => {
+                        const allHaveOwn = finalsVersions.every((v) => !!doc.captions?.[v.key]?.text?.trim());
+                        return (
+                          <button
+                            type="button"
+                            disabled={locked || writing || !aiAvailable || !hasPiece}
+                            onClick={() => onGenerateAllCaptions(finalsVersions.map((v) => v.key), allHaveOwn)}
+                            title={!aiAvailable ? "Needs an AI provider" : !hasPiece ? `Write the ${unit.many} first` : allHaveOwn ? "Rewrite post descriptions for every version" : "Write post descriptions for every version that doesn't have one yet"}
+                            className="ml-auto rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+                          >
+                            {allHaveOwn ? "Rewrite all" : "Write all"}
+                          </button>
+                        );
+                      })() : null}
                     </div>
                   ) : null}
                   {tabVersion ? (
@@ -1135,6 +1175,19 @@ function PieceEditor({
                         {captionAnother ? "Rewrite" : "Write"}
                       </button>
                     )}
+                    {onAddCaptionVersion && !locked && !finalsVersions?.length ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const key = onAddCaptionVersion();
+                          if (key) setCaptionTab(key);
+                        }}
+                        title="Add another post description version (v1, v2, v3…)"
+                        className="invisible text-[11px] text-muted-foreground hover:text-foreground group-hover:visible group-focus-within:visible"
+                      >
+                        + Version
+                      </button>
+                    ) : null}
                     {captionHistory ? <CaptionHistory disabled={locked || writing} load={captionHistory.load} onUse={captionHistory.onUse} /> : null}
                   </div>
                   <AutoTextarea

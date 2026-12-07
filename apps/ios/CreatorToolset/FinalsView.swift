@@ -17,6 +17,7 @@ struct Piece: Decodable, Identifiable, Hashable {
         let winner: Bool
         let versionId: String?
         let position: Int?
+        let postDescription: String?
     }
 
     let id: String
@@ -29,6 +30,16 @@ struct Piece: Decodable, Identifiable, Hashable {
     /// The winner, else the first version the library holds.
     var main: Item? { items.first { $0.winner && $0.versionId != nil } ?? items.first { $0.versionId != nil } }
     var cover: String? { coverUrl ?? main?.versionId.map { "/api/library/media/\($0)/thumb" } }
+}
+
+/// Progress of a server-side post description write for a final piece (`GET|POST /api/library/finals/:pieceId/describe`).
+struct FinalsDescribeStatus: Decodable, Equatable {
+    let status: String
+    let targets: [String]
+    let completed: [String]
+    let error: String?
+    let sessionId: String?
+    let linked: Bool?
 }
 
 extension API {
@@ -50,6 +61,22 @@ extension API {
         guard let finals = all.collections.first(where: { $0.name == "Finals" }) else { return [] }
         let answer: Pieces = try await get("/api/library/\(library.id)/pieces?collectionId=\(finals.id)")
         return answer.pieces.reversed()
+    }
+
+    func describeFinalsPiece(_ pieceId: String, versionKey: String? = nil, all: Bool = false, rewrite: Bool = false,
+                             sessionId: String? = nil, versionKeys: [String]? = nil) async throws -> FinalsDescribeStatus {
+        var body: [String: Any] = ["all": all, "rewrite": rewrite]
+        if let versionKey { body["versionKey"] = versionKey }
+        if let sessionId { body["sessionId"] = sessionId }
+        if let versionKeys, !versionKeys.isEmpty { body["versionKeys"] = versionKeys }
+        let encoded = pieceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pieceId
+        let data = try await send("/api/library/finals/\(encoded)/describe", method: "POST", json: body)
+        return try JSONDecoder().decode(FinalsDescribeStatus.self, from: data)
+    }
+
+    func finalsDescribeStatus(_ pieceId: String) async throws -> FinalsDescribeStatus {
+        let encoded = pieceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pieceId
+        return try await get("/api/library/finals/\(encoded)/describe")
     }
 }
 
@@ -98,6 +125,8 @@ struct FinalsData: Codable, Equatable {
         let height: Int?
         /// The piece item it is (the core library keys its post descriptions by it).
         var itemId: String?
+        /// The piece item's own post description (when stored on the Finals piece directly).
+        var postDescription: String?
         var id: String { clipId }
         /// What the version's own post description is filed under.
         var key: String { itemId ?? clipId }
@@ -146,7 +175,7 @@ extension FinalsData {
                       item.versionId.map {
                           Version(clipId: $0, label: item.label, position: item.position, filename: nil, duration: nil,
                                   mediaType: nil, captions: nil, madeAt: nil, name: nil, note: nil, width: nil,
-                                  height: nil, itemId: item.id)
+                                  height: nil, itemId: item.id, postDescription: item.postDescription)
                       }
                   },
                   posts: nil)
@@ -292,6 +321,15 @@ struct FinalsLinks: Codable, Equatable {
         let description: String?
         /// A version's own post description, by its key (`FinalsData.Version.key`).
         let versions: [String: Words]?
+        /// Version keys currently being written on the server.
+        let describing: [String]?
+
+        init(sessionId: String, description: String?, versions: [String: Words]?, describing: [String]? = nil) {
+            self.sessionId = sessionId
+            self.description = description
+            self.versions = versions
+            self.describing = describing
+        }
 
         struct Words: Codable, Hashable { let text: String }
     }
@@ -299,11 +337,19 @@ struct FinalsLinks: Codable, Equatable {
     func link(of piece: String) -> Link? { pieces[piece] }
 }
 
-/// The post description to copy with a version: that version's own when the session wrote one for it, else the
-/// session's.
-func postDescription(for version: String?, link: FinalsLinks.Link?, docs: [WorkshopDoc]) -> String? {
-    let own = version.flatMap { link?.versions?[$0]?.text }
-    return [own, link?.description, docs.compactMap { $0.caption?.text }.first]
+/// That version's own post description (stored on the piece item or on the linked session), without falling back to the
+/// session's main description.
+func ownPostDescription(for version: String?, own: String? = nil, link: FinalsLinks.Link?) -> String? {
+    let linked = version.flatMap { link?.versions?[$0]?.text }
+    return [own, linked]
+        .compactMap { $0.map(scriptText) }
+        .first { !$0.isEmpty }
+}
+
+/// The post description to copy with a version: that version's own when one was written for it, else the session's.
+func postDescription(for version: String?, own: String? = nil, link: FinalsLinks.Link?, docs: [WorkshopDoc]) -> String? {
+    let specific = ownPostDescription(for: version, own: own, link: link)
+    return [specific, link?.description, docs.compactMap { $0.caption?.text }.first]
         .compactMap { $0.map(scriptText) }
         .first { !$0.isEmpty }
 }
@@ -529,7 +575,10 @@ struct FinalsView: View {
     }
 
     private func detail(_ piece: FinalsData.Piece, made: FinalsSessions) -> some View {
-        FinalDetailView(piece: piece, link: model.links.link(of: piece.id), made: made.session(of: piece), sure: made.sure(of: piece), api: model.api)
+        FinalDetailView(piece: piece, link: model.links.link(of: piece.id), made: made.session(of: piece),
+                        sure: made.sure(of: piece), api: model.api) {
+            await model.load(studio: studio, force: true)
+        }
     }
 
     /// A debug build opens a screen without taps: `-Open <piece id>`, `-OpenSession <session id>`, and the tools whose
@@ -737,8 +786,10 @@ struct FinalItem: Identifiable, Hashable {
     let clip: String?
     let key: String?
     let facts: String
+    let postDescription: String?
+    let isWinner: Bool
 
-    init(_ v: FinalsData.Version) {
+    init(_ v: FinalsData.Version, isWinner: Bool = false) {
         id = "v\(v.clipId)"
         name = v.title
         filename = v.file
@@ -749,6 +800,8 @@ struct FinalItem: Identifiable, Hashable {
         clip = v.clipId
         key = v.key
         facts = v.facts
+        postDescription = v.postDescription
+        self.isWinner = isWinner
     }
 
     init(_ file: WorkshopFile) {
@@ -762,7 +815,72 @@ struct FinalItem: Identifiable, Hashable {
         clip = nil
         key = nil
         facts = ""
+        postDescription = nil
+        isWinner = false
     }
+}
+
+/// Short, distinct names for a piece's versions: drops the repeated piece title prefix and generic `clip-<id>`
+/// fallback names so multi-version rows stay scannable on a phone screen.
+func shortVersionTitles(for items: [FinalItem], pieceTitle: String) -> [String] {
+    let separators = CharacterSet(charactersIn: "_- :./")
+    let trimmedPiece = pieceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pieceKey = FinalsSessions.nameKey(trimmedPiece)
+
+    func stripPrefix(_ text: String) -> String {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPiece.isEmpty,
+           raw.count > trimmedPiece.count,
+           raw.lowercased().hasPrefix(trimmedPiece.lowercased()) {
+            let rest = String(raw.dropFirst(trimmedPiece.count)).trimmingCharacters(in: separators)
+            if !rest.isEmpty { return rest }
+        }
+        if !pieceKey.isEmpty {
+            for sep in ["_", "-", " "] {
+                if let range = raw.range(of: sep) {
+                    let head = String(raw[..<range.lowerBound])
+                    let tail = String(raw[range.upperBound...]).trimmingCharacters(in: separators)
+                    if !tail.isEmpty, FinalsSessions.nameKey(head) == pieceKey { return tail }
+                }
+            }
+        }
+        return raw
+    }
+
+    var base: [String] = items.map { item in
+        let raw = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let clip = item.clip, raw == "clip-\(clip)" { return "" }
+        return stripPrefix(raw)
+    }
+
+    let nonEmpty = base.filter { !$0.isEmpty }
+    if nonEmpty.count == items.count, nonEmpty.count > 1 {
+        var common = nonEmpty[0]
+        for name in nonEmpty.dropFirst() {
+            common = String(zip(common, name).prefix(while: { $0.lowercased() == $1.lowercased() }).map(\.0))
+            if common.isEmpty { break }
+        }
+        if let cut = common.lastIndex(where: { $0 == "_" || $0 == "-" || $0 == " " }) {
+            let prefixLen = common.distance(from: common.startIndex, to: common.index(after: cut))
+            if prefixLen >= 4 {
+                let stripped = base.map { String($0.dropFirst(prefixLen)).trimmingCharacters(in: separators) }
+                if stripped.allSatisfy({ !$0.isEmpty }) { base = stripped }
+            }
+        }
+    }
+
+    var names = base.enumerated().map { idx, name in name.isEmpty ? "Version \(idx + 1)" : name }
+    var counts: [String: Int] = [:]
+    for name in names { counts[name.lowercased(), default: 0] += 1 }
+    var seen: [String: Int] = [:]
+    for i in names.indices {
+        let key = names[i].lowercased()
+        if (counts[key] ?? 0) > 1 {
+            seen[key, default: 0] += 1
+            names[i] = "\(names[i]) (\(seen[key]!))"
+        }
+    }
+    return names
 }
 
 /// One final, opened from the grid or from Ready to post: the player (or a carousel's slides), its versions, Save to
@@ -778,58 +896,101 @@ struct FinalDetailView: View {
     let sure: Bool
     /// The Finals screen's server and workspace: every picture, player and button of this one asks there.
     let api: API?
+    var onRefresh: (() async -> Void)? = nil
     @ObservedObject private var access = ToolsetAccess.shared
     @ObservedObject private var plugins = ServerPlugins.shared
     @ObservedObject private var workshop = WorkshopModel.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var livePiece: FinalsData.Piece?
+    @State private var liveLink: FinalsLinks.Link?
+    @State private var liveSessionId: String?
     @State private var files: [WorkshopFile] = []
     @State private var docs: [WorkshopDoc] = []
     @State private var loaded = false
-    @State private var selected: FinalItem?
+    @State private var selectedId: String?
     @State private var player: AVPlayer?
     @State private var saving = false
+    @State private var savingId: String?
+    @State private var saveProgress: String?
     @State private var preparing = false
     @State private var linking = false
     @State private var publishing = false
     @State private var askPublish = false
+    @State private var describeStatus: FinalsDescribeStatus?
+    @State private var describeTask: Task<Void, Never>?
     @State private var note: String?
     @State private var error: String?
     @State private var splitFile: URL?
     @State private var showSplitter = false
     @State private var teamLink: URL?
 
+    private var effectivePiece: FinalsData.Piece? { livePiece ?? piece }
+    private var effectiveLink: FinalsLinks.Link? { liveLink ?? link }
     private var admin: Bool { access.me?.role == "admin" }
-    private var sessionId: String? { link?.sessionId ?? made?.id }
+    private var sessionId: String? { liveSessionId ?? effectiveLink?.sessionId ?? made?.id }
     /// The session as it is now (its status changes while this screen is open).
     private var session: WorkshopSession? { workshop.sessions.first { $0.id == sessionId } ?? made }
-    private var title: String { piece?.title ?? session?.title ?? "" }
+    private var title: String { effectivePiece?.title ?? session?.title ?? "" }
 
     private var items: [FinalItem] {
-        guard let piece else { return files.map(FinalItem.init) }
-        return (piece.type == .carousel ? piece.slides : piece.versions).map(FinalItem.init)
+        guard let effectivePiece else { return files.map(FinalItem.init) }
+        let winnerId = effectivePiece.winnerClipId?.wrappedValue
+        let list = effectivePiece.type == .carousel ? effectivePiece.slides : effectivePiece.versions
+        return list.map { FinalItem($0, isWinner: $0.clipId == winnerId) }
+    }
+    private var versionTitles: [String] { shortVersionTitles(for: items, pieceTitle: title) }
+    private func shortTitle(for item: FinalItem) -> String {
+        guard let idx = items.firstIndex(where: { $0.id == item.id }), versionTitles.indices.contains(idx) else { return item.name }
+        return versionTitles[idx]
     }
     /// A carousel: its slides are swiped through and saved together.
     private var paged: Bool {
-        if let piece { return piece.type == .carousel }
+        if let effectivePiece { return effectivePiece.type == .carousel }
         return items.count > 1 && items.allSatisfy(\.isImage)
     }
     /// What shows first: the chosen version of a final, else the first video, else the first file.
     private var current: FinalItem? {
-        if let selected { return selected }
-        if let cover = piece?.cover, let item = items.first(where: { $0.clip == cover.clipId }) { return item }
+        if let selectedId, let item = items.first(where: { $0.id == selectedId }) { return item }
+        if let cover = effectivePiece?.cover, let item = items.first(where: { $0.clip == cover.clipId }) { return item }
         return items.first { !$0.isImage } ?? items.first
     }
     /// The plug-in's list lets only admins download a final; the core library lets whoever sees it; a file from a
     /// share link is anyone's who has the link.
     private var canSave: Bool {
-        current != nil && (piece == nil || admin || !FinalsModel.usesStudio(plugins, access))
+        current != nil && (effectivePiece == nil || admin || !FinalsModel.usesStudio(plugins, access))
+    }
+    private var canDescribe: Bool {
+        effectivePiece != nil && access.allows("workshop")
     }
     private var canSplit: Bool { canSave && !paged && current?.isImage == false }
     private var canPublish: Bool {
         guard sure, let status = session?.status else { return false }
         return ![WorkshopStatus.published, .shelved, .unknown].contains(status)
     }
-    private var description: String? { postDescription(for: paged ? nil : current?.key, link: link, docs: docs) }
+    private var currentOwnDescription: String? {
+        ownPostDescription(for: paged ? nil : current?.key, own: paged ? nil : current?.postDescription, link: effectiveLink)
+    }
+    private var description: String? {
+        postDescription(for: paged ? nil : current?.key, own: paged ? nil : current?.postDescription, link: effectiveLink, docs: docs)
+    }
+    private var allHaveOwnDescription: Bool {
+        !paged && items.count > 1 && items.allSatisfy {
+            ownPostDescription(for: $0.key, own: $0.postDescription, link: effectiveLink) != nil
+        }
+    }
+    private var activeDescribeTargets: [String] {
+        if describeStatus?.status == "running" { return describeStatus?.targets ?? [] }
+        return effectiveLink?.describing ?? []
+    }
+    private var describing: Bool {
+        describeStatus?.status == "running" || !(effectiveLink?.describing ?? []).isEmpty
+    }
+    private var describeProgressText: String {
+        if let st = describeStatus, st.status == "running", st.targets.count > 1 {
+            return "Writing \(min(st.completed.count + 1, st.targets.count))/\(st.targets.count)…"
+        }
+        return "Writing…"
+    }
     private var pinned: String? { docs.compactMap { $0.pinned?.text }.map(scriptText).first { !$0.isEmpty } }
 
     var body: some View {
@@ -845,10 +1006,11 @@ struct FinalDetailView: View {
                 }
                 .padding(.horizontal)
 
-                if items.count > 1, !paged { versionPicker.padding(.horizontal) }
-                if piece == nil, loaded, items.isEmpty, error == nil {
+                if items.count > 1, !paged { versionList.padding(.horizontal) }
+                if effectivePiece == nil, loaded, items.isEmpty, error == nil {
                     Text("No files yet").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
                 }
+                if description != nil || canDescribe { descriptionCard.padding(.horizontal) }
                 buttons.padding(.horizontal)
                 if let error { Problem(text: error).padding(.horizontal) }
                 if let note { Text(note).font(.footnote).foregroundStyle(.secondary).padding(.horizontal) }
@@ -859,7 +1021,11 @@ struct FinalDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .task { await load() }
-        .onDisappear { player?.pause() }
+        .onDisappear {
+            player?.pause()
+            describeTask?.cancel()
+            describeTask = nil
+        }
         .navigationDestination(isPresented: $showSplitter) { StorySplitterView(file: splitFile) }
         .sheet(isPresented: Binding(get: { teamLink != nil }, set: { if !$0 { teamLink = nil } })) {
             if let teamLink { ShareSheet(items: [teamLink]).presentationDetents([.medium, .large]) }
@@ -872,8 +1038,8 @@ struct FinalDetailView: View {
     }
 
     private var subtitle: String {
-        if let piece {
-            return [piece.type?.label, piece.postedLine.isEmpty ? nil : piece.postedLine].compactMap { $0 }.joined(separator: " · ")
+        if let effectivePiece {
+            return [effectivePiece.type?.label, effectivePiece.postedLine.isEmpty ? nil : effectivePiece.postedLine].compactMap { $0 }.joined(separator: " · ")
         }
         return [session?.kindLabel, session?.projectName].compactMap { $0 }.joined(separator: " · ")
     }
@@ -905,43 +1071,185 @@ struct FinalDetailView: View {
         }
     }
 
-    /// The versions by their names: side by side while they fit, a menu when there are many.
-    @ViewBuilder private var versionPicker: some View {
-        let picked = Binding(get: { current?.id ?? "" }, set: { id in
-            if let item = items.first(where: { $0.id == id }) { select(item) }
-        })
-        VStack(alignment: .leading, spacing: 6) {
-            if items.count <= 4 {
-                Picker("Version", selection: picked) {
-                    ForEach(items) { Text($0.name).tag($0.id) }
+    /// Separated list of versions with thumbnails, clean short titles, and one-tap per-version download.
+    private var versionList: some View {
+        let titles = versionTitles
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Versions (\(items.count))")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let isSelected = item.id == current?.id
+                let label = titles.indices.contains(idx) ? titles[idx] : item.name
+                let hasOwnDesc = ownPostDescription(for: item.key, own: item.postDescription, link: effectiveLink) != nil
+                let writingItem = describing && item.key.map { activeDescribeTargets.contains($0) } == true
+                HStack(spacing: 10) {
+                    Button { select(item) } label: {
+                        HStack(spacing: 10) {
+                            ToolsetImage(path: item.picture, maxPixels: 160, api: api)
+                                .frame(width: 38, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    if item.isWinner {
+                                        Image(systemName: "star.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                if !item.facts.isEmpty {
+                                    Text(item.facts)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                if writingItem {
+                                    Text("Writing description…")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else if hasOwnDesc {
+                                    Text("Description ready")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color("AccentColor"))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if canSave {
+                        Button {
+                            Task { await saveSingle(item, title: label) }
+                        } label: {
+                            Group {
+                                if savingId == item.id {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.down.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(Color("AccentColor"))
+                                }
+                            }
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(saving || savingId != nil)
+                        .accessibilityLabel("Save \(label) to Photos")
+                    }
                 }
-                .pickerStyle(.segmented)
-            } else {
-                Picker("Version", selection: picked) {
-                    ForEach(items) { Text($0.name).tag($0.id) }
-                }
-                .pickerStyle(.menu)
-                .frame(minHeight: 44)
-            }
-            if let facts = current?.facts, !facts.isEmpty {
-                Text(facts).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(isSelected ? Color("AccentColor").opacity(0.12) : Color(.secondarySystemBackground))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(isSelected ? Color("AccentColor").opacity(0.45) : Color.clear, lineWidth: 1)
+                )
             }
         }
+    }
+
+    private var descriptionCard: some View {
+        let writingAll = describing && activeDescribeTargets.count > 1
+        let writingCurrent = describing && !writingAll
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Post description")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if !paged, currentOwnDescription == nil, description != nil {
+                    Text("· Main")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            if let description {
+                Text(description)
+                    .font(.subheadline)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if describing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(describeProgressText).font(.subheadline).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("No post description yet.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            if let description {
+                CopyButton(title: "Copy description", systemImage: "doc.on.doc", text: description)
+            }
+            if canDescribe {
+                HStack(spacing: 8) {
+                    WideButton(
+                        title: writingCurrent ? describeProgressText : (currentOwnDescription != nil ? "Rewrite" : "Write description"),
+                        systemImage: "pencil.line",
+                        kind: description == nil ? .main : .plain,
+                        busy: describing
+                    ) {
+                        Task { await requestDescribe(all: false, rewrite: currentOwnDescription != nil) }
+                    }
+                    if items.count > 1, !paged {
+                        WideButton(
+                            title: writingAll ? describeProgressText : (allHaveOwnDescription ? "Rewrite all" : "Write all"),
+                            systemImage: "text.badge.plus",
+                            kind: .plain,
+                            busy: describing
+                        ) {
+                            Task { await requestDescribe(all: true, rewrite: allHaveOwnDescription) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var buttons: some View {
         VStack(spacing: 10) {
             if canSave {
-                WideButton(title: paged ? "Save all \(items.count) slides to Photos" : "Save to Photos",
-                           systemImage: "square.and.arrow.down", busy: saving) {
-                    Task { await save(paged ? items : [current].compactMap { $0 }) }
+                if paged {
+                    WideButton(title: saveProgress ?? "Save all \(items.count) slides to Photos",
+                               systemImage: "square.and.arrow.down", busy: saving) {
+                        Task { await save(items) }
+                    }
+                } else if items.count > 1, let current {
+                    let currentName = shortTitle(for: current)
+                    WideButton(title: saveProgress ?? "Save \(currentName) to Photos",
+                               systemImage: "square.and.arrow.down", busy: saving && savingId == nil) {
+                        Task { await save([current], label: currentName) }
+                    }
+                    WideButton(title: "Save all \(items.count) versions to Photos",
+                               systemImage: "square.and.arrow.down.on.square", kind: .plain, busy: saving && savingId == nil) {
+                        Task { await save(items) }
+                    }
+                } else {
+                    WideButton(title: "Save to Photos",
+                               systemImage: "square.and.arrow.down", busy: saving) {
+                        Task { await save([current].compactMap { $0 }) }
+                    }
                 }
             }
-            if description != nil || pinned != nil {
-                HStack(spacing: 10) {
-                    if let description { CopyButton(title: "Post description", systemImage: "text.alignleft", text: description) }
-                    if let pinned { CopyButton(title: "Pinned comment", systemImage: "pin", text: pinned) }
-                }
+            if let pinned {
+                CopyButton(title: "Pinned comment", systemImage: "pin", text: pinned)
             }
             if canSplit || (sessionId != nil && sure) {
                 HStack(spacing: 10) {
@@ -968,17 +1276,24 @@ struct FinalDetailView: View {
     /// The session's words (its documents) and, without a final, the files its share links brought back.
     private func load() async {
         if player == nil, !paged, let current { select(current) }
+        if let api, let pieceId = effectivePiece?.id {
+            if let st = try? await api.finalsDescribeStatus(pieceId) {
+                describeStatus = st
+                if let sid = st.sessionId { liveSessionId = sid }
+                if st.status == "running" { startDescribePoll(pieceId) }
+            }
+        }
         guard let sessionId, let api else {
             loaded = true
             return
         }
         // without the documents the copy buttons simply aren't there
         docs = (try? await api.sessionDocs(sessionId)) ?? []
-        if piece == nil {
+        if effectivePiece == nil {
             do {
                 let shares = try await api.sessionShares(sessionId)
                 files = shares.flatMap { share in (share.deliveries ?? []).map { WorkshopFile(token: share.token, delivery: $0) } }
-                if selected == nil, !paged, let current { select(current) }
+                if selectedId == nil, !paged, let current { select(current) }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -986,20 +1301,126 @@ struct FinalDetailView: View {
         loaded = true
     }
 
+    private func refreshDescriptions() async {
+        guard let api else { return }
+        if let pieceId = effectivePiece?.id {
+            if let freshLinks: FinalsLinks = try? await api.get("/api/library/workshop"),
+               let updated = freshLinks.link(of: pieceId) {
+                liveLink = updated
+                liveSessionId = updated.sessionId
+            }
+            if !FinalsModel.usesStudio(plugins, access),
+               let core = try? await api.finals(),
+               let updatedPiece = FinalsData(core: core).showable.stacks.first(where: { $0.id == pieceId }) {
+                livePiece = updatedPiece
+            }
+        }
+        if let sid = sessionId {
+            docs = (try? await api.sessionDocs(sid)) ?? docs
+        }
+    }
+
+    private func requestDescribe(all: Bool, rewrite: Bool) async {
+        guard let api, let pieceId = effectivePiece?.id else { return }
+        error = nil
+        do {
+            let status = try await api.describeFinalsPiece(
+                pieceId,
+                versionKey: all || paged ? nil : current?.key,
+                all: all,
+                rewrite: rewrite,
+                sessionId: sessionId,
+                versionKeys: all ? items.compactMap(\.key) : nil
+            )
+            describeStatus = status
+            if let sid = status.sessionId { liveSessionId = sid }
+            if status.status == "running" {
+                startDescribePoll(pieceId)
+            } else if status.status == "error" {
+                error = status.error ?? "Description failed"
+            } else {
+                await refreshDescriptions()
+                await onRefresh?()
+                flash(all ? "Descriptions written" : "Description written")
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func startDescribePoll(_ pieceId: String) {
+        describeTask?.cancel()
+        describeTask = Task {
+            guard let api else { return }
+            var lastCompleted = describeStatus?.completed.count ?? 0
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .seconds(1.5))
+                if Task.isCancelled { return }
+                guard let st = try? await api.finalsDescribeStatus(pieceId) else { continue }
+                if Task.isCancelled { return }
+                describeStatus = st
+                if let sid = st.sessionId { liveSessionId = sid }
+                if st.completed.count > lastCompleted {
+                    lastCompleted = st.completed.count
+                    await refreshDescriptions()
+                }
+                if st.status == "done" {
+                    await refreshDescriptions()
+                    await onRefresh?()
+                    flash(st.targets.count > 1 ? "Descriptions written" : "Description written")
+                    return
+                }
+                if st.status == "error" {
+                    error = st.error ?? "Description failed"
+                    await refreshDescriptions()
+                    return
+                }
+                if st.status == "idle" {
+                    await refreshDescriptions()
+                    await onRefresh?()
+                    return
+                }
+            }
+        }
+    }
+
     private func select(_ item: FinalItem) {
-        selected = item
+        selectedId = item.id
         player?.pause()
         player = item.isImage ? nil : api?.player(item.play)
     }
 
-    private func save(_ picked: [FinalItem]) async {
+    private func saveSingle(_ item: FinalItem, title: String) async {
         guard let api else { return }
+        savingId = item.id
+        error = nil
+        defer { savingId = nil }
+        do {
+            try await api.saveToPhotos(item.download, filename: item.filename)
+            flash("Saved \(title) to Photos")
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func save(_ picked: [FinalItem], label: String? = nil) async {
+        guard let api, !picked.isEmpty else { return }
         saving = true
         error = nil
-        defer { saving = false }
+        defer {
+            saving = false
+            saveProgress = nil
+        }
         do {
-            for item in picked { try await api.saveToPhotos(item.download, filename: item.filename) }
-            flash(picked.count == 1 ? "Saved to Photos" : "Saved \(picked.count) to Photos")
+            for (idx, item) in picked.enumerated() {
+                if picked.count > 1 { saveProgress = "Saving \(idx + 1)/\(picked.count)…" }
+                try await api.saveToPhotos(item.download, filename: item.filename)
+            }
+            if picked.count == 1 {
+                flash(label.map { "Saved \($0) to Photos" } ?? "Saved to Photos")
+            } else {
+                flash("Saved \(picked.count) to Photos")
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -1047,7 +1468,7 @@ struct FinalDetailView: View {
         }
     }
 
-    /// A short line that goes away by itself.
+    /// A short line that goes away automatically.
     private func flash(_ message: String) {
         note = message
         Task {

@@ -10,7 +10,7 @@ import type { LibraryViewer } from "../../contracts/library-source";
 import { env } from "../lib/env";
 import { sendFile } from "../lib/send-file";
 import { removeWhenDone, storedZip } from "../lib/workshop/deliveries";
-import { notifyLibraryChanges } from "../lib/events";
+import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { finalsCollectionId, isFinal } from "./finals";
 import { pushFinalCopy } from "./routes";
@@ -569,6 +569,8 @@ interface PieceRow {
   /** merged into another piece: JSON { into, items } for Undo (unmerge) */
   merged?: string | null;
   kind?: string | null;
+  workshop_session?: string | null;
+  workshop_doc?: string | null;
 }
 interface ItemRow {
   id: string;
@@ -1052,6 +1054,15 @@ collectionApp.patch("/:id/pieces/:pid/items/:iid", async (c) => {
       .run(label, position, winner ? 1 : 0, post, item.id);
     if (versionId) db().prepare("UPDATE piece_items SET version_id = ?, external_ref = NULL WHERE id = ?").run(versionId, item.id);
   });
+  if (body?.postDescription !== undefined && post !== item.post_description && piece.workshop_session) {
+    emitEvent("finals.caption.changed", {
+      sessionId: piece.workshop_session,
+      docId: piece.workshop_doc ?? null,
+      itemId: item.id,
+      owner: c.get("user").username,
+      text: post ?? "",
+    });
+  }
   if (versionId) {
     if (isFinal(versionId)) void pushFinalCopy(versionId).catch(() => {});
     if (item.version_id) void sweepPlayCopies([`library/${item.version_id}/`]).catch(() => {});

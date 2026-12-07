@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyEdits, blocksFromMarkdown, captionTakes, currentVersionId, docToMarkdown, keep, markEditsSeen, mergePage, newDocument, onBase, restoreCaption, revert, setVersionKept, snapshot, undoTurn, userEdit } from "./doc";
+import { applyEdits, blocksFromMarkdown, captionTakes, currentVersionId, docToMarkdown, keep, markEditsSeen, mergePage, newDocument, onBase, onVersion, restoreCaption, revert, setVersionKept, snapshot, undoTurn, userEdit } from "./doc";
 
 const make = () => {
   const doc = newDocument("d1", "s1", "reel", "Reel", { text: "Hook line", author: "ai", now: 1 });
@@ -340,5 +340,23 @@ describe("post description history", () => {
     expect(doc.versions.length).toBe(saved + 1);
     expect(captionTakes(doc).map((t) => t.text)).toEqual(["First take", "Typed by hand"]);
     expect(restoreCaption(doc, "v99")).toBe(false);
+  });
+
+  it("onVersion writes and clears a version caption without touching the main post description", () => {
+    const doc = make();
+    doc.caption = { text: "Main caption", author: "user", at: 1 };
+    onVersion(doc, "pci_v1", () => applyEdits(doc, [{ op: "set_caption", text: "Version 1 caption" }], { now: 2 }));
+    expect(doc.caption).toEqual({ text: "Main caption", author: "user", at: 1 });
+    expect(doc.captions?.pci_v1).toEqual({ text: "Version 1 caption", author: "ai", at: 2 });
+
+    onVersion(doc, "pci_v2", () => applyEdits(doc, [{ op: "set_caption", text: "Version 2 caption" }], { now: 3 }));
+    expect(doc.caption?.text).toBe("Main caption");
+    expect(doc.captions?.pci_v1?.text).toBe("Version 1 caption");
+    expect(doc.captions?.pci_v2?.text).toBe("Version 2 caption");
+
+    onVersion(doc, "pci_v1", () => applyEdits(doc, [{ op: "set_caption", text: "" }], { now: 4 }));
+    expect(doc.caption?.text).toBe("Main caption");
+    expect(doc.captions?.pci_v1).toBeUndefined();
+    expect(doc.captions?.pci_v2?.text).toBe("Version 2 caption");
   });
 });

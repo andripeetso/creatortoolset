@@ -777,6 +777,8 @@ export interface ChatMessage {
   web?: string;
   /** Sent by the app's assistant: what it looked up for the message. */
   found?: string;
+  /** The version key this post description turn targets, when writing for a specific version. */
+  captionFor?: string;
   /** What the turn did, step by step, each with its own time. */
   steps?: Array<{ label: string; at: number; end?: number }>;
 }
@@ -1042,6 +1044,8 @@ export interface TurnInput {
   web?: string;
   /** A retry of a message the app's assistant sent: its notes. */
   found?: string;
+  /** The version key this post description turn targets, when writing for a specific version. */
+  captionFor?: string;
   /** A retry: the server removes these messages in the same write that appends the new pair. */
   retryOf?: string[];
 }
@@ -1134,6 +1138,9 @@ export const createDocument = (sessionId: string, input: { kind: Exclude<DocKind
 /** The Finals versions linked to this piece of the session (Finals' link): one post-description tab each. */
 export const listFinalsForDoc = (sessionId: string, docId: string) =>
   fetch(`/api/workshop/sessions/${sessionId}/docs/${docId}/finals`).then((r) => json<{ versions: { key: string; label: string }[] }>(r)).then((x) => x.versions);
+/** Write or rewrite post descriptions for several versions of a piece in sequence. */
+export const describeDocVersions = (sessionId: string, docId: string, input: { keys: string[]; rewrite?: boolean }) =>
+  fetch(`/api/workshop/sessions/${sessionId}/docs/${docId}/describe-versions`, jsonInit(input)).then((r) => json<{ ok: true; keys: string[] }>(r));
 export const getDocument = (sessionId: string, docId: string) =>
   fetch(`/api/workshop/sessions/${sessionId}/docs/${docId}`).then((r) => json<WorkshopDocument>(r));
 /** What an editor's save was typed on (the piece as the editor last had it): with it, what a turn wrote meanwhile stays. */

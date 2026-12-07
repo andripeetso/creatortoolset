@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PieceKind } from "../../contracts/library";
-import { addRole, homeOf, libraryChanged, mayWrite, READ_ONLY } from "./access";
+import { addRole, homeOf, libraryChanged, libraryRole, mayWrite, READ_ONLY } from "./access";
 import { assetRef, canSee } from "./sources";
 import { libraryDb, newLibrarySettings } from "./db";
 import { addExternalItem, externalCanSee, externalRefFor } from "./refs";
@@ -248,4 +248,93 @@ export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: stri
       });
   }
   return out;
+}
+
+const POST_LIMIT = 2200;
+
+/** Mirror a Workshop version post description into the matching Finals piece_item (if the caller owns its library). */
+export function syncFinalsItemDescription(itemId: string, owner: string, text: string | null): boolean {
+  const d = libraryDb();
+  const row = d
+    .prepare(
+      `SELECT i.id, p.library_id, i.post_description FROM piece_items i JOIN pieces p ON p.id = i.piece_id
+       WHERE i.id = ? AND p.trashed_at IS NULL`,
+    )
+    .get(itemId) as { id: string; library_id: string; post_description: string | null } | undefined;
+  if (!row || libraryRole(owner, row.library_id) !== "owner") return false;
+  const next = text && text.trim() ? text.trim().slice(0, POST_LIMIT) : null;
+  if (next === (row.post_description ?? null)) return false;
+  d.prepare("UPDATE piece_items SET post_description = ? WHERE id = ?").run(next, itemId);
+  emitEvent("library.changed", {});
+  announce(owner, "library");
+  return true;
+}
+
+export interface FinalsPieceDescribeTarget {
+  id: string;
+  libraryId: string;
+  label: string;
+  kind: string | null;
+  workshopSession: string | null;
+  workshopDoc: string | null;
+  items: Array<{
+    id: string;
+    label: string | null;
+    versionId: string | null;
+    assetId: string | null;
+    title: string | null;
+    kind: string | null;
+    n: number | null;
+    postDescription: string | null;
+  }>;
+}
+
+/** A core Finals piece the caller can write, with its live items and any linked Workshop session. */
+export async function finalsPieceForDescribe(pieceId: string, owner: string): Promise<FinalsPieceDescribeTarget | null> {
+  const d = libraryDb();
+  const row = d
+    .prepare("SELECT id, library_id, label, kind, created_by, workshop_session, workshop_doc FROM pieces WHERE id = ? AND trashed_at IS NULL")
+    .get(pieceId) as
+    | { id: string; library_id: string; label: string; kind: string | null; created_by: string | null; workshop_session: string | null; workshop_doc: string | null }
+    | undefined;
+  if (!row) return null;
+  const as = await addRole(owner, row.library_id);
+  if (as !== "owner" && !(as === "member" && row.created_by === owner)) return null;
+  const items = d
+    .prepare(
+      `SELECT i.id, i.label, i.version_id, a.id AS asset_id, a.title, a.kind, v.n, i.post_description
+         FROM piece_items i
+         LEFT JOIN asset_versions v ON v.id = i.version_id
+         LEFT JOIN assets a ON a.id = v.asset_id
+       WHERE i.piece_id = ? AND (a.trashed_at IS NULL AND a.left_hidden_at IS NULL OR a.id IS NULL)
+       ORDER BY i.position, i.id`,
+    )
+    .all(row.id) as Array<{
+    id: string;
+    label: string | null;
+    version_id: string | null;
+    asset_id: string | null;
+    title: string | null;
+    kind: string | null;
+    n: number | null;
+    post_description: string | null;
+  }>;
+  return {
+    id: row.id,
+    libraryId: row.library_id,
+    label: row.label,
+    kind: row.kind,
+    workshopSession: row.workshop_session,
+    workshopDoc: row.workshop_doc,
+    items: items.map((it) => ({
+      id: it.id,
+      label: it.label,
+      versionId: it.version_id,
+      assetId: it.asset_id,
+      title: it.title,
+      kind: it.kind,
+      n: it.n,
+      postDescription: it.post_description,
+    })),
+  };
 }

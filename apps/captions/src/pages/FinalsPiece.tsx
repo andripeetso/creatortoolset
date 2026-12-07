@@ -11,6 +11,7 @@ import {
   ChevronRight,
   CircleCheck,
   Clock,
+  Copy,
   Download,
   GripVertical,
   ImageOff,
@@ -21,6 +22,7 @@ import {
   MoreHorizontal,
   NotebookPen,
   Palette,
+  PenLine,
   Plus,
   Replace,
   Scissors,
@@ -58,7 +60,9 @@ import {
   addPieceItem,
   addPosting,
   addPostingUndoable,
+  describeFinalsPiece,
   getAsset,
+  getFinalsDescribeStatus,
   uploadFile,
   clearPieceCover,
   getPiece,
@@ -82,6 +86,7 @@ import {
   setPieceCover,
   splitPieceItem,
   trashPiece,
+  type FinalsDescribeStatus,
   type WorkshopFinal,
 } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -356,6 +361,71 @@ export function PieceEditor({
   }, [menuOpen, others, loadOthers, lazyOthers]);
 
   const mergeTargets = others ?? lazyOthers ?? [];
+  const [describeJob, setDescribeJob] = useState<FinalsDescribeStatus | null>(null);
+  const [describeStarting, setDescribeStarting] = useState(false);
+  const [copiedDesc, setCopiedDesc] = useState(false);
+  const onReloadRef = useRef(onReload);
+  onReloadRef.current = onReload;
+
+  const ownDescriptionOf = (item: PieceItem) =>
+    (item.postDescription?.trim() ? item.postDescription : linked?.versions[item.id]?.text ?? "") || "";
+  const effectiveDescriptionOf = (item: PieceItem) => ownDescriptionOf(item) || linked?.description || "";
+  const describeRunning = describeStarting || describeJob?.status === "running" || !!linked?.describing?.length;
+  const activeDescribeTargets = describeJob?.status === "running" ? describeJob.targets : (linked?.describing ?? []);
+
+  // Poll while a describe job is running so completed descriptions appear as each version finishes.
+  const shouldPollDescribe = describeJob?.status === "running" || !!linked?.describing?.length;
+  useEffect(() => {
+    if (!shouldPollDescribe) return;
+    let live = true;
+    let prevDone = describeJob?.completed.length ?? 0;
+    const poll = async () => {
+      try {
+        const st = await getFinalsDescribeStatus(piece.id);
+        if (!live) return;
+        setDescribeJob(st);
+        if (st.completed.length > prevDone || st.status !== "running") {
+          prevDone = st.completed.length;
+          onReloadRef.current();
+        }
+        if (st.status === "error" && st.error) setError(st.error);
+      } catch {
+        /* keep polling until cancelled */
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 2500);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- poll keyed on piece id and running flag
+  }, [piece.id, shouldPollDescribe]);
+
+  const requestDescribe = async (opts: { versionKey?: string; all?: boolean; rewrite?: boolean }) => {
+    if (readOnly || describeRunning) return;
+    setError(null);
+    setDescribeStarting(true);
+    try {
+      const res = await describeFinalsPiece(piece.id, { ...opts, sessionId: linked?.sessionId });
+      setDescribeJob(res);
+      if (res.status === "done") onReloadRef.current();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setDescribeStarting(false);
+    }
+  };
+
+  const copyDescription = async (text: string) => {
+    if (!text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDesc(true);
+      window.setTimeout(() => setCopiedDesc(false), 1500);
+    } catch {
+      /* ignore clipboard refusal */
+    }
+  };
 
   // Runs the calls one after another; only the last answer (the piece as the server holds it) is kept.
   /** A cover design from the frame the player is on: tall for an upright video, a wide thumbnail for a wide one. */
@@ -922,6 +992,11 @@ export function PieceEditor({
                         <span className="block truncate text-sm">{name}</span>
                         <span className="block truncate text-xs text-zinc-500">
                           {card ? `v${card.versionN}${card.durationS ? ` · ${clock(card.durationS)}` : ""}` : "Not in the Media Library"}
+                          {activeDescribeTargets.includes(item.id)
+                            ? " · Writing description…"
+                            : ownDescriptionOf(item)
+                              ? " · Description"
+                              : ""}
                           {item.postings.length > 0 ? " · Posted" : ""}
                         </span>
                       </span>
@@ -978,30 +1053,77 @@ export function PieceEditor({
             </ol>
           )}
 
-          {pick && (
-            <section aria-label="Post" key={pick.id} className="flex flex-col gap-4">
-              {many && (
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs text-zinc-500">Version name</span>
+          {pick && (() => {
+            const ownDesc = ownDescriptionOf(pick);
+            const effDesc = effectiveDescriptionOf(pick);
+            const inherited = !ownDesc && !!linked?.description?.trim();
+            const allHaveOwn = many && piece.items.every((it) => !!ownDescriptionOf(it));
+            const writingPick = describeRunning && (activeDescribeTargets.length === 0 || activeDescribeTargets.includes(pick.id));
+            const progressText =
+              describeJob?.status === "running" && describeJob.targets.length > 1
+                ? `Writing ${Math.min(describeJob.completed.length + 1, describeJob.targets.length)}/${describeJob.targets.length}…`
+                : "Writing…";
+            return (
+              <section aria-label="Post" key={pick.id} className="flex flex-col gap-4">
+                {many && (
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs text-zinc-500">Version name</span>
+                    <SavedText
+                      value={pick.label ?? ""}
+                      label={`Version ${selIndex + 1} name`}
+                      placeholder={(pick.versionId && byVersion.get(pick.versionId)?.title) || "Version name"}
+                      disabled={locked}
+                      onSave={(text) => void run([itemCall(pick, { label: text.trim() || null })])}
+                    />
+                  </label>
+                )}
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs text-zinc-500">Post description</span>
+                    {inherited && <span className="text-[11px] text-zinc-400">· Main description</span>}
+                    <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                      {effDesc.trim() && (
+                        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void copyDescription(effDesc)}>
+                          {copiedDesc ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedDesc ? "Copied" : "Copy"}
+                        </Button>
+                      )}
+                      {!readOnly && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={locked || describeRunning}
+                            onClick={() => void requestDescribe({ versionKey: pick.id, rewrite: !!ownDesc })}
+                          >
+                            {writingPick ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PenLine className="h-3.5 w-3.5" />}
+                            {writingPick ? progressText : ownDesc ? "Rewrite" : "Write description"}
+                          </Button>
+                          {many && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={locked || describeRunning}
+                              onClick={() => void requestDescribe({ all: true, rewrite: allHaveOwn })}
+                            >
+                              {describeRunning && activeDescribeTargets.length > 1 ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                              {describeRunning && activeDescribeTargets.length > 1 ? progressText : allHaveOwn ? "Rewrite all" : "Write all"}
+                            </Button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
                   <SavedText
-                    value={pick.label ?? ""}
-                    label={`Version ${selIndex + 1} name`}
-                    placeholder={(pick.versionId && byVersion.get(pick.versionId)?.title) || "Version name"}
+                    multiline
+                    value={effDesc}
+                    label={`Post description for version ${selIndex + 1}`}
                     disabled={locked}
-                    onSave={(text) => void run([itemCall(pick, { label: text.trim() || null })])}
+                    onSave={(text) => void run([itemCall(pick, { postDescription: text.trim() })])}
                   />
-                </label>
-              )}
-              <label className="flex flex-col gap-1">
-                <span className="text-xs text-zinc-500">Post description</span>
-                <SavedText
-                  multiline
-                  value={pick.postDescription ?? ""}
-                  label={`Post description for version ${selIndex + 1}`}
-                  disabled={locked}
-                  onSave={(text) => void run([itemCall(pick, { postDescription: text.trim() })])}
-                />
-              </label>
+                </div>
               <Card
                 icon={Send}
                 title="Posts"
@@ -1058,7 +1180,8 @@ export function PieceEditor({
                 )}
               </Card>
             </section>
-          )}
+            );
+          })()}
 
           <WorkshopLink piece={piece} disabled={locked} onOpenSession={onOpenSession} onLinked={onReload} linked={linked} />
         </div>

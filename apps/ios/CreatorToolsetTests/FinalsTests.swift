@@ -267,4 +267,56 @@ final class FinalsTests: XCTestCase {
         XCTAssertEqual(cameraText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, .white)
         XCTAssertNotNil(cameraText.attribute(.shadow, at: 0, effectiveRange: nil))
     }
+
+    func testShortVersionTitlesAndPostDescriptionPrecedence() throws {
+        func makeItem(_ clip: String, label: String?, postDescription: String? = nil) -> FinalItem {
+            FinalItem(FinalsData.Version(
+                clipId: clip, label: label, position: nil, filename: nil, duration: nil, mediaType: "video",
+                captions: nil, madeAt: nil, name: label, note: nil, width: nil, height: nil, itemId: "it_\(clip)",
+                postDescription: postDescription
+            ))
+        }
+
+        // Strips repeated piece title prefix and keeps concise version tags
+        let prefixed = [
+            makeItem("1", label: "RollingCues_v1"),
+            makeItem("2", label: "RollingCues_v2"),
+            makeItem("3", label: "RollingCues_v3"),
+        ]
+        XCTAssertEqual(shortVersionTitles(for: prefixed, pieceTitle: "RollingCues"), ["v1", "v2", "v3"])
+        XCTAssertEqual(shortVersionTitles(for: prefixed, pieceTitle: "Rolling cues"), ["v1", "v2", "v3"])
+        XCTAssertEqual(shortVersionTitles(for: prefixed, pieceTitle: "Different title"), ["v1", "v2", "v3"])
+
+        // Replaces generic clip-<id> fallbacks and disambiguates duplicate names
+        let unnamed = [makeItem("abc", label: nil), makeItem("def", label: nil)]
+        XCTAssertEqual(shortVersionTitles(for: unnamed, pieceTitle: "Sleep routine"), ["Version 1", "Version 2"])
+        let dupes = [makeItem("1", label: "Cut"), makeItem("2", label: "Cut")]
+        XCTAssertEqual(shortVersionTitles(for: dupes, pieceTitle: "Sleep routine"), ["Cut (1)", "Cut (2)"])
+
+        // Piece item's own postDescription wins over linked session's version and main descriptions
+        struct Pieces: Decodable { let pieces: [Piece] }
+        let core = FinalsData(core: try JSONDecoder().decode(Pieces.self, from: corePieces).pieces).showable
+        let coreItem = FinalItem(try XCTUnwrap(core.stacks.first?.versions.first))
+        XCTAssertEqual(coreItem.postDescription?.hasPrefix("Three cues before a roll."), true)
+        let link = FinalsLinks.Link(
+            sessionId: "s1",
+            description: "Main caption",
+            versions: ["it_1": .init(text: "Workshop version caption")],
+            describing: ["it_2"]
+        )
+        XCTAssertEqual(ownPostDescription(for: "it_1", own: "Direct piece caption", link: link), "Direct piece caption")
+        XCTAssertEqual(ownPostDescription(for: "it_1", own: "", link: link), "Workshop version caption")
+        XCTAssertNil(ownPostDescription(for: "it_2", own: nil, link: link))
+        XCTAssertEqual(postDescription(for: "it_2", own: nil, link: link, docs: []), "Main caption")
+        XCTAssertEqual(link.describing, ["it_2"])
+
+        // Describe status JSON decodes cleanly
+        let statusData = Data(#"{"status":"running","targets":["it_1","it_2"],"completed":["it_1"],"sessionId":"s1","linked":true}"#.utf8)
+        let status = try JSONDecoder().decode(FinalsDescribeStatus.self, from: statusData)
+        XCTAssertEqual(status.status, "running")
+        XCTAssertEqual(status.targets, ["it_1", "it_2"])
+        XCTAssertEqual(status.completed, ["it_1"])
+        XCTAssertEqual(status.sessionId, "s1")
+        XCTAssertEqual(status.linked, true)
+    }
 }

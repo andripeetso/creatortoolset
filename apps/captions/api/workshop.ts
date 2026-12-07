@@ -46,7 +46,7 @@ import { deleteWorkspaceContents, WorkspaceBusy, workspaceContents } from "./lib
 import type { ClaudeSession, ClipRef, FileRef, GenerateInput, ImageRef, PastedRef, TurnStep } from "./lib/workshop/types";
 import { ATTACH_EXT, attachedFile, messageAttachments } from "./lib/workshop/attached";
 import type { AuditMeta, AuditTarget, Chat, ChatMessage, DocKind, Document, DraftKind, DraftMeta, Framework, KnowledgeFile, KnowledgeSource, LoadedSource, Posting, Project, Proposal, ResearchNote, Rule, SessionMeta, SessionStatus, SourcePart } from "./lib/workshop/types";
-import { type AuditInput, LIMITS, okId, parseAuditInput, parseDocCreate, parseDocPatch, parseFrameworkInput, parseGenerateInput, parseLayoutRequest, parseProjectInput, PROJECT_COLORS, parseRuleInput, parseSessionPatch, parseSources, parseTurnInput } from "./lib/workshop/validate";
+import { type AuditInput, LIMITS, okId, parseAuditInput, parseDocCreate, parseDocPatch, parseFrameworkInput, parseGenerateInput, parseLayoutRequest, parseProjectInput, PROJECT_COLORS, parseRuleInput, parseSessionPatch, parseSources, parseTurnInput, VERSION_KEY } from "./lib/workshop/validate";
 import { setSessionStatus, TURN_STOPPED } from "./lib/workshop/types";
 import { readWorkPrefs } from "./work-prefs";
 import { emitEvent, onEvent } from "./lib/events";
@@ -98,7 +98,8 @@ import { type EditPair, chatPairs, editsFile, mergeLog, pairsOf, renderPairs } f
 import { buildLinesPrompt, parseLines } from "./lib/workshop/lines";
 import { buildAsidePrompt } from "./lib/workshop/aside";
 import { clipContext, externalLibraryRef, libraryRef } from "./library/attach";
-import { addToFinals, finalsCollectionId, finalsLinkedTo, linkFinalsPiece } from "./library/finals";
+import { addToFinals, finalsCollectionId, finalsLinkedTo, finalsPieceForDescribe, linkFinalsPiece, syncFinalsItemDescription, type FinalsPieceDescribeTarget } from "./library/finals";
+import { listEditsFromIndex } from "./editor/store-index";
 import { finalsUpload, libraryDb } from "./library/db";
 import { addRole, ensureLibrary, libraryRole } from "./library/access";
 import { resolveCarouselType, visualizeCarousel } from "../src/lib/carousel-visualize";
@@ -1421,8 +1422,9 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       await transcribeMissing(tagged);
       await pull(tagged.map((postId) => ({ postId, parts: ["transcript", "caption"] as SourcePart[] })));
     }
+    const captionOnly = !!ask.captionFor || askedOnlyForCaption(ask.text);
     // Asked about the audience (or comments switched on): the comments come in without a round trip.
-    if (!askedOnlyForCaption(ask.text) && (ask.comments === true || wantsComments(ask.text))) {
+    if (!captionOnly && (ask.comments === true || wantsComments(ask.text))) {
       await pull(ids.map((postId) => ({ postId, parts: ["comments"] as SourcePart[] })));
     }
 
@@ -1448,7 +1450,6 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     // gets the web tools for it below; elsewhere it runs first and the answer builds on its findings.
     const approvedWeb = ask.web?.trim() || "";
     let loadedAccount: AccountContext | null = null;
-    const captionOnly = askedOnlyForCaption(ask.text);
     const account = await ownAccountContextFor(user, projectAccount(project), { cadence: false });
     const askPasted = await readPasted(session.id, ask.pasted);
     // the pieces as the author saw them when they wrote: a line they gave their own version of is kept from these
@@ -1489,7 +1490,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     // other pieces (caption-examples.ts), so the writer doesn't copy research footnotes it was shown
     // a turn for one Finals version: every version of the piece with its facts, the one this description is for marked
     const captionVersion = ask.captionFor ? await captionVersionFor(session.id, doc.id, ask.captionFor) : undefined;
-    const captionExamples = askedForCaption(ask.text)
+    const captionExamples = (ask.captionFor || askedForCaption(ask.text))
       ? captionExamplesFor(own?.posts ?? [], (await listDocs(session.id)).filter((d) => d.id !== doc.id && d.caption?.text.trim()).map((d) => d.caption!.text), doc.kind)
       : undefined;
     // On the Mac the turn reads a folder with everything; on the API key, the packed prompt below. A caption turn
@@ -1651,7 +1652,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
           const fresh = part.edits.slice(applied);
           await updateDoc(session.id, doc.id, (d) => {
             if (!versionBefore) versionBefore = d.headVersion ?? snapshot(d, `${d.dirty ? "your edits " : ""}before: ${ask.text.slice(0, 80)}`).id;
-            const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(fresh, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "" }), { since, read: doc.blocks }));
+            const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(fresh, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "", captionOnly }), { since, read: doc.blocks }));
             blockIds.push(...r.blockIds);
             noteSkipped(r.skipped);
           });
@@ -1811,7 +1812,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       await progress({ stage: "applying" }, true);
       await updateDoc(session.id, target.id, (d) => {
         if (!created && !versionBefore) versionBefore = d.headVersion ?? snapshot(d, `${d.dirty ? "your edits " : ""}before: ${ask.text.slice(0, 80)}`).id;
-        const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(rest, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "" }), { since, read: doc.blocks }));
+        const r = onVersion(d, ask.captionFor, () => applyEdits(d, gateCompanionEdits(rest, { message: ask.text, caption: d.caption?.text ?? "", pinned: d.pinned?.text ?? "", captionOnly }), { since, read: doc.blocks }));
         blockIds.push(...r.blockIds);
         noteSkipped(r.skipped);
       });
@@ -1822,6 +1823,14 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       await updateDoc(session.id, target.id, (d) => {
         versionAfter = snapshot(d, `after: ${ask.text.slice(0, 80)}`).id;
       });
+      if (blockIds.includes("caption")) {
+        const after = await readDoc(session.id, target.id);
+        if (after && ask.captionFor) {
+          syncFinalsItemDescription(ask.captionFor, session.owner, after.captions?.[ask.captionFor]?.text ?? null);
+        } else if (after && libraryDb().prepare("SELECT 1 FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL LIMIT 1").get(session.id)) {
+          announce(session.owner, "library");
+        }
+      }
     }
     await updateDoc(session.id, doc.id, (d) => markEditsSeen(d, since));
     // a line of the piece they gave their own version of in this message is kept like a rewrite on the page (edit-log.ts)
@@ -3392,6 +3401,14 @@ workshopApp.patch("/sessions/:id/docs/:docId", async (c) => {
       }
     });
     if (!doc) return c.json({ error: "Not found" }, 404);
+    if (patch.captions) {
+      for (const [key, text] of Object.entries(patch.captions)) {
+        syncFinalsItemDescription(key, meta.owner, text);
+      }
+    }
+    if (patch.caption !== undefined && libraryDb().prepare("SELECT 1 FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL LIMIT 1").get(meta.id)) {
+      announce(meta.owner, "library");
+    }
     if (!byKey && (patch.blocks || patch.caption !== undefined || patch.pinned !== undefined || patch.hooks !== undefined)) await keepRewrites(meta.owner, doc, meta.projectId);
     return c.json(publicDoc(doc));
   } catch (e) {
@@ -3408,6 +3425,48 @@ workshopApp.get("/sessions/:id/docs/:docId/finals", async (c) => {
   return c.json({ versions: [...finalsLinkedTo(meta.id, docId, mainId), ...(await pluginFinalsVersions(meta.id, docId, mainId))] });
 });
 
+/** Write or rewrite post descriptions for several versions of a piece in sequence. */
+workshopApp.post("/sessions/:id/docs/:docId/describe-versions", async (c) => {
+  const user = c.get("user");
+  const meta = await ownedSession(c.req.param("id"), user);
+  if (!meta) return c.json({ error: "Not found" }, 404);
+  if (!aiOn(user)) return c.json({ error: "Needs an AI provider" }, 400);
+  const docId = c.req.param("docId");
+  const doc = await readDoc(meta.id, docId);
+  if (!doc || doc.kind === "notes") return c.json({ error: "Piece not found" }, 404);
+  const body = (await c.req.json().catch(() => null)) as { keys?: unknown; rewrite?: unknown } | null;
+  const rewrite = body?.rewrite === true;
+  const rawKeys = Array.isArray(body?.keys) ? body.keys : [];
+  const keys = [...new Set(rawKeys.filter((k): k is string => typeof k === "string" && VERSION_KEY.test(k)))].slice(0, 12);
+  if (!keys.length) return c.json({ error: "Pick at least one version" }, 400);
+  if ((await readChat(meta.id)).messages.some(turnRunning)) return c.json({ error: "Still working on the last message" }, 409);
+  const todo = rewrite ? keys : keys.filter((k) => !doc.captions?.[k]?.text?.trim());
+  if (!todo.length) return c.json({ ok: true, keys: [] });
+  const owner = findUser(meta.owner);
+  if (!owner) return c.json({ error: "Not found" }, 404);
+  const turnAi = aiScope.getStore();
+  const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
+  void inJob([meta.owner, user.username], async () => {
+    const mainId = (await mainPiece(meta.id))?.id;
+    for (const key of todo) {
+      const current = await readDoc(meta.id, docId);
+      if (!current) break;
+      if (!rewrite && current.captions?.[key]?.text?.trim()) continue;
+      const all = await captionVersionsList(meta.id, docId, mainId, current, todo);
+      const target = all.find((v) => v.key === key) ?? { key, label: customVersionLabel(key, current.captions?.[key]?.label), facts: "post description version" };
+      if (!(await describeVersion(runMeta, owner, current, target, all, rewrite))) break;
+      if (await lastTurnError(meta.id)) break;
+    }
+  }, meta.id);
+  return c.json({ ok: true, keys: todo }, 202);
+});
+
+async function lastTurnError(sessionId: string): Promise<string | null> {
+  const msgs = (await readChat(sessionId)).messages;
+  const last = [...msgs].reverse().find((m) => m.role === "assistant");
+  return last?.status === "error" ? (last.error || "The AI provider did not finish this reply") : null;
+}
+
 /** The piece as a turn for one Finals version sees it: that version's own post description as the piece's (a copy). */
 function withVersionCaption(doc: Document, key: string): Document {
   const copy: Document = { ...doc };
@@ -3417,11 +3476,35 @@ function withVersionCaption(doc: Document, key: string): Document {
   return copy;
 }
 
-/** The Finals versions of the piece with their facts, when `key` is one of them (else no caption version). */
+function customVersionLabel(key: string, stored?: string): string {
+  if (stored?.trim()) return stored.trim();
+  const m = /^v(\d+)$/i.exec(key);
+  return m ? `Version ${m[1]}` : key;
+}
+
+async function captionVersionsList(sessionId: string, docId: string, mainId: string | undefined, doc: Document | null, extraKeys: string[] = []) {
+  const finals = [...finalsLinkedTo(sessionId, docId, mainId), ...(await pluginFinalsVersions(sessionId, docId, mainId))];
+  const seen = new Set(finals.map((v) => v.key));
+  const customKeys = [...Object.keys(doc?.captions ?? {}), ...extraKeys].filter((k) => VERSION_KEY.test(k) && !seen.has(k));
+  const custom: Array<{ key: string; label: string; facts: string }> = [];
+  for (const k of customKeys) {
+    if (seen.has(k)) continue;
+    seen.add(k);
+    custom.push({ key: k, label: customVersionLabel(k, doc?.captions?.[k]?.label), facts: "post description version" });
+  }
+  return [...finals, ...custom].map((v) => {
+    const desc = doc?.captions?.[v.key]?.text?.trim();
+    return { ...v, ...(desc ? { description: desc } : {}) };
+  });
+}
+
+/** The versions of the piece (linked Finals plus any custom version tabs) with their facts and existing descriptions. */
 async function captionVersionFor(sessionId: string, docId: string, key: string) {
-  const mainId = (await mainPiece(sessionId))?.id;
-  const all = [...finalsLinkedTo(sessionId, docId, mainId), ...(await pluginFinalsVersions(sessionId, docId, mainId))];
-  return all.some((v) => v.key === key) ? { current: key, versions: all } : undefined;
+  if (!VERSION_KEY.test(key)) return undefined;
+  const [main, doc] = await Promise.all([mainPiece(sessionId), readDoc(sessionId, docId)]);
+  const versions = await captionVersionsList(sessionId, docId, main?.id, doc, [key]);
+  const mainDescription = doc?.caption?.text?.trim() || undefined;
+  return versions.some((v) => v.key === key) ? { current: key, versions, ...(mainDescription ? { mainDescription } : {}) } : undefined;
 }
 
 // ---- Finals pieces linked to a session, for the library grid: the session status, the piece's post description and
@@ -3435,6 +3518,29 @@ export interface WorkshopFinal {
   versions: Record<string, { text: string; label?: string; author: "ai" | "user" }>;
   sessionId: string;
   status?: SessionStatus;
+  /** Version keys (or "__main__") currently having post descriptions generated for this piece. */
+  describing?: string[];
+}
+
+export interface FinalsDescribeJob {
+  owner: string;
+  status: "running" | "done" | "error";
+  targets: string[];
+  completed: string[];
+  current?: string;
+  error?: string;
+  sessionId?: string;
+  updatedAt: number;
+}
+
+const finalsDescribeJobs = new Map<string, FinalsDescribeJob>();
+const DESCRIBE_JOB_TTL_MS = 30 * 60_000;
+
+function pruneDescribeJobs() {
+  const cutoff = Date.now() - DESCRIBE_JOB_TTL_MS;
+  for (const [id, job] of finalsDescribeJobs) {
+    if (job.status !== "running" && job.updatedAt < cutoff) finalsDescribeJobs.delete(id);
+  }
 }
 
 export async function workshopFinalsFor(username: string): Promise<Record<string, WorkshopFinal>> {
@@ -3464,12 +3570,15 @@ export async function workshopFinalsFor(username: string): Promise<Record<string
       if (text) versions[it.id] = { text, label: it.label ?? own?.label, author: own?.author ?? "user" };
     }
     const share = shares.find(([, s]) => s.finals?.pieceId === row.id);
+    const job = finalsDescribeJobs.get(row.id);
+    const describing = job && job.status === "running" && job.owner === username ? job.targets.filter((k) => !job.completed.includes(k)) : undefined;
     out[row.id] = {
       description: doc?.caption?.text ?? "",
       versions,
       sessionId: meta.id,
       status: meta.status,
       ...(share ? { token: share[0], files: inSlideOrder(share[1].deliveries ?? []) } : {}),
+      ...(describing?.length ? { describing } : {}),
     };
   }
   return out;
@@ -3489,9 +3598,344 @@ export async function workshopSessionFinals(sessionId: string, owner: string, do
   };
 }
 
+/** Normalize a piece, file, or session title for cross-app matching ("Piece_v1.mp4" → "piece"). */
+function normPieceKey(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/\.[a-z0-9]{2,5}$/i, "")
+    .replace(/[\s._-]+(v\d+|version[\s._-]*\d+|final[\s._-]*\d*|cut[\s._-]*\d*|draft[\s._-]*\d*)$/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+/** Find a matching Workshop session for a Finals piece across explicit links, share links, and session titles/folders. */
+async function findWorkshopForFinals(piece: FinalsPieceDescribeTarget, user: SessionUser, hintSessionId?: string): Promise<{ meta: SessionMeta; doc: Document } | null> {
+  const trySession = async (sessionId: string | null | undefined, docId?: string | null) => {
+    if (!sessionId) return null;
+    const meta = await ownedSession(sessionId, user);
+    if (!meta) return null;
+    const main = await mainPiece(meta.id);
+    const doc = (docId && (await readDoc(meta.id, docId))) || main;
+    if (!doc) return null;
+    return { meta, doc };
+  };
+
+  const direct = await trySession(piece.workshopSession, piece.workshopDoc);
+  if (direct) return direct;
+  const hinted = await trySession(hintSessionId);
+  if (hinted) return hinted;
+
+  const shares = await readShares();
+  const shareHit = Object.values(shares).find((s) => s.finals?.pieceId === piece.id && s.sessionId);
+  if (shareHit?.sessionId) {
+    const fromShare = await trySession(shareHit.sessionId);
+    if (fromShare) return fromShare;
+  }
+
+  const keys = new Set([piece.label, ...piece.items.flatMap((it) => [it.label, it.title])].map(normPieceKey).filter((k) => k.length >= 3));
+  if (!keys.size) return null;
+  const sessions = (await ownSessions(user.username))
+    .filter((s) => s.status !== "shelved")
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const s of sessions) {
+    if (keys.has(normPieceKey(s.title)) || (s.finalsDir && keys.has(normPieceKey(s.finalsDir)))) {
+      const hit = await trySession(s.id);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/** Generate post descriptions for a standalone Finals piece (no Workshop session) using clip transcripts, Media Library descriptions, AI Editor scripts, and workspace brand voice. */
+async function describeFinalsStandalone(
+  piece: FinalsPieceDescribeTarget,
+  targets: FinalsPieceDescribeTarget["items"],
+  user: SessionUser,
+  rewrite: boolean,
+  job: FinalsDescribeJob,
+): Promise<void> {
+  const wsId = await currentWorkspaceId(user);
+  const project = await projectForAi(wsId ?? undefined, user);
+  const own = await ownPostsForWorkshop(user, projectAccount(project)).catch(() => null);
+  const account = await ownAccountContextFor(user, projectAccount(project), { cadence: false });
+  const pieceKeys = new Set([piece.label, ...piece.items.flatMap((it) => [it.label, it.title])].map(normPieceKey).filter((k) => k.length >= 3));
+  const matchingEdit = pieceKeys.size
+    ? listEditsFromIndex<{ name?: string; title?: string; brief?: string; script?: string }>({ owner: user.username }).find(
+        (e) => pieceKeys.has(normPieceKey(e.name ?? e.title)),
+      )
+    : undefined;
+  const written = new Map<string, string>();
+  for (const it of piece.items) {
+    if (it.postDescription?.trim()) written.set(it.id, it.postDescription.trim());
+  }
+  const kind: DocKind = piece.kind === "carousel" ? "carousel" : piece.kind === "ad" ? "ad" : "reel";
+  const captionExamples = captionExamplesFor(own?.posts ?? [], [], kind);
+
+  for (const item of targets) {
+    job.current = item.id;
+    job.updatedAt = Date.now();
+    const clip = item.assetId && item.versionId ? await clipContext(user.username, { assetId: item.assetId, versionId: item.versionId }) : null;
+    const blockParts: string[] = [];
+    if (matchingEdit?.script?.trim()) blockParts.push(`Script:\n${matchingEdit.script.trim()}`);
+    if (matchingEdit?.brief?.trim()) blockParts.push(`Brief:\n${matchingEdit.brief.trim()}`);
+    if (clip?.transcript?.trim()) blockParts.push(`Transcript:\n${clip.transcript.trim()}`);
+    if (clip?.description?.text?.trim()) blockParts.push(`Video description:\n${clip.description.text.trim()}`);
+    const bodyText = blockParts.join("\n\n") || `Final piece "${piece.label}" (${item.label ?? item.title ?? "version"}).`;
+    const synthetic = newDocument("finals-temp", "finals-temp", kind, piece.label);
+    synthetic.blocks = [{ id: "b1", text: bodyText, author: "user", at: Date.now() }];
+    const existing = written.get(item.id);
+    if (existing) synthetic.caption = { text: existing, author: "user", at: Date.now() };
+    const versions = piece.items.map((it) => ({
+      key: it.id,
+      label: [piece.label, it.label].filter(Boolean).join(" · "),
+      facts: [it.title ? `file ${it.title}` : "", it.kind ?? "", it.n ? `version ${it.n}` : ""].filter(Boolean).join(", "),
+      ...(written.get(it.id) ? { description: written.get(it.id) } : {}),
+    }));
+    const vLabel = [piece.label, item.label].filter(Boolean).join(" · ");
+    const message = `${rewrite && existing ? "Rewrite" : "Write"} the post description for version ${vLabel}.`;
+    const prompt = buildTurnPrompt({
+      project: project ?? undefined,
+      account: account ?? undefined,
+      frameworks: [],
+      rules: [],
+      doc: synthetic,
+      others: [],
+      pinned: [],
+      sources: [],
+      history: [],
+      message,
+      captionVersion: { current: item.id, versions },
+      captionExamples,
+      plainVoice: !own?.posts.length,
+    });
+    const plan = await completeWithFallback(prompt.system, prompt.user, undefined, parseTurn, workshopAi(user));
+    const captionEdit = plan.edits.find((e) => e.op === "set_caption");
+    const text = (captionEdit && "text" in captionEdit ? captionEdit.text : plan.reply).trim();
+    if (!text) throw new Error("The AI returned an empty post description");
+    written.set(item.id, text);
+    syncFinalsItemDescription(item.id, user.username, text);
+    job.completed.push(item.id);
+    job.updatedAt = Date.now();
+  }
+}
+
 /** Mounted under /api/library (boot.ts), so it sits behind the Media Library tool gate. */
 export const workshopLibraryApp = new Hono<{ Variables: AuthVars }>();
 workshopLibraryApp.get("/workshop", async (c) => c.json({ pieces: await workshopFinalsFor(c.get("user").username) }));
+
+/** Check the status of an in-flight or recent Finals post-description generation job. */
+workshopLibraryApp.get("/finals/:pieceId/describe", (c) => {
+  pruneDescribeJobs();
+  const user = c.get("user");
+  const job = finalsDescribeJobs.get(c.req.param("pieceId"));
+  if (!job || job.owner !== user.username) return c.json({ status: "idle", targets: [], completed: [] });
+  return c.json({
+    status: job.status,
+    targets: job.targets,
+    completed: job.completed,
+    current: job.current,
+    error: job.error,
+    sessionId: job.sessionId,
+  });
+});
+
+/** Request post description(s) for a Finals piece (one version or all). Finds linked or matching Workshop sessions automatically, or writes from the clip's transcript/description + workspace voice. */
+workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
+  pruneDescribeJobs();
+  const user = c.get("user");
+  if (!aiOn(user)) return c.json({ error: "Needs an AI provider" }, 400);
+  const pieceId = c.req.param("pieceId");
+  const body = (await c.req.json().catch(() => null)) as {
+    versionKey?: unknown;
+    all?: unknown;
+    rewrite?: unknown;
+    sessionId?: unknown;
+    docId?: unknown;
+    versionLabel?: unknown;
+    versionKeys?: unknown;
+  } | null;
+
+  const existingJob = finalsDescribeJobs.get(pieceId);
+  if (existingJob && existingJob.owner === user.username && existingJob.status === "running") {
+    return c.json({ ok: true, status: "running", targets: existingJob.targets, completed: existingJob.completed, sessionId: existingJob.sessionId }, 202);
+  }
+
+  const versionKey = typeof body?.versionKey === "string" && VERSION_KEY.test(body.versionKey) ? body.versionKey : undefined;
+  const all = body?.all === true;
+  const rewrite = body?.rewrite === true;
+  const hintSessionId = typeof body?.sessionId === "string" && okId(body.sessionId) ? body.sessionId : undefined;
+  const hintDocId = typeof body?.docId === "string" && okId(body.docId) ? body.docId : undefined;
+  const turnAi = aiScope.getStore();
+
+  const piece = await finalsPieceForDescribe(pieceId, user.username);
+  if (piece) {
+    if (!piece.items.length) return c.json({ error: "This piece has no versions yet" }, 400);
+    const linked = await findWorkshopForFinals(piece, user, hintSessionId);
+    if (linked && !piece.workshopSession) {
+      await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username, finalsKindOf(linked.doc.kind));
+    }
+    const existingText = (item: FinalsPieceDescribeTarget["items"][number]) =>
+      item.postDescription?.trim() || linked?.doc.captions?.[item.id]?.text?.trim() || "";
+    let targets: FinalsPieceDescribeTarget["items"];
+    if (versionKey && !all) {
+      const hit = piece.items.find((it) => it.id === versionKey);
+      if (!hit) return c.json({ error: "Version not found" }, 404);
+      targets = [hit];
+    } else {
+      const wanted = all ? piece.items : piece.items.length === 1 ? piece.items : piece.items;
+      targets = rewrite ? wanted : wanted.filter((it) => !existingText(it));
+      if (!targets.length) return c.json({ ok: true, status: "done", targets: [], completed: [], sessionId: linked?.meta.id });
+    }
+
+    const job: FinalsDescribeJob = {
+      owner: user.username,
+      status: "running",
+      targets: targets.map((t) => t.id),
+      completed: [],
+      sessionId: linked?.meta.id,
+      updatedAt: Date.now(),
+    };
+    finalsDescribeJobs.set(pieceId, job);
+    announce(user.username, "library");
+
+    void inJob([user.username], async () => {
+      try {
+        if (linked) {
+          const ownerRecord = findUser(linked.meta.owner);
+          if (!ownerRecord) throw new Error("Session owner not found");
+          const runMeta = turnAi ? { ...linked.meta, ai: turnAi } : linked.meta;
+          const mainId = (await mainPiece(linked.meta.id))?.id;
+          for (const item of targets) {
+            job.current = item.id;
+            job.updatedAt = Date.now();
+            const currentDoc = (await readDoc(linked.meta.id, linked.doc.id)) ?? linked.doc;
+            const allVersions = await captionVersionsList(linked.meta.id, currentDoc.id, mainId, currentDoc, targets.map((t) => t.id));
+            const target = allVersions.find((v) => v.key === item.id) ?? {
+              key: item.id,
+              label: [piece.label, item.label].filter(Boolean).join(" · "),
+              facts: [item.title ? `file ${item.title}` : "", item.kind ?? "", item.n ? `version ${item.n}` : ""].filter(Boolean).join(", "),
+            };
+            const started = await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite);
+            if (!started) throw new Error("Content Workshop is busy with another message right now");
+            const turnErr = await lastTurnError(linked.meta.id);
+            if (turnErr) throw new Error(turnErr);
+            job.completed.push(item.id);
+            job.updatedAt = Date.now();
+          }
+        } else {
+          await describeFinalsStandalone(piece, targets, user, rewrite, job);
+        }
+        job.status = "done";
+        job.current = undefined;
+        job.updatedAt = Date.now();
+      } catch (e) {
+        job.status = "error";
+        job.error = errorMessage(e);
+        job.current = undefined;
+        job.updatedAt = Date.now();
+      } finally {
+        announce(user.username, "library");
+      }
+    }, linked?.meta.id ?? pieceId);
+
+    return c.json({ ok: true, status: "running", targets: job.targets, completed: job.completed, sessionId: job.sessionId }, 202);
+  }
+
+  // Plug-in studio Finals piece (not in core SQLite pieces): route directly to its Workshop session when provided
+  if (hintSessionId) {
+    const meta = await ownedSession(hintSessionId, user);
+    const ownerRecord = meta ? findUser(meta.owner) : null;
+    const main = meta ? await mainPiece(meta.id) : null;
+    const doc = meta ? ((hintDocId && (await readDoc(meta.id, hintDocId))) || main) : null;
+    if (!meta || !ownerRecord || !doc) return c.json({ error: "Not found" }, 404);
+    const rawList = Array.isArray(body?.versionKeys)
+      ? body.versionKeys
+          .filter((x): x is { key: string; label?: string } => !!x && typeof x === "object" && typeof (x as { key?: unknown }).key === "string" && VERSION_KEY.test((x as { key: string }).key))
+          .slice(0, 12)
+      : [];
+    const targetKeys = all && rawList.length
+      ? rawList.map((x) => ({ key: x.key, label: typeof x.label === "string" && x.label.trim() ? x.label.trim() : customVersionLabel(x.key) }))
+      : versionKey
+        ? [{ key: versionKey, label: typeof body?.versionLabel === "string" && body.versionLabel.trim() ? body.versionLabel.trim() : customVersionLabel(versionKey) }]
+        : [{ key: "__main__", label: doc.title }];
+    const filtered = !rewrite && all
+      ? targetKeys.filter((t) => !(t.key === "__main__" ? doc.caption?.text?.trim() : doc.captions?.[t.key]?.text?.trim()))
+      : targetKeys;
+    if (!filtered.length) return c.json({ ok: true, status: "done", targets: [], completed: [], sessionId: meta.id });
+
+    const job: FinalsDescribeJob = {
+      owner: user.username,
+      status: "running",
+      targets: filtered.map((t) => t.key),
+      completed: [],
+      sessionId: meta.id,
+      updatedAt: Date.now(),
+    };
+    finalsDescribeJobs.set(pieceId, job);
+    const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
+
+    void inJob([meta.owner, user.username], async () => {
+      try {
+        for (const t of filtered) {
+          job.current = t.key;
+          job.updatedAt = Date.now();
+          const currentDoc = (await readDoc(meta.id, doc.id)) ?? doc;
+          if (t.key === "__main__") {
+            const now = Date.now();
+            const ask: ChatMessage = { id: randomUUID(), role: "user", text: rewrite ? "Another take of the post description." : "Write the post description.", at: now, docId: currentDoc.id, auto: true, status: "done" };
+            const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: currentDoc.id, status: "thinking" };
+            if (!(await startTurn(meta.id, [ask, reply]))) throw new Error("Content Workshop is busy with another message right now");
+            await runTurn(runMeta, sessionOf(ownerRecord), ask, reply.id);
+          } else {
+            const allVersions = await captionVersionsList(meta.id, currentDoc.id, main?.id, currentDoc, filtered.map((x) => x.key));
+            const target = allVersions.find((v) => v.key === t.key) ?? { key: t.key, label: t.label, facts: "post description version" };
+            if (!(await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite))) {
+              throw new Error("Content Workshop is busy with another message right now");
+            }
+          }
+          const turnErr = await lastTurnError(meta.id);
+          if (turnErr) throw new Error(turnErr);
+          job.completed.push(t.key);
+          job.updatedAt = Date.now();
+        }
+        job.status = "done";
+        job.current = undefined;
+        job.updatedAt = Date.now();
+      } catch (e) {
+        job.status = "error";
+        job.error = errorMessage(e);
+        job.current = undefined;
+        job.updatedAt = Date.now();
+      } finally {
+        announce(user.username, "library");
+      }
+    }, meta.id);
+
+    return c.json({ ok: true, status: "running", targets: job.targets, completed: job.completed, sessionId: meta.id }, 202);
+  }
+
+  return c.json({ error: "Not found" }, 404);
+});
+
+// ---- Finals → Workshop: mirror manual Finals edits back into the linked Workshop document's version caption.
+onEvent("finals.caption.changed", ({ sessionId, docId, itemId, owner, text }) => {
+  void (async () => {
+    const meta = await readSession(sessionId);
+    if (!meta || meta.owner !== owner) return;
+    const main = await mainPiece(sessionId);
+    const targetId = (docId && (await readDoc(sessionId, docId)) ? docId : null) ?? main?.id;
+    if (!targetId) return;
+    const updated = await updateDoc(sessionId, targetId, (d) => {
+      const next = { ...(d.captions ?? {}) };
+      if (text.trim()) next[itemId] = { text, author: "user", at: Date.now() };
+      else delete next[itemId];
+      if (Object.keys(next).length) d.captions = next;
+      else delete d.captions;
+    });
+    if (updated) announce(owner, "workshop");
+  })().catch((e) => console.warn("[workshop] finals caption sync", e));
+});
 
 // ---- Finals → Workshop: one AI post description per linked version. Off unless FINALS_AUTO_DESCRIBE=1 (the owner
 // approves a sample first); an asked-once ledger (piece_items.describe_asked_at) keeps each version to one turn.
@@ -3541,8 +3985,10 @@ export async function describeVersion(
   piece: Document,
   v: { key: string; label: string },
   all: Array<{ key: string; label: string; facts: string }>,
+  rewrite = false,
 ): Promise<boolean> {
-  const text = [`Write the post description for version ${v.label} in Finals.`, "", "The versions in Finals:", ...all.map((x) => `- ${x.label}: ${x.facts}`)].join("\n");
+  const verb = rewrite ? "Rewrite" : "Write";
+  const text = [`${verb} the post description for version ${v.label}.`, "", "Versions:", ...all.map((x) => `- ${x.label}${x.facts ? `: ${x.facts}` : ""}`)].join("\n");
   const now = Date.now();
   const ask: ChatMessage = { id: randomUUID(), role: "user", text, at: now, docId: piece.id, captionFor: v.key, auto: true, status: "done" };
   const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: piece.id, status: "thinking" };
