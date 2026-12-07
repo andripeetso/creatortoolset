@@ -53,6 +53,7 @@ import {
 import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput } from "./revise";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
+import { soundSql } from "./sfx";
 import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
 import { edlTracks, toEdl } from "./edl";
 import { formatOf, fromSentBack, SentBackRefused, sentBackSummary } from "./sent-back";
@@ -997,7 +998,7 @@ async function clearCritiqueOnly(editId: string, name: string): Promise<void> {
 /**
  * Prepares a draft before queueing a render: when `stage` is true (AI-initiated round-1 staging), sets `due: 1`
  * so `previewStep` pauses before `fileInReview` and `worker.ts` queues `critique` for round-1 self-fix; otherwise
- * clears any stranded `critiqueOnly` flag so manual renders file directly to Review after deterministic QC.
+ * clears any stranded `critiqueOnly` or `due` flag so manual renders file directly to Review after deterministic QC.
  */
 async function prepareRenderStaging(editId: string, name: string, stage: boolean): Promise<void> {
   const d = readDraft(editId, name);
@@ -1007,7 +1008,9 @@ async function prepareRenderStaging(editId: string, name: string, stage: boolean
     await markDraft(editId, name, { ...rest, due: 1 });
     return;
   }
-  await clearCritiqueOnly(editId, name);
+  if (!d.critiqueOnly && !d.due) return;
+  const { critiqueOnly: _co, due: _due, ...rest } = d;
+  await markDraft(editId, name, rest);
 }
 
 /** Each named version's cards run again (cards → post → sound/preview → Review), keeping V1 and V2 as they are. */
@@ -1290,7 +1293,7 @@ editorApp.post("/:id/stop", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);
   stopEdit(r.e.id);
-  await Promise.all(draftNames(r.e.id).map((name) => clearCritiqueOnly(r.e.id, name)));
+  await Promise.all(draftNames(r.e.id).map((name) => prepareRenderStaging(r.e.id, name, false)));
   return c.json(viewFor(r));
 });
 
@@ -1829,10 +1832,20 @@ async function libraryClips(user: string, workspaceId: string, raw: unknown): Pr
   const db = libraryDb();
   const out: Record<string, TimelineSource> = {};
   for (const id of ids) {
-    const row = db.prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(id) as { title: string; kind: string; probe: string | null } | undefined;
+    const row = db
+      .prepare(
+        `SELECT a.title, a.kind, v.probe,
+                ${soundSql("music")} AS is_music,
+                ${soundSql("effect")} AS is_effect
+         FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
+      )
+      .get(id) as { title: string; kind: string; probe: string | null; is_music: number; is_effect: number } | undefined;
     const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
     if (!isProbeReady(row, probe)) return `${row?.title ?? "A clip"} is not ready yet`;
-    out[id] = sourceOf(id, row!.title, probe!, row!.kind);
+    const src = sourceOf(id, row!.title, probe!, row!.kind);
+    if (row!.is_music) src.soundKind = "music";
+    else if (row!.is_effect) src.soundKind = "effect";
+    out[id] = src;
   }
   return out;
 }

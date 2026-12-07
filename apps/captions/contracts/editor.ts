@@ -518,6 +518,8 @@ export interface TimelineSource {
   localSize?: number;
   /** media kind for local clips and library stills */
   mediaKind?: "video" | "audio" | "image";
+  /** library sound classification (`"music"` when tagged music or in the Music collection) so short music stings stay on A2 */
+  soundKind?: "music" | "effect";
 }
 
 /** True when a timeline source is a local file edited in place before Media Library ingest. */
@@ -557,6 +559,8 @@ export interface Timeline {
   processing?: Record<string, unknown>;
   /** a planned edit (api/editor/plan.ts): the kind it is, in the brief's words, and its texts (seconds on the timeline). Absent: cut around speech */
   plan?: { kind: string; texts?: PlanText[] };
+  /** last audio mix preset applied by `mixTimelineAudio` so repeated calls stay idempotent */
+  audioMixPreset?: string;
 }
 
 /*

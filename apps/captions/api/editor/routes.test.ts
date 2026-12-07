@@ -1606,6 +1606,45 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     );
     expect(mockJson).toHaveBeenCalledWith(`/api/editor/${id}/drafts/v1/render`, "POST", { stage: true });
     expect(out).toMatchObject({ id, draft: "v1", queued: true, stage: true });
+
+    // Manual POST /render (default stage: false) clears a stranded due: 1 left by an earlier staged render
+    const unstageRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, {});
+    expect(unstageRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBeUndefined();
+    settle(id);
+
+    // Stopping an edit while a staged render is queued also clears due: 1 so future critiques/renders aren't blocked
+    const stagedAgain = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, { stage: true });
+    expect(stagedAgain.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBe(1);
+    const stopRes = await call("maker", "POST", `/api/editor/${id}/stop`);
+    expect(stopRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBeUndefined();
+  });
+
+  it("populates soundKind from library tags in libraryClips so tagged short music stings stay on A2", async () => {
+    const db = libraryDb();
+    db.exec(`
+      INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at) VALUES
+        ('ast_sting_m', 'lib_a', 'audio', 'Outro Button', 'ver_sting_m', 'maker', 0, NULL);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at, probe) VALUES
+        ('ver_sting_m', 'ast_sting_m', 1, 'k_sting_m', 500, 'h_sting_m', 'ready', 'maker', 0, '{"duration":3,"width":0,"height":0,"fps":0,"rotation":0,"format":"wav","vcodec":"","pixFmt":"","acodec":"pcm_s16le"}');
+      INSERT INTO asset_tags (asset_id, tag, source) VALUES ('ast_sting_m', 'music', 'user');
+    `);
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    settle(id);
+    await saveDraft(id, "v1", { timeline: sampleTl(120), notes: [] });
+
+    const cutRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, {
+      render: false,
+      sources: ["ver_sting_m"],
+      edits: [{ key: "A2:new1", label: "Outro Button", add: { track: "A2", src: "ver_sting_m", in: 0, rec: 0, len: 90 } }],
+    });
+    expect(cutRes.status).toBe(200);
+    const saved = readDraft(id, "v1")!.timeline;
+    expect(saved.sources.ver_sting_m?.soundKind).toBe("music");
+    expect(saved.tracks.A2.items.some((i) => i.src === "ver_sting_m")).toBe(true);
+    expect(saved.tracks.A3.items.some((i) => i.src === "ver_sting_m")).toBe(false);
   });
 });
 

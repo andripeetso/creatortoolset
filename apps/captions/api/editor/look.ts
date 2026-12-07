@@ -18,7 +18,7 @@ import { fillZoom, fitted, pathAt } from "./framing";
 import { alphaDecoderArgs, edgeCropOf, extractOverlayPng, isOpaqueFullFrame, localFiles, previewFile, previewSigPath, timelineSignature, type EdgeCrop, type RenderItem, type TimelineSignatureOptions } from "./preview";
 import { fileFor, foldersOf, type FileRow } from "./reach";
 import { filedAs, gradeOf, ownerOf, readDraft, readEdit, type EditMeta } from "./store";
-import { stemsFor, stemsForSync } from "./voice-mix";
+import { stemsFor } from "./voice-mix";
 
 export { extractOverlayPng };
 
@@ -556,13 +556,7 @@ export function verifiedCompositedMp4(
       : edit?.bundle?.grade && edit.bundle.grade !== "none"
         ? edit.bundle.grade
         : null;
-  const mix =
-    sigOpts?.mix !== undefined
-      ? sigOpts.mix
-      : (() => {
-          const s = edit ? stemsForSync(edit, variant, tl) : null;
-          return s && s.set.voice !== "off" ? { voice: s.set.voice, key: s.key } : null;
-        })();
+  const mix = sigOpts?.mix ?? null;
   const resolvedOpts: TimelineSignatureOptions = {
     grade: sigOpts?.grade ?? null,
     bundleGrade,
@@ -827,7 +821,8 @@ export async function lookAt(
           }
           try {
             const isAlphaSrc = Boolean(tl.sources[ov.src]?.alpha);
-            const isTranslucent = ((ov.item as RenderItem).opacity ?? 1) < 0.999;
+            const isTranslucent =
+              ((ov.item as RenderItem).opacity ?? 1) < 0.999 || Boolean((ov.item as RenderItem).keys?.opacity?.length);
             if (ovFramed || !isAlphaSrc || isTranslucent) {
               const vf = framingFilter(tl, ov.item, ov.elapsedS, { tile: TILE, clear: true });
               overlays.push(await extractLocalFrame(ovTarget.src, ov.inS, vf, { still: ovTarget.still, alpha: isAlphaSrc, format: "png", signal: opts.signal, deadline }));

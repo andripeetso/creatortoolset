@@ -10,11 +10,10 @@ import {
   type Track,
 } from "../../contracts/editor";
 import type { FramingMode } from "../../contracts/editor-policy";
-import { nameWords, sfxTypeOf } from "../library/sfx-type";
 import { duckKeyframes, speechSpansOf, type KeyedItem } from "./bed";
 import { clampFades } from "./edits";
 import { fitted, frameForMode, panLimit, pathIn, tiltFor, tiltLimit } from "./framing";
-import { SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
+import { looksLikeSfxOnMusicTrack, SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
 
 export const FRAMING_MODES = ["fill", "fit", "blur_bg", "letterbox"] as const;
 
@@ -30,9 +29,6 @@ const AUDIO_PRESET_LEVELS: Record<AudioMixPreset, { sfxDb: number; musicDb: numb
 
 const AUDIO_GAIN_MIN_DB = -60;
 const AUDIO_GAIN_MAX_DB = 12;
-const SFX_AUTO_ROUTE_MAX_S = 8;
-const SFX_EXTRA_WORDS = new Set(["sfx", "foley", "stinger", "ambience", "ambient", "fx", "soundeffect", "soundeffects"]);
-const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing"]);
 
 const clampAudioGain = (db: number): number => Math.max(AUDIO_GAIN_MIN_DB, Math.min(AUDIO_GAIN_MAX_DB, db));
 
@@ -174,15 +170,9 @@ export interface MixTimelineAudioResult {
 
 function looksLikeMisplacedSfx(tl: Timeline, item: Item): boolean {
   const src = tl.sources[item.src];
-  if (src && isStillSource(src)) return false;
-  const hint = [item.src, src?.name ?? ""].filter(Boolean).join(" ");
-  const words = nameWords(hint);
-  if (sfxTypeOf(hint, 99) !== null || words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hint)) {
-    return true;
-  }
-  if (words.some((w) => MUSIC_WORDS.has(w))) return false;
   const durS = tl.fps > 0 ? item.len / tl.fps : 0;
-  return durS > 0 && durS <= SFX_AUTO_ROUTE_MAX_S;
+  const explicitGain = (item as Item & { gain_db?: number }).gain_db ?? item.gainDb;
+  return looksLikeSfxOnMusicTrack(src, { hintParts: [item.src], durS, explicitGain });
 }
 
 function ensureTrack(tracks: Record<string, Track | undefined>, tid: AnyTrackId): Track {
@@ -276,8 +266,12 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
   }
 
   // 3. Normalize SFX gains (preserving intentional per-cue gain tiers via relative preset delta) and clamp all audio gains to [-60, 12]
-  const defaultSfxDb = AUDIO_PRESET_LEVELS.voice_first.sfxDb; // -12 dB reference baseline
-  const presetDeltaDb = preset.sfxDb - defaultSfxDb;
+  const prevPresetName: AudioMixPreset =
+    tl.audioMixPreset && tl.audioMixPreset in AUDIO_PRESET_LEVELS
+      ? (tl.audioMixPreset as AudioMixPreset)
+      : "voice_first";
+  const prevSfxDb = AUDIO_PRESET_LEVELS[prevPresetName].sfxDb;
+  const presetDeltaDb = preset.sfxDb - prevSfxDb;
   for (const tid of timelineTrackIds(tracks as Record<string, Track | undefined>)) {
     if (!tid.startsWith("A")) continue;
     const tr = tracks[tid];
@@ -293,7 +287,7 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
             : undefined;
       if (isSfx) {
         if (normalize) {
-          // Raw unmixed SFX (unset or 0 dB) receive preset.sfxDb; intentionally tiered SFX keep their relative offset.
+          // Raw unmixed SFX (unset or 0 dB) receive preset.sfxDb; intentionally tiered SFX shift by delta from prior preset (idempotent).
           const targetDb =
             curGain === undefined || Math.abs(curGain) < 1e-6
               ? preset.sfxDb
@@ -321,7 +315,7 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
   }
 
   // 4. Music normalization + dynamic ducking on A2
-  const nextTl: Timeline = { ...tl, tracks: tracks as Timeline["tracks"] };
+  const nextTl: Timeline = { ...tl, tracks: tracks as Timeline["tracks"], ...(normalize ? { audioMixPreset: presetName } : {}) };
   const speechSpans = duckMusic ? speechSpansOf(nextTl) : [];
   if (tracks.A2?.items.length) {
     // Base silence level is up to +10 dB above ducked target (capped at -6 dB) so ducked speech level hits preset.musicDb

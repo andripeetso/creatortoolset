@@ -1185,6 +1185,26 @@ describe("timelineSignature + composited / staged_framed lookAt", () => {
       expect(cornerPx[0]!).toBeLessThan(60);
       expect(centerPx[0]!).toBeGreaterThan(180);
       expect(centerPx[2]!).toBeLessThan(60);
+
+      // 3. Alpha source with keyframed keys.opacity (and no static opacity) still routes through framingFilter
+      const keyOpacityTl: Timeline = {
+        ...makeTl({ keys: { opacity: [[0, 0.5], [2, 0.5]] } } as Partial<Item>),
+        sources: {
+          bg: { name: "BG", fps: 25, versionId: "bg", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/bg-blue.png" },
+          fg: { name: "FG", fps: 25, versionId: "fg", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", alpha: true, file: "cards/fg-red.png" },
+        },
+      };
+      await saveDraft(editId, "v1", { timeline: keyOpacityTl, notes: [] });
+      const keyRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+      expect(keyRes.source).toBe("staged_framed");
+      const keyImg = await loadImage(Buffer.from(keyRes.images[0]!, "base64"));
+      const sc3 = createCanvas(keyImg.width, keyImg.height);
+      const sg3 = sc3.getContext("2d");
+      sg3.drawImage(keyImg, 0, 0);
+      const keyPx = sg3.getImageData(128, 20 + 128, 1, 1).data;
+      // Red blended at keyframed 50% over Blue -> purple (both R and B present > 80)
+      expect(keyPx[0]!).toBeGreaterThan(80);
+      expect(keyPx[2]!).toBeGreaterThan(80);
     },
     30_000,
   );

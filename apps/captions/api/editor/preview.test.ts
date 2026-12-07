@@ -19,6 +19,12 @@ vi.mock("./subject", async (actual) => {
 });
 const subject = await import("./subject");
 
+vi.mock("./audio-qc", async (actual) => {
+  const real = await actual<typeof import("./audio-qc")>();
+  return { ...real, analyzeAudioQc: vi.fn(real.analyzeAudioQc) };
+});
+const audioQcMod = await import("./audio-qc");
+
 const { blobs, libraryDb } = await import("../library/db");
 const { enqueueJob } = await import("../library/jobs");
 const { readMeta, setApproval } = await import("../review");
@@ -1191,6 +1197,40 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     const meta = await readMeta(rev!.assetId);
     const v = meta?.versions.find((x) => x.n === rev!.n);
     expect(v?.notes?.some((line) => /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(line)) || after.critique?.fails.length).toBeTruthy();
+
+    // If a subsequent render cannot run audio QC (unchecked: true), prior Audio QC failure must NOT be wiped or marked ok
+    vi.mocked(audioQcMod.analyzeAudioQc).mockResolvedValueOnce({
+      ok: true,
+      unchecked: true,
+      error: "ebur128 timed out",
+      issues: [],
+    });
+    await previewStep({
+      edit: e,
+      variant: "v1",
+      signal: new AbortController().signal,
+      job: {
+        id: 2,
+        library_id: "lib_a",
+        edit_id: e.id,
+        version_id: `${e.id}:v1`,
+        kind: "preview",
+        state: "running",
+        actor: "mem-a",
+        attempts: 1,
+        run_after: 0,
+        lease_until: null,
+        device: null,
+        error: null,
+        created_at: 0,
+        started_at: 0,
+        done_at: null,
+      },
+    });
+    const afterUnchecked = readDraft(e.id, "v1")!;
+    expect(afterUnchecked.notes.some((n) => n === `${AUDIO_QC_NOTE}unchecked (ebur128 timed out)`)).toBe(true);
+    expect(afterUnchecked.critique?.ok).toBe(false);
+    expect(afterUnchecked.critique?.fails.some((f) => f.n === 0 && /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why))).toBe(true);
   }, 60_000);
 });
 

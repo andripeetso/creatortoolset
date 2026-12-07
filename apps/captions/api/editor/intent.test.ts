@@ -276,6 +276,49 @@ describe("mixTimelineAudio", () => {
     }
     expect(count).toBe(8);
   });
+
+  it("is idempotent on repeated preset calls, restores baseline when switching back, and keeps music stings on A2", () => {
+    const tl = makeTimeline({
+      sources: {
+        jingle: src("jingle", "Holiday Jingle 5s", { w: 0, h: 0, mediaKind: "audio", dur: 150 }),
+        taggedMusic: src("taggedMusic", "Outro Button", { w: 0, h: 0, mediaKind: "audio", dur: 120, soundKind: "music" }),
+        hit: src("hit", "Impact Hit", { w: 0, h: 0, mediaKind: "audio", dur: 30 }),
+      },
+      tracks: {
+        V1: { name: "Speaker", items: [] },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: {
+          name: "Music",
+          items: [
+            { src: "jingle", in: 0, len: 150, rec: 0, gainDb: -16 },
+            { src: "taggedMusic", in: 0, len: 120, rec: 150, gainDb: 0 },
+          ],
+        },
+        A3: {
+          name: "Sound effects",
+          // Intentional custom SFX gain (-10 dB): punchy (+4 vs voice_first) -> -6 dB
+          items: [{ src: "hit", in: 0, len: 20, rec: 60, gainDb: -10 }],
+        },
+      },
+    });
+
+    const first = mixTimelineAudio(tl, { preset: "punchy", duckMusic: false });
+    expect(first.timeline.audioMixPreset).toBe("punchy");
+    expect(first.timeline.tracks.A3.items[0]!.gainDb).toBe(-6);
+    // Both 5s jingle and soundKind: "music" clips stay on A2
+    expect(first.timeline.tracks.A2.items.map((i) => i.src)).toEqual(["jingle", "taggedMusic"]);
+
+    // Second call with the same preset must not stack another +4 dB delta
+    const second = mixTimelineAudio(first.timeline, { preset: "punchy", duckMusic: false });
+    expect(second.timeline.audioMixPreset).toBe("punchy");
+    expect(second.timeline.tracks.A3.items[0]!.gainDb).toBe(-6);
+
+    // Switching back to voice_first restores the original -10 dB tier
+    const back = mixTimelineAudio(second.timeline, { preset: "voice_first", duckMusic: false });
+    expect(back.timeline.audioMixPreset).toBe("voice_first");
+    expect(back.timeline.tracks.A3.items[0]!.gainDb).toBe(-10);
+  });
 });
 
 describe("arrangeTimelineSections", () => {

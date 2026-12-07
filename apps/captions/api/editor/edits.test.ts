@@ -1052,6 +1052,57 @@ describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
       { rec: 60, len: 30, speaker: "Host" },
     ]);
   });
+
+  it("scales reframed overlay pathIn by item speed when V1 reorder splits a speed-adjusted overlay and keeps soundKind: 'music' on A2", () => {
+    const t = three();
+    // three() has V1 shots: [0..30) in=100, [30..60) in=200, [60..90) in=300 at 30 fps
+    t.sources.R.dur = 300;
+    t.sources.TAGGED_MUS = {
+      versionId: "TAGGED_MUS",
+      name: "Short Button",
+      fps: 30,
+      tc: 0,
+      dur: 90,
+      w: 0,
+      h: 0,
+      mediaKind: "audio",
+      soundKind: "music",
+    };
+    // 2x speed overlay spanning [0..60) timeline frames -> 4.0s of source time ([0..4s])
+    t.tracks.V2.items = [
+      {
+        src: "R",
+        in: 0,
+        len: 60,
+        rec: 0,
+        speed: 2,
+        path: [
+          { t: 0, x: 0.2 },
+          { t: 2, x: 0.6 },
+          { t: 4, x: 0.8 },
+        ],
+      },
+    ];
+
+    // Reorder shot 2 (V1:30) to index 0 -> splits V2 overlay at rec=30 (offsetFrames=30, spd=2 -> 2.0s source time)
+    const out = make(t, { key: "V1:30", reorder: 0 });
+    const pieces = [...out.tracks.V2.items].sort((a, b) => a.rec - b.rec);
+    expect(pieces).toHaveLength(2);
+    // Piece from shot 2 [30..60) moved to rec=0: source offset = (30 * 2) / 30 = 2.0s, piece dur = 2.0s -> path starts at x=0.6 and ends at x=0.8
+    expect(pieces[0]).toMatchObject({ rec: 0, len: 30, in: 60, speed: 2 });
+    expect(pieces[0]!.path?.[0]).toEqual({ t: 0, x: 0.6 });
+    expect(pieces[0]!.path?.at(-1)).toEqual({ t: 2, x: 0.8 });
+    // Piece from shot 1 [0..30) moved to rec=30: source offset = 0s, piece dur = 2.0s -> path starts at x=0.2 and ends at x=0.6
+    expect(pieces[1]).toMatchObject({ rec: 30, len: 30, in: 0, speed: 2 });
+    expect(pieces[1]!.path?.[0]).toEqual({ t: 0, x: 0.2 });
+    expect(pieces[1]!.path?.at(-1)).toEqual({ t: 2, x: 0.6 });
+
+    // A short clip explicitly tagged soundKind: "music" stays on A2 even without music words or explicit gain
+    const { edits } = sanitizeItemEdits(t, [
+      edit({ key: "A2:m1", label: "Short Button", add: { track: "A2", src: "TAGGED_MUS", in: 0, rec: 0, len: 90 } }),
+    ]);
+    expect(edits[0]!.add?.track).toBe("A2");
+  });
 });
 
 

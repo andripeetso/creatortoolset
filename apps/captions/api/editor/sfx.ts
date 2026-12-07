@@ -2,10 +2,10 @@ import { existsSync } from "node:fs";
 import type { EditPlan } from "../../contracts/edit-plan";
 import type { SfxStyle } from "../../contracts/editor-policy";
 import { SFX_TYPES, type SfxType } from "../../contracts/sfx";
-import type { TimelineSource } from "../../contracts/editor";
+import { isStillSource, type TimelineSource } from "../../contracts/editor";
 import { SOUNDS } from "../../contracts/library";
 import { blobs, libraryDb } from "../library/db";
-import { sfxTypeOf } from "../library/sfx-type";
+import { nameWords, sfxTypeOf } from "../library/sfx-type";
 import { probeAudioOnsetS, type ProbeSummary } from "../library/media/probe";
 import { sourceOf } from "./timeline";
 
@@ -27,6 +27,32 @@ export type SfxTrackId = (typeof SFX_TRACKS)[number];
 export const SFX_ANTISTACK_SAME_S = 0.25;
 /** Minimum same-type separation (seconds) even when layering is enabled. */
 const SFX_ANTISTACK_MIN_S = 0.04;
+
+const SFX_AUTO_ROUTE_MAX_S = 8;
+const SFX_EXTRA_WORDS = new Set(["sfx", "foley", "stinger", "ambience", "ambient", "fx", "soundeffect", "soundeffects"]);
+const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing", "jingle"]);
+
+/**
+ * Shared classifier for deciding whether a clip placed on `A2` is actually a misplaced SFX cue that should
+ * route to `A3..A9`. Respects library music tags/folders (`soundKind === "music"`), local `Music/` folders,
+ * music keywords (including short jingles/stings), and explicit caller gain on `A2`.
+ */
+export function looksLikeSfxOnMusicTrack(
+  src: TimelineSource | undefined,
+  opts: { hintParts: Array<string | undefined>; durS: number; explicitGain?: unknown },
+): boolean {
+  if (src && isStillSource(src)) return false;
+  if (src?.soundKind === "effect") return true;
+  const hintText = [...opts.hintParts, src?.name].filter(Boolean).join(" ");
+  const words = nameWords(hintText);
+  const inMusicFolder = /(?:^|[/\\])music(?:[/\\]|$)/i.test(src?.localPath ?? "");
+  const hasMusicWord = src?.soundKind === "music" || inMusicFolder || words.some((w) => MUSIC_WORDS.has(w));
+  const hasExplicitSfxWord = words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hintText);
+  if (hasMusicWord && !hasExplicitSfxWord) return false;
+  if (sfxTypeOf(hintText, 99) !== null || hasExplicitSfxWord) return true;
+  if (typeof opts.explicitGain === "number" && Number.isFinite(opts.explicitGain)) return false;
+  return opts.durS > 0 && opts.durS <= SFX_AUTO_ROUTE_MAX_S;
+}
 
 const SUSTAINED_TYPES = new Set<SfxType>(["riser"]);
 
@@ -204,10 +230,13 @@ export function typeOf(tags: string[], name: string, seconds: number): SfxType |
   return tags.find(isType) ?? sfxTypeOf(name, seconds);
 }
 
-/** The library's sound effects, as the workspace's music is found: tagged `sound effect` or in the Sound effects folder. */
-const effectSql = `(EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id = a.id AND t.tag = '${SOUNDS.effect.tag}')
+/** SQL predicate matching library assets tagged or filed as a given `SOUNDS` kind (`"music"` or `"effect"`). */
+export const soundSql = (kind: keyof typeof SOUNDS) =>
+  `(EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id = a.id AND t.tag = '${SOUNDS[kind].tag}')
   OR a.id IN (SELECT ci.asset_id FROM collection_items ci JOIN collections c ON c.id = ci.collection_id
-    WHERE c.library_id = a.library_id AND c.parent_id IS NULL AND c.name = '${SOUNDS.effect.folder}'))`;
+    WHERE c.library_id = a.library_id AND c.parent_id IS NULL AND c.name = '${SOUNDS[kind].folder}'))`;
+
+const effectSql = soundSql("effect");
 
 const ONSET_ALIGN_TYPES = new Set<SfxType>(["whoosh", "riser", "swipe", "hit", "pop", "transition"]);
 const onsetCache = new Map<string, number>();
@@ -226,6 +255,7 @@ export function librarySounds(libraryId: string): SfxSound[] {
     const tags = (tagsOf.all(r.id) as Array<{ tag: string }>).map((t) => t.tag);
     const src = sourceOf(r.id, r.title, probe);
     if (src.dur <= 0) continue;
+    src.soundKind = "effect";
     const onsetS =
       typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS) && probe.onsetS > 0
         ? probe.onsetS

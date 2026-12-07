@@ -1,11 +1,10 @@
 import { DEFAULT_EYELINE, defaultTrackName, isOverlayTrack, isStillSource, isTrackId, timelineTrackIds, TRACKS, type AnyTrackId, type EdjTrans, type Item, type Timeline, type TimelineSource, type Track } from "../../contracts/editor";
 import { editedSpan, isEdgeCrop, playPlan, splitView, type EdgeCrop, type ItemEdit, type TakeSwap, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
-import { nameWords, sfxTypeOf } from "../library/sfx-type";
 import { coverZoom } from "./broll";
 import type { PathKey } from "./framing";
 import { centreOn, fillZoom, fitted, panLimit, pathIn, pickKey, tiltFor, tiltLimit, windowOf } from "./framing";
-import { SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
+import { looksLikeSfxOnMusicTrack, SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
 
 /**
  * A draft on Review's timeline, and the hand/agent edits cut into the draft's next version with no AI.
@@ -430,11 +429,8 @@ export function timelineDiff(before: Timeline, after: Timeline): string[] {
   return out;
 }
 
-const SFX_AUTO_ROUTE_MAX_S = 8;
 const AUDIO_GAIN_MIN_DB = -60;
 const AUDIO_GAIN_MAX_DB = 12;
-const SFX_EXTRA_WORDS = new Set(["sfx", "foley", "stinger", "ambience", "ambient", "fx", "soundeffect", "soundeffects"]);
-const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing", "jingle"]);
 const isSfxTrack = (t: string): t is SfxTrackId => (SFX_TRACKS as readonly string[]).includes(t);
 const clampAudioGain = (g: number) => Math.max(AUDIO_GAIN_MIN_DB, Math.min(AUDIO_GAIN_MAX_DB, g));
 
@@ -442,27 +438,13 @@ function looksLikeSfxAdd(tl: Timeline, e: ItemEdit): boolean {
   const a = e.add;
   if (!a || a.track !== "A2") return false;
   const src = tl.sources[a.src];
-  if (src && isStillSource(src)) return false;
   const colonIdx = e.key.indexOf(":");
   const keySuffix = colonIdx >= 0 ? e.key.slice(colonIdx + 1) : e.key;
-  const hintText = [e.label, keySuffix, a.src, src?.name ?? ""].filter(Boolean).join(" ");
-  const words = nameWords(hintText);
-  const srcPath = (src as { path?: string; localPath?: string } | undefined)?.path ?? (src as { localPath?: string } | undefined)?.localPath ?? "";
-  const inMusicFolder = /(?:^|[/\\])music(?:[/\\]|$)/i.test(srcPath);
-  const hasMusicWord = inMusicFolder || words.some((w) => MUSIC_WORDS.has(w));
-  const hasExplicitSfxWord = words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hintText);
-  // Explicit music cues or clips inside a Music folder (including short 5s music stings) stay on A2.
-  if (hasMusicWord && !hasExplicitSfxWord) return false;
-  if (sfxTypeOf(hintText, 99) !== null || hasExplicitSfxWord) {
-    return true;
-  }
-  // Respect caller's explicit A2 music gain when no SFX keyword is present.
-  const explicitGain = (e as { gain?: unknown; gainDb?: unknown; gain_db?: unknown }).gain ?? (e as { gainDb?: unknown }).gainDb ?? (e as { gain_db?: unknown }).gain_db;
-  if (typeof explicitGain === "number" && Number.isFinite(explicitGain)) return false;
   const sfps = src?.fps || tl.fps || 30;
   const spd = typeof e.speed === "number" && Number.isFinite(e.speed) && e.speed > 0 ? e.speed : 1;
   const durS = sfps > 0 && a.len > 0 ? a.len / (sfps * spd) : 0;
-  return durS > 0 && durS <= SFX_AUTO_ROUTE_MAX_S;
+  const explicitGain = (e as { gain?: unknown; gainDb?: unknown; gain_db?: unknown }).gain ?? (e as { gainDb?: unknown }).gainDb ?? (e as { gain_db?: unknown }).gain_db;
+  return looksLikeSfxOnMusicTrack(src, { hintParts: [e.label, keySuffix, a.src], durS, explicitGain });
 }
 
 /**
@@ -1011,7 +993,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
           if (offsetFrames > 0) delete next.fade_in;
           if (pb < rec + len) delete next.fade_out;
           if (placed.path?.length && (offsetFrames > 0 || pieceLen < len)) {
-            const shifted = pathIn(placed.path, offsetFrames / tl.fps, pieceLen / tl.fps);
+            const shifted = pathIn(placed.path, (offsetFrames * spd) / tl.fps, (pieceLen * spd) / tl.fps);
             if (shifted.length) next.path = shifted;
             else delete next.path;
           }

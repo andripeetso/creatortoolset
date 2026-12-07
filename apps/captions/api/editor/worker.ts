@@ -105,8 +105,8 @@ export function stopEdit(editId: string): void {
   for (const r of running.values()) if (r.edit === editId) r.ctl.abort();
   for (const name of draftNames(editId)) {
     const d = readDraft(editId, name);
-    if (d?.critiqueOnly) {
-      const { critiqueOnly: _co, ...rest } = d;
+    if (d?.critiqueOnly || d?.due) {
+      const { critiqueOnly: _co, due: _due, ...rest } = d;
       void markDraft(editId, name, rest).catch(() => {});
     }
   }

@@ -870,11 +870,19 @@ const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-vers
  * compressed lossless ALAC audio in `.mov` chunks (1-second scrub GOP, 90 kHz timescale), then concat-copied
  * with A2..A9 / unlinked A1 mixed and levelled to -14 LUFS.
  */
-export async function renderPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
+export async function renderPreview(
+  tl: Timeline,
+  files: Record<string, string>,
+  out: string,
+  signal?: AbortSignal,
+  grade?: Cdl,
+  opts?: { writeSig?: boolean },
+): Promise<void> {
+  const writeSig = opts?.writeSig !== false;
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
   if (tl.plan) {
     await renderPlanPreview(tl, files, out, signal, grade);
-    await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
+    if (writeSig) await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     return;
   }
   const [num, den] = frameDuration(tl.fps);
@@ -1196,7 +1204,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
       "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);
-    await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
+    if (writeSig) await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     if (cache) await trimSegments(cache).catch((e) => console.warn(`[editor] segment cache: ${e}`));
   } finally {
     await rm(parts, { recursive: true, force: true });
@@ -1479,16 +1487,12 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   const held = why ? `${HELD_NOTE} (${why})` : followed === "held" ? HELD_NOTE : null;
   if (held && !d.notes.includes(held)) await saveDraft(edit.id, variant, (d = { ...d, notes: [...others, held] }));
   else if (followed && !held) await saveDraft(edit.id, variant, (d = { ...d, timeline: followed as Timeline, notes: [...others, `${AI_NOTE} (framing)`] }));
-  await renderPreview(d.timeline, { ...files, ...postFiles(edit.id, variant) }, out, signal, grade);
+  await renderPreview(d.timeline, { ...files, ...postFiles(edit.id, variant) }, out, signal, grade, { writeSig: false });
   // a voice the person picked plays as the sound step mixed it (voice-mix.ts; mix.m4a comes to a computer with the package)
   const stems = await stemsFor(edit, variant, d.timeline);
   const mixSig = stems && stems.set.voice !== "off" ? { voice: stems.set.voice, key: stems.key } : null;
   if (stems && stems.set.voice !== "off" && !signal.aborted) await withMix(out, stems.dir);
   if (signal.aborted) return;
-  const bundleGrade = edit.bundle?.grade && edit.bundle.grade !== "none" ? edit.bundle.grade : null;
-  if (bundleGrade || mixSig) {
-    await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: mixSig }));
-  }
   // the joined file as Review will play it (docs/video-output-checks-prd.md §4.2): a short, silent, or solid-black one fails the render
   const durS = previewSeconds(d.timeline);
   const checked = await checkRender(out, { duration: durS, sound: true, rejectBlack: true });
@@ -1496,31 +1500,38 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
     await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
     throw new Error(checked.why);
   }
+  const bundleGrade = edit.bundle?.grade && edit.bundle.grade !== "none" ? edit.bundle.grade : null;
+  await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: mixSig }));
   if (d.due || d.critiqueOnly) return;
   // Deterministic pre-file audio QC on all cuts that bypass critiqueStep (/cut, /render, /intent/*, PUT /timeline)
   const audioQc = await analyzeAudioQc(out, { durationS: durS, hasAudioClips: timelineHasAudio(d.timeline), signal });
   if (signal.aborted) return;
-  const qcFails = !audioQc.unchecked
-    ? audioQc.issues.map((i) => ({ n: 0, why: `${AUDIO_QC_FAIL_PREFIX}${i.code}): ${i.detail}` }))
-    : [];
   const prevNotes = d.notes.filter((n) => !n.startsWith(AUDIO_QC_NOTE));
-  const hadStaleQcNote = prevNotes.length !== d.notes.length;
-  const prevFails = d.critique?.fails ?? [];
-  const nonQcFails = prevFails.filter((f) => !(f.n === 0 && f.why.startsWith(AUDIO_QC_FAIL_PREFIX)));
-  const hadStaleQcFail = nonQcFails.length !== prevFails.length;
-  if (qcFails.length > 0) {
-    const qcNote = `${AUDIO_QC_NOTE}${audioQc.issues.map((i) => `${i.code}: ${i.detail}`).join("; ")}`;
-    const nextCritique: Critique = {
-      ...(d.critique ?? { ok: false, fails: [] }),
-      ok: false,
-      fails: [...nonQcFails, ...qcFails],
-    };
-    await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, qcNote], critique: nextCritique }));
-  } else if (hadStaleQcNote || hadStaleQcFail) {
-    const nextCritique = d.critique
-      ? { ...d.critique, fails: nonQcFails, ok: nonQcFails.length === 0 && !d.critique.flow }
-      : undefined;
-    await markDraft(edit.id, variant, (d = { ...d, notes: prevNotes, ...(nextCritique ? { critique: nextCritique } : {}) }));
+  if (audioQc.unchecked) {
+    const uncheckedNote = `${AUDIO_QC_NOTE}unchecked (${audioQc.error ?? "analysis unavailable"})`;
+    if (!d.notes.includes(uncheckedNote)) {
+      await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, uncheckedNote] }));
+    }
+  } else {
+    const qcFails = audioQc.issues.map((i) => ({ n: 0, why: `${AUDIO_QC_FAIL_PREFIX}${i.code}): ${i.detail}` }));
+    const hadStaleQcNote = prevNotes.length !== d.notes.length;
+    const prevFails = d.critique?.fails ?? [];
+    const nonQcFails = prevFails.filter((f) => !(f.n === 0 && f.why.startsWith(AUDIO_QC_FAIL_PREFIX)));
+    const hadStaleQcFail = nonQcFails.length !== prevFails.length;
+    if (qcFails.length > 0) {
+      const qcNote = `${AUDIO_QC_NOTE}${audioQc.issues.map((i) => `${i.code}: ${i.detail}`).join("; ")}`;
+      const nextCritique: Critique = {
+        ...(d.critique ?? { ok: false, fails: [] }),
+        ok: false,
+        fails: [...nonQcFails, ...qcFails],
+      };
+      await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, qcNote], critique: nextCritique }));
+    } else if (hadStaleQcNote || hadStaleQcFail) {
+      const nextCritique = d.critique
+        ? { ...d.critique, fails: nonQcFails, ok: nonQcFails.length === 0 && !d.critique.flow }
+        : undefined;
+      await markDraft(edit.id, variant, (d = { ...d, notes: prevNotes, ...(nextCritique ? { critique: nextCritique } : {}) }));
+    }
   }
   await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);
 }
