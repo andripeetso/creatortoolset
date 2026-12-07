@@ -42,8 +42,12 @@ export interface ProbeSummary {
   country?: string;
   /** the library's own turn on top of `rotation` (the AI's or the person's, api/library/turn.ts); never read from the file */
   turn?: number;
-  /** Peak audio onset/impact lead-in time (seconds) for short audio/SFX clips (<= 10 s), used by SFX placement alignment. */
+  /** Peak audio onset/impact lead-in time (seconds) for short audio/SFX clips (<= 15 s), used by SFX placement alignment. */
   onsetS?: number;
+  /** Active RMS loudness (dBFS) over non-silent frames (> -50 dBFS) for short audio/SFX clips (<= 15 s), used for per-SFX normalization. */
+  activeRmsDbfs?: number;
+  /** Sample peak amplitude (dBFS) for short audio/SFX clips (<= 15 s), used to guard headroom during normalization. */
+  peakDbfs?: number;
 }
 
 const TIMECODE = /^\d\d:\d\d:\d\d[:;]\d\d$/;
@@ -197,21 +201,28 @@ export async function ebmlDocType(file: string): Promise<"matroska" | "webm" | n
   return null;
 }
 
-/** Maximum clip duration (seconds) probed for SFX onset/peak lead-in alignment. */
-const MAX_ONSET_PROBE_S = 10;
+/** Maximum clip duration (seconds) probed for SFX onset lead-in and active loudness metrics. */
+const MAX_ONSET_PROBE_S = 15;
+
+const ACTIVE_RMS_GATE_LIN = 10 ** (-50 / 20); // -50 dBFS active-frame gate
+
+export interface ShortAudioMetrics {
+  onsetS: number;
+  activeRmsDbfs?: number;
+  peakDbfs?: number;
+}
 
 /**
- * Probes the peak audio onset/impact time (seconds) of a short audio/SFX clip (<= 10 s) using
- * 20 ms mono RMS windows (4000 Hz PCM). Finds the first peak plateau within 3 dB of the maximum
- * RMS and returns its center clamped to `[0, dur - 0.05]`, or `0` for instant-attack clips (< 30 ms).
- * Returns `undefined` if decoding fails or duration exceeds 10 s.
+ * Probes peak onset/impact time (`onsetS`), active RMS loudness (`activeRmsDbfs`, across 20 ms
+ * windows above -50 dBFS), and sample peak (`peakDbfs`) of a short audio/SFX clip (<= 15 s)
+ * in a single FFmpeg mono PCM pass. Returns `undefined` if decoding fails or duration exceeds 15 s.
  */
-export async function probeAudioOnsetS(file: string, durationS?: number): Promise<number | undefined> {
+export async function probeShortAudioMetrics(file: string, durationS?: number): Promise<ShortAudioMetrics | undefined> {
   if (typeof durationS === "number" && Number.isFinite(durationS) && (durationS <= 0 || durationS > MAX_ONSET_PROBE_S)) {
     return undefined;
   }
-  const sampleRate = 4000;
-  const windowSamples = 80; // 20 ms at 4000 Hz
+  const sampleRate = 8000;
+  const windowSamples = 160; // 20 ms at 8000 Hz
   const windowSec = windowSamples / sampleRate;
   try {
     const res = await runMediaTool(
@@ -228,18 +239,38 @@ export async function probeAudioOnsetS(file: string, durationS?: number): Promis
 
     const rms = new Float64Array(totalWindows);
     let maxRms = 0;
+    let peak = 0;
+    let activeMeanSqSum = 0;
+    let activeWindows = 0;
     for (let w = 0; w < totalWindows; w++) {
       let sumSq = 0;
       const base = w * windowSamples;
       for (let i = 0; i < windowSamples; i++) {
         const s = buf.readInt16LE((base + i) * 2) / 32768;
+        const abs = Math.abs(s);
+        if (abs > peak) peak = abs;
         sumSq += s * s;
       }
-      const val = Math.sqrt(sumSq / windowSamples);
+      const meanSq = sumSq / windowSamples;
+      const val = Math.sqrt(meanSq);
       rms[w] = val;
       if (val > maxRms) maxRms = val;
+      if (val >= ACTIVE_RMS_GATE_LIN) {
+        activeMeanSqSum += meanSq;
+        activeWindows++;
+      }
     }
-    if (maxRms < 1e-4) return 0;
+    const peakDbfs = peak > 1e-6 ? Math.round(20 * Math.log10(peak) * 10) / 10 : undefined;
+    const activeRms = activeWindows > 0 ? Math.sqrt(activeMeanSqSum / activeWindows) : 0;
+    const activeRmsDbfs = activeRms > 1e-6 ? Math.round(20 * Math.log10(activeRms) * 10) / 10 : undefined;
+
+    if (maxRms < 1e-4) {
+      return {
+        onsetS: 0,
+        ...(activeRmsDbfs !== undefined ? { activeRmsDbfs } : {}),
+        ...(peakDbfs !== undefined ? { peakDbfs } : {}),
+      };
+    }
 
     // First peak plateau within -3 dB (0.7079x) of max RMS, capped at 300 ms plateau so long sustains align to attack.
     const threshold = maxRms * 0.7079;
@@ -250,25 +281,40 @@ export async function probeAudioOnsetS(file: string, durationS?: number): Promis
         break;
       }
     }
-    if (firstIdx < 0) return 0;
-
-    let endIdx = firstIdx;
-    const maxEndIdx = Math.min(totalWindows - 1, firstIdx + 15);
-    while (endIdx + 1 <= maxEndIdx && rms[endIdx + 1]! >= threshold) {
-      endIdx++;
+    let onsetS = 0;
+    if (firstIdx >= 0) {
+      let endIdx = firstIdx;
+      const maxEndIdx = Math.min(totalWindows - 1, firstIdx + 15);
+      while (endIdx + 1 <= maxEndIdx && rms[endIdx + 1]! >= threshold) {
+        endIdx++;
+      }
+      const centerS = ((firstIdx + endIdx) / 2 + 0.5) * windowSec;
+      const effectiveDur =
+        typeof durationS === "number" && Number.isFinite(durationS) && durationS > 0
+          ? durationS
+          : totalSamples / sampleRate;
+      const maxClamped = Math.max(0, effectiveDur - 0.05);
+      const clamped = Math.max(0, Math.min(maxClamped, centerS));
+      const rounded = Math.round(clamped * 1000) / 1000;
+      onsetS = rounded < 0.03 ? 0 : rounded;
     }
-    const centerS = ((firstIdx + endIdx) / 2 + 0.5) * windowSec;
-    const effectiveDur =
-      typeof durationS === "number" && Number.isFinite(durationS) && durationS > 0
-        ? durationS
-        : totalSamples / sampleRate;
-    const maxClamped = Math.max(0, effectiveDur - 0.05);
-    const clamped = Math.max(0, Math.min(maxClamped, centerS));
-    const rounded = Math.round(clamped * 1000) / 1000;
-    return rounded < 0.03 ? 0 : rounded;
+
+    return {
+      onsetS,
+      ...(activeRmsDbfs !== undefined ? { activeRmsDbfs } : {}),
+      ...(peakDbfs !== undefined ? { peakDbfs } : {}),
+    };
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Probes the peak audio onset/impact time (seconds) of a short audio/SFX clip (<= 15 s).
+ * Delegates to `probeShortAudioMetrics` so onset and loudness metrics share one decode pass.
+ */
+export async function probeAudioOnsetS(file: string, durationS?: number): Promise<number | undefined> {
+  return (await probeShortAudioMetrics(file, durationS))?.onsetS;
 }
 
 /** Probes a file with ffprobe, and where it was filmed. Rejects when ffprobe fails or the file is not media. */
@@ -289,11 +335,15 @@ export async function probe(file: string): Promise<ProbeSummary> {
     p.duration = Math.round((n / p.fps) * 1000) / 1000 || 0;
   }
   const isShortAudio = !!p.acodec && (!p.vcodec || !!p.cover) && p.duration > 0 && p.duration <= MAX_ONSET_PROBE_S;
-  const onsetS = isShortAudio ? await probeAudioOnsetS(file, p.duration) : undefined;
+  const shortMetrics = isShortAudio ? await probeShortAudioMetrics(file, p.duration) : undefined;
   const exif = await photoExif(file);
   return {
     ...p,
-    ...(onsetS !== undefined ? { onsetS } : {}),
+    ...(shortMetrics ? {
+      onsetS: shortMetrics.onsetS,
+      ...(shortMetrics.activeRmsDbfs !== undefined ? { activeRmsDbfs: shortMetrics.activeRmsDbfs } : {}),
+      ...(shortMetrics.peakDbfs !== undefined ? { peakDbfs: shortMetrics.peakDbfs } : {}),
+    } : {}),
     ...(p.capturedAt === undefined && exif.takenAt !== undefined ? { capturedAt: exif.takenAt, ...(exif.tz !== undefined ? { tz: exif.tz } : {}) } : {}),
     camera: exif.camera,
     country: (await countryOf(json)) || exif.country,

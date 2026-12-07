@@ -257,6 +257,63 @@ describe("real-FFmpeg SFX onset probing and ±1 frame alignment (REM-06)", () =>
     expect(Math.abs(peakFrame - 60)).toBeLessThanOrEqual(1);
     expect(clip.rec / FPS).toBeCloseTo(1.55, 1);
   }, 20_000);
+
+  it("normalizes hot vs quiet real WAV SFX to consistent effective loudness with peak headroom (GAP-09)", async () => {
+    const { sfxNormalizationDb } = await import("./sfx");
+    const { probe, probeShortAudioMetrics } = await import("../library/media/probe");
+    const { ffmpeg } = await import("../library/media/run");
+    const hotWav = path.join(dir, "hot-rustle.wav");
+    const quietWav = path.join(dir, "quiet-whoosh.wav");
+    // FFmpeg lavfi sine defaults to -20 dBFS peak; +10dB => -10 dBFS peak (~-13 dBFS RMS), -2dB => -22 dBFS peak (~-25 dBFS RMS)
+    await ffmpeg(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6,volume=+10dB", "-c:a", "pcm_s16le", hotWav]);
+    await ffmpeg(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6,volume=-2dB", "-c:a", "pcm_s16le", quietWav]);
+
+    const hotMetrics = await probeShortAudioMetrics(hotWav, 0.6);
+    const quietMetrics = await probeShortAudioMetrics(quietWav, 0.6);
+    expect(hotMetrics?.activeRmsDbfs).toBeDefined();
+    expect(quietMetrics?.activeRmsDbfs).toBeDefined();
+    expect(hotMetrics!.activeRmsDbfs! - quietMetrics!.activeRmsDbfs!).toBeGreaterThan(10);
+
+    const hotProbe = await probe(hotWav);
+    const quietProbe = await probe(quietWav);
+    expect(hotProbe.activeRmsDbfs).toBeDefined();
+    expect(quietProbe.activeRmsDbfs).toBeDefined();
+
+    const hotNorm = sfxNormalizationDb(hotProbe.activeRmsDbfs, hotProbe.peakDbfs);
+    const quietNorm = sfxNormalizationDb(quietProbe.activeRmsDbfs, quietProbe.peakDbfs);
+    expect(hotNorm).toBeLessThan(0);
+    expect(quietNorm).toBeGreaterThan(0);
+
+    // Peak headroom protection: a clip peaking at -2 dBFS can receive at most +0.5 dB boost
+    expect(sfxNormalizationDb(-28, -2)).toBeLessThanOrEqual(0.5);
+
+    const placed = placeSfx(
+      [
+        { at: 1.0, prio: 3, types: ["hit"] },
+        { at: 4.0, prio: 3, types: ["whoosh"] },
+      ],
+      [
+        {
+          type: "hit",
+          src: { versionId: "hot-1", name: "hot-rustle.wav", fps: FPS, tc: 0, dur: 18, w: 0, h: 0 },
+          activeRmsDbfs: hotProbe.activeRmsDbfs,
+          peakDbfs: hotProbe.peakDbfs,
+        },
+        {
+          type: "whoosh",
+          src: { versionId: "quiet-1", name: "quiet-whoosh.wav", fps: FPS, tc: 0, dur: 18, w: 0, h: 0 },
+          activeRmsDbfs: quietProbe.activeRmsDbfs,
+          peakDbfs: quietProbe.peakDbfs,
+        },
+      ],
+      FPS,
+      10 * FPS,
+    );
+    expect(placed).toHaveLength(2);
+    const effectiveHot = hotProbe.activeRmsDbfs! + placed[0]!.gainDb;
+    const effectiveQuiet = quietProbe.activeRmsDbfs! + placed[1]!.gainDb;
+    expect(Math.abs(effectiveHot - effectiveQuiet)).toBeLessThan(1.5);
+  }, 20_000);
 });
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

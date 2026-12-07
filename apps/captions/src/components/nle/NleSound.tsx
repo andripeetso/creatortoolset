@@ -52,8 +52,14 @@ export async function measure(tl: NleTimeline, srcs: string[], onLine: (l: strin
     for (const s of [...left]) {
       const g = got[s];
       if (g?.words) spoken.set(s, g.words);
-      // "" is an answer too (a file under one 400 ms block): measured, with no loudness
-      if (g?.blocks !== undefined) measured.set(s, { blocks: blocksOf(g.blocks) });
+      // "" is an answer too (a file under one 400 ms block): measured, with optional short-clip RMS fallback
+      if (g?.blocks !== undefined) {
+        measured.set(s, {
+          blocks: blocksOf(g.blocks),
+          ...(typeof g.shortLufs === "number" ? { shortLufs: g.shortLufs } : {}),
+          ...(typeof g.peakDbfs === "number" ? { peakDbfs: g.peakDbfs } : {}),
+        });
+      }
       if (g?.blocks !== undefined || g?.error || !g) left.delete(s);
       if (g?.error || !g) failed[s] = g?.error ?? "Not found";
       if (g?.line) lines.push(g.line);

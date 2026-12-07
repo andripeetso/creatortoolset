@@ -6,7 +6,7 @@ import { isStillSource, type TimelineSource } from "../../contracts/editor";
 import { SOUNDS } from "../../contracts/library";
 import { blobs, libraryDb } from "../library/db";
 import { nameWords, sfxTypeOf } from "../library/sfx-type";
-import { probeAudioOnsetS, type ProbeSummary } from "../library/media/probe";
+import { probeShortAudioMetrics, type ProbeSummary, type ShortAudioMetrics } from "../library/media/probe";
 import { sourceOf } from "./timeline";
 
 const isType = (x: string): x is SfxType => (SFX_TYPES as readonly string[]).includes(x);
@@ -159,12 +159,41 @@ export function sfxTypesForCueKind(kind: string): readonly SfxType[] {
   return ["pop", "click", "ding"];
 }
 
+/** Reference active RMS loudness (dBFS) used to level hot vs quiet SFX cues before policy gain. */
+export const SFX_NORM_TARGET_DBFS = -18;
+const SFX_NORM_MAX_DELTA_DB = 12;
+const SFX_NORM_PEAK_CEILING_DB = -1.5;
+
+/**
+ * Computes per-clip loudness normalization delta (dB) so hot SFX (e.g. -10 dBFS) and quiet SFX
+ * (e.g. -20 dBFS) hit consistent perceived loudness before relative policy gain is applied.
+ * Clamped to [-12, +12] dB and bounded so sample peaks never exceed -1.5 dBFS.
+ */
+export function sfxNormalizationDb(
+  activeRmsDbfs?: number,
+  peakDbfs?: number,
+  targetDbfs = SFX_NORM_TARGET_DBFS,
+): number {
+  if (typeof activeRmsDbfs !== "number" || !Number.isFinite(activeRmsDbfs) || activeRmsDbfs < -55) {
+    return 0;
+  }
+  let delta = Math.max(-SFX_NORM_MAX_DELTA_DB, Math.min(SFX_NORM_MAX_DELTA_DB, targetDbfs - activeRmsDbfs));
+  if (typeof peakDbfs === "number" && Number.isFinite(peakDbfs) && peakDbfs + delta > SFX_NORM_PEAK_CEILING_DB) {
+    delta = Math.max(-SFX_NORM_MAX_DELTA_DB, SFX_NORM_PEAK_CEILING_DB - peakDbfs);
+  }
+  return Math.round(delta * 10) / 10;
+}
+
 /** A library sound the Editor may place: its timeline source and type (null: a general sound, placed on no moment). */
 export interface SfxSound {
   src: TimelineSource;
   type: SfxType | null;
   /** Optional audio onset lead-in in seconds; when > 0, shifts placement earlier so the impact aligns with `moment.at`. */
   onsetS?: number;
+  /** Optional measured active RMS loudness (dBFS) for per-SFX loudness normalization. */
+  activeRmsDbfs?: number;
+  /** Optional measured sample peak (dBFS) for peak-protected normalization. */
+  peakDbfs?: number;
 }
 
 /** A moment a sound can mark, in seconds on the cut; `types` in the order to try them; higher `prio` is kept first. */
@@ -239,9 +268,9 @@ export const soundSql = (kind: keyof typeof SOUNDS) =>
 const effectSql = soundSql("effect");
 
 const ONSET_ALIGN_TYPES = new Set<SfxType>(["whoosh", "riser", "swipe", "hit", "pop", "transition"]);
-const onsetCache = new Map<string, number>();
+const metricsCache = new Map<string, ShortAudioMetrics>();
 
-/** The library's sounds with a measured length, newest first (as the music lookup), each with its type and onset lead-in. */
+/** The library's sounds with a measured length, newest first (as the music lookup), each with its type, onset, and active loudness. */
 export function librarySounds(libraryId: string): SfxSound[] {
   const db = libraryDb();
   const rows = db
@@ -256,22 +285,33 @@ export function librarySounds(libraryId: string): SfxSound[] {
     const src = sourceOf(r.id, r.title, probe);
     if (src.dur <= 0) continue;
     src.soundKind = "effect";
+    const cached = metricsCache.get(r.id);
     const onsetS =
       typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS) && probe.onsetS > 0
         ? probe.onsetS
-        : onsetCache.get(r.id);
+        : cached?.onsetS;
+    const activeRmsDbfs =
+      typeof probe.activeRmsDbfs === "number" && Number.isFinite(probe.activeRmsDbfs)
+        ? probe.activeRmsDbfs
+        : cached?.activeRmsDbfs;
+    const peakDbfs =
+      typeof probe.peakDbfs === "number" && Number.isFinite(probe.peakDbfs)
+        ? probe.peakDbfs
+        : cached?.peakDbfs;
     out.push({
       src,
       type: typeOf(tags, r.title, src.dur / src.fps),
       ...(typeof onsetS === "number" && onsetS > 0 ? { onsetS } : {}),
+      ...(typeof activeRmsDbfs === "number" ? { activeRmsDbfs } : {}),
+      ...(typeof peakDbfs === "number" ? { peakDbfs } : {}),
     });
   }
   return out;
 }
 
 /**
- * Lazily computes & caches `onsetS` on existing library SFX whose `ProbeSummary` predates onset probing,
- * persists it back to `asset_versions.probe` so future calls are synchronous, and returns `librarySounds(libraryId)`.
+ * Lazily computes & caches `onsetS`, `activeRmsDbfs`, and `peakDbfs` on existing library SFX whose
+ * `ProbeSummary` predates short-audio probing, persists back to `asset_versions.probe`, and returns `librarySounds(libraryId)`.
  */
 export async function hydrateSoundOnsets(libraryId: string): Promise<SfxSound[]> {
   const db = libraryDb();
@@ -282,16 +322,26 @@ export async function hydrateSoundOnsets(libraryId: string): Promise<SfxSound[]>
   for (const r of rows) {
     if (!r.probe || !r.source_key) continue;
     const probe = JSON.parse(r.probe) as ProbeSummary;
-    if (typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS)) continue;
-    if (onsetCache.has(r.id)) continue;
-    if (probe.duration <= 0 || probe.duration > 10) continue;
+    const hasOnset = typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS);
+    const hasRms = typeof probe.activeRmsDbfs === "number" && Number.isFinite(probe.activeRmsDbfs);
+    if (hasOnset && hasRms) continue;
+    if (metricsCache.has(r.id)) continue;
+    if (probe.duration <= 0 || probe.duration > 15) continue;
     const localPath = await blobs.localCopy(r.source_key).catch(() => "");
     if (!localPath || !existsSync(localPath)) continue;
-    const measured = await probeAudioOnsetS(localPath, probe.duration);
-    if (measured === undefined) continue;
-    onsetCache.set(r.id, measured);
+    const measured = await probeShortAudioMetrics(localPath, probe.duration);
+    if (!measured) continue;
+    metricsCache.set(r.id, measured);
     try {
-      updateProbe.run(JSON.stringify({ ...probe, onsetS: measured }), r.id);
+      updateProbe.run(
+        JSON.stringify({
+          ...probe,
+          onsetS: measured.onsetS,
+          ...(measured.activeRmsDbfs !== undefined ? { activeRmsDbfs: measured.activeRmsDbfs } : {}),
+          ...(measured.peakDbfs !== undefined ? { peakDbfs: measured.peakDbfs } : {}),
+        }),
+        r.id,
+      );
     } catch {
       /* read-only or concurrent DB error: in-memory cache still holds it */
     }
@@ -428,8 +478,13 @@ export function placeSfx(
     const freeTrack = tracks.find((tr) => occupied.get(tr)!.every(([a, b]) => b <= rec || a >= rec + len));
     if (!freeTrack) continue;
 
-    const gainDb = sfxGainDb({ style: opts?.style, gainDb: m.gainDb, type: pick.type, types: m.types });
-    if (gainDb === null) continue;
+    const baseGainDb = sfxGainDb({ style: opts?.style, gainDb: m.gainDb, type: pick.type, types: m.types });
+    if (baseGainDb === null) continue;
+    const normDb =
+      typeof m.gainDb === "number" && Number.isFinite(m.gainDb)
+        ? 0
+        : sfxNormalizationDb(pick.activeRmsDbfs, pick.peakDbfs);
+    const gainDb = Math.round(Math.max(-40, Math.min(6, baseGainDb + normDb)) * 10) / 10;
 
     occupied.get(freeTrack)!.push([rec, rec + len]);
     uses.set(pick.src.versionId, (uses.get(pick.src.versionId) ?? 0) + 1);

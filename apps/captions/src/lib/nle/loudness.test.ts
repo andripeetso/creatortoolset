@@ -133,6 +133,29 @@ describe("Normalize Audio Levels", () => {
     expect(tooShort(t, ["v1", "v2"], short)).toEqual(["v1", "v2"]);
   });
 
+  it("normalizes short (< 0.4 s) clips via active-RMS fallback with peak headroom protection (GAP-10)", () => {
+    const t = tl();
+    t.tracks.A1!.items[0]!.len = 7; // 0.28 s at 25 fps (< 0.4 s)
+    const mShort = new Map<string, Measured>([
+      ["voice", { blocks: new Float32Array(0), shortLufs: -12, peakDbfs: -3 }],
+      ["quiet", flat(20, -26)],
+    ]);
+    expect(tooShort(t, ["v1", "v2"], mShort)).toEqual([]);
+    const out = normalize(t, ["v1", "v2"], -24, false, mShort);
+    expect(out.tracks.A1!.items[0]!.norm_db).toBe(-12); // -24 - (-12) = -12 dB
+    expect(out.tracks.A1!.items[1]!.norm_db).toBe(2);
+
+    // Peak ceiling guard: a short clip at -28 dBFS RMS peaking at -2 dBFS cannot exceed -1.5 dBFS peak (+0.5 dB max)
+    const peaky = new Map<string, Measured>([["voice", { blocks: new Float32Array(0), shortLufs: -28, peakDbfs: -2 }]]);
+    const clamped = normalize(t, ["v1"], -16, false, peaky);
+    expect(clamped.tracks.A1!.items[0]!.norm_db).toBe(0.5);
+
+    // Truly silent short clip (< -55 dBFS) is still skipped as tooShort/silent
+    const silent = new Map<string, Measured>([["voice", { blocks: new Float32Array(0), shortLufs: -70, peakDbfs: -70 }]]);
+    expect(tooShort(t, ["v1"], silent)).toEqual(["v1"]);
+    expect(normalize(t, ["v1"], -24, false, silent).tracks.A1!.items[0]!.norm_db).toBeUndefined();
+  });
+
   it("reads only the blocks the clip plays", () => {
     const two: Measured = { blocks: [...flat(10, -30).blocks, ...flat(10, -10).blocks] };
     const t = tl();

@@ -2351,11 +2351,38 @@ editorApp.get("/:id/clips/:clip", async (c) => {
   const r = await load(c, true);
   const clip = c.req.param("clip");
   if (!r || (await editSources(r.user, [clip])) !== r.e.workspaceId) return notFound(c);
-  const row = libraryDb().prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(clip) as { title: string; kind: string; probe: string | null } | undefined;
-  const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
+  const row = libraryDb().prepare("SELECT a.title, a.kind, v.probe, v.source_key FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(clip) as { title: string; kind: string; probe: string | null; source_key: string | null } | undefined;
+  let probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
   const still = row?.kind === "image" && !!probe && probe.width > 0 && probe.height > 0;
   if (!row || (!probe?.duration && !still)) return c.json({ error: "This clip is not ready yet", code: "conflict" }, 409);
-  return c.json({ source: sourceOf(clip, row.title, probe!, row.kind), sound: still ? false : mayHaveAudio(probe) });
+  const isShortAudio = !still && !!probe.acodec && (!probe.vcodec || !!probe.cover) && probe.duration > 0 && probe.duration <= 15;
+  if (isShortAudio && (probe.onsetS === undefined || probe.activeRmsDbfs === undefined) && row.source_key) {
+    const localPath = await blobs.localCopy(row.source_key).catch(() => "");
+    if (localPath) {
+      const { probeShortAudioMetrics } = await import("../library/media/probe");
+      const metrics = await probeShortAudioMetrics(localPath, probe.duration).catch(() => undefined);
+      if (metrics) {
+        probe = {
+          ...probe,
+          onsetS: metrics.onsetS,
+          ...(metrics.activeRmsDbfs !== undefined ? { activeRmsDbfs: metrics.activeRmsDbfs } : {}),
+          ...(metrics.peakDbfs !== undefined ? { peakDbfs: metrics.peakDbfs } : {}),
+        };
+        try {
+          libraryDb().prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify(probe), clip);
+        } catch {
+          /* non-fatal cache update */
+        }
+      }
+    }
+  }
+  return c.json({
+    source: sourceOf(clip, row.title, probe!, row.kind),
+    sound: still ? false : mayHaveAudio(probe),
+    ...(typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS) ? { onsetS: probe.onsetS } : {}),
+    ...(typeof probe.activeRmsDbfs === "number" && Number.isFinite(probe.activeRmsDbfs) ? { activeRmsDbfs: probe.activeRmsDbfs } : {}),
+    ...(typeof probe.peakDbfs === "number" && Number.isFinite(probe.peakDbfs) ? { peakDbfs: probe.peakDbfs } : {}),
+  });
 });
 
 /** Transcript words for library sources in this edit's workspace (used by nle_state and nle_run live word projection). */

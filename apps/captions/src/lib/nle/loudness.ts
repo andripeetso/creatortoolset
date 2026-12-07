@@ -243,6 +243,10 @@ export const BLOCKS_PER_S = 10;
 /** A source measured whole, played from its start: each 400 ms block's energy (dual mono for a mono file, as it plays). */
 export interface Measured {
   blocks: ArrayLike<number>;
+  /** Fallback active-RMS loudness (dBFS/LUFS) for short clips (< 0.4 s) with zero full EBU R128 blocks. */
+  shortLufs?: number;
+  /** Optional sample peak (dBFS) used to clamp short-clip normalization below -1.5 dBFS headroom. */
+  peakDbfs?: number;
 }
 
 /** What the page has measured, by source key (the timeline's `sources` key). Filled by the editor before it asks. */
@@ -278,28 +282,78 @@ export function clipBlocks(tl: NleTimeline, key: string, m = measured): number[]
   return got ? blocksIn(got, ...playedOf(tl, hit.item)) : null;
 }
 
-/** The sound clips among `keys` that are measured but too short to have a loudness (Normalize leaves them as they are). */
-export const tooShort = (tl: NleTimeline, keys: string[], m = measured) => soundKeys(tl, keys).filter((k) => clipBlocks(tl, k, m)?.length === 0);
+const SHORT_CLIP_SILENCE_FLOOR_DB = -55;
+const SHORT_CLIP_PEAK_CEILING_DB = -1.5;
+
+/** Fallback loudness measurement for a short clip (< 0.4 s) with zero 400 ms R128 blocks; null when unavailable or silent. */
+export function shortClipLufs(tl: NleTimeline, key: string, m = measured): { lufs: number; peakDbfs?: number } | null {
+  const hit = find(tl, key);
+  const got = hit && m.get(hit.item.src);
+  if (!got || typeof got.shortLufs !== "number" || !Number.isFinite(got.shortLufs) || got.shortLufs < SHORT_CLIP_SILENCE_FLOOR_DB) {
+    return null;
+  }
+  return {
+    lufs: got.shortLufs,
+    ...(typeof got.peakDbfs === "number" && Number.isFinite(got.peakDbfs) ? { peakDbfs: got.peakDbfs } : {}),
+  };
+}
+
+/** Clamped gain (dB) to bring a short clip's active RMS to `target` without exceeding -1.5 dBFS peak headroom. */
+function shortClipGain(info: { lufs: number; peakDbfs?: number }, target: number): number {
+  let g = target - info.lufs;
+  if (info.peakDbfs !== undefined && info.peakDbfs + g > SHORT_CLIP_PEAK_CEILING_DB) {
+    g = SHORT_CLIP_PEAK_CEILING_DB - info.peakDbfs;
+  }
+  return Math.round(g * 10) / 10;
+}
+
+/** The sound clips among `keys` that are measured but too short to have a loudness (and have no short-clip RMS fallback). */
+export const tooShort = (tl: NleTimeline, keys: string[], m = measured) =>
+  soundKeys(tl, keys).filter((k) => clipBlocks(tl, k, m)?.length === 0 && shortClipLufs(tl, k, m) === null);
 
 /**
  * Normalize Audio Levels: `norm_db` on each sound clip in `keys` so it plays at `target` LUFS. Independent: each clip
  * on its own loudness. Relative: one gain for all, from their blocks gated together, so they keep their levels to each
- * other. A clip not measured, or silent, is left as it is. Rounded to 0.1 dB.
+ * other. Clips under 0.4 s with a `shortLufs` fallback are normalized via active RMS with -1.5 dBFS peak protection.
+ * A clip not measured, or silent, is left as it is. Rounded to 0.1 dB.
  */
 export function normalize(tl: NleTimeline, keys: string[], target: number, relative: boolean, m = measured): NleTimeline {
   const blocksOf = (k: string) => clipBlocks(tl, k, m);
-  const ks = soundKeys(tl, keys).filter((k) => blocksOf(k)?.length);
+  const ks = soundKeys(tl, keys).filter((k) => {
+    const b = blocksOf(k);
+    return (b && b.length > 0) || (b !== null && shortClipLufs(tl, k, m) !== null);
+  });
   const gainFor = (b: number[]) => {
     const l = gated(b);
     return Number.isFinite(l) ? Math.round((target - l) * 10) / 10 : null;
   };
   if (relative) {
-    const g = gainFor(ks.flatMap((k) => blocksOf(k)!));
+    const combinedBlocks: number[] = [];
+    let highestPeak: number | undefined;
+    for (const k of ks) {
+      const b = blocksOf(k);
+      if (b && b.length > 0) combinedBlocks.push(...b);
+      else {
+        const s = shortClipLufs(tl, k, m);
+        if (s) {
+          combinedBlocks.push(lufsToEnergy(s.lufs));
+          if (s.peakDbfs !== undefined) highestPeak = highestPeak === undefined ? s.peakDbfs : Math.max(highestPeak, s.peakDbfs);
+        }
+      }
+    }
+    let g = gainFor(combinedBlocks);
+    if (g !== null && highestPeak !== undefined && highestPeak + g > SHORT_CLIP_PEAK_CEILING_DB) {
+      g = Math.round((SHORT_CLIP_PEAK_CEILING_DB - highestPeak) * 10) / 10;
+    }
     return g === null ? tl : setItems(tl, ks, { norm_db: g });
   }
   let out = tl;
   for (const k of ks) {
-    const g = gainFor(blocksOf(k)!);
+    const b = blocksOf(k);
+    const g = b && b.length > 0 ? gainFor(b) : (() => {
+      const s = shortClipLufs(tl, k, m);
+      return s ? shortClipGain(s, target) : null;
+    })();
     if (g !== null) out = setItems(out, [k], { norm_db: g });
   }
   return out;

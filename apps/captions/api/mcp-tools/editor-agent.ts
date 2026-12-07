@@ -1187,7 +1187,7 @@ export const editorAgentTools: ToolModule = {
               continue;
             }
             const id = String(sfx.versionId);
-            const clip = await ctx.json<{ source: { fps: number; dur: number } }>(`${path}/clips/${encodeURIComponent(id)}`);
+            const clip = await ctx.json<{ source: { fps: number; dur: number }; onsetS?: number; activeRmsDbfs?: number; peakDbfs?: number }>(`${path}/clips/${encodeURIComponent(id)}`);
             made[i] = { ok: true, id, clip, title: String(sfx.title ?? prompt) };
           } catch (err) {
             if (isSfxTimeout(err)) {
@@ -1226,6 +1226,7 @@ export const editorAgentTools: ToolModule = {
         occupied.get("A3")!.push([rec, end]);
         return "A3";
       };
+      const { sfxNormalizationDb } = await import("../editor/sfx");
       const edits: Args[] = [];
       const sources: string[] = [];
       const waiting: string[] = [];
@@ -1250,22 +1251,31 @@ export const editorAgentTools: ToolModule = {
           return;
         }
         const { id, clip, title } = r;
-        const rec = Math.round((s.at as number) * view.fps);
-        const remRec = cutEndFrames - rec;
         const srcFps = clip.source.fps || view.fps;
+        const onsetS = s.align !== "start" && typeof clip.onsetS === "number" && Number.isFinite(clip.onsetS) && clip.onsetS > 0 ? clip.onsetS : 0;
+        const targetRec = Math.round((s.at as number) * view.fps);
+        const onsetFrames = Math.round(onsetS * view.fps);
+        const rec = Math.max(0, targetRec - onsetFrames);
+        const trimInTl = Math.max(0, onsetFrames - targetRec);
+        const trimInSrc = trimInTl > 0 ? Math.round((trimInTl * srcFps) / view.fps) : 0;
+        const remRec = cutEndFrames - rec;
         const maxSrcLen = Math.floor((remRec * srcFps) / view.fps);
-        const len = Math.min(clip.source.dur, maxSrcLen);
+        const availSrcLen = Math.max(0, clip.source.dur - trimInSrc);
+        const len = Math.min(availSrcLen, maxSrcLen);
         const recLen = Math.floor((len * view.fps) / srcFps);
         if (len < 1 || recLen < 1) {
           failedList.push({ at: s.at as number, prompt: String(s.prompt).trim(), error: `Sound at ${s.at} s does not fit before the end of the cut.` });
           return;
         }
         const track = pickSfxTrack(rec, recLen);
+        const baseGain = typeof s.gain === "number" ? s.gain : -12;
+        const normDb = s.raw_gain === true ? 0 : sfxNormalizationDb(clip.activeRmsDbfs, clip.peakDbfs);
+        const gain = Math.round(Math.max(-40, Math.min(6, baseGain + normDb)) * 10) / 10;
         edits.push({
           key: `${track}:new${edits.length + 1}`,
           label: title,
-          add: { track, src: id, in: 0, rec, len },
-          gain: typeof s.gain === "number" ? s.gain : -12,
+          add: { track, src: id, in: trimInSrc, rec, len },
+          gain,
         });
         if (!sources.includes(id)) sources.push(id);
         titles.push(title);

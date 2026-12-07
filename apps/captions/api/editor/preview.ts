@@ -1616,8 +1616,8 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     else {
       const p = await probe(dest).catch(() => null);
       if (p) await makeWave(dest, path.join(dir, "wave.json"), !!p.acodec).catch(() => {});
-      await writeReviewPeaks(dest, path.join(dir, "peaks.json")).catch(() => {});
     }
+    await writeReviewPeaks(dest, path.join(dir, "peaks.json")).catch(() => {});
   };
   const filed = readStep(edit.id, "review") ?? {};
   // the same Review video every time, so a re-run is its next version; one deleted from Review gets a new video

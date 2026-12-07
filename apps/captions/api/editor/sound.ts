@@ -16,6 +16,10 @@ import { editSources } from "./store";
  */
 export interface SourceSound {
   blocks?: string;
+  /** Fallback active-RMS loudness (dBFS) for short clips (< 0.4 s) with zero full EBU R128 blocks. */
+  shortLufs?: number;
+  /** Optional sample peak (dBFS) for peak-protected short-clip normalization. */
+  peakDbfs?: number;
   words?: [number, number][];
   line?: string;
   error?: string;
@@ -42,6 +46,18 @@ export async function soundOf(user: string, ids: string[], now = Date.now()): Pr
     const blocks = await readLoud(id);
     if (blocks) {
       got.blocks = Buffer.from(blocks.buffer, blocks.byteOffset, blocks.byteLength).toString("base64");
+      if (blocks.length === 0) {
+        const pRow = db.prepare("SELECT probe FROM asset_versions WHERE id = ?").get(id) as { probe: string | null } | undefined;
+        if (pRow?.probe) {
+          try {
+            const p = JSON.parse(pRow.probe) as { activeRmsDbfs?: number; peakDbfs?: number };
+            if (typeof p.activeRmsDbfs === "number" && Number.isFinite(p.activeRmsDbfs)) got.shortLufs = p.activeRmsDbfs;
+            if (typeof p.peakDbfs === "number" && Number.isFinite(p.peakDbfs)) got.peakDbfs = p.peakDbfs;
+          } catch {
+            /* ignore malformed probe JSON */
+          }
+        }
+      }
       continue;
     }
     const t = taskFor(LOUDNESS_TASK, id);
