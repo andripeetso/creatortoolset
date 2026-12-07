@@ -82,7 +82,8 @@ export function openInAppHref(origin: string, pathname: string, search = "", has
   q.delete("error");
   const s = q.toString();
   const here = `${origin}${pathname}${s ? `?${s}` : ""}${hash}`;
-  const target = returnTo(search, origin) ?? here;
+  const back = returnTo(search, origin);
+  const target = back && new URL(back).origin === origin ? back : here;
   return `creatortoolset://open?link=${encodeURIComponent(target)}`;
 }
 
@@ -102,6 +103,12 @@ function writeOpenInApp(on: boolean) {
     /* storage off */
   }
 }
+
+/** A desktop Mac browser (the only browser with a Creator Toolset app that handles creatortoolset://open). */
+const onMacBrowser = () =>
+  typeof navigator !== "undefined" &&
+  /Macintosh|Mac OS X/.test(navigator.userAgent) &&
+  (navigator.maxTouchPoints ?? 0) <= 1;
 
 /** One "Continue with …" button per provider this server offers (api/sign-in.ts, GET /api/account/providers), as on setup's sign-in card. */
 export function ProviderButtons({ providers, onSelect }: { providers: SignInProviders; onSelect?: () => void }) {
@@ -223,16 +230,18 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       .catch(() => setProviders({ apple: false, google: false, github: false }));
   }, [state]);
 
+  // a plug-in's product site on its own host (the hosted front page): shown signed in or not
+  const site = siteFrameFor(window.location.hostname, pathname, window.location.search, webPlugins);
+  const hasSite = !!site;
+
   // shortcut: browsers block silent detection of custom URL schemes, so auto-open runs once the person has clicked "Open in Creator Toolset" in this browser
   useEffect(() => {
-    if (state !== "login" || publicShare || (invite && team) || inMacApp() || connecting || !readOpenInApp()) return;
+    if (state !== "login" || hasSite || publicShare || (invite && team) || inMacApp() || !onMacBrowser() || connecting || !readOpenInApp()) return;
     if (autoOpened.current === appHref) return;
     autoOpened.current = appHref;
     window.location.assign(appHref);
-  }, [state, publicShare, invite, team, connecting, appHref]);
+  }, [state, hasSite, publicShare, invite, team, connecting, appHref]);
 
-  // a plug-in's product site on its own host (the hosted front page): shown signed in or not
-  const site = siteFrameFor(window.location.hostname, pathname, window.location.search, webPlugins);
   if (site) return <>{site.element}</>;
   if (state === "checking") return <div className="h-screen bg-background" />;
   if (invite && team) return <JoinPage token={invite} />;
@@ -353,7 +362,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         </button>
       </form>
       )}
-      {!inMacApp() && !connecting && (
+      {!inMacApp() && onMacBrowser() && !connecting && (
         <div className="border-t border-border pt-4">
           <a href={appHref} onClick={() => writeOpenInApp(true)} className={SIGN_IN_BUTTON}>
             <ExternalLink className="size-4 shrink-0" />

@@ -12,9 +12,16 @@ struct ServerEntry: Codable, Equatable, Identifiable {
 /// The id of the server on this Mac in the menus and in `currentServer`.
 let thisMacID = "this-mac"
 
-/// The menus' list: This Mac first (when this build has a server), then the added ones in the order they were added.
+/// The menus' list: This Mac first (when this build has a server), then the added ones in order (deduplicated by site).
 func listedServers(_ added: [ServerEntry], hasLocal: Bool) -> [ServerEntry] {
-    (hasLocal ? [ServerEntry(id: thisMacID, name: "This Mac", url: "")] : []) + added
+    var seen: [URL] = []
+    let unique = added.filter { entry in
+        guard let url = siteURL(from: entry.url) else { return true }
+        if seen.contains(where: { isSite(url, $0) }) { return false }
+        seen.append(url)
+        return true
+    }
+    return (hasLocal ? [ServerEntry(id: thisMacID, name: "This Mac", url: "")] : []) + unique
 }
 
 /// The old settings (one "siteAddress", the "runServerHere" switch) as the list, once. The old keys are left as they

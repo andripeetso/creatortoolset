@@ -76,7 +76,12 @@ final class Shell: NSObject, ObservableObject {
     let account = Account()
     /// This Mac's tunnel to the account's broker (Connect.swift), and the account's other computers from it (Servers).
     @Published internal(set) var accountComputers: [ServerEntry] = [] {
-        didSet { if accountComputers != oldValue { syncRunners() } }
+        didSet {
+            if accountComputers != oldValue {
+                UserDefaults.standard.set(try? JSONEncoder().encode(accountComputers), forKey: accountComputersKey)
+                syncRunners()
+            }
+        }
     }
     /// Reach from anywhere's state for the page (Connect.swift refreshReach), and when the link was last tried by itself.
     var reach: Reach = .signedOut
@@ -89,6 +94,7 @@ final class Shell: NSObject, ObservableObject {
     private let seenKey = "seenNotificationIDs"
     private let notesAskedKey = "notificationsAsked"
     private let serversKey = "servers"
+    private let accountComputersKey = "accountComputers"
     private let currentKey = "currentServer"
     /// The page the window was on when an update relaunched the app (rememberPageForRelaunch), opened again once.
     private let pageBeforeUpdateKey = "pageBeforeUpdate"
@@ -128,17 +134,20 @@ final class Shell: NSObject, ObservableObject {
             defaults.set(true, forKey: "serversMigrated")
         }
         var list = defaults.data(forKey: serversKey).flatMap { try? JSONDecoder().decode([ServerEntry].self, from: $0) } ?? []
+        let cachedComputers = defaults.data(forKey: accountComputersKey).flatMap { try? JSONDecoder().decode([ServerEntry].self, from: $0) } ?? []
         // the build's DEFAULT_SERVER, once: added to the list the first time this copy runs
         let seeded = seedingDefaultServer(Bundle.main.object(forInfoDictionaryKey: "CTDefaultServer") as? String, into: list,
                                           seeded: defaults.bool(forKey: "defaultServerSeeded"))
         if seeded.servers != list { defaults.set(try? JSONEncoder().encode(seeded.servers), forKey: serversKey) }
         defaults.set(seeded.seeded, forKey: "defaultServerSeeded")
         list = seeded.servers
-        let picked = validCurrent(defaults.string(forKey: currentKey), in: list, hasLocal: hasLocal)
+        let all = list + cachedComputers
+        let picked = validCurrent(defaults.string(forKey: currentKey), in: all, hasLocal: hasLocal)
         servers = list
+        accountComputers = cachedComputers
         current = picked
         runsHere = picked == thisMacID
-        base = Self.url(of: picked, in: list, local: server)
+        base = Self.url(of: picked, in: all, local: server)
         // the servers paired before the switch was per server keep the old switch's value (LocationAgents' list)
         let paired = ([server?.url] + list.map { siteURL(from: $0.url) }).compactMap { $0?.host }
         switches = HostSwitches(paired: paired.filter { DeviceVault.token(for: $0) != nil })
@@ -563,7 +572,8 @@ final class Shell: NSObject, ObservableObject {
             await signIn()
             guard runsHere else { return }
             // This Mac is paired on its first run, AI off: its location agent reports its folders (LocationAgent.swift)
-            if runsHere, !pairedHere { try? await pairThisMac() }
+            if !pairedHere { try? await pairThisMac() }
+            guard runsHere else { return }
             LocationAgents.shared.poke()
             // after a restart for the plug-ins (Plugins.swift) the window goes back to the page it was on
             let back = pluginWatch.returnTo

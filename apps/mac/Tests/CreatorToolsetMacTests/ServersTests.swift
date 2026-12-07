@@ -40,7 +40,10 @@ final class ServersTests: XCTestCase {
     }
 
     func testThisMacIsListedOnlyWithTheServerInTheBuild() {
-        let added = [ServerEntry(id: "a", name: "Office", url: "https://office.example.com")]
+        let added = [
+            ServerEntry(id: "a", name: "Office", url: "https://office.example.com"),
+            ServerEntry(id: "computer-a", name: "Office copy", url: "https://OFFICE.example.com:443"),
+        ]
         XCTAssertEqual(listedServers(added, hasLocal: true).map(\.id), [thisMacID, "a"])
         XCTAssertEqual(listedServers(added, hasLocal: false).map(\.id), ["a"])
         XCTAssertEqual(validCurrent(thisMacID, in: added, hasLocal: false), nil)

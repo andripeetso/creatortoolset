@@ -27,11 +27,17 @@ it("builds a server-qualified creatortoolset://open link preserving path, query,
   expect(openInAppHref("https://studio.tinyacrobatics.example", "/review/11111111-2222-3333-4444-555555555555", "?v=2&error=bad", "#c1")).toBe(
     `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/review/11111111-2222-3333-4444-555555555555?v=2#c1")}`,
   );
-  // follows an on-site ?next= target, never an off-site redirect
+  // follows an on-site ?next= target, never an off-site, sibling-subdomain, or other-port redirect
   expect(openInAppHref("https://studio.tinyacrobatics.example", "/login", "?next=%2Freview%2Fa1%3Fv%3D3")).toBe(
     `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/review/a1?v=3")}`,
   );
   expect(openInAppHref("https://studio.tinyacrobatics.example", "/review/a1", "?next=https://evil.example/x")).toBe(
     `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/review/a1?next=https%3A%2F%2Fevil.example%2Fx")}`,
+  );
+  expect(openInAppHref("https://studio.tinyacrobatics.example", "/", "?next=https://media.studio.tinyacrobatics.example/x")).toBe(
+    `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/?next=https%3A%2F%2Fmedia.studio.tinyacrobatics.example%2Fx")}`,
+  );
+  expect(openInAppHref("http://localhost:3000", "/", "?next=http://localhost:8080/x")).toBe(
+    `creatortoolset://open?link=${encodeURIComponent("http://localhost:3000/?next=http%3A%2F%2Flocalhost%3A8080%2Fx")}`,
   );
 });
