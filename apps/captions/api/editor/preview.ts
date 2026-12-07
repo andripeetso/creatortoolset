@@ -349,6 +349,9 @@ export function pathExpr(keys: { t: number; x: number }[], from = 0, speed = 1):
  * `clear` is true) to the preview's size, at the timeline's rate, then graded and opacity-adjusted.
  * Plain clips emit the exact compact `scale,crop,pad,setsar,fps,format` chain.
  */
+let blurSeq = 0;
+const LETTERBOX_RATIO = 2.39;
+
 export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1): string {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
@@ -375,8 +378,9 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
   const staticRot = !hasRotKeys && Math.abs(item.rot ?? 0) > 1e-3 ? item.rot! : 0;
 
   // a planned shot's crop where its picture moves (item.focus), in the window it shows through: the frame, or a
-  // letterbox's band of height `band`
-  const wh = band ?? PH;
+  // letterbox's band of height `band` (or standalone 2.39:1 letterbox when called directly by renderPreview)
+  const ownLetterboxBar = band === undefined && !clear && item.frame === "letterbox" ? Math.round((PH - PW / LETTERBOX_RATIO) / 2) : 0;
+  const wh = band ?? (ownLetterboxBar > 0 ? PH - 2 * ownLetterboxBar : PH);
   const fx = item.path?.length && sw > PW ? item.path[0]!.x : item.focus && sw > PW ? item.focus.x : 0.5;
   const fy = item.focus && sh > wh ? item.focus.y : 0.5;
   const x = Math.round((sw > PW ? -(sw - PW) * fx : (PW - sw) / 2) + (item.pan ?? 0) * k);
@@ -384,6 +388,38 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
 
   const colour = combinedCdlFilters(item, grade, clear);
   const opFilters = opacityFilters(item, clear, startSf, sfPerSec);
+  const letterboxBars =
+    ownLetterboxBar > 0
+      ? [
+          `drawbox=x=0:y=0:w=iw:h=${ownLetterboxBar}:c=black:t=fill`,
+          `drawbox=x=0:y=ih-${ownLetterboxBar}:w=iw:h=${ownLetterboxBar}:c=black:t=fill`,
+        ]
+      : [];
+
+  // Blurred cover background behind fitted foreground (`reframeTimeline({ mode: "blur_bg" })`)
+  if (item.frame === "blur" && !clear && !staticRot && !hasRotKeys && !ec) {
+    const id = ++blurSeq;
+    const covK = Math.max(PW / src.w, PH / src.h);
+    const covW = even(src.w * covK);
+    const covH = even(src.h * covK);
+    const covX = item.focus ? Math.round((covW - PW) * item.focus.x) : Math.round((covW - PW) / 2);
+    const covY = item.focus ? Math.round((covH - PH) * item.focus.y) : Math.round((covH - PH) / 2);
+    const sigma = Math.max(4, Math.round(PH / 18));
+    const premul = src.alpha ? ["format=rgba", "premultiply=inplace=1"] : [];
+    const bgChain = `scale=${covW}:${covH},crop=${PW}:${PH}:${covX}:${covY},gblur=sigma=${sigma},eq=brightness=-0.12`;
+    const fgChain = `scale=${sw}:${sh}`;
+    const blurGraph = `split[pa${id}][pb${id}];[pa${id}]${bgChain}[pbg${id}];[pb${id}]${fgChain}[pfg${id}];[pbg${id}][pfg${id}]overlay=x=(W-w)/2:y=(H-h)/2`;
+    return [
+      ...flips,
+      ...premul,
+      blurGraph,
+      "setsar=1",
+      `fps=${den}/${num}`,
+      ...colour,
+      ...opFilters,
+      "format=yuv420p",
+    ].join(",");
+  }
 
   // Static or animated rotation path
   if (staticRot || hasRotKeys) {
@@ -419,6 +455,7 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
         "setsar=1",
         ...colour,
         ...opFilters,
+        ...letterboxBars,
         ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
       ].join(",");
     }
@@ -448,6 +485,7 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
       `fps=${den}/${num}`,
       ...colour,
       ...opFilters,
+      ...letterboxBars,
       ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
     ].join(",");
   }
@@ -478,6 +516,7 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
     `fps=${den}/${num}`,
     ...colour,
     ...opFilters,
+    ...letterboxBars,
     ...(clear ? ["format=yuva420p"] : src.alpha ? ["format=rgba", "premultiply=inplace=1", "format=yuv420p"] : ["format=yuv420p"]),
   ].join(",");
 }
@@ -1521,9 +1560,10 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
     if (qcFails.length > 0) {
       const qcNote = `${AUDIO_QC_NOTE}${audioQc.issues.map((i) => `${i.code}: ${i.detail}`).join("; ")}`;
       const nextCritique: Critique = {
-        ...(d.critique ?? { ok: false, fails: [] }),
+        ...(d.critique ?? { ok: false, fails: [], round: 1 }),
         ok: false,
         fails: [...nonQcFails, ...qcFails],
+        round: d.critique?.round ?? 1,
       };
       await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, qcNote], critique: nextCritique }));
     } else if (hadStaleQcNote || hadStaleQcFail) {

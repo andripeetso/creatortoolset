@@ -199,6 +199,26 @@ describe("the timeline's sound effects", () => {
     for (const i of tl.tracks.A3.items) expect(tl.sources[i.src]).toBeDefined();
   });
 
+  it("preserves computed onset trim (p.in) and auto-calibrated gainDb (p.gainDb) in planTimeline", () => {
+    const earlyPlan: EditPlan = {
+      ...plan,
+      texts: [{ at: 0.2, dur: 1, text: "Early Pop" }],
+    };
+    const calibratedSounds = [
+      { ...sound("s_pop_hot", "pop", 1.2), onsetS: 0.5, activeRmsDbfs: -4, peakDbfs: -0.5 },
+      { ...sound("s_hit_hot", "hit", 2.0), onsetS: 0.1, activeRmsDbfs: -6, peakDbfs: -1 },
+      { ...sound("s_whoosh_hot", "whoosh", 1.5), onsetS: 0.2, activeRmsDbfs: -30, peakDbfs: -18 },
+    ];
+    const tl = planTimeline(earlyPlan, { game }, "Calibrated v1", { sounds: calibratedSounds, broll: new Set() });
+    const popItem = tl.tracks.A3.items.find((i) => i.src === "s_pop_hot");
+    expect(popItem).toBeDefined();
+    // Moment at 0.2s with 0.5s onset cannot shift before t=0 -> trimmed via item.in > 0
+    expect(popItem!.in).toBeGreaterThan(0);
+    // Hot -4 dBFS pop is auto-attenuated well below default SFX_DB (-10)
+    expect(popItem!.gainDb).not.toBe(SFX_DB);
+    expect(popItem!.gainDb!).toBeLessThan(SFX_DB);
+  });
+
   it("places nothing when the sound set is none (no sound choice)", () => {
     const tl = planTimeline(plan, { game }, "Run v1", null);
     expect(tl.tracks.A3.items).toEqual([]);

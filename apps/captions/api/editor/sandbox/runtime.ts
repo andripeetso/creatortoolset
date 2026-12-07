@@ -60,7 +60,7 @@ const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
 const UNSAFE_ALIAS_RE = /(?:^|[\\/])\.\.(?:$|[\\/])|^[\\/]|^[a-zA-Z]:[\\/]|^(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|data):/i;
 // Block file-reading/network/command filters, protocol URLs, and filesystem path arguments inside filter_complex
 const FORBIDDEN_FILTER_RE =
-  /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lavfi|subtitles|ass|lut3d|haldclut|curves|afir|sofalizer|libplacebo|remap|opencl)\b|\b(?:textfile|fontfile|psfile|file|filename|f|preset|cmd|commands)\s*=|(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):|[=:]\s*['"]?(?:\/|\\|[a-zA-Z]:[\\/])/i;
+  /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lavfi|subtitles|ass|lut3d|haldclut|curves|afir|sofalizer|libplacebo|remap|opencl)\b|\b(?:textfile|fontfile|psfile|file|filename|preset|cmd|commands)\s*=|(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):|[=:]\s*['"]?(?:\/|\\|[a-zA-Z]:[\\/])/i;
 const SAFE_MAP_RE = /^(?:\[[a-zA-Z0-9_:]+\]|\d+:[va](?::\d+)?)$/;
 const HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
 
@@ -412,11 +412,27 @@ export async function executeSandboxRecipe(opts: {
     );
   }
 
-  const hasExplicitAudio = Boolean(recipe.audio?.length);
-  if (hasExplicitAudio) {
+  const implicitHybridBaseAudio: SandboxAudioCue[] =
+    !recipe.audio?.length &&
+    recipe.mode === SANDBOX_MODE_HYBRID &&
+    recipe.baseVideo?.asset &&
+    opts.mounted.byAlias[recipe.baseVideo.asset.trim()]?.hasAudio
+      ? [
+          {
+            asset: recipe.baseVideo.asset,
+            kind: "voice",
+            atS: 0,
+            inS: Math.max(0, Number(recipe.baseVideo.inS) || 0),
+            durS: recipe.durationS,
+          },
+        ]
+      : [];
+  const audioCues = recipe.audio?.length ? recipe.audio : implicitHybridBaseAudio;
+  const hasBusAudio = audioCues.length > 0;
+  if (hasBusAudio) {
     const audioWav = path.join(opts.workdir, "master-audio.wav");
     await renderSandboxAudioBus({
-      cues: recipe.audio!,
+      cues: audioCues,
       durationS: recipe.durationS,
       mounted: opts.mounted,
       workdir: opts.workdir,
@@ -457,7 +473,7 @@ export async function executeSandboxRecipe(opts: {
 
   return {
     masterPath,
-    hasAudio: hasExplicitAudio || graphHasAudio,
+    hasAudio: hasBusAudio || graphHasAudio,
     layers,
     blockedRequests,
     bytes,

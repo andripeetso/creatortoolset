@@ -710,7 +710,7 @@ describe("standalone Animator API", () => {
       expect((await buildPromise).status).toBe(200);
 
       // Start a cutaway render; concurrent render AND concurrent patch must both get 409
-      const render1 = call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway" });
+      const render1 = call("relay2", "POST", `/api/animator/${item.id}/render`, { mode: "cutaway", fileToReview: false });
       let renderJob1: { id: number } | null = null;
       await vi.waitFor(async () => {
         const res = await claim(macCliOnly.token, [ANIMATOR_CLI_KIND]);

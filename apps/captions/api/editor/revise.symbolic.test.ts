@@ -203,12 +203,13 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(225);
   });
 
-  it("POST /revise compiles SymbolicDelta[] against Review TimelineView, records structured feedback, and does not mutate the symbolic draft via applyEdits", async () => {
+  it("POST /revise routes dedicated regenerators through reviseStep and falls back to generic chat only for external_closed", async () => {
     const createRes = await call("POST", "/api/editor", { name: "Symbolic Revise", sources: ["ver_a1"] });
     const { id } = (await createRes.json()) as { id: string };
     const tl = stubTimeline();
     const assetId = "rev_sym_1";
 
+    // 1. Dedicated generator (closed_pipeline) ALWAYS enqueues reviseStep even when chat turn is available
     await saveDraft(id, "v1", {
       timeline: tl,
       notes: [],
@@ -217,16 +218,64 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     await saveStep(id, "review", { v1: { assetId, n: 1 } });
     await saveFiled(id, assetId, 1, { variant: "v1", timeline: tl });
 
-    // Write the symbolic Review TimelineView (as filed by fileTimelineView)
     const revV1Dir = path.join(dir, "review", assetId, "v1");
     mkdirSync(revV1Dir, { recursive: true });
     writeFileSync(path.join(revV1Dir, "timeline"), JSON.stringify(sampleView));
 
     vi.mocked(canStartEditTurn).mockReturnValueOnce(true);
+    vi.mocked(startEditTurn).mockClear();
+
+    const dedicatedRes = await call("POST", `/api/editor/${id}/drafts/v1/revise`, {
+      asset: assetId,
+      n: 1,
+      symbolic: true,
+      edits: [
+        { key: "V1:0", label: "Hook", tail: -15 },
+        { key: "V2:50", label: "City skyline", remove: true },
+      ],
+      note: "Make the opening snappier",
+    });
+    expect(dedicatedRes.status).toBe(200);
+    const dedicatedBody = (await dedicatedRes.json()) as { revisedBy?: string; deltas?: Array<{ symbolId?: string; action: string }> };
+    expect(dedicatedBody.revisedBy).toBe("step");
+    expect(vi.mocked(startEditTurn)).not.toHaveBeenCalled();
+    expect(dedicatedBody.deltas).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ symbolId: "sym_scene_1", action: "trim_tail", deltaFrames: -15 }),
+        expect.objectContaining({ symbolId: "sym_broll_1", action: "delete" }),
+        expect.objectContaining({ action: "comment", text: "Make the opening snappier" }),
+      ]),
+    );
+    // Draft timeline was NOT mutated via raw applyEdits
+    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(250);
+    // Structured symbolic feedback was attached to the edit for reviseStep
+    const savedEdit = readEdit(id)!;
+    const fb = savedEdit.feedback?.at(-1)?.text ?? "";
+    expect(fb).toContain("manifests/v1.json");
+    expect(fb).toContain("symbol=sym_scene_1");
+    expect(fb).toContain("symbol=sym_broll_1");
+    expect(fb).toContain("Make the opening snappier");
+
+    // 2. external_closed falls back to generic chat turn when available
+    const extRes = await call("POST", "/api/editor", { name: "External Closed Symbolic", sources: ["ver_a1"] });
+    const { id: extId } = (await extRes.json()) as { id: string };
+    const extAssetId = "rev_sym_ext_1";
+    await saveDraft(extId, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: { generator: "external_closed", materialized: false, manifestRef: "manifests/v1.json" },
+    });
+    await saveStep(extId, "review", { v1: { assetId: extAssetId, n: 1 } });
+    await saveFiled(extId, extAssetId, 1, { variant: "v1", timeline: tl });
+    const extV1Dir = path.join(dir, "review", extAssetId, "v1");
+    mkdirSync(extV1Dir, { recursive: true });
+    writeFileSync(path.join(extV1Dir, "timeline"), JSON.stringify(sampleView));
+
+    vi.mocked(canStartEditTurn).mockReturnValueOnce(true);
     vi.mocked(startEditTurn).mockReturnValueOnce("chat_sym_1");
 
-    const res = await call("POST", `/api/editor/${id}/drafts/v1/revise`, {
-      asset: assetId,
+    const res = await call("POST", `/api/editor/${extId}/drafts/v1/revise`, {
+      asset: extAssetId,
       n: 1,
       symbolic: true,
       edits: [
@@ -240,36 +289,18 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     const body = (await res.json()) as { chatId?: string; revisedBy?: string; deltas?: Array<{ symbolId?: string; action: string }> };
     expect(body.revisedBy).toBe("chat");
     expect(body.chatId).toBe("chat_sym_1");
-    expect(body.deltas).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ symbolId: "sym_scene_1", action: "trim_tail", deltaFrames: -15 }),
-        expect.objectContaining({ symbolId: "sym_broll_1", action: "delete" }),
-        expect.objectContaining({ action: "comment", text: "Make the opening snappier" }),
-      ]),
-    );
-
-    // Draft timeline was NOT mutated via raw applyEdits
-    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(250);
-
-    // Structured symbolic feedback was attached to the edit
-    const savedEdit = readEdit(id)!;
-    const fb = savedEdit.feedback?.at(-1)?.text ?? "";
-    expect(fb).toContain("manifests/v1.json");
-    expect(fb).toContain("symbol=sym_scene_1");
-    expect(fb).toContain("symbol=sym_broll_1");
-    expect(fb).toContain("Make the opening snappier");
 
     // startEditTurn received the symbolic prompt
     expect(vi.mocked(startEditTurn)).toHaveBeenCalledWith(
       "maker",
-      expect.objectContaining({ id }),
+      expect.objectContaining({ id: extId }),
       expect.stringContaining("symbol=sym_scene_1"),
       expect.any(Boolean),
       undefined,
     );
 
     // Security regression: foreign asset ID must be rejected with 403
-    const idorRes = await call("POST", `/api/editor/${id}/drafts/v1/revise`, {
+    const idorRes = await call("POST", `/api/editor/${extId}/drafts/v1/revise`, {
       asset: "victim_other_asset",
       n: 1,
       symbolic: true,
@@ -643,11 +674,11 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     });
     expect(matOv.timeline.tracks.V2.items).toHaveLength(1);
     const ovSrc = matOv.timeline.sources[matOv.timeline.tracks.V2.items[0]!.src];
-    expect(ovSrc?.file).toBe("generated/animator-anim_ov_1.webm");
+    expect(ovSrc?.file).toMatch(/^baked\/v1\/[a-zA-Z0-9._-]+\.webm$/);
     expect(ovSrc?.alpha).toBe(true);
   });
 
-  it("GAP-12/13 regression: plan_render reviseStep enqueues registered 'script' step on edit.id (never unregistered 'plan')", async () => {
+  it("GAP-12/13 regression: plan_render reviseStep enqueues registered 'script' step on `${edit.id}:` (matching worker.ts splitVersion)", async () => {
     const { reviseStep } = await import("./revise");
     const { coreKinds } = await import("./engine");
     const { draftManifestPath, writeClosedManifest } = await import("./symbolic");
@@ -694,8 +725,8 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
 
     const queued = libraryDb()
       .prepare("SELECT version_id, kind, state FROM edit_jobs WHERE version_id = ? ORDER BY id DESC LIMIT 1")
-      .get(id) as { version_id: string; kind: string; state: string } | undefined;
-    expect(queued).toEqual({ version_id: id, kind: "script", state: "queued" });
+      .get(`${id}:`) as { version_id: string; kind: string; state: string } | undefined;
+    expect(queued).toEqual({ version_id: `${id}:`, kind: "script", state: "queued" });
     expect(coreKinds()).toContain(queued!.kind);
   });
 
@@ -787,4 +818,135 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     };
     expect(metaAfterCancel.versions[0]!.symbolic?.materializing).toBe(false);
   });
+
+  it("reviseStep forwards direct ReviewEdits deltas when 0 open comments exist and skips Queued reply when dispatch fails", async () => {
+    const { reviseStep } = await import("./revise");
+    const { editDir } = await import("./store");
+    const { draftManifestPath, writeClosedManifest } = await import("./symbolic");
+    const { readComments } = await import("../review");
+
+    const createRes = await call("POST", "/api/editor", { name: "Sandbox Symbolic Revise", sources: ["ver_a1"] });
+    const { id } = (await createRes.json()) as { id: string };
+    const tl = stubTimeline();
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: { generator: "render_sandbox", materialized: false, manifestRef: "drafts/v1.manifest.json" },
+    });
+    await writeClosedManifest(draftManifestPath(id, "v1"), {
+      version: 1,
+      generator: "render_sandbox",
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 250,
+      recipeRef: "drafts/v1.recipe.json",
+      symbols: [
+        { id: "sym_scene_1", kind: "scene", track: "V1", label: "Hook", startFrame: 0, durationFrames: 100, requiresBake: true },
+      ],
+      createdAt: Date.now(),
+    });
+    const recipePath = path.join(editDir(id), "drafts", "v1.recipe.json");
+    mkdirSync(path.dirname(recipePath), { recursive: true });
+    writeFileSync(recipePath, JSON.stringify({ mode: "html", width: 1080, height: 1920, fps: 25, durationSec: 10, html: "<div>Hook</div>" }));
+
+    // Case A: Direct ReviewEdits deltas submitted via POST /revise with 0 open Review comments
+    const postRes = await call("POST", `/api/editor/${id}/drafts/v1/revise`, {
+      symbolic: true,
+      edits: [{ key: "V1:0", label: "Hook", tail: -15 }],
+      note: "Tighten the opening hook",
+    });
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as { revisedBy?: string; deltas?: unknown[] };
+    expect(postBody.revisedBy).toBe("step");
+    expect((postBody.deltas ?? []).length).toBeGreaterThan(0);
+
+    vi.mocked(canStartEditTurn).mockReturnValueOnce(true);
+    vi.mocked(startEditTurn).mockReturnValueOnce("chat_sandbox_1" as never);
+    await reviseStep({
+      edit: readEdit(id)!,
+      job: {
+        id: 401,
+        workspace_id: "maker",
+        edit_id: id,
+        version_id: `${id}:v1`,
+        kind: "revise",
+        state: "running",
+        actor: "maker",
+        attempts: 1,
+        error: null,
+        created_at: 0,
+        lease_until: null,
+        line: null,
+      } as never,
+      variant: "v1",
+      signal: new AbortController().signal,
+    });
+    const sentPrompt = vi.mocked(startEditTurn).mock.calls.at(-1)?.[2] as string | undefined;
+    expect(sentPrompt).toBeDefined();
+    expect(sentPrompt).toContain("TRIM_TAIL -15f");
+    expect(sentPrompt).toContain("Tighten the opening hook");
+
+    // Case B: Open Review comment present, but generator dispatch fails (no AI turn available)
+    const assetId = "22222222-3333-4444-8555-666666666666";
+    const revDir = path.join(dir, "review", assetId);
+    mkdirSync(path.join(revDir, "v1"), { recursive: true });
+    writeFileSync(
+      path.join(revDir, "meta.json"),
+      JSON.stringify({
+        id: assetId,
+        workspaceId: "maker",
+        owner: "maker",
+        name: "Sandbox Symbolic Revise",
+        title: "Sandbox Symbolic Revise",
+        createdBy: "maker",
+        createdAt: Date.now(),
+        versions: [{ n: 1, status: "ready", timeline: true }],
+      }),
+    );
+    writeFileSync(
+      path.join(revDir, "comments.json"),
+      JSON.stringify([
+        {
+          id: "cmt_sandbox_fail_1",
+          version: 1,
+          author: "maker",
+          text: "Make the headline larger",
+          t: 1.5,
+          createdAt: 1000,
+          resolved: false,
+        },
+      ]),
+    );
+    await saveStep(id, "review", { v1: { assetId, n: 1 } });
+
+    vi.mocked(canStartEditTurn).mockReturnValueOnce(false);
+    await expect(
+      reviseStep({
+        edit: readEdit(id)!,
+        job: {
+          id: 402,
+          workspace_id: "maker",
+          edit_id: id,
+          version_id: `${id}:v1`,
+          kind: "revise",
+          state: "running",
+          actor: "maker",
+          attempts: 1,
+          error: null,
+          created_at: 0,
+          lease_until: null,
+          line: null,
+        } as never,
+        variant: "v1",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/no AI assistant session/i);
+
+    const commentsAfter = await readComments(assetId);
+    const replies = commentsAfter.filter((c) => c.parentId === "cmt_sandbox_fail_1");
+    expect(replies).toHaveLength(0);
+    expect(commentsAfter.find((c) => c.id === "cmt_sandbox_fail_1")?.resolved).toBe(false);
+  });
 });
+

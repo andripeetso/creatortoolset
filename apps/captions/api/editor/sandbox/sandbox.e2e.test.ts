@@ -28,11 +28,13 @@ const { decomposeManifestToTimeline } = await import("../materialize");
 const { reviseStep } = await import("../revise");
 const { editDir, readDraft, readEdit, readStep } = await import("../store");
 const { draftManifestPath, readClosedManifest } = await import("../symbolic");
+const { sandboxTools } = await import("../../mcp-tools/sandbox");
 const { runRenderSandbox } = await import("./pipeline");
 const { normalizeSandboxRecipe } = await import("./runtime");
 
 const fixturesDir = path.join(dir, "fixtures");
 let footageVerId = "ver_sb_footage";
+let footageAudioVerId = "ver_sb_footage_audio";
 let voiceVerId = "ver_sb_voice";
 let musicVerId = "ver_sb_music";
 let sfxVerId = "ver_sb_sfx";
@@ -58,6 +60,7 @@ beforeAll(async () => {
 
   mkdirSync(fixturesDir, { recursive: true });
   const footagePath = path.join(fixturesDir, "footage.mp4");
+  const footageAudioPath = path.join(fixturesDir, "footage-audio.mp4");
   const voicePath = path.join(fixturesDir, "voice.wav");
   const musicPath = path.join(fixturesDir, "music.wav");
   const sfxPath = path.join(fixturesDir, "whoosh.wav");
@@ -68,6 +71,16 @@ beforeAll(async () => {
     "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=20:duration=2",
     "-c:v", "libx264", "-pix_fmt", "yuv420p",
     footagePath,
+  ]);
+  // Real H.264 footage with embedded voice audio (2s, 360x640, 20fps)
+  await ffmpeg([
+    "-y",
+    "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=20:duration=2",
+    "-f", "lavfi", "-i", "sine=frequency=240:sample_rate=48000:duration=2",
+    "-af", "volume=-12dB",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "192k", "-shortest",
+    footageAudioPath,
   ]);
   // Real voice-like tone (-16 dBFS)
   await ffmpeg([
@@ -97,6 +110,7 @@ beforeAll(async () => {
   ]);
 
   await registerFixture(footageVerId, "ast_sb_footage", "video", "Street Clip", footagePath);
+  await registerFixture(footageAudioVerId, "ast_sb_footage_audio", "video", "Talking Clip", footageAudioPath);
   await registerFixture(voiceVerId, "ast_sb_voice", "audio", "Host Voice", voicePath);
   await registerFixture(musicVerId, "ast_sb_music", "audio", "Lo-fi Bed", musicPath);
   await registerFixture(sfxVerId, "ast_sb_sfx", "audio", "Whoosh Hit", sfxPath);
@@ -241,7 +255,8 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     expect(mat.timeline.tracks.V1.items[0]!.src).toBe(footageVerId);
     expect(mat.timeline.tracks.V2.items).toHaveLength(1);
     const v2Src = mat.timeline.sources[mat.timeline.tracks.V2.items[0]!.src];
-    expect(v2Src?.file).toBe("layers/v1-layer-0.webm");
+    expect(v2Src?.file).toBe("baked/v1/graphic_1.webm");
+    expect(existsSync(path.join(editDir(filed.editId!), v2Src!.file!))).toBe(true);
     expect(v2Src?.alpha).toBe(true);
     expect(mat.timeline.tracks.A1.items).toHaveLength(1);
     expect(mat.timeline.tracks.A2.items).toHaveLength(1);
@@ -307,6 +322,9 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     expect(readStep(editId, "review")!.v1!.n).toBe(1);
     expect(readDraft(editId, "v1")?.symbolic?.pendingRevision?.commentIds).toEqual([cmtId]);
     expect((await readComments(assetId)).find((c) => c.id === cmtId)?.resolved).toBe(false);
+    const revisePrompt = vi.mocked(startEditTurn).mock.calls.at(-1)?.[2] ?? "";
+    expect(revisePrompt).toContain("Current recipe JSON:");
+    expect(revisePrompt).toContain("FRAME 0");
 
     // 3. AI turn applies patched recipe via render_sandbox(file_to_review: true) -> v2 lands and resolves comment
     const revised = await runRenderSandbox({
@@ -405,6 +423,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
       "haldclut[v]",
       "[0:v]drawtext=fontfile=/etc/passwd:text='hi'[v]",
       "[0:v]scale=360:640,movie=/etc/passwd[v]",
+      "[0:v]scale=360:640,drawtext=file=/etc/passwd[v]",
     ]) {
       expect(() =>
         normalizeSandboxRecipe({
@@ -417,6 +436,23 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
         }),
       ).toThrow(/unsafe file\/network directive/i);
     }
+
+    // Standard audio frequency parameter `f=` (e.g. `lowpass=f=400`, `highpass=f=80`) must NOT be blocked
+    expect(() =>
+      normalizeSandboxRecipe({
+        mode: SANDBOX_MODE_GRAPH,
+        width: 360,
+        height: 640,
+        fps: 15,
+        durationS: 1.0,
+        ffmpeg: {
+          inputs: ["$ASSET_0", "$ASSET_1"],
+          filterComplex: "[0:v]scale=360:640[v];[1:a]lowpass=f=400,highpass=f=80[a]",
+          videoMap: "[v]",
+          audioMap: "[a]",
+        },
+      }),
+    ).not.toThrow();
 
     expect(() =>
       normalizeSandboxRecipe({
@@ -453,7 +489,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
       }),
     ).toThrow(/audio cue limit/i);
 
-    // Real ffmpeg_graph stage_only execution
+    // Real ffmpeg_graph stage_only execution including lowpass=f=400
     const res = await runRenderSandbox({
       actor: "maker",
       assets: [footageVerId, voiceVerId],
@@ -464,16 +500,61 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
         fps: 15,
         durationS: 1.0,
         ffmpeg: {
-          inputs: ["$ASSET_0"],
-          filterComplex: "[0:v]scale=360:640,eq=saturation=1.25[v]",
+          inputs: ["$ASSET_0", "$ASSET_1"],
+          filterComplex: "[0:v]scale=360:640,eq=saturation=1.25[v];[1:a]lowpass=f=400,alimiter=limit=0.841:level=disabled[a]",
           videoMap: "[v]",
+          audioMap: "[a]",
         },
-        audio: [{ asset: "$ASSET_1", kind: "voice", atS: 0, durS: 1.0 }],
       },
       stageOnly: true,
     });
     expect(res.staged).toBe(true);
     expect(res.frames?.length).toBeGreaterThanOrEqual(3);
     expect(res.audioQc.issues).toEqual([]);
+  }, 60_000);
+
+  it("E2E-6: MCP render_sandbox handler returns _images with { text, jpeg, mimeType } matching mcp.ts contract", async () => {
+    const out = (await sandboxTools.handlers.render_sandbox!(
+      {
+        width: 360,
+        height: 640,
+        fps: 10,
+        duration_s: 0.6,
+        stage_only: true,
+        recipe: { mode: SANDBOX_MODE_HTML, html: { html: KINETIC_HTML } },
+      },
+      { user: { username: "maker", role: "user" }, origin: "http://localhost:3000" } as never,
+    )) as { staged: boolean; _images?: Array<{ text?: string; jpeg?: string; mimeType?: string }> };
+
+    expect(out.staged).toBe(true);
+    expect(out._images?.length).toBeGreaterThanOrEqual(1);
+    const first = out._images![0]!;
+    expect(typeof first.text).toBe("string");
+    expect(first.text!.length).toBeGreaterThan(0);
+    expect(typeof first.jpeg).toBe("string");
+    expect(first.jpeg!.length).toBeGreaterThan(100);
+    expect(first.mimeType).toBe("image/jpeg");
+  }, 60_000);
+
+  it("E2E-7: hybrid mode preserves baseVideo audio through audio-bus when recipe.audio is omitted", async () => {
+    const staged = await runRenderSandbox({
+      actor: "maker",
+      title: "Hybrid Base Audio Preserved",
+      assets: [footageAudioVerId],
+      recipe: {
+        mode: SANDBOX_MODE_HYBRID,
+        width: 360,
+        height: 640,
+        fps: 12,
+        durationS: 1.0,
+        baseVideo: { asset: "$ASSET_0", inS: 0, fit: "cover" },
+        layers: [{ name: "Live Badge", html: ALPHA_BADGE_HTML, transparent: true, atS: 0.1, durS: 0.8 }],
+      },
+      stageOnly: true,
+    });
+    expect(staged.staged).toBe(true);
+    expect(staged.audioQc.unchecked).toBeFalsy();
+    expect(staged.audioQc.integratedLufs).not.toBeNull();
+    expect(staged.audioQc.issues).toEqual([]);
   }, 60_000);
 });

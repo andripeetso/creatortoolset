@@ -1023,9 +1023,9 @@ describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
       { rec: 60, name: "Shot 3", color: "RED", note: "" },
     ];
     t.speakers = [
-      { rec: 0, len: 30, speaker: "Host" },
-      { rec: 30, len: 30, speaker: "Guest" },
-      { rec: 60, len: 30, speaker: "Host" },
+      { rec: 0, len: 30, speaker: 0 },
+      { rec: 30, len: 30, speaker: 1 },
+      { rec: 60, len: 30, speaker: 0 },
     ];
 
     // Reorder shot 2 (V1:30) to index 0 -> new layout: shot 2 [0..30), shot 1 [30..60), shot 3 [60..90)
@@ -1047,9 +1047,9 @@ describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
       ["Shot 3", 60],
     ]);
     expect(out.speakers).toEqual([
-      { rec: 0, len: 30, speaker: "Guest" },
-      { rec: 30, len: 30, speaker: "Host" },
-      { rec: 60, len: 30, speaker: "Host" },
+      { rec: 0, len: 30, speaker: 1 },
+      { rec: 30, len: 30, speaker: 0 },
+      { rec: 60, len: 30, speaker: 0 },
     ]);
   });
 

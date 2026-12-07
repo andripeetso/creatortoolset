@@ -5,7 +5,7 @@ import { SOUNDS } from "../../../contracts/library";
 import { libraryDb, playOf } from "../../library/db";
 import { probeShortAudioMetrics, type ProbeSummary } from "../../library/media/probe";
 import { wordsOf } from "../../library/transcribe";
-import { resolveSourceKeyLocalFile } from "../preview";
+import { readable } from "../media";
 import { seesClip } from "../store";
 
 /**
@@ -144,7 +144,7 @@ export async function buildSandboxContext(opts: {
     }
     if (!primaryLibraryId) primaryLibraryId = row.library_id;
 
-    const hostFile = await resolveSourceKeyLocalFile(row.source_key);
+    const hostFile = await readable(playId, row.source_key);
     if (!hostFile || !existsSync(hostFile)) {
       throw new Error(`Local media file missing for asset "${versionId}".`);
     }

@@ -643,13 +643,28 @@ export const editorAgentTools: ToolModule = {
     {
       name: "sfx_add",
       description:
-        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, default -12)}. Uses the Media Library's own sound for the words when there is one, else makes one. Optional render (default true; pass false to stage before editor_render).",
+        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, -30 to 30, default -12, final gain clamped to -40..6 dB), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}. Uses the Media Library's own sound for the words when there is one, else makes one. Optional render (default true; pass false to stage before editor_render).",
       inputSchema: {
         type: "object",
         properties: {
           edit,
           version,
-          sounds: { type: "array", items: { type: "object", properties: { at: { type: "number" }, prompt: str, seconds: { type: "number" }, gain: { type: "number" } }, required: ["at", "prompt"] } },
+          sounds: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                at: { type: "number" },
+                prompt: str,
+                seconds: { type: "number" },
+                gain: { type: "number", minimum: -30, maximum: 30, description: "Gain in dB (-30 to 30, default -12; final gain after normalization clamped to -40..6 dB)" },
+                align: { type: "string", enum: ["onset", "start"], description: "Align sound onset (default) or clip start to `at`" },
+                normalize: { type: "boolean", description: "Force RMS/peak normalization even when explicit gain is supplied" },
+                raw_gain: { type: "boolean", description: "Bypass automatic RMS/peak normalization and apply gain directly" },
+              },
+              required: ["at", "prompt"],
+            },
+          },
           render: renderOpt,
         },
         required: ["edit", "version", "sounds"],
@@ -752,6 +767,7 @@ export const editorAgentTools: ToolModule = {
           tracks: { type: "array", items: str },
           faceTrack: { type: "boolean" },
           render: renderOpt,
+          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
         },
         required: ["edit", "version", "mode"],
       },
@@ -769,6 +785,7 @@ export const editorAgentTools: ToolModule = {
           duckMusic: { type: "boolean" },
           cleanTracks: { type: "boolean" },
           render: renderOpt,
+          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
         },
         required: ["edit", "version"],
       },
@@ -783,6 +800,7 @@ export const editorAgentTools: ToolModule = {
           version,
           sections: { type: "array", items: str },
           render: renderOpt,
+          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
         },
         required: ["edit", "version", "sections"],
       },
@@ -795,7 +813,7 @@ export const editorAgentTools: ToolModule = {
         properties: {
           edit,
           version,
-          generator: { type: "string", enum: ["closed_pipeline", "unified_canvas", "animator", "plan_render", "external_closed"] },
+          generator: { type: "string", enum: ["closed_pipeline", "unified_canvas", "render_sandbox", "animator", "plan_render", "external_closed"] },
           recipeRef: str,
           masterPath: {
             type: "string",
@@ -1151,7 +1169,7 @@ export const editorAgentTools: ToolModule = {
         }
         if (typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError(`${n} needs a prompt: what the sound is.`);
         if (s.gain != null && (typeof s.gain !== "number" || !Number.isFinite(s.gain) || !(s.gain >= -30 && s.gain <= 30))) {
-          throw new ToolError(`${n}: gain is in dB, from -30 to 30 (-12 is the house level).`);
+          throw new ToolError(`${n}: gain is in dB, from -30 to 30 (final gain clamped to -40..6 dB; -12 is the house level).`);
         }
         if (s.seconds != null && (typeof s.seconds !== "number" || !Number.isFinite(s.seconds) || !(s.seconds >= 0.5 && s.seconds <= 30))) {
           throw new ToolError(`${n}: seconds must be between 0.5 and 30.`);
@@ -1603,6 +1621,7 @@ export const editorAgentTools: ToolModule = {
         ...(Array.isArray(a.tracks) ? { tracks: a.tracks } : {}),
         ...(typeof a.faceTrack === "boolean" ? { faceTrack: a.faceTrack } : {}),
         ...(a.render === false ? { render: false } : {}),
+        ...(a.stage === true ? { stage: true } : {}),
       });
       return formatIntentResult(ctx, a, draft, made, ["updated", "skipped"]);
     },
@@ -1616,6 +1635,7 @@ export const editorAgentTools: ToolModule = {
         ...(typeof a.duckMusic === "boolean" ? { duckMusic: a.duckMusic } : {}),
         ...(typeof a.cleanTracks === "boolean" ? { cleanTracks: a.cleanTracks } : {}),
         ...(a.render === false ? { render: false } : {}),
+        ...(a.stage === true ? { stage: true } : {}),
       });
       return formatIntentResult(ctx, a, draft, made, ["sfxNormalized", "sfxRerouted", "duckPoints"]);
     },
@@ -1628,6 +1648,7 @@ export const editorAgentTools: ToolModule = {
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/intent/arrange`, "POST", {
         sections,
         ...(a.render === false ? { render: false } : {}),
+        ...(a.stage === true ? { stage: true } : {}),
       });
       return formatIntentResult(ctx, a, draft, made, ["sectionsMoved", "durationS"]);
     },

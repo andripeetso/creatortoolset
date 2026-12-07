@@ -16,6 +16,7 @@ import { WORDS } from "@/lib/wording";
 import type { StorageFolder } from "@contracts/storage";
 import { rootName, useHere } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
+import { openAssistant } from "@/lib/assistant";
 import { macPlaces } from "@/lib/thisMac";
 import {
   cameraIn,
@@ -368,18 +369,39 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         body: JSON.stringify({ asset: asset.id, n: version.n, edits: planEdits, symbolic: true }),
       })
         .then(async (r) => {
-          const out = (await r.json().catch(() => ({}))) as Edit & { error?: string };
+          const out = (await r.json().catch(() => ({}))) as Edit & { error?: string; revisedBy?: "chat" | "step"; chatId?: string };
           if (!r.ok) throw new Error(out.error ?? `Request failed (${r.status})`);
           return out;
         })
         .then((e) => {
-          if (e && Array.isArray(e.jobs)) ownEdit.set(e);
-          setAiRevising(true);
+          const hasJobs = e && Array.isArray(e.jobs);
+          if (hasJobs) ownEdit.set(e);
+          const hasActiveJob = hasJobs && e.jobs.some((j) => j.variant === own.name && (j.state === "running" || j.state === "queued"));
           setHist((h) => histChange(h, () => EMPTY_PENDING));
           setCrop(null);
           setWin(null);
-          toast.success("Sent edits to the AI Editor");
-        }, (e: Error) => toast.error(e.message || "Could not apply edits with AI"))
+          if (e.revisedBy === "chat") {
+            setAiRevising(false);
+            toast.success("Sent edits to the AI Editor chat", {
+              action: e.chatId
+                ? {
+                    label: "Open chat",
+                    onClick: () => openAssistant(),
+                  }
+                : undefined,
+            });
+            openAssistant();
+          } else if (hasActiveJob) {
+            setAiRevising(true);
+            toast.success("Sent edits to the AI Editor");
+          } else {
+            setAiRevising(false);
+            toast.success("Sent edits to the AI Editor");
+          }
+        }, (e: Error) => {
+          setAiRevising(false);
+          toast.error(e.message || "Could not apply edits with AI");
+        })
         .finally(() => setMaking(false));
       return;
     }

@@ -102,9 +102,16 @@ export function reframeTimeline(tl: Timeline, opts: ReframeTimelineOptions): Ref
       }
 
       const prevPan = item.pan;
-      const { zoom: _z, pan: _p, tilt: _t, frame: _f, focus: _fo, path: _pa, ...rest } = item;
+      const keyed = item as KeyedItem;
+      const { zoom: _z, pan: _p, tilt: _t, frame: _f, focus: _fo, path: _pa, crop: _cr, keys: prevKeys, ...rest } = keyed;
+      const keptKeys = prevKeys
+        ? (() => {
+            const { zoom: _kz, pan: _kp, tilt: _kt, ...otherKeys } = prevKeys;
+            return Object.keys(otherKeys).length ? otherKeys : undefined;
+          })()
+        : undefined;
       const base = frameForMode(src, tl.width, tl.height, opts.mode);
-      const next: Item = { ...rest, ...base };
+      const next: KeyedItem = { ...rest, ...(keptKeys ? { keys: keptKeys } : {}), ...base };
 
       if (opts.mode === "fill") {
         const zoom = next.zoom ?? 1;
@@ -345,6 +352,20 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
           };
         }
       }
+      if (!duckMusic) {
+        const cleanedKeys = item.keys
+          ? (() => {
+              const { gain_db: _g, ...otherKeys } = item.keys;
+              return Object.keys(otherKeys).length ? otherKeys : undefined;
+            })()
+          : undefined;
+        const { keys: _prevKeys, ...withoutKeys } = item;
+        const base = cleanedKeys ? { ...withoutKeys, keys: cleanedKeys } : withoutKeys;
+        if (normalize) {
+          return { ...base, gainDb: preset.musicDb, gain_db: preset.musicDb };
+        }
+        return base;
+      }
       if (normalize) {
         return { ...item, gainDb: preset.musicDb, gain_db: preset.musicDb };
       }
@@ -572,7 +593,7 @@ export function arrangeTimelineSections(tl: Timeline, sections: string[]): Arran
   if (tracks.A2?.items.length) {
     const postSpeech = speechSpansOf(timeline);
     tracks.A2.items = tracks.A2.items.map((raw) => {
-      const item = raw as KeyedItem;
+      const item = raw as KeyedItem & { gain_db?: number };
       const prevKeys = item.keys?.gain_db;
       if (!prevKeys?.length) return item;
       const vals = prevKeys.map((k) => k[1]).filter((v) => Number.isFinite(v));

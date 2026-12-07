@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isLocalSource, trackIdsOf, type EditVoice, type Item, type Timeline } from "../../contracts/editor";
+import { isLocalSource, trackIdsOf, type EditVoice, type Item, type Key, type KeyProp, type Timeline } from "../../contracts/editor";
 import { sessionOf } from "../auth";
 import { enhanceFile, enhanceResult, usableEngines } from "../enhance";
 import { probe } from "../library/media/probe";
@@ -317,10 +317,42 @@ export async function forgetFailed(editId: string): Promise<void> {
   });
 }
 
+const evalGainKeyAt = (sorted: Key[], f: number): number => {
+  if (f <= sorted[0]![0]) return sorted[0]![1];
+  for (let idx = 0; idx < sorted.length - 1; idx++) {
+    const [f0, v0, how] = sorted[idx]!;
+    const [f1, v1] = sorted[idx + 1]!;
+    if (f <= f1) {
+      if (how === "hold" || f1 <= f0) return v0;
+      const u = Math.max(0, Math.min(1, (f - f0) / (f1 - f0)));
+      const curve = how === "linear" ? u : u * u * (3 - 2 * u);
+      return v0 + (v1 - v0) * curve;
+    }
+  }
+  return sorted[sorted.length - 1]![1];
+};
+
+const meanKeyGainDb = (keys: Key[], startSf: number, endSf: number): number => {
+  const sorted = [...keys].sort((a, b) => a[0] - b[0]);
+  if (sorted.length === 1 || endSf <= startSf) return evalGainKeyAt(sorted, startSf);
+  const pts = [startSf, ...sorted.map((k) => k[0]).filter((f) => f > startSf && f < endSf), endSf];
+  let area = 0;
+  for (let idx = 0; idx < pts.length - 1; idx++) {
+    const a = pts[idx]!;
+    const b = pts[idx + 1]!;
+    const vA = evalGainKeyAt(sorted, a);
+    const vMid = evalGainKeyAt(sorted, (a + b) / 2);
+    const vB = evalGainKeyAt(sorted, b);
+    area += ((vA + 4 * vMid + vB) / 6) * (b - a);
+  }
+  return area / (endSf - startSf);
+};
+
 /** A clip of a sound track as a part lays it: in seconds, from `file` (mapping offsets when `file` is range-trimmed). */
 const clipOf = (tl: Timeline, i: Item, file: string, ranges?: readonly SourceRange[], maxDurS?: number): StemClip => {
   const spd = typeof i.speed === "number" && Number.isFinite(i.speed) && i.speed > 0 ? i.speed : 1;
-  let from = Math.max(0, mapSourceOffset(i.in / tl.sources[i.src]!.fps, ranges));
+  const srcFps = tl.sources[i.src]!.fps || tl.fps;
+  let from = Math.max(0, mapSourceOffset(i.in / srcFps, ranges));
   let dur = Math.max(0.01, i.len / tl.fps);
   if (maxDurS !== undefined && Number.isFinite(maxDurS) && maxDurS > 0) {
     from = Math.min(from, Math.max(0, r6(maxDurS - 0.01)));
@@ -329,13 +361,24 @@ const clipOf = (tl: Timeline, i: Item, file: string, ranges?: readonly SourceRan
   }
   const fadeIn = i.fade_in ? Math.min(i.fade_in / tl.fps, dur) : 0;
   const fadeOut = i.fade_out ? Math.min(i.fade_out / tl.fps, dur) : 0;
+  const ext = i as Item & { gain_db?: number; norm_db?: number; keys?: Partial<Record<KeyProp, Key[]>> };
+  const normDb = typeof ext.norm_db === "number" && Number.isFinite(ext.norm_db) ? ext.norm_db : 0;
+  const gainKeys = ext.keys?.gain_db;
+  const baseDb = gainKeys?.length
+    ? meanKeyGainDb(gainKeys, i.in, i.in + dur * spd * srcFps)
+    : typeof i.gainDb === "number" && Number.isFinite(i.gainDb)
+      ? i.gainDb
+      : typeof ext.gain_db === "number" && Number.isFinite(ext.gain_db)
+        ? ext.gain_db
+        : 0;
+  const totalGainDb = Math.round((baseDb + normDb) * 1e4) / 1e4;
   return {
     file,
     at: i.rec / tl.fps,
     from,
     dur,
     ...(spd !== 1 ? { speed: spd } : {}),
-    ...(i.gainDb ? { gainDb: i.gainDb } : {}),
+    ...(Math.abs(totalGainDb) > 1e-4 ? { gainDb: totalGainDb } : {}),
     ...(fadeIn > 0 ? { fadeIn } : {}),
     ...(fadeOut > 0 ? { fadeOut } : {}),
   };

@@ -103,12 +103,13 @@ describe("pre-mix A1 normalization & anti-pumping real FFmpeg integration (REM-0
         sfx: { versionId: "s1", name: "pop.wav", fps, tc: 0, dur: 6, w: 0, h: 0 },
       },
       tracks: {
-        V1: { items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
-        V2: { items: [] },
-        A1: { items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
-        A2: { items: [{ src: "music", in: 0, len: frames, rec: 0, gain_db: -18 }] },
-        A3: { items: [{ src: "sfx", in: 0, len: 6, rec: 2 * fps, gain_db: -6 }] },
+        V1: { name: "V1", items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "A1", items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
+        A2: { name: "A2", items: [{ src: "music", in: 0, len: frames, rec: 0, gainDb: -18 }] },
+        A3: { name: "A3", items: [{ src: "sfx", in: 0, len: 6, rec: 2 * fps, gainDb: -6 }] },
       },
+      markers: [],
     };
     const files = { voice: voiceMp4, music: musicWav, sfx: sfxWav };
 
@@ -170,12 +171,13 @@ describe("pre-mix A1 normalization & anti-pumping real FFmpeg integration (REM-0
         sfx: { versionId: "s1", name: "loud-sfx.wav", fps, tc: 0, dur: 18, w: 0, h: 0 },
       },
       tracks: {
-        V1: { items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
-        V2: { items: [] },
-        A1: { items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
-        A2: { items: [] },
-        A3: { items: [{ src: "sfx", in: 0, len: 18, rec: 4 * fps, gain_db: 0 }] },
+        V1: { name: "V1", items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "A1", items: [{ src: "voice", in: 0, len: frames, rec: 0, link: "L1" }] },
+        A2: { name: "A2", items: [] },
+        A3: { name: "A3", items: [{ src: "sfx", in: 0, len: 18, rec: 4 * fps, gainDb: 0 }] },
       },
+      markers: [],
     };
     const files = { voice: voiceMp4, sfx: loudSfx };
 
@@ -186,7 +188,7 @@ describe("pre-mix A1 normalization & anti-pumping real FFmpeg integration (REM-0
 
     const fixed = fixAudioIssues(tl, qc1);
     expect(fixed.changed).toBe(true);
-    expect(fixed.timeline.tracks.A3.items[0]!.gain_db!).toBeLessThan(0);
+    expect(fixed.timeline.tracks.A3.items[0]!.gainDb!).toBeLessThan(0);
 
     const round2Out = path.join(dir, "round2-fixed.mp4");
     await renderPreview(fixed.timeline, files, round2Out);

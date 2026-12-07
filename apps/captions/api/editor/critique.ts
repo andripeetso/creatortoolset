@@ -515,12 +515,14 @@ export function fixAudioIssues(
     let count = 0;
     for (const { tid, idx } of targets) {
       ensureCloned(tid);
-      const item = tracks[tid]!.items[idx] as Item | undefined;
+      const item = tracks[tid]!.items[idx] as (Item & { gain_db?: number }) | undefined;
       if (!item) continue;
-      const cur = typeof item.gain_db === "number" && Number.isFinite(item.gain_db) ? item.gain_db : 0;
+      const rawGain = item.gainDb ?? item.gain_db;
+      const cur = typeof rawGain === "number" && Number.isFinite(rawGain) ? rawGain : 0;
       const next = clampGain(cur + deltaDb);
-      if (next !== cur) {
-        item.gain_db = next;
+      if (next !== cur || item.gain_db !== undefined) {
+        item.gainDb = next;
+        delete item.gain_db;
         count++;
         changed = true;
       }
@@ -1069,10 +1071,10 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     totalSourceDurationS: cutDurS,
   });
   // the checks on the render itself: named on the cut; deterministic audio QC issues trigger round-1 auto-remediation
-  let audioQc: AudioQcReport | null = null;
+  const audioQcRef: { value: AudioQcReport | null } = { value: null };
   const found = await renderChecks(d.timeline, videoFile, words, signal, policy, {
     onAudioQc: (qc) => {
-      audioQc = qc;
+      audioQcRef.value = qc;
     },
   }).catch((e: Error) => {
     if (!signal.aborted) console.warn("[editor] render checks:", e.message);
@@ -1083,8 +1085,9 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     return;
   }
   const tryAudioFix = async (baseTl: Timeline, baseNotes: string[]): Promise<boolean> => {
-    if (critiqueOnly || round !== 1 || !audioQc || !audioQc.issues.length) return false;
-    const audioFixed = fixAudioIssues(baseTl, audioQc);
+    const qc = audioQcRef.value;
+    if (critiqueOnly || round !== 1 || !qc || !qc.issues.length) return false;
+    const audioFixed = fixAudioIssues(baseTl, qc);
     if (!audioFixed.changed) return false;
     const { critique: _c, unchecked: _u, ...cleanDraft } = looked;
     await saveDraft(edit.id, variant, {
@@ -1158,7 +1161,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     }
     if (signal.aborted) return;
     if (fixed) {
-      const audioFixed = audioQc && audioQc.issues.length ? fixAudioIssues(fixed.timeline, audioQc) : null;
+      const qc = audioQcRef.value;
+      const audioFixed = qc && qc.issues.length ? fixAudioIssues(fixed.timeline, qc) : null;
       const finalTl = audioFixed?.changed ? audioFixed.timeline : fixed.timeline;
       const finalNotes = audioFixed?.changed ? [...fixed.notes, ...audioFixed.notes] : fixed.notes;
       const { critique: _c, unchecked: _u, ...cleanDraft } = looked;

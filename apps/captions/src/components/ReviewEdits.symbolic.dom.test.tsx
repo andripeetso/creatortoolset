@@ -296,7 +296,9 @@ describe("ReviewEdits symbolic Map view UX", () => {
     expect(calls[0]?.url).toBe("/api/editor/e1/drafts/v1/cut");
   });
 
-  it("REM-16: shows Revising with AI pending indicator after chat-turn handoff and preserves undo history", async () => {
+  it("REM-16: handles chat-turn handoff cleanly without leaving Revising with AI stuck and preserves undo history", async () => {
+    const { useAssistant } = await import("@/lib/assistant");
+    useAssistant.getState().set({ collapsed: true });
     stubServer(() => new Response(JSON.stringify({ chatId: "chat_1", revisedBy: "chat", deltas: [] }), { status: 200 }));
     const { bridge } = await mount(symbolicView);
 
@@ -306,12 +308,40 @@ describe("ReviewEdits symbolic Map view UX", () => {
     await act(async () => button("Apply edits with AI")!.click());
     await settle();
 
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("Revising with AI");
+    // Chat handoff clears aiRevising so status is never stuck on "Revising with AI…" forever, and opens assistant chat
+    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(useAssistant.getState().collapsed).toBe(false);
     expect(bridge.pendingLabels()).toEqual([]);
 
     // Undo restores the user's pre-submit tweaks instead of losing them to freshHist
     expect(timelineProps.latest?.history?.back).toBeGreaterThan(0);
     await act(async () => timelineProps.latest!.history!.undo());
     expect(bridge.pendingLabels().length).toBeGreaterThan(0);
+  });
+
+  it("resets aiRevising cleanly on non-job or failed revise responses while showing status for active step jobs", async () => {
+    // 1. Non-job response does not stick in "Revising with AI…"
+    stubServer(() => new Response(JSON.stringify({ id: "e1", jobs: [], revisedBy: "step" }), { status: 200 }));
+    await mount(symbolicView);
+    await act(async () => button("stub trim")!.click());
+    await act(async () => button("Apply edits with AI")!.click());
+    await settle();
+    expect(host.querySelector('[role="status"]')).toBeNull();
+
+    // 2. Active step job displays "Revising with AI"
+    stubServer(() =>
+      new Response(
+        JSON.stringify({
+          id: "e1",
+          revisedBy: "step",
+          jobs: [{ id: 19, kind: "revise", variant: "v1", state: "queued", attempts: 0, error: null }],
+        }),
+        { status: 200 },
+      ),
+    );
+    await act(async () => button("stub trim")!.click());
+    await act(async () => button("Apply edits with AI")!.click());
+    await settle();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Revising with AI");
   });
 });

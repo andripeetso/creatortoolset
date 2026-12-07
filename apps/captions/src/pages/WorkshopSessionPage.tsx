@@ -546,7 +546,8 @@ export default function WorkshopSessionPage() {
       if (seen.has(key)) continue;
       seen.add(key);
       const m = /^v(\d+)$/i.exec(key);
-      merged.push({ key, label: entry.label?.trim() || (m ? `v${m[1]}` : key) });
+      const label = (entry as { label?: string }).label?.trim();
+      merged.push({ key, label: label || (m ? `v${m[1]}` : key) });
     }
     for (const extra of extraCaptionVersions[activeDoc.id] ?? []) {
       if (seen.has(extra.key)) continue;

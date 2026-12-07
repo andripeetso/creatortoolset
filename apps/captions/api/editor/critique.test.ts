@@ -892,7 +892,7 @@ describe("the look's parts", () => {
         ...emptyTracks(),
         V1: { name: "V1", items: [{ src: "v", in: 0, len: 240, rec: 0, link: "L1" }] },
         A1: { name: "A1", items: [{ src: "v", in: 0, len: 240, rec: 0, link: "L1" }] },
-        A3: { name: "A3", items: [{ src: "sfx", in: 0, len: 18, rec: 120, gain_db: 0 }] },
+        A3: { name: "A3", items: [{ src: "sfx", in: 0, len: 18, rec: 120, gainDb: 0 }] },
       },
       markers: [],
     };
@@ -919,7 +919,7 @@ describe("the look's parts", () => {
     expect(readStep(e.id, "review")).toBeNull();
     const repaired = readDraft(e.id, "v1")!;
     expect(repaired.due).toBe(2);
-    expect(repaired.timeline.tracks.A3.items[0]!.gain_db!).toBeLessThan(0);
+    expect(repaired.timeline.tracks.A3.items[0]!.gainDb!).toBeLessThan(0);
     expect(repaired.notes.some((n) => /Audio QC auto-fix/i.test(n))).toBe(true);
     const queued = db()
       .prepare("SELECT kind FROM edit_jobs WHERE version_id = ? ORDER BY id DESC LIMIT 1")

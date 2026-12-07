@@ -156,7 +156,7 @@ single layers and shows you the result. Look at what you made and fix it before 
 
 Animator: layered motion graphics and transparent overlays that both you and the user can edit.
 For quick simple titles/callouts on an open timeline, prefer nle_run addGraphic/editGraphic. For full kinetic
-typography, Bezier easing, glow/3D/expressions, or transparent WebM overlays (when the layered Animator tools are available), use anim_build, anim_inspect,
+typography, Bezier easing, glow/3D/expressions, or transparent WebM overlays (call tools_enable("animator") if anim_* tools are not yet loaded outside /animator), use anim_build, anim_inspect,
 anim_patch (preserves hand edits), anim_preview (fast preview frames over real footage or dark checkerboard), and anim_render.
 Always inspect the preview frames before calling anim_render.
 
@@ -1673,6 +1673,7 @@ const STEPS: Record<string, string> = {
   timeline_audio_mix: "Mixing timeline audio",
   timeline_arrange: "Arranging timeline sections",
   timeline_map_emit: "Writing symbolic timeline map",
+  render_sandbox: "Rendering in isolated sandbox",
 };
 const PAGES: Record<string, string> = { review: "Review", workshop: "the Workshop", editor: "the Editor", settings: "Settings", instagram: "the Analyzer", analyzer: "the Analyzer" };
 export const stepFor = (name: string, args: Args, plugged: Record<string, string> = {}): string =>
@@ -1724,6 +1725,35 @@ export function workFor(name: string, a: Args, r: Args): { card: AssistantWork; 
       return r.id
         ? { card: { id: `edit:${r.id}:new`, kind: "edit", title: String(r.name ?? "New edit"), href: `/editor/${encodeURIComponent(String(r.id))}`, status: r.status === "started" ? "running" : "done", detail: r.status === "started" ? "The Editor is working on it" : "Made, not started" } }
         : null;
+    case "render_sandbox": {
+      const variant = typeof r.variant === "string" && r.variant ? r.variant : typeof a.variant === "string" && a.variant ? a.variant : "v1";
+      const title = typeof a.title === "string" && a.title.trim() ? a.title.trim() : `Sandbox render (${variant})`;
+      if (typeof r.assetId === "string" && r.assetId && r.versionN !== undefined) {
+        return {
+          card: {
+            id: `review:${r.assetId}`,
+            kind: "review",
+            title,
+            href: `/review/${encodeURIComponent(r.assetId)}?v=${r.versionN}`,
+            status: "done",
+            detail: `Filed v${r.versionN} in Review`,
+          },
+        };
+      }
+      if (typeof r.editId === "string" && r.editId) {
+        return {
+          card: {
+            id: `edit:${r.editId}:sandbox:${variant}`,
+            kind: "edit",
+            title,
+            href: `/editor/${encodeURIComponent(r.editId)}`,
+            status: "done",
+            detail: r.staged ? "Staged for visual inspection" : "Sandbox render ready",
+          },
+        };
+      }
+      return null;
+    }
     case "use_file": {
       if (a.to === "library") {
         // a save waiting for a computer: its card runs until the file lands there, or the save is dropped (library-save.ts)

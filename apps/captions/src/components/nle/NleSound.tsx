@@ -14,6 +14,8 @@ import { find, type NleTimeline } from "@/lib/nle/model";
 /** One source's sound as the server answers (api/editor/sound.ts SourceSound). */
 export interface SourceSound {
   blocks?: string;
+  shortLufs?: number;
+  peakDbfs?: number;
   words?: [number, number][];
   line?: string;
   error?: string;

@@ -96,9 +96,9 @@ export const sandboxTools: ToolModule = {
           ...(res.frames?.length
             ? {
                 _images: res.frames.map((f) => ({
+                  text: f.label,
+                  jpeg: f.data,
                   mimeType: f.mimeType,
-                  data: f.data,
-                  label: f.label,
                 })),
               }
             : {}),

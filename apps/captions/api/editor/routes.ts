@@ -997,15 +997,23 @@ async function clearCritiqueOnly(editId: string, name: string): Promise<void> {
 
 /**
  * Prepares a draft before queueing a render: when `stage` is true (AI-initiated round-1 staging), sets `due: 1`
- * so `previewStep` pauses before `fileInReview` and `worker.ts` queues `critique` for round-1 self-fix; otherwise
- * clears any stranded `critiqueOnly` or `due` flag so manual renders file directly to Review after deterministic QC.
+ * so `previewStep` pauses before `fileInReview` and `worker.ts` queues `critique` for round-1 self-fix; when
+ * `stage` is `undefined` (AI tool render without explicit `stage`), preserves an already-set `due` while clearing
+ * any stranded `critiqueOnly`; when `stage` is `false` (explicit unstage, manual human render, or stopEdit), clears
+ * both `critiqueOnly` and `due` so manual renders file directly to Review after deterministic QC.
  */
-async function prepareRenderStaging(editId: string, name: string, stage: boolean): Promise<void> {
+async function prepareRenderStaging(editId: string, name: string, stage: boolean | undefined): Promise<void> {
   const d = readDraft(editId, name);
   if (!d) return;
-  if (stage) {
+  if (stage === true) {
     const { critiqueOnly: _co, ...rest } = d;
     await markDraft(editId, name, { ...rest, due: 1 });
+    return;
+  }
+  if (stage === undefined) {
+    if (!d.critiqueOnly) return;
+    const { critiqueOnly: _co, ...rest } = d;
+    await markDraft(editId, name, rest);
     return;
   }
   if (!d.critiqueOnly && !d.due) return;
@@ -1446,8 +1454,16 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
       const manifestRef = d.symbolic?.manifestRef ?? view.symbolic?.manifestRef;
       const promptBlock = formatSymbolicDeltasPrompt(deltas, manifestRef);
       const openCommentIds = openReview.map((cm) => cm.id);
+      const manifest = readClosedManifest(draftManifestPath(r.e.id, name));
+      const generator = manifest?.generator ?? d.symbolic?.generator;
+      const hasDedicatedRegenerator =
+        generator === "plan_render" ||
+        generator === "animator" ||
+        generator === "render_sandbox" ||
+        generator === "unified_canvas" ||
+        generator === "closed_pipeline";
       const admin = isAdminHere(r.user);
-      if (canStartEditTurn(r.user, r.e.id, admin)) {
+      if (!hasDedicatedRegenerator && canStartEditTurn(r.user, r.e.id, admin)) {
         const attachments =
           targetAsset && targetN !== undefined && openReview.length
             ? await reviseImages({ assetId: targetAsset, n: targetN }, openReview, r.user)
@@ -1664,8 +1680,9 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
         if (updated) r.e = updated;
       }
     }
+    const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
     if (render) {
-      await prepareRenderStaging(r.e.id, name, b.stage === true);
+      await prepareRenderStaging(r.e.id, name, stageArg);
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1675,7 +1692,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       ...view,
       rev,
       ...(render ? {} : { staged: true }),
-      ...(render && b.stage === true ? { stage: true } : {}),
+      ...(render && stageArg === true ? { stage: true } : {}),
       ...(sanitizeNotes.length ? { sanitizeNotes, notes: [...view.notes, ...sanitizeNotes] } : {}),
     });
   });
@@ -1687,16 +1704,16 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   const b = await body(c).catch(() => ({} as Record<string, unknown>));
-  const stage = b.stage === true;
+  const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-    await prepareRenderStaging(r.e.id, name, stage);
+    await prepareRenderStaging(r.e.id, name, stageArg);
     const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
-    return c.json({ ...viewFor(r), step: kind, ...(stage ? { stage: true } : {}) });
+    return c.json({ ...viewFor(r), step: kind, ...(stageArg === true ? { stage: true } : {}) });
   });
 });
 
@@ -1712,7 +1729,7 @@ async function runIntentDraft(
   const expected = parseExpectedRev(c, b);
   if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const render = b.render !== false;
-  const stage = b.stage === true;
+  const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
@@ -1744,7 +1761,7 @@ async function runIntentDraft(
     await syncCardsAfterCut(r.e.id, name, result.timeline);
     const shouldRender = render && !hasLocalSources(result.timeline);
     if (shouldRender) {
-      await prepareRenderStaging(r.e.id, name, stage);
+      await prepareRenderStaging(r.e.id, name, stageArg);
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1755,7 +1772,7 @@ async function runIntentDraft(
       ...result.extra,
       summary: result.summary,
       ...(shouldRender ? {} : { staged: true }),
-      ...(shouldRender && stage ? { stage: true } : {}),
+      ...(shouldRender && stageArg === true ? { stage: true } : {}),
     });
   });
 }
@@ -2175,14 +2192,14 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       });
       if (updated) r.e = updated;
     }
-    const stage = b.stage === true;
+    const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
     if (render && !hasLocalSources(timeline)) {
-      await prepareRenderStaging(r.e.id, name, stage);
+      await prepareRenderStaging(r.e.id, name, stageArg);
       await queueRender(db, r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
-    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }), ...(render && stage ? { stage: true } : {}) });
+    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }), ...(render && stageArg === true ? { stage: true } : {}) });
   });
 });
 
@@ -2438,6 +2455,7 @@ editorApp.get("/:id/drafts/:name/materialize/status", async (c) => {
 const CLOSED_GENERATORS = new Set<ClosedGenerator>([
   "closed_pipeline",
   "unified_canvas",
+  "render_sandbox",
   "animator",
   "plan_render",
   "external_closed",
@@ -2707,6 +2725,15 @@ editorApp.get("/:id/drafts/:name/export", async (c) => {
   const name = c.req.param("name");
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
+  if (isSymbolicUnmaterialized(d.symbolic)) {
+    return c.json(
+      {
+        code: "SYMBOLIC_DRAFT",
+        error: "Open in Editor to materialize this cut before exporting the timeline.",
+      },
+      409,
+    );
+  }
   const format = c.req.query("format") ?? "zip";
   if (!["otio", "fcpxml", "xml", "edl", "zip", "manifest"].includes(format)) return c.json({ error: "format is otio, fcpxml, xml, edl, manifest or zip", code: "invalid" }, 400);
   const tl = d.timeline;

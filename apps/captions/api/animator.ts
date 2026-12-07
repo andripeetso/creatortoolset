@@ -1092,6 +1092,21 @@ export async function fileAnimatorRenderToReview(
   await fileInReview(edit, variant, tl, [], owner);
   const filed = readStep(edit.id, "review")?.[variant];
   if (!filed) throw new Error("Failed to file Animator render into Review");
+  try {
+    const { readWorkPrefs } = await import("./work-prefs");
+    const { isSymbolicUnmaterialized } = await import("../contracts/closed-manifest");
+    if (readWorkPrefs(owner).timelineMode === "always_materialize") {
+      const curDraft = readDraft(edit.id, variant);
+      if (isSymbolicUnmaterialized(curDraft?.symbolic)) {
+        const { enqueueMaterialize } = await import("./editor/materialize");
+        const { wakeEditorWorkers } = await import("./editor/worker");
+        await enqueueMaterialize(readEdit(edit.id) ?? edit, variant, owner);
+        wakeEditorWorkers();
+      }
+    }
+  } catch {
+    /* best-effort non-blocking Pass 2 */
+  }
   return { editId: edit.id, variant, assetId: filed.assetId, versionN: filed.n };
 }
 
@@ -1112,17 +1127,18 @@ export async function reviseAnimatorFromSymbolic(
   if (!animatorEngineStatus(owner).cli) {
     throw new Error(LAYERED_UNAVAILABLE);
   }
-  const { canStartEditTurn, startEditTurn } = await import("./assistant");
+  const { canStartEditTurn, isAdminHere, startEditTurn } = await import("./assistant");
   const { readEdit } = await import("./editor/store");
   const edit = readEdit(editId);
-  if (edit && canStartEditTurn(owner, edit.id, false)) {
+  const admin = isAdminHere(owner);
+  if (edit && canStartEditTurn(owner, edit.id, admin)) {
     const prompt = [
       `Revise Animator composition \`${animId}\` ("${meta.name}") for closed-first edit ${editId} (${variant}).`,
       "Use `anim_patch` to apply the reviewer's changes, visually verify with `_images`, then run `anim_render` with `file_to_review: true` so the new version lands in Review and resolves open comments.",
       "",
       feedbackText,
     ].join("\n");
-    const chatId = startEditTurn(owner, edit, prompt, false, undefined);
+    const chatId = startEditTurn(owner, edit, prompt, admin, undefined);
     if (chatId) return;
   }
   // Never file an unchanged duplicate render that would falsely resolve reviewer comments
@@ -1154,12 +1170,17 @@ animatorApp.post("/:id/render", async (c) => {
   }
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const modeOverride: AnimationMode | undefined = b.mode === "overlay" ? "overlay" : b.mode === "cutaway" ? "cutaway" : undefined;
+  const effectiveMode = modeOverride ?? meta.mode;
+  const isStandaloneCutaway =
+    effectiveMode === "cutaway" &&
+    (!meta.linkedEdit?.editId ||
+      (await import("./editor/store")).readDraft(meta.linkedEdit.editId, meta.linkedEdit.draft || "v1")?.symbolic?.generator === "animator");
   const fileToReview =
     typeof b.fileToReview === "boolean"
       ? b.fileToReview
       : typeof b.file_to_review === "boolean"
         ? b.file_to_review
-        : false;
+        : isStandaloneCutaway;
   try {
     const res = await runEffectCraftRender(owner, id, modeOverride);
     let review: { editId: string; variant: string; assetId: string; versionN: number } | undefined;

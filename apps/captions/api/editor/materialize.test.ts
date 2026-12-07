@@ -746,19 +746,21 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       width: 160,
       height: 284,
       sources: {
-        voice: { name: "Voice", fps: 25, tc: 0, dur: 100, w: 0, h: 0 },
-        music: { name: "Music", fps: 25, tc: 0, dur: 250, w: 0, h: 0 },
+        voice: { versionId: "voice", name: "Voice", fps: 25, tc: 0, dur: 100, w: 0, h: 0 },
+        music: { versionId: "music", name: "Music", fps: 25, tc: 0, dur: 250, w: 0, h: 0 },
       },
       tracks: {
         ...emptyTracks(),
         A1: {
+          name: "A1",
           items: [
-            { src: "voice", in: 0, len: 100, rec: 0, gain_db: a1GainDb },
-            { src: "voice", in: 0, len: 100, rec: 100, gain_db: a1GainDb },
+            { src: "voice", in: 0, len: 100, rec: 0, gainDb: a1GainDb },
+            { src: "voice", in: 0, len: 100, rec: 100, gainDb: a1GainDb },
           ],
         },
         A2: {
-          items: [{ src: "music", in: 0, len: 250, rec: 0, gain_db: 0 }],
+          name: "A2",
+          items: [{ src: "music", in: 0, len: 250, rec: 0, gainDb: 0 }],
         },
       },
       markers: [],
@@ -940,5 +942,178 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     // Concurrent note was preserved (not clobbered)
     expect(readDraft(edit.id, "v1")!.notes).toContain("Concurrent edit");
   });
+
+  it("copies reused bakedAssetRef (layers/ & generated/) into baked/<variant>/, probes dimensions/fps, honors inSec, and serves via GET /:id/baked/:variant/:file", async () => {
+    const cookie = await cookieOf("mira");
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "render_sandbox",
+      masterPath: MASTER_VIDEO_ONLY,
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 50,
+      recipeRef: "drafts/v1.recipe.json",
+      createdAt: Date.now(),
+      symbols: [
+        {
+          id: "layer:0",
+          kind: "graphic",
+          track: "V2",
+          label: "Sandbox Alpha Overlay",
+          startFrame: 0,
+          durationFrames: 25,
+          requiresBake: true,
+          bakedAssetRef: "layers/v1-layer-0.webm",
+          inSec: 0.4,
+        },
+        {
+          id: "anim:1",
+          kind: "graphic",
+          track: "V3",
+          label: "Animator Overlay",
+          startFrame: 10,
+          durationFrames: 25,
+          requiresBake: true,
+          bakedAssetRef: "generated/animator-1.webm",
+        },
+      ],
+    };
+
+    const edit = await createSymbolicDraftEdit("mira", manifest);
+    const { ffmpeg } = await import("../library/media/run");
+    const layerPath = path.join(editDir(edit.id), "layers", "v1-layer-0.webm");
+    const genPath = path.join(editDir(edit.id), "generated", "animator-1.webm");
+    mkdirSync(path.dirname(layerPath), { recursive: true });
+    mkdirSync(path.dirname(genPath), { recursive: true });
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0x22cc88@0.8:s=320x480:r=24:d=2,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "200k",
+      layerPath,
+    ]);
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0xff4488@0.8:s=240x360:r=30:d=1,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "200k",
+      genPath,
+    ]);
+
+    // Guard: GET /:id/drafts/:name/export MUST return 409 SYMBOLIC_DRAFT before materialization
+    const exportBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/export?format=otio`, {
+      headers: { cookie },
+    });
+    expect(exportBlocked.status).toBe(409);
+    expect(await exportBlocked.json()).toEqual({
+      code: "SYMBOLIC_DRAFT",
+      error: "Open in Editor to materialize this cut before exporting the timeline.",
+    });
+
+    const result = await decomposeManifestToTimeline(manifest, {
+      editId: edit.id,
+      variant: "v1",
+    });
+
+    const v2Item = result.timeline.tracks.V2!.items[0]!;
+    const v3Item = result.timeline.tracks.V3!.items[0]!;
+    const v2Src = result.timeline.sources[v2Item.src]!;
+    const v3Src = result.timeline.sources[v3Item.src]!;
+
+    // Both copied under baked/v1/ (fixing Media Offline in Web NLE & Mac Native Editor)
+    expect(v2Src.file).toMatch(/^baked\/v1\/[a-zA-Z0-9._-]+\.webm$/);
+    expect(v3Src.file).toMatch(/^baked\/v1\/[a-zA-Z0-9._-]+\.webm$/);
+    expect(v2Src.alpha).toBe(true);
+    expect(v3Src.alpha).toBe(true);
+
+    // Probed actual dimensions/fps rather than blindly falling back to 1080x1920@25
+    expect(v2Src.w).toBe(320);
+    expect(v2Src.h).toBe(480);
+    expect(Math.round(v2Src.fps)).toBe(24);
+    expect(v3Src.w).toBe(240);
+    expect(v3Src.h).toBe(360);
+    expect(Math.round(v3Src.fps)).toBe(30);
+
+    // Honored sym.inSec (0.4s * 24fps = 10 frames) instead of hardcoding in: 0
+    expect(v2Item.in).toBe(Math.round(0.4 * v2Src.fps));
+    expect(v3Item.in).toBe(0);
+
+    // Served cleanly by GET /:id/baked/:variant/:file
+    for (const rel of [v2Src.file!, v3Src.file!]) {
+      const fileName = rel.split("/").pop()!;
+      const res = await app.request(`/api/editor/${edit.id}/baked/v1/${fileName}`, {
+        headers: { cookie },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("video/webm");
+      expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+    }
+  });
+
+  it("buildPlanClosedManifest marks retimed A1 clips requiresBake and preserves V1 zoom/pan/tilt/focus/frame through materialize", async () => {
+    const { buildPlanClosedManifest } = await import("./symbolic");
+    const tl: Timeline = {
+      name: "Planned Framing",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      sources: {
+        ver_v1: { versionId: "ver_v1", name: "Clip 1", fps: 25, tc: 0, dur: 250, w: 1920, h: 1080 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: {
+          name: "V1",
+          items: [
+            {
+              src: "ver_v1",
+              in: 0,
+              len: 100,
+              rec: 0,
+              zoom: 1.45,
+              pan: -40,
+              tilt: 25,
+              focus: { x: 0.6, y: 0.4 },
+              frame: "fit",
+            },
+          ],
+        },
+        A1: {
+          name: "A1",
+          items: [
+            { src: "ver_v1", in: 0, len: 50, rec: 0, speed: 1.5 },
+            { src: "ver_v1", in: 50, len: 50, rec: 50, speed: 1 },
+          ],
+        },
+      },
+      markers: [],
+    };
+
+    const manifest = buildPlanClosedManifest(tl, { fps: 25, w: 1080, h: 1920, shots: [] }, { variant: "v1" });
+    const a1Retimed = manifest.symbols.find((s) => s.track === "A1" && s.startFrame === 0);
+    const a1Normal = manifest.symbols.find((s) => s.track === "A1" && s.startFrame === 50);
+    expect(a1Retimed?.requiresBake).toBe(true);
+    expect(a1Normal?.requiresBake).toBeUndefined();
+
+    const v1Sym = manifest.symbols.find((s) => s.track === "V1")!;
+    expect(v1Sym.meta).toMatchObject({
+      zoom: 1.45,
+      pan: -40,
+      tilt: 25,
+      focus: { x: 0.6, y: 0.4 },
+      frame: "fit",
+    });
+
+    const materialized = await decomposeManifestToTimeline(manifest, {
+      resolveSource: (id) => tl.sources[id] ?? null,
+      bakeClip: async (sym) => ({ file: `baked/v1/${sym.id.replace(/:/g, "_")}.wav`, fps: 25, dur: sym.durationFrames }),
+    });
+    const matV1 = materialized.timeline.tracks.V1.items[0]!;
+    expect(matV1.zoom).toBe(1.45);
+    expect(matV1.pan).toBe(-40);
+    expect(matV1.tilt).toBe(25);
+    expect(matV1.focus).toEqual({ x: 0.6, y: 0.4 });
+    expect(matV1.frame).toBe("fit");
+  });
 });
+
 

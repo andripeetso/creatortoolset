@@ -1158,7 +1158,7 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
         ...emptyTracks(),
         V1: { name: "V1", items: [{ src: "ver_qc_v", in: 0, len: 200, rec: 0, link: "c1" }] },
         A1: { name: "A1", items: [{ src: "ver_qc_v", in: 0, len: 200, rec: 0, link: "c1" }] },
-        A3: { name: "A3", items: [{ src: "ver_qc_s", in: 0, len: 15, rec: 100, gain_db: 0 }] },
+        A3: { name: "A3", items: [{ src: "ver_qc_s", in: 0, len: 15, rec: 100, gainDb: 0 }] },
       },
       markers: [],
     };
@@ -1171,7 +1171,6 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
       job: {
         id: 1,
         library_id: "lib_a",
-        edit_id: e.id,
         version_id: `${e.id}:v1`,
         kind: "preview",
         state: "running",
@@ -1179,11 +1178,7 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
         attempts: 1,
         run_after: 0,
         lease_until: null,
-        device: null,
         error: null,
-        created_at: 0,
-        started_at: 0,
-        done_at: null,
       },
     });
 
@@ -1196,11 +1191,16 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(rev).toBeDefined();
     const meta = await readMeta(rev!.assetId);
     const v = meta?.versions.find((x) => x.n === rev!.n);
-    expect(v?.notes?.some((line) => /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(line)) || after.critique?.fails.length).toBeTruthy();
+    expect(v?.draft?.fails?.some((f) => /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why)) || after.critique?.fails.length).toBeTruthy();
 
     // If a subsequent render cannot run audio QC (unchecked: true), prior Audio QC failure must NOT be wiped or marked ok
     vi.mocked(audioQcMod.analyzeAudioQc).mockResolvedValueOnce({
-      ok: true,
+      integratedLufs: null,
+      truePeakDbtp: null,
+      maxShortTermLufs: null,
+      maxMomentaryLufs: null,
+      lraLu: null,
+      sampled: false,
       unchecked: true,
       error: "ebur128 timed out",
       issues: [],
@@ -1212,7 +1212,6 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
       job: {
         id: 2,
         library_id: "lib_a",
-        edit_id: e.id,
         version_id: `${e.id}:v1`,
         kind: "preview",
         state: "running",
@@ -1220,11 +1219,7 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
         attempts: 1,
         run_after: 0,
         lease_until: null,
-        device: null,
         error: null,
-        created_at: 0,
-        started_at: 0,
-        done_at: null,
       },
     });
     const afterUnchecked = readDraft(e.id, "v1")!;
@@ -1232,6 +1227,95 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(afterUnchecked.critique?.ok).toBe(false);
     expect(afterUnchecked.critique?.fails.some((f) => f.n === 0 && /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why))).toBe(true);
   }, 60_000);
+
+  it("renders frame: blur with non-black blurred cover bars (including batched chunks) and frame: letterbox with 2.39:1 black bars", async () => {
+    const brightLandscape = path.join(dir, "bright-landscape.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=#e09040:s=320x180:r=25:d=1.2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p",
+      brightLandscape,
+    ]);
+
+    // 1. Portrait 180x320 timeline with TWO batched frame: "blur" clips -> unique split pad labels + non-black blurred top/bottom bars
+    const blurTl: Timeline = {
+      name: "Blur Frame Preview",
+      fps: 25,
+      width: 180,
+      height: 320,
+      sources: {
+        land: { versionId: "land", name: "Landscape", fps: 25, tc: 0, dur: 30, w: 320, h: 180 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: {
+          name: "V1",
+          items: [
+            { src: "land", in: 0, len: 10, rec: 0, frame: "blur" },
+            { src: "land", in: 10, len: 10, rec: 10, frame: "blur" },
+          ],
+        },
+      },
+      markers: [],
+    };
+    const blurOut = path.join(dir, "blur-frame-out.mp4");
+    await renderPreview(blurTl, { land: brightLandscape }, blurOut);
+    const { w: bw, h: bh } = previewSize(blurTl);
+    const blurGray = frame(blurOut, 2);
+    // Top bar (rows 4..20, outside the centered 16:9 picture inside 9:16) must be visibly lit blurred cover, NOT black
+    let topSum = 0;
+    let topCount = 0;
+    for (let y = 4; y < 20; y++) {
+      for (let x = 0; x < bw; x++) {
+        topSum += blurGray[y * bw + x]!;
+        topCount++;
+      }
+    }
+    expect(topSum / topCount).toBeGreaterThan(40);
+    // Second clip in the same chunk also rendered cleanly
+    expect(frame(blurOut, 14).length).toBe(bw * bh);
+
+    // 2. Landscape 320x180 timeline with frame: "letterbox" -> black 2.39:1 top/bottom bars + bright center
+    const lbTl: Timeline = {
+      name: "Letterbox Frame Preview",
+      fps: 25,
+      width: 320,
+      height: 180,
+      sources: {
+        land: { versionId: "land", name: "Landscape", fps: 25, tc: 0, dur: 30, w: 320, h: 180 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: {
+          name: "V1",
+          items: [{ src: "land", in: 0, len: 10, rec: 0, frame: "letterbox" }],
+        },
+      },
+      markers: [],
+    };
+    const lbOut = path.join(dir, "letterbox-frame-out.mp4");
+    await renderPreview(lbTl, { land: brightLandscape }, lbOut);
+    const { w: lw, h: lh } = previewSize(lbTl);
+    const lbGray = frame(lbOut, 2);
+    let barSum = 0;
+    let barCount = 0;
+    for (let y = 0; y < 12; y++) {
+      for (let x = 0; x < lw; x++) {
+        barSum += lbGray[y * lw + x]!;
+        barCount++;
+      }
+    }
+    let midSum = 0;
+    let midCount = 0;
+    for (let y = Math.floor(lh / 2) - 5; y < Math.floor(lh / 2) + 5; y++) {
+      for (let x = 0; x < lw; x++) {
+        midSum += lbGray[y * lw + x]!;
+        midCount++;
+      }
+    }
+    expect(barSum / barCount).toBeLessThan(25);
+    expect(midSum / midCount).toBeGreaterThan(80);
+  }, 45_000);
 });
 
 

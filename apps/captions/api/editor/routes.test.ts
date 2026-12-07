@@ -1620,6 +1620,34 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     const stopRes = await call("maker", "POST", `/api/editor/${id}/stop`);
     expect(stopRes.status).toBe(200);
     expect(readDraft(id, "v1")?.due).toBeUndefined();
+
+    // AI tool render without explicit stage preserves an already-set due: 1, while explicit stage: false clears it
+    const stagedForTool = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, { stage: true });
+    expect(stagedForTool.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBe(1);
+    settle(id);
+    const { innerCall } = await import("../auth");
+    const toolRenderRes = await innerCall.run({ user: "maker" } as never, () =>
+      call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, {}),
+    );
+    expect(toolRenderRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBe(1);
+    settle(id);
+    const toolUnstageRes = await innerCall.run({ user: "maker" } as never, () =>
+      call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, { stage: false }),
+    );
+    expect(toolUnstageRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBeUndefined();
+    settle(id);
+
+    // POST /symbolic-map accepts generator: "render_sandbox"
+    const symMapRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/symbolic-map`, {
+      generator: "render_sandbox",
+      durationFrames: 120,
+      symbols: [],
+    });
+    expect(symMapRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.symbolic?.generator).toBe("render_sandbox");
   });
 
   it("populates soundKind from library tags in libraryClips so tagged short music stings stay on A2", async () => {

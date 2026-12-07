@@ -1227,7 +1227,15 @@ export async function renderHtmlFramesToVideo(opts: {
   const htmlPath = path.join(opts.workdir, `scene-${Math.random().toString(36).slice(2, 8)}.html`);
   await writeFile(htmlPath, doc, "utf8");
 
-  const fontsDir = path.resolve(process.cwd(), "public", "fonts");
+  const fontCandidates = [
+    path.resolve(process.cwd(), "public", "fonts"),
+    path.resolve(import.meta.dirname, "public", "fonts"),
+    path.resolve(import.meta.dirname, "../public", "fonts"),
+    path.resolve(process.cwd(), "dist", "public", "fonts"),
+    "/app/dist/public/fonts",
+    "/app/public/fonts",
+  ];
+  const fontsDir = fontCandidates.find((c) => existsSync(c)) ?? fontCandidates[0]!;
   const within = (candidate: string, root: string): boolean => {
     const rel = path.relative(path.resolve(root), path.resolve(candidate));
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -1237,9 +1245,13 @@ export async function renderHtmlFramesToVideo(opts: {
     TMPDIR: opts.workdir,
     HOME: opts.workdir,
     LANG: "C.UTF-8",
+    ...(process.env.XDG_CACHE_HOME ? { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME } : {}),
   };
   const blockedRequests: string[] = [];
-  const noSandbox = process.getuid?.() === 0 || process.env.CT_CHROME_NO_SANDBOX === "1";
+  const noSandbox =
+    process.getuid?.() === 0 ||
+    process.env.CT_CHROME_NO_SANDBOX === "1" ||
+    existsSync("/.dockerenv");
 
   const { chromium } = await import("playwright-chromium");
   await heavyMediaSlot(async () => {
@@ -1251,6 +1263,9 @@ export async function renderHtmlFramesToVideo(opts: {
         "--disable-dev-shm-usage",
         "--disable-background-networking",
         "--disable-component-update",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
       ],
     });
 

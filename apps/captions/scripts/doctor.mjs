@@ -182,6 +182,30 @@ async function checkKeys() {
   add("skip", "AI on a Mac", "not checked here: see Settings → AI providers, which shows each paired Mac and its tools");
 }
 
+async function checkFontsAndChromium() {
+  const fontCandidates = [
+    path.resolve("public/fonts"),
+    path.resolve("dist/public/fonts"),
+    "/app/dist/public/fonts",
+    "/app/public/fonts",
+  ];
+  const fontsDir = fontCandidates.find((c) => existsSync(c));
+  if (fontsDir) add("ok", "fonts", `bundled fonts found at ${fontsDir}`);
+  else add("warn", "fonts", "bundled public/fonts not found (expected public/fonts or dist/public/fonts)");
+
+  try {
+    const { chromium } = await import("playwright-chromium");
+    const exe = chromium.executablePath();
+    if (exe && existsSync(exe)) {
+      add("ok", "chromium", `Playwright Chromium ready at ${exe}`);
+    } else {
+      add("warn", "chromium", `Playwright Chromium binary not found${exe ? ` (${exe})` : ""}. Run: pnpm --filter @creator-toolset/captions exec playwright install chromium-headless-shell`);
+    }
+  } catch (e) {
+    add("warn", "chromium", `Playwright Chromium unavailable (${e?.message ?? String(e)})`);
+  }
+}
+
 async function main() {
   if (process.argv.includes("--self-test")) return selfTest();
   const at = process.argv.indexOf("--url");
@@ -193,6 +217,7 @@ async function main() {
   const dataDir = env.DATA_DIR || path.join(homedir(), ".caption-studio");
   await checkDataDir();
   await checkFfmpeg();
+  await checkFontsAndChromium();
   await checkStorage(dataDir);
   await checkKeys();
 

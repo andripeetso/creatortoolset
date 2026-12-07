@@ -18,7 +18,7 @@ import { answerComments, frameJpeg, readComments, refLooks, sourcePath } from ".
 import { applyEdits, draftView, EditRefused } from "./edits";
 import type { StepContext } from "./engine";
 import { macAway } from "./script";
-import { addFeedback, draftRev, markDraft, queueVersion, readDraft, readFiled, readStep, saveDraft } from "./store";
+import { addFeedback, draftRev, markDraft, queueVersion, readDraft, readEdit, readFiled, readStep, saveDraft } from "./store";
 import { draftManifestPath, readClosedManifest } from "./symbolic";
 
 /**
@@ -1004,6 +1004,7 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
 
     let promptBlock = "";
     let pendingCommentIds: string[] = [];
+    let pendingReplies: Reply[] = [];
     if (at) {
       const all = await readComments(at.assetId).catch(() => []);
       const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved);
@@ -1023,13 +1024,20 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
         }
         pendingCommentIds = sortedOpen.map((cm) => cm.id);
         // Acknowledge WITHOUT prematurely resolving: fileInReview resolves these ONLY once v(N+1) actually lands (GAP-12).
-        const replies: Reply[] = sortedOpen.map((cm) => ({
+        pendingReplies = sortedOpen.map((cm) => ({
           id: cm.id,
           reply: "Queued your symbolic timeline feedback for regeneration. Comments will resolve automatically once the next version lands.",
           resolve: false,
         }));
-        await answerComments(at.assetId, at.n, AUTHOR, replies);
       }
+    }
+    if (!promptBlock) {
+      // Reviewer submitted direct ReviewEdits deltas/note with 0 open comments (written by routes.ts)
+      const latestEdit = readEdit(edit.id) ?? edit;
+      const latestReviewFb = [...(latestEdit.feedback ?? [])]
+        .reverse()
+        .find((f) => f.from === "review" && (!f.variant || f.variant === variant) && f.text.trim());
+      if (latestReviewFb) promptBlock = latestReviewFb.text;
     }
 
     // Archive manifest snapshot and persist pendingRevision on draft.symbolic before dispatching regeneration
@@ -1061,9 +1069,7 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
     if (animMatch) {
       const { reviseAnimatorFromSymbolic } = await import("../animator");
       await reviseAnimatorFromSymbolic(actor, animMatch[1]!, promptBlock, edit.id, variant);
-      return;
-    }
-    if (isSandbox) {
+    } else if (isSandbox) {
       const { reviseSandboxFromSymbolic } = await import("./sandbox/pipeline");
       await reviseSandboxFromSymbolic({
         actor,
@@ -1073,14 +1079,15 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
         feedback: promptBlock,
         signal,
       });
-      return;
-    }
-    if (hasPlanRegen) {
-      enqueueJob(libraryDb(), edit.workspaceId, edit.id, "script", job.actor, true, "edit_jobs");
-      return;
-    }
-    if (hasClosedPipeline) {
+    } else if (hasPlanRegen) {
+      enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:`, "script", job.actor, true, "edit_jobs");
+    } else if (hasClosedPipeline) {
       queueVersion(edit, job.actor);
+    }
+
+    // Acknowledge open Review comments only after generator dispatch succeeded so failed dispatches leave no misleading replies.
+    if (at && pendingReplies.length) {
+      await answerComments(at.assetId, at.n, AUTHOR, pendingReplies);
     }
     return;
   }

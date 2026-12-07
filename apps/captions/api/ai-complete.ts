@@ -384,7 +384,7 @@ const STEPDOWN_TIMEOUT_MS = 6 * 60_000;
 const MIN_RETRY_MS = 3 * 60_000;
 
 function effectiveApiEffort(opts: ProviderOpts): Effort | undefined {
-  let effort = opts.effort && opts.effort !== "recommended" ? opts.effort : undefined;
+  let effort: Effort | undefined = opts.effort && opts.effort !== "recommended" ? opts.effort : undefined;
   if (opts.maxEffort) effort = capEffort(effort ?? apiDefaultEffort(), apiCap(opts.maxEffort));
   return effort;
 }

@@ -352,6 +352,7 @@ describe("PieceEditor interactions", () => {
       },
     };
     vi.mocked(describeFinalsPiece).mockResolvedValue({
+      ok: true,
       status: "done",
       targets: ["i1"],
       completed: ["i1"],
@@ -391,7 +392,7 @@ describe("PieceEditor interactions", () => {
     expect(onReload).toHaveBeenCalled();
 
     // Select version 2 -> inherits Main description from Workshop and shows Write description
-    const v2Btn = [...host.querySelectorAll('ol[aria-label="Versions"] button')].find((b) => b.textContent?.includes("Promo_v2"))!;
+    const v2Btn = [...host.querySelectorAll('ol[aria-label="Versions"] button')].find((b) => b.textContent?.includes("Promo_v2")) as HTMLElement;
     await act(async () => v2Btn.click());
     expect(textarea().value).toBe("Main workshop caption");
     expect(host.textContent).toContain("Main description");

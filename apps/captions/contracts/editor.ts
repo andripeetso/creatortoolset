@@ -55,6 +55,7 @@ import type { EditMode, EditPolicy } from "./editor-policy";
 import type { Coverage, Focus, PlanEffect, PlanFrame, PlanText } from "./edit-plan";
 import type { TimelineView } from "./edit-timeline";
 import type { Grade } from "./grade";
+import type { SymbolicMeta } from "./closed-manifest";
 
 export type { EditChronology, EditFormat, EditMode, EditPolicy, EditPolicyPatch, FramingMode, BrollPolicy, GraphicsStyle, SfxStyle } from "./editor-policy";
 export { EDIT_FORMATS, EDIT_MODES, defaultPolicyFor, inferEditPolicy, mergeEditPolicy, resolveEditPolicy } from "./editor-policy";
@@ -683,6 +684,8 @@ export interface Draft {
   handCut?: number | null;
   /** GET only: what this server's renders draw of this draft (the editor greys the rest) */
   renders?: Renders;
+  /** closed-first symbolic metadata when the draft is backed by a closed manifest before materialization */
+  symbolic?: SymbolicMeta;
 }
 
 /** One restorable point in a draft's history: a saved revision on disk or a filed Review version. */

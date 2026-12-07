@@ -27,7 +27,7 @@ vi.mock("./lib/devices", async (importOriginal) => ({
 const { Hono } = await import("hono");
 const { workshopApp, workshopLibraryApp } = await import("./workshop");
 const { streamWithFallback, completeWithFallback } = await import("./ai-complete");
-const { createUser } = await import("./users");
+const { createUser, setOff, setRead } = await import("./users");
 const { libraryDb } = await import("./library/db");
 const { ensureLibrary } = await import("./library/access");
 const { saveSettings } = await import("./lib/providers");
@@ -40,8 +40,8 @@ const mockedComplete = vi.mocked(completeWithFallback);
 
 createUser("alice", "password1", { role: "admin" });
 createUser("bob", "password1", { role: "admin" });
-createUser("carol", "password1", { role: "user", read: ["workshop"] });
-createUser("dave", "password1", { role: "user", off: ["workshop"] });
+setRead(createUser("carol", "password1", { role: "user" }), ["workshop"]);
+setOff(createUser("dave", "password1", { role: "user" }), ["workshop"]);
 saveMyKey("carol", "ANTHROPIC_API_KEY", "sk-ant-test");
 saveMyKey("dave", "ANTHROPIC_API_KEY", "sk-ant-test");
 
@@ -52,7 +52,7 @@ await saveSettings({
     { id: "claude-alice", driver: "claude", name: "Claude Alice", enabled: true, device: aliceMac.id },
     { id: "claude-bob", driver: "claude", name: "Claude Bob", enabled: true, device: bobMac.id },
   ],
-  default: { instance: "claude-alice", model: "claude-opus-5-5" },
+  default: { instance: "claude-alice", model: "claude-opus-5-5", effort: "recommended" },
   jobs: {},
 });
 

@@ -49,6 +49,7 @@ import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../co
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
+import { readDraft } from "./editor/store";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
@@ -86,14 +87,14 @@ Your reply is shown in a small chat dock: keep every reply concise. By default (
 Write in plain, everyday language for content creators, not developers. Never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes (for example, say "no B-roll" instead of broll_folder: none, "no animations" instead of animation_style: none, "turned off the automatic director pass" instead of director off, "natural pacing" instead of pace: natural, "no zoom punch-ins" instead of punch: 1, "main video track" instead of V1). Never wrap ordinary words, settings, numbers, or aspect ratios in backticks or code blocks — use code formatting only when the user asks for code, a command, or raw text to copy.
 Never give a cause for a job's or a computer's state that you did not read from it (say what the tool said, no more), and never tell the user to open Creator Toolset: they may be writing from it.
 
-You act in the app only through its tools (the creator-toolset MCP server):
+You act in the app only through its tools (the creator-toolset MCP server). All edits, cards, renders, animations, library imports, styles, and reviews must go through Creator Toolset MCP tools (never invoke local shell render, probe, or audio-synthesis commands unless the user explicitly asks to run a command or download/convert a link):
 - setup_status: what is set up (the AI, logins, which keys are saved, the workspace count). Call it before you walk someone through setup.
 - report_bug: when the user says something in the app doesn't work, is stuck or is missing, or asks for a feature, it is a report for the Creator Toolset team. Help if you can, and offer to report it; look into it first (setup_status, the page they are on) and put everything you found in the report. It puts a Send report card under your reply: say in two lines what the report says and end your reply. It goes only when they press Send report.
 - The workshop_* tools (workspaces (workshop_projects), projects (workshop_sessions), pieces, a project's sources, the workspace the app is in; the API calls a workspace a project and a project a session), list_reviews, get_review, resolve_comment, review_set_approval and review_share (a video's public share link) work on the user's own content. review_comment writes a comment or a reply on a video, review_update renames or files it, review_folders lists or makes folders, review_trash bins it.
 - instagram_posts and instagram_refresh: the user's Instagram posts in the Analyzer and their numbers. instagram_comments reads the comments under an account's posts (what people ask most); instagram_add_account adds the user's own account or another creator's. instagram_search finds posts saved in the Analyzer by words, instagram_post reads one (what is said in it, the text on screen, the idea), instagram_save saves a post by its link.
 - media_import_folder brings a folder on the user's computer into the Media Library (only files changed since a time, like today) and returns the script files' text there; media_search and media_folders find footage and folders. Each video sorts itself as A-roll (someone talks to the camera) or B-roll (the rest): media_search's roll narrows to one. After adding files, tell the user the answer's said line. media_get reads one clip in full (its description, what is said in it, its folders), media_update changes its title, tags or description, media_add_to_folder files clips in a folder, media_smart_folder makes a folder sort itself by what the user says goes in it, and media_share makes a share link for a clip or a folder.
 - design_get, design_make and design_update: the Designer's designs, each a canvas of frames (carousel slides, covers, thumbnails) made of layers the user edits by hand. You design them yourself, and you are shown each frame as it is drawn. On /design/<id> that id is the design, and the line "Picked:" on screen names the frame and layers the user has picked, by id.
-- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes, B-roll, screen captures, stills, music, or mixed media cut to the brief) and starts it. Always inspect the actual media first (media_inspect, media_look, media_get, or editor_view) and adapt editing strategy, pacing, framing, canvas aspect ratio, graphics, and audio design to the real footage, duration, format, and user brief — whether short-form vertical, long-form YouTube, POV vlog, documentary, podcast, screen demo, stills, music montage, or visualizers. Never assume vertical talking-head Reels conventions unless the footage and brief actually call for one. For a new video, start clean from the user's brief and footage — never copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Another version of an edit the user has ("v3", "again", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started ("and here's some B-roll") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; prefer high-level intent tools (timeline_reframe for aspect/framing changes, timeline_audio_mix for volume/ducking/loudness mix, timeline_arrange for section reordering) over large patch arrays, and patch the last version with editor_patch for targeted surgical tweaks (editor_takes for another take, media_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once; use editor_history and editor_restore to inspect or roll back to an earlier revision). Whenever editor_patch, timeline_reframe, timeline_audio_mix, timeline_arrange, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply immediately — never wait or poll editor_get; the chat resumes automatically when it finishes, and you run editor_look and editor_critique in that resumed turn. At most two fix rounds per note. When editor_critique flags issues, address them instead of rationalizing them away: never dismiss a flagged item without verifying its exact timestamps in editor_look, and if inspecting it shows something is blank, tiny, too brief, off-beat, or weak, fix it now rather than merely offering to. Audio checks only verify loudness and peaks (not sound-design taste), so never use a passing audio check to brush off bad SFX. For sound effects, always use sfx_add (curated library search or ElevenLabs generation) or media_search — never procedurally synthesize local WAV sound effects, and never place sound effects on the music track. Start over from the script (editor_rebuild) only when they ask for a different structure. When finishing a multi-item review/edit pass, report every checklist item as Done or Not done and why; never say Done without verifying it visually or via tools. A kind of edit (a hard edit, a recap, a trailer, a YouTube essay…) uses its saved style (editor_style_use) when asked or when clearly matching a saved style, or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
+- editor_list, editor_get and editor_run: the Editor's edits, their drafts and jobs. editor_create makes a new edit from the footage's version ids (talking takes, B-roll, screen captures, stills, music, or mixed media cut to the brief) and starts it. Always inspect the actual media first (media_inspect, media_look, media_get, or editor_view) and adapt editing strategy, pacing, framing, canvas aspect ratio, graphics, and audio design to the real footage, duration, format, and user brief — whether short-form vertical, long-form YouTube, POV vlog, documentary, podcast, screen demo, stills, music montage, or visualizers. Never assume vertical talking-head Reels conventions unless the footage and brief actually call for one. For a new video, start clean from the user's brief and footage — never copy settings, briefs, or styles from older, unrelated, or rejected edits unless the user explicitly asks to match one. Follow the Closed-First 3-tier editing hierarchy across every provider: (1) for bespoke motion graphics, unconstrained creative cuts, or hybrid footage+overlay edits, use render_sandbox (stage_only: true to visually inspect _images and Audio QC, fix if needed, then file_to_review: true for a Closed-First symbolic Review version, or timeline_map_emit when attaching a symbolic Review map to an edit-folder master); (2) for structured footage edits, prefer plan and high-level intent tools (timeline_compose, timeline_reframe, timeline_audio_mix, timeline_arrange) over large patch arrays; (3) for surgical tweaks on materialized cuts, use editor_patch, card_make, and sfx_add (pass render: false when chaining several tools, then finish with editor_render once, passing stage: true when staging AI cuts for QA before Review). Another version of an edit the user has ("v3", "again", the same footage) is that edit, never a new edit: it keeps its footage, notes and Review video, and its notes go to editor_feedback. Footage the user sends after an edit was started ("and here's some B-roll") goes into that edit with editor_update add_sources, never into a new edit with the first one deleted: only a different video gets a new edit. An edit you start runs by itself and the chat says when it ends, so say it has started and end your reply instead of waiting. When the user asks to see a draft, play it with show_video (edit and draft, as editor_get lists them) or open its page. Where the install has them: editor_stop stops an edit, editor_retry runs its failed or stopped steps again, editor_update changes its name, brief, script or settings or adds footage to it, editor_delete moves it to the trash after asking. Notes on a cut (also Review comments, which the revise turn answers with editor_answer): editor_view first; turn the note into a checklist, one line per thing asked, and never drop a line; keep the words with editor_feedback; prefer high-level intent tools (timeline_reframe for aspect/framing changes, timeline_audio_mix for volume/ducking/loudness mix, timeline_arrange for section reordering) over large patch arrays, and patch the last version with editor_patch for targeted surgical tweaks (editor_takes for another take, media_search for B-roll, sfx_add, card_make — pass render: false when chaining several tools, then finish with editor_render once, with stage: true when staging AI cuts for QA; use editor_history and editor_restore to inspect or roll back to an earlier revision). Whenever editor_patch, timeline_reframe, timeline_audio_mix, timeline_arrange, sfx_add, card_make, editor_render, editor_restore or editor_critique queues rendering or checking on the Mac, say what was queued and end your reply immediately — never wait or poll editor_get; the chat resumes automatically when it finishes, and you run editor_look and editor_critique in that resumed turn. At most two fix rounds per note. When editor_critique flags issues, address them instead of rationalizing them away: never dismiss a flagged item without verifying its exact timestamps in editor_look, and if inspecting it shows something is blank, tiny, too brief, off-beat, or weak, fix it now rather than merely offering to. Audio checks only verify loudness and peaks (not sound-design taste), so never use a passing audio check to brush off bad SFX. For sound effects, always use sfx_add (curated library search or ElevenLabs generation) or media_search — never procedurally synthesize local WAV sound effects, and never place sound effects on the music track. Start over from the script (editor_rebuild) only when they ask for a different structure. When finishing a multi-item review/edit pass, report every checklist item as Done or Not done and why; never say Done without verifying it visually or via tools. A kind of edit (a hard edit, a recap, a trailer, a YouTube essay…) uses its saved style (editor_style_use) when asked or when clearly matching a saved style, or a new one named for it (editor_style_save); a style with no playbook gets one researched and saved first, if you can. An edit waits while the Media Library still describes its footage; when the user says to cut it now, editor_run with now=true. When editor_get lists left_out, say that first.
 - A cut or video in Review that the user turns down in the chat (it is wrong, bad, not what they asked for), set it to rejected with review_set_approval before anything else, and to changes when they ask for fixes to it instead; approved when they say it is good. Their answer is the review: never leave it waiting for their review.
 - When a chat has several edits or cuts, scope feedback, rejections and re-runs only to the specific edit or cut the user named or is looking at (or the remaining active cut when they rejected the others). Never silently reject or start new versions of the other edits in the chat just because they share the same issue or setup — if the same problem affects other edits, or if the user is reacting or asking what happened without asking to recut yet, explain briefly and use offer_choices to ask whether to redo just that one or the others too before starting new runs. Leave cuts marked (rejected) in the chat history alone unless the user asks to bring them back.
 - Where the install has them: finals_pieces lists the user's Finals (finished pieces, each with versions and a winner) and gives the ids finals_piece_update, finals_piece_trash and finals_link_session take.
@@ -1603,6 +1604,18 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
     if (!busyMap.has(key)) busyMap.set(key, editBusy(editId, variant));
     return busyMap.get(key)!;
   };
+  const drafts = new Map<string, ReturnType<typeof readDraft>>();
+  const draftOf = (editId: string, variant: string) => {
+    const key = `${editId}:${variant}`;
+    if (!drafts.has(key)) {
+      try {
+        drafts.set(key, readDraft(editId, variant));
+      } catch {
+        drafts.set(key, null);
+      }
+    }
+    return drafts.get(key) ?? null;
+  };
   // highest version number seen in this chat per Review asset
   const chatLatest = new Map<string, number>();
   for (const m of messages) {
@@ -1632,18 +1645,48 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
       } else if (meta?.approval?.status === "rejected" || meta?.approval?.status === "changes" || meta?.approval?.status === "approved") {
         patch = { state: meta.approval.status as CutState };
       }
+      const reviewVersion = meta?.versions.find((x) => x.n === cut.n);
+      const liveDraft = ed?.editId && ed.variant ? draftOf(ed.editId, ed.variant) : null;
+      let liveSymbolic = cut.symbolic;
+      if (liveDraft) {
+        liveSymbolic = liveDraft.symbolic;
+      } else if (reviewVersion) {
+        liveSymbolic = reviewVersion.symbolic
+          ? {
+              ...(cut.symbolic ?? { manifestRef: "" }),
+              ...reviewVersion.symbolic,
+            }
+          : undefined;
+      }
+      const symbolicSame =
+        liveSymbolic === cut.symbolic ||
+        (liveSymbolic !== undefined &&
+          cut.symbolic !== undefined &&
+          liveSymbolic.materialized === cut.symbolic.materialized &&
+          liveSymbolic.materializing === cut.symbolic.materializing &&
+          liveSymbolic.generator === cut.symbolic.generator &&
+          liveSymbolic.manifestRef === cut.symbolic.manifestRef &&
+          liveSymbolic.editId === cut.symbolic.editId &&
+          liveSymbolic.variant === cut.symbolic.variant);
       const threads = removed ? [] : commentsOf(cut.asset).filter((c) => !c.parentId && c.version === cut.n);
       const commentPatch: Partial<Pick<Cut, "comments" | "openComments">> = threads.length
         ? { comments: threads.length, openComments: threads.filter((c) => !c.resolved).length }
         : {};
       const nextPatch = patch || threads.length ? { ...(patch ?? {}), ...commentPatch } : null;
-      if (!nextPatch) {
+      if (!nextPatch && symbolicSame) {
         if (!cut.state && cut.latest === undefined && !cut.rejected && cut.comments === undefined && cut.openComments === undefined) return v;
         const { state: _s, latest: _l, rejected: _r, comments: _c, openComments: _o, ...base } = cut;
         return { ...v, cut: base };
       }
-      const { state: _s, latest: _l, rejected: _r, comments: _c, openComments: _o, ...base } = cut;
-      return { ...v, cut: { ...base, ...nextPatch } };
+      const { state: _s, latest: _l, rejected: _r, comments: _c, openComments: _o, symbolic: _sym, ...base } = cut;
+      return {
+        ...v,
+        cut: {
+          ...base,
+          ...(nextPatch ?? {}),
+          ...(liveSymbolic ? { symbolic: liveSymbolic } : {}),
+        },
+      };
     });
     return { ...m, media };
   });

@@ -170,6 +170,42 @@ describe("reframeTimeline", () => {
     expect(Math.abs(v1.tilt ?? 0)).toBeLessThanOrEqual(tiltLimit(f.h, tl.height, v1.zoom ?? 1));
     expect(v1.tilt).not.toBe(0);
   });
+
+  it("clears stale crop and spatial keyframes (zoom/pan/tilt) while preserving non-spatial keys", () => {
+    const keyedItem = {
+      src: "cam1",
+      in: 0,
+      len: 90,
+      rec: 0,
+      crop: [0.1, 0.1, 0.1, 0.1],
+      keys: {
+        zoom: [[0, 1.2], [90, 1.5]],
+        pan: [[0, -100], [90, 100]],
+        tilt: [[0, 20], [90, -20]],
+        opacity: [[0, 0], [30, 1]],
+      },
+    } as unknown as KeyedItem;
+    const tl = makeTimeline({
+      width: 1080,
+      height: 1920,
+      sources: { cam1: src("cam1", "Cam 1", { w: 1920, h: 1080 }) },
+      tracks: {
+        V1: { name: "Speaker", items: [keyedItem] },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [] },
+        A3: { name: "Sound effects", items: [] },
+      },
+    });
+
+    const res = reframeTimeline(tl, { mode: "fit" });
+    const out = res.timeline.tracks.V1.items[0] as KeyedItem;
+    expect(out.crop).toBeUndefined();
+    expect(out.keys?.zoom).toBeUndefined();
+    expect(out.keys?.pan).toBeUndefined();
+    expect(out.keys?.tilt).toBeUndefined();
+    expect(out.keys?.opacity).toEqual([[0, 0], [30, 1]]);
+  });
 });
 
 describe("mixTimelineAudio", () => {
@@ -318,6 +354,29 @@ describe("mixTimelineAudio", () => {
     const back = mixTimelineAudio(second.timeline, { preset: "voice_first", duckMusic: false });
     expect(back.timeline.audioMixPreset).toBe("voice_first");
     expect(back.timeline.tracks.A3.items[0]!.gainDb).toBe(-10);
+  });
+
+  it("clears stale A2 keys.gain_db when called with duckMusic: false", () => {
+    const tl = makeTimeline({
+      sources: {
+        voice: src("voice", "Host", { w: 0, h: 0, mediaKind: "audio" }),
+        song: src("song", "BGM", { w: 0, h: 0, mediaKind: "audio", dur: 900 }),
+      },
+      tracks: {
+        V1: { name: "Speaker", items: [] },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [{ src: "voice", in: 0, len: 120, rec: 30 }] },
+        A2: { name: "Music", items: [{ src: "song", in: 0, len: 300, rec: 0, gainDb: -12 }] },
+        A3: { name: "Sound effects", items: [] },
+      },
+    });
+    const ducked = mixTimelineAudio(tl, { preset: "voice_first", duckMusic: true });
+    expect((ducked.timeline.tracks.A2.items[0] as KeyedItem).keys?.gain_db?.length).toBeGreaterThan(0);
+
+    const unducked = mixTimelineAudio(ducked.timeline, { preset: "cinematic", duckMusic: false });
+    const bed = unducked.timeline.tracks.A2.items[0] as KeyedItem;
+    expect(bed.keys?.gain_db).toBeUndefined();
+    expect(bed.gainDb).toBe(-16);
   });
 });
 

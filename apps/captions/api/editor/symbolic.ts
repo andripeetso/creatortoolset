@@ -493,11 +493,11 @@ export function buildPlanClosedManifest(
       else if (tid === "A2") kind = "music";
       else kind = "sfx";
 
+      const isRetimed = Boolean((typeof item.speed === "number" && item.speed !== 1) || item.ramp?.length);
       const needsBake =
         tid === "V1"
           ? Boolean(
-              (typeof item.speed === "number" && item.speed !== 1) ||
-              item.ramp?.length ||
+              isRetimed ||
               item.split?.length ||
               item.fx?.length ||
               item.frame === "blur" ||
@@ -505,7 +505,18 @@ export function buildPlanClosedManifest(
               item.frame === "letterbox" ||
               (src?.file && !item.src.startsWith("ver_")),
             )
-          : Boolean(tid.startsWith("V") && src?.file);
+          : tid === "A1"
+            ? isRetimed
+            : Boolean(tid.startsWith("V") && src?.file);
+
+      const v1Meta: Record<string, unknown> = {};
+      if (tid === "V1") {
+        if (typeof item.zoom === "number" && Number.isFinite(item.zoom)) v1Meta.zoom = item.zoom;
+        if (typeof item.pan === "number" && Number.isFinite(item.pan)) v1Meta.pan = item.pan;
+        if (typeof item.tilt === "number" && Number.isFinite(item.tilt)) v1Meta.tilt = item.tilt;
+        if (item.focus !== undefined) v1Meta.focus = item.focus;
+        if (item.frame !== undefined) v1Meta.frame = item.frame;
+      }
 
       symbols.push({
         id: `${tid.toLowerCase()}:${idx + 1}`,
@@ -519,6 +530,7 @@ export function buildPlanClosedManifest(
         ...(item.src ? { src: item.src } : {}),
         ...(Number.isFinite(inSec) && inSec > 0 ? { inSec } : {}),
         ...(gainDb !== undefined ? { gainDb } : {}),
+        ...(Object.keys(v1Meta).length > 0 ? { meta: v1Meta } : {}),
       });
     });
   }

@@ -71,6 +71,7 @@ ENV DATA_DIR=/data
 # fontconfig/libass cache must land somewhere writable when the root fs is read-only
 ENV XDG_CACHE_HOME=/tmp/.cache
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ENV CT_CHROME_NO_SANDBOX=1
 RUN mkdir -p /data && chown node:node /data
 # unprivileged: a compromised process can't apt-install or write outside /data and /tmp
 USER node

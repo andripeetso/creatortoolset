@@ -856,7 +856,7 @@ export async function syncCardsAfterCut(
             ...(nextAnchor ? { anchor: nextAnchor } : {}),
             ...(liveMode ? { mode: liveMode } : {}),
             ...(liveTrack ? { track: liveTrack } : {}),
-            ...(src?.rev !== undefined ? { rev: src.rev } : {}),
+            ...(typeof src?.rev === "number" ? { rev: src.rev } : {}),
           });
         } else {
           const { anchor: _a, ...rest } = c;
@@ -889,7 +889,7 @@ export async function syncCardsAfterCut(
         ...rest,
         ...(liveMode ? { mode: liveMode } : {}),
         ...(liveTrack ? { track: liveTrack } : {}),
-        ...(src?.rev !== undefined ? { rev: src.rev } : {}),
+        ...(typeof src?.rev === "number" ? { rev: src.rev } : {}),
       });
     } else {
       nextCards.push(movedTrack ? { ...c, track: movedTrack } : c);
@@ -931,7 +931,7 @@ export async function syncCardsAfterCut(
             ...(anchor ? { anchor } : {}),
             ...(mode ? { mode } : {}),
             ...(tid !== "V2" || mode ? { track: tid } : {}),
-            ...(src?.rev ? { rev: src.rev } : {}),
+            ...(typeof src?.rev === "number" ? { rev: src.rev } : {}),
           });
           if (!nextDrawn.includes(cid)) nextDrawn.push(cid);
           if (nextKept && !nextKept.includes(cid)) nextKept.push(cid);

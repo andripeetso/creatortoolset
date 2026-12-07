@@ -1544,7 +1544,7 @@ export function planTimeline(plan: EditPlan, sources: Record<string, TimelineSou
   if (sfx && end) {
     for (const p of placeSfx(sfxMoments(plan, sfx.broll, end / fps), sfx.sounds, fps, end)) {
       tl.sources[p.sound.versionId] = p.sound;
-      tl.tracks.A3.items.push({ src: p.sound.versionId, in: 0, len: p.len, rec: p.rec, gainDb: SFX_DB });
+      tl.tracks.A3.items.push({ src: p.sound.versionId, in: p.in ?? 0, len: p.len, rec: p.rec, gainDb: p.gainDb });
     }
   }
   return tl;

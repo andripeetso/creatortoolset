@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ClosedSymbol } from "../../../contracts/closed-manifest";
+import { isSymbolicUnmaterialized, type ClosedSymbol } from "../../../contracts/closed-manifest";
 import type { Timeline, TimelineSource } from "../../../contracts/editor";
 import { SANDBOX_MODE_HTML, type SandboxRecipe } from "../../../contracts/sandbox";
 import { writeJsonAtomic } from "../../lib/write-json";
 import { homeOf } from "../../library/access";
+import { readWorkPrefs } from "../../work-prefs";
 import { checkRender } from "../../library/media/probe";
 import { runMediaBuffer } from "../../library/media/run";
 import { analyzeAudioQc, type AudioQcReport } from "../audio-qc";
@@ -397,6 +398,15 @@ export async function runRenderSandbox(opts: RunRenderSandboxOptions): Promise<R
       const filed = readStep(edit.id, "review")?.[variant];
       assetId = filed?.assetId;
       versionN = filed?.n;
+      const latestDraft = readDraft(edit.id, variant);
+      if (isSymbolicUnmaterialized(latestDraft?.symbolic) && readWorkPrefs(opts.actor).timelineMode === "always_materialize") {
+        const [{ enqueueMaterialize }, { wakeEditorWorkers }] = await Promise.all([
+          import("../materialize"),
+          import("../worker"),
+        ]);
+        await enqueueMaterialize(edit, variant, opts.actor).catch(() => {});
+        wakeEditorWorkers();
+      }
     }
 
     return {
@@ -437,15 +447,29 @@ export async function reviseSandboxFromSymbolic(opts: {
     throw new Error(`Sandbox recipe "${opts.recipeRef}" not found for edit ${opts.edit.id}.`);
   }
 
-  const { canStartEditTurn, startEditTurn } = await import("../../assistant");
-  if (canStartEditTurn(opts.actor, opts.edit.id, false)) {
+  const MAX_RECIPE_CHARS = 32_768;
+  let recipeSnippet = "";
+  try {
+    const rawRecipe = await readFile(resolved, "utf-8");
+    recipeSnippet =
+      rawRecipe.length > MAX_RECIPE_CHARS
+        ? `${rawRecipe.slice(0, MAX_RECIPE_CHARS)}\n... [truncated]`
+        : rawRecipe;
+  } catch {
+    recipeSnippet = "";
+  }
+
+  const { canStartEditTurn, isAdminHere, startEditTurn } = await import("../../assistant");
+  const admin = isAdminHere(opts.actor);
+  if (canStartEditTurn(opts.actor, opts.edit.id, admin)) {
     const prompt = [
       `Revise closed-first sandbox render for edit ${opts.edit.id} (${opts.variant}, recipe: ${opts.recipeRef}).`,
       "Update the recipe to address the reviewer feedback, verify with `render_sandbox` (`stage_only: true`) if visual layout changed, then file the new version with `render_sandbox` (`file_to_review: true`) so open comments resolve automatically.",
+      ...(recipeSnippet ? ["", "Current recipe JSON:", "```json", recipeSnippet, "```"] : []),
       "",
       opts.feedback,
     ].join("\n");
-    const chatId = startEditTurn(opts.actor, opts.edit, prompt, false, undefined);
+    const chatId = startEditTurn(opts.actor, opts.edit, prompt, admin, undefined);
     if (chatId) return;
   }
 

@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { Check, CircleAlert, Copy, Download, Eye, Loader2, MessageSquareText, MonitorPlay, MoreHorizontal, Pencil, RotateCcw, Rows3, Send, ThumbsUp, Trash2, Upload } from "lucide-react";
 import { DEFAULT_EYELINE, hasLocalSources, type Draft, type Edit, type EditJob, type EditVoice, type ReviewPreview } from "@contracts/editor";
+import { isSymbolicUnmaterialized, type SymbolicMeta } from "@contracts/edit-timeline";
 import { STYLE_NAME_MAX, type EditingStylesView } from "@contracts/editor-styles";
 import { TIMELINE_ACCEPT } from "@contracts/timeline-import";
 import { AppBar } from "@/components/AppBar";
@@ -394,7 +395,7 @@ const acts = (...a: (Act | false | null | undefined)[]) => a.filter((x): x is Ac
 type MenuLine = ComponentType<{ disabled?: boolean; title?: string; onSelect?: () => void; className?: string; children?: ReactNode }>;
 const EXPORT_LABEL = { otio: "Timeline (.otio)", fcpxml: "Final Cut (.fcpxml)", edl: "Any editor (.edl)", zip: "All of them (.zip)" } as const;
 
-function PreviewVideo({ pv }: { pv: ReviewPreview }) {
+function PreviewVideo({ pv, onDuration }: { pv: ReviewPreview; onDuration?: (seconds: number) => void }) {
   const server = `/api/review/assets/${pv.assetId}/v/${pv.n}/play`;
   const local = isLocalOnThisMac(pv) && pv.local
     ? (typeof pv.bytes === "number" ? { path: pv.local, bytes: pv.bytes } : pv.local)
@@ -404,6 +405,10 @@ function PreviewVideo({ pv }: { pv: ReviewPreview }) {
     <video
       src={play.src ? `${play.src}#t=1` : undefined}
       onError={play.onError}
+      onLoadedMetadata={(ev) => {
+        const dur = ev.currentTarget.duration;
+        if (Number.isFinite(dur) && dur > 0) onDuration?.(dur);
+      }}
       controls
       playsInline
       preload="metadata"
@@ -430,6 +435,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
   const navigate = useNavigate();
   const { search } = useLocation();
   const [opening, setOpening] = useState(false);
+  const [previewDuration, setPreviewDuration] = useState<number | null>(null);
   const pv = e.previews[n];
   const title = versionTitle(e, n);
   const job =
@@ -444,7 +450,22 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
   // its newest post step not done: the server refuses the export (api/editor/store.ts postUnfinished)
   const post = e.jobs.filter((j) => j.kind === "post" && j.variant === n).at(-1);
   const postHeld = !!post && post.state !== "done";
-  const seconds = d ? Math.max(0, ...d.timeline.tracks.V1.items.map((i) => i.rec + i.len)) / d.timeline.fps : null;
+  const symbolic = (d as (Draft & { symbolic?: SymbolicMeta }) | undefined)?.symbolic ?? d?.view?.symbolic;
+  const isSymbolic = isSymbolicUnmaterialized(symbolic);
+  const v1Frames = d ? Math.max(0, ...d.timeline.tracks.V1.items.map((i) => i.rec + i.len)) : 0;
+  const viewFrames = d?.view?.duration && d.view.duration > 0 ? d.view.duration : 0;
+  const fps = d?.timeline.fps || d?.view?.fps || 25;
+  const seconds = d
+    ? v1Frames > 0
+      ? v1Frames / fps
+      : isSymbolic
+        ? viewFrames > 0
+          ? viewFrames / fps
+          : previewDuration !== null && previewDuration > 0
+            ? previewDuration
+            : null
+        : 0
+    : null;
   const cards = e.cards?.[n];
   const marks = (m: Edit["marks"]) => onEdit({ ...e, marks: m });
   const run = (f: () => Promise<unknown>) => { onError(null); return f().catch((x) => { onError(message(x)); refresh(); }); };
@@ -467,8 +488,15 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
     if (to == null || to === title) return;
     marks(await markVersion(e.id, n, { label: to === n ? "" : to }));
   });
+  const timeline = `/editor/${e.id}/${n}`;
+  const symbolicWhy = "Open timeline to split this closed cut into editable tracks before exporting";
   const openIn = () => {
     if (!editor || !d) return;
+    if (isSymbolic) {
+      toast.info(symbolicWhy);
+      navigate(timeline);
+      return;
+    }
     setOpening(true);
     const tl = d.timeline;
     void openInEditor({ edit: e.id, draft: n, editor: editor.id, name: `${e.name} ${title}`, project: e.name, fps: tl.fps, width: tl.width, height: tl.height })
@@ -483,7 +511,6 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
     onEdit(await sendBack(e.id, n, r.file ?? "Resolve.otio", r.text));
   });
 
-  const timeline = `/editor/${e.id}/${n}`;
   const idle = !!d && !job;
   // nothing lies on any track: there is no video to make for Review
   const nothing = !!d && !Object.values(d.timeline.tracks).some((t) => t.items.length);
@@ -527,7 +554,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
       e.animation !== null && !!(e.animation || e.style?.animation) && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
     ),
     acts(
-      !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || hasLocals || !d || opening, on: openIn, title: hasLocals ? localWhy : undefined },
+      !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || hasLocals || !d || opening, on: openIn, title: hasLocals ? localWhy : isSymbolic ? symbolicWhy : undefined },
       editor?.id === "resolve-studio" && editable && { label: "Take back from Resolve", icon: Upload, off: !idle, on: () => void takeBack(), title: "The timeline Open in Resolve made, as you left it in Resolve: its cuts become the next version" },
       editable && { label: "Import a changed timeline…", icon: Upload, off: !idle, on: () => sentBack.current?.click(),
         title: "A timeline you changed in Resolve, Premiere or Final Cut, exported as OTIO, FCPXML, XML or EDL: its cuts become the next version" },
@@ -554,7 +581,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
       <div className="relative">
         {pv ? (
           <>
-            <PreviewVideo pv={pv} />
+            <PreviewVideo pv={pv} onDuration={setPreviewDuration} />
             {/* when a preview already exists, a subtle pill notes what is updating it */}
             {job && (
               <div className="pointer-events-none absolute inset-x-2 top-2 flex min-w-0 items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-[11px] text-white/90 backdrop-blur-sm">
@@ -592,7 +619,11 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
       <div className="flex min-w-0 items-baseline gap-2">
         <h3 className="truncate text-sm font-semibold" title={title === n ? n : `${title} (${n})`}>{title}</h3>
         {title !== n && <span className="shrink-0 text-xs text-zinc-500">{n}</span>}
-        {seconds !== null && <span className="shrink-0 text-xs text-zinc-500">{seconds.toFixed(0)} s</span>}
+        {seconds !== null ? (
+          <span className="shrink-0 text-xs text-zinc-500">{seconds.toFixed(0)} s</span>
+        ) : isSymbolic ? (
+          <span className="shrink-0 text-xs text-zinc-500">Closed cut</span>
+        ) : null}
         {d && d.qa.notes.length > 0 && (
           <span className="ml-auto shrink-0" title={d.qa.notes.join("\n")}><CircleAlert className="h-3.5 w-3.5 text-amber-500" /></span>
         )}
@@ -650,6 +681,20 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
               {pv && <DropdownMenuItem asChild><a href={`/api/review/assets/${pv.assetId}/v/${pv.n}/download`} download>Video (.mp4)</a></DropdownMenuItem>}
               {(["otio", "fcpxml", "edl", "zip"] as const).map((f) => {
                 const blocked = postHeld || hasLocals;
+                if (isSymbolic && !blocked) {
+                  return (
+                    <DropdownMenuItem
+                      key={f}
+                      title={symbolicWhy}
+                      onSelect={() => {
+                        toast.info(symbolicWhy);
+                        navigate(timeline);
+                      }}
+                    >
+                      <span>{EXPORT_LABEL[f]}</span>
+                    </DropdownMenuItem>
+                  );
+                }
                 return (
                   <DropdownMenuItem key={f} disabled={blocked} asChild={!blocked} title={hasLocals ? localWhy : undefined}>
                     {blocked ? <span>{EXPORT_LABEL[f]}</span> : (
