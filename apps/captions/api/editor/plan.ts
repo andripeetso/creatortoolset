@@ -25,11 +25,12 @@ import { macAway } from "./script";
 import { cachedBeats, describeShots, focusOf, frameJunk, indexSources, isJunk, isStaticUiShot, keepBeats, logged, songBeats, type LeftOut } from "./index";
 import { measurable, readable } from "./media";
 import { generateClip, styles } from "./generate";
-import { editDir, ownerOf, readEdit, readStep, saveDraft, saveEdit, saveStep, sourcesWorkspace, UNNAMED, type EditMeta, type PlannedVersion } from "./store";
+import { editDir, ownerOf, readDraft, readEdit, readStep, saveDraft, saveEdit, saveStep, sourcesWorkspace, UNNAMED, type EditMeta, type PlannedVersion } from "./store";
 import { finishedProfile, styleBlock } from "./styles";
 import { ask, onComputer } from "../work/on-computer";
 import { emptyTracks, sourceOf } from "./timeline";
 import { brollOf, hydrateSoundOnsets, librarySounds, placeSfx, sfxMoments, SFX_DB, type SfxSound } from "./sfx";
+import { buildPlanClosedManifest, draftManifestPath, writeClosedManifest } from "./symbolic";
 
 /**
  * The AI Editor's plan: an edit that is not cut around what is said. The person's own AI writes the edit as shots on a
@@ -1890,7 +1891,23 @@ export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedV
   const sfx = edit.bundle?.sfxSet === "library" && lib ? { sounds: await hydrateSoundOnsets(lib), broll: brollOf(plan.shots.flatMap((s) => ("source" in s.src ? [s.src.source] : []))) } : null;
   const timeline = planTimeline(plan, sources, `${edit.name} ${variant}`, sfx);
   if (!timeline.tracks.V1.items.length) throw new Error(`Nothing in ${variant}'s plan can be shown`);
+  const prevSymbolic = readDraft(edit.id, variant)?.symbolic;
+  const manifest = buildPlanClosedManifest(timeline, plan, { variant, recipeRef: "shots.json" });
+  const manifestRef = `drafts/${variant}.manifest.json`;
+  await writeClosedManifest(draftManifestPath(edit.id, variant), manifest);
   // the AI's cut waits for its look before Review (critique.ts); round 2 (after Critique's one silent fix) marks due: 2 so it never loops
-  await saveDraft(edit.id, variant, { timeline, notes: saved.notes, due: saved.round ?? 1 });
+  await saveDraft(edit.id, variant, {
+    timeline,
+    notes: saved.notes,
+    due: saved.round ?? 1,
+    symbolic: {
+      generator: "plan_render",
+      materialized: false,
+      manifestRef,
+      editId: edit.id,
+      variant,
+      ...(prevSymbolic?.pendingRevision ? { pendingRevision: prevSymbolic.pendingRevision } : {}),
+    },
+  });
   await clearPasses(edit.id, variant);
 }

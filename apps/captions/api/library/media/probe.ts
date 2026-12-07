@@ -282,7 +282,7 @@ export async function probeShortAudioMetrics(file: string, durationS?: number): 
       }
     }
     let onsetS = 0;
-    if (firstIdx >= 0) {
+    if (firstIdx > 0) {
       let endIdx = firstIdx;
       const maxEndIdx = Math.min(totalWindows - 1, firstIdx + 15);
       while (endIdx + 1 <= maxEndIdx && rms[endIdx + 1]! >= threshold) {
@@ -307,6 +307,14 @@ export async function probeShortAudioMetrics(file: string, durationS?: number): 
   } catch {
     return undefined;
   }
+}
+
+/** Resolves a server-held library blob by `sourceKey` and probes short-audio onset/RMS/peak metrics in one pass. */
+export async function probeShortAudioMetricsForKey(sourceKey: string, durationS?: number): Promise<ShortAudioMetrics | undefined> {
+  if (!sourceKey) return undefined;
+  const localPath = await blobs.localCopy(sourceKey).catch(() => "");
+  if (!localPath) return undefined;
+  return probeShortAudioMetrics(localPath, durationS);
 }
 
 /**
@@ -725,8 +733,9 @@ export async function checkRender(file: string, want: RenderWant): Promise<Rende
     const midLuma = await probeFrameMaxLuma(file, mid);
     if (midLuma === null) return { ok: false, why: `Frame at ${clock(mid)} could not be read` };
     if (midLuma <= BLACK_LUMA_MAX) {
-      // Middle frame is black: check 4 more points across the video so fades/dips to black never false-positive.
-      const points = vDur >= 0.5 ? [0.1, 0.25, 0.75, 0.9].map((p) => vDur * p) : [0, Math.max(0, vDur - 1 / fps)];
+      // Middle frame is black: check 4 more points across the video (clamped to last frame PTS) so fades/dips never false-positive.
+      const lastFrameT = Math.max(0, vDur - 1 / fps);
+      const points = vDur >= 0.5 ? [0.1, 0.25, 0.75, 0.9].map((p) => Math.min(vDur * p, lastFrameT)) : [0, lastFrameT];
       let allBlack = true;
       for (const at of points) {
         const luma = await probeFrameMaxLuma(file, at);

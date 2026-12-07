@@ -144,12 +144,13 @@ export const animatorTools: ToolModule = {
     {
       name: "anim_render",
       description:
-        "Render a layered animation into a finished transparent VP9+alpha WebM (`mode: \"overlay\"`) or H.264 MP4 (`mode: \"cutaway\"`), updating the clip on disk ready for playback, download, or timeline placement.",
+        "Render a layered animation into a finished transparent VP9+alpha WebM (`mode: \"overlay\"`) or H.264 MP4 (`mode: \"cutaway\"`), updating the clip on disk and optionally filing into Review as a Closed-First symbolic cut (`file_to_review`, default true for standalone cutaways).",
       inputSchema: {
         type: "object",
         properties: {
           id: { ...str, description: "Animation id to render" },
           mode: { type: "string", enum: ["overlay", "cutaway"], description: "Optional format override (`overlay` = transparent WebM, `cutaway` = solid MP4)" },
+          file_to_review: { type: "boolean", description: "File rendered output into Review with a Closed-First symbolic map (default true for cutaway, false for overlay)" },
         },
         required: ["id"],
       },
@@ -317,11 +318,18 @@ export const animatorTools: ToolModule = {
       requireLayered(ctx.user.username);
       const id = typeof a.id === "string" ? a.id.trim() : "";
       if (!id) throw new ToolError("Give the animation's `id` (`anim_inspect` lists animations).");
-      const res = await ctx.json<AnimationDetailView & { bytes?: number; durationMs?: number }>(
+      const res = await ctx.json<
+        AnimationDetailView & {
+          bytes?: number;
+          durationMs?: number;
+          review?: { editId: string; variant: string; assetId: string; versionN: number };
+        }
+      >(
         `/api/animator/${enc(id)}/render`,
         "POST",
         {
           ...(a.mode === "overlay" || a.mode === "cutaway" ? { mode: a.mode } : {}),
+          ...(typeof a.file_to_review === "boolean" ? { fileToReview: a.file_to_review } : {}),
         },
       );
       const item = res.item;
@@ -334,6 +342,15 @@ export const animatorTools: ToolModule = {
         projectUrl: `${ctx.origin}/api/animator/${item.id}/project`,
         bytes: res.bytes,
         durationMs: res.durationMs,
+        ...(res.review
+          ? {
+              reviewLink: `${ctx.origin}/review/${res.review.assetId}?v=${res.review.versionN}`,
+              editId: res.review.editId,
+              variant: res.review.variant,
+              assetId: res.review.assetId,
+              versionN: res.review.versionN,
+            }
+          : {}),
       };
     },
   },

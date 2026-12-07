@@ -1573,6 +1573,61 @@ export function saidWords(fails: Critique["fails"]): string {
 }
 
 /**
+ * Derives Review's `peaks.json` (`25/s`) in pure JS from a computer-relayed `wave.json` (`10/s`),
+ * avoiding any server-side FFmpeg decode while keeping Review waveform peaks populated (GAP-08c).
+ */
+async function writePeaksFromWaveFile(wavePath: string, outPath: string): Promise<void> {
+  const { readFileSync } = await import("node:fs");
+  const { writeJsonAtomic } = await import("../lib/write-json");
+  const raw = JSON.parse(readFileSync(wavePath, "utf8")) as { perSecond?: number; peaks?: number[] };
+  const srcPeaks = Array.isArray(raw.peaks) ? raw.peaks : [];
+  const srcRate = typeof raw.perSecond === "number" && raw.perSecond > 0 ? raw.perSecond : 10;
+  const targetRate = 25;
+  if (!srcPeaks.length) {
+    await writeJsonAtomic(outPath, { perSecond: targetRate, peaks: [] });
+    return;
+  }
+  const durationS = srcPeaks.length / srcRate;
+  const targetLen = Math.max(1, Math.round(durationS * targetRate));
+  const peaks: number[] = new Array(targetLen);
+  for (let i = 0; i < targetLen; i++) {
+    const pos = (i / targetRate) * srcRate;
+    const lo = Math.min(srcPeaks.length - 1, Math.floor(pos));
+    const hi = Math.min(srcPeaks.length - 1, lo + 1);
+    const frac = pos - lo;
+    const v = srcPeaks[lo]! * (1 - frac) + srcPeaks[hi]! * frac;
+    peaks[i] = Math.round(v * 1000) / 1000;
+  }
+  await writeJsonAtomic(outPath, { perSecond: targetRate, peaks });
+}
+
+/** Transcodes a VP9+alpha overlay WebM onto a dark canvas H.264 MP4 for Review playback (used by Animator Closed-First). */
+export async function transcodeOverlayWebmToMp4(
+  srcWebm: string,
+  outMp4: string,
+  width: number,
+  height: number,
+  fps: number,
+  seconds: number,
+): Promise<void> {
+  await ffmpeg([
+    "-y",
+    "-c:v", "libvpx-vp9",
+    "-i", srcWebm,
+    "-f", "lavfi", "-i", `color=c=#111318:s=${width}x${height}:r=${fps}:d=${seconds}`,
+    "-filter_complex", "[1:v][0:v]overlay=shortest=1:format=auto,format=yuv420p[v]",
+    "-map", "[v]",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    outMp4,
+  ]);
+}
+
+/** Resolves a verified Media Library blob `sourceKey` to a local readable copy for editor/sandbox rendering. */
+export async function resolveSourceKeyLocalFile(sourceKey: string): Promise<string> {
+  return blobs.localCopy(sourceKey);
+}
+
+/**
  * The rendered preview into Review as the next version of the draft's Review video, with the timeline it was cut from.
  * `fails`: the shots its look found still don't hold up, named on that Review version (saidOf: and a look that was not
  * made). It is filed in the Review of the edit's workspace (ownerOf), so its owner sees and comments on a teammate's
@@ -1612,12 +1667,16 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
     const dir = path.dirname(dest);
     if (given.thumb) await rename(given.thumb, path.join(dir, "thumb.jpg"));
-    if (given.wave) await rename(given.wave, path.join(dir, "wave.json"));
-    else {
+    if (given.wave) {
+      const waveOut = path.join(dir, "wave.json");
+      await rename(given.wave, waveOut);
+      // Derive Review peaks.json in pure JS from the Mac-relayed wave.json so zero FFmpeg decode runs on the server (local-first + GAP-08c).
+      await writePeaksFromWaveFile(waveOut, path.join(dir, "peaks.json")).catch(() => {});
+    } else {
       const p = await probe(dest).catch(() => null);
       if (p) await makeWave(dest, path.join(dir, "wave.json"), !!p.acodec).catch(() => {});
+      await writeReviewPeaks(dest, path.join(dir, "peaks.json")).catch(() => {});
     }
-    await writeReviewPeaks(dest, path.join(dir, "peaks.json")).catch(() => {});
   };
   const filed = readStep(edit.id, "review") ?? {};
   // the same Review video every time, so a re-run is its next version; one deleted from Review gets a new video
@@ -1672,6 +1731,18 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, view);
   }
   await saveStep(edit.id, "review", { ...filed, [variant]: { assetId: added.meta.id, n: added.n, ...(by ? { by } : {}) } });
+  const pending = draft?.symbolic?.pendingRevision;
+  if (pending && pending.assetId === added.meta.id && added.n > pending.fromVersion && pending.commentIds.length > 0) {
+    const { answerComments } = await import("../review");
+    await answerComments(
+      added.meta.id,
+      pending.fromVersion,
+      "AI Editor",
+      pending.commentIds.map((id) => ({ id, reply: `Applied in v${added.n}.`, resolve: true })),
+    ).catch((e) => console.warn(`[editor] symbolic resolve ${edit.id} ${variant}: ${e}`));
+    const { pendingRevision: _pr, ...cleanSymbolic } = draft.symbolic!;
+    await markDraft(edit.id, variant, { ...draft, symbolic: cleanSymbolic }).catch(() => {});
+  }
 }
 
 /**

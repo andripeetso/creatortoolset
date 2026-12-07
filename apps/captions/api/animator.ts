@@ -983,6 +983,157 @@ async function runEffectCraftRender(owner: string, id: string, modeOverride?: An
   }
 }
 
+/**
+ * Producer 2 (`animator`, GAP-14): files a rendered Animator clip into Review as a Closed-First
+ * symbolic cut (`generator: "animator"`), emitting `ClosedManifest` + `fileSymbolicReviewMap` so
+ * Review Map view, Symbolic Revise, and On-Demand NLE Materialize work end-to-end.
+ */
+export async function fileAnimatorRenderToReview(
+  owner: string,
+  meta: AnimatorMeta,
+  clipPath: string,
+): Promise<{ editId: string; variant: string; assetId: string; versionN: number }> {
+  const { copyFile } = await import("node:fs/promises");
+  const { homeOf } = await import("./library/access");
+  const { buildAnimatorClosedManifest, draftManifestPath, writeClosedManifest } = await import("./editor/symbolic");
+  const { createEdit, editDir, readDraft, readEdit, readStep, saveDraft } = await import("./editor/store");
+  const { emptyTracks } = await import("./editor/timeline");
+  const { fileInReview, previewFile, transcodeOverlayWebmToMp4 } = await import("./editor/preview");
+
+  const variant = meta.linkedEdit?.draft || "v1";
+  let edit = meta.linkedEdit?.editId ? readEdit(meta.linkedEdit.editId) : null;
+  if (!edit) {
+    edit = await createEdit(
+      owner,
+      { name: meta.name || "Animation" },
+      false,
+      meta.projectId,
+      homeOf(owner),
+    );
+    if (!edit) throw new Error("Failed to create linked Edit for Animator render");
+    meta.linkedEdit = { editId: edit.id, draft: variant };
+    writeAnimatorMetaSync(meta);
+  }
+
+  const outMp4 = previewFile(edit.id, variant);
+  await mkdir(path.dirname(outMp4), { recursive: true });
+  let bakedAssetRef: string | undefined;
+
+  if (meta.mode === "overlay" && clipPath.endsWith(".webm")) {
+    // Keep the real VP9+alpha WebM inside the edit folder for zero-loss NLE materialization
+    const relBaked = `generated/animator-${meta.id}.webm`;
+    const absBaked = path.join(editDir(edit.id), relBaked);
+    await mkdir(path.dirname(absBaked), { recursive: true });
+    await copyFile(clipPath, absBaked);
+    bakedAssetRef = relBaked;
+    // Transcode a playable dark-canvas H.264 MP4 preview for Review playback
+    await transcodeOverlayWebmToMp4(clipPath, outMp4, meta.width || 1080, meta.height || 1920, meta.fps || 30, meta.seconds || 3);
+  } else {
+    await copyFile(clipPath, outMp4);
+  }
+
+  const { checkRender } = await import("./library/media/probe");
+  const qc = await checkRender(outMp4, {
+    duration: meta.seconds,
+    sound: false,
+    rejectBlack: meta.mode !== "overlay",
+  });
+  if (!qc.ok) {
+    throw new Error(`Animator render failed quality check: ${qc.why ?? "invalid video"}`);
+  }
+
+  const manifest = buildAnimatorClosedManifest(meta, {
+    masterPath: `previews/${variant}.mp4`,
+    ...(bakedAssetRef ? { bakedAssetRef } : {}),
+  });
+  const manifestRef = `drafts/${variant}.manifest.json`;
+  await writeClosedManifest(draftManifestPath(edit.id, variant), manifest);
+
+  const prevDraft = readDraft(edit.id, variant);
+  const fps = meta.fps || 30;
+  const durFrames = Math.max(1, Math.round(meta.seconds * fps));
+  const tl = {
+    name: meta.name || "Animation",
+    fps,
+    width: meta.width || 1080,
+    height: meta.height || 1920,
+    sources: bakedAssetRef
+      ? {
+          [`anim_${meta.id}`]: {
+            versionId: `anim_${meta.id}`,
+            name: meta.name || "Animation",
+            fps,
+            tc: 0,
+            dur: durFrames,
+            w: meta.width || 1080,
+            h: meta.height || 1920,
+            file: bakedAssetRef,
+            alpha: true as const,
+          },
+        }
+      : {},
+    tracks: emptyTracks(),
+    markers: [],
+  };
+
+  await saveDraft(edit.id, variant, {
+    timeline: tl,
+    notes: [...(prevDraft?.notes ?? []), `Animator render (${meta.id}, rev ${meta.rev})`],
+    symbolic: {
+      generator: "animator",
+      materialized: false,
+      manifestRef,
+      editId: edit.id,
+      variant,
+      ...(prevDraft?.symbolic?.pendingRevision ? { pendingRevision: prevDraft.symbolic.pendingRevision } : {}),
+    },
+  });
+
+  await fileInReview(edit, variant, tl, [], owner);
+  const filed = readStep(edit.id, "review")?.[variant];
+  if (!filed) throw new Error("Failed to file Animator render into Review");
+  return { editId: edit.id, variant, assetId: filed.assetId, versionN: filed.n };
+}
+
+/**
+ * Symbolic Revise dispatcher for `generator: "animator"` (GAP-12 / GAP-14):
+ * re-triggers an AI chat revision turn (when available) or re-renders the layered composition
+ * cleanly into Review so open comments resolve once v(N+1) lands.
+ */
+export async function reviseAnimatorFromSymbolic(
+  owner: string,
+  animId: string,
+  feedbackText: string,
+  editId: string,
+  variant: string,
+): Promise<void> {
+  const meta = readAnimatorMeta(owner, animId);
+  if (!meta) throw new Error(`Animator composition ${animId} was not found.`);
+  if (!animatorEngineStatus(owner).cli) {
+    throw new Error(LAYERED_UNAVAILABLE);
+  }
+  const { canStartEditTurn, startEditTurn } = await import("./assistant");
+  const { readEdit } = await import("./editor/store");
+  const edit = readEdit(editId);
+  if (edit && canStartEditTurn(owner, edit.id, false)) {
+    const prompt = [
+      `Revise Animator composition \`${animId}\` ("${meta.name}") for closed-first edit ${editId} (${variant}).`,
+      "Use `anim_patch` to apply the reviewer's changes, visually verify with `_images`, then run `anim_render` with `file_to_review: true` so the new version lands in Review and resolves open comments.",
+      "",
+      feedbackText,
+    ].join("\n");
+    const chatId = startEditTurn(owner, edit, prompt, false, undefined);
+    if (chatId) return;
+  }
+  // Fallback when no AI chat session is configured: persist feedback note and re-render existing project into Review
+  meta.note = feedbackText.slice(0, ANIMATOR_NOTE_MAX);
+  meta.updatedAt = Date.now();
+  writeAnimatorMetaSync(meta);
+  const rendered = await runEffectCraftRender(owner, animId);
+  const outClip = animatorClipPath(owner, animId, rendered.meta.mode, false);
+  await fileAnimatorRenderToReview(owner, rendered.meta, outClip);
+}
+
 animatorApp.post("/:id/render", async (c) => {
   const owner = c.get("user").username;
   const id = c.req.param("id");
@@ -1000,12 +1151,24 @@ animatorApp.post("/:id/render", async (c) => {
   }
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const modeOverride: AnimationMode | undefined = b.mode === "overlay" ? "overlay" : b.mode === "cutaway" ? "cutaway" : undefined;
+  const fileToReview =
+    typeof b.fileToReview === "boolean"
+      ? b.fileToReview
+      : typeof b.file_to_review === "boolean"
+        ? b.file_to_review
+        : false;
   try {
     const res = await runEffectCraftRender(owner, id, modeOverride);
+    let review: { editId: string; variant: string; assetId: string; versionN: number } | undefined;
+    if (fileToReview) {
+      const outClip = animatorClipPath(owner, id, res.meta.mode, false);
+      review = await fileAnimatorRenderToReview(owner, res.meta, outClip);
+    }
     return c.json({
       ...detailView(owner, res.meta),
       bytes: res.bytes,
       durationMs: res.durationMs,
+      ...(review ? { review } : {}),
     });
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);

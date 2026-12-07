@@ -414,6 +414,33 @@ export async function decomposeManifestToTimeline(
       return { srcKey, source };
     }
 
+    // Reuse pre-baked edit-relative layer asset (e.g. VP9+alpha WebM emitted by render_sandbox)
+    if (opts?.editId && typeof sym.bakedAssetRef === "string" && sym.bakedAssetRef.trim()) {
+      const rel = sym.bakedAssetRef.trim();
+      try {
+        const abs = safeEditFile(opts.editId, rel);
+        if (existsSync(abs) && statSync(abs).size > 0) {
+          const isWebmAlpha = !isAudio && rel.toLowerCase().endsWith(".webm");
+          const source: TimelineSource = {
+            versionId: srcKey,
+            name: sym.label || sym.id,
+            fps,
+            tc: 0,
+            dur: Math.max(1, durationFrames),
+            w: isAudio ? 0 : width,
+            h: isAudio ? 0 : height,
+            file: rel,
+            ...(isWebmAlpha ? { alpha: true } : {}),
+            rev: fileContentRev(abs),
+          };
+          sources[srcKey] = source;
+          return { srcKey, source };
+        }
+      } catch {
+        /* ignore unsafe path and fall through to master slice */
+      }
+    }
+
     if (!opts?.editId || !manifest.masterPath || !existsSync(manifest.masterPath)) {
       const err = new Error(
         `Materialization failed: closed master file is missing (${manifest.masterPath ?? "none"}) — cannot bake symbol ${sym.id}`,

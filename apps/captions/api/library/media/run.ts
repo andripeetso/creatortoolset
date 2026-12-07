@@ -311,6 +311,72 @@ export function runMediaTool(
   );
 }
 
+/**
+ * Runs an isolated media command inside `workdir` with a scrubbed environment (zero app secrets/tokens),
+ * bounded by `heavyMediaSlot`, with hard timeout and AbortSignal cancellation.
+ */
+export async function runScrubbedMediaTool(
+  args: string[],
+  opts: { workdir: string; timeoutMs: number; signal?: AbortSignal },
+): Promise<{ stderr: string }> {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    TMPDIR: opts.workdir,
+    HOME: opts.workdir,
+    LANG: "C.UTF-8",
+  };
+  return heavyMediaSlot(
+    () =>
+      new Promise<{ stderr: string }>((resolve, reject) => {
+        if (opts.signal?.aborted) {
+          reject(opts.signal.reason ?? new Error("aborted"));
+          return;
+        }
+        const child = spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...args], {
+          cwd: opts.workdir,
+          env,
+          stdio: ["ignore", "ignore", "pipe"],
+        });
+        let stderr = "";
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          opts.signal?.removeEventListener("abort", onAbort);
+          if (err) reject(err);
+          else resolve({ stderr });
+        };
+        const killChild = (reason: Error) => {
+          try {
+            child.kill("SIGTERM");
+            setTimeout(() => child.exitCode === null && child.kill("SIGKILL"), 2000).unref();
+          } catch {
+            /* ignore */
+          }
+          finish(reason);
+        };
+        const onAbort = () =>
+          killChild(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("Sandbox media process aborted"));
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => killChild(new Error(`Sandbox media process timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
+
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+          if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
+        });
+        child.on("error", (err) => finish(err));
+        child.on("close", (code) => {
+          if (code === 0) finish();
+          else {
+            const tail = stderr.trim().split(/\r?\n/).slice(-4).join(" | ");
+            finish(new Error(`Sandbox media process exited ${code}: ${tail || "unknown error"}`));
+          }
+        });
+      }),
+  );
+}
+
 /** A JSON file written whole or not at all. Its temp name is its own: two writers of one file at once (two computers'
  *  results for one edit, api/work/result.ts) never rename each other's temp away. */
 export { writeJsonAtomic } from "../../lib/write-json";

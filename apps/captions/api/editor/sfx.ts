@@ -1,12 +1,11 @@
-import { existsSync } from "node:fs";
 import type { EditPlan } from "../../contracts/edit-plan";
 import type { SfxStyle } from "../../contracts/editor-policy";
 import { SFX_TYPES, type SfxType } from "../../contracts/sfx";
 import { isStillSource, type TimelineSource } from "../../contracts/editor";
 import { SOUNDS } from "../../contracts/library";
-import { blobs, libraryDb } from "../library/db";
+import { libraryDb } from "../library/db";
 import { nameWords, sfxTypeOf } from "../library/sfx-type";
-import { probeShortAudioMetrics, type ProbeSummary, type ShortAudioMetrics } from "../library/media/probe";
+import { probeShortAudioMetricsForKey, type ProbeSummary, type ShortAudioMetrics } from "../library/media/probe";
 import { sourceOf } from "./timeline";
 
 const isType = (x: string): x is SfxType => (SFX_TYPES as readonly string[]).includes(x);
@@ -327,9 +326,7 @@ export async function hydrateSoundOnsets(libraryId: string): Promise<SfxSound[]>
     if (hasOnset && hasRms) continue;
     if (metricsCache.has(r.id)) continue;
     if (probe.duration <= 0 || probe.duration > 15) continue;
-    const localPath = await blobs.localCopy(r.source_key).catch(() => "");
-    if (!localPath || !existsSync(localPath)) continue;
-    const measured = await probeShortAudioMetrics(localPath, probe.duration);
+    const measured = await probeShortAudioMetricsForKey(r.source_key, probe.duration);
     if (!measured) continue;
     metricsCache.set(r.id, measured);
     try {

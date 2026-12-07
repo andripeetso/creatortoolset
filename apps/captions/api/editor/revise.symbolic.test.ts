@@ -327,7 +327,7 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     const createRes = await call("POST", "/api/editor", { name: "Worker Symbolic Revise", sources: ["ver_a1"] });
     const { id } = (await createRes.json()) as { id: string };
     const tl = stubTimeline();
-    const assetId = "rev_sym_worker";
+    const assetId = "11111111-1111-4111-8111-111111111111";
 
     await saveDraft(id, "v1", {
       timeline: tl,
@@ -351,10 +351,13 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
       JSON.stringify({
         id: assetId,
         workspaceId: "maker",
+        owner: "maker",
+        name: "Worker Symbolic Revise",
         title: "Worker Symbolic Revise",
         createdBy: "maker",
         createdAt: Date.now(),
-        versions: [{ n: 1, status: "ready", timeline: true, draft: { edit: id, name: "v1" } }],
+        approval: { status: "needs_review" },
+        versions: [{ n: 1, name: "cut.mp4", mime: "video/mp4", bytes: 1024, uploadedAt: 1000, status: "ready", timeline: true, draft: { edit: id, name: "v1" } }],
       }),
     );
     writeFileSync(
@@ -405,17 +408,220 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     expect(afterFeedback[0]!.text).toContain("PLACEHOLDER @frame 60 (40f)");
     expect(afterFeedback[0]!.text).toContain("Sunset B-roll");
 
-    // Open Review comment was answered & resolved
+    // GAP-12: Open Review comment was acknowledged (resolve: false) while regeneration is pending,
+    // and draft.symbolic.pendingRevision records it for resolution ONLY when v2 actually lands.
     const commentsAfter = JSON.parse(readFileSync(path.join(revDir, "comments.json"), "utf8")) as Array<{ id: string; parentId?: string; resolved?: boolean; text: string }>;
     const rootComment = commentsAfter.find((c) => c.id === "cmt_w1");
     const reply = commentsAfter.find((c) => c.parentId === "cmt_w1");
-    expect(rootComment?.resolved).toBe(true);
+    expect(rootComment?.resolved).toBe(false);
     expect(reply?.text).toContain("symbolic timeline feedback");
 
-    // Manifest backup archived and d.symbolic preserved
+    // Manifest backup archived and d.symbolic.pendingRevision persisted
     expect(existsSync(path.join(path.dirname(mPath), `v1.manifest.r${revBefore}.json`))).toBe(true);
     const draftAfter = readDraft(id, "v1")!;
     expect(draftAfter.symbolic?.manifestRef).toBe("drafts/v1.manifest.json");
+    expect(draftAfter.symbolic?.pendingRevision).toMatchObject({
+      assetId,
+      fromVersion: 1,
+      commentIds: ["cmt_w1"],
+    });
+
+    // Once v2 is actually filed via fileInReview, the pending comment resolves honestly and pendingRevision clears
+    const { fileInReview, previewFile } = await import("./preview");
+    const { ffmpeg } = await import("../library/media/run");
+    const v2Mp4 = previewFile(id, "v1");
+    mkdirSync(path.dirname(v2Mp4), { recursive: true });
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0x2a66cc:s=360x640:r=25:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+      v2Mp4,
+    ]);
+    await fileInReview(readEdit(id)!, "v1", tl, [], "maker");
+    const commentsAfterV2 = JSON.parse(readFileSync(path.join(revDir, "comments.json"), "utf8")) as Array<{ id: string; parentId?: string; resolved?: boolean; text: string }>;
+    expect(commentsAfterV2.find((c) => c.id === "cmt_w1")?.resolved).toBe(true);
+    expect(commentsAfterV2.some((c) => c.parentId === "cmt_w1" && c.text.includes("Applied in v2."))).toBe(true);
+    expect(readDraft(id, "v1")!.symbolic?.pendingRevision).toBeUndefined();
+  });
+
+  it("GAP-12: reviseStep throws an explicit error for external_closed or source-less closed_pipeline without touching Review comments", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { reviseStep } = await import("./revise");
+    const { createEdit } = await import("./store");
+    const { homeOf } = await import("../library/access");
+    const created = (await createEdit("maker", { name: "External Closed Cut" }, false, undefined, homeOf("maker")))!;
+    const id = created.id;
+    const tl = { ...stubTimeline(), sources: {} };
+    const assetId = "rev_ext_closed_1";
+
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: { generator: "external_closed", materialized: false, manifestRef: "drafts/v1.manifest.json" },
+    });
+    await saveStep(id, "review", { v1: { assetId, n: 1 } });
+    const revDir = path.join(dir, "review", assetId);
+    mkdirSync(path.join(revDir, "v1"), { recursive: true });
+    writeFileSync(
+      path.join(revDir, "meta.json"),
+      JSON.stringify({
+        id: assetId,
+        workspaceId: "maker",
+        owner: "maker",
+        title: "External Closed Cut",
+        createdBy: "maker",
+        createdAt: Date.now(),
+        approval: { status: "needs_review" },
+        versions: [{ n: 1, status: "ready", timeline: true, draft: { edit: id, name: "v1" } }],
+      }),
+    );
+    writeFileSync(
+      path.join(revDir, "comments.json"),
+      JSON.stringify([{ id: "cmt_ext", version: 1, author: "reviewer", text: "Fix title", t: 0.5, createdAt: 1000, resolved: false }]),
+    );
+
+    await expect(
+      reviseStep({
+        edit: readEdit(id)!,
+        job: { id: 101, workspace_id: "maker", edit_id: id, version_id: `${id}:v1`, kind: "revise", state: "running", actor: "maker", attempts: 1, error: null, created_at: 0, lease_until: null, line: null } as never,
+        variant: "v1",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/no automatic regenerator/i);
+
+    const commentsAfter = JSON.parse(readFileSync(path.join(revDir, "comments.json"), "utf8")) as Array<{ id: string; parentId?: string; resolved?: boolean }>;
+    expect(commentsAfter).toHaveLength(1);
+    expect(commentsAfter[0]!.resolved).toBe(false);
+  });
+
+  it("GAP-13: buildPlanClosedManifest emits V1/V2/A1/A2/A3 symbols, files symbolic Review Map, and queues materialize when timelineMode is always_materialize", async () => {
+    const { buildPlanClosedManifest, draftManifestPath, readClosedManifest, writeClosedManifest } = await import("./symbolic");
+    const { fileInReview, previewFile } = await import("./preview");
+    const { nextFor } = await import("./engine");
+    const { writeWorkPrefs } = await import("../work-prefs");
+    const { ffmpeg } = await import("../library/media/run");
+
+    const createRes = await call("POST", "/api/editor", { name: "Plan Closed First", sources: ["ver_a1"] });
+    const { id } = (await createRes.json()) as { id: string };
+    const tl: Timeline = {
+      ...stubTimeline(),
+      sources: {
+        ver_a1: { versionId: "ver_a1", name: "Take 1", fps: 25, tc: 0, dur: 500, w: 1080, h: 1920 },
+        sfx_1: { versionId: "sfx_1", name: "Whoosh", fps: 25, tc: 0, dur: 25, w: 0, h: 0 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "V1", items: [{ src: "ver_a1", in: 0, len: 50, rec: 0, speed: 1.5 }] },
+        A1: { name: "A1", items: [{ src: "ver_a1", in: 0, len: 50, rec: 0 }] },
+        A3: { name: "A3", items: [{ src: "sfx_1", in: 0, len: 25, rec: 10, gainDb: -12 }] },
+      },
+    };
+    const manifest = buildPlanClosedManifest(
+      tl,
+      {
+        fps: 25,
+        w: 1080,
+        h: 1920,
+        shots: [{ src: { source: "ver_a1" }, in: 0, out: 3, why: "Opening hook" }],
+        texts: [{ at: 0.4, dur: 1.2, text: "Big Hook", style: "title" }],
+      } as never,
+      { variant: "v1", recipeRef: "shots.json" },
+    );
+    expect(manifest.generator).toBe("plan_render");
+    expect(manifest.recipeRef).toBe("shots.json");
+    expect(manifest.symbols.some((s) => s.track === "V1" && s.kind === "scene" && s.requiresBake === true)).toBe(true);
+    expect(manifest.symbols.some((s) => s.track === "V2" && s.kind === "graphic" && s.requiresBake === true)).toBe(true);
+    expect(manifest.symbols.some((s) => s.track === "A3" && s.kind === "sfx")).toBe(true);
+
+    await writeClosedManifest(draftManifestPath(id, "v1"), manifest);
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: ["plan"],
+      symbolic: { generator: "plan_render", materialized: false, manifestRef: "drafts/v1.manifest.json", editId: id, variant: "v1" },
+    });
+
+    const mp4 = previewFile(id, "v1");
+    mkdirSync(path.dirname(mp4), { recursive: true });
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0x1e88e5:s=360x640:r=25:d=2",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+      mp4,
+    ]);
+    await fileInReview(readEdit(id)!, "v1", tl, [], "maker");
+
+    const filed = (await import("./store")).readStep(id, "review")!.v1!;
+    const filedManifest = readClosedManifest(path.join(dir, "review", filed.assetId, `v${filed.n}`, "manifest.json"));
+    expect(filedManifest?.generator).toBe("plan_render");
+
+    writeWorkPrefs("maker", { timelineMode: "symbolic_first" });
+    expect(nextFor("file", readEdit(id)!, {}, [], false, false, { actor: "maker", draft: readDraft(id, "v1") })).toEqual([]);
+    writeWorkPrefs("maker", { timelineMode: "always_materialize" });
+    expect(nextFor("file", readEdit(id)!, {}, [], false, false, { actor: "maker", draft: readDraft(id, "v1") })).toEqual(["materialize"]);
+    writeWorkPrefs("maker", { timelineMode: "symbolic_first" });
+  });
+
+  it("GAP-14: fileAnimatorRenderToReview files real MP4 cutaway and VP9+alpha WebM overlay as Closed-First symbolic cuts", async () => {
+    const { fileAnimatorRenderToReview } = await import("../animator");
+    const { readClosedManifest, draftManifestPath } = await import("./symbolic");
+    const { ffmpeg } = await import("../library/media/run");
+
+    const animDir = path.join(dir, "animator-fixtures");
+    mkdirSync(animDir, { recursive: true });
+    const cutawayMp4 = path.join(animDir, "cutaway.mp4");
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0x33aa66:s=360x640:r=25:d=1",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p",
+      cutawayMp4,
+    ]);
+
+    const meta = {
+      id: "anim_cut_1",
+      owner: "maker",
+      name: "Kinetic Counter",
+      text: "100x growth",
+      mode: "cutaway" as const,
+      width: 360,
+      height: 640,
+      fps: 25,
+      seconds: 1,
+      status: "ready" as const,
+      rev: 1,
+      layers: [
+        { index: 1, name: "Title Counter", kind: "text", inPoint: 0, outPoint: 1, enabled: true, position: [180, 320], text: "100x growth" },
+      ],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const filedCut = await fileAnimatorRenderToReview("maker", meta as never, cutawayMp4);
+    expect(filedCut.versionN).toBe(1);
+    const cutManifest = readClosedManifest(draftManifestPath(filedCut.editId, filedCut.variant));
+    expect(cutManifest?.generator).toBe("animator");
+    expect(cutManifest?.recipeRef).toBe("animator:anim_cut_1");
+    expect(cutManifest?.symbols).toHaveLength(1);
+
+    // Overlay mode with real VP9+alpha WebM preserves bakedAssetRef and transcodes playable MP4
+    const overlayWebm = path.join(animDir, "overlay.webm");
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0xff4466@0.8:s=360x640:r=25:d=1,format=yuva420p",
+      "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "400k",
+      overlayWebm,
+    ]);
+    const overlayMeta = {
+      ...meta,
+      id: "anim_ov_1",
+      name: "Alpha Badge",
+      mode: "overlay" as const,
+      linkedEdit: undefined,
+    };
+    const filedOv = await fileAnimatorRenderToReview("maker", overlayMeta as never, overlayWebm);
+    const ovManifest = readClosedManifest(draftManifestPath(filedOv.editId, filedOv.variant));
+    expect(ovManifest?.generator).toBe("animator");
+    expect(ovManifest?.symbols[0]?.bakedAssetRef).toBe("generated/animator-anim_ov_1.webm");
   });
 
   it("REM-15 & REM-16: POST /api/review/assets/:id/v/:n/materialize reuses version.symbolic.editId without duplicating Edit, and syncReviewMaterializingFlag syncs Review meta", async () => {

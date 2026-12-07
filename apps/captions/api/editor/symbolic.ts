@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { ClosedGenerator, ClosedManifest, ClosedSymbol, SymbolKind, SymbolicMeta } from "../../contracts/closed-manifest";
+import type { EditPlan } from "../../contracts/edit-plan";
+import { trackIdsOf, type Timeline } from "../../contracts/editor";
 import type { TimelineItem, TimelineView } from "../../contracts/edit-timeline";
 import { writeJsonAtomic } from "../lib/write-json";
 import { runMediaTool } from "../library/media/run";
@@ -17,7 +19,7 @@ import { editDir } from "./store";
  * multi-track materialization up front.
  */
 
-const NON_NATIVE_GENERATORS = new Set<ClosedGenerator>(["unified_canvas", "animator", "external_closed"]);
+const NON_NATIVE_GENERATORS = new Set<ClosedGenerator>(["unified_canvas", "render_sandbox", "animator", "external_closed"]);
 const SFX_LANES = ["A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
 const DEFAULT_SCENE_THRESHOLD = 0.32;
 const DEFAULT_SCENE_TIMEOUT_MS = 15_000;
@@ -457,4 +459,192 @@ export async function fileSymbolicReviewMap(
   });
   await fileTimelineView(opts.assetId, opts.versionN, "symbolic.view.json", view);
   return { manifestPath, view };
+}
+
+/**
+ * Producer 1 (`plan_render`, GAP-13): projects a planned `Timeline` + `EditPlan` into a `ClosedManifest`
+ * so planned cuts enter Review immediately in Closed-First Map view while preserving source provenance
+ * and truthful `requiresBake` flags for planned effects/ramps/splits/drawtexts.
+ */
+export function buildPlanClosedManifest(
+  tl: Timeline,
+  plan: Pick<EditPlan, "w" | "h" | "fps" | "shots" | "texts">,
+  opts?: { variant?: string; recipeRef?: string; masterPath?: string },
+): ClosedManifest {
+  const fps = Number.isFinite(tl.fps) && tl.fps > 0 ? tl.fps : plan.fps || 25;
+  const symbols: ClosedSymbol[] = [];
+  let maxEnd = 0;
+
+  for (const tid of [...trackIdsOf(tl.tracks, "V"), ...trackIdsOf(tl.tracks, "A")]) {
+    const tr = tl.tracks[tid];
+    if (!tr?.items.length) continue;
+    tr.items.forEach((item, idx) => {
+      const startFrame = Math.max(0, Math.round(item.rec));
+      const durationFrames = Math.max(1, Math.round(item.len));
+      if (startFrame + durationFrames > maxEnd) maxEnd = startFrame + durationFrames;
+      const src = tl.sources[item.src];
+      const srcFps = src?.fps || fps;
+      const inSec = Math.round((item.in / srcFps) * 1000) / 1000;
+      const gainDb = typeof item.gainDb === "number" ? item.gainDb : undefined;
+      let kind: SymbolKind = "scene";
+      if (tid === "V1") kind = "scene";
+      else if (tid.startsWith("V")) kind = src?.file ? "graphic" : "broll";
+      else if (tid === "A1") kind = "voice";
+      else if (tid === "A2") kind = "music";
+      else kind = "sfx";
+
+      const needsBake =
+        tid === "V1"
+          ? Boolean(
+              (typeof item.speed === "number" && item.speed !== 1) ||
+              item.ramp?.length ||
+              item.split?.length ||
+              item.fx?.length ||
+              item.frame === "blur" ||
+              item.frame === "inset" ||
+              item.frame === "letterbox" ||
+              (src?.file && !item.src.startsWith("ver_")),
+            )
+          : Boolean(tid.startsWith("V") && src?.file);
+
+      symbols.push({
+        id: `${tid.toLowerCase()}:${idx + 1}`,
+        kind,
+        track: tid,
+        label: src?.name || `${tid} ${idx + 1}`,
+        startFrame,
+        durationFrames,
+        ...(needsBake ? { requiresBake: true } : {}),
+        ...(src?.file ? { bakedAssetRef: src.file } : {}),
+        ...(item.src ? { src: item.src } : {}),
+        ...(Number.isFinite(inSec) && inSec > 0 ? { inSec } : {}),
+        ...(gainDb !== undefined ? { gainDb } : {}),
+        ...(src?.file ? { meta: { bakedAssetRef: src.file } } : {}),
+      });
+    });
+  }
+
+  // Project plan-level drawtext overlays as V2 graphic symbols when present
+  for (const [idx, txt] of (plan.texts ?? []).entries()) {
+    const startFrame = Math.max(0, Math.round(txt.at * fps));
+    const durationFrames = Math.max(1, Math.round(txt.dur * fps));
+    if (startFrame + durationFrames > maxEnd) maxEnd = startFrame + durationFrames;
+    symbols.push({
+      id: `text:${idx + 1}`,
+      kind: "graphic",
+      track: "V2",
+      label: txt.text.slice(0, 60) || `Title ${idx + 1}`,
+      startFrame,
+      durationFrames,
+      requiresBake: true,
+      meta: { planText: txt },
+    });
+  }
+
+  symbols.sort((a, b) => compareTrackIds(a.track, b.track) || a.startFrame - b.startFrame || a.id.localeCompare(b.id));
+
+  return {
+    version: 1,
+    generator: "plan_render",
+    width: tl.width || plan.w,
+    height: tl.height || plan.h,
+    fps,
+    durationFrames: Math.max(1, maxEnd),
+    ...(opts?.masterPath ? { masterPath: opts.masterPath } : {}),
+    recipeRef: opts?.recipeRef ?? "shots.json",
+    symbols,
+    ...(tl.markers?.length
+      ? {
+          markers: tl.markers.map((m) => ({
+            frame: Math.max(0, Math.round(m.rec)),
+            label: m.name,
+            ...(m.color ? { color: m.color } : {}),
+          })),
+        }
+      : {}),
+    createdAt: Date.now(),
+  };
+}
+
+export interface AnimatorManifestLayer {
+  index?: number;
+  name: string;
+  type?: string;
+  inPoint?: number;
+  outPoint?: number;
+  enabled?: boolean;
+}
+
+/**
+ * Producer 2 (`animator`, GAP-14): projects an Animator / EffectCraft composition's layers into a
+ * `ClosedManifest` (`generator: "animator"`, `recipeRef: "animator:<id>"`) so rendered compositions
+ * file into Review with symbolic tracks, support Symbolic Revise via `anim_patch`/`anim_render`, and
+ * preserve transparent VP9+alpha WebM layers as `bakedAssetRef` for honest NLE materialization.
+ */
+export function buildAnimatorClosedManifest(
+  meta: {
+    id: string;
+    name: string;
+    width: number;
+    height: number;
+    fps: number;
+    seconds: number;
+    mode: "overlay" | "cutaway";
+    layers?: AnimatorManifestLayer[];
+  },
+  opts?: { masterPath?: string; bakedAssetRef?: string },
+): ClosedManifest {
+  const fps = Number.isFinite(meta.fps) && meta.fps > 0 ? meta.fps : 30;
+  const durationFrames = Math.max(1, Math.round(meta.seconds * fps));
+  const symbols: ClosedSymbol[] = [];
+
+  const visibleLayers = (meta.layers ?? []).filter((l) => l.enabled !== false);
+  if (visibleLayers.length > 0) {
+    visibleLayers.forEach((layer, idx) => {
+      const startFrame = Math.max(0, Math.min(durationFrames - 1, Math.round((layer.inPoint ?? 0) * fps)));
+      const endFrame = Math.max(
+        startFrame + 1,
+        Math.min(durationFrames, Math.round((layer.outPoint ?? meta.seconds) * fps)),
+      );
+      const track = idx === 0 ? "V1" : `V${Math.min(9, idx + 1)}`;
+      const isEffect = layer.type === "adjustment" || layer.type === "camera" || layer.type === "light";
+      symbols.push({
+        id: `layer:${layer.index ?? idx + 1}`,
+        kind: isEffect ? "effect" : idx === 0 && meta.mode === "cutaway" ? "scene" : "graphic",
+        track,
+        label: layer.name || `Layer ${idx + 1}`,
+        startFrame,
+        durationFrames: endFrame - startFrame,
+        requiresBake: true,
+        ...(opts?.bakedAssetRef && idx === 0 ? { bakedAssetRef: opts.bakedAssetRef } : {}),
+        ...(opts?.bakedAssetRef && idx === 0 ? { meta: { bakedAssetRef: opts.bakedAssetRef, layerType: layer.type } } : layer.type ? { meta: { layerType: layer.type } } : {}),
+      });
+    });
+  } else {
+    symbols.push({
+      id: "scene:1",
+      kind: meta.mode === "overlay" ? "graphic" : "scene",
+      track: meta.mode === "overlay" ? "V2" : "V1",
+      label: meta.name || "Animation",
+      startFrame: 0,
+      durationFrames,
+      requiresBake: true,
+      ...(opts?.bakedAssetRef ? { bakedAssetRef: opts.bakedAssetRef, meta: { bakedAssetRef: opts.bakedAssetRef } } : {}),
+    });
+  }
+
+  symbols.sort((a, b) => compareTrackIds(a.track, b.track) || a.startFrame - b.startFrame || a.id.localeCompare(b.id));
+
+  return {
+    version: 1,
+    generator: "animator",
+    width: meta.width || 1080,
+    height: meta.height || 1920,
+    fps,
+    durationFrames,
+    ...(opts?.masterPath ? { masterPath: opts.masterPath } : {}),
+    recipeRef: `animator:${meta.id}`,
+    symbols,
+    createdAt: Date.now(),
+  };
 }

@@ -19,7 +19,7 @@ import { applyEdits, draftView, EditRefused } from "./edits";
 import type { StepContext } from "./engine";
 import { macAway } from "./script";
 import { addFeedback, draftRev, markDraft, queueVersion, readDraft, readFiled, readStep, saveDraft } from "./store";
-import { draftManifestPath } from "./symbolic";
+import { draftManifestPath, readClosedManifest } from "./symbolic";
 
 /**
  * Revise a cut from its Review comments: a targeted revision of the version filed in Review, never a new plan. Each open
@@ -987,6 +987,23 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
   if (isSymbolicUnmaterialized(d.symbolic)) {
     const at = readStep(edit.id, "review")?.[variant];
     const actor = job.actor ?? edit.createdBy;
+    const manifestPath = draftManifestPath(edit.id, variant);
+    const manifest = readClosedManifest(manifestPath);
+    const generator = manifest?.generator ?? d.symbolic?.generator;
+
+    // 1. Validate that a real regenerator exists BEFORE touching Review comments (GAP-12: never silent no-op)
+    const hasPlanRegen = generator === "plan_render" && (edit.sources.length > 0 || Boolean(readStep(edit.id, "shots")?.[variant]));
+    const animMatch = generator === "animator" ? /^animator:(.+)$/.exec(manifest?.recipeRef ?? "") : null;
+    const isSandbox = generator === "render_sandbox" || generator === "unified_canvas";
+    const hasClosedPipeline = generator === "closed_pipeline" && edit.sources.length > 0;
+    if (!hasPlanRegen && !animMatch && !isSandbox && !hasClosedPipeline) {
+      throw new Error(
+        `This closed video (${generator ?? "external_closed"}) has no automatic regenerator; click 'Open in Editor' to materialize and edit manually.`,
+      );
+    }
+
+    let promptBlock = "";
+    let pendingCommentIds: string[] = [];
     if (at) {
       const all = await readComments(at.assetId).catch(() => []);
       const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved);
@@ -998,34 +1015,71 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
         const deltas = compileSymbolicDeltas(view, edits, comments);
         const attachments = await reviseImages(at, sortedOpen, actor).catch(() => ({ images: [], shown: [] }));
         if (deltas.length || attachments.shown.length) {
-          const promptBlock = [
+          promptBlock = [
             ...(deltas.length ? [formatSymbolicDeltasPrompt(deltas, d.symbolic?.manifestRef ?? view.symbolic?.manifestRef)] : []),
             ...(attachments.shown.length ? ["", ...attachments.shown] : []),
           ].join("\n");
           await addFeedback(edit.id, [{ at: Date.now(), from: "review", variant, text: promptBlock, by: actor }]);
         }
-        // Answer & resolve open Review comments matching normal reviseStep lifecycle
+        pendingCommentIds = sortedOpen.map((cm) => cm.id);
+        // Acknowledge WITHOUT prematurely resolving: fileInReview resolves these ONLY once v(N+1) actually lands (GAP-12).
         const replies: Reply[] = sortedOpen.map((cm) => ({
           id: cm.id,
-          reply: "Queued your symbolic timeline feedback for regeneration. In the next version.",
-          resolve: true,
+          reply: "Queued your symbolic timeline feedback for regeneration. Comments will resolve automatically once the next version lands.",
+          resolve: false,
         }));
         await answerComments(at.assetId, at.n, AUTHOR, replies);
       }
     }
-    // Preserve symbolic manifest & provenance on fallback instead of silently clobbering
-    const manifestPath = draftManifestPath(edit.id, variant);
+
+    // Archive manifest snapshot and persist pendingRevision on draft.symbolic before dispatching regeneration
     if (existsSync(manifestPath)) {
       const rev = draftRev(edit.id, variant);
       const snapshotPath = path.join(path.dirname(manifestPath), `${variant}.manifest.r${rev}.json`);
       await copyFile(manifestPath, snapshotPath).catch(() => {});
     }
+    const nextSymbolic = {
+      ...d.symbolic!,
+      ...(at && pendingCommentIds.length
+        ? {
+            pendingRevision: {
+              assetId: at.assetId,
+              fromVersion: at.n,
+              commentIds: pendingCommentIds,
+              queuedAt: Date.now(),
+            },
+          }
+        : {}),
+    };
     await markDraft(edit.id, variant, {
       ...d,
       notes: [...d.notes, `Symbolic revision queued (${d.symbolic?.manifestRef ?? `drafts/${variant}.manifest.json`})`],
-      symbolic: d.symbolic,
+      symbolic: nextSymbolic,
     });
-    if (edit.sources.length > 0) {
+
+    // 2. Dispatch to the manifest's real generator
+    if (animMatch) {
+      const { reviseAnimatorFromSymbolic } = await import("../animator");
+      await reviseAnimatorFromSymbolic(actor, animMatch[1]!, promptBlock, edit.id, variant);
+      return;
+    }
+    if (isSandbox) {
+      const { reviseSandboxFromSymbolic } = await import("./sandbox/pipeline");
+      await reviseSandboxFromSymbolic({
+        actor,
+        edit,
+        variant,
+        recipeRef: manifest?.recipeRef ?? `drafts/${variant}.recipe.json`,
+        feedback: promptBlock,
+        signal,
+      });
+      return;
+    }
+    if (hasPlanRegen) {
+      enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "plan", job.actor, true, "edit_jobs");
+      return;
+    }
+    if (hasClosedPipeline) {
       queueVersion(edit, job.actor);
     }
     return;

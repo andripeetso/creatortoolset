@@ -34,6 +34,8 @@ const ffmpegFiles = [
   "api/editor/plan-render.test.ts",
   "api/editor/plan.test.ts",
   "api/editor/preview.test.ts",
+  "api/editor/revise.symbolic.test.ts",
+  "api/editor/sandbox/sandbox.e2e.test.ts",
   "api/editor/voice-mix.test.ts",
   "api/editor/sync.test.ts",
   "api/enhance.test.ts",

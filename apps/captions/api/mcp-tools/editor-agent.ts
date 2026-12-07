@@ -1251,8 +1251,9 @@ export const editorAgentTools: ToolModule = {
           return;
         }
         const { id, clip, title } = r;
-        const srcFps = clip.source.fps || view.fps;
-        const onsetS = s.align !== "start" && typeof clip.onsetS === "number" && Number.isFinite(clip.onsetS) && clip.onsetS > 0 ? clip.onsetS : 0;
+        const clipMeta = clip as { source: { fps: number; dur: number }; onsetS?: number; activeRmsDbfs?: number; peakDbfs?: number };
+        const srcFps = clipMeta.source.fps || view.fps;
+        const onsetS = s.align !== "start" && typeof clipMeta.onsetS === "number" && Number.isFinite(clipMeta.onsetS) && clipMeta.onsetS > 0 ? clipMeta.onsetS : 0;
         const targetRec = Math.round((s.at as number) * view.fps);
         const onsetFrames = Math.round(onsetS * view.fps);
         const rec = Math.max(0, targetRec - onsetFrames);
@@ -1260,7 +1261,7 @@ export const editorAgentTools: ToolModule = {
         const trimInSrc = trimInTl > 0 ? Math.round((trimInTl * srcFps) / view.fps) : 0;
         const remRec = cutEndFrames - rec;
         const maxSrcLen = Math.floor((remRec * srcFps) / view.fps);
-        const availSrcLen = Math.max(0, clip.source.dur - trimInSrc);
+        const availSrcLen = Math.max(0, clipMeta.source.dur - trimInSrc);
         const len = Math.min(availSrcLen, maxSrcLen);
         const recLen = Math.floor((len * view.fps) / srcFps);
         if (len < 1 || recLen < 1) {
@@ -1268,8 +1269,10 @@ export const editorAgentTools: ToolModule = {
           return;
         }
         const track = pickSfxTrack(rec, recLen);
-        const baseGain = typeof s.gain === "number" ? s.gain : -12;
-        const normDb = s.raw_gain === true ? 0 : sfxNormalizationDb(clip.activeRmsDbfs, clip.peakDbfs);
+        const explicitGain = typeof s.gain === "number" && Number.isFinite(s.gain);
+        const baseGain = explicitGain ? (s.gain as number) : -12;
+        const shouldNorm = s.raw_gain !== true && (!explicitGain || s.normalize === true);
+        const normDb = shouldNorm ? sfxNormalizationDb(clipMeta.activeRmsDbfs, clipMeta.peakDbfs) : 0;
         const gain = Math.round(Math.max(-40, Math.min(6, baseGain + normDb)) * 10) / 10;
         edits.push({
           key: `${track}:new${edits.length + 1}`,

@@ -10,6 +10,7 @@
 export type ClosedGenerator =
   | "closed_pipeline"
   | "unified_canvas"
+  | "render_sandbox"
   | "animator"
   | "plan_render"
   | "external_closed";
@@ -32,6 +33,8 @@ export interface ClosedSymbol {
   startFrame: number;
   durationFrames: number;
   requiresBake?: boolean;
+  /** Edit-relative path (e.g. `layers/v1-layer-0.webm`) to a pre-baked alpha/video/audio asset produced during Pass 1. */
+  bakedAssetRef?: string;
   src?: string;
   inSec?: number;
   gainDb?: number;
@@ -76,6 +79,13 @@ export interface SymbolicDelta {
   commentId?: string;
 }
 
+export interface SymbolicPendingRevision {
+  assetId: string;
+  fromVersion: number;
+  commentIds: string[];
+  queuedAt: number;
+}
+
 export interface SymbolicMeta {
   generator: ClosedGenerator;
   materialized: boolean;
@@ -83,6 +93,8 @@ export interface SymbolicMeta {
   editId?: string;
   variant?: string;
   materializing?: boolean;
+  /** Open Review comments waiting to be resolved ONLY once the regenerated version lands in Review (GAP-12). */
+  pendingRevision?: SymbolicPendingRevision;
 }
 
 /** True only when symbolic metadata is present and has not yet been materialized (missing metadata reads as legacy materialized). */
