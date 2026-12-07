@@ -472,6 +472,8 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         // recording's files one after another instead. '3': it also serves ctlocal://media/ (an edit's originals from
         // the granted folders, MediaFiles.swift). src/lib/local-files.ts
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macLocalFiles = '3';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // on-demand local caching of Review videos into the account's .reviews/ cache (ReviewCache.swift): src/lib/local-files.ts
+        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macReviewCache = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // the Media Library's thumbs and sprites from this Mac's cache (ThumbCache.swift, ctlocal://thumb/): src/lib/local-thumbs.ts.
         // '2': Review's thumbs too
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macLocalThumbs = '2';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -613,6 +615,44 @@ extension AppWebView {
                 }
             } else {
                 resolve(cached)
+            }
+            return
+        }
+        if let ask = body["reviewCache"] as? [String: Any], let target = ask["target"] as? String {
+            guard let origin = ThumbCache.origin(page) else {
+                return replyHandler(ReviewCache.Status.error("invalid origin").dictionary(), nil)
+            }
+            if origin.host == "127.0.0.1" || origin.host == "localhost" {
+                return replyHandler(["state": "local_server"], nil)
+            }
+            if DownloadLocation.chosen() != nil && DownloadLocation.path() == nil {
+                return replyHandler(ReviewCache.Status.diskAway.dictionary(), nil)
+            }
+            let expectedBytes = (ask["bytes"] as? NSNumber)?.int64Value ?? 0
+            let checkOnly = ask["checkOnly"] as? Bool == true
+            let store = configuration.websiteDataStore.httpCookieStore
+            Task { @MainActor in
+                let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
+                let jar = cookies(for: origin, in: all)
+                var folderPath = ProxyCache.allowed(page: page)
+                if folderPath == nil {
+                    folderPath = await ProxyCache.allowed(page: page) { Site(base: origin, cookies: jar) }
+                }
+                guard let folderPath else {
+                    return replyHandler(ReviewCache.Status.error("signed out").dictionary(), nil)
+                }
+                let accountFolder = URL(fileURLWithPath: folderPath, isDirectory: true)
+                DispatchQueue.global(qos: .utility).async {
+                    let status = ReviewCache.shared.ensure(
+                        accountFolder: accountFolder,
+                        origin: origin,
+                        target: target,
+                        expectedBytes: expectedBytes,
+                        cookies: jar,
+                        checkOnly: checkOnly
+                    )
+                    DispatchQueue.main.async { replyHandler(status.dictionary(), nil) }
+                }
             }
             return
         }

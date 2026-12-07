@@ -581,7 +581,7 @@ export const editorAgentTools: ToolModule = {
                 script: {
                   type: "string",
                   description:
-                    "Optional plain JS defining kitFrame(t, card) (offline sandbox; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start), audio?:{rms,bass,beats,fps} (0..1 per-frame audio envelope)}; for overlay mode #stage starts transparent. Never test, preview, or render card scripts locally with Bash, Node, Python, a local browser, or video encoders — pass them to card_make and inspect with editor_look after rendering.",
+                    "Optional plain JS defining kitFrame(t, card) (offline sandbox; paints synchronously into #stage <div> — create <canvas>/SVG inside #stage, compute all motion from t, no timers/CSS animations/network). Every card MUST paint visible pixels across its timeline (a solid-black or empty transparent card is rejected with 'drew nothing'). card has {id, text, line, mode, note, seconds, width, height, fps, words:[{w,at,end}] (seconds from card start), audio?:{rms,bass,beats,fps} (0..1 per-frame audio envelope)}; for overlay mode #stage starts transparent. Never test, preview, or render card scripts locally with Bash, Node, Python, a local browser, or video encoders — pass them to card_make and inspect with editor_look after rendering.",
                 },
               },
               required: ["from", "to"],
@@ -636,7 +636,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_render",
       description:
-        "Render a version's staged changes (from editor_patch, card_make, sfx_add, or editor_restore called with render=false) in one pass and file it in Review.",
+        "Render a version's staged changes (from editor_patch, card_make, sfx_add, or editor_restore called with render=false) in one pass and file it in Review. All-black renders are rejected before Review — ensure audio-only timelines have visuals (cards, generated visuals, or footage) covering the cut, and verify rendered frames with editor_look before calling it done.",
       inputSchema: { type: "object", properties: { edit, version }, required: ["edit"] },
     },
     {

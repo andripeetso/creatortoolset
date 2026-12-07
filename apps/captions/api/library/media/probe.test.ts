@@ -56,6 +56,32 @@ describe("checkRender", () => {
     writeFileSync(junk, "not a video");
     expect(await checkRender(junk, { duration: 1, sound: false })).toEqual({ ok: false, why: "File could not be read" });
   });
+
+  it("rejects a 100% solid-black video when rejectBlack is enabled, while passing videos that only dip to black in the middle", async () => {
+    const black = path.join(dir, "solid-black.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=black:s=64x64:r=10:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", black,
+    ]);
+    expect(await checkRender(black, { duration: 1, sound: true, rejectBlack: true })).toEqual({
+      ok: false,
+      why: "Video picture is completely black — add footage or animation cards before rendering",
+    });
+    // A normal video passes rejectBlack on the first sampled frame
+    expect(await checkRender(clip("good-visible.mp4", 1, true), { duration: 1, sound: true, rejectBlack: true })).toEqual({ ok: true });
+    // A video with a black dip in the middle (0.4..0.6 s) but bright picture before/after still passes
+    const dip = path.join(dir, "dip-black.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=white:s=64x64:r=10:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-vf", "drawbox=x=0:y=0:w=64:h=64:color=black@1:t=fill:enable='between(t,0.4,0.6)'",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", dip,
+    ]);
+    expect(await checkRender(dip, { duration: 1, sound: true, rejectBlack: true })).toEqual({ ok: true });
+  });
 });
 
 describe("Mac placeholder probes", () => {

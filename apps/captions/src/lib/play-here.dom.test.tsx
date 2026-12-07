@@ -65,3 +65,64 @@ describe("a player's src", () => {
     expect(now.src).toBe("ctlocal://media/two");
   });
 });
+
+describe("useReviewPlay on-demand Mac caching", () => {
+  afterEach(() => {
+    delete document.documentElement.dataset.macLocalFiles;
+    delete document.documentElement.dataset.macReviewCache;
+    delete (window as unknown as { webkit?: unknown }).webkit;
+  });
+
+  it("streams while downloading, invokes onBeforeUpgrade before switching to ctlocal://, and falls back on local error", async () => {
+    const { useReviewPlay } = await import("./play-here");
+    const { localMediaUrl } = await import("./local-files");
+    document.documentElement.dataset.macLocalFiles = "3";
+    document.documentElement.dataset.macReviewCache = "1";
+    const replies = [
+      { state: "downloading", received: 50, total: 100 },
+      { state: "ready", path: "/Users/test/proxies/admin/.reviews/dl-abc.mp4" },
+    ];
+    let calls = 0;
+    (window as unknown as { webkit?: unknown }).webkit = {
+      messageHandlers: {
+        mediaAccess: {
+          postMessage: async () => replies[Math.min(calls++, replies.length - 1)],
+        },
+      },
+    };
+    let state!: ReturnType<typeof useReviewPlay>;
+    let upgraded = 0;
+    function ReviewPlayer({ server, allowed = true }: { server: string; allowed?: boolean }) {
+      state = useReviewPlay(server, undefined, {
+        bytes: 100,
+        onBeforeUpgrade: () => upgraded++,
+        serves: async () => allowed,
+      });
+      return null;
+    }
+    const serverUrl = "/api/review/assets/a1/v/1/play?c=1";
+    await act(async () => root.render(<ReviewPlayer server={serverUrl} />));
+    await flush();
+    expect(state.src).toBe(serverUrl);
+    expect(state.cacheStatus).toEqual({ state: "caching", pct: 50 });
+    expect(upgraded).toBe(0);
+
+    // Wait for the 1s poll to observe "ready"
+    await act(async () => new Promise<void>((r) => setTimeout(r, 1100)));
+    expect(upgraded).toBe(1);
+    expect(state.src).toBe(localMediaUrl("/Users/test/proxies/admin/.reviews/dl-abc.mp4"));
+    expect(state.cacheStatus).toEqual({ state: "local" });
+
+    // Local playback error falls back to server URL without looping back
+    act(() => void state.onError());
+    expect(state.src).toBe(serverUrl);
+    expect(state.cacheStatus).toBeNull();
+
+    // Cached file whose server access was revoked never plays locally
+    const revokedUrl = "/api/review/assets/a1/v/2/play?c=2";
+    await act(async () => root.render(<ReviewPlayer server={revokedUrl} allowed={false} />));
+    await flush();
+    expect(state.src).toBe(revokedUrl);
+    expect(state.cacheStatus).toBeNull();
+  });
+});

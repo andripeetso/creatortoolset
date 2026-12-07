@@ -3,7 +3,7 @@ import { Pause, Play, SkipBack, SkipForward, Volume2, X } from "lucide-react";
 import { HomeLink } from "@/components/HomeLink";
 import { frameAt, frameTime, timecode, versionLabel, type ReviewVersion } from "@/lib/review";
 import { cn } from "@/lib/utils";
-import { usePlayFrom } from "@/lib/play-here";
+import { useReviewPlay } from "@/lib/play-here";
 import { isLocalOnThisMac } from "@/lib/providers";
 
 type Mode = "side" | "wipe" | "diff";
@@ -51,8 +51,9 @@ export function ReviewCompare({
     const v = versions.find((x) => x.n === n) as (ReviewVersion & { localDeviceId?: string }) | undefined;
     return isLocalOnThisMac(v) && v?.local ? { path: v.local, bytes: v.bytes } : undefined;
   };
-  const playA = usePlayFrom(media(left), fileOf(left));
-  const playB = usePlayFrom(media(right), fileOf(right));
+  const bytesOf = (n: number) => versions.find((x) => x.n === n)?.bytes ?? 0;
+  const playA = useReviewPlay(media(left), fileOf(left), { bytes: bytesOf(left), checkOnly: true });
+  const playB = useReviewPlay(media(right), fileOf(right), { bytes: bytesOf(right), checkOnly: true });
 
   // the right player follows the left one's clock; run rAF only while playing so paused compare sits idle
   useEffect(() => {

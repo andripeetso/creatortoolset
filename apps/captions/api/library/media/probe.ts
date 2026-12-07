@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { promisify } from "node:util";
 import { ffprobeCommand } from "../../ffmpeg-runtime";
 import { blobs, libraryDb } from "../db";
-import { ffmpeg, spawnKillable } from "./run";
+import { ffmpeg, runMediaBuffer, spawnKillable } from "./run";
 
 const execFileAsync = promisify(execFile);
 
@@ -529,9 +529,14 @@ export interface RenderWant {
   fps?: number;
   width?: number;
   height?: number;
+  /** fail the render when every sampled frame across the video is solid black */
+  rejectBlack?: boolean;
 }
 
 export type RenderCheck = { ok: true } | { ok: false; why: string };
+
+/** Limited-range video black is Y=16, full-range is Y=0; solid-black H.264 stays <= 20. */
+const BLACK_LUMA_MAX = 20;
 
 const num = (x: unknown) => (x === undefined || x === null || x === "" || Number.isNaN(Number(x)) ? undefined : Number(x));
 /** A stream's seconds; a WebM's streams carry none, so the container's. */
@@ -542,6 +547,27 @@ const secs = (x: number) => `${Math.abs(x).toFixed(1)} s`;
 /** Seconds of `file`'s picture; Infinity when it can't be read, so a caller's own length stands. */
 export const pictureSeconds = (file: string): Promise<number> =>
   ffprobe(file, ["-show_format", "-show_streams", "-select_streams", "v:0"]).then((j) => secondsOf(j.streams?.[0], j) || Infinity, () => Infinity);
+
+/**
+ * Decodes one frame at `at` seconds with `-xerror` and returns its peak grayscale luma (0..255), or null on decode
+ * failure. Exits on the first pixel brighter than `BLACK_LUMA_MAX` so normal videos take microseconds.
+ */
+async function probeFrameMaxLuma(file: string, at: number): Promise<number | null> {
+  const buf = await runMediaBuffer(
+    ["-xerror", "-ss", Math.max(0, at).toFixed(3), "-i", file, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale='min(320,iw)':-2", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
+    { soon: true },
+  ).catch(() => null);
+  if (!buf || buf.length === 0) return null;
+  let max = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const v = buf[i]!;
+    if (v > max) {
+      max = v;
+      if (max > BLACK_LUMA_MAX) return max;
+    }
+  }
+  return max;
+}
 
 /**
  * A finished file checked the way a viewer gets it: a picture as long as asked, a sound track where wanted, the frame
@@ -566,6 +592,27 @@ export async function checkRender(file: string, want: RenderWant): Promise<Rende
   }
   if (want.sound && !j.streams?.some((x) => x.codec_type === "audio")) return { ok: false, why: "No sound" };
   const mid = vDur / 2;
+  if (want.rejectBlack) {
+    const midLuma = await probeFrameMaxLuma(file, mid);
+    if (midLuma === null) return { ok: false, why: `Frame at ${clock(mid)} could not be read` };
+    if (midLuma <= BLACK_LUMA_MAX) {
+      // Middle frame is black: check 4 more points across the video so fades/dips to black never false-positive.
+      const points = vDur >= 0.5 ? [0.1, 0.25, 0.75, 0.9].map((p) => vDur * p) : [0, Math.max(0, vDur - 1 / fps)];
+      let allBlack = true;
+      for (const at of points) {
+        const luma = await probeFrameMaxLuma(file, at);
+        if (luma === null) return { ok: false, why: `Frame at ${clock(at)} could not be read` };
+        if (luma > BLACK_LUMA_MAX) {
+          allBlack = false;
+          break;
+        }
+      }
+      if (allBlack) {
+        return { ok: false, why: "Video picture is completely black — add footage or animation cards before rendering" };
+      }
+    }
+    return { ok: true };
+  }
   // -xerror: a frame that does not decode ends ffmpeg with an error instead of a warning
   const read = await ffmpeg(["-xerror", "-ss", mid.toFixed(3), "-i", file, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"], true).then(
     () => true,

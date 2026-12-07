@@ -251,4 +251,27 @@ describe("the worker and its cache", () => {
     expect(existsSync(kept2!)).toBe(false);
     expect(cacheReport()?.bytes).toBe(0);
   });
+
+  it("caches Review previews even when free space is below CT_PROXY_FLOOR, while respecting CT_REVIEW_FLOOR", async () => {
+    const src = path.join(dir, "rendered-floor.mp4");
+    writeFileSync(src, Buffer.alloc(16, 3));
+    const prevProxyFloor = process.env.CT_PROXY_FLOOR;
+    const prevReviewFloor = process.env.CT_REVIEW_FLOOR;
+    try {
+      // Simulate internal Mac disk below the 30 GB bulk-proxy floor (e.g. 15 GB free)
+      process.env.CT_PROXY_FLOOR = String(9e15);
+      delete process.env.CT_REVIEW_FLOOR;
+      const kept = await keepReviewPreview(EDIT, "v1", src);
+      expect(kept).toBeDefined();
+      expect(existsSync(kept!)).toBe(true);
+      // Still refuses when free space would drop below the Review floor
+      process.env.CT_REVIEW_FLOOR = String(9e15);
+      expect(await keepReviewPreview(EDIT, "v2", src)).toBeUndefined();
+    } finally {
+      if (prevProxyFloor === undefined) delete process.env.CT_PROXY_FLOOR;
+      else process.env.CT_PROXY_FLOOR = prevProxyFloor;
+      if (prevReviewFloor === undefined) delete process.env.CT_REVIEW_FLOOR;
+      else process.env.CT_REVIEW_FLOOR = prevReviewFloor;
+    }
+  });
 });

@@ -99,7 +99,7 @@ export async function keepReviewPreview(editId: string, variant: string, file: s
   const bytes = sizeOf(file);
   if (bytes == null) return undefined;
   try {
-    if (!roomFor(bytes)) return undefined;
+    if (!roomForReview(bytes)) return undefined;
     const dir = reviewsDir();
     await mkdir(dir, { recursive: true });
     const dest = path.join(dir, `${editId}-${variant}-${Date.now().toString(36)}.mp4`);
@@ -113,19 +113,16 @@ export async function keepReviewPreview(editId: string, variant: string, file: s
   }
 }
 
-/** Evicts oldest cached Review previews (never `keep`) while total cache bytes exceed `limit`. */
-function trimReviews(limit: number, keep?: string): void {
-  if (!limit || !account || cacheAway()) return;
-  let total = entries().reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir());
-  if (total <= limit) return;
+/** Cached Review preview files in .reviews/, oldest first. */
+function reviewEntries(keep?: string): { file: string; size: number; used: number }[] {
   const dir = reviewsDir();
   let names: string[] = [];
   try {
     names = readdirSync(dir);
   } catch {
-    return;
+    return [];
   }
-  const files = names
+  return names
     .filter((n) => n.endsWith(".mp4"))
     .flatMap((n) => {
       const f = path.join(dir, n);
@@ -138,7 +135,14 @@ function trimReviews(limit: number, keep?: string): void {
       }
     })
     .sort((a, b) => a.used - b.used);
-  for (const f of files) {
+}
+
+/** Evicts oldest cached Review previews (never `keep`) while total cache bytes exceed `limit`. */
+function trimReviews(limit: number, keep?: string): void {
+  if (!limit || !account || cacheAway()) return;
+  let total = entries().reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir());
+  if (total <= limit) return;
+  for (const f of reviewEntries(keep)) {
     if (total <= limit) break;
     rmSync(f.file, { force: true });
     total -= f.size;
@@ -190,6 +194,19 @@ const floor = (): number => {
   const n = Number(process.env.CT_PROXY_FLOOR);
   return process.env.CT_PROXY_FLOOR && Number.isFinite(n) && n >= 0 ? n : FLOOR_DEFAULT;
 };
+/**
+ * The free space a cached Review preview must leave on its disk: 5 GB (or CT_REVIEW_FLOOR when set, or CT_PROXY_FLOOR
+ * if set lower). Lower than the 30 GB bulk-proxy floor so Review playback still caches locally on internal Mac SSDs
+ * with 10–25 GB free while leaving safe OS headroom.
+ */
+export const REVIEW_FLOOR_DEFAULT = 5e9;
+const reviewFloor = (): number => {
+  if (process.env.CT_REVIEW_FLOOR) {
+    const n = Number(process.env.CT_REVIEW_FLOOR);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return Math.min(floor(), REVIEW_FLOOR_DEFAULT);
+};
 const freeOn = (dir: string): number => {
   try {
     const s = statfsSync(dir);
@@ -205,25 +222,42 @@ export const proxyBytes = (fileBytes: number, seconds: number, quality: ProxyQua
   return seconds > 0 ? Math.min(fileBytes || Number.POSITIVE_INFINITY, seconds * (q.maxKbps + 128) * 125) : fileBytes;
 };
 
+function ensureSpace(bytes: number, minFree: number, candidates: () => { file: string; size: number }[]): boolean {
+  const dir = proxiesDir();
+  mkdirSync(dir, { recursive: true });
+  const short = () => minFree + bytes - freeOn(dir);
+  if (short() <= 0) return true;
+  const old = candidates();
+  // nothing is trimmed for a file that wouldn't fit even with all candidates gone
+  if (old.reduce((n, e) => n + e.size, 0) < short()) return false;
+  for (const e of old) {
+    rmSync(e.file, { force: true });
+    if (short() <= 0) return true;
+  }
+  return short() <= 0;
+}
+
 /**
  * Room for a proxy of about `bytes` in the cache, keeping the floor free on its disk: the least recently used proxies go
  * first, never one kept offline or kept here (those still count, as space taken). False when even that is not enough:
  * then no proxy is written and the original plays.
  */
 export function roomFor(bytes: number): boolean {
-  const dir = proxiesDir();
-  mkdirSync(dir, { recursive: true });
-  const short = () => floor() + bytes - freeOn(dir);
-  if (short() <= 0) return true;
-  const keep = protectedIds();
-  const old = entries().filter((x) => !x.part && !keep.has(x.id)).sort((a, b) => a.used - b.used);
-  // nothing is trimmed for a proxy that wouldn't fit even with all of them gone
-  if (old.reduce((n, e) => n + e.size, 0) < short()) return false;
-  for (const e of old) {
-    rmSync(path.join(dir, e.file), { force: true });
-    if (short() <= 0) return true;
-  }
-  return short() <= 0;
+  return ensureSpace(bytes, floor(), () => {
+    const keep = protectedIds();
+    return entries().filter((x) => !x.part && !keep.has(x.id)).sort((a, b) => a.used - b.used);
+  });
+}
+
+/**
+ * Room for a cached Review preview of `bytes`, keeping `reviewFloor()` free on disk. Evicts oldest `.reviews/` files
+ * first, then oldest unprotected proxies; returns false without evicting anything if it still wouldn't fit.
+ */
+export function roomForReview(bytes: number): boolean {
+  return ensureSpace(bytes, reviewFloor(), () => {
+    const keep = protectedIds();
+    return [...reviewEntries(), ...entries().filter((x) => !x.part && !keep.has(x.id)).sort((a, b) => a.used - b.used)];
+  });
 }
 
 /** What became of each proxy a plug-in asked for (contracts/work.ts MadeProxy), kept beside the cache: its size, or skipped. */

@@ -119,7 +119,7 @@ import { keyAction } from "@/lib/nle/keys";
 import { isPhoneHub } from "@/lib/mobile";
 import { webPlugins } from "@/plugins.gen";
 import { canReveal, revealReviewFile } from "./library/clip";
-import { usePlayFrom } from "@/lib/play-here";
+import { useReviewPlay } from "@/lib/play-here";
 import { isLocalOnThisMac } from "@/lib/providers";
 export { isLocalOnThisMac };
 
@@ -241,13 +241,29 @@ function Review({
   const version = asset.versions.find((v) => v.n === n)!;
   const fps = version.fps;
   const video = useRef<HTMLVideoElement>(null);
-  // in the Mac app on the computer that rendered it, the version plays from that file (lib/play-here.ts)
+  const versionKey = `${asset.id}:${n}`;
+  const upgradeResume = useRef<{ forKey: string; time: number; playing: boolean; rate: number } | null>(null);
+  const [buffering, setBuffering] = useState(false);
+  useEffect(() => {
+    upgradeResume.current = null;
+    setBuffering(false);
+  }, [versionKey]);
+  // in the Mac app, play from local render if present on this Mac, or cache on demand into .reviews/ for instant scrubbing
   const localVersion = version as typeof version & { localDeviceId?: string };
-  const play = usePlayFrom(
+  const play = useReviewPlay(
     api.media(version, "play"),
     version.status === "ready" && localVersion.local && isLocalOnThisMac(localVersion)
       ? { path: localVersion.local, bytes: version.bytes }
       : undefined,
+    {
+      bytes: version.bytes,
+      enabled: version.status === "ready" && !version.removed,
+      onBeforeUpgrade: () => {
+        const el = video.current;
+        if (!el || el.readyState < 1) return;
+        upgradeResume.current = { forKey: versionKey, time: el.currentTime, playing: !el.paused, rate: el.playbackRate };
+      },
+    },
   );
   const player = useRef<HTMLDivElement>(null);
   const composerBox = useRef<HTMLTextAreaElement>(null);
@@ -986,7 +1002,7 @@ function Review({
                 {versionLabel(version)}'s video was deleted to save space.
               </div>
             ) : version.status === "ready" ? (
-              <div ref={wrap} data-media-group className={cn("relative", "overflow-hidden", pic.z > 1 && !drawMode && "cursor-grab active:cursor-grabbing")}
+              <div ref={wrap} data-media-group className={cn("relative bg-black", "overflow-hidden", pic.z > 1 && !drawMode && "cursor-grab active:cursor-grabbing")}
                 style={{ width: fit.w, height: fit.h, ...(pic.z > 1 ? { transform: `translate(${pic.x}px, ${pic.y}px) scale(${pic.z})`, transformOrigin: "0 0" } : {}) }}
                 onPointerDown={(e) => {
                   panned.current = false;
@@ -1010,7 +1026,10 @@ function Review({
                 <video
                   ref={video}
                   src={play.src}
-                  onError={play.onError}
+                  onError={() => {
+                    setBuffering(false);
+                    play.onError();
+                  }}
                   // the Mac app's files are another origin: the colour panel reads this player's frames (its scheme allows it)
                   crossOrigin={play.src?.startsWith("ctlocal:") ? "anonymous" : undefined}
                   className="h-full w-full"
@@ -1025,11 +1044,27 @@ function Review({
                     ...(lookNow && { filter: lookNow.filter }),
                   } : undefined}
                   onClick={() => (panned.current ? (panned.current = false) : toggle())}
+                  onLoadStart={() => setBuffering(true)}
+                  onWaiting={() => setBuffering(true)}
+                  onLoadedData={() => setBuffering(false)}
+                  onCanPlay={() => setBuffering(false)}
+                  onPlaying={() => setBuffering(false)}
                   onLoadedMetadata={(e) => {
                     const el = e.currentTarget;
                     if (el.videoWidth && el.videoHeight) setNatural(el.videoWidth / el.videoHeight);
                     if (Number.isFinite(el.duration)) setDuration(el.duration);
                     el.playbackRate = speed;
+                    const saved = upgradeResume.current;
+                    if (saved) {
+                      upgradeResume.current = null;
+                      if (saved.forKey === versionKey) {
+                        if (saved.time > 0 && (!Number.isFinite(el.duration) || saved.time < el.duration)) {
+                          el.currentTime = saved.time;
+                        }
+                        el.playbackRate = saved.rate;
+                        if (saved.playing) void el.play().catch(() => {});
+                      }
+                    }
                   }}
                   onTimeUpdate={(e) => {
                     if (playing || pendingSeek.current !== null) return;
@@ -1065,6 +1100,11 @@ function Review({
                     setTime(t);
                   }}
                 />
+                {buffering && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
+                    <Loader2 className="h-6 w-6 animate-spin text-zinc-200/80" />
+                  </div>
+                )}
                 {/* an edit's talent shots from their camera originals, when it plays from them */}
                 <OriginalsPicture video={video} plan={plan} holding={holding} filter={lookNow?.filter} />
                 {plan && <PlanOverlay cards={plan.cards} fps={fps} time={time} holding={holding} playing={playing} rate={speed} />}
@@ -1149,6 +1189,18 @@ function Review({
               <span className="hidden text-zinc-600 sm:inline"> / {timecode(duration, fps)}</span>
             </span>
             {fps > 0 && <span className="ml-2 hidden text-xs text-zinc-600 sm:inline">{fps} fps</span>}
+            {play.cacheStatus?.state === "local" && (
+              <span className="ml-2 hidden items-center gap-1 text-xs text-emerald-500/90 sm:inline-flex" title="Playing from local cache on this Mac">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                Local
+              </span>
+            )}
+            {play.cacheStatus?.state === "caching" && (
+              <span className="ml-2 hidden items-center gap-1 text-xs tabular-nums text-zinc-400 sm:inline-flex" title="Downloading to local cache for smooth playback">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                Caching{play.cacheStatus.pct != null ? ` ${play.cacheStatus.pct}%` : "…"}
+              </span>
+            )}
             {shuttle !== 0 && (
               <span className="ml-2 rounded bg-violet-600/30 px-1.5 text-xs tabular-nums text-violet-200">
                 {shuttle < 0 ? "◀◀" : "▶▶"} {Math.abs(shuttle)}×

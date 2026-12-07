@@ -4,8 +4,8 @@
 // (a library version's places answer, lib/here.ts). A path plays here only when the server would serve this person the
 // same file (one byte is asked for), so nothing plays locally that the server keeps from them (Blur faces, say).
 
-import { useEffect, useState } from "react";
-import { localMediaFiles, localMediaUrl, placesState } from "@/lib/local-files";
+import { useEffect, useRef, useState } from "react";
+import { localMediaFiles, localMediaUrl, macReviewCache, placesState, requestReviewCache } from "@/lib/local-files";
 import { onDisk, type Exists } from "@/lib/relink";
 import { macPlaces } from "@/lib/thisMac";
 
@@ -154,4 +154,86 @@ export function usePlayFrom(server: string, local: Local | undefined | (() => Pr
   }, [key]);
   const src = !ask ? server : got?.key === key ? got.src : undefined;
   return { src, onError: () => src && src !== server && setGot({ key, src: server }) };
+}
+
+export type ReviewCacheStatus = { state: "local" } | { state: "caching"; pct: number | null } | null;
+
+/**
+ * Review playback on Mac: uses `usePlayFrom` for a version rendered on this Mac, and otherwise asks the Mac app's
+ * on-demand ReviewCache (`ReviewCache.swift`) to cache the video under the account's `.reviews/` folder. Plays
+ * immediately off disk (`ctlocal://media/...`) when cached, or streams from `server` while caching in the background
+ * and calls `onBeforeUpgrade` right before swapping to `ctlocal://` so the player preserves position and play state.
+ */
+export function useReviewPlay(
+  server: string,
+  local: Local | undefined,
+  opts: { bytes: number; enabled?: boolean; checkOnly?: boolean; onBeforeUpgrade?: () => void; serves?: typeof servedTo },
+): { src: string | undefined; onError: () => void; cacheStatus: ReviewCacheStatus } {
+  const base = usePlayFrom(server, local);
+  const canCache = (opts.enabled ?? true) && macReviewCache() && localMediaFiles() && server.startsWith("/api/review/assets/");
+  const needCache = canCache && base.src === server;
+  const cacheKey = `${server}\n${opts.bytes}\n${opts.checkOnly ? "1" : "0"}`;
+  const [cached, setCached] = useState<{ key: string; src: string; status: ReviewCacheStatus; failed?: boolean }>();
+  const upgradeRef = useRef(opts.onBeforeUpgrade);
+  upgradeRef.current = opts.onBeforeUpgrade;
+  const servesRef = useRef(opts.serves ?? servedTo);
+  servesRef.current = opts.serves ?? servedTo;
+
+  useEffect(() => {
+    if (!needCache) return;
+    let live = true;
+    let timer = 0;
+    let wasStreaming = false;
+    const ctl = new AbortController();
+    const poll = async () => {
+      const ans = await requestReviewCache(server, opts.bytes, opts.checkOnly === true);
+      if (!live) return;
+      if (ans?.state === "ready") {
+        // Confirm the server still serves this version to this account before playing the local copy (same rule as playFrom).
+        const allowed = await Promise.resolve(servesRef.current(server, ctl.signal)).catch(() => false);
+        if (!live) return;
+        if (!allowed) {
+          setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: server, status: null }));
+          return;
+        }
+        if (wasStreaming) upgradeRef.current?.();
+        setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: localMediaUrl(ans.path), status: { state: "local" } }));
+        return;
+      }
+      if (ans?.state === "downloading") {
+        wasStreaming = true;
+        const pct = ans.total > 0 ? Math.min(99, Math.round((ans.received / ans.total) * 100)) : null;
+        setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: server, status: { state: "caching", pct } }));
+        timer = window.setTimeout(() => void poll(), 1000);
+        return;
+      }
+      const status: ReviewCacheStatus = ans?.state === "local_server" ? { state: "local" } : null;
+      setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: server, status }));
+    };
+    void poll();
+    return () => {
+      live = false;
+      ctl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [needCache, cacheKey, server, opts.bytes, opts.checkOnly]);
+
+  if (base.src?.startsWith("ctlocal:")) {
+    return { src: base.src, onError: base.onError, cacheStatus: { state: "local" } };
+  }
+  if (!needCache) {
+    return { src: base.src, onError: base.onError, cacheStatus: null };
+  }
+  const active = cached?.key === cacheKey ? cached : undefined;
+  return {
+    src: active?.src,
+    onError: () => {
+      if (active && active.src !== server) {
+        setCached({ key: cacheKey, src: server, status: null, failed: true });
+      } else {
+        base.onError();
+      }
+    },
+    cacheStatus: active?.status ?? null,
+  };
 }

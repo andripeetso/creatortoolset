@@ -1512,6 +1512,20 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     await clearCritiqueOnly(r.e.id, name);
     const kind = renderKind(r.e.id, name);
+    if (kind === "cards") {
+      const st = readCards(r.e.id, name);
+      if (st?.done) {
+        await saveCards(r.e.id, name, {
+          ...st,
+          done: false,
+          note: undefined,
+          askedAt: undefined,
+          threw: undefined,
+          calls: 0,
+          draws: 0,
+        });
+      }
+    }
     enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, kind, r.user, true, "edit_jobs");
     return c.json({ ...viewFor(r), step: kind });
   });

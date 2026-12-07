@@ -9,7 +9,7 @@ const TOOL_STAGING_GUIDANCE =
   "The user's brief and notes always override defaults and never get blocked by them. When combining several timeline tools in one pass (editor_patch, sfx_add, card_make), pass render: false on the earlier calls to stage the edits, then finish with editor_render once. Use editor_history and editor_restore to inspect or roll back to an earlier saved revision or Review version.";
 
 const TECHNICAL_CLEANLINESS =
-  "Always verify what the user actually asked for first, plus technical cleanliness: consistent canvas aspect ratio and framing (no unintended cropping or black bars), no flash frames, clean audible mix, and cuts landing cleanly on natural boundaries.";
+  "Always verify what the user actually asked for first, plus technical cleanliness: full visual coverage with zero unintended black gaps or blank frames (audio-only/graphic timelines MUST cover the whole duration with card_make, visual_generate, or footage — an all-black render is rejected before Review), consistent canvas aspect ratio and framing (no unintended cropping or black bars), no flash frames, clean audible mix, cuts landing cleanly on natural boundaries, and visual verification with editor_look after rendering before calling a draft done.";
 
 /**
  * Format-neutral, brief-first baseline used when no explicit EditPolicy is attached.

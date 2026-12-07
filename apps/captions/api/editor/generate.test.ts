@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { GenSpec } from "../../contracts/edit-plan";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { extractAudioEnvelope, generateClip, renderCardsOnServer, styleFor, styles } from "./generate";
+import { extractAudioEnvelope, generateClip, isPngBlank, renderCardsOnServer, styleFor, styles } from "./generate";
 
 const W = 90;
 const H = 160;
@@ -277,5 +277,54 @@ describe("generated clips", () => {
     }
     expect(transparent).toBeGreaterThan(90 * 160 * 0.2);
     expect(opaque).toBeGreaterThan(50);
+  }, 60_000);
+
+  it("isPngBlank detects solid-black opaque PNGs and empty transparent PNGs while passing visible frames", async () => {
+    const { createCanvas } = await import("@napi-rs/canvas");
+    const c = createCanvas(32, 32);
+    const ctx = c.getContext("2d");
+
+    // Empty transparent canvas
+    const emptyPng = c.toBuffer("image/png");
+    expect(await isPngBlank(emptyPng, true)).toBe(true);
+
+    // Solid black opaque canvas
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, 32, 32);
+    const blackPng = c.toBuffer("image/png");
+    expect(await isPngBlank(blackPng, false)).toBe(true);
+
+    // Painted visible rectangle
+    ctx.fillStyle = "#ff4466";
+    ctx.fillRect(10, 10, 12, 12);
+    const litPng = c.toBuffer("image/png");
+    expect(await isPngBlank(litPng, false)).toBe(false);
+    expect(await isPngBlank(litPng, true)).toBe(false);
+  });
+
+  it("renderCardsOnServer rejects a Playwright card script that paints nothing", async () => {
+    const out = mkdtempSync(path.join(dir, "srv-blank-"));
+    const res = await renderCardsOnServer(
+      {
+        width: 90,
+        height: 160,
+        fps: 10,
+        script: "function kitFrame() {}",
+        cards: [
+          {
+            id: "c1",
+            seconds: 0.2,
+            transparent: false,
+            content: { id: "c1", text: "", line: "", mode: "cutaway", seconds: 0.2, width: 90, height: 160, fps: 10, words: [] },
+          },
+        ],
+      },
+      out,
+    );
+    if (res.engine === "playwright") {
+      expect(res.arrived).toEqual([]);
+      expect(res.error).toBe("Card 1 of 1 drew nothing.");
+      expect(existsSync(path.join(out, "c1.mp4"))).toBe(false);
+    }
   }, 60_000);
 });

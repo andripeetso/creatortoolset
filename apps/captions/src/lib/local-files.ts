@@ -18,6 +18,10 @@ export const localFilesOverlap = () => localFilesMark() >= 2;
 /** This app serves original media files from granted folders (localMediaUrl). */
 export const localMediaFiles = () => localFilesMark() >= 3;
 
+/** This app caches Review videos on demand into the account's local .reviews/ folder (ReviewCache.swift). */
+export const macReviewCache = () =>
+  typeof document !== "undefined" && document.documentElement.dataset.macReviewCache === "1";
+
 /** The ctlocal:// URL of an original media file at an absolute path on this Mac. */
 export function localMediaUrl(path: string): string {
   let binary = "";
@@ -111,6 +115,38 @@ export async function placesState(paths: string[]): Promise<PathStates | null> {
   };
   const said = await ask();
   return said && Object.values(said.states).includes("needs_ok") && (await allowOwnFolders()) ? ask() : said;
+}
+
+export type ReviewCacheAnswer =
+  | { state: "ready"; path: string }
+  | { state: "downloading"; received: number; total: number }
+  | { state: "idle" | "no_space" | "disk_away" | "local_server" }
+  | { state: "error"; error?: string };
+
+/**
+ * Asks the Mac app to cache a Review video locally into the account's .reviews/ folder (ReviewCache.swift).
+ * Returns null outside the Mac app or on older Mac versions.
+ */
+export async function requestReviewCache(
+  target: string,
+  bytes: number,
+  checkOnly = false,
+): Promise<ReviewCacheAnswer | null> {
+  const a = await askMac({ reviewCache: { target, bytes, ...(checkOnly ? { checkOnly: true } : {}) } });
+  const state = typeof a?.state === "string" ? a.state : null;
+  if (state === "ready" && typeof a?.path === "string" && a.path) return { state: "ready", path: a.path };
+  if (state === "downloading") {
+    return {
+      state: "downloading",
+      received: typeof a?.received === "number" ? a.received : 0,
+      total: typeof a?.total === "number" ? a.total : 0,
+    };
+  }
+  if (state === "idle" || state === "no_space" || state === "disk_away" || state === "local_server") {
+    return { state };
+  }
+  if (state === "error") return { state: "error", ...(typeof a?.error === "string" ? { error: a.error } : {}) };
+  return null;
 }
 
 let own: { at: number; p: Promise<boolean> } | null = null;

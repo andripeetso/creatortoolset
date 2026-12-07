@@ -1155,6 +1155,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         "-frames:v", String(chunkFrames), "-t", secs(chunkFrames),
         "-fps_mode", "cfr", "-video_track_timescale", "90000",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-maxrate", "6M", "-bufsize", "12M",
         "-g", String(gop),
         "-keyint_min", String(gop),
         "-sc_threshold", "0",
@@ -1327,8 +1328,8 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   const stems = await stemsFor(edit, variant, d.timeline);
   if (stems && stems.set.voice !== "off" && !signal.aborted) await withMix(out, stems.dir);
   if (signal.aborted) return;
-  // the joined file as Review will play it (docs/video-output-checks-prd.md §4.2): a short or silent one fails the render
-  const checked = await checkRender(out, { duration: previewSeconds(d.timeline), sound: true });
+  // the joined file as Review will play it (docs/video-output-checks-prd.md §4.2): a short, silent, or solid-black one fails the render
+  const checked = await checkRender(out, { duration: previewSeconds(d.timeline), sound: true, rejectBlack: true });
   if (!checked.ok) throw new Error(checked.why);
   if (d.due || d.critiqueOnly) return;
   await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);

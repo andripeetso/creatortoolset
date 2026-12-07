@@ -821,4 +821,36 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, { style: "waves", from: 2, to: 3, track: "V10", render: false })).status).toBe(400);
     expect((await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, { style: "waves", from: 2, to: 2.1, render: false })).status).toBe(400);
   }, 60_000);
+
+  it("POST /render resets stale failed done/note on undrawn cards so cardsStep retries drawing", async () => {
+    const id = await makeEditWithDraft();
+    const staged = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Retry Card", from: 1, to: 3 }],
+      render: false,
+    });
+    expect(staged.status).toBe(200);
+    const prev = readCards(id, "v1")!;
+    await saveCards(id, "v1", {
+      ...prev,
+      done: true,
+      note: "This edit's cards can't be drawn on this Mac: a card's length must be up to 30 seconds.",
+      calls: 2,
+      draws: 1,
+      askedAt: 12345,
+      threw: "stale",
+    });
+
+    const res = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, {});
+    expect(res.status).toBe(200);
+    expect(await json(res)).toMatchObject({ step: "cards" });
+    expect(activeJobs(id)).toEqual([{ kind: "cards", state: "queued" }]);
+    const next = readCards(id, "v1")!;
+    expect(next.done).toBe(false);
+    expect(next.note).toBeUndefined();
+    expect(next.askedAt).toBeUndefined();
+    expect(next.threw).toBeUndefined();
+    expect(next.calls).toBe(0);
+    expect(next.draws).toBe(0);
+    settle(id);
+  });
 });
