@@ -115,7 +115,7 @@ export async function keepReviewPreview(editId: string, variant: string, file: s
 
 /** Evicts oldest cached Review previews (never `keep`) while total cache bytes exceed `limit`. */
 function trimReviews(limit: number, keep?: string): void {
-  if (!limit) return;
+  if (!limit || !account || cacheAway()) return;
   let total = entries().reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir());
   if (total <= limit) return;
   const dir = reviewsDir();
@@ -318,7 +318,7 @@ export function touchProxy(file: string): void {
 
 /** Over the limit: the least recently used files go until it fits, never one kept offline or here. The removed versions. */
 export function trimCache(limit = cacheLimit(), keep = protectedIds()): string[] {
-  if (!limit) return [];
+  if (!limit || !account || cacheAway()) return [];
   const all = entries();
   let bytes = all.reduce((n, e) => n + e.size, 0) + dirBytes(segmentsDir()) + dirBytes(reviewsDir());
   const removed: string[] = [];
@@ -333,7 +333,7 @@ export function trimCache(limit = cacheLimit(), keep = protectedIds()): string[]
 
 /** Settings → Storage → Empty: every file and unfinished download goes, except the ones kept offline or here. */
 export function emptyCache(keep = protectedIds()): void {
-  if (cacheAway()) return;
+  if (!account || cacheAway()) return;
   for (const e of entries()) if (!keep.has(e.id)) rmSync(e.file, { force: true });
   rmSync(segmentsDir(), { recursive: true, force: true });
   rmSync(reviewsDir(), { recursive: true, force: true });

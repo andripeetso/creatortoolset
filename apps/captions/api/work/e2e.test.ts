@@ -356,7 +356,7 @@ describe.skipIf(rootReplaced)("where work runs, end to end: the server on a port
     expect(e.previews.v1).toBeTruthy();
     expect(e.createdBy).toBe("bo");
     const seen = await json<Edit>(call("ana", "GET", `/api/editor/${bos}`));
-    expect(seen.previews.v1).toEqual(e.previews.v1);
+    expect(seen.previews.v1).toEqual({ assetId: e.previews.v1!.assetId, n: e.previews.v1!.n, by: "bo" });
     // the server decoded no video or sound for them
     expect(serverDecodes()).toEqual([]);
   });
