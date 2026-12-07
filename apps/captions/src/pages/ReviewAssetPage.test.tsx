@@ -18,7 +18,7 @@ useWorkPrefs.setState({ prefs: {} as never });
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const h = vi.hoisted(() => ({ view: null as unknown }));
+const h = vi.hoisted(() => ({ view: null as unknown, rates: undefined as Array<{ from: number; to: number; rate: number }> | undefined }));
 
 vi.mock("@/lib/local-cache", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/local-cache")>()),
@@ -33,7 +33,7 @@ vi.mock("@/plugins.gen", async () => {
   // a panel that sends one plan on mount: frames 50 to 75 are cut (at 25 fps, 2 s to 3 s)
   function TinyPanel({ preview }: { preview: { setPlan: (p: unknown) => void } }) {
     useEffect(() => {
-      preview.setPlan({ fps: 25, skips: [[50, 75]], mutes: [], holds: [], cards: [], frames: [] });
+      preview.setPlan({ fps: 25, skips: [[50, 75]], mutes: [], holds: [], cards: [], frames: [], ...(h.rates ? { rates: h.rates } : {}) });
     }, [preview]);
     return createElement("p", null, "Tiny panel");
   }
@@ -80,6 +80,7 @@ afterEach(async () => {
   host = null;
   useChatMode.setState({ on: false, shown: false, page: true, bare: false });
   useFeedback.setState({ count: null, current: null, on: false, slot: null, rev: 0, added: null });
+  h.rates = undefined;
   vi.unstubAllGlobals();
 });
 
@@ -477,4 +478,263 @@ describe("Open in Editor for symbolic vs materialized versions", () => {
     expect(calls.some((c) => c.url.includes("/api/review/assets/a1/v/1/materialize"))).toBe(false);
   });
 });
+
+describe("Review playback speed keys (1/2/3) and stability", () => {
+  const mountPlayer = async () => {
+    useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
+    h.view = view;
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter initialEntries={["/review/a1"]}>
+          <Routes>
+            <Route path="/review/:assetId" element={<ReviewAssetPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => {});
+    const video = host.querySelector("video") as HTMLVideoElement;
+    expect(video).not.toBeNull();
+    let isPaused = true;
+    Object.defineProperty(video, "paused", { configurable: true, get: () => isPaused });
+    const playSpy = vi.spyOn(video, "play").mockImplementation(() => {
+      isPaused = false;
+      video.dispatchEvent(new Event("play"));
+      return Promise.resolve();
+    });
+    const pauseSpy = vi.spyOn(video, "pause").mockImplementation(() => {
+      isPaused = true;
+      video.dispatchEvent(new Event("pause"));
+    });
+    return { video, playSpy, pauseSpy };
+  };
+
+  it("handles 1 (0.5x/1x toggle), 2 (1x normal without pausing), 3 (1.5x/2x toggle), and caps L at 2x", async () => {
+    const { video, playSpy, pauseSpy } = await mountPlayer();
+    const press = async (key: string) => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      });
+    };
+
+    // 3 once -> 1.5x and plays; 3 twice -> 2x; 3 again -> 1.5x
+    await press("3");
+    expect(video.playbackRate).toBe(1.5);
+    expect(video.defaultPlaybackRate).toBe(1.5);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+
+    await press("3");
+    expect(video.playbackRate).toBe(2);
+
+    await press("3");
+    expect(video.playbackRate).toBe(1.5);
+
+    // 2 -> normal 1x without pausing playback
+    await press("2");
+    expect(video.playbackRate).toBe(1);
+    expect(pauseSpy).not.toHaveBeenCalled();
+
+    // 1 -> toggles 0.5x <-> 1x
+    await press("1");
+    expect(video.playbackRate).toBe(0.5);
+    await press("1");
+    expect(video.playbackRate).toBe(1);
+
+    // L forward shuttle caps at 2x (never 4x or 8x)
+    await press("l");
+    expect(video.playbackRate).toBe(1.5);
+    await press("l");
+    expect(video.playbackRate).toBe(2);
+    await press("l");
+    expect(video.playbackRate).toBe(2);
+  });
+
+  it("defers playbackRate writes while seeking and coalesces rapid seeks until seeked", async () => {
+    const { video } = await mountPlayer();
+    let seeking = true;
+    Object.defineProperty(video, "seeking", { configurable: true, get: () => seeking });
+    Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+    let cur = 1;
+    const writes: number[] = [];
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => cur,
+      set: (v: number) => {
+        cur = v;
+        writes.push(v);
+      },
+    });
+
+    // Speed key pressed while seeking updates defaultPlaybackRate immediately and applies playbackRate on seeked
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", bubbles: true }));
+    });
+    expect(video.defaultPlaybackRate).toBe(1.5);
+    expect(video.playbackRate).toBe(1);
+
+    // Rapid clicks on the timeline bar while seeking coalesce into the final target
+    const bar = host!.querySelector<HTMLDivElement>(".group.relative.h-9.cursor-pointer")!;
+    expect(bar).not.toBeNull();
+    vi.spyOn(bar, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 100,
+      bottom: 36,
+      width: 100,
+      height: 36,
+      x: 0,
+      y: 0,
+      toJSON: () => {},
+    });
+    bar.setPointerCapture = vi.fn();
+
+    await act(async () => {
+      bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 25, pointerId: 1, bubbles: true }));
+      bar.dispatchEvent(new PointerEvent("pointerup", { clientX: 25, pointerId: 1, bubbles: true }));
+      bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 50, pointerId: 1, bubbles: true }));
+      bar.dispatchEvent(new PointerEvent("pointerup", { clientX: 50, pointerId: 1, bubbles: true }));
+    });
+    expect(writes).toEqual([]);
+
+    // First seeked flushes the single coalesced target (4s = 50% of 8s); second seeked settles playbackRate
+    seeking = false;
+    await act(async () => {
+      video.dispatchEvent(new Event("seeked"));
+    });
+    expect(writes).toEqual([4]);
+    await act(async () => {
+      video.dispatchEvent(new Event("seeked"));
+    });
+    expect(video.playbackRate).toBe(1.5);
+  });
+
+  it("updates transport timecode via timeupdate if requestVideoFrameCallback stalls during playback", async () => {
+    const { video } = await mountPlayer();
+    // Simulate a video whose rVFC registers but never invokes its callback (WKWebView stall)
+    const stalledVfc = vi.fn(() => 1);
+    (video as HTMLVideoElement & { requestVideoFrameCallback?: unknown; cancelVideoFrameCallback?: unknown }).requestVideoFrameCallback = stalledVfc;
+    (video as HTMLVideoElement & { cancelVideoFrameCallback?: unknown }).cancelVideoFrameCallback = vi.fn();
+
+    await act(async () => {
+      video.dispatchEvent(new Event("play"));
+    });
+    expect(stalledVfc).toHaveBeenCalled();
+
+    await act(async () => {
+      video.currentTime = 5;
+      video.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(host!.textContent).toContain("00:00:05:00");
+  });
+
+  it("ignores key repeat on 1/2/3 and matches Digit1-3 codes on non-US layouts", async () => {
+    const { video } = await mountPlayer();
+    await act(async () => {
+      // AZERTY unshifted Digit3 emits '"' as e.key
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "\"", code: "Digit3", bubbles: true }));
+    });
+    expect(video.playbackRate).toBe(1.5);
+
+    // Held key repeats must not toggle speed back and forth
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", code: "Digit3", repeat: true, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", code: "Digit3", repeat: true, bubbles: true }));
+    });
+    expect(video.playbackRate).toBe(1.5);
+  });
+
+  it("accumulates rapid frame steps while a seek is still in flight", async () => {
+    const { video } = await mountPlayer();
+    let seeking = true;
+    Object.defineProperty(video, "seeking", { configurable: true, get: () => seeking });
+    Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+    let cur = 1; // frame 25 at 25 fps
+    const writes: number[] = [];
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => cur,
+      set: (v: number) => {
+        cur = v;
+        writes.push(v);
+      },
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(writes).toEqual([]);
+
+    seeking = false;
+    await act(async () => {
+      video.dispatchEvent(new Event("seeked"));
+    });
+    // 3 frames ahead of frame 25 -> frame 28 (frameTime adds 0.1 frame inside the frame: 28.1 / 25 = 1.124s)
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toBeCloseTo(28.1 / 25, 3);
+  });
+
+  it("preserves plan.rates speed edits across playing and seeked events", async () => {
+    h.rates = [{ from: 0, to: 100, rate: 2 }];
+    const { video } = await mountPlayer();
+    await act(async () => {
+      video.currentTime = 1;
+      video.dispatchEvent(new Event("play"));
+    });
+    expect(video.playbackRate).toBe(2);
+
+    // Re-entering playing or settling a seek inside the sped-up shot must keep 2x instead of resetting to 1x
+    await act(async () => {
+      video.dispatchEvent(new Event("playing"));
+      video.dispatchEvent(new Event("seeked"));
+    });
+    expect(video.playbackRate).toBe(2);
+
+    // Combined with 1.5x page speed -> 3x
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", bubbles: true }));
+      video.dispatchEvent(new Event("playing"));
+    });
+    expect(video.playbackRate).toBe(3);
+  });
+
+  it("clears an active shuttle and returns focus to the player when picking a speed from the menu", async () => {
+    const { video } = await mountPlayer();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true }));
+    });
+    expect(video.playbackRate).toBe(1.5);
+    expect(host!.textContent).toContain("▶▶ 1.5×");
+
+    const trigger = [...host!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.getAttribute("aria-haspopup") === "menu" && b.textContent?.trim() === "1.5×",
+    )!;
+    expect(trigger).toBeDefined();
+    trigger.focus();
+
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent("pointerdown", { button: 0, ctrlKey: false, bubbles: true }));
+      trigger.click();
+    });
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.trim() === "0.5×",
+    );
+    expect(item).toBeDefined();
+    await act(async () => {
+      item!.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(video.playbackRate).toBe(0.5);
+    expect(host!.textContent).not.toContain("▶▶");
+    const playerDiv = host!.querySelector<HTMLDivElement>('div[tabindex="-1"]')!;
+    expect(document.activeElement).toBe(playerDiv);
+  });
+});
+
+
 

@@ -43,7 +43,26 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     private let granted: @MainActor (_ page: URL?, _ workspace: String?) -> [String]
     /// Tasks still being answered. Holding them keeps their ids unique until they end; `stop` removes one. Read and
     /// written on the main thread only (not private: the tests stand in for WebKit).
-    var live: [ObjectIdentifier: WKURLSchemeTask] = [:]
+    var live: [ObjectIdentifier: WKURLSchemeTask] = [:] {
+        didSet { liveLock.withLock { liveIds = Set(live.keys) } }
+    }
+    /// Lock-protected mirror of `live`'s keys so background readers stop before opening files, reading chunks, or
+    /// hopping to the main thread once WebKit cancels a task (never held across I/O or WebKit calls).
+    private let liveLock = NSLock()
+    private var liveIds: Set<ObjectIdentifier> = []
+    /// Bounded worker queue for local file reads so rapid seeks / speed changes cannot flood GCD's global pool.
+    private let ioQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.creatortoolset.ctlocal.io"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 8
+        return q
+    }()
+
+    private func isLive(_ task: WKURLSchemeTask) -> Bool {
+        let key = ObjectIdentifier(task)
+        return liveLock.withLock { liveIds.contains(key) }
+    }
 
     /// A file the gate let through, kept for `gateKept` seconds by the page's server, the workspace and the URL. A
     /// playing video asks for the same file about a hundred times a second, and the folder lists and the gate, read
@@ -129,7 +148,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         let request = urlSchemeTask.request
         guard let url = request.url else { return urlSchemeTask.didFailWithError(CocoaError(.fileReadUnknown)) }
-        let task = urlSchemeTask
+        nonisolated(unsafe) let task = urlSchemeTask
         live[ObjectIdentifier(task)] = task
         if request.httpMethod == "OPTIONS" {
             return DispatchQueue.global(qos: .userInitiated).async { self.reply(task, url, 204) }
@@ -140,7 +159,8 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         let key = url.host == MediaFiles.host && request.httpMethod == "GET" ? "\(MediaFiles.serverKey(webView.url))|\(workspace ?? "")|\(url.path)" : nil
         if let key, let hit = passedLock.withLock({ passed[key] }), CFAbsoluteTimeGetCurrent() - hit.at < gateKept {
             let range = request.value(forHTTPHeaderField: "Range")
-            DispatchQueue.global(qos: .userInitiated).async {
+            nonisolated(unsafe) let webView = webView
+            ioQueue.addOperation {
                 if self.stream(URL(fileURLWithPath: hit.real), type: hit.type, url, range: range, task: task, only: hit) { return }
                 // not that file any more: forgotten, and the request starts again at the gate (if WebKit still wants it)
                 self.passedLock.withLock { if self.passed[key]?.at == hit.at { self.passed[key] = nil } }
@@ -161,8 +181,10 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 }
             }
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            self.serve(url, method: request.httpMethod, range: request.value(forHTTPHeaderField: "Range"),
+        let method = request.httpMethod
+        let range = request.value(forHTTPHeaderField: "Range")
+        ioQueue.addOperation {
+            self.serve(url, method: method, range: range,
                        root: root, granted: granted, cache: cache, ask: ask, key: key, task: task)
         }
     }
@@ -226,6 +248,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
 
     func serve(_ url: URL, method: String?, range: String?, root: URL, granted: [String], cache: String?,
                        ask: (() async -> String?)? = nil, key: String? = nil, task: WKURLSchemeTask) {
+        guard isLive(task) else { return }
         if method == "OPTIONS" { return reply(task, url, 204) }
         guard method == "GET" || method == "HEAD" else { return reply(task, url, 405, ["Allow": "GET, HEAD, OPTIONS"]) }
         let headOnly = method == "HEAD"
@@ -238,7 +261,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 nonisolated(unsafe) let task = task   // only answered through deliver, on the main thread
                 Task {
                     let cache = await ask!()
-                    DispatchQueue.global(qos: .userInitiated).async {
+                    self.ioQueue.addOperation {
                         self.serve(url, method: method, range: range, root: root, granted: granted, cache: cache, key: key, task: task)
                     }
                 }
@@ -274,6 +297,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     @discardableResult
     private func stream(_ file: URL, type: String, _ url: URL, range: String?, task: WKURLSchemeTask,
                         only: Passed? = nil, keep: String? = nil, headOnly: Bool = false) -> Bool {
+        guard isLive(task) else { return true }
         var info = stat()
         guard let handle = try? FileHandle(forReadingFrom: file), fstat(handle.fileDescriptor, &info) == 0 else {
             if only == nil { reply(task, url, 404) }
@@ -317,12 +341,14 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         while more {
             // each piece is let go before the next is read: held to the end, a 3 GB read took 3 GB of memory
             more = autoreleasepool {
+                guard isLive(task) else { return false }
                 // an empty file has a response and no piece
                 let data = left > 0 ? (try? handle.read(upToCount: Int(min(left, Self.chunk)))) : Data()
                 guard let data, left == 0 || !data.isEmpty else {
                     deliver(task, last: true) { $0.didFailWithError(CocoaError(.fileReadUnknown)) }
                     return false
                 }
+                guard isLive(task) else { return false }
                 left -= Int64(data.count)
                 let (first, done) = (head, left == 0)
                 head = nil

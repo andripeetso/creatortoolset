@@ -53,13 +53,18 @@ export function usePlanFollow(
   };
   useEffect(() => {
     const el = video.current;
-    const was = lastT.current;
-    lastT.current = time;
+    if (!el || !playing || el.seeking) return;
     // the page's speed times the shot's (a speed edit), and back to the page's own once no plan or no speed is there
-    if (el && playing) {
-      const want = base * (plan ? rateAt(plan, time * (plan.fps || 25)) : 1);
+    const want = base * (plan ? rateAt(plan, time * (plan.fps || 25)) : 1);
+    if (Number.isFinite(want) && want > 0) {
+      el.defaultPlaybackRate = want;
       if (Math.abs(el.playbackRate - want) > 1e-3) el.playbackRate = want;
     }
+  }, [video, plan, time, playing, base]);
+  useEffect(() => {
+    const el = video.current;
+    const was = lastT.current;
+    lastT.current = time;
     if (!plan || !playing || !el) return;
     const act = followPlan(plan, time, was);
     if (act.kind === "seek") {

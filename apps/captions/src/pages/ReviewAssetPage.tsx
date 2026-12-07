@@ -112,6 +112,7 @@ import { mutedAt, usePlanFollow } from "@/lib/review-play";
 import { resumeSound, useEditSound } from "@/lib/synced-sound";
 import { OriginalsPicture } from "@/components/OriginalsPicture";
 import { PlanOverlay } from "@/components/PlanOverlay";
+import { rateAt } from "@contracts/edit-timeline";
 import { payloadError } from "@contracts/review-payload";
 import { isSymbolicUnmaterialized } from "@contracts/closed-manifest";
 import { MaterializeConfirmDialog } from "@/components/MaterializeConfirmDialog";
@@ -366,59 +367,59 @@ function Review({
   const pause = () => video.current?.pause();
   // a plug-in's preview (ReviewPlayPlan, lib/review-play.ts): the player skips, holds and follows it while it plays
   const plan = bridge.plan();
-  // J / K / L as in Resolve, and 1 / 2 / 3 the same ("JKL123"): L plays fast at once
-  // (Space is the 1×; one press of J should already speed it up), again for 4×, 8×; J the same
-  // backwards (the page steps the picture back: a video can't play in reverse); K stops
+  // 1/2/3 control playback speed (1 toggles 0.5×/1×, 2 resets to 1×, 3 toggles 1.5×/2×); J/K/L shuttle safely up to 2×
   const [shuttle, setShuttle] = useState(0);
-  const { holding, endHold } = usePlanFollow(video, plan, time, playing, shuttle > 0 ? shuttle : speed);
+  const effectiveSpeed = shuttle > 0 ? shuttle : speed;
+  const targetRateRef = useRef(1);
+  targetRateRef.current = effectiveSpeed;
+  const { holding, endHold } = usePlanFollow(video, plan, time, playing, effectiveSpeed);
   // the timeline's edits with their sound from the originals (the plan's `sound`): the video plays muted under it
   const editSound = useEditSound(video, plan, holding);
   const pf = time * fps;
   const frameNow = plan?.frames.find((r) => pf >= r.from && pf < r.to);
   const lookNow = plan?.looks?.find((r) => pf >= r.from && pf < r.to);
-  const shuttleTo = (n: number) => {
-    endHold();
-    const el = video.current;
-    if (!el || version.status !== "ready") return;
-    setShuttle(n);
-    if (n > 0) {
-      el.playbackRate = n;
-      void el.play();
-    } else {
-      el.pause();
-      el.playbackRate = speed;
-    }
+  const clampRate = (rate: number) => Math.min(2, Math.max(0.25, Number.isFinite(rate) ? rate : 1));
+  const syncVideoRate = (el: HTMLVideoElement, rate = targetRateRef.current) => {
+    const base = clampRate(rate);
+    const shot = plan ? rateAt(plan, el.currentTime * (plan.fps || 25)) : 1;
+    const next = Number.isFinite(shot) && shot > 0 ? base * shot : base;
+    el.defaultPlaybackRate = next;
+    // Writing playbackRate mid-seek can wedge AVFoundation in WKWebView; onSeeked re-applies targetRateRef
+    if (!el.seeking && Math.abs(el.playbackRate - next) > 1e-3) el.playbackRate = next;
   };
-  useEffect(() => {
-    const el = video.current;
-    if (shuttle >= 0 || !el) return;
-    let last = performance.now();
-    let at = el.currentTime;
-    const id = window.setInterval(() => { // a frame's step 25 times a second
-      const now = performance.now();
-      at = Math.max(0, at - ((now - last) / 1000) * -shuttle);
-      last = now;
-      if (!el.seeking) el.currentTime = at; // the decoder shows the frames it keeps up with
-      setTime(at);
-      if (at <= 0) setShuttle(0);
-    }, 40);
-    return () => clearInterval(id);
-  }, [shuttle]);
-  const toggle = () => {
+  const applySpeed = (next: number, opts?: { play?: boolean }) => {
     endHold();
-    resumeSound(); // sound made outside a click starts only after one
+    resumeSound();
+    const clamped = clampRate(next);
+    targetRateRef.current = clamped;
+    setShuttle(0);
+    setSpeed(clamped);
     const el = video.current;
     if (!el || version.status !== "ready") return;
-    if (shuttle) {
-      setShuttle(0);
-      el.playbackRate = speed;
-      if (shuttle < 0) return;
-    }
-    if (el.paused) {
+    syncVideoRate(el, clamped);
+    if (opts?.play && el.paused) {
       setDrawMode(false);
       setSelected(null);
-      void el.play();
-    } else el.pause();
+      void el.play().catch(() => {});
+    }
+  };
+  const shuttleTo = (n: number) => {
+    endHold();
+    resumeSound();
+    const el = video.current;
+    if (!el || version.status !== "ready") return;
+    if (n > 0) {
+      const clamped = clampRate(n);
+      targetRateRef.current = clamped;
+      setShuttle(clamped);
+      syncVideoRate(el, clamped);
+      if (el.paused) void el.play().catch(() => {});
+    } else {
+      targetRateRef.current = speed;
+      setShuttle(n < 0 ? Math.max(-2, n) : 0);
+      el.pause();
+      syncVideoRate(el, speed);
+    }
   };
   const clockMeta = useRef({ duration, fps, hasPlan: !!plan, liveRange: rangeIn !== null && rangeOut === null });
   clockMeta.current = { duration, fps, hasPlan: !!plan, liveRange: rangeIn !== null && rangeOut === null };
@@ -429,27 +430,94 @@ function Review({
     if (headEl.current) headEl.current.style.left = p;
     if (timecodeEl.current) timecodeEl.current.textContent = timecode(t, f);
   }, []);
+  useEffect(() => {
+    const el = video.current;
+    if (shuttle >= 0 || !el) return;
+    let last = performance.now();
+    let lastReact = last;
+    let at = el.currentTime;
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      at = Math.max(0, at - ((now - last) / 1000) * -shuttle);
+      last = now;
+      paintClock(at);
+      if (!el.seeking && el.readyState >= 1) el.currentTime = at; // the decoder shows the frames it keeps up with
+      if (at <= 0 || now - lastReact >= 200) {
+        lastReact = now;
+        setTime(at);
+      }
+      if (at <= 0) setShuttle(0);
+    }, 50);
+    return () => clearInterval(id);
+  }, [shuttle, paintClock]);
+  const toggle = () => {
+    endHold();
+    resumeSound(); // sound made outside a click starts only after one
+    const el = video.current;
+    if (!el || version.status !== "ready") return;
+    if (shuttle) {
+      targetRateRef.current = speed;
+      setShuttle(0);
+      syncVideoRate(el, speed);
+      if (shuttle < 0) return;
+    }
+    if (el.paused) {
+      setDrawMode(false);
+      setSelected(null);
+      syncVideoRate(el, speed);
+      void el.play().catch(() => {});
+    } else el.pause();
+  };
 
   const pendingSeek = useRef<number | null>(null);
+  const seekWatchdog = useRef<number | null>(null);
   const lastScrubSync = useRef(0);
   const scrubTimer = useRef<number | null>(null);
+  const lastVfc = useRef(0);
+  const clearSeekWatchdog = () => {
+    if (seekWatchdog.current !== null) {
+      window.clearTimeout(seekWatchdog.current);
+      seekWatchdog.current = null;
+    }
+  };
+  useEffect(() => {
+    pendingSeek.current = null;
+    clearSeekWatchdog();
+    lastVfc.current = 0;
+    setShuttle(0);
+  }, [versionKey]);
   useEffect(() => () => {
+    clearSeekWatchdog();
     if (scrubTimer.current !== null) window.clearTimeout(scrubTimer.current);
   }, []);
 
   const seek = useCallback(
     (t: number, scrub = false) => {
+      if (!Number.isFinite(t)) return;
       endHold();
       const el = video.current;
       if (!el) return;
-      const clamped = Math.max(0, Math.min(t, (duration || el.duration || 0) - 0.001));
+      const maxD = Number.isFinite(duration) && duration > 0 ? duration : Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      const clamped = Math.max(0, maxD > 0 ? Math.min(t, Math.max(0, maxD - 0.001)) : t);
       paintClock(clamped);
-      if (scrub && el.seeking) {
-        // Let the current decode/range request finish instead of aborting every frame on pointermove
+      if (el.seeking) {
+        // Coalesce rapid clicks and drags instead of aborting in-flight AVFoundation seeks/range reads
         pendingSeek.current = clamped;
+        if (seekWatchdog.current === null) {
+          seekWatchdog.current = window.setTimeout(() => {
+            seekWatchdog.current = null;
+            const next = pendingSeek.current;
+            const v = video.current;
+            if (next !== null && v && v.readyState >= 1) {
+              pendingSeek.current = null;
+              v.currentTime = next;
+            }
+          }, 180);
+        }
       } else {
-        pendingSeek.current = null;
-        el.currentTime = clamped;
+        clearSeekWatchdog();
+        pendingSeek.current = el.readyState < 1 ? clamped : null;
+        if (Math.abs(el.currentTime - clamped) > 0.005) el.currentTime = clamped;
       }
       if (!scrub) {
         if (scrubTimer.current !== null) {
@@ -480,14 +548,19 @@ function Review({
     const el = video.current;
     if (!el) return;
     el.pause();
-    seek(fps ? frameTime(frameAt(el.currentTime, fps) + frames, fps) : el.currentTime + frames / 30);
+    const from = pendingSeek.current ?? el.currentTime;
+    seek(fps ? frameTime(frameAt(from, fps) + frames, fps) : from + frames / 30);
   };
 
   useEffect(() => {
-    if (!playing) return;
+    if (!playing) {
+      lastVfc.current = 0;
+      return;
+    }
     const el = video.current;
     let lastSync = 0;
     const update = (t: number, now: number) => {
+      lastVfc.current = performance.now();
       paintClock(t);
       // Keep frame-accurate React updates when an edit play plan or live range drag is active;
       // during normal review playback, throttle full-page React re-renders to ~4 Hz.
@@ -530,7 +603,7 @@ function Review({
     return () => window.removeEventListener("pointerup", up, true);
   }, []);
 
-  // play, shuttle and step from the editor's keys (lib/nle/keys.ts, with the person's own changes): 2 / Space play, 1 / 3 and J / L shuttle
+  // play, speed (1/2/3), shuttle (J/K/L) and step from the editor's keys (lib/nle/keys.ts)
   const keys = useKeymap();
   const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
   onKeyRef.current = (e: KeyboardEvent) => {
@@ -541,12 +614,21 @@ function Review({
       return;
     }
     const k = e.key.toLowerCase();
+    const digit = /^Digit[123]$/.test(e.code) ? e.code[5] : e.key;
+    if (!e.shiftKey && (digit === "1" || digit === "2" || digit === "3")) {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (digit === "1") applySpeed(speed === 0.5 && shuttle === 0 ? 1 : 0.5, { play: true });
+      else if (digit === "2") applySpeed(1, { play: true });
+      else applySpeed(speed === 1.5 && shuttle === 0 ? 2 : 1.5, { play: true });
+      return;
+    }
     const a = keyAction(e, keys);
     const second = Math.max(1, Math.round(fps || 30));
     if (a === "play") toggle();
     else if (a === "stop") shuttleTo(0);
-    else if (a === "forward") shuttleTo(shuttle > 0 ? Math.min(shuttle * 2, 8) : 2);
-    else if (a === "reverse") shuttleTo(shuttle < 0 ? Math.max(shuttle * 2, -8) : -2);
+    else if (a === "forward") shuttleTo(shuttle > 0 ? 2 : 1.5);
+    else if (a === "reverse") shuttleTo(shuttle < 0 ? -2 : -1);
     else if (a === "frameBack" || a === "secondBack") step(a === "frameBack" ? -1 : -second);
     else if (a === "frameOn" || a === "secondOn") step(a === "frameOn" ? 1 : second);
     else if (k === "m") setMuted((m) => !m);
@@ -1051,32 +1133,48 @@ function Review({
                   onWaiting={() => setBuffering(true)}
                   onLoadedData={() => setBuffering(false)}
                   onCanPlay={() => setBuffering(false)}
-                  onPlaying={() => setBuffering(false)}
+                  onPlaying={(e) => {
+                    setBuffering(false);
+                    syncVideoRate(e.currentTarget);
+                  }}
                   onLoadedMetadata={(e) => {
                     const el = e.currentTarget;
                     if (el.videoWidth && el.videoHeight) setNatural(el.videoWidth / el.videoHeight);
                     if (Number.isFinite(el.duration)) setDuration(el.duration);
-                    el.playbackRate = speed;
+                    syncVideoRate(el);
                     const saved = upgradeResume.current;
                     if (saved) {
                       upgradeResume.current = null;
                       if (saved.forKey === versionKey) {
+                        pendingSeek.current = null;
                         if (saved.time > 0 && (!Number.isFinite(el.duration) || saved.time < el.duration)) {
                           el.currentTime = saved.time;
                         }
-                        el.playbackRate = saved.rate;
+                        syncVideoRate(el);
                         if (saved.playing) void el.play().catch(() => {});
+                        return;
                       }
+                    }
+                    const queued = pendingSeek.current;
+                    if (queued !== null) {
+                      pendingSeek.current = null;
+                      if (Math.abs(el.currentTime - queued) > 0.005) el.currentTime = queued;
                     }
                   }}
                   onTimeUpdate={(e) => {
-                    if (playing || pendingSeek.current !== null) return;
-                    const t = e.currentTarget.currentTime;
+                    const el = e.currentTarget;
+                    if (el.readyState >= 3) setBuffering(false);
+                    if (pendingSeek.current !== null) return;
+                    // rVFC drives the clock while playing, unless WKWebView stalls rVFC after a speed change or seek
+                    if (playing && performance.now() - lastVfc.current < 300) return;
+                    const t = el.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
                   onSeeked={(e) => {
                     const el = e.currentTarget;
+                    clearSeekWatchdog();
+                    setBuffering(false);
                     const next = pendingSeek.current;
                     if (next !== null) {
                       pendingSeek.current = null;
@@ -1085,19 +1183,23 @@ function Review({
                         return;
                       }
                     }
+                    syncVideoRate(el);
                     const t = el.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
                   onPlay={() => setPlaying(true)}
                   onPause={(e) => {
+                    setBuffering(false);
                     setPlaying(false);
                     const t = e.currentTarget.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
                   onEnded={(e) => {
+                    setBuffering(false);
                     setPlaying(false);
+                    setShuttle(0);
                     const t = e.currentTarget.currentTime;
                     paintClock(t);
                     setTime(t);
@@ -1110,7 +1212,7 @@ function Review({
                 )}
                 {/* an edit's talent shots from their camera originals, when it plays from them */}
                 <OriginalsPicture video={video} plan={plan} holding={holding} filter={lookNow?.filter} />
-                {plan && <PlanOverlay cards={plan.cards} fps={fps} time={time} holding={holding} playing={playing} rate={speed} />}
+                {plan && <PlanOverlay cards={plan.cards} fps={fps} time={time} holding={holding} playing={playing} rate={effectiveSpeed} />}
                 <svg
                   viewBox="0 0 1 1"
                   preserveAspectRatio="none"
@@ -1212,17 +1314,16 @@ function Review({
             <div className="ml-auto flex items-center gap-1">
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button className="rounded px-2 py-1 text-xs tabular-nums hover:bg-zinc-800">{speed}×</button>
+                  <button className="rounded px-2 py-1 text-xs tabular-nums hover:bg-zinc-800">{effectiveSpeed}×</button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent>
+                <DropdownMenuContent
+                  onCloseAutoFocus={(e) => {
+                    e.preventDefault();
+                    player.current?.focus({ preventScroll: true });
+                  }}
+                >
                   {SPEEDS.map((s) => (
-                    <DropdownMenuItem
-                      key={s}
-                      onClick={() => {
-                        setSpeed(s);
-                        if (video.current) video.current.playbackRate = s;
-                      }}
-                    >
+                    <DropdownMenuItem key={s} onSelect={() => applySpeed(s)}>
                       {s}×
                     </DropdownMenuItem>
                   ))}
@@ -1461,7 +1562,7 @@ function Review({
             )}
             {postError && <p className="mt-1.5 text-xs text-red-400">{postError}</p>}
             <p className="mt-1.5 hidden text-[11px] text-zinc-600 lg:block">
-              Space or 2 play · J/L or 1/3 shuttle, K stops · ←/→ frame · Shift ←/→ second · C comment
+              Space play · 1/2/3 speed (0.5× / 1× / 1.5–2×) · J/K/L shuttle · ←/→ frame · Shift ←/→ second · C comment
             </p>
           </div>)}
         </aside>
@@ -2056,6 +2157,7 @@ function Timeline({
 }) {
   const bar = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
+  const moved = useRef(false);
   const pct = (t: number) => `${duration ? Math.min(100, (t / duration) * 100) : 0}%`;
   const at = (e: ReactPointerEvent) => {
     const r = bar.current!.getBoundingClientRect();
@@ -2068,17 +2170,24 @@ function Timeline({
         className="group relative h-9 cursor-pointer touch-none"
         onPointerDown={(e) => {
           dragging.current = true;
+          moved.current = false;
           e.currentTarget.setPointerCapture(e.pointerId);
           onSeek(at(e), false);
         }}
-        onPointerMove={(e) => dragging.current && e.buttons === 1 && onSeek(at(e), true)}
+        onPointerMove={(e) => {
+          if (!dragging.current || e.buttons !== 1) return;
+          moved.current = true;
+          onSeek(at(e), true);
+        }}
         onPointerUp={(e) => {
           if (!dragging.current) return;
           dragging.current = false;
-          onSeek(at(e), false);
+          if (moved.current) onSeek(at(e), false);
+          moved.current = false;
         }}
         onPointerCancel={() => {
           dragging.current = false;
+          moved.current = false;
         }}
       >
         {/* markers */}

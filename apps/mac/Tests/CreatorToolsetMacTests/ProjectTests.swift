@@ -257,4 +257,35 @@ final class ProjectTests: XCTestCase {
         XCTAssertEqual(refused.status, 403)
         XCTAssertEqual(refused.calls, ["response", "finish"])
     }
+
+    /// Rapid seeking and speed changes trigger bursts of cancelled byte-range tasks: stopped tasks bail out before
+    /// reading or hopping to the main thread, and subsequent live requests finish cleanly.
+    @MainActor
+    func testBurstStartStopCancelsCleanlyWithoutBlockingLiveRequests() throws {
+        let project = try LocalProject.create(in: root, at: Date())
+        try Data(count: 6 << 20).write(to: project.screenURL)
+        let folder = root!
+        let scheme = ProjectScheme(root: { folder })
+        let web = WKWebView(frame: .zero)
+
+        var stopped: [WrittenTask] = []
+        for i in 0..<40 {
+            let unwanted = expectation(description: "stopped-\(i)")
+            unwanted.isInverted = true
+            let t = WrittenTask(ProjectScheme.url(projectID: project.id, file: "screen.mp4"), unwanted, range: "bytes=\(i * 65_536)-")
+            scheme.webView(web, start: t)
+            scheme.webView(web, stop: t)
+            stopped.append(t)
+        }
+
+        let live = WrittenTask(ProjectScheme.url(projectID: project.id, file: "screen.mp4"), expectation(description: "live"), range: "bytes=0-1023")
+        scheme.webView(web, start: live)
+        wait(for: [live.done], timeout: 5)
+        XCTAssertEqual(live.status, 206)
+        XCTAssertEqual(live.bytes, 1024)
+        XCTAssertEqual(live.offMain, 0)
+        wait(for: stopped.map(\.done), timeout: 0.3)
+        XCTAssertTrue(stopped.allSatisfy { $0.calls.isEmpty })
+        XCTAssertTrue(scheme.live.isEmpty)
+    }
 }

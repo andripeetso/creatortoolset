@@ -123,7 +123,7 @@ export class SyncedSound {
   /** Play, pause, a seek, a stall, a speed change: restart only when out of step. */
   follow = () => {
     const c = this.clock();
-    if (!c.run) this.stop();
+    if (!c.run || !(c.rate > 0) || !Number.isFinite(c.rate)) this.stop();
     else if (!this.playing.length || this.rate !== c.rate || (c.steady && Math.abs(this.drift(c.t)) > DRIFT_S)) this.start();
   };
 
