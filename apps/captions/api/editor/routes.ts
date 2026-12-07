@@ -1080,6 +1080,7 @@ editorApp.post("/:id/run", async (c) => {
     if (ready.length) {
       for (const n of ready) {
         await clearCritiqueOnly(r.e.id, n);
+        if (from === "cards") await resetStaleCards(r.e.id, n);
         enqueueJob(db, r.e.workspaceId, `${r.e.id}:${n}`, from, r.user, true, "edit_jobs");
       }
     } else {
@@ -1138,8 +1139,8 @@ editorApp.post("/:id/feedback", async (c) => {
 editorApp.post("/:id/jobs/:jobId/retry", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);
-  const job = libraryDb().prepare("SELECT version_id, kind FROM edit_jobs WHERE id = ? AND edit_id = ?").get(Number(c.req.param("jobId")), r.e.id) as
-    | { version_id: string; kind: string }
+  const job = libraryDb().prepare("SELECT version_id, kind, state FROM edit_jobs WHERE id = ? AND edit_id = ?").get(Number(c.req.param("jobId")), r.e.id) as
+    | { version_id: string; kind: string; state: string }
     | undefined;
   if (!job) return notFound(c);
   const turnAi = aiScope.getStore();
@@ -1151,6 +1152,11 @@ editorApp.post("/:id/jobs/:jobId/retry", async (c) => {
       return false;
     });
     if (missing) return notFound(c);
+  }
+  if (job.kind === "cards" && (job.state === "failed" || job.state === "needs_key")) {
+    const cut = job.version_id.indexOf(":");
+    const variant = cut >= 0 ? job.version_id.slice(cut + 1) : "";
+    if (variant) await resetStaleCards(r.e.id, variant);
   }
   // a failed or needs_key step starts again from zero; a queued, running or done one stays as it is
   enqueueJob(libraryDb(), r.e.workspaceId, job.version_id, job.kind, r.user, false, "edit_jobs");
@@ -1188,6 +1194,7 @@ editorApp.post("/:id/jobs", async (c) => {
     // an edit in passes: a pass started here is recorded as the go would record it, so it is not offered again
     if (nextPass(cur, variant) === kind) await markPasses(r.e.id, { [variant]: kind as Pass });
     if (!whole) await clearCritiqueOnly(r.e.id, variant);
+    if (kind === "cards" && variant) await resetStaleCards(r.e.id, variant);
     enqueueJob(db, cur.workspaceId, vid, kind, r.user, true, "edit_jobs");
     return "ok" as const;
   });
@@ -1413,11 +1420,22 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   });
 });
 
-/** Which step to queue when rendering a cut: `cards` if undrawn staged cards await drawing, else `post`. */
-const renderKind = (editId: string, name: string): "cards" | "post" => {
-  const st = readCards(editId, name);
-  return st?.cards?.some((x) => !st.drawn.includes(x.id)) ? "cards" : "post";
-};
+/** Clears stale `cards.done` when cards failed or left undrawn cards, so a retried/re-queued `cards` step draws them. */
+async function resetStaleCards(editId: string, name: string, existing?: ReturnType<typeof readCards>): Promise<void> {
+  const st = existing === undefined ? readCards(editId, name) : existing;
+  if (!st?.done) return;
+  const hasUndrawn = !!st.cards?.some((x) => !st.drawn.includes(x.id));
+  if (!hasUndrawn && !st.note) return;
+  await saveCards(editId, name, {
+    ...st,
+    done: false,
+    note: undefined,
+    askedAt: undefined,
+    threw: undefined,
+    calls: 0,
+    draws: 0,
+  });
+}
 
 /** Resets stale `cards.done` when undrawn cards await drawing, then queues `cards` or `post`. */
 async function queueRender(
@@ -1427,21 +1445,9 @@ async function queueRender(
   name: string,
   user: string,
 ): Promise<"cards" | "post"> {
-  const kind = renderKind(editId, name);
-  if (kind === "cards") {
-    const st = readCards(editId, name);
-    if (st?.done) {
-      await saveCards(editId, name, {
-        ...st,
-        done: false,
-        note: undefined,
-        askedAt: undefined,
-        threw: undefined,
-        calls: 0,
-        draws: 0,
-      });
-    }
-  }
+  const st = readCards(editId, name);
+  const kind: "cards" | "post" = st?.cards?.some((x) => !st.drawn.includes(x.id)) ? "cards" : "post";
+  if (kind === "cards") await resetStaleCards(editId, name, st);
   enqueueJob(db, workspaceId, `${editId}:${name}`, kind, user, true, "edit_jobs");
   return kind;
 }

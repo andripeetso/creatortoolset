@@ -1521,6 +1521,60 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     const queued = (libraryDb().prepare("SELECT kind FROM edit_jobs WHERE edit_id = ? AND state = 'queued'").all(id) as { kind: string }[]).map((r) => r.kind);
     expect(queued).toEqual(["cards"]);
   });
+
+  it("resets stale cards.done when retrying a failed cards job or running cards via /run and /jobs", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    const db = libraryDb();
+    db.prepare("UPDATE edit_jobs SET state = 'failed', error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+    const tl: Timeline = {
+      name: "Card direct retry",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: { ver_a1: { versionId: "ver_a1", name: "Take 1", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 } },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "Speaker", items: [{ src: "ver_a1", in: 0, len: 150, rec: 0, link: "k1" }] },
+        A1: { name: "Voice", items: [{ src: "ver_a1", in: 0, len: 150, rec: 0, link: "k1" }] },
+      },
+      markers: [],
+    };
+    await saveDraft(id, "v1", { timeline: tl, notes: [] });
+    const seedStale = () =>
+      saveCards(id, "v1", {
+        style: "default",
+        cards: [{ id: "c1", text: "Hello", seconds: 2, at: { from: 0, to: 2 } }],
+        drawn: [],
+        liked: [],
+        done: true,
+        note: "timed out making animation cards",
+        calls: 2,
+        draws: 1,
+      });
+
+    // 1. POST /:id/jobs/:jobId/retry on a failed cards job clears stale done
+    await seedStale();
+    db.prepare("INSERT INTO edit_jobs (library_id, version_id, kind, state, actor, error) VALUES ('lib_a', ?, 'cards', 'failed', 'maker', 'timed out')").run(`${id}:v1`);
+    const jobRow = db.prepare("SELECT id FROM edit_jobs WHERE edit_id = ? AND kind = 'cards'").get(id) as { id: number };
+    const rRetry = await call("maker", "POST", `/api/editor/${id}/jobs/${jobRow.id}/retry`);
+    expect(rRetry.status).toBe(200);
+    expect(readCards(id, "v1")?.done).toBe(false);
+    expect(readCards(id, "v1")?.note).toBeUndefined();
+
+    // 2. POST /:id/run { from: "cards" } clears stale done
+    await seedStale();
+    const rRun = await call("maker", "POST", `/api/editor/${id}/run`, { from: "cards", draft: "v1" });
+    expect(rRun.status).toBe(200);
+    expect(readCards(id, "v1")?.done).toBe(false);
+
+    // 3. POST /:id/jobs { kind: "cards", variant: "v1" } clears stale done
+    db.prepare("UPDATE edit_jobs SET state = 'done' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+    await seedStale();
+    const rJob = await call("maker", "POST", `/api/editor/${id}/jobs`, { kind: "cards", variant: "v1" });
+    expect(rJob.status).toBe(201);
+    expect(readCards(id, "v1")?.done).toBe(false);
+  });
 });
+
 
 

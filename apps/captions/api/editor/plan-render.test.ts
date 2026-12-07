@@ -362,6 +362,17 @@ describe("a planned edit drawn", () => {
     const out = path.join(dir, "plan-alpha-ov.mp4");
     await renderPlanPreview(t, { blue, ov: ovWebm }, out);
     expect(Number(probe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(45);
+    // 1.5s at 30fps with 1s GOP on the v2 overlay pass -> keyframes at ~0s and ~1s for responsive scrubbing
+    const keyPts = probe(out, "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0")
+      .split(/\r?\n/)
+      .map((line) => line.trim().split(","))
+      .filter(([, flags]) => flags?.includes("K"))
+      .map(([pts]) => Number(pts))
+      .filter((n) => Number.isFinite(n));
+    expect(keyPts.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < keyPts.length; i++) {
+      expect(keyPts[i]! - keyPts[i - 1]!).toBeLessThanOrEqual(1.1);
+    }
     // Frame 10 (before rec=15): both corner and center show blue base
     const [b10r, , b10b] = rgbAt(out, 10, 160, 90);
     expect(b10b).toBeGreaterThan(150);

@@ -123,15 +123,13 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         floor: Int64 = floorBytes,
         cap: Int64 = capBytes,
         keep: URL? = nil,
-        activePart: URL? = nil,
         activeParts: Set<URL> = [],
         free: (URL) -> Int64? = ProxyCacheMove.freeSpace,
         now: Date = Date()
     ) -> Bool {
         let fm = FileManager.default
         guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return false }
-        var liveParts = Set(activeParts.map(\.standardizedFileURL))
-        if let activePart { liveParts.insert(activePart.standardizedFileURL) }
+        let liveParts = Set(activeParts.map(\.standardizedFileURL))
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         let all = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? []
         var existing: [(url: URL, used: Date, size: Int64)] = []

@@ -107,7 +107,7 @@ final class ReviewCacheTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -1200)], ofItemAtPath: activePart.path)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -30)], ofItemAtPath: freshPart.path)
 
-        XCTAssertTrue(ReviewCache.makeRoom(in: tmp, needed: 0, floor: 0, cap: 10_000, activePart: activePart, free: { _ in 10_000 }))
+        XCTAssertTrue(ReviewCache.makeRoom(in: tmp, needed: 0, floor: 0, cap: 10_000, activeParts: [activePart], free: { _ in 10_000 }))
         XCTAssertFalse(FileManager.default.fileExists(atPath: stalePart.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: activePart.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshPart.path))
