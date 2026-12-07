@@ -215,4 +215,33 @@ final class FinalsTests: XCTestCase {
         XCTAssertTrue(session("m", "Both", .production, kinds: ["carousel", "reel"]).toFilm)
         XCTAssertEqual(rows.map(\.kindLabel), ["Carousel", "Reel", "Reel"])
     }
+
+    @MainActor
+    func testScriptOrientationUnlocksLandscapeAndRestoresPortrait() async throws {
+        let declared = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "UISupportedInterfaceOrientations") as? [String])
+        XCTAssertTrue(declared.contains("UIInterfaceOrientationPortrait"))
+        XCTAssertTrue(declared.contains("UIInterfaceOrientationLandscapeLeft"))
+        XCTAssertTrue(declared.contains("UIInterfaceOrientationLandscapeRight"))
+
+        let delegate = AppDelegate()
+        let reader = UUID()
+        let recorder = UUID()
+
+        XCTAssertEqual(Orientation.allowed, .portrait)
+        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .portrait)
+
+        Orientation.allowLandscape(true, token: reader)
+        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
+        XCTAssertEqual(delegate.application(UIApplication.shared, supportedInterfaceOrientationsFor: nil), .allButUpsideDown)
+
+        // fullScreenCover handoff: reader disappears while recorder is open, so landscape stays active
+        Orientation.allowLandscape(true, token: recorder)
+        Orientation.allowLandscape(false, token: reader)
+        await Task.yield()
+        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
+
+        Orientation.allowLandscape(false, token: recorder)
+        await Task.yield()
+        XCTAssertEqual(Orientation.allowed, .portrait)
+    }
 }

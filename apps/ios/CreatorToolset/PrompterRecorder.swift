@@ -11,36 +11,54 @@ struct PrompterRecorder: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var camera = PrompterCamera()
     @State private var playing = false
+    @State private var orientationToken = UUID()
 
     var body: some View {
         GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            let outer = landscape ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             ZStack(alignment: .top) {
                 Color.black
-                CameraPreview(session: camera.session)
-                VStack(spacing: 0) {
-                    topBar
-                    // by the lens, so the eyes stay near the camera while reading
-                    ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed), onCamera: true) {
-                        playing = false
+                CameraPreview(session: camera.session) { camera.attachPreview($0) }
+                outer {
+                    topBar(landscape: landscape)
+                    VStack(spacing: 0) {
+                        // by the lens, so the eyes stay near the camera while reading
+                        ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed), onCamera: true) {
+                            playing = false
+                        }
+                        .frame(height: geo.size.height * (landscape ? 0.55 : 0.38))
+                        .background(LinearGradient(colors: [.black.opacity(0.7), .black.opacity(0.3)], startPoint: .top, endPoint: .bottom))
+                        Spacer()
+                        if let message = camera.message {
+                            Text(message)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.6), in: Capsule())
+                                .padding(.bottom, 12)
+                        }
                     }
-                    .frame(height: geo.size.height * 0.38)
-                    .background(LinearGradient(colors: [.black.opacity(0.7), .black.opacity(0.3)], startPoint: .top, endPoint: .bottom))
-                    Spacer()
-                    bottomBar
+                    bottomBar(landscape: landscape)
                 }
-                .padding(.top, geo.safeAreaInsets.top)
-                .padding(.bottom, geo.safeAreaInsets.bottom)
+                .padding(geo.safeAreaInsets)
             }
             .ignoresSafeArea()
         }
         .statusBarHidden()
         .task { await camera.setUp() }
-        .onDisappear { camera.tearDown() }
+        .onAppear { Orientation.allowLandscape(true, token: orientationToken) }
+        .onDisappear {
+            camera.tearDown()
+            Orientation.allowLandscape(false, token: orientationToken)
+        }
         .onChange(of: camera.recording) { _, on in playing = on }
     }
 
-    private var topBar: some View {
-        HStack(spacing: 4) {
+    private func topBar(landscape: Bool) -> some View {
+        let layout = landscape ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+        return layout {
             Button { dismiss() } label: { Image(systemName: "xmark").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
                 .accessibilityLabel("Close")
                 .disabled(camera.recording)
@@ -54,37 +72,29 @@ struct PrompterRecorder: View {
                 .disabled(camera.recording)
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
+        .padding(.horizontal, landscape ? 4 : 10)
+        .padding(.vertical, landscape ? 10 : 4)
         .background(.black.opacity(0.7))
     }
 
-    private var bottomBar: some View {
-        VStack(spacing: 12) {
-            if let message = camera.message {
-                Text(message)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.6), in: Capsule())
+    private func bottomBar(landscape: Bool) -> some View {
+        let layout = landscape ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+        return layout {
+            RoundControl(label: playing ? "Pause scrolling" : "Scroll the script") { playing.toggle() } content: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
             }
-            HStack {
-                RoundControl(label: playing ? "Pause scrolling" : "Scroll the script") { playing.toggle() } content: {
-                    Image(systemName: playing ? "pause.fill" : "play.fill")
-                }
-                Spacer()
-                Button { camera.toggleRecording() } label: { RecordMark(recording: camera.recording) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(camera.recording ? "Stop recording" : "Record")
-                    .disabled(!camera.ready)
-                Spacer()
-                SpeedControl(speed: $speed)
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 40)
+            Spacer()
+            Button { camera.toggleRecording() } label: { RecordMark(recording: camera.recording) }
+                .buttonStyle(.plain)
+                .accessibilityLabel(camera.recording ? "Stop recording" : "Record")
+                .disabled(!camera.ready)
+            Spacer()
+            SpeedControl(speed: $speed)
         }
-        .padding(.bottom, 24)
+        .foregroundStyle(.white)
+        .padding(.horizontal, landscape ? 16 : 40)
+        .padding(.vertical, landscape ? 16 : 0)
+        .padding(.bottom, landscape ? 0 : 24)
     }
 }
 
@@ -97,6 +107,9 @@ final class PrompterCamera: NSObject, ObservableObject, AVCaptureFileOutputRecor
     @Published private(set) var message: String?
     private let output = AVCaptureMovieFileOutput()
     private var video: AVCaptureDeviceInput?
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var previewObservation: NSKeyValueObservation?
     private var front = true
     private var takes = 0
     private let queue = DispatchQueue(label: "prompter.camera")
@@ -116,13 +129,22 @@ final class PrompterCamera: NSObject, ObservableObject, AVCaptureFileOutputRecor
         }
         if session.canAddOutput(output) { session.addOutput(output) }
         session.commitConfiguration()
+        updateRotationCoordinator()
         if !mic { message = "Microphone access is off: takes will have no sound" }
         let session = self.session
         queue.async { session.startRunning() }
         ready = true
     }
 
+    func attachPreview(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        updateRotationCoordinator()
+    }
+
     func tearDown() {
+        previewObservation?.invalidate()
+        previewObservation = nil
+        rotation = nil
         if output.isRecording { output.stopRecording() }
         let session = self.session
         queue.async { session.stopRunning() }
@@ -134,6 +156,7 @@ final class PrompterCamera: NSObject, ObservableObject, AVCaptureFileOutputRecor
         session.beginConfiguration()
         useCamera(front: front)
         session.commitConfiguration()
+        updateRotationCoordinator()
     }
 
     private func useCamera(front: Bool) {
@@ -147,14 +170,36 @@ final class PrompterCamera: NSObject, ObservableObject, AVCaptureFileOutputRecor
         video = input
     }
 
+    private func updateRotationCoordinator() {
+        previewObservation?.invalidate()
+        previewObservation = nil
+        guard let device = video?.device else {
+            rotation = nil
+            return
+        }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotation = coordinator
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+        previewObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, change in
+            guard let angle = change.newValue else { return }
+            Task { @MainActor in self?.applyPreviewRotation(angle) }
+        }
+    }
+
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
+
     func toggleRecording() {
         if output.isRecording {
             output.stopRecording()
             return
         }
-        // portrait, as filmed: never mirrored, so text in the room reads the right way round
+        // upright as filmed, never mirrored so text in the room reads the right way round
         if let c = output.connection(with: .video) {
-            if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+            let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
+            if c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
             if c.isVideoMirroringSupported {
                 c.automaticallyAdjustsVideoMirroring = false
                 c.isVideoMirrored = false
@@ -203,18 +248,28 @@ final class PrompterCamera: NSObject, ObservableObject, AVCaptureFileOutputRecor
 /// The camera's live picture, filling the screen.
 private struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    let onAttach: (AVCaptureVideoPreviewLayer) -> Void
 
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        var onAttach: ((AVCaptureVideoPreviewLayer) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { onAttach?(preview) }
+        }
     }
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.preview.session = session
         view.preview.videoGravity = .resizeAspectFill
+        view.onAttach = onAttach
         return view
     }
 
-    func updateUIView(_ view: PreviewView, context: Context) {}
+    func updateUIView(_ view: PreviewView, context: Context) {
+        view.onAttach = onAttach
+    }
 }

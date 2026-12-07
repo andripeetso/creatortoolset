@@ -314,6 +314,49 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             await AccountPush.took(deviceToken)
         }
     }
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Orientation.allowed
+    }
+}
+
+/// Orientations the current screen allows. The app stays portrait except while reading or filming a script.
+@MainActor
+enum Orientation {
+    private(set) static var allowed: UIInterfaceOrientationMask = .portrait
+    private static var landscapeTokens: Set<UUID> = []
+
+    /// Call on a screen's appear and disappear with its own token so rotating stays on across full-screen covers.
+    static func allowLandscape(_ on: Bool, token: UUID) {
+        if on {
+            landscapeTokens.insert(token)
+            apply(.allButUpsideDown)
+        } else {
+            landscapeTokens.remove(token)
+            // wait a turn so a presented cover (PrompterRecorder) can claim its token before snapping back to portrait
+            Task { @MainActor in
+                if landscapeTokens.isEmpty { apply(.portrait) }
+            }
+        }
+    }
+
+    private static func apply(_ mask: UIInterfaceOrientationMask) {
+        guard allowed != mask else { return }
+        allowed = mask
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for window in scene.windows {
+                var vc = window.rootViewController
+                while let presented = vc?.presentedViewController {
+                    vc?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    vc = presented
+                }
+                vc?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+            if mask == .portrait, scene.interfaceOrientation != .portrait {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait))
+            }
+        }
+    }
 }
 
 /// Now and then iOS gives the app a moment in the background: to resume an upload that was waiting, and to look for

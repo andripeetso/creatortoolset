@@ -7,6 +7,7 @@ import UIKit
 /// and the scroll's speed. The screen stays awake while it is open.
 struct ScriptReaderView: View {
     let session: WorkshopSession
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage("scriptTextSize") private var textSize = 26.0
     @AppStorage("scriptSpeed") private var speed = ScrollSpeed.base
     @State private var docs: [WorkshopDoc]?
@@ -15,22 +16,30 @@ struct ScriptReaderView: View {
     @State private var playing = false
     @State private var recorder = false
     @State private var sizing = false
+    @State private var orientationToken = UUID()
+
+    private var landscape: Bool { verticalSizeClass == .compact }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let description {
-                DisclosureGroup {
-                    Text(description).font(.callout).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
-                } label: {
-                    Text("Post description").font(.footnote).foregroundStyle(.secondary)
+        // AnyLayout keeps ScriptText's identity and scroll position across portrait ↔ landscape rotation
+        let layout = landscape ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        layout {
+            VStack(spacing: 0) {
+                if let description {
+                    DisclosureGroup {
+                        Text(description).font(.callout).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    } label: {
+                        Text("Post description").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .tint(Color.secondary)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
                 }
-                .tint(Color.secondary)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 6)
+                script
             }
-            script
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             controls
         }
         .navigationTitle(session.title)
@@ -53,9 +62,13 @@ struct ScriptReaderView: View {
         .fullScreenCover(isPresented: $recorder) {
             PrompterRecorder(docs: docs ?? [], size: $textSize, speed: $speed)
         }
-        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            Orientation.allowLandscape(true, token: orientationToken)
+        }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            Orientation.allowLandscape(false, token: orientationToken)
             playing = false
         }
     }
@@ -88,7 +101,8 @@ struct ScriptReaderView: View {
     }
 
     private var controls: some View {
-        HStack {
+        let layout = landscape ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+        return layout {
             RoundControl(label: playing ? "Pause scrolling" : "Scroll the script") { playing.toggle() } content: {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
             }
@@ -106,9 +120,9 @@ struct ScriptReaderView: View {
             Spacer()
             SpeedControl(speed: $speed)
         }
-        .padding(.horizontal, 40)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, landscape ? 12 : 40)
+        .padding(.top, landscape ? 16 : 12)
+        .padding(.bottom, landscape ? 16 : 8)
         .background(.bar)
     }
 
