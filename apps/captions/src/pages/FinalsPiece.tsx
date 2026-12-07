@@ -373,6 +373,20 @@ export function PieceEditor({
   const describeRunning = describeStarting || describeJob?.status === "running" || !!linked?.describing?.length;
   const activeDescribeTargets = describeJob?.status === "running" ? describeJob.targets : (linked?.describing ?? []);
 
+  // Hydrate any in-flight standalone or cross-device describe job when opening the piece.
+  useEffect(() => {
+    let live = true;
+    setDescribeJob(null);
+    void getFinalsDescribeStatus(piece.id)
+      .then((st) => {
+        if (live && st.status === "running") setDescribeJob(st);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [piece.id]);
+
   // Poll while a describe job is running so completed descriptions appear as each version finishes.
   const shouldPollDescribe = describeJob?.status === "running" || !!linked?.describing?.length;
   useEffect(() => {

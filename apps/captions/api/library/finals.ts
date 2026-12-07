@@ -252,18 +252,20 @@ export function finalsLinkedTo(sessionId: string, docId: string, mainDocId: stri
 
 const POST_LIMIT = 2200;
 
-/** Mirror a Workshop version post description into the matching Finals piece_item (if the caller owns its library). */
-export function syncFinalsItemDescription(itemId: string, owner: string, text: string | null): boolean {
+/** Mirror a Workshop version post description into the matching Finals piece_item (if the caller owns the library or created the piece). */
+export async function syncFinalsItemDescription(itemId: string, owner: string, text: string | null): Promise<boolean> {
   const d = libraryDb();
   const row = d
     .prepare(
-      `SELECT i.id, p.library_id, i.post_description FROM piece_items i JOIN pieces p ON p.id = i.piece_id
+      `SELECT i.id, p.library_id, p.created_by, i.post_description FROM piece_items i JOIN pieces p ON p.id = i.piece_id
        WHERE i.id = ? AND p.trashed_at IS NULL`,
     )
-    .get(itemId) as { id: string; library_id: string; post_description: string | null } | undefined;
-  if (!row || libraryRole(owner, row.library_id) !== "owner") return false;
+    .get(itemId) as { id: string; library_id: string; created_by: string | null; post_description: string | null } | undefined;
+  if (!row) return false;
+  const as = await addRole(owner, row.library_id);
+  if (as !== "owner" && !(as === "member" && row.created_by === owner)) return false;
   const next = text && text.trim() ? text.trim().slice(0, POST_LIMIT) : null;
-  if (next === (row.post_description ?? null)) return false;
+  if (next === (row.post_description ?? null)) return true;
   d.prepare("UPDATE piece_items SET post_description = ? WHERE id = ?").run(next, itemId);
   emitEvent("library.changed", {});
   announce(owner, "library");

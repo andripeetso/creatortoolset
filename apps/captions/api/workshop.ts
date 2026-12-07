@@ -39,8 +39,8 @@ import { perplexityComplete, type ResearchAnswer, type ResearchDepth } from "./l
 import { keyFor } from "./my-keys";
 import { AUDIT_JSON_SCHEMA, AUDIT_SYSTEM, MAC_RESEARCH, MAX_AUDIT_CHARS, RESEARCH_QUESTION_SYSTEM, auditEdits, auditSummaryText, documentAudit, parseAuditResult, postAuditText, splitSources } from "./lib/workshop/audit";
 import { partialTurn } from "./lib/workshop/stream-json";
-import { bumpUsage, canSee, findUser } from "./users";
-import { scriptsOwnerFor, sharedWith } from "./lib/workspaces";
+import { bumpUsage, canSee, findUser, mayChange, mayUse } from "./users";
+import { scriptsOwnerFor, sharedWith, workspaceOf as teamWorkspaceOf, workspacePermissionsOf } from "./lib/workspaces";
 import { currentWorkspaceId, inCurrentWorkspace, listWorkspaceId } from "./lib/workspace-scope";
 import { deleteWorkspaceContents, WorkspaceBusy, workspaceContents } from "./lib/workspace-delete";
 import type { ClaudeSession, ClipRef, FileRef, GenerateInput, ImageRef, PastedRef, TurnStep } from "./lib/workshop/types";
@@ -1826,7 +1826,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
       if (blockIds.includes("caption")) {
         const after = await readDoc(session.id, target.id);
         if (after && ask.captionFor) {
-          syncFinalsItemDescription(ask.captionFor, session.owner, after.captions?.[ask.captionFor]?.text ?? null);
+          await syncFinalsItemDescription(ask.captionFor, session.owner, after.captions?.[ask.captionFor]?.text ?? null);
         } else if (after && libraryDb().prepare("SELECT 1 FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL LIMIT 1").get(session.id)) {
           announce(session.owner, "library");
         }
@@ -3403,7 +3403,7 @@ workshopApp.patch("/sessions/:id/docs/:docId", async (c) => {
     if (!doc) return c.json({ error: "Not found" }, 404);
     if (patch.captions) {
       for (const [key, text] of Object.entries(patch.captions)) {
-        syncFinalsItemDescription(key, meta.owner, text);
+        await syncFinalsItemDescription(key, meta.owner, text);
       }
     }
     if (patch.caption !== undefined && libraryDb().prepare("SELECT 1 FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL LIMIT 1").get(meta.id)) {
@@ -3534,6 +3534,7 @@ export interface FinalsDescribeJob {
 }
 
 const finalsDescribeJobs = new Map<string, FinalsDescribeJob>();
+const describeJobKey = (owner: string, pieceId: string) => `${owner}:${pieceId}`;
 const DESCRIBE_JOB_TTL_MS = 30 * 60_000;
 
 function pruneDescribeJobs() {
@@ -3570,7 +3571,7 @@ export async function workshopFinalsFor(username: string): Promise<Record<string
       if (text) versions[it.id] = { text, label: it.label ?? own?.label, author: own?.author ?? "user" };
     }
     const share = shares.find(([, s]) => s.finals?.pieceId === row.id);
-    const job = finalsDescribeJobs.get(row.id);
+    const job = finalsDescribeJobs.get(describeJobKey(username, row.id));
     const describing = job && job.status === "running" && job.owner === username ? job.targets.filter((k) => !job.completed.includes(k)) : undefined;
     out[row.id] = {
       description: doc?.caption?.text ?? "",
@@ -3606,7 +3607,7 @@ function normPieceKey(raw?: string | null): string {
     .replace(/\.[a-z0-9]{2,5}$/i, "")
     .replace(/[\s._-]+(v\d+|version[\s._-]*\d+|final[\s._-]*\d*|cut[\s._-]*\d*|draft[\s._-]*\d*)$/i, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "");
+    .replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 /** Find a matching Workshop session for a Finals piece across explicit links, share links, and session titles/folders. */
@@ -3714,10 +3715,61 @@ async function describeFinalsStandalone(
     const text = (captionEdit && "text" in captionEdit ? captionEdit.text : plan.reply).trim();
     if (!text) throw new Error("The AI returned an empty post description");
     written.set(item.id, text);
-    syncFinalsItemDescription(item.id, user.username, text);
+    if (!(await syncFinalsItemDescription(item.id, user.username, text))) {
+      throw new Error("Could not save post description");
+    }
     job.completed.push(item.id);
     job.updatedAt = Date.now();
   }
+}
+
+async function canWriteWorkshop(user: SessionUser, projectId?: string | null): Promise<boolean> {
+  let wsId = projectId ?? undefined;
+  if (!wsId) {
+    try {
+      wsId = (await currentWorkspaceId(user)) ?? teamWorkspaceOf(user.username)?.id;
+    } catch {
+      wsId = undefined;
+    }
+  }
+  const perms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
+  return mayUse(user, "workshop", perms) && mayChange(user, "workshop", perms);
+}
+
+function startFinalsDescribeJob(
+  pieceId: string,
+  user: SessionUser,
+  targets: string[],
+  sessionId: string | undefined,
+  lockOwners: string[],
+  run: (job: FinalsDescribeJob) => Promise<void>,
+): FinalsDescribeJob {
+  const job: FinalsDescribeJob = {
+    owner: user.username,
+    status: "running",
+    targets,
+    completed: [],
+    sessionId,
+    updatedAt: Date.now(),
+  };
+  finalsDescribeJobs.set(describeJobKey(user.username, pieceId), job);
+  announce(user.username, "library");
+
+  void inJob(lockOwners, async () => {
+    try {
+      await run(job);
+      job.status = "done";
+    } catch (e) {
+      job.status = "error";
+      job.error = errorMessage(e);
+    } finally {
+      job.current = undefined;
+      job.updatedAt = Date.now();
+      announce(user.username, "library");
+    }
+  }, sessionId ?? pieceId);
+
+  return job;
 }
 
 /** Mounted under /api/library (boot.ts), so it sits behind the Media Library tool gate. */
@@ -3728,7 +3780,7 @@ workshopLibraryApp.get("/workshop", async (c) => c.json({ pieces: await workshop
 workshopLibraryApp.get("/finals/:pieceId/describe", (c) => {
   pruneDescribeJobs();
   const user = c.get("user");
-  const job = finalsDescribeJobs.get(c.req.param("pieceId"));
+  const job = finalsDescribeJobs.get(describeJobKey(user.username, c.req.param("pieceId")));
   if (!job || job.owner !== user.username) return c.json({ status: "idle", targets: [], completed: [] });
   return c.json({
     status: job.status,
@@ -3756,7 +3808,7 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
     versionKeys?: unknown;
   } | null;
 
-  const existingJob = finalsDescribeJobs.get(pieceId);
+  const existingJob = finalsDescribeJobs.get(describeJobKey(user.username, pieceId));
   if (existingJob && existingJob.owner === user.username && existingJob.status === "running") {
     return c.json({ ok: true, status: "running", targets: existingJob.targets, completed: existingJob.completed, sessionId: existingJob.sessionId }, 202);
   }
@@ -3771,7 +3823,8 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
   const piece = await finalsPieceForDescribe(pieceId, user.username);
   if (piece) {
     if (!piece.items.length) return c.json({ error: "This piece has no versions yet" }, 400);
-    const linked = await findWorkshopForFinals(piece, user, hintSessionId);
+    const rawLinked = (await canWriteWorkshop(user)) ? await findWorkshopForFinals(piece, user, hintSessionId) : null;
+    const linked = rawLinked && (await canWriteWorkshop(user, rawLinked.meta.projectId)) ? rawLinked : null;
     if (linked && !piece.workshopSession) {
       await linkFinalsPiece(piece.id, linked.meta.id, linked.doc.id, user.username, finalsKindOf(linked.doc.kind));
     }
@@ -3783,77 +3836,63 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
       if (!hit) return c.json({ error: "Version not found" }, 404);
       targets = [hit];
     } else {
-      const wanted = all ? piece.items : piece.items.length === 1 ? piece.items : piece.items;
+      const wanted = all ? piece.items : piece.items.slice(0, 1);
       targets = rewrite ? wanted : wanted.filter((it) => !existingText(it));
       if (!targets.length) return c.json({ ok: true, status: "done", targets: [], completed: [], sessionId: linked?.meta.id });
     }
 
-    const job: FinalsDescribeJob = {
-      owner: user.username,
-      status: "running",
-      targets: targets.map((t) => t.id),
-      completed: [],
-      sessionId: linked?.meta.id,
-      updatedAt: Date.now(),
-    };
-    finalsDescribeJobs.set(pieceId, job);
-    announce(user.username, "library");
-
-    void inJob([user.username], async () => {
-      try {
-        if (linked) {
-          const ownerRecord = findUser(linked.meta.owner);
-          if (!ownerRecord) throw new Error("Session owner not found");
-          const runMeta = turnAi ? { ...linked.meta, ai: turnAi } : linked.meta;
-          const mainId = (await mainPiece(linked.meta.id))?.id;
-          for (const item of targets) {
-            job.current = item.id;
-            job.updatedAt = Date.now();
-            const currentDoc = (await readDoc(linked.meta.id, linked.doc.id)) ?? linked.doc;
-            const allVersions = await captionVersionsList(linked.meta.id, currentDoc.id, mainId, currentDoc, targets.map((t) => t.id));
-            const target = allVersions.find((v) => v.key === item.id) ?? {
-              key: item.id,
-              label: [piece.label, item.label].filter(Boolean).join(" · "),
-              facts: [item.title ? `file ${item.title}` : "", item.kind ?? "", item.n ? `version ${item.n}` : ""].filter(Boolean).join(", "),
-            };
-            const started = await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite);
-            if (!started) throw new Error("Content Workshop is busy with another message right now");
-            const turnErr = await lastTurnError(linked.meta.id);
-            if (turnErr) throw new Error(turnErr);
-            job.completed.push(item.id);
-            job.updatedAt = Date.now();
-          }
-        } else {
-          await describeFinalsStandalone(piece, targets, user, rewrite, job);
+    const job = startFinalsDescribeJob(pieceId, user, targets.map((t) => t.id), linked?.meta.id, [user.username], async (j) => {
+      if (linked) {
+        const ownerRecord = findUser(linked.meta.owner);
+        if (!ownerRecord) throw new Error("Session owner not found");
+        const runMeta = turnAi ? { ...linked.meta, ai: turnAi } : linked.meta;
+        const mainId = (await mainPiece(linked.meta.id))?.id;
+        for (const item of targets) {
+          j.current = item.id;
+          j.updatedAt = Date.now();
+          const currentDoc = (await readDoc(linked.meta.id, linked.doc.id)) ?? linked.doc;
+          const allVersions = await captionVersionsList(linked.meta.id, currentDoc.id, mainId, currentDoc, targets.map((t) => t.id));
+          const target = allVersions.find((v) => v.key === item.id) ?? {
+            key: item.id,
+            label: [piece.label, item.label].filter(Boolean).join(" · "),
+            facts: [item.title ? `file ${item.title}` : "", item.kind ?? "", item.n ? `version ${item.n}` : ""].filter(Boolean).join(", "),
+          };
+          const started = await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite);
+          if (!started) throw new Error("Content Workshop is busy with another message right now");
+          const turnErr = await lastTurnError(linked.meta.id);
+          if (turnErr) throw new Error(turnErr);
+          j.completed.push(item.id);
+          j.updatedAt = Date.now();
         }
-        job.status = "done";
-        job.current = undefined;
-        job.updatedAt = Date.now();
-      } catch (e) {
-        job.status = "error";
-        job.error = errorMessage(e);
-        job.current = undefined;
-        job.updatedAt = Date.now();
-      } finally {
-        announce(user.username, "library");
+      } else {
+        await describeFinalsStandalone(piece, targets, user, rewrite, j);
       }
-    }, linked?.meta.id ?? pieceId);
+    });
 
     return c.json({ ok: true, status: "running", targets: job.targets, completed: job.completed, sessionId: job.sessionId }, 202);
   }
 
   // Plug-in studio Finals piece (not in core SQLite pieces): route directly to its Workshop session when provided
   if (hintSessionId) {
+    if (!(await canWriteWorkshop(user))) return c.json({ error: "Content Workshop is not writable for your account", code: "READ_ONLY" }, 403);
     const meta = await ownedSession(hintSessionId, user);
     const ownerRecord = meta ? findUser(meta.owner) : null;
     const main = meta ? await mainPiece(meta.id) : null;
     const doc = meta ? ((hintDocId && (await readDoc(meta.id, hintDocId))) || main) : null;
     if (!meta || !ownerRecord || !doc) return c.json({ error: "Not found" }, 404);
-    const rawList = Array.isArray(body?.versionKeys)
-      ? body.versionKeys
-          .filter((x): x is { key: string; label?: string } => !!x && typeof x === "object" && typeof (x as { key?: unknown }).key === "string" && VERSION_KEY.test((x as { key: string }).key))
-          .slice(0, 12)
-      : [];
+    if (!(await canWriteWorkshop(user, meta.projectId))) return c.json({ error: "Content Workshop is not writable for your account", code: "READ_ONLY" }, 403);
+
+    const rawList: Array<{ key: string; label?: string }> = [];
+    if (Array.isArray(body?.versionKeys)) {
+      for (const x of body.versionKeys) {
+        if (typeof x === "string" && VERSION_KEY.test(x)) rawList.push({ key: x });
+        else if (x && typeof x === "object" && typeof (x as { key?: unknown }).key === "string" && VERSION_KEY.test((x as { key: string }).key)) {
+          const label = typeof (x as { label?: unknown }).label === "string" ? (x as { label: string }).label : undefined;
+          rawList.push({ key: (x as { key: string }).key, label });
+        }
+        if (rawList.length >= 12) break;
+      }
+    }
     const targetKeys = all && rawList.length
       ? rawList.map((x) => ({ key: x.key, label: typeof x.label === "string" && x.label.trim() ? x.label.trim() : customVersionLabel(x.key) }))
       : versionKey
@@ -3864,53 +3903,31 @@ workshopLibraryApp.post("/finals/:pieceId/describe", async (c) => {
       : targetKeys;
     if (!filtered.length) return c.json({ ok: true, status: "done", targets: [], completed: [], sessionId: meta.id });
 
-    const job: FinalsDescribeJob = {
-      owner: user.username,
-      status: "running",
-      targets: filtered.map((t) => t.key),
-      completed: [],
-      sessionId: meta.id,
-      updatedAt: Date.now(),
-    };
-    finalsDescribeJobs.set(pieceId, job);
     const runMeta = turnAi ? { ...meta, ai: turnAi } : meta;
-
-    void inJob([meta.owner, user.username], async () => {
-      try {
-        for (const t of filtered) {
-          job.current = t.key;
-          job.updatedAt = Date.now();
-          const currentDoc = (await readDoc(meta.id, doc.id)) ?? doc;
-          if (t.key === "__main__") {
-            const now = Date.now();
-            const ask: ChatMessage = { id: randomUUID(), role: "user", text: rewrite ? "Another take of the post description." : "Write the post description.", at: now, docId: currentDoc.id, auto: true, status: "done" };
-            const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: currentDoc.id, status: "thinking" };
-            if (!(await startTurn(meta.id, [ask, reply]))) throw new Error("Content Workshop is busy with another message right now");
-            await runTurn(runMeta, sessionOf(ownerRecord), ask, reply.id);
-          } else {
-            const allVersions = await captionVersionsList(meta.id, currentDoc.id, main?.id, currentDoc, filtered.map((x) => x.key));
-            const target = allVersions.find((v) => v.key === t.key) ?? { key: t.key, label: t.label, facts: "post description version" };
-            if (!(await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite))) {
-              throw new Error("Content Workshop is busy with another message right now");
-            }
+    const job = startFinalsDescribeJob(pieceId, user, filtered.map((t) => t.key), meta.id, [meta.owner, user.username], async (j) => {
+      for (const t of filtered) {
+        j.current = t.key;
+        j.updatedAt = Date.now();
+        const currentDoc = (await readDoc(meta.id, doc.id)) ?? doc;
+        if (t.key === "__main__") {
+          const now = Date.now();
+          const ask: ChatMessage = { id: randomUUID(), role: "user", text: rewrite ? "Another take of the post description." : "Write the post description.", at: now, docId: currentDoc.id, auto: true, status: "done" };
+          const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: currentDoc.id, status: "thinking" };
+          if (!(await startTurn(meta.id, [ask, reply]))) throw new Error("Content Workshop is busy with another message right now");
+          await runTurn(runMeta, sessionOf(ownerRecord), ask, reply.id);
+        } else {
+          const allVersions = await captionVersionsList(meta.id, currentDoc.id, main?.id, currentDoc, filtered.map((x) => x.key));
+          const target = allVersions.find((v) => v.key === t.key) ?? { key: t.key, label: t.label, facts: "post description version" };
+          if (!(await describeVersion(runMeta, ownerRecord, currentDoc, target, allVersions, rewrite))) {
+            throw new Error("Content Workshop is busy with another message right now");
           }
-          const turnErr = await lastTurnError(meta.id);
-          if (turnErr) throw new Error(turnErr);
-          job.completed.push(t.key);
-          job.updatedAt = Date.now();
         }
-        job.status = "done";
-        job.current = undefined;
-        job.updatedAt = Date.now();
-      } catch (e) {
-        job.status = "error";
-        job.error = errorMessage(e);
-        job.current = undefined;
-        job.updatedAt = Date.now();
-      } finally {
-        announce(user.username, "library");
+        const turnErr = await lastTurnError(meta.id);
+        if (turnErr) throw new Error(turnErr);
+        j.completed.push(t.key);
+        j.updatedAt = Date.now();
       }
-    }, meta.id);
+    });
 
     return c.json({ ok: true, status: "running", targets: job.targets, completed: job.completed, sessionId: meta.id }, 202);
   }

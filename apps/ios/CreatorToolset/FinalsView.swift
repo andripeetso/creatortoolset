@@ -63,12 +63,15 @@ extension API {
         return answer.pieces.reversed()
     }
 
-    func describeFinalsPiece(_ pieceId: String, versionKey: String? = nil, all: Bool = false, rewrite: Bool = false,
-                             sessionId: String? = nil, versionKeys: [String]? = nil) async throws -> FinalsDescribeStatus {
+    func describeFinalsPiece(_ pieceId: String, versionKey: String? = nil, versionLabel: String? = nil, all: Bool = false, rewrite: Bool = false,
+                             sessionId: String? = nil, versionKeys: [(key: String, label: String)]? = nil) async throws -> FinalsDescribeStatus {
         var body: [String: Any] = ["all": all, "rewrite": rewrite]
         if let versionKey { body["versionKey"] = versionKey }
+        if let versionLabel { body["versionLabel"] = versionLabel }
         if let sessionId { body["sessionId"] = sessionId }
-        if let versionKeys, !versionKeys.isEmpty { body["versionKeys"] = versionKeys }
+        if let versionKeys, !versionKeys.isEmpty {
+            body["versionKeys"] = versionKeys.map { ["key": $0.key, "label": $0.label] }
+        }
         let encoded = pieceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pieceId
         let data = try await send("/api/library/finals/\(encoded)/describe", method: "POST", json: body)
         return try JSONDecoder().decode(FinalsDescribeStatus.self, from: data)
@@ -1327,10 +1330,11 @@ struct FinalDetailView: View {
             let status = try await api.describeFinalsPiece(
                 pieceId,
                 versionKey: all || paged ? nil : current?.key,
+                versionLabel: all || paged ? nil : current.map { shortTitle(for: $0) },
                 all: all,
                 rewrite: rewrite,
                 sessionId: sessionId,
-                versionKeys: all ? items.compactMap(\.key) : nil
+                versionKeys: all ? items.compactMap { it in it.key.map { (key: $0, label: shortTitle(for: it)) } } : nil
             )
             describeStatus = status
             if let sid = status.sessionId { liveSessionId = sid }

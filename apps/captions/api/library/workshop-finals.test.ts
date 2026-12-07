@@ -126,8 +126,8 @@ describe("Two-way Finals <-> Workshop post description sync", () => {
     expect(parseTurnInput({ docId: "doc-123456", text: "Write caption", captionFor: "../escape" }).captionFor).toBeUndefined();
 
     const { syncFinalsItemDescription, finalsPieceForDescribe } = await import("./finals");
-    expect(syncFinalsItemDescription("pci_1", "someone-else", "Should not write")).toBe(false);
-    expect(syncFinalsItemDescription("pci_1", "tiny-owner", "Synced from workshop")).toBe(true);
+    expect(await syncFinalsItemDescription("pci_1", "someone-else", "Should not write")).toBe(false);
+    expect(await syncFinalsItemDescription("pci_1", "tiny-owner", "Synced from workshop")).toBe(true);
 
     const loaded = await finalsPieceForDescribe("pce_own", "tiny-owner");
     expect(loaded?.items[0]?.postDescription).toBe("Synced from workshop");
