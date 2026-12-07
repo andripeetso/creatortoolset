@@ -171,6 +171,9 @@ struct VersionPlaces: Decodable {
     let quick: String?
     let root: Root?
     let cached: Bool?
+    /// nil when omitted by an older server, false when the server explicitly returned `"proxy": null` (local-only),
+    /// true when `/play` has a server-hosted copy.
+    let hasServerPlay: Bool?
 
     struct Root: Decodable {
         let key: String
@@ -179,8 +182,25 @@ struct VersionPlaces: Decodable {
         var label: [String: Any] { server.map { ["key": key, "name": name, "server": $0] } ?? ["key": key, "name": name] }
     }
 
-    init(tries: [String], bytes: Int64, quick: String? = nil, root: Root? = nil, cached: Bool? = nil) {
-        (self.tries, self.bytes, self.quick, self.root, self.cached) = (tries, bytes, quick, root, cached)
+    private struct Proxy: Decodable { let bytes: Int64? }
+    private enum CodingKeys: String, CodingKey { case tries, bytes, quick, root, cached, proxy }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tries = try c.decode([String].self, forKey: .tries)
+        bytes = try c.decode(Int64.self, forKey: .bytes)
+        quick = try c.decodeIfPresent(String.self, forKey: .quick)
+        root = try c.decodeIfPresent(Root.self, forKey: .root)
+        cached = try c.decodeIfPresent(Bool.self, forKey: .cached)
+        if c.contains(.proxy) {
+            hasServerPlay = (try? c.decodeIfPresent(Proxy.self, forKey: .proxy)) != nil
+        } else {
+            hasServerPlay = nil
+        }
+    }
+
+    init(tries: [String], bytes: Int64, quick: String? = nil, root: Root? = nil, cached: Bool? = nil, hasServerPlay: Bool? = nil) {
+        (self.tries, self.bytes, self.quick, self.root, self.cached, self.hasServerPlay) = (tries, bytes, quick, root, cached, hasServerPlay)
     }
 }
 
@@ -257,6 +277,8 @@ final class Places: @unchecked Sendable {
     private var told = Set<String>()
     /// the path this Mac's check confirmed here for each version (by server, library and version), for Show in Finder
     private var confirmedHere: [String: String] = [:]
+    /// whether the server's last places answer reported `"proxy": null` (no server-hosted `/play` copy)
+    private var localOnlyKnown: [String: Bool] = [:]
     /// shares being connected; the next try and the tries that failed; those that need a password
     private var connecting = Set<String>()
     private var nextTry: [String: (at: Date, failed: Int)] = [:]
@@ -312,15 +334,18 @@ final class Places: @unchecked Sendable {
     }
 
     /// Whether the network disk at `mount` answers. A disk away answers no at once, until a `fresh` check (the 5 s
-    /// look) says otherwise; else the last check while under 5 s old, or a new one waited for at most `deadline`. One
-    /// check at a time per disk: a caller waits for the one running.
-    func answers(_ mount: String, fresh: Bool = false, deadline: TimeInterval = 2) -> Bool {
+    /// look, or opening media for playback) says otherwise; else the last check while under 5 s old, or a new one waited
+    /// for at most `deadline`. One check at a time per disk: a caller waits for the one running.
+    func answers(_ mount: String, fresh: Bool = false, deadline: TimeInterval = 2, markAwayOnTimeout: Bool = true) -> Bool {
         lock.lock()
         let wasAway = away.contains(mount)
         if let running = inflight[mount] {
             lock.unlock()
-            if wasAway { return false }
-            guard running.wait(timeout: .now() + deadline) == .success else { markAway(mount); return false }
+            if !fresh && wasAway { return false }
+            guard running.wait(timeout: .now() + deadline) == .success else {
+                if markAwayOnTimeout { markAway(mount) }
+                return false
+            }
             return !isAway(mount: mount)
         }
         if !fresh && (wasAway || checkedAt[mount].map { Date().timeIntervalSince($0) < 5 } == true) {
@@ -343,7 +368,10 @@ final class Places: @unchecked Sendable {
             running.leave()
             if was == ok { notify() }   // also an answer that came after the deadline: back
         }
-        guard running.wait(timeout: .now() + deadline) == .success else { markAway(mount); return false }
+        guard running.wait(timeout: .now() + deadline) == .success else {
+            if markAwayOnTimeout { markAway(mount) }
+            return false
+        }
         return !isAway(mount: mount)
     }
 
@@ -410,9 +438,10 @@ final class Places: @unchecked Sendable {
     /// Mac's cache (`cached`: its path, ProxyCache.file) says so beside that with its ctlocal address, or is `cached` when
     /// nothing else is known; either way `proxyPath` is that path (Show proxy in Finder, Copy proxy path).
     func check(_ versions: [String: VersionPlaces], granted: [String] = [], roots: [MediaFiles.RootGrant] = MediaFiles.rootGrants,
-               size: @escaping (String) -> Int64? = Places.size, cached: (String) -> String? = { _ in nil }) -> Checked {
+               firstRead: Bool = false, size: @escaping (String) -> Int64? = Places.size, cached: (String) -> String? = { _ in nil }) -> Checked {
         let disks = diskList()
         let known = shares
+        var checkedDisks: [String: Bool] = [:]
         var out = Checked()
         for (id, v) in versions {
             let tries = v.tries.filter(MediaFiles.isPlainMedia)
@@ -424,17 +453,26 @@ final class Places: @unchecked Sendable {
                 // a volume not mounted here is away; a path elsewhere is on the system disk
                 let disk = Self.disk(of: path, in: disks)
                 if disk == nil && path.hasPrefix("/Volumes/") { sawAway = true; continue }
-                if let disk, disk.network && !answers(disk.path) { sawAway = true; continue }
+                if let disk, disk.network {
+                    let ok = checkedDisks[disk.path] ?? answers(
+                        disk.path,
+                        fresh: firstRead,
+                        deadline: firstRead ? firstReadDeadline : quickDeadline,
+                        markAwayOnTimeout: !firstRead
+                    )
+                    checkedDisks[disk.path] = ok
+                    if !ok { sawAway = true; continue }
+                }
                 let place = disk ?? PlaceDisk(path: "/", key: nil, name: "System disk")
-                switch MediaFiles.gate(path, granted: granted, roots: roots, places: self) {
+                switch MediaFiles.gate(path, granted: granted, roots: roots, places: self, firstRead: firstRead) {
                 case .file(let real, _):
-                    guard let bytes = guarded(real, { size(real) }) else { sawAway = true; continue }
+                    guard let bytes = guarded(real, firstRead: firstRead, { size(real) }) else { sawAway = true; continue }
                     if bytes == v.bytes { found = (path, place, true) }
                 case .status(503), .diskAway: sawAway = true
                 case .status(404): break   // inside the granted folders, not there
                 case .status(403):
                     allGranted = false
-                    guard let bytes = guarded(path, { size(path) }) else { sawAway = true; continue }
+                    guard let bytes = guarded(path, firstRead: firstRead, { size(path) }) else { sawAway = true; continue }
                     if bytes == v.bytes { found = (path, place, false) }
                 case .status: break   // 415: a media name for another kind of file
                 }
@@ -491,8 +529,11 @@ final class Places: @unchecked Sendable {
     /// server afterwards (POST …/places), each once per run, with the quick fingerprint when the server has none.
     /// With `cache` (a server elsewhere), each version's proxy in the cache of the window's account there (ProxyCache);
     /// when the server doesn't answer (no internet), those alone.
+    /// `firstRead`: opening media for editing/playback — bypasses stale non-`here` cache entries and waits patiently for
+    /// waking network shares instead of giving up at `quickDeadline`.
     func answerCheck(library: String, versions: [String], site: Site, device: String?, cache: Bool = false,
-                     granted: [String] = [], roots: [MediaFiles.RootGrant] = MediaFiles.rootGrants) async -> [String: Any] {
+                     granted: [String] = [], roots: [MediaFiles.RootGrant] = MediaFiles.rootGrants,
+                     firstRead: Bool = false) async -> [String: Any] {
         guard let device, let encoded = device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return ["versions": [String: Any]()] }
         // asked first: an answer kept for one account is never handed to the next
         let (account, offline) = cache ? await ProxyCache.account(site) : (nil, false)
@@ -521,7 +562,12 @@ final class Places: @unchecked Sendable {
         var hits: [(String, [String: Any])] = []
         lock.withLock {
             for v in Set(versions) {
-                if let k = kept["\(server)|\(library)|\(v)"], Date().timeIntervalSince(k.at) < 10 { hits.append((v, k.check)) } else { ask.append(v) }
+                if let k = kept["\(server)|\(library)|\(v)"], Date().timeIntervalSince(k.at) < 10,
+                   !firstRead || ((k.check["state"] as? String) == "here" && k.check["needs"] == nil) {
+                    hits.append((v, k.check))
+                } else {
+                    ask.append(v)
+                }
             }
         }
         for (v, entry) in hits {
@@ -531,17 +577,21 @@ final class Places: @unchecked Sendable {
         guard !ask.isEmpty else { return ["versions": out] }
         let list: PlacesList?
         do {
-            list = try await site.get("/api/library/\(library)/places?device=\(encoded)&versions=\(ask.joined(separator: ","))", timeout: 4)
+            list = try await site.get("/api/library/\(library)/places?device=\(encoded)&versions=\(ask.joined(separator: ","))", timeout: firstRead ? 10 : 4)
         } catch is URLError {
             return alone(versions)
         } catch {
+            AppLog.write("[places] GET /api/library/\(library)/places failed: \(error.localizedDescription)")
             list = nil
         }
         let tries = list?.versions ?? [:]
         let checked = await withCheckedContinuation { c in
-            calls.async { c.resume(returning: self.check(tries, granted: granted, roots: roots, cached: cached)) }
+            calls.async { c.resume(returning: self.check(tries, granted: granted, roots: roots, firstRead: firstRead, cached: cached)) }
         }
         lock.withLock {
+            for (v, vp) in tries {
+                localOnlyKnown["\(site.base.absoluteString)|\(library)|\(v)"] = (vp.hasServerPlay == false)
+            }
             for (v, check) in checked.answer {
                 kept["\(server)|\(library)|\(v)"] = (Date(), check)
                 out[v] = check
@@ -555,6 +605,11 @@ final class Places: @unchecked Sendable {
     /// The path this Mac's places check last confirmed here for a version on `server` (nil: none, or no longer here).
     func confirmed(server: URL, library: String, version: String) -> String? {
         lock.withLock { confirmedHere["\(server.absoluteString)|\(library)|\(version)"] }
+    }
+
+    /// Whether the server's last places answer reported no server-hosted playable copy (`proxy: null`) for this version.
+    func isLocalOnly(server: URL, library: String, version: String) -> Bool {
+        lock.withLock { localOnlyKnown["\(server.absoluteString)|\(library)|\(version)"] == true }
     }
 
     /// POST …/places with what this check learnt that the server wasn't told this run: granted files only (`check`).

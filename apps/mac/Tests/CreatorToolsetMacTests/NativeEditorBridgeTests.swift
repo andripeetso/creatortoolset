@@ -1545,6 +1545,136 @@ final class NativeEditorBridgeTests: XCTestCase {
 
         bridge.terminateSynchronously()
     }
+
+    @MainActor
+    func testLocalFirstWakingNetworkDiskCrossWorkspaceAndNoPlayForLocalOnly() async throws {
+        let dir = testFolder("native-editor-local-first-smb")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suite = "native-editor-local-first-\(UUID().uuidString)"
+        let savedDefaults = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        defer {
+            MediaFiles.defaults = savedDefaults
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let footageDir = dir.appendingPathComponent("Footage", isDirectory: true)
+        try FileManager.default.createDirectory(at: footageDir, withIntermediateDirectories: true)
+        let rushesClip = footageDir.appendingPathComponent("rushes.mp4")
+        try Data(repeating: 0x44, count: 512).write(to: rushesClip)
+        let otherServerDir = dir.appendingPathComponent("OtherServer", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherServerDir, withIntermediateDirectories: true)
+        let otherServerClip = otherServerDir.appendingPathComponent("foreign.mp4")
+        try Data(repeating: 0x55, count: 256).write(to: otherServerClip)
+
+        let fake = FakeSite()
+        let serverKey = MediaFiles.serverKey(fake.url)
+        // Granted folder belongs to another workspace (`proj_other`) on the same server.
+        MediaFiles.setServerFolders(
+            [.init(id: "f_other_ws", path: footageDir.path, workspaces: ["proj_other"], use: "media")],
+            server: serverKey
+        )
+        MediaFiles.allow(footageDir.path, server: serverKey)
+        // Folder granted only to a different server must stay blocked.
+        MediaFiles.setServerFolders(
+            [.init(id: "f_foreign", path: otherServerDir.path, workspaces: ["*"], use: "media")],
+            server: "other.tinyacrobatics.test"
+        )
+        MediaFiles.allow(otherServerDir.path, server: "other.tinyacrobatics.test")
+
+        func jsonString(_ obj: Any) -> String {
+            let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        fake.answer = { req in
+            if req.method == "GET", req.path.hasPrefix("/api/library/media/"), req.path.hasSuffix("/play") {
+                return (409, #"{"error":"Not ready"}"#)
+            }
+            if req.method == "GET", req.path == "/api/editor/ed_smb/drafts/v1/native-bundle" {
+                return (200, #"""
+                {
+                  "editId": "ed_smb",
+                  "editName": "Tiny Acrobatics Edit",
+                  "draftName": "v1",
+                  "title": "Draft 1",
+                  "workspaceId": "tenant_1",
+                  "projectId": "proj_current",
+                  "readOnly": false,
+                  "draft": {
+                    "timeline": {
+                      "version": 1,
+                      "sources": {
+                        "ver_rushes": { "versionId": "ver_rushes", "mediaKind": "video", "name": "rushes.mp4" },
+                        "ver_unplugged": { "versionId": "ver_unplugged", "mediaKind": "video", "name": "offline.mp4" },
+                        "ver_foreign": { "versionId": "ver_foreign", "mediaKind": "video", "name": "foreign.mp4" }
+                      },
+                      "tracks": []
+                    }
+                  },
+                  "versions": [{ "name": "v1", "title": "Draft 1", "active": true }],
+                  "takesIndex": [],
+                  "chatId": null,
+                  "libraries": [{ "id": "lib_1", "name": "Main Library" }]
+                }
+                """#)
+            }
+            if req.method == "GET", req.path.hasPrefix("/api/library/lib_1/places?") {
+                return (200, jsonString([
+                    "versions": [
+                        "ver_rushes": ["tries": [rushesClip.path], "bytes": 512, "proxy": NSNull()],
+                        "ver_unplugged": ["tries": ["/Volumes/UnpluggedNAS/offline.mp4"], "bytes": 900, "proxy": NSNull()],
+                        "ver_foreign": ["tries": [otherServerClip.path], "bytes": 256, "proxy": NSNull()],
+                    ],
+                ]))
+            }
+            return (200, "{}")
+        }
+
+        var shareReachable = false
+        let realDir = try XCTUnwrap(MediaFiles.realPath(dir.path))
+        let places = Places(
+            diskList: { [PlaceDisk(path: "/", key: "system"), PlaceDisk(path: realDir, key: "smb://office-nas/footage", network: true, name: "footage", server: "office-nas")] },
+            lookup: { _ in shareReachable }
+        )
+        // Mark the network share away beforehand (simulating an earlier >2 s SMB hiccup).
+        XCTAssertFalse(places.answers(realDir, fresh: true))
+        XCTAssertTrue(places.isAway(mount: realDir))
+        // Share is reachable again when the user opens the draft.
+        shareReachable = true
+
+        let token = try NativeEditorRPC.generateToken()
+        let control = MockControlServer(token: token) { _ in ["ok": true, "result": [:]] }
+
+        let bridge = NativeEditorBridge()
+        bridge.mediaCacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        bridge.places = places
+        bridge.deviceIdForServer = { _ in "dev_test_mac" }
+        let site = Site(base: fake.url, cookies: [])
+        bridge.getSite = { site }
+        bridge.getBaseURL = { fake.url }
+        bridge.attachForTesting(port: control.port, token: token)
+
+        let openReply = await bridge.handleAsk(
+            #"native-editor:open:{"editId":"ed_smb","draftName":"v1","rect":{"visible":true,"x":0,"y":96,"width":1200,"height":700,"interactive":true,"holes":[]}}"#
+        )
+        XCTAssertEqual(openReply["ok"] as? Bool, true)
+        bridge.stopPolling()
+
+        let openCall = try XCTUnwrap(control.calls.first { $0.method == "ct.session.open" })
+        let mediaMap = try XCTUnwrap(openCall.params["mediaMap"] as? [String: [String: Any]])
+        // 1. Waking network disk + cross-workspace grant on same server resolves directly to local original.
+        XCTAssertEqual(mediaMap["ver_rushes"]?["file_path"] as? String, rushesClip.resolvingSymlinksInPath().path)
+        // 2. Unplugged local-only clip and other-server folder remain unresolved locally.
+        XCTAssertNil(mediaMap["ver_unplugged"])
+        XCTAssertNil(mediaMap["ver_foreign"])
+        // 3. ZERO /play requests were made for any local-only (proxy: null) clip.
+        let playReqs = fake.requests.filter { $0.path.hasPrefix("/api/library/media/") && $0.path.hasSuffix("/play") }
+        XCTAssertTrue(playReqs.isEmpty, "Local-only (proxy: null) clips must never hit /play, got \(playReqs.map(\.path))")
+
+        bridge.terminateSynchronously()
+    }
 }
 
 

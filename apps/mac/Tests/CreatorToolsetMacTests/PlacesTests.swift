@@ -438,4 +438,59 @@ final class PlacesTests: XCTestCase {
         let getsAfter = site.requests.filter { $0.method == "GET" && $0.path.hasPrefix("/api/library/lib1/places") }.count
         XCTAssertEqual(getsAfter, getsBefore)
     }
+
+    func testFirstReadRecoversFromStaleAwayAndTracksLocalOnlyProxyNull() async throws {
+        let orig = root.appendingPathComponent("rushes.mp4")
+        try Data(repeating: 5, count: 1024).write(to: orig)
+
+        var shouldAnswer = false
+        var lookupDelay: TimeInterval = 0
+        let places = Places(
+            diskList: { [PlaceDisk(path: self.root.path, key: self.share, network: true, name: "footage", server: "office-nas")] },
+            lookup: { _ in
+                if lookupDelay > 0 { Thread.sleep(forTimeInterval: lookupDelay) }
+                return shouldAnswer
+            }
+        )
+        places.quickDeadline = 0.15
+        places.firstReadDeadline = 1.0
+
+        let site = FakeSite()
+        site.answer = { r in
+            if r.path.hasPrefix("/api/library/lib1/places") {
+                return r.method == "GET" ? (200, #"""
+                {
+                  "versions": {
+                    "v_local": { "tries": ["\#(orig.path)"], "bytes": 1024, "quick": "q1", "proxy": null },
+                    "v_proxied": { "tries": ["/Volumes/Unplugged/clip.mp4"], "bytes": 512, "quick": "q2", "proxy": { "bytes": 256 } }
+                  }
+                }
+                """#) : (200, "{}")
+            }
+            return (200, "{}")
+        }
+        let mac = Site(base: site.url, cookies: [])
+
+        // Mark network disk away and poison the 10 s kept cache with an "away" answer.
+        XCTAssertFalse(places.answers(root.path, fresh: true))
+        let stale = await places.answerCheck(library: "lib1", versions: ["v_local", "v_proxied"], site: mac, device: "dev1", granted: [root.path], roots: [])
+        XCTAssertEqual(((stale["versions"] as? [String: Any])?["v_local"] as? [String: Any])?["state"] as? String, "away")
+        XCTAssertTrue(places.isLocalOnly(server: site.url, library: "lib1", version: "v_local"))
+        XCTAssertFalse(places.isLocalOnly(server: site.url, library: "lib1", version: "v_proxied"))
+
+        // Share wakes slowly (> quickDeadline, < firstReadDeadline).
+        shouldAnswer = true
+        lookupDelay = 0.25
+
+        // Quick check still sees cached away.
+        let stillCached = await places.answerCheck(library: "lib1", versions: ["v_local"], site: mac, device: "dev1", granted: [root.path], roots: [])
+        XCTAssertEqual(((stillCached["versions"] as? [String: Any])?["v_local"] as? [String: Any])?["state"] as? String, "away")
+
+        // firstRead bypasses stale away cache, waits patiently for the waking share, and resolves locally.
+        let recovered = await places.answerCheck(library: "lib1", versions: ["v_local"], site: mac, device: "dev1", granted: [root.path], roots: [], firstRead: true)
+        let entry = try XCTUnwrap((recovered["versions"] as? [String: Any])?["v_local"] as? [String: Any])
+        XCTAssertEqual(entry["state"] as? String, "here")
+        XCTAssertEqual(entry["path"] as? String, orig.path)
+        XCTAssertFalse(places.isAway(mount: root.path))
+    }
 }

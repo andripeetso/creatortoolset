@@ -1488,11 +1488,11 @@ final class NativeEditorBridge {
         for sources: [String: [String: Any]],
         existingHints: [String: String] = [:],
         site: Site,
-        workspace: String?,
         libraryIds: [String],
         extraGranted: [String]
-    ) async -> [String: String] {
+    ) async -> (hints: [String: String], localOnly: Set<String>) {
         var hints = existingHints
+        var localOnly = Set<String>()
         var remaining: [String] = []
         var seen = Set<String>()
         for (key, source) in sources {
@@ -1505,15 +1505,22 @@ final class NativeEditorBridge {
                   seen.insert(ver).inserted else { continue }
             remaining.append(ver)
         }
-        guard !remaining.isEmpty else { return hints }
+        guard !remaining.isEmpty else { return (hints, localOnly) }
 
         let device = deviceIdForServer?(site.base) ?? DeviceVault.deviceID(for: site.base.host ?? "")
-        guard let device, !device.isEmpty else { return hints }
+        guard let device, !device.isEmpty else {
+            AppLog.write("[native-editor] places skipped: no device id for \(MediaFiles.serverKey(site.base))")
+            return (hints, localOnly)
+        }
 
         let libs = libraryIds.isEmpty ? await discoverLibraryIds(site: site) : libraryIds
-        guard !libs.isEmpty else { return hints }
+        guard !libs.isEmpty else {
+            AppLog.write("[native-editor] places skipped: no libraries for \(MediaFiles.serverKey(site.base))")
+            return (hints, localOnly)
+        }
 
-        let granted = MediaFiles.granted(server: MediaFiles.serverKey(site.base), workspace: workspace) + extraGranted
+        // Match Shell.swift places:check: all allowed folders for this server (server /places enforces ACLs).
+        let granted = MediaFiles.granted(server: MediaFiles.serverKey(site.base), workspace: nil) + extraGranted
         var answered = Set<String>()
         for libId in libs where isValidNativeEditorID(libId) {
             guard !remaining.isEmpty else { break }
@@ -1525,9 +1532,14 @@ final class NativeEditorBridge {
                     site: site,
                     device: device,
                     cache: false,
-                    granted: granted
+                    granted: granted,
+                    firstRead: true
                 )
-                guard let versions = reply["versions"] as? [String: [String: Any]] else { continue }
+                let versions = (reply["versions"] as? [String: [String: Any]]) ?? [:]
+                for ver in batch where places.isLocalOnly(server: site.base, library: libId, version: ver) {
+                    localOnly.insert(ver)
+                    answered.insert(ver)
+                }
                 for (ver, entry) in versions {
                     answered.insert(ver)
                     if (entry["state"] as? String) == "here",
@@ -1535,12 +1547,17 @@ final class NativeEditorBridge {
                        let path = entry["path"] as? String,
                        !path.isEmpty {
                         hints[ver] = path
+                    } else {
+                        let state = (entry["state"] as? String) ?? "unknown"
+                        let needs = (entry["needs"] as? String).map { " needs=\($0)" } ?? ""
+                        let localTag = localOnly.contains(ver) ? " localOnly=true" : ""
+                        AppLog.write("[native-editor] local media unresolved for \(ver) in \(libId): state=\(state)\(needs)\(localTag)")
                     }
                 }
             }
             remaining.removeAll { answered.contains($0) }
         }
-        return hints
+        return (hints, localOnly)
     }
 
     /// Resolves timeline/take/drop/relink sources via local-first `Places` hints then `NativeEditorMedia`.
@@ -1548,18 +1565,17 @@ final class NativeEditorBridge {
         _ sources: [String: [String: Any]],
         existingHints: [String: String] = [:],
         site: Site,
-        workspace: String?,
+        workspace _: String?,
         libraryIds: [String],
         editId: String?,
         generation: UInt64
     ) async -> [String: NativeEditorMedia.ResolvedMedia] {
         guard !sources.isEmpty else { return [:] }
         let extraGranted = extraAllowedPaths?() ?? []
-        let mergedHints = await resolvePlacesHints(
+        let placesResult = await resolvePlacesHints(
             for: sources,
             existingHints: existingHints,
             site: site,
-            workspace: workspace,
             libraryIds: libraryIds,
             extraGranted: extraGranted
         )
@@ -1567,10 +1583,11 @@ final class NativeEditorBridge {
         return await NativeEditorMedia.resolveSourcesMedia(
             sources,
             site: site,
-            workspace: workspace,
-            libraryId: libraryIds.first,
+            workspace: nil,
+            libraryIds: libraryIds,
             editId: editId,
-            hintedPaths: mergedHints,
+            hintedPaths: placesResult.hints,
+            localOnlyVersions: placesResult.localOnly,
             extraGranted: extraGranted,
             cacheRoot: mediaCacheRoot,
             places: places

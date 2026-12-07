@@ -255,7 +255,7 @@ enum NativeEditorMedia {
         let serverKey = MediaFiles.serverKey(server)
         guard MediaFiles.isPlain(path) else { return nil }
         let granted = MediaFiles.granted(server: serverKey, workspace: workspace) + extraGranted
-        guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places) else {
+        guard case .file(let real, _) = MediaFiles.gate(path, granted: granted, cache: proxyCacheFolder, places: places, firstRead: true) else {
             return nil
         }
         return real
@@ -279,8 +279,10 @@ enum NativeEditorMedia {
         site: Site,
         workspace: String? = nil,
         libraryId: String? = nil,
+        libraryIds: [String] = [],
         editId: String? = nil,
         hintedOriginalPath: String? = nil,
+        skipRemotePlay: Bool = false,
         extraGranted: [String] = [],
         cacheRoot: URL? = nil,
         places: Places = .shared,
@@ -363,10 +365,15 @@ enum NativeEditorMedia {
         }
 
         // 3. Check confirmed local original path or ProxyCache for this server/account
-        let candidates = [
-            hintedOriginalPath,
-            libraryId.flatMap { places.confirmed(server: site.base, library: $0, version: rawVersion) },
-        ].compactMap { $0 }
+        var candidates: [String] = []
+        if let hintedOriginalPath { candidates.append(hintedOriginalPath) }
+        var seenLibs = Set<String>()
+        for lib in (libraryId.map { [$0] } ?? []) + libraryIds where seenLibs.insert(lib).inserted {
+            if let confirmed = places.confirmed(server: site.base, library: lib, version: rawVersion),
+               !candidates.contains(confirmed) {
+                candidates.append(confirmed)
+            }
+        }
         for candidate in candidates {
             if let real = resolveLocalOriginal(
                 candidate,
@@ -390,6 +397,11 @@ enum NativeEditorMedia {
             return ResolvedMedia(filePath: cached.path, proxyPath: nil)
         }
 
+        // Server explicitly reported proxy: null (local-only clip) — never hit /play.
+        if skipRemotePlay {
+            return nil
+        }
+
         guard let downloaded = await downloadMedia(
             versionId: rawVersion,
             kind: "play",
@@ -408,8 +420,10 @@ enum NativeEditorMedia {
         site: Site,
         workspace: String? = nil,
         libraryId: String? = nil,
+        libraryIds: [String] = [],
         editId: String? = nil,
         hintedOriginalPath: String? = nil,
+        skipRemotePlay: Bool = false,
         extraGranted: [String] = [],
         cacheRoot: URL? = nil,
         places: Places = .shared,
@@ -421,8 +435,10 @@ enum NativeEditorMedia {
             site: site,
             workspace: workspace,
             libraryId: libraryId,
+            libraryIds: libraryIds,
             editId: editId,
             hintedOriginalPath: hintedOriginalPath,
+            skipRemotePlay: skipRemotePlay,
             extraGranted: extraGranted,
             cacheRoot: cacheRoot,
             places: places,
@@ -457,8 +473,10 @@ enum NativeEditorMedia {
         site: Site,
         workspace: String? = nil,
         libraryId: String? = nil,
+        libraryIds: [String] = [],
         editId: String? = nil,
         hintedPaths: [String: String] = [:],
+        localOnlyVersions: Set<String> = [],
         extraGranted: [String] = [],
         cacheRoot: URL? = nil,
         maxConcurrency: Int = defaultMaxConcurrency,
@@ -477,10 +495,11 @@ enum NativeEditorMedia {
         }
 
         // Serialize source dictionaries to Sendable Data blobs so Swift 5.10 / strict concurrency stays clean
-        let entries: [(key: String, data: Data, hint: String?)] = sources.compactMap { key, dict in
+        let entries: [(key: String, data: Data, hint: String?, skipRemotePlay: Bool)] = sources.compactMap { key, dict in
             guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
             let ver = (dict["versionId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key
-            return (key, data, hintedPaths[ver] ?? hintedPaths[key])
+            let skip = localOnlyVersions.contains(ver) || localOnlyVersions.contains(key)
+            return (key, data, hintedPaths[ver] ?? hintedPaths[key], skip)
         }
 
         let limit = max(1, maxConcurrency)
@@ -499,8 +518,10 @@ enum NativeEditorMedia {
                         site: site,
                         workspace: workspace,
                         libraryId: libraryId,
+                        libraryIds: libraryIds,
                         editId: editId,
                         hintedOriginalPath: item.hint,
+                        skipRemotePlay: item.skipRemotePlay,
                         extraGranted: extraGranted,
                         cacheRoot: cacheRoot,
                         places: places,
@@ -525,8 +546,10 @@ enum NativeEditorMedia {
         site: Site,
         workspace: String? = nil,
         libraryId: String? = nil,
+        libraryIds: [String] = [],
         editId: String? = nil,
         hintedPaths: [String: String] = [:],
+        localOnlyVersions: Set<String> = [],
         extraGranted: [String] = [],
         cacheRoot: URL? = nil,
         maxConcurrency: Int = defaultMaxConcurrency,
@@ -538,8 +561,10 @@ enum NativeEditorMedia {
             site: site,
             workspace: workspace,
             libraryId: libraryId,
+            libraryIds: libraryIds,
             editId: editId,
             hintedPaths: hintedPaths,
+            localOnlyVersions: localOnlyVersions,
             extraGranted: extraGranted,
             cacheRoot: cacheRoot,
             maxConcurrency: maxConcurrency,
