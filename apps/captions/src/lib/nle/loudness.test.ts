@@ -101,8 +101,12 @@ function tl(): NleTimeline {
 
 describe("Normalize Audio Levels", () => {
   const m = new Map<string, Measured>([["voice", flat(20, -20)], ["quiet", flat(20, -26)]]);
-  it("targets by track", () => {
-    expect([normTarget("A1"), normTarget("A4"), normTarget("A2")]).toEqual([-15, -30, -14]);
+  it("targets by track (A1 voice -16, A2 music -30, A3..A9 SFX -24)", () => {
+    expect(normTarget("A1")).toBe(-16);
+    expect(normTarget("A2")).toBe(-30);
+    for (const track of ["A3", "A4", "A5", "A6", "A7", "A8", "A9"]) {
+      expect(normTarget(track), track).toBe(-24);
+    }
   });
   it("Independent: each clip to the target", () => {
     const out = normalize(tl(), ["v1", "v2"], -15, false, m);

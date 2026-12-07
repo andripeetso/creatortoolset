@@ -29,7 +29,7 @@ import { editDir, ownerOf, readEdit, readStep, saveDraft, saveEdit, saveStep, so
 import { finishedProfile, styleBlock } from "./styles";
 import { ask, onComputer } from "../work/on-computer";
 import { emptyTracks, sourceOf } from "./timeline";
-import { brollOf, librarySounds, placeSfx, sfxMoments, SFX_DB, type SfxSound } from "./sfx";
+import { brollOf, hydrateSoundOnsets, librarySounds, placeSfx, sfxMoments, SFX_DB, type SfxSound } from "./sfx";
 
 /**
  * The AI Editor's plan: an edit that is not cut around what is said. The person's own AI writes the edit as shots on a
@@ -1887,7 +1887,7 @@ export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedV
   if (signal.aborted) return;
   // the library's sound effects when the edit's sound set is the library's; a pack's set is not placed yet
   const lib = (db.prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined)?.library_id;
-  const sfx = edit.bundle?.sfxSet === "library" && lib ? { sounds: librarySounds(lib), broll: brollOf(plan.shots.flatMap((s) => ("source" in s.src ? [s.src.source] : []))) } : null;
+  const sfx = edit.bundle?.sfxSet === "library" && lib ? { sounds: await hydrateSoundOnsets(lib), broll: brollOf(plan.shots.flatMap((s) => ("source" in s.src ? [s.src.source] : []))) } : null;
   const timeline = planTimeline(plan, sources, `${edit.name} ${variant}`, sfx);
   if (!timeline.tracks.V1.items.length) throw new Error(`Nothing in ${variant}'s plan can be shown`);
   // the AI's cut waits for its look before Review (critique.ts); round 2 (after Critique's one silent fix) marks due: 2 so it never loops

@@ -28,6 +28,7 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
+import { masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { atempo, renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
@@ -1176,17 +1177,20 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
 
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
-    // the music on A2, the sound effects on A3..A9 and the rest of A1 mix under the speaker's sound (sfxMix); with none the sound is levelled as before
+    // Calibrate the concatenated A1 voice bus to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice.
+    const voiceLufs = heard ? await measureConcatVoiceLufs(listFile) : null;
+    const voiceGainDb = voiceBusGainDb(voiceLufs);
+    const { bed, pre: voicePre } = voiceBusPreFilter(heard, voiceGainDb);
     const audioTracks = trackIdsOf(tl.tracks, "A");
-    const sfx = sfxMix(tl, files, 1, "[0:a]", audioTracks, (it) => !under.has(it as RenderItem) && !silent.has(it.src));
-    // nothing heard at all: silence stays silence, as levelling it divides by zero (plan-render.ts does the same)
-    const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
+    const sfx = sfxMix(tl, files, 1, bed, audioTracks, (it) => !under.has(it as RenderItem) && !silent.has(it.src));
+    const postMixGainDb = !heard && sfx ? voiceBusGainDb(await measureMixedLufs(listFile, sfx)) : 0;
+    const master = masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb });
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
       ...(sfx?.inputs ?? []),
-      ...(sfx
-        ? ["-filter_complex", `${sfx.filter};[sfxm]${norm}[a]`, "-map", "0:v", "-map", "[a]"]
-        : ["-af", norm]),
+      ...(master.afOnly
+        ? ["-af", master.afOnly]
+        : ["-filter_complex", master.filter, "-map", "0:v", "-map", "[a]"]),
       "-c:v", "copy", "-ar", "48000",
       "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",

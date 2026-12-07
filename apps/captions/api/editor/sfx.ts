@@ -1,11 +1,12 @@
+import { existsSync } from "node:fs";
 import type { EditPlan } from "../../contracts/edit-plan";
 import type { SfxStyle } from "../../contracts/editor-policy";
 import { SFX_TYPES, type SfxType } from "../../contracts/sfx";
 import type { TimelineSource } from "../../contracts/editor";
 import { SOUNDS } from "../../contracts/library";
-import { libraryDb } from "../library/db";
+import { blobs, libraryDb } from "../library/db";
 import { sfxTypeOf } from "../library/sfx-type";
-import type { ProbeSummary } from "../library/media/probe";
+import { probeAudioOnsetS, type ProbeSummary } from "../library/media/probe";
 import { sourceOf } from "./timeline";
 
 const isType = (x: string): x is SfxType => (SFX_TYPES as readonly string[]).includes(x);
@@ -208,22 +209,64 @@ const effectSql = `(EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id = a.id A
   OR a.id IN (SELECT ci.asset_id FROM collection_items ci JOIN collections c ON c.id = ci.collection_id
     WHERE c.library_id = a.library_id AND c.parent_id IS NULL AND c.name = '${SOUNDS.effect.folder}'))`;
 
-/** The library's sounds with a measured length, newest first (as the music lookup), each with its type. */
+const ONSET_ALIGN_TYPES = new Set<SfxType>(["whoosh", "riser", "swipe", "hit", "pop", "transition"]);
+const onsetCache = new Map<string, number>();
+
+/** The library's sounds with a measured length, newest first (as the music lookup), each with its type and onset lead-in. */
 export function librarySounds(libraryId: string): SfxSound[] {
   const db = libraryDb();
   const rows = db
     .prepare(`SELECT v.id, a.title, v.probe, v.source_key FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ${effectSql} ORDER BY a.created_at DESC LIMIT 200`)
-    .all(libraryId) as Array<{ id: string; title: string; probe: string | null }>;
+    .all(libraryId) as Array<{ id: string; title: string; probe: string | null; source_key: string | null }>;
   const tagsOf = db.prepare("SELECT tag FROM asset_tags WHERE asset_id = (SELECT asset_id FROM asset_versions WHERE id = ?)");
   const out: SfxSound[] = [];
   for (const r of rows) {
     if (!r.probe) continue;
+    const probe = JSON.parse(r.probe) as ProbeSummary;
     const tags = (tagsOf.all(r.id) as Array<{ tag: string }>).map((t) => t.tag);
-    const src = sourceOf(r.id, r.title, JSON.parse(r.probe) as ProbeSummary);
+    const src = sourceOf(r.id, r.title, probe);
     if (src.dur <= 0) continue;
-    out.push({ src, type: typeOf(tags, r.title, src.dur / src.fps) });
+    const onsetS =
+      typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS) && probe.onsetS > 0
+        ? probe.onsetS
+        : onsetCache.get(r.id);
+    out.push({
+      src,
+      type: typeOf(tags, r.title, src.dur / src.fps),
+      ...(typeof onsetS === "number" && onsetS > 0 ? { onsetS } : {}),
+    });
   }
   return out;
+}
+
+/**
+ * Lazily computes & caches `onsetS` on existing library SFX whose `ProbeSummary` predates onset probing,
+ * persists it back to `asset_versions.probe` so future calls are synchronous, and returns `librarySounds(libraryId)`.
+ */
+export async function hydrateSoundOnsets(libraryId: string): Promise<SfxSound[]> {
+  const db = libraryDb();
+  const rows = db
+    .prepare(`SELECT v.id, v.probe, v.source_key FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND ${effectSql} ORDER BY a.created_at DESC LIMIT 200`)
+    .all(libraryId) as Array<{ id: string; probe: string | null; source_key: string | null }>;
+  const updateProbe = db.prepare("UPDATE asset_versions SET probe = ? WHERE id = ?");
+  for (const r of rows) {
+    if (!r.probe || !r.source_key) continue;
+    const probe = JSON.parse(r.probe) as ProbeSummary;
+    if (typeof probe.onsetS === "number" && Number.isFinite(probe.onsetS)) continue;
+    if (onsetCache.has(r.id)) continue;
+    if (probe.duration <= 0 || probe.duration > 10) continue;
+    const localPath = await blobs.localCopy(r.source_key).catch(() => "");
+    if (!localPath || !existsSync(localPath)) continue;
+    const measured = await probeAudioOnsetS(localPath, probe.duration);
+    if (measured === undefined) continue;
+    onsetCache.set(r.id, measured);
+    try {
+      updateProbe.run(JSON.stringify({ ...probe, onsetS: measured }), r.id);
+    } catch {
+      /* read-only or concurrent DB error: in-memory cache still holds it */
+    }
+  }
+  return librarySounds(libraryId);
 }
 
 /** The version ids among `ids` whose asset is B-roll as the library sorted it. */
@@ -340,7 +383,8 @@ export function placeSfx(
     }
     if (!pick) continue;
     const targetRec = Math.round(m.at * fps);
-    const onsetS = typeof pick.onsetS === "number" && Number.isFinite(pick.onsetS) && pick.onsetS > 0 ? pick.onsetS : 0;
+    const alignOnset = !pick.type || ONSET_ALIGN_TYPES.has(pick.type);
+    const onsetS = alignOnset && typeof pick.onsetS === "number" && Number.isFinite(pick.onsetS) && pick.onsetS > 0 ? pick.onsetS : 0;
     const onsetFrames = Math.round(onsetS * fps);
     const rec = Math.max(0, targetRec - onsetFrames);
     const trimInTl = Math.max(0, onsetFrames - targetRec);

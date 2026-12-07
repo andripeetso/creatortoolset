@@ -6,6 +6,7 @@ import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } 
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo } from "../library/media/run";
+import { masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
@@ -478,12 +479,14 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         },
       },
     };
-    // the music (A2) and sound effects (A3..A9) mix under the shots' sound (sfxMix)
+    // Calibrate the concatenated A1 voice bus to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice.
+    const voiceLufs = heard ? await measureConcatVoiceLufs(listFile, signal) : null;
+    const voiceGainDb = voiceBusGainDb(voiceLufs);
+    const { bed, pre: voicePre } = voiceBusPreFilter(heard, voiceGainDb);
     const audioOverlays = trackIdsOf(a2Tl.tracks, "A", true);
-    const sfx = sfxMix(a2Tl, files, 1, "[0:a]", audioOverlays, (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
-    // nothing heard at all (every shot's sound off, no song, no sfx): silence stays silence, as levelling it divides by zero
-    const norm = heard || sfx ? "loudnorm=I=-14:TP=-1:LRA=11" : "anull";
-    const mix = sfx ? `${sfx.filter};[sfxm]${norm}[a]` : `[0:a]${norm}[a]`;
+    const sfx = sfxMix(a2Tl, files, 1, bed, audioOverlays, (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
+    const postMixGainDb = !heard && sfx ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
+    const mix = masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb }).filter;
     // the B-roll's inputs come after the joined shots (0) and the mixed sound (A2 + A3)
     const v2First = 1 + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
     const v2 = v2OverlayFilter(tl, files, v2First);

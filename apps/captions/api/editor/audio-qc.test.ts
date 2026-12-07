@@ -57,6 +57,7 @@ describe("parseEbur128Output", () => {
       integratedLufs: -14.0,
       truePeakDbtp: -1.5,
       maxShortTermLufs: -12.4,
+      maxMomentaryLufs: -12.4,
       lraLu: 5.4,
       sampled: false,
       issues: [],
@@ -291,19 +292,45 @@ describe("analyzeAudioQc integration and graceful degradation", () => {
     expect((await analyzeAudioQc(videoOnlyMp4, { durationS: 2, hasAudioClips: true })).issues.map((x) => x.code)).toEqual(["SILENT"]);
   }, 30_000);
 
-  it("degrades gracefully on missing files, aborted signals, and timeouts without crashing", async () => {
-    const empty = {
-      integratedLufs: null,
-      truePeakDbtp: null,
-      maxShortTermLufs: null,
-      lraLu: null,
-      sampled: false,
-      issues: [],
-    };
-    expect(await analyzeAudioQc(path.join(dir, "does-not-exist.mp4"), { hasAudioClips: true })).toEqual(empty);
+  it("detects a 150 ms transient SFX pop below the -1.0 dBTP clipping ceiling with accurate timestamp (REM-07)", async () => {
+    const popMp4 = path.join(dir, "transient-pop.mp4");
+    // 8 s steady stereo -16 LUFS tone + a 150 ms loud stereo SFX pop (~ -1.5 dBTP, below -1.0 dBTP clipping) at t = 4.0 s
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=black:s=160x90:r=10:d=8",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*440*t)|sin(2*PI*440*t):s=48000:d=8",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*1200*t)|sin(2*PI*1200*t):s=48000:d=0.15",
+      "-filter_complex",
+      "[1:a]volume=-15.5dB[bg];[2:a]volume=-1.8dB,adelay=4000:all=1[pop];[bg][pop]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.841:attack=1:release=20:level=disabled[a]",
+      "-map", "0:v", "-map", "[a]",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest",
+      popMp4,
+    ]);
+    const report = await analyzeAudioQc(popMp4, { durationS: 8, hasAudioClips: true });
+    expect(report.unchecked).toBeUndefined();
+    expect(report.truePeakDbtp!).toBeLessThanOrEqual(-1.0);
+    const spike = report.issues.find((i) => i.code === "SFX_SPIKE");
+    expect(spike).toBeDefined();
+    expect(spike!.atS).toBeDefined();
+    expect(Math.abs(spike!.atS! - 4.0)).toBeLessThanOrEqual(0.35);
+  }, 30_000);
+
+  it("reports unchecked: true with error on missing, corrupt, or aborted media instead of silent pass", async () => {
+    const missing = await analyzeAudioQc(path.join(dir, "does-not-exist.mp4"), { hasAudioClips: true });
+    expect(missing.unchecked).toBe(true);
+    expect(missing.error).toMatch(/not found/i);
+    expect(missing.issues).toEqual([]);
+
+    const corruptPath = path.join(dir, "corrupt.mp4");
+    execFileSync("sh", ["-c", `printf "not-a-valid-mp4-container" > "${corruptPath}"`]);
+    const corrupt = await analyzeAudioQc(corruptPath, { hasAudioClips: true });
+    expect(corrupt.unchecked).toBe(true);
+    expect(corrupt.error).toBeTruthy();
 
     const ac = new AbortController();
     ac.abort();
-    expect(await analyzeAudioQc(path.join(dir, "clean.mp4"), { hasAudioClips: true, signal: ac.signal })).toEqual(empty);
+    const aborted = await analyzeAudioQc(path.join(dir, "clean.mp4"), { hasAudioClips: true, signal: ac.signal });
+    expect(aborted.unchecked).toBe(true);
+    expect(aborted.error).toMatch(/aborted/i);
   });
 });

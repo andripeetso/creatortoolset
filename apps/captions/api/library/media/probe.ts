@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { promisify } from "node:util";
 import { ffprobeCommand } from "../../ffmpeg-runtime";
 import { blobs, libraryDb } from "../db";
-import { ffmpeg, runMediaBuffer, spawnKillable } from "./run";
+import { ffmpeg, runMediaBuffer, runMediaTool, spawnKillable } from "./run";
 
 const execFileAsync = promisify(execFile);
 
@@ -42,6 +42,8 @@ export interface ProbeSummary {
   country?: string;
   /** the library's own turn on top of `rotation` (the AI's or the person's, api/library/turn.ts); never read from the file */
   turn?: number;
+  /** Peak audio onset/impact lead-in time (seconds) for short audio/SFX clips (<= 10 s), used by SFX placement alignment. */
+  onsetS?: number;
 }
 
 const TIMECODE = /^\d\d:\d\d:\d\d[:;]\d\d$/;
@@ -195,6 +197,80 @@ export async function ebmlDocType(file: string): Promise<"matroska" | "webm" | n
   return null;
 }
 
+/** Maximum clip duration (seconds) probed for SFX onset/peak lead-in alignment. */
+const MAX_ONSET_PROBE_S = 10;
+
+/**
+ * Probes the peak audio onset/impact time (seconds) of a short audio/SFX clip (<= 10 s) using
+ * 20 ms mono RMS windows (4000 Hz PCM). Finds the first peak plateau within 3 dB of the maximum
+ * RMS and returns its center clamped to `[0, dur - 0.05]`, or `0` for instant-attack clips (< 30 ms).
+ * Returns `undefined` if decoding fails or duration exceeds 10 s.
+ */
+export async function probeAudioOnsetS(file: string, durationS?: number): Promise<number | undefined> {
+  if (typeof durationS === "number" && Number.isFinite(durationS) && (durationS <= 0 || durationS > MAX_ONSET_PROBE_S)) {
+    return undefined;
+  }
+  const sampleRate = 4000;
+  const windowSamples = 80; // 20 ms at 4000 Hz
+  const windowSec = windowSamples / sampleRate;
+  try {
+    const res = await runMediaTool(
+      ["-nostdin", "-vn", "-t", String(MAX_ONSET_PROBE_S), "-i", file, "-ac", "1", "-ar", String(sampleRate), "-f", "s16le", "pipe:1"],
+      { soon: true, captureStdout: true, timeoutMs: 8_000 },
+    );
+    if (res.aborted || res.timedOut || res.code !== 0 || res.stdout.length < windowSamples * 2) {
+      return undefined;
+    }
+    const buf = res.stdout;
+    const totalSamples = Math.floor(buf.length / 2);
+    const totalWindows = Math.floor(totalSamples / windowSamples);
+    if (totalWindows <= 0) return undefined;
+
+    const rms = new Float64Array(totalWindows);
+    let maxRms = 0;
+    for (let w = 0; w < totalWindows; w++) {
+      let sumSq = 0;
+      const base = w * windowSamples;
+      for (let i = 0; i < windowSamples; i++) {
+        const s = buf.readInt16LE((base + i) * 2) / 32768;
+        sumSq += s * s;
+      }
+      const val = Math.sqrt(sumSq / windowSamples);
+      rms[w] = val;
+      if (val > maxRms) maxRms = val;
+    }
+    if (maxRms < 1e-4) return 0;
+
+    // First peak plateau within -3 dB (0.7079x) of max RMS, capped at 300 ms plateau so long sustains align to attack.
+    const threshold = maxRms * 0.7079;
+    let firstIdx = -1;
+    for (let w = 0; w < totalWindows; w++) {
+      if (rms[w]! >= threshold) {
+        firstIdx = w;
+        break;
+      }
+    }
+    if (firstIdx < 0) return 0;
+
+    let endIdx = firstIdx;
+    const maxEndIdx = Math.min(totalWindows - 1, firstIdx + 15);
+    while (endIdx + 1 <= maxEndIdx && rms[endIdx + 1]! >= threshold) {
+      endIdx++;
+    }
+    const centerS = ((firstIdx + endIdx) / 2 + 0.5) * windowSec;
+    const effectiveDur =
+      typeof durationS === "number" && Number.isFinite(durationS) && durationS > 0
+        ? durationS
+        : totalSamples / sampleRate;
+    const maxClamped = Math.max(0, effectiveDur - 0.05);
+    const clamped = Math.max(0, Math.min(maxClamped, centerS));
+    const rounded = Math.round(clamped * 1000) / 1000;
+    return rounded < 0.03 ? 0 : rounded;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Probes a file with ffprobe, and where it was filmed. Rejects when ffprobe fails or the file is not media. */
 export async function probe(file: string): Promise<ProbeSummary> {
   // stream groups (a HEIC's tile grid) need ffprobe 7.1; an older one on PATH refuses the option and is asked without it
@@ -212,9 +288,12 @@ export async function probe(file: string): Promise<ProbeSummary> {
     const n = await ffprobe(file, ["-select_streams", sel, "-count_packets", "-show_entries", "stream=nb_read_packets"]).then((j) => Number(j.streams?.[0]?.nb_read_packets), () => 0);
     p.duration = Math.round((n / p.fps) * 1000) / 1000 || 0;
   }
+  const isShortAudio = !!p.acodec && (!p.vcodec || !!p.cover) && p.duration > 0 && p.duration <= MAX_ONSET_PROBE_S;
+  const onsetS = isShortAudio ? await probeAudioOnsetS(file, p.duration) : undefined;
   const exif = await photoExif(file);
   return {
     ...p,
+    ...(onsetS !== undefined ? { onsetS } : {}),
     ...(p.capturedAt === undefined && exif.takenAt !== undefined ? { capturedAt: exif.takenAt, ...(exif.tz !== undefined ? { tz: exif.tz } : {}) } : {}),
     camera: exif.camera,
     country: (await countryOf(json)) || exif.country,

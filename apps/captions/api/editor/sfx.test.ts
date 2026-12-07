@@ -218,4 +218,45 @@ describe("the timeline's sound effects", () => {
   });
 });
 
+describe("real-FFmpeg SFX onset probing and ±1 frame alignment (REM-06)", () => {
+  it("probes a whoosh WAV peaking at t = 0.45 s and shifts placeSfx rec earlier so impact lands within ±1 frame of 2.00 s", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { ffmpegCommand } = await import("../ffmpeg-runtime");
+    const { probe, probeAudioOnsetS } = await import("../library/media/probe");
+
+    // Build a real 1.0 s WAV: 0.40 s silence + 0.10 s loud whoosh burst (0.40..0.50 s, peak center 0.45 s) + 0.50 s silence
+    const whooshWav = path.join(dir, "whoosh-delayed.wav");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.40",
+      "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000:duration=0.10",
+      "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.50",
+      "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]",
+      "-map", "[a]", "-c:a", "pcm_s16le",
+      whooshWav,
+    ]);
+
+    const directOnset = await probeAudioOnsetS(whooshWav, 1.0);
+    expect(directOnset).toBeDefined();
+    expect(Math.abs(directOnset! - 0.45)).toBeLessThanOrEqual(0.03);
+
+    const probed = await probe(whooshWav);
+    expect(probed.onsetS).toBeDefined();
+    expect(Math.abs(probed.onsetS! - 0.45)).toBeLessThanOrEqual(0.03);
+
+    const whoosh: SfxSound = {
+      type: "whoosh",
+      src: { versionId: "whoosh-1", name: "whoosh-delayed.wav", fps: FPS, tc: 0, dur: FPS, w: 0, h: 0 },
+      onsetS: probed.onsetS,
+    };
+    const placed = placeSfx([{ at: 2.0, prio: 3, types: ["whoosh"] }], [whoosh], FPS, 5 * FPS);
+    expect(placed).toHaveLength(1);
+    const clip = placed[0]!;
+    // Peak lands at clip.rec + onsetFrames; must be within ±1 frame of target 2.00 s (frame 60)
+    const peakFrame = clip.rec + Math.round(probed.onsetS! * FPS);
+    expect(Math.abs(peakFrame - 60)).toBeLessThanOrEqual(1);
+    expect(clip.rec / FPS).toBeCloseTo(1.55, 1);
+  }, 20_000);
+});
+
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

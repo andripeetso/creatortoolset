@@ -265,8 +265,8 @@ const playedOf = (tl: NleTimeline, it: NleItem): [number, number] => {
   return [it.in / sfps, (it.len * rateOf(tl, it)) / sfps];
 };
 
-/** Normalize's target by track, in LUFS: A1 the voice (the engine's check), A4 the music, any other −14. */
-export const normTarget = (track: string) => (track === "A1" ? -15 : track === "A4" ? -30 : -14);
+/** Normalize's target by track, in LUFS: A1 voice (−16), A2 music bed (−30), A3..A9 SFX (−24). */
+export const normTarget = (track: string) => (track === "A1" ? -16 : track === "A2" ? -30 : -24);
 
 /** The sound clips among `keys` (a picture clip's sound is its linked A clip, picked with it). */
 export const soundKeys = (tl: NleTimeline, keys: string[]) => keys.filter((k) => find(tl, k)?.track.startsWith("A"));

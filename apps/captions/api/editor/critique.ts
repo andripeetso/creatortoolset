@@ -3,7 +3,7 @@ import { existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Critique, EditPlan, IndexShot } from "../../contracts/edit-plan";
-import { isStillSource, resolveEditPolicy, timelineTrackIds, trackIdsOf, type EditFeedback, type EditPolicy, type Timeline } from "../../contracts/editor";
+import { isStillSource, resolveEditPolicy, timelineTrackIds, trackIdsOf, type AnyTrackId, type EditFeedback, type EditPolicy, type Item, type Timeline } from "../../contracts/editor";
 import { isLimitLine } from "../../contracts/plans";
 import { AiProviderError, aiFor } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
@@ -18,7 +18,7 @@ import { ffmpegCommand } from "../ffmpeg-runtime";
 import { NeedsKey, wordsOf } from "../library/transcribe";
 import { sourcePath } from "../review";
 import { ask, onComputer } from "../work/on-computer";
-import { analyzeAudioQc, type AudioQcIssue } from "./audio-qc";
+import { AUDIO_QC_THRESHOLDS, analyzeAudioQc, type AudioQcIssue, type AudioQcReport } from "./audio-qc";
 import { blackAtEnd, cutsOf, hasPictureToEnd, oddAt, probeFrameSize, TAIL_S, wordSlips, withFound, type Found } from "./checks";
 import { Waiting } from "./analyze";
 import type { StepContext } from "./engine";
@@ -375,6 +375,138 @@ export function audioQcIssuesToFound(issues: AudioQcIssue[], fps: number, endFra
   });
 }
 
+/**
+ * Deterministic round-1 audio remediation for `audio-qc` failures (`SFX_SPIKE`, `CLIPPING`,
+ * `TOO_LOUD`, `TOO_QUIET`). Adjusts clip `gain_db` on offending tracks so round 2 can re-render
+ * cleanly before filing to Review.
+ */
+export function fixAudioIssues(
+  tl: Timeline,
+  qc: AudioQcReport,
+): { timeline: Timeline; notes: string[]; changed: boolean } {
+  if (!qc.issues.length) return { timeline: tl, notes: [], changed: false };
+  const fps = Number.isFinite(tl.fps) && tl.fps > 0 ? tl.fps : 30;
+  const tracks: Timeline["tracks"] = { ...tl.tracks };
+  const cloned = new Set<AnyTrackId>();
+  const notes: string[] = [];
+  let changed = false;
+
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  const clampGain = (g: number) => Math.max(-40, Math.min(12, round1(g)));
+
+  const ensureCloned = (tid: AnyTrackId) => {
+    if (cloned.has(tid)) return;
+    const tr = tracks[tid];
+    if (!tr) return;
+    tracks[tid] = { ...tr, items: tr.items.map((it) => ({ ...it })) };
+    cloned.add(tid);
+  };
+
+  const findTargets = (trackIds: AnyTrackId[], atS: number | undefined, padS = 0.6): Array<{ tid: AnyTrackId; idx: number }> => {
+    const hits: Array<{ tid: AnyTrackId; idx: number }> = [];
+    for (const tid of trackIds) {
+      const tr = tracks[tid];
+      if (!tr || tr.mute) continue;
+      for (let idx = 0; idx < tr.items.length; idx++) {
+        const it = tr.items[idx]!;
+        if (it.enabled === false) continue;
+        if (atS === undefined) {
+          hits.push({ tid, idx });
+        } else {
+          const startS = it.rec / fps;
+          const endS = (it.rec + it.len) / fps;
+          if (atS >= startS - padS && atS <= endS + padS) hits.push({ tid, idx });
+        }
+      }
+    }
+    return hits;
+  };
+
+  const applyDelta = (targets: Array<{ tid: AnyTrackId; idx: number }>, deltaDb: number): number => {
+    let count = 0;
+    for (const { tid, idx } of targets) {
+      ensureCloned(tid);
+      const item = tracks[tid]!.items[idx] as Item | undefined;
+      if (!item) continue;
+      const cur = typeof item.gain_db === "number" && Number.isFinite(item.gain_db) ? item.gain_db : 0;
+      const next = clampGain(cur + deltaDb);
+      if (next !== cur) {
+        item.gain_db = next;
+        count++;
+        changed = true;
+      }
+    }
+    return count;
+  };
+
+  const allAudioTracks = trackIdsOf(tl.tracks, "A");
+  const sfxTracks = allAudioTracks.filter((t) => t !== "A1" && t !== "A2");
+  const nonVoiceTracks = allAudioTracks.filter((t) => t !== "A1");
+
+  for (const issue of qc.issues) {
+    if (issue.code === "SFX_SPIKE") {
+      let overshoot = 6;
+      if (qc.integratedLufs !== null) {
+        if (qc.maxShortTermLufs !== null && qc.maxShortTermLufs - qc.integratedLufs > AUDIO_QC_THRESHOLDS.sfxSpikeDeltaLu) {
+          overshoot = qc.maxShortTermLufs - qc.integratedLufs - AUDIO_QC_THRESHOLDS.sfxSpikeDeltaLu + 3;
+        } else if (qc.maxMomentaryLufs !== null && qc.maxMomentaryLufs - qc.integratedLufs > AUDIO_QC_THRESHOLDS.sfxTransientMomentaryDeltaLu) {
+          overshoot = qc.maxMomentaryLufs - qc.integratedLufs - AUDIO_QC_THRESHOLDS.sfxTransientMomentaryDeltaLu + 3;
+        }
+      }
+      const delta = -Math.max(6, Math.min(12, Math.ceil(overshoot + 2)));
+      let targets = findTargets(sfxTracks, issue.atS);
+      if (!targets.length) targets = findTargets(sfxTracks, undefined);
+      const count = applyDelta(targets, delta);
+      if (count > 0) {
+        notes.push(
+          `Audio QC auto-fix: attenuated ${count} SFX clip${count === 1 ? "" : "s"} by ${delta} dB (${issue.code}${issue.atS !== undefined ? ` at ${issue.atS.toFixed(2)}s` : ""})`,
+        );
+      }
+    } else if (issue.code === "CLIPPING") {
+      const overshoot = qc.truePeakDbtp !== null ? Math.max(0, qc.truePeakDbtp - AUDIO_QC_THRESHOLDS.clippingDbtp) : 1;
+      const delta = -Math.max(3, Math.min(8, Math.ceil(overshoot + 2)));
+      let targets = findTargets(nonVoiceTracks, issue.atS);
+      if (!targets.length) targets = findTargets(nonVoiceTracks, undefined);
+      if (!targets.length) targets = findTargets(["A1"], issue.atS);
+      if (!targets.length) targets = findTargets(["A1"], undefined);
+      const count = applyDelta(targets, delta);
+      if (count > 0) {
+        notes.push(
+          `Audio QC auto-fix: trimmed ${count} audio clip${count === 1 ? "" : "s"} by ${delta} dB (${issue.code}${issue.atS !== undefined ? ` at ${issue.atS.toFixed(2)}s` : ""})`,
+        );
+      }
+    } else if (issue.code === "TOO_LOUD") {
+      const delta =
+        qc.integratedLufs !== null
+          ? Math.max(-12, Math.min(-2, round1(-16 - qc.integratedLufs)))
+          : -4;
+      let targets = findTargets(["A1"], undefined);
+      if (!targets.length) targets = findTargets(nonVoiceTracks, undefined);
+      const count = applyDelta(targets, delta);
+      if (count > 0) {
+        notes.push(`Audio QC auto-fix: lowered mix gain by ${delta} dB across ${count} clip${count === 1 ? "" : "s"} (TOO_LOUD)`);
+      }
+    } else if (issue.code === "TOO_QUIET") {
+      const delta =
+        qc.integratedLufs !== null
+          ? Math.min(12, Math.max(2, round1(-16 - qc.integratedLufs)))
+          : 4;
+      let targets = findTargets(["A1"], undefined);
+      if (!targets.length) targets = findTargets(nonVoiceTracks, undefined);
+      const count = applyDelta(targets, delta);
+      if (count > 0) {
+        notes.push(`Audio QC auto-fix: raised mix gain by +${delta} dB across ${count} clip${count === 1 ? "" : "s"} (TOO_QUIET)`);
+      }
+    }
+  }
+
+  return {
+    timeline: changed ? { ...tl, tracks } : tl,
+    notes,
+    changed,
+  };
+}
+
 /** Every check on the rendered `file` of cut `tl`; `words`: each take's transcript, for the word checks. */
 export async function renderChecks(
   tl: Timeline,
@@ -382,6 +514,7 @@ export async function renderChecks(
   words: Record<string, { w: string; s: number; e: number }[]>,
   signal?: AbortSignal,
   policy?: EditPolicy,
+  opts?: { onAudioQc?: (qc: AudioQcReport) => void },
 ): Promise<Found[]> {
   const end = Math.max(0, ...timelineTrackIds(tl.tracks).flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.rec + i.len)));
   const flashes = await flashFrames(file, cutsOf(tl), tl.fps, signal, { width: tl.width, height: tl.height });
@@ -395,6 +528,7 @@ export async function renderChecks(
       hasAudioClips: timelineHasAudioClips(tl),
       signal,
     });
+    opts?.onAudioQc?.(qc);
     audioFound = audioQcIssuesToFound(qc.issues, tl.fps, end);
   }
   return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black, ...audioFound].sort((a, b) => a.rec - b.rec);
@@ -795,8 +929,13 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     portrait: d.timeline.height > d.timeline.width,
     totalSourceDurationS: cutDurS,
   });
-  // the checks on the render itself: named on the cut, never a reason to hold it (a check that fails to run is skipped)
-  const found = await renderChecks(d.timeline, videoFile, words, signal, policy).catch((e: Error) => {
+  // the checks on the render itself: named on the cut; deterministic audio QC issues trigger round-1 auto-remediation
+  let audioQc: AudioQcReport | null = null;
+  const found = await renderChecks(d.timeline, videoFile, words, signal, policy, {
+    onAudioQc: (qc) => {
+      audioQc = qc;
+    },
+  }).catch((e: Error) => {
     if (!signal.aborted) console.warn("[editor] render checks:", e.message);
     return [];
   });
@@ -804,6 +943,20 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     await clearCritiqueOnlyIfSet();
     return;
   }
+  const tryAudioFix = async (baseTl: Timeline, baseNotes: string[]): Promise<boolean> => {
+    if (critiqueOnly || round !== 1 || !audioQc || !audioQc.issues.length) return false;
+    const audioFixed = fixAudioIssues(baseTl, audioQc);
+    if (!audioFixed.changed) return false;
+    const { critique: _c, unchecked: _u, ...cleanDraft } = looked;
+    await saveDraft(edit.id, variant, {
+      ...cleanDraft,
+      timeline: audioFixed.timeline,
+      notes: [...baseNotes, ...audioFixed.notes],
+      due: 2,
+    });
+    enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "preview", job.actor, true, "edit_jobs");
+    return true;
+  };
   const checked = (c: Critique | undefined) => (found.length ? withFound(c ?? { ok: true, fails: [], round }, found, cut.shots, cut.fps) : c);
   // looked at already in this round by a try that stopped after it: not asked again (except on-demand critiqueOnly)
   let c = !critiqueOnly && d.critique?.round === round ? d.critique : undefined;
@@ -817,7 +970,10 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
         return;
       }
       const why = await cant(e);
-      if (why) return finish(checked(undefined), why);
+      if (why) {
+        if (await tryAudioFix(d.timeline, d.notes)) return;
+        return finish(checked(undefined), why);
+      }
       throw e;
     }
     if (signal.aborted) {
@@ -833,7 +989,10 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       fixed = await fixPlannedCut(edit, job.actor!, variant, saved, verdict, signal);
     } catch (e) {
       const why = await cant(e);
-      if (why) return finish(verdict, why.replace(/^Not checked/, "Not fixed"));
+      if (why) {
+        if (await tryAudioFix(d.timeline, d.notes)) return;
+        return finish(verdict, why.replace(/^Not checked/, "Not fixed"));
+      }
       throw e;
     }
     if (signal.aborted) return;
@@ -842,25 +1001,35 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "draft", job.actor, true, "edit_jobs");
       return;
     }
+    if (await tryAudioFix(d.timeline, d.notes)) return;
   } else if (!critiqueOnly && round === 1 && verdict && !verdict.ok && !saved) {
+    // Visuals passed and only deterministic audio QC failed: fix audio directly and re-render before Review.
+    if (c.ok && (await tryAudioFix(d.timeline, d.notes))) return;
     let fixed: { timeline: Timeline; notes: string[] } | null;
     try {
       const { fixTalkingCut } = await import("./talking-fix");
       fixed = await fixTalkingCut(edit, job.actor!, d, verdict, words, signal);
     } catch (e) {
       const why = await cant(e);
-      if (why) return finish(verdict, why.replace(/^Not checked/, "Not fixed"));
+      if (why) {
+        if (await tryAudioFix(d.timeline, d.notes)) return;
+        return finish(verdict, why.replace(/^Not checked/, "Not fixed"));
+      }
       throw e;
     }
     if (signal.aborted) return;
     if (fixed) {
+      const audioFixed = audioQc && audioQc.issues.length ? fixAudioIssues(fixed.timeline, audioQc) : null;
+      const finalTl = audioFixed?.changed ? audioFixed.timeline : fixed.timeline;
+      const finalNotes = audioFixed?.changed ? [...fixed.notes, ...audioFixed.notes] : fixed.notes;
       const { critique: _c, unchecked: _u, ...cleanDraft } = looked;
-      await saveDraft(edit.id, variant, { ...cleanDraft, timeline: fixed.timeline, notes: fixed.notes, due: 2 });
+      await saveDraft(edit.id, variant, { ...cleanDraft, timeline: finalTl, notes: finalNotes, due: 2 });
       const { syncCardsAfterCut } = await import("./cards/step");
-      await syncCardsAfterCut(edit.id, variant, fixed.timeline);
+      await syncCardsAfterCut(edit.id, variant, finalTl);
       enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "post", job.actor, true, "edit_jobs");
       return;
     }
+    if (await tryAudioFix(d.timeline, d.notes)) return;
   }
   return finish(verdict);
 }

@@ -11,8 +11,10 @@ import { attachStems, type StemSet } from "../review";
 import { findUser } from "../users";
 import type { StemClip, StemsInput } from "../work/tasks/enhance";
 import { dropTask, startTask, taskFor, taskWaitLine } from "../work/tasks";
+import { libraryDb } from "../library/db";
 import { Waiting } from "./analyze";
 import { asksMusic, cutEnd, laySound } from "./bed";
+import { hydrateSoundOnsets } from "./sfx";
 import type { StepContext } from "./engine";
 import { localFiles } from "./preview";
 import { AI_NOTE, editDir, plainWhy, readDraft, readEdit, readStep, saveDraft, saveStep, type EditMeta } from "./store";
@@ -475,6 +477,10 @@ export async function soundStep({ edit, job, variant, signal }: StepContext): Pr
   if (!variant) return;
   let d = readDraft(edit.id, variant);
   if (!d) throw new Error(`Draft ${variant} first`);
+  if (!d.timeline.plan && !edit.plan && edit.bundle?.sfxSet === "library" && edit.policy?.sfxStyle !== "none") {
+    const lib = (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined)?.library_id;
+    if (lib) await hydrateSoundOnsets(lib).catch(() => {});
+  }
   const laid = laySound(edit, d);
   const ai = `${AI_NOTE} (sound)`;
   if (laid !== d) await saveDraft(edit.id, variant, (d = { ...d, ...laid, notes: [...laid.notes.filter((n) => n !== ai), ai] }));

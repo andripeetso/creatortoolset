@@ -811,6 +811,56 @@ describe("the look's parts", () => {
     expect(fixes).toHaveLength(1);
     expect(fixes[0]).toMatch(/Audio QC \[(CLIPPING|TOO_LOUD)\]/);
   }, 120_000);
+
+  it("holds a talking-cut round-1 draft with SFX_SPIKE before Review, attenuates offending A3 clip, and queues round-2 preview (REM-08)", async () => {
+    const e = (await createEdit("mem-a", { name: "Talking SFX Spike", sources: ["ver_a"] }))!;
+    const tl: Timeline = {
+      name: "Talking Spike",
+      fps: 30,
+      width: 160,
+      height: 90,
+      sources: {
+        v: { versionId: "v", name: "V", fps: 30, tc: 0, dur: 240, w: 160, h: 90 },
+        sfx: { versionId: "sfx", name: "Pop", fps: 30, tc: 0, dur: 18, w: 0, h: 0 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "V1", items: [{ src: "v", in: 0, len: 240, rec: 0, link: "L1" }] },
+        A1: { name: "A1", items: [{ src: "v", in: 0, len: 240, rec: 0, link: "L1" }] },
+        A3: { name: "A3", items: [{ src: "sfx", in: 0, len: 18, rec: 120, gain_db: 0 }] },
+      },
+      markers: [],
+    };
+    await saveDraft(e.id, "v1", { timeline: tl, notes: [], due: 1 });
+    const prev = previewFile(e.id, "v1");
+    mkdirSync(path.dirname(prev), { recursive: true });
+    // Real FFmpeg preview with -16 LUFS steady stereo tone + loud 0.6 s stereo SFX spike at t = 4.0 s
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=#224466:s=160x90:r=30:d=8",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*440*t)|sin(2*PI*440*t):s=48000:d=8",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*1000*t)|sin(2*PI*1000*t):s=48000:d=0.6",
+      "-filter_complex",
+      "[1:a]volume=-15.5dB[bg];[2:a]volume=-1.5dB,adelay=4000:all=1[sp];[bg][sp]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.841:attack=5:release=50:level=disabled[a]",
+      "-map", "0:v", "-map", "[a]",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest",
+      prev,
+    ]);
+
+    answers = [{ ok: true, fails: [] }];
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
+
+    // Held back before Review: not filed yet, A3 clip attenuated, due bumped to 2, preview queued
+    expect(readStep(e.id, "review")).toBeNull();
+    const repaired = readDraft(e.id, "v1")!;
+    expect(repaired.due).toBe(2);
+    expect(repaired.timeline.tracks.A3.items[0]!.gain_db!).toBeLessThan(0);
+    expect(repaired.notes.some((n) => /Audio QC auto-fix/i.test(n))).toBe(true);
+    const queued = db()
+      .prepare("SELECT kind FROM edit_jobs WHERE version_id = ? ORDER BY id DESC LIMIT 1")
+      .get(`${e.id}:v1`) as { kind: string } | undefined;
+    expect(queued?.kind).toBe("preview");
+  }, 60_000);
 });
 
 
