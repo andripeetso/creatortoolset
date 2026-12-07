@@ -73,6 +73,7 @@ export interface SymbolicDelta {
   gainDb?: number;
   rate?: number;
   text?: string;
+  commentId?: string;
 }
 
 export interface SymbolicMeta {

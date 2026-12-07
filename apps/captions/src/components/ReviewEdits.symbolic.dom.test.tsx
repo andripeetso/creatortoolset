@@ -40,6 +40,7 @@ const timelineProps = vi.hoisted(() => ({
     onReframe?: (item: TimelineItem) => void;
     onPin?: (key: string) => void;
     onSelect?: (item: TimelineItem | null, editing?: boolean) => void;
+    history?: { back: number; ahead: number; undo: () => void; redo: () => void };
   },
 }));
 
@@ -55,6 +56,7 @@ vi.mock("./EditTimeline", async () => {
       onReframe?: (item: TimelineItem) => void;
       onPin?: (key: string) => void;
       onSelect?: (item: TimelineItem | null, editing?: boolean) => void;
+      history?: { back: number; ahead: number; undo: () => void; redo: () => void };
     }) => {
       timelineProps.latest = p;
       const first = p.view.tracks[0]!.items[0]!;
@@ -292,5 +294,24 @@ describe("ReviewEdits symbolic Map view UX", () => {
     await settle();
 
     expect(calls[0]?.url).toBe("/api/editor/e1/drafts/v1/cut");
+  });
+
+  it("REM-16: shows Revising with AI pending indicator after chat-turn handoff and preserves undo history", async () => {
+    stubServer(() => new Response(JSON.stringify({ chatId: "chat_1", revisedBy: "chat", deltas: [] }), { status: 200 }));
+    const { bridge } = await mount(symbolicView);
+
+    await act(async () => button("stub trim")!.click());
+    expect(bridge.pendingLabels().length).toBeGreaterThan(0);
+
+    await act(async () => button("Apply edits with AI")!.click());
+    await settle();
+
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Revising with AI");
+    expect(bridge.pendingLabels()).toEqual([]);
+
+    // Undo restores the user's pre-submit tweaks instead of losing them to freshHist
+    expect(timelineProps.latest?.history?.back).toBeGreaterThan(0);
+    await act(async () => timelineProps.latest!.history!.undo());
+    expect(bridge.pendingLabels().length).toBeGreaterThan(0);
   });
 });

@@ -411,8 +411,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     getDraft(id, name).then((d) => {
       if (gone) return;
       setFiled(d.filed ?? null);
-      if (!showWebEditor || !draftRef.current) return;
+      if (!draftRef.current) return;
       const symbolicChanged = isSymbolicUnmaterialized(draftRef.current.symbolic) !== isSymbolicUnmaterialized(d.symbolic);
+      if (!showWebEditor) {
+        if (symbolicChanged && !isSymbolicUnmaterialized(d.symbolic)) {
+          setDraft(d);
+          setNativeRetry((n) => n + 1);
+        }
+        return;
+      }
       const nextJson = JSON.stringify(d.timeline);
       if (!symbolicChanged && (nextJson === JSON.stringify(draftRef.current.timeline) || nextJson === savedTimelineJsonRef.current)) return;
       if (!unsavedRef.current) {
@@ -874,14 +881,18 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
                 <DropdownMenuSeparator />
               </>
             )}
-            <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Export timeline</DropdownMenuLabel>
-            {TIMELINE_FORMATS.map(([format, label]) => (
-              <DropdownMenuItem key={format} onSelect={() => downloadTimeline(format)}>{label}</DropdownMenuItem>
-            ))}
+            {!unmaterializedSymbolic && (
+              <>
+                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Export timeline</DropdownMenuLabel>
+                {TIMELINE_FORMATS.map(([format, label]) => (
+                  <DropdownMenuItem key={format} onSelect={() => downloadTimeline(format)}>{label}</DropdownMenuItem>
+                ))}
+              </>
+            )}
             {editable && (
               <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onSelect={duplicate}>Duplicate</DropdownMenuItem>
+                {!unmaterializedSymbolic && <DropdownMenuSeparator />}
+                {!unmaterializedSymbolic && <DropdownMenuItem onSelect={duplicate}>Duplicate</DropdownMenuItem>}
                 <DropdownMenuItem onSelect={rename}>Rename</DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem className="text-red-500" onSelect={remove}>Delete</DropdownMenuItem>
@@ -924,6 +935,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             alreadyRunning={Boolean(draft.symbolic?.materializing)}
             backHref={filed ? `/review/${encodeURIComponent(filed.assetId)}?v=${filed.n}` : `/editor/${encodeURIComponent(id)}`}
             backLabel={filed ? "Back to Review" : "Back"}
+            editName={e?.name}
+            draftLabel={e ? draftName(e, name) : title}
+            timeline={draft.timeline}
             onReady={(editorHref) => {
               void edit.refresh().catch(() => {});
               const expected = `/editor/${encodeURIComponent(id)}/${encodeURIComponent(name)}`;

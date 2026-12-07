@@ -1,4 +1,5 @@
 import { bodyOf } from "@/lib/body";
+import { onTopic } from "@/lib/sync";
 
 export type MaterializeTarget =
   | { kind: "draft"; editId: string; variant: string }
@@ -13,6 +14,15 @@ export type MaterializeResponse = {
   variant?: string;
   editorHref?: string;
 };
+
+class MaterializeRequestError extends Error {
+  status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "MaterializeRequestError";
+    this.status = status;
+  }
+}
 
 export function formatProgress(progress?: string | number): string | undefined {
   if (typeof progress === "number" && Number.isFinite(progress)) {
@@ -33,17 +43,40 @@ export function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === "object" && "name" in err && (err as { name?: string }).name === "AbortError");
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+function isTransientError(err: unknown): boolean {
+  if (isAbortError(err)) return false;
+  if (err instanceof MaterializeRequestError && typeof err.status === "number") {
+    return err.status >= 500 || err.status === 408 || err.status === 429;
+  }
+  // Network/fetch errors have no HTTP status and are transient.
+  return true;
+}
+
+function waitOrWake(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(abortError(signal));
   return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
+    let settled = false;
+    const cleanup = () => {
       clearTimeout(timer);
+      unsubEditor();
+      unsubReview();
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(abortError(signal));
     };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
+    const timer = setTimeout(done, ms);
+    const unsubEditor = onTopic("editor", done, { own: true });
+    const unsubReview = onTopic("review", done, { own: true });
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -52,7 +85,7 @@ async function request(url: string, init?: RequestInit): Promise<MaterializeResp
   const res = await fetch(url, init);
   const body = (await bodyOf<MaterializeResponse & { error?: string }>(res)) ?? ({} as MaterializeResponse);
   if (!res.ok) {
-    throw new Error(body.error || `Request failed (${res.status})`);
+    throw new MaterializeRequestError(body.error || `Request failed (${res.status})`, res.status);
   }
   return body;
 }
@@ -73,13 +106,25 @@ export function getMaterializeStatus(editId: string, variant: string, signal?: A
 export async function waitForMaterialize(
   editId: string,
   variant: string,
-  opts?: { onProgress?: (line?: string) => void; signal?: AbortSignal; pollMs?: number },
+  opts?: { onProgress?: (line?: string) => void; signal?: AbortSignal; pollMs?: number; maxRetries?: number },
 ): Promise<MaterializeResponse> {
   const pollMs = opts?.pollMs ?? 1000;
+  const maxRetries = opts?.maxRetries ?? 3;
   const signal = opts?.signal;
+  let consecutiveErrors = 0;
   for (;;) {
     if (signal?.aborted) throw abortError(signal);
-    const res = await getMaterializeStatus(editId, variant, signal);
+    let res: MaterializeResponse;
+    try {
+      res = await getMaterializeStatus(editId, variant, signal);
+      consecutiveErrors = 0;
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) throw abortError(signal);
+      if (!isTransientError(err) || consecutiveErrors >= maxRetries) throw err;
+      consecutiveErrors += 1;
+      await waitOrWake(pollMs, signal);
+      continue;
+    }
     if (signal?.aborted) throw abortError(signal);
     opts?.onProgress?.(formatProgress(res.progress));
     if (res.status === "ready" || res.status === "failed") return res;
@@ -90,6 +135,6 @@ export async function waitForMaterialize(
         error: res.error || "Preparation was cancelled. Please try again.",
       };
     }
-    await sleep(pollMs, signal);
+    await waitOrWake(pollMs, signal);
   }
 }

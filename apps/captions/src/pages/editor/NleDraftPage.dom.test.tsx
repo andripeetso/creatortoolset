@@ -26,7 +26,7 @@ const timeline: Timeline = {
 const fake = vi.hoisted(() => ({
   queue: [] as unknown[],
   replies: [] as Array<{ id: string; result?: unknown; error?: string }>,
-  topics: new Map<string, () => void>(),
+  topics: new Map<string, (latest?: number) => void>(),
   saved: [] as Array<[string, string, NleTimeline]>,
   draft: null as unknown as Draft,
   projectId: undefined as string | undefined,
@@ -40,6 +40,7 @@ const fake = vi.hoisted(() => ({
   libraries: [] as Array<{ id: string; name: string; settings?: Record<string, unknown> }>,
   assets: [] as Array<{ id: string; libraryId: string; kind: string; title: string; versionId: string; state: string }>,
   editGate: null as (() => Promise<void>) | null,
+  jobs: [] as Array<{ id: number; kind: string; variant: string; state: string }>,
 }));
 const SOUND = ["gain_db", "fade_in", "fade_out", "enabled", "mute"];
 const renders = { edj_version: 1, tracks: { V1: ["zoom", "tilt", "fade_in", "fade_out", "enabled"], V2: ["zoom", "tilt", "enabled", "hidden"], A1: SOUND, A2: SOUND, A3: SOUND } };
@@ -47,7 +48,7 @@ vi.mock("@/lib/editor", async (orig) => ({
   ...(await orig<typeof import("@/lib/editor")>()),
   getEdit: async (id: string) => {
     if (fake.editGate) await fake.editGate();
-    return { id, name: "Rolls", ...(fake.projectId ? { projectId: fake.projectId } : {}), jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} } as unknown as Edit;
+    return { id, name: "Rolls", ...(fake.projectId ? { projectId: fake.projectId } : {}), jobs: fake.jobs, plans: [], lines: [], drafts: [], previews: {}, marks: {} } as unknown as Edit;
   },
   getDraft: async () => fake.draft,
   saveTimeline: async (id: string, name: string, tl: NleTimeline) => (fake.saved.push([id, name, tl]), { id: "e1", name: "Rolls", jobs: [], plans: [], lines: [], drafts: [], previews: {}, marks: {} }),
@@ -122,6 +123,7 @@ beforeEach(() => {
   fake.libraries = [];
   fake.assets = [];
   fake.editGate = null;
+  fake.jobs = [];
   fake.draft = { timeline, notes: [], qa: { ok: true, notes: [], shared: [] }, filed: null, renders };
   delete document.documentElement.dataset.macPlaces;
   delete document.documentElement.dataset.macNativeEditor;
@@ -729,6 +731,76 @@ describe("in a Mac app that draws the editor in its window", () => {
     } finally {
       act(() => root.unmount());
       rects.mockRestore();
+    }
+  });
+
+  it("REM-16: hides Export timeline & Duplicate on symbolic stub and auto-reloads Native Mac editor when Pass-2 materialization completes", async () => {
+    const symbolicStub: Draft = {
+      ...fake.draft,
+      symbolic: { generator: "closed_pipeline", materialized: false, manifestRef: "drafts/v1.manifest.json" },
+    };
+    const materializedDraft: Draft = {
+      ...fake.draft,
+      symbolic: { generator: "closed_pipeline", materialized: true, manifestRef: "drafts/v1.manifest.json" },
+    };
+    fake.draft = symbolicStub;
+
+    // 1. Web mode symbolic stub: AppBar More menu hides Export timeline & Duplicate
+    const webHost = document.body.appendChild(document.createElement("div"));
+    const webRoot = createRoot(webHost);
+    try {
+      await act(async () => webRoot.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+      await flush();
+      await flush();
+      const moreBtn = webHost.querySelector<HTMLButtonElement>('button[aria-label="More"]');
+      expect(moreBtn).toBeTruthy();
+      await act(async () => moreBtn!.click());
+      await flush();
+      expect(document.body.textContent).not.toContain("Export timeline");
+      expect(document.body.textContent).not.toContain("Duplicate");
+    } finally {
+      act(() => webRoot.unmount());
+      webHost.remove();
+    }
+
+    // 2. Native Mac mode: opens with symbolic stub (does NOT call native-editor:open yet),
+    // then background materialization finishes (done job + materialized draft) -> reloads and opens native editor automatically
+    const { useAuth } = await import("@/lib/auth");
+    const prevMe = useAuth.getState().me;
+    useAuth.setState({ me: { username: "tiny" } as never });
+    const origFetch = globalThis.fetch;
+    const sent = macEditor({ available: true, embedded: true });
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/native-bundle")) return Response.json({ draft: fake.draft });
+      return origFetch(url, init);
+    });
+    const rects = layout();
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<MemoryRouter initialEntries={["/editor/e1/v1"]}><NleDraftPage id="e1" name="v1" /></MemoryRouter>));
+      await flush();
+      await flush();
+      // Blocked on MaterializeGuardCard while unmaterialized
+      expect(sent.filter((m) => m.startsWith("native-editor:open:"))).toHaveLength(0);
+
+      // Materialization finishes externally: draft becomes materialized and done job count increments
+      fake.draft = materializedDraft;
+      fake.jobs = [{ id: 1, kind: "materialize", variant: "v1", state: "done" }];
+      act(() => fake.topics.get("editor")?.(999));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 350));
+      });
+      await flush();
+      await flush();
+      await flush();
+      // Native Mac reload triggers automatically and opens the materialized draft
+      expect(sent.filter((m) => m.startsWith("native-editor:open:"))).toHaveLength(1);
+    } finally {
+      useAuth.setState({ me: prevMe });
+      act(() => root.unmount());
+      rects.mockRestore();
+      host.remove();
     }
   });
 });

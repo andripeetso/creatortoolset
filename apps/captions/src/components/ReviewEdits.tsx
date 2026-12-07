@@ -128,6 +128,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     ? (version.draft ?? (view?.symbolic?.editId && view?.symbolic?.variant ? { edit: view.symbolic.editId, name: view.symbolic.variant } : undefined))
     : undefined;
   const [making, setMaking] = useState(false);
+  const [aiRevising, setAiRevising] = useState(false);
   const ownEdit = useCachedLoad<Edit>(own ? `/api/editor/${own.edit}` : null, () => getEdit(own!.edit));
   const ownJobs = own ? (ownEdit.data?.jobs ?? []).filter((j) => j.variant === own.name) : [];
   const working = ownJobs.find((j) => j.state === "running") ?? ownJobs.find((j) => j.state === "queued");
@@ -141,7 +142,12 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   // the version that was being made is filed: the page takes it in
   const wasWorking = useRef(false);
   useEffect(() => {
-    if (wasWorking.current && !working && !failed) void reload();
+    if (wasWorking.current && !working && !failed) {
+      setAiRevising(false);
+      void reload();
+    } else if (failed) {
+      setAiRevising(false);
+    }
     wasWorking.current = !!working;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- when the steps start, end or fail
   }, [!!working, !!failed]);
@@ -367,8 +373,9 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
           return out;
         })
         .then((e) => {
-          ownEdit.set(e);
-          setHist(freshHist(EMPTY_PENDING));
+          if (e && Array.isArray(e.jobs)) ownEdit.set(e);
+          setAiRevising(true);
+          setHist((h) => histChange(h, () => EMPTY_PENDING));
           setCrop(null);
           setWin(null);
           toast.success("Sent edits to the AI Editor");
@@ -653,7 +660,12 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         )}
       </div>
       {own && working && (
-        <div className="text-[11px] text-violet-300">Making the next version{doing(working.line)}</div>
+        <div role="status" className="text-[11px] text-violet-300">
+          {isSymbolic ? `Revising with AI${doing(working.line)}` : `Making the next version${doing(working.line)}`}
+        </div>
+      )}
+      {own && !working && aiRevising && (
+        <div role="status" className="text-[11px] text-violet-300">Revising with AI…</div>
       )}
       {their && "line" in their && (
         <div className="text-[11px] text-violet-300">Making the next version{doing(their.line)}</div>

@@ -22,6 +22,7 @@ import { fitsWork, gates, serverMayTake } from "../work/place";
 import { stepWorkspaceIds } from "../work/server-work";
 import type { Device } from "../../contracts/providers";
 import { passesDone } from "./passes";
+import { syncReviewMaterializingFlag } from "./materialize";
 import { editLeaves, markStart } from "./preview";
 import { draining } from "../server-update";
 import { draftNames, editRole, markDraft, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
@@ -92,6 +93,7 @@ export function cancelPendingMaterialize(editId: string, variant?: string): void
     const d = readDraft(editId, name);
     if (d?.symbolic && !d.symbolic.materialized && d.symbolic.materializing) {
       void markDraft(editId, name, { ...d, symbolic: { ...d.symbolic, materializing: false } }).catch(() => {});
+      void syncReviewMaterializingFlag(editId, name, false).catch(() => {});
     }
   }
 }
@@ -138,6 +140,7 @@ function queueNext(db: DatabaseSync, job: JobRow, edit: EditMeta, variant: strin
       enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
       if (kind === "materialize" && draft?.symbolic && !draft.symbolic.materialized && !draft.symbolic.materializing) {
         void markDraft(edit.id, variant, { ...draft, symbolic: { ...draft.symbolic, materializing: true } }).catch(() => {});
+        void syncReviewMaterializingFlag(edit.id, variant, true).catch(() => {});
       }
     }
   }

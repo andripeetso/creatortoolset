@@ -1399,37 +1399,19 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
               .filter((x) => x.version === targetN && !x.parentId && !x.resolved)
               .sort((a, b2) => a.createdAt - b2.createdAt)
           : [];
-      const parsedComments = openReview.map((x) => {
-        const parsed = reviseComment(x, allReview);
-        const rawHole = (x.plugins?.["timeline-edits"] as { hole?: unknown } | undefined)?.hole as
-          | { track?: unknown; rec?: unknown; len?: unknown; text?: unknown }
-          | undefined;
-        const hole =
-          rawHole &&
-          typeof rawHole.track === "string" &&
-          typeof rawHole.rec === "number" &&
-          typeof rawHole.len === "number"
-            ? {
-                track: rawHole.track,
-                rec: rawHole.rec,
-                len: rawHole.len,
-                ...(typeof rawHole.text === "string" ? { text: rawHole.text } : {}),
-              }
-            : undefined;
-        return { parsed, hole };
-      });
+      const parsedComments = openReview.map((x) => reviseComment(x, allReview));
       const combinedEdits = mergeEditLists(
-        parsedComments.flatMap((x) => x.parsed.edits),
+        parsedComments.flatMap((x) => x.edits),
         directEdits,
       );
       const commentInputs: SymbolicCommentInput[] = [
-        ...parsedComments.map(({ parsed, hole }) => ({
+        ...parsedComments.map((parsed) => ({
           id: parsed.id,
           t: parsed.t,
           tEnd: parsed.tEnd,
           text: parsed.text,
           anchors: parsed.anchors,
-          ...(hole ? { hole } : {}),
+          ...(parsed.hole ? { hole: parsed.hole } : {}),
         })),
         ...(note ? [{ text: note }] : []),
       ];
@@ -1444,26 +1426,36 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
       }
       const manifestRef = d.symbolic?.manifestRef ?? view.symbolic?.manifestRef;
       const promptBlock = formatSymbolicDeltasPrompt(deltas, manifestRef);
-      await serialFor(r.e.id, () =>
-        addFeedback(r.e.id, [{ at: Date.now(), from: "review", variant: name, text: promptBlock, by: r.user }]),
-      );
-      const updatedEdit = readEdit(r.e.id) ?? r.e;
+      const openCommentIds = openReview.map((cm) => cm.id);
       const admin = isAdminHere(r.user);
       if (canStartEditTurn(r.user, r.e.id, admin)) {
         const attachments =
           targetAsset && targetN !== undefined && openReview.length
             ? await reviseImages({ assetId: targetAsset, n: targetN }, openReview, r.user)
             : { images: [], shown: [] };
-        const prompt = symbolicRevisePrompt(updatedEdit.name, name, deltas, manifestRef, attachments.shown);
+        const prompt = symbolicRevisePrompt(r.e.name, name, deltas, manifestRef, attachments.shown, openCommentIds);
         const chatId = startEditTurn(
           r.user,
-          updatedEdit,
+          r.e,
           prompt,
           admin,
           attachments.images.length ? { images: attachments.images } : undefined,
         );
-        if (chatId) return c.json({ ...viewFor(r, updatedEdit), chatId, revisedBy: "chat" as const, deltas });
+        if (chatId) {
+          await serialFor(r.e.id, () =>
+            addFeedback(r.e.id, [{ at: Date.now(), from: "review", variant: name, text: promptBlock, by: r.user }]),
+          );
+          const updatedEdit = readEdit(r.e.id) ?? r.e;
+          return c.json({ ...viewFor(r, updatedEdit), chatId, revisedBy: "chat" as const, deltas });
+        }
       }
+      // Worker path: reviseStep appends feedback from open Review comments; only write feedback here when there are no open comments (direct edits/note only).
+      if (openReview.length === 0) {
+        await serialFor(r.e.id, () =>
+          addFeedback(r.e.id, [{ at: Date.now(), from: "review", variant: name, text: promptBlock, by: r.user }]),
+        );
+      }
+      const updatedEdit = readEdit(r.e.id) ?? r.e;
       await clearCritiqueOnly(r.e.id, name);
       enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "revise", r.user, true, "edit_jobs");
       return c.json({ ...viewFor(r, updatedEdit), revisedBy: "step" as const, deltas });

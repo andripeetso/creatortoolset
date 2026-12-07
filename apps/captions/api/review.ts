@@ -2234,12 +2234,20 @@ reviewApp.post("/assets/:id/v/:n/materialize", async (c) => {
     const version = freshMeta.versions.find((x) => x.n === n);
     if (!version) return c.json({ error: "Not found" }, 404);
 
-    if (version.draft) {
-      const linked = readEdit(version.draft.edit);
+    const existingLink =
+      version.draft ??
+      (version.symbolic?.editId && version.symbolic?.variant
+        ? { edit: version.symbolic.editId, name: version.symbolic.variant }
+        : null);
+    if (existingLink) {
+      const linked = readEdit(existingLink.edit);
       if (linked && !linked.trashedAt) {
-        const draftName = version.draft.name;
+        const draftName = existingLink.name;
         const res = await enqueueMaterialize(linked, draftName, actor);
         if (res) {
+          if (!version.draft) {
+            await setVersion(freshMeta.id, n, { draft: { edit: linked.id, name: draftName, by: actor } });
+          }
           if (res.status === "running") {
             wakeEditorWorkers();
             return c.json(res, 202);

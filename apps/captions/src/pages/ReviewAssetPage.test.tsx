@@ -426,5 +426,55 @@ describe("Open in Editor for symbolic vs materialized versions", () => {
     expect(link).toBeDefined();
     expect(link!.getAttribute("href")).toBe("/editor/e1/v1");
   });
+
+  it("REM-15: uses version.symbolic.editId/variant as draft target when version.draft is absent", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      calls.push({ url, method });
+      if (url === "/api/editor/edit-existing/drafts/v2/materialize" && method === "POST") {
+        return Response.json({ status: "ready", editId: "edit-existing", variant: "v2", editorHref: "/editor/edit-existing/v2" });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    await mount({
+      ...view,
+      asset: {
+        ...view.asset,
+        versions: [
+          {
+            ...version,
+            // No `draft` property — only `symbolic.editId` & `symbolic.variant`
+            symbolic: {
+              generator: "closed_pipeline",
+              materialized: false,
+              manifestRef: "drafts/v2.manifest.json",
+              editId: "edit-existing",
+              variant: "v2",
+            },
+          },
+        ],
+      },
+    });
+
+    const openBtn = [...host!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Open in Editor",
+    )!;
+    expect(openBtn).toBeDefined();
+    await act(async () => openBtn.click());
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Prepare & Open in Editor",
+    )!;
+    await act(async () => {
+      confirmBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls).toContainEqual({ url: "/api/editor/edit-existing/drafts/v2/materialize", method: "POST" });
+    expect(calls.some((c) => c.url.includes("/api/review/assets/a1/v/1/materialize"))).toBe(false);
+  });
 });
 

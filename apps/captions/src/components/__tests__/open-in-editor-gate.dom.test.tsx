@@ -241,6 +241,10 @@ describe("Open in Editor Materialization Gate (T11)", () => {
     expect(findButton("Prepare & Open in Editor")).toBeUndefined();
     expect(document.body.textContent).toContain("Splitting into editable tracks…");
     expect(document.body.textContent).toContain("Building multi-track timeline…");
+    const statusCard = document.querySelector('[role="status"]');
+    expect(statusCard?.textContent).toContain("Christmas Video 3");
+    expect(statusCard?.textContent).toContain("Draft 1");
+    expect(statusCard?.textContent).not.toContain("Christmas Video 3 · Draft 1");
     expect(document.querySelector('[data-testid="location"]')?.textContent).toBe("/review/asset-p2?v=1");
 
     await act(async () => {

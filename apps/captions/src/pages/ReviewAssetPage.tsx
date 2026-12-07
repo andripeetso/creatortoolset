@@ -1534,9 +1534,14 @@ function Header({
       : version.symbolic?.editId && version.symbolic?.variant
         ? `/editor/${encodeURIComponent(version.symbolic.editId)}/${encodeURIComponent(version.symbolic.variant)}`
         : null;
+  const linkedDraft =
+    version.draft ??
+    (version.symbolic?.editId && version.symbolic?.variant
+      ? { edit: version.symbolic.editId, name: version.symbolic.variant }
+      : null);
   const materializeTarget: MaterializeTarget | null = unmaterializedSymbolic
-    ? version.draft
-      ? { kind: "draft", editId: version.draft.edit, variant: version.draft.name }
+    ? linkedDraft
+      ? { kind: "draft", editId: linkedDraft.edit, variant: linkedDraft.name }
       : { kind: "review", assetId: asset.id, version: version.n }
     : null;
   const setAsset = (a: ReviewAsset) => setView((v) => (v ? { ...v, asset: { ...v.asset, ...a } } : v));
@@ -1778,6 +1783,8 @@ function Header({
                 open={materializeOpen}
                 target={materializeTarget}
                 alreadyRunning={Boolean(version.symbolic?.materializing)}
+                editName={assetTitle(asset.name)}
+                draftLabel={versionLabel(version, asset.versions)}
                 onClose={() => setMaterializeOpen(false)}
                 onReady={(editorHref) => {
                   setMaterializeOpen(false);

@@ -947,7 +947,7 @@ function announceMaterialize(actor: string | null | undefined, owner: string): v
   }
 }
 
-async function syncReviewMaterializingFlag(editId: string, variant: string, materializing: boolean): Promise<void> {
+export async function syncReviewMaterializingFlag(editId: string, variant: string, materializing: boolean): Promise<void> {
   const rev = readStep(editId, "review")?.[variant];
   if (!rev) return;
   try {

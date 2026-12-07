@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import { AlertCircle, Loader2 } from "lucide-react";
+import { AlertCircle } from "lucide-react";
+import type { Timeline } from "@contracts/editor";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  EditorLoader,
+  EditorLoaderCard,
+  EditorLoaderShell,
+  EditorMiniTimeline,
+} from "@/pages/editor/EditorLoader";
 import {
   formatProgress,
   isAbortError,
@@ -17,6 +24,12 @@ export const MATERIALIZE_BODY =
   "This version is currently in Map view. To open it in the Editor, we'll split it into editable video, graphic, and audio tracks. Any special effects not natively supported yet will be preserved as editable overlay clips.";
 
 type Phase = "confirm" | "running" | "error";
+
+const PHASE_TITLE: Record<Phase, string> = {
+  confirm: MATERIALIZE_TITLE,
+  running: "Preparing for the Editor",
+  error: "Could not prepare for the Editor",
+};
 
 function targetKeyOf(target: MaterializeTarget | null): string {
   if (!target) return "";
@@ -52,6 +65,8 @@ function useMaterializeFlow({
   onReadyRef.current = onReady;
   const targetRef = useRef(target);
   targetRef.current = target;
+  const alreadyRunningRef = useRef(alreadyRunning);
+  alreadyRunningRef.current = alreadyRunning;
   const targetKey = targetKeyOf(target);
 
   const cancel = useCallback(() => {
@@ -115,7 +130,7 @@ function useMaterializeFlow({
       cancel();
       return;
     }
-    if (alreadyRunning) {
+    if (alreadyRunningRef.current) {
       void start();
     } else {
       cancel();
@@ -124,7 +139,13 @@ function useMaterializeFlow({
       setError("");
     }
     return cancel;
-  }, [active, targetKey, alreadyRunning, start, cancel]);
+  }, [active, targetKey, start, cancel]);
+
+  useEffect(() => {
+    if (active && targetRef.current && alreadyRunning && phase === "confirm" && !abortRef.current) {
+      void start();
+    }
+  }, [active, alreadyRunning, phase, start]);
 
   return { phase, progress, error, start, cancel };
 }
@@ -133,6 +154,8 @@ export interface MaterializeConfirmDialogProps {
   open: boolean;
   target: MaterializeTarget | null;
   alreadyRunning?: boolean;
+  editName?: string;
+  draftLabel?: string;
   onClose: () => void;
   onReady: (editorHref: string) => void;
 }
@@ -141,6 +164,8 @@ export function MaterializeConfirmDialog({
   open,
   target,
   alreadyRunning,
+  editName,
+  draftLabel,
   onClose,
   onReady,
 }: MaterializeConfirmDialogProps) {
@@ -166,10 +191,12 @@ export function MaterializeConfirmDialog({
     >
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{MATERIALIZE_TITLE}</DialogTitle>
+          <DialogTitle>{PHASE_TITLE[phase]}</DialogTitle>
           {phase === "confirm" && <DialogDescription>{MATERIALIZE_BODY}</DialogDescription>}
           {phase === "running" && (
-            <DialogDescription>Splitting into editable tracks…</DialogDescription>
+            <DialogDescription>
+              Building editable video, graphic, and audio tracks for the Editor.
+            </DialogDescription>
           )}
           {phase === "error" && (
             <DialogDescription>
@@ -179,13 +206,12 @@ export function MaterializeConfirmDialog({
         </DialogHeader>
 
         {phase === "running" && (
-          <div className="flex items-center gap-2.5 rounded-md border border-border/70 bg-muted/40 px-3 py-2.5 text-sm">
-            <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium text-foreground">Splitting into editable tracks…</p>
-              {progress && <p className="mt-0.5 truncate text-xs text-muted-foreground">{progress}</p>}
-            </div>
-          </div>
+          <EditorLoaderCard
+            stage="materializing"
+            detail={progress || undefined}
+            editName={editName}
+            draftLabel={draftLabel}
+          />
         )}
 
         {phase === "error" && (
@@ -235,15 +261,25 @@ export interface MaterializeGuardCardProps {
   alreadyRunning?: boolean;
   backHref: string;
   backLabel?: string;
+  editName?: string;
+  draftLabel?: string;
+  timeline?: Timeline | null;
   onReady: (editorHref: string) => void;
 }
 
-/** Centered interstitial guard card shown on direct `/editor/:id/:draft` navigation when a draft is still symbolic. */
+/**
+ * Full-viewport Editor studio gate shown on direct `/editor/:id/:draft` navigation when a draft is
+ * still symbolic. Uses EditorLoader directly while running so materializing -> starting -> preparing
+ * transitions without swapping loader UIs.
+ */
 export function MaterializeGuardCard({
   target,
   alreadyRunning,
   backHref,
   backLabel = "Back",
+  editName,
+  draftLabel,
+  timeline,
   onReady,
 }: MaterializeGuardCardProps) {
   const { phase, progress, error, start } = useMaterializeFlow({
@@ -253,50 +289,70 @@ export function MaterializeGuardCard({
     onReady,
   });
 
+  const backLink = (
+    <Button
+      asChild
+      size={phase === "running" ? "sm" : "default"}
+      variant="outline"
+      className="border-white/15 bg-transparent text-zinc-200 hover:bg-white/[0.08] hover:text-white"
+    >
+      <Link to={backHref}>{backLabel}</Link>
+    </Button>
+  );
+
+  if (phase === "running") {
+    return (
+      <EditorLoader
+        stage="materializing"
+        detail={progress || undefined}
+        editName={editName}
+        draftLabel={draftLabel}
+        timeline={timeline}
+        footer={backLink}
+      />
+    );
+  }
+
   return (
-    <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-      <div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-6 text-card-foreground shadow-sm">
-        <div className="space-y-1.5">
-          <h2 className="text-lg font-semibold tracking-tight">{MATERIALIZE_TITLE}</h2>
-          <p className="text-sm text-muted-foreground">{MATERIALIZE_BODY}</p>
-        </div>
+    <EditorLoaderShell
+      role="region"
+      ariaLabel={PHASE_TITLE[phase]}
+      cardClassName="max-w-md px-6 py-5"
+    >
+      <EditorMiniTimeline animated={false} />
 
-        {phase === "running" && (
-          <div className="flex items-center gap-2.5 rounded-md border border-border/70 bg-muted/40 px-3 py-2.5 text-sm">
-            <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium text-foreground">Splitting into editable tracks…</p>
-              {progress && <p className="mt-0.5 truncate text-xs text-muted-foreground">{progress}</p>}
-            </div>
-          </div>
-        )}
-
-        {phase === "error" && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
-          >
-            <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
-            <p className="min-w-0 flex-1 break-words">{error}</p>
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-          <Button asChild type="button" variant="outline">
-            <Link to={backHref}>{backLabel}</Link>
-          </Button>
-          {phase === "confirm" && (
-            <Button type="button" onClick={() => void start()}>
-              Prepare &amp; Open in Editor
-            </Button>
-          )}
-          {phase === "error" && (
-            <Button type="button" onClick={() => void start()}>
-              Retry
-            </Button>
-          )}
-        </div>
+      <div className="space-y-1.5">
+        <h2 className="text-base font-semibold tracking-tight text-zinc-100">{PHASE_TITLE[phase]}</h2>
+        <p className="text-sm leading-relaxed text-zinc-400">
+          {phase === "error"
+            ? "We could not finish preparing this version for the Editor."
+            : MATERIALIZE_BODY}
+        </p>
       </div>
-    </div>
+
+      {phase === "error" && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-sm text-red-300"
+        >
+          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <p className="min-w-0 flex-1 break-words">{error}</p>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+        {backLink}
+        {phase === "confirm" && (
+          <Button type="button" onClick={() => void start()}>
+            Prepare &amp; Open in Editor
+          </Button>
+        )}
+        {phase === "error" && (
+          <Button type="button" onClick={() => void start()}>
+            Retry
+          </Button>
+        )}
+      </div>
+    </EditorLoaderShell>
   );
 }

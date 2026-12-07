@@ -125,17 +125,23 @@ function CardThumb({ poster, duration, wide = false, muted = false }: { poster?:
   );
 }
 
+function splitCutTitle(title: string, fallbackDraft?: string): { name: string; draft?: string } {
+  const at = title.lastIndexOf(" · Draft ");
+  if (at < 0) return { name: title, draft: fallbackDraft };
+  return { name: title.slice(0, at), draft: title.slice(at + 3) };
+}
+
 /**
  * A cut's title with its draft ("Draft 2 · Version A", contracts draftName) set apart as a tag: drafts tell apart at a
  * glance, and a narrow chat cuts the name short, never the draft.
  */
 function CutTitle({ title, struck = false }: { title: string; struck?: boolean }) {
-  const at = title.lastIndexOf(" · Draft ");
-  if (at < 0) return <span className={`min-w-0 truncate ${struck ? "line-through" : ""}`}>{title}</span>;
+  const { name, draft } = splitCutTitle(title);
+  if (!draft) return <span className={`min-w-0 truncate ${struck ? "line-through" : ""}`}>{name}</span>;
   return (
     <>
-      <span className={`min-w-0 truncate ${struck ? "line-through" : ""}`}>{title.slice(0, at)}</span>
-      <span className={`shrink-0 rounded-md bg-foreground/10 px-1.5 py-px text-[11px] font-semibold tabular-nums ${struck ? "opacity-75" : ""}`}>{title.slice(at + 3)}</span>
+      <span className={`min-w-0 truncate ${struck ? "line-through" : ""}`}>{name}</span>
+      <span className={`shrink-0 rounded-md bg-foreground/10 px-1.5 py-px text-[11px] font-semibold tabular-nums ${struck ? "opacity-75" : ""}`}>{draft}</span>
     </>
   );
 }
@@ -293,18 +299,23 @@ function CutButtons({
         )}
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
-      {unmaterializedSymbolic && (
-        <MaterializeConfirmDialog
-          open={materializeOpen}
-          target={materializeTarget}
-          alreadyRunning={Boolean(cut.symbolic?.materializing)}
-          onClose={() => setMaterializeOpen(false)}
-          onReady={(editorHref) => {
-            setMaterializeOpen(false);
-            openHref(editorHref);
-          }}
-        />
-      )}
+      {unmaterializedSymbolic && (() => {
+        const heading = splitCutTitle(media.title, `Draft ${cut.n}`);
+        return (
+          <MaterializeConfirmDialog
+            open={materializeOpen}
+            target={materializeTarget}
+            alreadyRunning={Boolean(cut.symbolic?.materializing)}
+            editName={heading.name}
+            draftLabel={heading.draft}
+            onClose={() => setMaterializeOpen(false)}
+            onReady={(editorHref) => {
+              setMaterializeOpen(false);
+              openHref(editorHref);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

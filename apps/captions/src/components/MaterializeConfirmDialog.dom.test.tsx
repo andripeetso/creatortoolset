@@ -386,5 +386,211 @@ describe("MaterializeGuardCard", () => {
     });
     expect(polls).toBe(countAfterCancel);
   });
+
+  it("uses the unified EditorLoader studio visuals (sweeping mini-timeline + progress bar) while running", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/editor/e1/drafts/v1/materialize" && init?.method === "POST") {
+        return Response.json(
+          { status: "running", jobId: 12, editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" },
+          { status: 202 },
+        );
+      }
+      if (url === "/api/editor/e1/drafts/v1/materialize/status") {
+        return Response.json({
+          status: "running",
+          progress: "Extracting audio stems…",
+          editId: "e1",
+          variant: "v1",
+          editorHref: "/editor/e1/v1",
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => {
+      root!.render(
+        <MemoryRouter>
+          <MaterializeGuardCard
+            target={{ kind: "draft", editId: "e1", variant: "v1" }}
+            alreadyRunning
+            backHref="/review/a1?v=1"
+            backLabel="Back to Review"
+            editName="Costa Rica Vlog 2"
+            draftLabel="Draft 1"
+            onReady={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+    await flushMicrotasks();
+
+    const status = host.querySelector('[role="status"]');
+    expect(status).not.toBeNull();
+    expect(status?.querySelector(".editor-playhead-sweep")).not.toBeNull();
+    expect(status?.querySelector(".editor-loader-sweep")).not.toBeNull();
+    expect(host.textContent).toContain("Costa Rica Vlog 2");
+    expect(host.textContent).toContain("Draft 1");
+    expect(host.textContent).toContain("Splitting into editable tracks…");
+    expect(host.textContent).toContain("Extracting audio stems…");
+    expect(host.querySelector<HTMLAnchorElement>('a[href="/review/a1?v=1"]')?.textContent).toBe("Back to Review");
+  });
+
+  it("does not abort polling or swallow errors when alreadyRunning flips false mid-run", async () => {
+    vi.useFakeTimers();
+    let statusCalls = 0;
+    let postCalls = 0;
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/editor/e1/drafts/v1/materialize" && init?.method === "POST") {
+        postCalls += 1;
+        return Response.json(
+          { status: "running", jobId: 19, editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" },
+          { status: 202 },
+        );
+      }
+      if (url === "/api/editor/e1/drafts/v1/materialize/status") {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return Response.json({
+            status: "running",
+            progress: "Encoding baked overlay…",
+            editId: "e1",
+            variant: "v1",
+            editorHref: "/editor/e1/v1",
+          });
+        }
+        return Response.json({
+          status: "failed",
+          error: "Audio parity check failed",
+          editId: "e1",
+          variant: "v1",
+          editorHref: "/editor/e1/v1",
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const onClose = vi.fn();
+    const onReady = vi.fn();
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    const renderWith = (alreadyRunning: boolean) => {
+      act(() => {
+        root!.render(
+          <MaterializeConfirmDialog
+            open
+            target={{ kind: "draft", editId: "e1", variant: "v1" }}
+            alreadyRunning={alreadyRunning}
+            onClose={onClose}
+            onReady={onReady}
+          />,
+        );
+      });
+    };
+
+    renderWith(true);
+    await flushMicrotasks();
+    expect(document.body.textContent).toContain("Preparing for the Editor");
+    expect(document.body.textContent).not.toContain(MATERIALIZE_TITLE);
+    expect(document.body.textContent).toContain("Encoding baked overlay…");
+
+    // Simulate live SSE update clearing materializing=false before the next status poll resolves
+    renderWith(false);
+    await flushMicrotasks();
+    expect(document.body.textContent).toContain("Encoding baked overlay…");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    await flushMicrotasks();
+
+    expect(postCalls).toBe(1);
+    expect(document.body.textContent).toContain("Could not prepare for the Editor");
+    expect(document.body.textContent).toContain("Audio parity check failed");
+    expect(onReady).not.toHaveBeenCalled();
+  });
+
+  it("REM-16: waitForMaterialize retries up to 3 consecutive transient 502s and succeeds; fails immediately on 404", async () => {
+    const { waitForMaterialize } = await import("@/lib/materialize");
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls += 1;
+      if (calls <= 3) return new Response("Bad Gateway", { status: 502 });
+      return Response.json({ status: "ready", editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" });
+    });
+
+    const p = waitForMaterialize("e1", "v1", { pollMs: 500 });
+    for (let i = 0; i < 3; i++) {
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    const res = await p;
+    expect(calls).toBe(4);
+    expect(res.status).toBe("ready");
+
+    // 404 is permanent -> fails immediately with 1 call (no retry)
+    let badCalls = 0;
+    vi.stubGlobal("fetch", async () => {
+      badCalls += 1;
+      return Response.json({ error: "Draft not found" }, { status: 404 });
+    });
+    await expect(waitForMaterialize("e1", "v1", { pollMs: 500 })).rejects.toThrow("Draft not found");
+    expect(badCalls).toBe(1);
+  });
+
+  it("REM-16: waitForMaterialize wakes immediately on SSE editor topic without waiting for pollMs", async () => {
+    const { waitForMaterialize } = await import("@/lib/materialize");
+    vi.useFakeTimers();
+
+    // Minimal EventSource stub to drive sync.ts SSE topic delivery
+    const listeners = new Map<string, Array<(e: MessageEvent) => void>>();
+    class FakeEventSource {
+      static CLOSED = 2;
+      readyState = 1;
+      onerror: (() => void) | null = null;
+      addEventListener(type: string, fn: (e: MessageEvent) => void) {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      }
+      close() {}
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const { startSync, stopSync } = await import("@/lib/sync");
+    stopSync();
+    startSync();
+
+    let statusCalls = 0;
+    vi.stubGlobal("fetch", async () => {
+      statusCalls += 1;
+      return Response.json(
+        statusCalls === 1
+          ? { status: "running", progress: "Working…", editId: "e1", variant: "v1" }
+          : { status: "ready", editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" },
+      );
+    });
+
+    const p = waitForMaterialize("e1", "v1", { pollMs: 30_000 });
+    await flushMicrotasks();
+    expect(statusCalls).toBe(1);
+
+    // Emit SSE "change" for topic "editor" -> should wake waitForMaterialize without advancing 30s timer
+    for (const fn of listeners.get("change") ?? []) {
+      fn({ data: JSON.stringify({ seq: 1, topic: "editor", origin: null }) } as MessageEvent);
+    }
+    const res = await p;
+    expect(res.status).toBe("ready");
+    expect(statusCalls).toBe(2);
+    stopSync();
+  });
 });
 
