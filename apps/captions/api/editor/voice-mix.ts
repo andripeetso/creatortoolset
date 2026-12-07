@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isLocalSource, trackIdsOf, type EditVoice, type Item, type Timeline } from "../../contracts/editor";
@@ -423,10 +424,22 @@ export async function keepStems(input: StemsInput, files: Record<string, string>
 }
 
 /** The version's stems when they were made from this cut and the edit's voice now, else null. */
-export async function stemsFor(edit: Pick<EditMeta, "id" | "voice">, variant: string, tl: Timeline): Promise<{ dir: string; set: StemSet } | null> {
+export async function stemsFor(edit: Pick<EditMeta, "id" | "voice">, variant: string, tl: Timeline): Promise<{ dir: string; set: StemSet; key: string } | null> {
   const dir = stemsDir(edit.id, variant);
   const got = JSON.parse(await readFile(path.join(dir, "stems.json"), "utf8").catch(() => "null")) as { set: StemSet; key: string } | null;
-  return got && got.key === stemsKey(tl, edit.voice) ? { dir, set: got.set } : null;
+  return got && got.key === stemsKey(tl, edit.voice) ? { dir, set: got.set, key: got.key } : null;
+}
+
+/** Synchronous variant of `stemsFor` for cache-signature validation (REM-19). */
+export function stemsForSync(edit: Pick<EditMeta, "id" | "voice">, variant: string, tl: Timeline): { dir: string; set: StemSet; key: string } | null {
+  const dir = stemsDir(edit.id, variant);
+  try {
+    const raw = readFileSync(path.join(dir, "stems.json"), "utf8");
+    const got = JSON.parse(raw) as { set: StemSet; key: string } | null;
+    return got && got.key === stemsKey(tl, edit.voice) ? { dir, set: got.set, key: got.key } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Review's stems folder filled from the version's own (linked where the disk allows, else copied). */

@@ -388,6 +388,93 @@ describe("arrangeTimelineSections", () => {
     expect(() => arrangeTimelineSections(tl, ["Nonexistent"])).toThrow(/No timeline markers matched/i);
     expect(() => arrangeTimelineSections(makeTimeline(), ["Intro"])).toThrow(/no markers/i);
   });
+
+  it("preserves intentional per-cue SFX gain tiers via relative preset delta and writes canonical gain_db (REM-18)", () => {
+    const tl = makeTimeline();
+    tl.sources.sfx_hit = { versionId: "sfx_hit", name: "Impact Hit", fps: 30, tc: 0, dur: 30, w: 0, h: 0 };
+    tl.sources.sfx_riser = { versionId: "sfx_riser", name: "Subtle Riser", fps: 30, tc: 0, dur: 60, w: 0, h: 0 };
+    tl.sources.sfx_raw = { versionId: "sfx_raw", name: "Pop Raw", fps: 30, tc: 0, dur: 20, w: 0, h: 0 };
+    tl.tracks.A3 = {
+      name: "SFX",
+      items: [
+        { src: "sfx_hit", in: 0, len: 30, rec: 0, gainDb: -7 },
+        { src: "sfx_riser", in: 0, len: 60, rec: 60, gain_db: -14 } as unknown as Item,
+        { src: "sfx_raw", in: 0, len: 20, rec: 150 },
+      ],
+    };
+    // cinematic sfxDb = -10 vs voice_first -12 -> delta = +2 dB
+    const res = mixTimelineAudio(tl, { preset: "cinematic", duckMusic: false, cleanTracks: false });
+    const items = res.timeline.tracks.A3.items as Array<Item & { gain_db?: number }>;
+    const hit = items.find((i) => i.src === "sfx_hit")!;
+    const riser = items.find((i) => i.src === "sfx_riser")!;
+    const raw = items.find((i) => i.src === "sfx_raw")!;
+    expect(hit.gainDb).toBe(-5);
+    expect(hit.gain_db).toBe(-5);
+    expect(riser.gainDb).toBe(-12);
+    expect(riser.gain_db).toBe(-12);
+    expect(raw.gainDb).toBe(-10);
+    expect(raw.gain_db).toBe(-10);
+  });
+
+  it("recomputes A2 ducking keyframes against post-reorder speech intervals and shifts path keyframes on split items (REM-18)", () => {
+    const tl = makeTimeline({
+      sources: {
+        cam: { versionId: "cam", name: "Camera", fps: 30, tc: 0, dur: 1200, w: 1920, h: 1080 },
+        song: { versionId: "song", name: "Music Bed", fps: 30, tc: 0, dur: 1200, w: 0, h: 0 },
+      },
+      markers: [
+        { rec: 0, name: "SilentBroll", color: "BLUE", note: "" },
+        { rec: 150, name: "Talking", color: "GREEN", note: "" },
+      ],
+      tracks: {
+        V1: {
+          name: "V1",
+          items: [
+            // Single V1 clip spanning BOTH sections [0..300) with a reframe path so arrange splits it at frame 150 (5.0s)
+            {
+              src: "cam",
+              in: 0,
+              len: 300,
+              rec: 0,
+              path: [
+                { t: 0, x: 0.2 },
+                { t: 5, x: 0.5 },
+                { t: 8, x: 0.9 },
+              ],
+            },
+          ],
+        },
+        V2: { name: "V2", items: [] },
+        // Speech ONLY in "Talking" [150..300)
+        A1: { name: "A1", items: [{ src: "cam", in: 150, len: 150, rec: 150 }] },
+        A2: { name: "A2", items: [{ src: "song", in: 0, len: 300, rec: 0, gainDb: -10 }] },
+        A3: { name: "A3", items: [] },
+      },
+    });
+    // First mix to generate initial ducking keyframes around speech at [150..300)
+    const mixed = mixTimelineAudio(tl, { preset: "voice_first", duckMusic: true });
+    const preDuck = (mixed.timeline.tracks.A2.items[0] as Item & { keys?: { gain_db?: [number, number][] } }).keys?.gain_db ?? [];
+    expect(preDuck.length).toBeGreaterThan(0);
+    // Before arrange, speech starts at frame 150 -> ducked keyframes are near >= 145
+    const preDuckedFrames = preDuck.filter(([, db]) => db < -15).map(([f]) => f);
+    expect(Math.min(...preDuckedFrames)).toBeGreaterThanOrEqual(140);
+
+    // Arrange: move "Talking" [150..300) before "SilentBroll" [0..150) -> speech is now at [0..150)
+    const arranged = arrangeTimelineSections(mixed.timeline, ["Talking", "SilentBroll"]);
+    const postDuck = (arranged.timeline.tracks.A2.items[0] as Item & { keys?: { gain_db?: [number, number][] } }).keys?.gain_db ?? [];
+    expect(postDuck.length).toBeGreaterThan(0);
+    // After arrange, A2 ducking is now active from frame 0 (under the moved speech), NOT stuck at frame 150!
+    const postDuckedFrames = postDuck.filter(([, db]) => db < -15).map(([f]) => f);
+    expect(Math.min(...postDuckedFrames)).toBeLessThanOrEqual(5);
+    expect(Math.max(...postDuckedFrames)).toBeLessThanOrEqual(155);
+
+    // Split V1 clip: the piece that came from [150..300) (now at rec=0) has its path shifted by -5.0s!
+    const movedSecondHalf = arranged.timeline.tracks.V1.items.find((i) => i.rec === 0)!;
+    expect(movedSecondHalf.in).toBe(150);
+    expect(movedSecondHalf.path).toBeDefined();
+    expect(movedSecondHalf.path![0]).toMatchObject({ t: 0, x: 0.5 });
+    expect(movedSecondHalf.path!.some((p) => Math.abs(p.t - 3) < 0.01 && Math.abs(p.x - 0.9) < 0.01)).toBe(true);
+  });
 });
 
 describe("MCP intent tool registration and work-prefs schema", () => {

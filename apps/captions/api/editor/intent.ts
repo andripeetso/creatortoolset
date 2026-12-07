@@ -275,28 +275,46 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
     }
   }
 
-  // 3. Normalize SFX gains and clamp all audio gains to [-60, 12]
+  // 3. Normalize SFX gains (preserving intentional per-cue gain tiers via relative preset delta) and clamp all audio gains to [-60, 12]
+  const defaultSfxDb = AUDIO_PRESET_LEVELS.voice_first.sfxDb; // -12 dB reference baseline
+  const presetDeltaDb = preset.sfxDb - defaultSfxDb;
   for (const tid of timelineTrackIds(tracks as Record<string, Track | undefined>)) {
     if (!tid.startsWith("A")) continue;
     const tr = tracks[tid];
     if (!tr) continue;
     const isSfx = (SFX_TRACKS as readonly string[]).includes(tid);
-    for (const item of tr.items) {
+    for (const rawItem of tr.items) {
+      const item = rawItem as Item & { gain_db?: number };
+      const curGain =
+        typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
+          ? item.gain_db
+          : typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
+            ? item.gainDb
+            : undefined;
       if (isSfx) {
         if (normalize) {
-          if (item.gainDb !== preset.sfxDb) {
-            item.gainDb = preset.sfxDb;
+          // Raw unmixed SFX (unset or 0 dB) receive preset.sfxDb; intentionally tiered SFX keep their relative offset.
+          const targetDb =
+            curGain === undefined || Math.abs(curGain) < 1e-6
+              ? preset.sfxDb
+              : clampAudioGain(curGain + presetDeltaDb);
+          if (item.gainDb !== targetDb || item.gain_db !== targetDb) {
+            item.gainDb = targetDb;
+            item.gain_db = targetDb;
             sfxNormalized++;
           }
-        } else if (typeof item.gainDb === "number" && Number.isFinite(item.gainDb)) {
-          const clamped = clampAudioGain(item.gainDb);
-          if (clamped !== item.gainDb) {
+        } else if (curGain !== undefined) {
+          const clamped = clampAudioGain(curGain);
+          if (clamped !== item.gainDb || clamped !== item.gain_db) {
             item.gainDb = clamped;
+            item.gain_db = clamped;
             sfxNormalized++;
           }
         }
-      } else if (typeof item.gainDb === "number" && Number.isFinite(item.gainDb)) {
-        item.gainDb = clampAudioGain(item.gainDb);
+      } else if (curGain !== undefined) {
+        const clamped = clampAudioGain(curGain);
+        item.gainDb = clamped;
+        item.gain_db = clamped;
       }
     }
     tr.items.sort((a, b) => a.rec - b.rec);
@@ -311,10 +329,16 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
     const duckDb = preset.musicDb - baseDb;
 
     tracks.A2.items = tracks.A2.items.map((raw) => {
-      const item = raw as KeyedItem;
+      const item = raw as KeyedItem & { gain_db?: number };
       const srcFps = tl.sources[item.src]?.fps || fps;
+      const curGain =
+        typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
+          ? item.gain_db
+          : typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
+            ? item.gainDb
+            : undefined;
       if (duckMusic && speechSpans.length > 0) {
-        const effBase = normalize ? baseDb : clampAudioGain(item.gainDb ?? baseDb);
+        const effBase = normalize ? baseDb : clampAudioGain(curGain ?? baseDb);
         const effDuck = normalize ? duckDb : Math.min(-4, preset.musicDb - effBase);
         const keys = duckKeyframes(speechSpans, item, fps, srcFps, { baseDb: effBase, duckDb: effDuck });
         if (keys.length) {
@@ -322,12 +346,13 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
           return {
             ...item,
             gainDb: effBase,
+            gain_db: effBase,
             keys: { ...(item.keys ?? {}), gain_db: keys },
           };
         }
       }
       if (normalize) {
-        return { ...item, gainDb: preset.musicDb };
+        return { ...item, gainDb: preset.musicDb, gain_db: preset.musicDb };
       }
       return item;
     });
@@ -385,6 +410,11 @@ function remapItemBySegments(item: Item, tl: Timeline, segments: readonly Segmen
     next.in = newIn;
     next.rec = a + seg.delta;
     next.len = pieceLen;
+    if (isSplit && item.path?.length) {
+      const shifted = pathIn(item.path, (offsetFrames * spd) / fps, (pieceLen * spd) / fps);
+      if (shifted.length) next.path = shifted;
+      else delete next.path;
+    }
     if (next.link && isSplit) next.link = `${next.link}_s${seg.newIdx}`;
     if (a > itemStart) delete next.fade_in;
     if (b < itemEnd) delete next.fade_out;
@@ -397,7 +427,8 @@ function remapItemBySegments(item: Item, tl: Timeline, segments: readonly Segmen
 /**
  * Pure intent operation: reorders marker-delimited timeline sections in lockstep across `V1`, linked `A1`,
  * overlays (`V2..V9`), SFX (`A3..A9`), section-local `A2` items, markers, and speaker turns with exact integer
- * frame math (0-frame AV drift). Continuous multi-section `A2` music beds stay intact. Never mutates `tl`.
+ * frame math (0-frame AV drift). Continuous multi-section `A2` music beds stay intact and have their `gain_db`
+ * ducking keyframes recomputed against post-reorder speech intervals. Never mutates `tl`.
  */
 export function arrangeTimelineSections(tl: Timeline, sections: string[]): ArrangeTimelineSectionsResult {
   const requested = sections.map((s) => s.trim()).filter(Boolean);
@@ -542,6 +573,34 @@ export function arrangeTimelineSections(tl: Timeline, sections: string[]): Arran
     markers,
     ...(speakers !== undefined ? { speakers } : {}),
   };
+
+  // Recompute A2 ducking keyframes (`keys.gain_db`) against post-reorder speech intervals so ducking stays in sync
+  if (tracks.A2?.items.length) {
+    const postSpeech = speechSpansOf(timeline);
+    tracks.A2.items = tracks.A2.items.map((raw) => {
+      const item = raw as KeyedItem;
+      const prevKeys = item.keys?.gain_db;
+      if (!prevKeys?.length) return item;
+      const vals = prevKeys.map((k) => k[1]).filter((v) => Number.isFinite(v));
+      const maxVal = vals.length ? Math.max(...vals) : (item.gainDb ?? item.gain_db ?? -10);
+      const minVal = vals.length ? Math.min(...vals) : maxVal - 12;
+      const baseDb =
+        typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
+          ? item.gainDb
+          : typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
+            ? item.gain_db
+            : maxVal;
+      const duckDb = minVal < baseDb - 0.1 ? minVal - baseDb : -12;
+      const srcFps = timeline.sources[item.src]?.fps || fps;
+      const nextDuck = postSpeech.length ? duckKeyframes(postSpeech, item, fps, srcFps, { baseDb, duckDb }) : [];
+      const nextKeys = { ...(item.keys ?? {}) };
+      if (nextDuck.length) nextKeys.gain_db = nextDuck;
+      else delete nextKeys.gain_db;
+      if (Object.keys(nextKeys).length) return { ...item, keys: nextKeys };
+      const { keys: _removed, ...rest } = item;
+      return rest;
+    });
+  }
 
   const orderLabels = orderedIndices.map((i) => sectionList[i]!.label).join(" → ");
   const summary = `Arranged ${orderedIndices.length} sections (${orderLabels}); moved ${sectionsMoved} section${sectionsMoved === 1 ? "" : "s"} (${durationS}s).`;

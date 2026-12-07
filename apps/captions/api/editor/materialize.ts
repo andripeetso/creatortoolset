@@ -25,7 +25,7 @@ import { env } from "../lib/env";
 import { announce } from "../lib/sync";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
-import type { ProbeSummary } from "../library/media/probe";
+import { probe, type ProbeSummary } from "../library/media/probe";
 import { runMediaTool } from "../library/media/run";
 import { fileTimelineView } from "../review";
 import { renderAudioMixdown } from "./audio-bus";
@@ -777,6 +777,37 @@ export async function decomposeManifestToTimeline(
       const src = opts.existingTimeline.sources[existingItem.src];
       if (src) sources[existingItem.src] = { ...src };
       ensureTrack(tracks, "A1").items.push({ ...existingItem });
+    }
+  }
+
+  // If no audio tracks were populated at all but masterPath carries a real audio stream, bake it onto A1
+  // so closed-first masters with audio never materialize silent and fail audio parity.
+  const hasAnyAudioItems = Object.entries(tracks).some(
+    ([tid, tr]) => tid.startsWith("A") && (tr?.items.length ?? 0) > 0,
+  );
+  if (!hasAnyAudioItems && manifest.masterPath && existsSync(manifest.masterPath) && opts?.editId && !opts?.signal?.aborted) {
+    const probed = await probe(manifest.masterPath).catch(() => null);
+    if (probed?.acodec) {
+      const masterAudioSym: ClosedSymbol = {
+        id: "voice:master",
+        kind: "voice",
+        track: "A1",
+        label: "Master Audio",
+        startFrame: 0,
+        durationFrames: manifestDur,
+        requiresBake: true,
+      };
+      const { srcKey } = await bakeSymbol(masterAudioSym, 0, manifestDur);
+      ensureTrack(tracks, "A1").items.push({
+        src: srcKey,
+        in: 0,
+        len: manifestDur,
+        rec: 0,
+        baked: true,
+        symbolId: masterAudioSym.id,
+        manifestRef,
+      });
+      bakedCount++;
     }
   }
 

@@ -994,6 +994,22 @@ async function clearCritiqueOnly(editId: string, name: string): Promise<void> {
   await markDraft(editId, name, rest);
 }
 
+/**
+ * Prepares a draft before queueing a render: when `stage` is true (AI-initiated round-1 staging), sets `due: 1`
+ * so `previewStep` pauses before `fileInReview` and `worker.ts` queues `critique` for round-1 self-fix; otherwise
+ * clears any stranded `critiqueOnly` flag so manual renders file directly to Review after deterministic QC.
+ */
+async function prepareRenderStaging(editId: string, name: string, stage: boolean): Promise<void> {
+  const d = readDraft(editId, name);
+  if (!d) return;
+  if (stage) {
+    const { critiqueOnly: _co, ...rest } = d;
+    await markDraft(editId, name, { ...rest, due: 1 });
+    return;
+  }
+  await clearCritiqueOnly(editId, name);
+}
+
 /** Each named version's cards run again (cards → post → sound/preview → Review), keeping V1 and V2 as they are. */
 async function recutCards(e: EditMeta, names: string[], user: string) {
   for (const n of names) {
@@ -1646,7 +1662,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       }
     }
     if (render) {
-      await clearCritiqueOnly(r.e.id, name);
+      await prepareRenderStaging(r.e.id, name, b.stage === true);
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1656,6 +1672,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       ...view,
       rev,
       ...(render ? {} : { staged: true }),
+      ...(render && b.stage === true ? { stage: true } : {}),
       ...(sanitizeNotes.length ? { sanitizeNotes, notes: [...view.notes, ...sanitizeNotes] } : {}),
     });
   });
@@ -1666,15 +1683,17 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
   if (!r) return notFound(c);
+  const b = await body(c).catch(() => ({} as Record<string, unknown>));
+  const stage = b.stage === true;
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-    await clearCritiqueOnly(r.e.id, name);
+    await prepareRenderStaging(r.e.id, name, stage);
     const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
-    return c.json({ ...viewFor(r), step: kind });
+    return c.json({ ...viewFor(r), step: kind, ...(stage ? { stage: true } : {}) });
   });
 });
 
@@ -1690,6 +1709,7 @@ async function runIntentDraft(
   const expected = parseExpectedRev(c, b);
   if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
   const render = b.render !== false;
+  const stage = b.stage === true;
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
@@ -1721,7 +1741,7 @@ async function runIntentDraft(
     await syncCardsAfterCut(r.e.id, name, result.timeline);
     const shouldRender = render && !hasLocalSources(result.timeline);
     if (shouldRender) {
-      await clearCritiqueOnly(r.e.id, name);
+      await prepareRenderStaging(r.e.id, name, stage);
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1732,6 +1752,7 @@ async function runIntentDraft(
       ...result.extra,
       summary: result.summary,
       ...(shouldRender ? {} : { staged: true }),
+      ...(shouldRender && stage ? { stage: true } : {}),
     });
   });
 }
@@ -2141,13 +2162,14 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       });
       if (updated) r.e = updated;
     }
+    const stage = b.stage === true;
     if (render && !hasLocalSources(timeline)) {
-      await clearCritiqueOnly(r.e.id, name);
+      await prepareRenderStaging(r.e.id, name, stage);
       await queueRender(db, r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
-    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }) });
+    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }), ...(render && stage ? { stage: true } : {}) });
   });
 });
 

@@ -1027,4 +1027,166 @@ describe("timelineSignature + composited / staged_framed lookAt", () => {
     },
     30_000,
   );
+
+  it("invalidates verifiedCompositedMp4 when edit.bundle.grade, CDL grade, or voice mix stems change (REM-19)", async () => {
+    const editId = randomUUID();
+    const baseEdit = {
+      id: editId,
+      workspaceId: "tester",
+      projectId: "ws-grade-cache",
+      createdBy: "tester",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      name: "Grade cache invalidation test",
+      brief: "",
+      script: "",
+      versions: 1,
+      targetS: 0,
+      brollCollectionId: null,
+      framing: { punch: 1 },
+      flags: {},
+      sources: [],
+      bundle: { ...BUILT_IN_BUNDLE, grade: "none" },
+    };
+    await saveEdit(baseEdit);
+
+    const tl: Timeline = {
+      name: "grade-cache",
+      fps: 25,
+      width: 320,
+      height: 180,
+      sources: { a: { versionId: "a", name: "A", fps: 25, tc: 0, dur: 250, w: 320, h: 180 } },
+      tracks: {
+        V1: { name: "V1", items: [item("a", 0, 50)] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "A1", items: [] },
+        A2: { name: "A2", items: [] },
+        A3: { name: "A3", items: [] },
+      },
+      markers: [],
+    };
+    const prev = previewFile(editId, "v1");
+    mkdirSync(path.dirname(prev), { recursive: true });
+    writeFileSync(prev, "fake-mp4");
+    writeFileSync(previewSigPath(editId, "v1"), `${timelineSignature(tl)}\n`);
+
+    // Baseline: matches
+    expect(verifiedCompositedMp4(editId, "v1", tl)).toBe(prev);
+
+    // Changing edit.bundle.grade immediately invalidates verifiedCompositedMp4
+    await saveEdit({ ...baseEdit, bundle: { ...BUILT_IN_BUNDLE, grade: "Warm Film" } });
+    expect(verifiedCompositedMp4(editId, "v1", tl)).toBeNull();
+
+    // Writing signature with bundleGrade + CDL restores hit; changing CDL invalidates it again
+    const cdl1 = { slope: [1.1, 1, 0.9] as [number, number, number], offset: [0, 0, 0] as [number, number, number], power: [1, 1, 1] as [number, number, number], saturation: 1.05 };
+    const cdl2 = { slope: [1.2, 1, 0.85] as [number, number, number], offset: [0, 0, 0] as [number, number, number], power: [1, 1, 1] as [number, number, number], saturation: 1.1 };
+    writeFileSync(previewSigPath(editId, "v1"), `${timelineSignature(tl, { grade: cdl1, bundleGrade: "Warm Film" })}\n`);
+    expect(verifiedCompositedMp4(editId, "v1", tl, { grade: cdl1, bundleGrade: "Warm Film" })).toBe(prev);
+    expect(verifiedCompositedMp4(editId, "v1", tl, { grade: cdl2, bundleGrade: "Warm Film" })).toBeNull();
+
+    // Changing voice mix stem signature also invalidates verifiedCompositedMp4
+    writeFileSync(previewSigPath(editId, "v1"), `${timelineSignature(tl, { grade: cdl1, bundleGrade: "Warm Film", mix: { voice: "nvidia", key: "k1" } })}\n`);
+    expect(verifiedCompositedMp4(editId, "v1", tl, { grade: cdl1, bundleGrade: "Warm Film", mix: { voice: "nvidia", key: "k1" } })).toBe(prev);
+    expect(verifiedCompositedMp4(editId, "v1", tl, { grade: cdl1, bundleGrade: "Warm Film", mix: { voice: "elevenlabs", key: "k2" } })).toBeNull();
+  });
+
+  it.skipIf(!hasFfmpeg)(
+    "keeps V1 visible underneath a 50% opacity or zoomed-out PiP V2 overlay in visibleAt and staged_framed lookAt (REM-19)",
+    async () => {
+      const editId = randomUUID();
+      const projectId = "ws-pip-opacity-test";
+      writeServerWork({ on: true, projectIds: [projectId] });
+
+      const cardDir = path.join(editDir(editId), "cards");
+      mkdirSync(cardDir, { recursive: true });
+      const bgPng = path.join(cardDir, "bg-blue.png");
+      const fgPng = path.join(cardDir, "fg-red.png");
+
+      // Pure blue V1 background and pure red opaque V2 foreground (non-alpha)
+      const bgC = createCanvas(320, 180);
+      const bgG = bgC.getContext("2d");
+      bgG.fillStyle = "#0000ff";
+      bgG.fillRect(0, 0, 320, 180);
+      writeFileSync(bgPng, bgC.toBuffer("image/png"));
+
+      const fgC = createCanvas(320, 180);
+      const fgG = fgC.getContext("2d");
+      fgG.fillStyle = "#ff0000";
+      fgG.fillRect(0, 0, 320, 180);
+      writeFileSync(fgPng, fgC.toBuffer("image/png"));
+
+      await saveEdit({
+        id: editId,
+        workspaceId: "tester",
+        projectId,
+        createdBy: "tester",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        name: "PiP and Opacity look test",
+        brief: "",
+        script: "",
+        versions: 1,
+        targetS: 0,
+        brollCollectionId: null,
+        framing: { punch: 1 },
+        flags: {},
+        sources: [],
+        bundle: BUILT_IN_BUNDLE,
+      });
+
+      const makeTl = (v2Extra: Partial<Item>): Timeline => ({
+        name: "pip-opacity",
+        fps: 25,
+        width: 320,
+        height: 180,
+        sources: {
+          bg: { name: "BG", fps: 25, versionId: "bg", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/bg-blue.png" },
+          fg: { name: "FG", fps: 25, versionId: "fg", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/fg-red.png" },
+        },
+        tracks: {
+          V1: { name: "V1", items: [item("bg", 0, 50)] },
+          V2: { name: "V2", items: [item("fg", 0, 50, 0, v2Extra)] },
+          A1: { name: "A1", items: [] },
+          A2: { name: "A2", items: [] },
+          A3: { name: "A3", items: [] },
+        },
+        markers: [],
+      });
+
+      // 1. 50% opacity V2 must NOT hide V1
+      const semiTl = makeTl({ opacity: 0.5 } as Partial<Item>);
+      expect(visibleAt(semiTl, 0.5)).toMatchObject({ key: "V1:0", overlays: ["V2:0"] });
+      await saveDraft(editId, "v1", { timeline: semiTl, notes: [] });
+      const semiRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+      expect(semiRes.source).toBe("staged_framed");
+      const semiImg = await loadImage(Buffer.from(semiRes.images[0]!, "base64"));
+      const sc1 = createCanvas(semiImg.width, semiImg.height);
+      const sg1 = sc1.getContext("2d");
+      sg1.drawImage(semiImg, 0, 0);
+      const midPx = sg1.getImageData(128, 20 + 128, 1, 1).data;
+      // Red blended at 50% over Blue -> purple (both R and B present > 80)
+      expect(midPx[0]!).toBeGreaterThan(80);
+      expect(midPx[2]!).toBeGreaterThan(80);
+
+      // 2. Zoomed-out PiP (zoom: 0.4) V2 must NOT hide V1 around edges
+      const pipTl = makeTl({ zoom: 0.4 });
+      expect(visibleAt(pipTl, 0.5)).toMatchObject({ key: "V1:0", overlays: ["V2:0"] });
+      await saveDraft(editId, "v1", { timeline: pipTl, notes: [] });
+      const pipRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+      expect(pipRes.source).toBe("staged_framed");
+      const pipImg = await loadImage(Buffer.from(pipRes.images[0]!, "base64"));
+      const sc2 = createCanvas(pipImg.width, pipImg.height);
+      const sg2 = sc2.getContext("2d");
+      sg2.drawImage(pipImg, 0, 0);
+      // Corner of frame box (x=10, y=90) shows V1 blue; center (x=128, y=148) shows V2 red PiP
+      const cornerPx = sg2.getImageData(10, 90, 1, 1).data;
+      const centerPx = sg2.getImageData(128, 20 + 128, 1, 1).data;
+      expect(cornerPx[2]!).toBeGreaterThan(180);
+      expect(cornerPx[0]!).toBeLessThan(60);
+      expect(centerPx[0]!).toBeGreaterThan(180);
+      expect(centerPx[2]!).toBeLessThan(60);
+    },
+    30_000,
+  );
 });
+

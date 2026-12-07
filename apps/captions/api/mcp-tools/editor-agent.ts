@@ -658,8 +658,16 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_render",
       description:
-        "Render a version's staged changes (from editor_patch, card_make, sfx_add, or editor_restore called with render=false) in one pass and file it in Review. All-black renders are rejected before Review — ensure audio-only timelines have visuals (cards, generated visuals, or footage) covering the cut, and verify rendered frames with editor_look before calling it done.",
-      inputSchema: { type: "object", properties: { edit, version }, required: ["edit"] },
+        "Render a version's staged changes (from editor_patch, card_make, sfx_add, or editor_restore called with render=false) in one pass and file it in Review. Pass stage=true to run round-1 AI critique/self-fix (due: 1) before filing to Review. All-black renders are rejected and deterministic Audio QC runs before Review — ensure audio-only timelines have visuals covering the cut, and verify rendered frames with editor_look before calling it done.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          stage: { type: "boolean", description: "default false; true stages the render through round-1 AI critique/self-fix before filing to Review" },
+        },
+        required: ["edit"],
+      },
     },
     {
       name: "editor_history",
@@ -1292,20 +1300,25 @@ export const editorAgentTools: ToolModule = {
       const e = await ctx.json<Edit>(path);
       const draft = a.version ? versionOf(a.version) : (e.drafts.at(-1) ?? "v1");
       if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
-      const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", {});
+      const stage = a.stage === true;
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", stage ? { stage: true } : {});
       const p = e.previews?.[draft];
       const directorOff = e.flags?.director === false;
+      const where = stage
+        ? "The version is being rendered for round-1 critique/self-fix before filing in Review."
+        : "The version is being rendered with its staged changes and will be filed in Review.";
       return {
         id: e.id,
         name: e.name,
         ...pick(made, ["id", "name", "step"]),
         draft,
         queued: true,
+        ...(stage ? { stage: true } : {}),
         ...(directorOff ? { director: false } : {}),
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
         note: directorOff
-          ? "The version is being rendered with its staged changes and will be filed in Review."
-          : "The version is being rendered with its staged changes and will be filed in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
+          ? where
+          : `${where} The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
       };
     },
 

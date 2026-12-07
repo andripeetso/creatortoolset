@@ -1104,5 +1104,94 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     `);
     expect(editLeaves(e.id, "v1")).toEqual({ ok: true, mark: "blurred" });
   });
+
+  it("runs deterministic analyzeAudioQc before fileInReview on direct renders (bypassing critiqueStep) and surfaces SFX_SPIKE/CLIPPING (REM-20)", async () => {
+    const { AUDIO_QC_NOTE } = await import("./preview");
+    const db = libraryDb();
+    // Create a clean 8 s -16 LUFS voice clip + a loud 0.6 s SFX burst that triggers SFX_SPIKE
+    const voiceFile = path.join(dir, "qc-voice.mp4");
+    const spikeFile = path.join(dir, "qc-spike.wav");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=duration=8:size=160x90:rate=25",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*440*t)|sin(2*PI*440*t):s=48000:d=8",
+      "-af", "volume=-15.5dB",
+      "-ac", "2", "-ar", "48000",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest",
+      voiceFile,
+    ]);
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*1000*t)|sin(2*PI*1000*t):s=48000:d=0.6",
+      "-af", "volume=-1.5dB",
+      "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
+      spikeFile,
+    ]);
+    db.exec(`
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_qc_v', 'lib_a', 'video', 'QC Voice', 'mem-a', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at)
+        VALUES ('ver_qc_v', 'ast_qc_v', 1, 'libraries/lib_a/v/ver_qc_v/source', 1, 'sha-qcv', 'ready', 'mem-a', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_qc_s', 'lib_a', 'audio', 'QC Spike', 'mem-a', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at)
+        VALUES ('ver_qc_s', 'ast_qc_s', 1, 'libraries/lib_a/v/ver_qc_s/source', 1, 'sha-qcs', 'ready', 'mem-a', 0);
+    `);
+    await blobs.put("libraries/lib_a/v/ver_qc_v/source", voiceFile);
+    await blobs.put("libraries/lib_a/v/ver_qc_s/source", spikeFile);
+
+    const e = (await createEdit("mem-a", { name: "Pre-file Audio QC", sources: ["ver_qc_v", "ver_qc_s"] }))!;
+    const tl: Timeline = {
+      name: "Pre-file Audio QC",
+      fps: 25,
+      width: 160,
+      height: 90,
+      sources: {
+        ver_qc_v: { versionId: "ver_qc_v", name: "QC Voice", fps: 25, tc: 0, dur: 200, w: 160, h: 90 },
+        ver_qc_s: { versionId: "ver_qc_s", name: "QC Spike", fps: 25, tc: 0, dur: 15, w: 0, h: 0, mediaKind: "audio" },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "V1", items: [{ src: "ver_qc_v", in: 0, len: 200, rec: 0, link: "c1" }] },
+        A1: { name: "A1", items: [{ src: "ver_qc_v", in: 0, len: 200, rec: 0, link: "c1" }] },
+        A3: { name: "A3", items: [{ src: "ver_qc_s", in: 0, len: 15, rec: 100, gain_db: 0 }] },
+      },
+      markers: [],
+    };
+    // No `due` flag: simulates a direct /render or /cut bypassing critiqueStep
+    await saveDraft(e.id, "v1", { timeline: tl, notes: [] });
+    await previewStep({
+      edit: e,
+      variant: "v1",
+      signal: new AbortController().signal,
+      job: {
+        id: 1,
+        library_id: "lib_a",
+        edit_id: e.id,
+        version_id: `${e.id}:v1`,
+        kind: "preview",
+        state: "running",
+        actor: "mem-a",
+        attempts: 1,
+        run_after: 0,
+        lease_until: null,
+        device: null,
+        error: null,
+        created_at: 0,
+        started_at: 0,
+        done_at: null,
+      },
+    });
+
+    const after = readDraft(e.id, "v1")!;
+    expect(after.notes.some((n) => n.startsWith(AUDIO_QC_NOTE) && /SFX_SPIKE|CLIPPING/.test(n))).toBe(true);
+    expect(after.critique?.ok).toBe(false);
+    expect(after.critique?.fails.some((f) => f.n === 0 && /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why))).toBe(true);
+    // Filed Review version carries the audio QC failure instead of silently passing uninspected
+    const rev = readStep(e.id, "review")?.v1;
+    expect(rev).toBeDefined();
+    const meta = await readMeta(rev!.assetId);
+    const v = meta?.versions.find((x) => x.n === rev!.n);
+    expect(v?.notes?.some((line) => /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(line)) || after.critique?.fails.length).toBeTruthy();
+  }, 60_000);
 });
+
 

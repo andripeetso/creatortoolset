@@ -2448,6 +2448,26 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       { at: 1.2, kind: "whoosh", label: "wipe out" },
     ]);
 
+    // End-to-end laySfx frame alignment from HTTP-uploaded cues (card starts at from=1.0 s -> cues at 1.45 s and 2.20 s) (REM-21 Gate 3)
+    const { laySfx } = await import("../bed");
+    const { SFX_TRACKS } = await import("../sfx");
+    const draftAfterDraw = readDraft(id, "v1")!;
+    const fps = draftAfterDraw.timeline.fps;
+    const withSfx = laySfx(
+      draftAfterDraw.timeline,
+      [
+        { type: "hit", src: { versionId: "sfx-hit-e2e", name: "Impact Hit", fps, tc: 0, dur: 20, w: 0, h: 0 } },
+        { type: "whoosh", src: { versionId: "sfx-whoosh-e2e", name: "Whoosh Wipe", fps, tc: 0, dur: 20, w: 0, h: 0 } },
+      ],
+      { editId: id, variant: "v1" },
+    );
+    const placedSfx = SFX_TRACKS.flatMap((tid) => withSfx.tracks[tid]?.items ?? []);
+    expect(placedSfx).toHaveLength(2);
+    const hitSfx = placedSfx.find((it) => it.src === "sfx-hit-e2e")!;
+    const whooshSfx = placedSfx.find((it) => it.src === "sfx-whoosh-e2e")!;
+    expect(Math.abs(hitSfx.rec - Math.round((1 + 0.45) * fps))).toBeLessThanOrEqual(1);
+    expect(Math.abs(whooshSfx.rec - Math.round((1 + 1.2) * fps))).toBeLessThanOrEqual(1);
+
     // resetCardsForReplan clears .cues.json for non-`at` cards
     const st = readCards(id, "v1")!;
     const stripped = { ...st, cards: st.cards!.map((c) => ({ ...c, at: undefined })) };

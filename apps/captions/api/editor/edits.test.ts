@@ -963,5 +963,95 @@ describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
     // zoom=0.05 on 1080x1920 -> panLimit = |0.05*1080 - 1080|/2 = 513
     expect(extremeZoom.tracks.V1.items[0]).toMatchObject({ zoom: 0.05, pan: 513 });
   });
+
+  it("exempts all SFX tracks A3..A9 (including A4/A5) from layInto overlap-slicing (REM-17)", () => {
+    const t = three();
+    t.sources.SFX = { versionId: "SFX", name: "Pop", fps: 30, tc: 0, dur: 90, w: 0, h: 0, mediaKind: "audio" };
+    const out = applyEdits(t, [
+      edit({ key: "A4:s1", label: "S1", add: { track: "A4", src: "SFX", in: 0, rec: 10, len: 30 }, gain: -12 }),
+      edit({ key: "A4:s2", label: "S2", add: { track: "A4", src: "SFX", in: 0, rec: 20, len: 30 }, gain: -10 }),
+      edit({ key: "A5:s3", label: "S3", add: { track: "A5", src: "SFX", in: 0, rec: 5, len: 40 }, gain: -14 }),
+      edit({ key: "A5:s4", label: "S4", add: { track: "A5", src: "SFX", in: 0, rec: 15, len: 40 }, gain: -9 }),
+    ]);
+    expect(out.tracks.A4?.items).toEqual([
+      { src: "SFX", in: 0, len: 30, rec: 10, gainDb: -12 },
+      { src: "SFX", in: 0, len: 30, rec: 20, gainDb: -10 },
+    ]);
+    expect(out.tracks.A5?.items).toEqual([
+      { src: "SFX", in: 0, len: 40, rec: 5, gainDb: -14 },
+      { src: "SFX", in: 0, len: 40, rec: 15, gainDb: -9 },
+    ]);
+  });
+
+  it("keeps explicit A2 5s music stings (music/jingle word, Music folder, or explicit A2 gain) on A2 (REM-17)", () => {
+    const t = three();
+    t.sources.STING_WORD = { versionId: "STING_WORD", name: "Holiday Jingle 5s", fps: 30, tc: 0, dur: 150, w: 0, h: 0, mediaKind: "audio" };
+    t.sources.STING_DIR = {
+      versionId: "STING_DIR",
+      name: "Outro Button",
+      fps: 30,
+      tc: 0,
+      dur: 150,
+      w: 0,
+      h: 0,
+      mediaKind: "audio",
+      localPath: "/Media/Music/outro_button.wav",
+    };
+    t.sources.STING_GAIN = { versionId: "STING_GAIN", name: "Warm Pad Short", fps: 30, tc: 0, dur: 150, w: 0, h: 0, mediaKind: "audio" };
+    const { edits } = sanitizeItemEdits(t, [
+      edit({ key: "A2:j1", label: "Holiday Jingle 5s", add: { track: "A2", src: "STING_WORD", in: 0, rec: 0, len: 150 } }),
+      edit({ key: "A2:j2", label: "Outro Button", add: { track: "A2", src: "STING_DIR", in: 0, rec: 150, len: 150 } }),
+      edit({ key: "A2:j3", label: "Warm Pad Short", add: { track: "A2", src: "STING_GAIN", in: 0, rec: 0, len: 150 }, gain: -16 }),
+    ]);
+    expect(edits.map((e) => e.add?.track)).toEqual(["A2", "A2", "A2"]);
+    expect(edits[0]!.gain).toBeUndefined();
+    expect(edits[1]!.gain).toBeUndefined();
+    expect(edits[2]!.gain).toBe(-16);
+  });
+
+  it("remaps attached V2 overlay, A3 SFX, markers, and speakers in sync on V1 reorder while keeping continuous A2 bed intact (REM-17)", () => {
+    const t = three();
+    // three() has V1 shots: [0..30) in=100, [30..60) in=200, [60..90) in=300
+    t.sources.SFX = { versionId: "SFX", name: "Whoosh", fps: 30, tc: 0, dur: 60, w: 0, h: 0, mediaKind: "audio" };
+    t.sources.MUS = { versionId: "MUS", name: "Background Music", fps: 30, tc: 0, dur: 900, w: 0, h: 0, mediaKind: "audio" };
+    t.tracks.V2.items = [{ src: "R", in: 0, len: 15, rec: 35 }]; // inside shot 2 [30..60), offset +5
+    t.tracks.A3.items = [{ src: "SFX", in: 0, len: 10, rec: 45, gainDb: -12 }]; // inside shot 2 [30..60), offset +15
+    t.tracks.A2.items = [{ src: "MUS", in: 0, len: 90, rec: 0, gainDb: -18 }]; // continuous bed across all 3 shots
+    t.markers = [
+      { rec: 0, name: "Shot 1", color: "BLUE", note: "" },
+      { rec: 35, name: "Shot 2 Beat", color: "GREEN", note: "" },
+      { rec: 60, name: "Shot 3", color: "RED", note: "" },
+    ];
+    t.speakers = [
+      { rec: 0, len: 30, speaker: "Host" },
+      { rec: 30, len: 30, speaker: "Guest" },
+      { rec: 60, len: 30, speaker: "Host" },
+    ];
+
+    // Reorder shot 2 (V1:30) to index 0 -> new layout: shot 2 [0..30), shot 1 [30..60), shot 3 [60..90)
+    const out = make(t, { key: "V1:30", reorder: 0 });
+    expect(out.tracks.V1.items.map((i) => [i.in, i.rec, i.len])).toEqual([
+      [200, 0, 30],
+      [100, 30, 30],
+      [300, 60, 30],
+    ]);
+    // V2 overlay and A3 SFX moved by -30 with shot 2
+    expect(out.tracks.V2.items).toEqual([{ src: "R", in: 0, len: 15, rec: 5 }]);
+    expect(out.tracks.A3.items).toEqual([{ src: "SFX", in: 0, len: 10, rec: 15, gainDb: -12 }]);
+    // Continuous A2 music bed stayed intact
+    expect(out.tracks.A2.items).toEqual([{ src: "MUS", in: 0, len: 90, rec: 0, gainDb: -18 }]);
+    // Markers and speakers moved in lockstep
+    expect(out.markers.map((m) => [m.name, m.rec])).toEqual([
+      ["Shot 2 Beat", 5],
+      ["Shot 1", 30],
+      ["Shot 3", 60],
+    ]);
+    expect(out.speakers).toEqual([
+      { rec: 0, len: 30, speaker: "Guest" },
+      { rec: 30, len: 30, speaker: "Host" },
+      { rec: 60, len: 30, speaker: "Host" },
+    ]);
+  });
 });
+
 

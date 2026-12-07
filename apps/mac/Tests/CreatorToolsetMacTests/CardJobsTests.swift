@@ -126,9 +126,9 @@ final class CardJobsTests: XCTestCase {
 
         let upload = site.requests[1]
         let parts = readMultipart(upload.body, contentType: upload.headers["content-type"] ?? "")
-        XCTAssertEqual(parts.map(\.name), ["clip", "still", "still", "still"])
-        XCTAssertEqual(parts.map(\.filename), ["card.mp4", "first.png", "middle.png", "last.png"])
-        XCTAssertEqual(parts.map(\.type), ["video/mp4", "image/png", "image/png", "image/png"])
+        XCTAssertEqual(parts.map(\.name), ["clip", "still", "still", "still", "cues"])
+        XCTAssertEqual(parts.map(\.filename), ["card.mp4", "first.png", "middle.png", "last.png", "cues.json"])
+        XCTAssertEqual(parts.map(\.type), ["video/mp4", "image/png", "image/png", "image/png", "application/json"])
 
         // the clip: H.264, the card's size and rate, every frame, no sound
         let clip = temp().appendingPathComponent("c1.mp4")
@@ -150,7 +150,7 @@ final class CardJobsTests: XCTestCase {
         XCTAssertEqual(CMFormatDescriptionGetMediaSubType(format), kCMVideoCodecType_H264)
 
         // the stills: PNG, 540 px wide, and the last one later in the card than the first (its red has grown)
-        let stills = try parts.dropFirst().map { try XCTUnwrap(NSBitmapImageRep(data: $0.data)) }
+        let stills = try parts.filter { $0.name == "still" }.map { try XCTUnwrap(NSBitmapImageRep(data: $0.data)) }
         for still in stills {
             XCTAssertEqual(still.pixelsWide, 540)
             XCTAssertEqual(still.pixelsHigh, 959)   // 568 × 540 / 320, rounded
@@ -572,12 +572,12 @@ final class CardJobsTests: XCTestCase {
         XCTAssertEqual(paths(site), ["GET \(base)/cards", "POST \(base)/cards/c1", "POST \(base)/cards/c2", "POST \(base)/done"])
 
         let parts1 = readMultipart(site.requests[1].body, contentType: site.requests[1].headers["content-type"] ?? "")
-        XCTAssertEqual(parts1.map(\.filename), ["card.mp4", "first.png", "middle.png", "last.png"])
-        XCTAssertEqual(parts1.map(\.type), ["video/mp4", "image/png", "image/png", "image/png"])
+        XCTAssertEqual(parts1.map(\.filename), ["card.mp4", "first.png", "middle.png", "last.png", "cues.json"])
+        XCTAssertEqual(parts1.map(\.type), ["video/mp4", "image/png", "image/png", "image/png", "application/json"])
 
         let parts2 = readMultipart(site.requests[2].body, contentType: site.requests[2].headers["content-type"] ?? "")
-        XCTAssertEqual(parts2.map(\.filename), ["card.webm", "first.png", "middle.png", "last.png"])
-        XCTAssertEqual(parts2.map(\.type), ["video/webm", "image/png", "image/png", "image/png"])
+        XCTAssertEqual(parts2.map(\.filename), ["card.webm", "first.png", "middle.png", "last.png", "cues.json"])
+        XCTAssertEqual(parts2.map(\.type), ["video/webm", "image/png", "image/png", "image/png", "application/json"])
         XCTAssertEqual(Array(parts2[0].data.prefix(4)), [0x1A, 0x45, 0xDF, 0xA3], "transparent card clip must be a valid WebM")
     }
 

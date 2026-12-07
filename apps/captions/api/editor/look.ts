@@ -15,9 +15,10 @@ import { runMediaTool } from "../library/media/run";
 import { sourcePath } from "../review";
 import { shotFrames } from "./critique";
 import { fillZoom, fitted, pathAt } from "./framing";
-import { alphaDecoderArgs, edgeCropOf, extractOverlayPng, localFiles, previewFile, previewSigPath, timelineSignature, type EdgeCrop, type RenderItem } from "./preview";
+import { alphaDecoderArgs, edgeCropOf, extractOverlayPng, isOpaqueFullFrame, localFiles, previewFile, previewSigPath, timelineSignature, type EdgeCrop, type RenderItem, type TimelineSignatureOptions } from "./preview";
 import { fileFor, foldersOf, type FileRow } from "./reach";
-import { filedAs, ownerOf, readDraft, readEdit, type EditMeta } from "./store";
+import { filedAs, gradeOf, ownerOf, readDraft, readEdit, type EditMeta } from "./store";
+import { stemsFor, stemsForSync } from "./voice-mix";
 
 export { extractOverlayPng };
 
@@ -110,7 +111,7 @@ function visibleItemAt(
     });
     if (!item) continue;
     const hit = itemHit(tl, track, item, f);
-    if (tl.sources[item.src]?.alpha) {
+    if (track !== "V1" && !isOpaqueFullFrame(tl, item as RenderItem)) {
       alphaHits.push(hit);
       continue;
     }
@@ -492,6 +493,8 @@ export function framingFilter(
     if (rcw < 2 || rch < 2) {
       return [`scale=${tw}:${th}`, ...(clear ? ["format=rgba"] : []), `drawbox=c=${padBg}:t=fill:replace=1`, "setsar=1"].join(",");
     }
+    const op = evalKeys(it.keys?.opacity, srcFrame, it.opacity ?? 1);
+    const opAlpha = clear && op < 0.999 ? [`colorchannelmixer=aa=${Math.max(0, Math.min(1, op)).toFixed(4)}`] : [];
     return [
       ...flips,
       `scale=${sw}:${sh}`,
@@ -501,7 +504,7 @@ export function framingFilter(
       `crop=${rcw}:${rch}:${rcx}:${rcy}`,
       `pad=${tw}:${th}:${Math.max(0, rx)}:${Math.max(0, ry)}:${padBg}`,
       "setsar=1",
-      ...(clear ? ["format=rgba"] : []),
+      ...(clear ? ["format=rgba", ...opAlpha] : []),
     ].join(",");
   }
 
@@ -522,6 +525,8 @@ export function framingFilter(
   if (cw < 2 || ch < 2) {
     return [`scale=${tw}:${th}`, ...(clear ? ["format=rgba"] : []), `drawbox=c=${padBg}:t=fill:replace=1`, "setsar=1"].join(",");
   }
+  const op = evalKeys(it.keys?.opacity, srcFrame, it.opacity ?? 1);
+  const opAlpha = clear && op < 0.999 ? [`colorchannelmixer=aa=${Math.max(0, Math.min(1, op)).toFixed(4)}`] : [];
   return [
     ...flips,
     `scale=${sw}:${sh}`,
@@ -529,29 +534,58 @@ export function framingFilter(
     ...(clear ? ["format=yuva420p"] : []),
     `pad=${tw}:${th}:${vx0}:${vy0}:${padBg}`,
     "setsar=1",
-    ...(clear ? ["format=rgba"] : []),
+    ...(clear ? ["format=rgba", ...opAlpha] : []),
   ].join(",");
 }
 
 /**
- * Returns the path to a composited MP4 that is provably up-to-date with `tl`, or `null` when none exists or the
- * local preview is stale (missing/mismatched `.sig` after a `render: false` mutation).
+ * Returns the path to a composited MP4 that is provably up-to-date with `tl`, the edit's colour grade
+ * (`edit.bundle.grade` / CDL), and active voice mix stems, or `null` when none exists or the local preview is
+ * stale (missing/mismatched `.sig` after a `render: false` mutation, grade change, or voice stem change).
  */
-export function verifiedCompositedMp4(editId: string, variant: string, tl: Timeline): string | null {
+export function verifiedCompositedMp4(
+  editId: string,
+  variant: string,
+  tl: Timeline,
+  sigOpts?: TimelineSignatureOptions,
+): string | null {
+  const edit = readEdit(editId);
+  const bundleGrade =
+    sigOpts?.bundleGrade !== undefined
+      ? sigOpts.bundleGrade
+      : edit?.bundle?.grade && edit.bundle.grade !== "none"
+        ? edit.bundle.grade
+        : null;
+  const mix =
+    sigOpts?.mix !== undefined
+      ? sigOpts.mix
+      : (() => {
+          const s = edit ? stemsForSync(edit, variant, tl) : null;
+          return s && s.set.voice !== "off" ? { voice: s.set.voice, key: s.key } : null;
+        })();
+  const resolvedOpts: TimelineSignatureOptions = {
+    grade: sigOpts?.grade ?? null,
+    bundleGrade,
+    mix,
+  };
+  const expectedSig = timelineSignature(tl, resolvedOpts);
   const prev = previewFile(editId, variant);
   const sigFile = previewSigPath(editId, variant);
-  if (existsSync(prev) && existsSync(sigFile)) {
+  const hasSigFile = existsSync(sigFile);
+  if (existsSync(prev) && hasSigFile) {
     try {
       const saved = readFileSync(sigFile, "utf8").trim();
-      if (saved && saved === timelineSignature(tl)) return prev;
+      if (saved && saved === expectedSig) return prev;
     } catch {
       /* unreadable sig: treat preview as stale */
     }
   }
-  const filed = filedAs(editId, variant, tl);
-  if (filed) {
-    const filedVideo = sourcePath(filed.assetId, filed.n);
-    if (existsSync(filedVideo)) return filedVideo;
+  if (!hasSigFile && !resolvedOpts.grade && !resolvedOpts.bundleGrade && !resolvedOpts.mix) {
+    const filed = filedAs(editId, variant, tl);
+    if (filed) {
+      const filedVideo = sourcePath(filed.assetId, filed.n);
+      if (existsSync(filedVideo)) return filedVideo;
+    }
   }
   return null;
 }
@@ -628,7 +662,14 @@ export async function lookAt(
   const frame = tl.width > 0 && tl.height > 0 ? { width: tl.width, height: tl.height } : undefined;
 
   // 1. Signature-verified composited MP4 fast path (local preview with matching .sig, or filed Review MP4 matching filedAs)
-  const compositedPath = verifiedCompositedMp4(editId, variant, tl);
+  const resolvedGrade = edit ? await gradeOf(ownerOf(edit), edit.bundle).catch(() => undefined) : undefined;
+  const resolvedStems = edit ? await stemsFor(edit, variant, tl).catch(() => null) : null;
+  const sigOpts: TimelineSignatureOptions = {
+    grade: resolvedGrade ?? null,
+    bundleGrade: edit?.bundle?.grade && edit.bundle.grade !== "none" ? edit.bundle.grade : null,
+    mix: resolvedStems && resolvedStems.set.voice !== "off" ? { voice: resolvedStems.set.voice, key: resolvedStems.key } : null,
+  };
+  const compositedPath = verifiedCompositedMp4(editId, variant, tl, sigOpts);
   if (compositedPath) {
     const why: string[] = [];
     const vf = `scale=${TILE}:${TILE}:force_original_aspect_ratio=decrease`;
@@ -785,9 +826,11 @@ export async function lookAt(
             continue;
           }
           try {
-            if (ovFramed) {
+            const isAlphaSrc = Boolean(tl.sources[ov.src]?.alpha);
+            const isTranslucent = ((ov.item as RenderItem).opacity ?? 1) < 0.999;
+            if (ovFramed || !isAlphaSrc || isTranslucent) {
               const vf = framingFilter(tl, ov.item, ov.elapsedS, { tile: TILE, clear: true });
-              overlays.push(await extractLocalFrame(ovTarget.src, ov.inS, vf, { still: ovTarget.still, alpha: true, format: "png", signal: opts.signal, deadline }));
+              overlays.push(await extractLocalFrame(ovTarget.src, ov.inS, vf, { still: ovTarget.still, alpha: isAlphaSrc, format: "png", signal: opts.signal, deadline }));
             } else {
               overlays.push(await extractOverlayPng(ovTarget.src, ov.inS, ovTarget.still, opts.signal, deadline));
             }

@@ -29,9 +29,10 @@ import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
 import { masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { analyzeAudioQc } from "./audio-qc";
 import { atempo, renderPlanPreview, sfxMix, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
-import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
+import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
@@ -873,7 +874,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
   if (tl.plan) {
     await renderPlanPreview(tl, files, out, signal, grade);
-    await writeSigAtomic(sigPathFor(out), timelineSignature(tl));
+    await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     return;
   }
   const [num, den] = frameDuration(tl.fps);
@@ -1195,7 +1196,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
       "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);
-    await writeSigAtomic(sigPathFor(out), timelineSignature(tl));
+    await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     if (cache) await trimSegments(cache).catch((e) => console.warn(`[editor] segment cache: ${e}`));
   } finally {
     await rm(parts, { recursive: true, force: true });
@@ -1276,12 +1277,22 @@ function canonicalValue(val: unknown): unknown {
   return out;
 }
 
+export interface TimelineSignatureOptions {
+  /** Resolved ASC CDL colour grade applied during render, if any. */
+  grade?: Cdl | null;
+  /** Bundle grade name from `edit.bundle.grade` (omitted / null when `"none"`). */
+  bundleGrade?: string | null;
+  /** Active voice-mix stem descriptor applied via `withMix`, if any. */
+  mix?: { voice?: string; key?: string } | null;
+}
+
 /**
  * Deterministic SHA-256 hex digest of a timeline's render-relevant state: canvas (`width`, `height`, `fps`),
- * source identities/revisions, track mute/hidden flags, and each item's timing, source, framing
- * (`zoom`, `pan`, `tilt`, `crop`, `fit`, `frame`, `focus`, `path`, `rot`, `flip`, `keys`), grade, opacity, and mute.
+ * source identities/revisions, track mute/hidden flags, each item's timing, source, framing
+ * (`zoom`, `pan`, `tilt`, `crop`, `fit`, `frame`, `focus`, `path`, `rot`, `flip`, `keys`), grade, opacity, mute,
+ * plus optional edit colour grade (`grade` / `bundleGrade`) and voice mix stem signature (`mix`).
  */
-export function timelineSignature(tl: Timeline): string {
+export function timelineSignature(tl: Timeline, opts?: TimelineSignatureOptions): string {
   const tracks = timelineTrackIds(tl.tracks).map((tid) => {
     const tr = tl.tracks[tid];
     const items = [...(tr?.items ?? [])]
@@ -1351,6 +1362,8 @@ export function timelineSignature(tl: Timeline): string {
       };
     });
 
+  const normBundleGrade = opts?.bundleGrade && opts.bundleGrade !== "none" ? opts.bundleGrade : null;
+  const normMix = opts?.mix && (opts.mix.voice || opts.mix.key) ? { voice: opts.mix.voice ?? null, key: opts.mix.key ?? null } : null;
   const payload = {
     v: 1,
     width: tl.width,
@@ -1360,6 +1373,9 @@ export function timelineSignature(tl: Timeline): string {
     tracks,
     plan: tl.plan ?? null,
     processing: tl.processing ?? null,
+    grade: opts?.grade ?? null,
+    bundleGrade: normBundleGrade,
+    mix: normMix,
   };
   return createHash("sha256").update(JSON.stringify(canonicalValue(payload))).digest("hex");
 }
@@ -1432,6 +1448,17 @@ const markOf = (editId: string, variant: string): { blurred?: true; asFilmed?: t
   return left.mark === "blurred" && start === "blurred" ? { blurred: true } : { asFilmed: true };
 };
 
+/** Prefix for deterministic pre-file Audio QC notes recorded on a draft (`previewStep`). */
+export const AUDIO_QC_NOTE = "Audio QC: ";
+const AUDIO_QC_FAIL_PREFIX = "Audio QC (";
+
+const timelineHasAudio = (tl: Timeline): boolean =>
+  Boolean(tl.plan) ||
+  trackIdsOf(tl.tracks, "A").some((tid) => {
+    const tr = tl.tracks[tid];
+    return Boolean(tr && !tr.mute && tr.items.some((i) => i.enabled !== false && i.len > 0));
+  });
+
 export async function previewStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   // Queue background blur for any unblurred sources on direct calls; never blocks rendering or publishing.
   if (!onComputer.on) editLeaves(edit.id, variant);
@@ -1455,15 +1482,46 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   await renderPreview(d.timeline, { ...files, ...postFiles(edit.id, variant) }, out, signal, grade);
   // a voice the person picked plays as the sound step mixed it (voice-mix.ts; mix.m4a comes to a computer with the package)
   const stems = await stemsFor(edit, variant, d.timeline);
+  const mixSig = stems && stems.set.voice !== "off" ? { voice: stems.set.voice, key: stems.key } : null;
   if (stems && stems.set.voice !== "off" && !signal.aborted) await withMix(out, stems.dir);
   if (signal.aborted) return;
+  const bundleGrade = edit.bundle?.grade && edit.bundle.grade !== "none" ? edit.bundle.grade : null;
+  if (bundleGrade || mixSig) {
+    await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: mixSig }));
+  }
   // the joined file as Review will play it (docs/video-output-checks-prd.md §4.2): a short, silent, or solid-black one fails the render
-  const checked = await checkRender(out, { duration: previewSeconds(d.timeline), sound: true, rejectBlack: true });
+  const durS = previewSeconds(d.timeline);
+  const checked = await checkRender(out, { duration: durS, sound: true, rejectBlack: true });
   if (!checked.ok) {
     await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
     throw new Error(checked.why);
   }
   if (d.due || d.critiqueOnly) return;
+  // Deterministic pre-file audio QC on all cuts that bypass critiqueStep (/cut, /render, /intent/*, PUT /timeline)
+  const audioQc = await analyzeAudioQc(out, { durationS: durS, hasAudioClips: timelineHasAudio(d.timeline), signal });
+  if (signal.aborted) return;
+  const qcFails = !audioQc.unchecked
+    ? audioQc.issues.map((i) => ({ n: 0, why: `${AUDIO_QC_FAIL_PREFIX}${i.code}): ${i.detail}` }))
+    : [];
+  const prevNotes = d.notes.filter((n) => !n.startsWith(AUDIO_QC_NOTE));
+  const hadStaleQcNote = prevNotes.length !== d.notes.length;
+  const prevFails = d.critique?.fails ?? [];
+  const nonQcFails = prevFails.filter((f) => !(f.n === 0 && f.why.startsWith(AUDIO_QC_FAIL_PREFIX)));
+  const hadStaleQcFail = nonQcFails.length !== prevFails.length;
+  if (qcFails.length > 0) {
+    const qcNote = `${AUDIO_QC_NOTE}${audioQc.issues.map((i) => `${i.code}: ${i.detail}`).join("; ")}`;
+    const nextCritique: Critique = {
+      ...(d.critique ?? { ok: false, fails: [] }),
+      ok: false,
+      fails: [...nonQcFails, ...qcFails],
+    };
+    await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, qcNote], critique: nextCritique }));
+  } else if (hadStaleQcNote || hadStaleQcFail) {
+    const nextCritique = d.critique
+      ? { ...d.critique, fails: nonQcFails, ok: nonQcFails.length === 0 && !d.critique.flow }
+      : undefined;
+    await markDraft(edit.id, variant, (d = { ...d, notes: prevNotes, ...(nextCritique ? { critique: nextCritique } : {}) }));
+  }
   await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);
 }
 

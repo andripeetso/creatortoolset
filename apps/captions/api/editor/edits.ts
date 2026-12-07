@@ -434,7 +434,7 @@ const SFX_AUTO_ROUTE_MAX_S = 8;
 const AUDIO_GAIN_MIN_DB = -60;
 const AUDIO_GAIN_MAX_DB = 12;
 const SFX_EXTRA_WORDS = new Set(["sfx", "foley", "stinger", "ambience", "ambient", "fx", "soundeffect", "soundeffects"]);
-const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing"]);
+const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing", "jingle"]);
 const isSfxTrack = (t: string): t is SfxTrackId => (SFX_TRACKS as readonly string[]).includes(t);
 const clampAudioGain = (g: number) => Math.max(AUDIO_GAIN_MIN_DB, Math.min(AUDIO_GAIN_MAX_DB, g));
 
@@ -447,10 +447,18 @@ function looksLikeSfxAdd(tl: Timeline, e: ItemEdit): boolean {
   const keySuffix = colonIdx >= 0 ? e.key.slice(colonIdx + 1) : e.key;
   const hintText = [e.label, keySuffix, a.src, src?.name ?? ""].filter(Boolean).join(" ");
   const words = nameWords(hintText);
-  if (sfxTypeOf(hintText, 99) !== null || words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hintText)) {
+  const srcPath = (src as { path?: string; localPath?: string } | undefined)?.path ?? (src as { localPath?: string } | undefined)?.localPath ?? "";
+  const inMusicFolder = /(?:^|[/\\])music(?:[/\\]|$)/i.test(srcPath);
+  const hasMusicWord = inMusicFolder || words.some((w) => MUSIC_WORDS.has(w));
+  const hasExplicitSfxWord = words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hintText);
+  // Explicit music cues or clips inside a Music folder (including short 5s music stings) stay on A2.
+  if (hasMusicWord && !hasExplicitSfxWord) return false;
+  if (sfxTypeOf(hintText, 99) !== null || hasExplicitSfxWord) {
     return true;
   }
-  if (words.some((w) => MUSIC_WORDS.has(w))) return false;
+  // Respect caller's explicit A2 music gain when no SFX keyword is present.
+  const explicitGain = (e as { gain?: unknown; gainDb?: unknown; gain_db?: unknown }).gain ?? (e as { gainDb?: unknown }).gainDb ?? (e as { gain_db?: unknown }).gain_db;
+  if (typeof explicitGain === "number" && Number.isFinite(explicitGain)) return false;
   const sfps = src?.fps || tl.fps || 30;
   const spd = typeof e.speed === "number" && Number.isFinite(e.speed) && e.speed > 0 ? e.speed : 1;
   const durS = sfps > 0 && a.len > 0 ? a.len / (sfps * spd) : 0;
@@ -462,12 +470,11 @@ function looksLikeSfxAdd(tl: Timeline, e: ItemEdit): boolean {
  * - Reroutes SFX-like `A2` adds onto the first non-overlapping lane in `A3..A9` (rewriting both `add.track` and `key` prefix).
  * - Applies default SFX gain (`opts.defaultSfxGainDb ?? SFX_DB`, -12 dB) to SFX adds (`A3..A9` or rerouted from `A2`) with no explicit gain.
  * - Clamps any explicit audio `gain` / `gainDb` to `[-60, 12]`.
- * Note: `opts.defaultSfxNormTarget` is accepted for caller compatibility; `ItemEdit`/`Item` represent clip level via `gain`/`gainDb` only.
  */
 export function sanitizeItemEdits(
   tl: Timeline,
   edits: ItemEdit[],
-  opts?: { defaultSfxGainDb?: number; defaultSfxNormTarget?: number },
+  opts?: { defaultSfxGainDb?: number },
 ): { edits: ItemEdit[]; notes: string[] } {
   const notes: string[] = [];
   const defaultGain = clampAudioGain(
@@ -825,6 +832,9 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   }
 
   // Apply V1 reorder (moving each shot with its linked A1 voice and repacking consecutively)
+  type ReorderSegment = { srcStart: number; srcEnd: number; dstStart: number; delta: number };
+  const reorderSegments: ReorderSegment[] = [];
+  let reorderEnd = 0;
   if (v1Groups.some((g) => g.reorder !== undefined)) {
     const fixed = v1Groups.filter((g) => g.reorder === undefined);
     const moving = v1Groups
@@ -838,14 +848,44 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     let cursor = 0;
     for (const g of ordered) {
       const baseRec = g.vItems[0]?.rec ?? cursor;
+      const preEnd = Math.max(baseRec, ...g.vItems.map(end));
       const shift = cursor - baseRec;
+      if (preEnd > baseRec) {
+        reorderSegments.push({ srcStart: baseRec, srcEnd: preEnd, dstStart: cursor, delta: shift });
+      }
       for (const v of g.vItems) v.rec += shift;
       for (const a of g.aItems) a.rec += shift;
       const gEnd = Math.max(cursor, ...g.vItems.map(end));
       cursor = gEnd;
     }
+    reorderEnd = cursor;
+    reorderSegments.sort((a, b) => a.srcStart - b.srcStart);
     v1Groups.splice(0, v1Groups.length, ...ordered);
   }
+  const remapRecPoint = (f: number): number => {
+    if (!reorderSegments.length) return f;
+    for (const seg of reorderSegments) {
+      if (f >= seg.srcStart && f < seg.srcEnd) return f + seg.delta;
+    }
+    const maxSrcEnd = reorderSegments[reorderSegments.length - 1]!.srcEnd;
+    if (f >= maxSrcEnd) return Math.max(0, reorderEnd + (f - maxSrcEnd));
+    return f;
+  };
+  const remapSpanPieces = (s0: number, s1: number): Array<[number, number, number]> => {
+    if (!reorderSegments.length || s1 <= s0) return s1 > s0 ? [[s0, s1, 0]] : [];
+    const out: Array<[number, number, number]> = [];
+    for (const seg of reorderSegments) {
+      const a = Math.max(s0, seg.srcStart);
+      const b = Math.min(s1, seg.srcEnd);
+      if (b > a) out.push([a, b, seg.delta]);
+    }
+    const maxSrcEnd = reorderSegments[reorderSegments.length - 1]!.srcEnd;
+    if (s1 > maxSrcEnd) {
+      const a = Math.max(s0, maxSrcEnd);
+      out.push([a, s1, reorderEnd - maxSrcEnd]);
+    }
+    return out.length ? out : [[s0, s1, 0]];
+  };
 
   // Emit V1 groups (with explicit V1 move laid non-overlapping via layInto)
   const hasV1Move = v1Groups.some((g) => g.move);
@@ -875,8 +915,8 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   // B-roll, audio overlays, and detached/loose A1 voices (L/J-cuts & voiceovers)
   const laid = Object.fromEntries(targetTrackIds.map((t) => [t, [] as RichItem[]])) as Record<AnyTrackId, RichItem[]>;
   const lay = (track: AnyTrackId, top: RichItem) => {
-    // A3 SFX mix concurrently (preview.ts sfxMix), so never split/truncate overlapping A3 items
-    if (track === "A3") laid[track].push(top);
+    // A3..A9 SFX mix concurrently (preview.ts sfxMix), so never split/truncate overlapping SFX items
+    if (isSfxTrack(track)) laid[track].push(top);
     else laid[track] = layInto(laid[track], top) as RichItem[];
   };
   /** The draft's own item a piece or a copy comes from (its gain/props go with it). */
@@ -923,6 +963,12 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   // Remap overlays onto the post-edit timeline:
   // - Middle skips split an overlay cleanly into kept pieces (preserving source sync on the tail).
   // - V1 holds inside an overlay do NOT stretch the overlay's duration (len = kept span length, not at(end) - at(start)).
+  // - V1 reorder shifts time-anchored overlays (V2..V9, A3..A9, loose A1, section-local A2) with their parent segments,
+  //   while keeping continuous multi-segment A2 music beds intact.
+  const pushPlaced = (t: AnyTrackId, placed: RichItem) => {
+    if (t === "A1") tracks.A1.items = layInto(tracks.A1.items, placed);
+    else tracks[t]!.items.push(placed);
+  };
   for (const t of targetTrackIds) {
     for (const o of laid[t]) {
       const kept = subtractSpans(o.rec, end(o), skips);
@@ -936,13 +982,41 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
         const first = o.in + (src && isStillSource(src) ? 0 : Math.round(((s0 - o.rec) * spd * sfps(o.src)) / tl.fps));
         const maxLen = src && !isStillSource(src) ? recFrames(Math.floor((src.dur - first) / spd), sfps(o.src), tl.fps) : spanLen;
         const len = Math.min(spanLen, maxLen);
-        if (len > 0) {
-          const placed: RichItem = { ...o, in: first, rec, len };
-          if (!isFirst) delete placed.fade_in;
-          if (!isLast) delete placed.fade_out;
-          clampFades(placed, len);
-          if (t === "A1") tracks.A1.items = layInto(tracks.A1.items, placed);
-          else tracks[t]!.items.push(placed);
+        if (len <= 0) return;
+        const placed: RichItem = { ...o, in: first, rec, len };
+        if (!isFirst) delete placed.fade_in;
+        if (!isLast) delete placed.fade_out;
+        clampFades(placed, len);
+        if (!reorderSegments.length) {
+          pushPlaced(t, placed);
+          return;
+        }
+        // Keep continuous multi-segment A2 music beds and unlinked continuous A1 voiceovers intact across V1 reorders
+        if (t === "A2" || t === "A1") {
+          const touched = reorderSegments.filter((seg) => Math.min(rec + len, seg.srcEnd) > Math.max(rec, seg.srcStart));
+          if (touched.length > 1) {
+            pushPlaced(t, placed);
+            return;
+          }
+        }
+        const pieces = remapSpanPieces(rec, rec + len);
+        for (const [pa, pb, delta] of pieces) {
+          const pieceLen = pb - pa;
+          const offsetFrames = pa - rec;
+          const pieceIn =
+            offsetFrames === 0 || (src && isStillSource(src))
+              ? placed.in
+              : placed.in + Math.round((offsetFrames * spd * sfps(o.src)) / tl.fps);
+          const next: RichItem = { ...placed, in: pieceIn, rec: pa + delta, len: pieceLen };
+          if (offsetFrames > 0) delete next.fade_in;
+          if (pb < rec + len) delete next.fade_out;
+          if (placed.path?.length && (offsetFrames > 0 || pieceLen < len)) {
+            const shifted = pathIn(placed.path, offsetFrames / tl.fps, pieceLen / tl.fps);
+            if (shifted.length) next.path = shifted;
+            else delete next.path;
+          }
+          clampFades(next, pieceLen);
+          pushPlaced(t, next);
         }
       });
     }
@@ -967,7 +1041,7 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
     if (e.speed !== undefined && e.speed !== 1) item.speed = e.speed;
     applyItemMods(item, e, src, tl, t);
     clampFades(item, item.len);
-    if (t === "A3") tracks.A3.items.push(item);
+    if (isSfxTrack(t)) tracks[t]!.items.push(item);
     else tracks[t]!.items = layInto(tracks[t]!.items, item);
   };
   const primaryAdds = edits.filter((e) => e.add && !isOverlayTrack(e.add.track));
@@ -984,12 +1058,26 @@ export function applyEdits(tl: Timeline, edits: ItemEdit[]): Timeline {
   if (!targetTrackIds.some((t) => tracks[t]!.items.length)) throw new EditRefused("Nothing would be left of the cut");
   for (const t of targetTrackIds) tracks[t]!.items.sort((x, y) => x.rec - y.rec);
   const used = new Set(targetTrackIds.flatMap((t) => tracks[t]!.items.map((i) => i.src)));
+  const remappedMarkers = tl.markers
+    .map((m) => ({ ...m, rec: remapRecPoint(at(m.rec)) }))
+    .sort((a, b) => a.rec - b.rec);
+  const remappedSpeakers = tl.speakers
+    ? tl.speakers
+        .flatMap((x) => {
+          const s0 = at(x.rec);
+          const s1 = at(x.rec + x.len);
+          if (s1 <= s0) return [];
+          return remapSpanPieces(s0, s1).map(([pa, pb, delta]) => ({ ...x, rec: pa + delta, len: pb - pa }));
+        })
+        .filter((x) => x.len > 0)
+        .sort((a, b) => a.rec - b.rec)
+    : undefined;
   return {
     // everything the timeline carries that a cut doesn't touch (its size, its processing, its reframe paths, its plan)
     ...tl,
     sources: Object.fromEntries(Object.entries(tl.sources).filter(([k]) => used.has(k))),
     tracks,
-    markers: tl.markers.map((m) => ({ ...m, rec: at(m.rec) })),
-    ...(tl.speakers ? { speakers: tl.speakers.map((x) => ({ ...x, rec: at(x.rec), len: at(x.rec + x.len) - at(x.rec) })).filter((x) => x.len > 0) } : {}),
+    markers: remappedMarkers,
+    ...(remappedSpeakers ? { speakers: remappedSpeakers } : {}),
   };
 }

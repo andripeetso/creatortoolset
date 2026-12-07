@@ -1472,7 +1472,8 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
       ["ver_e2e_v1a", 60, 60],
     ]);
     const v2 = finalTl.tracks.V2.items[0] as unknown as Record<string, unknown>;
-    expect(v2).toMatchObject({ src: "ver_e2e_png", rec: 15, len: 45, opacity: 0.7, fade_in: 10, zoom: 1.4, pan: 80, rot: 5 });
+    // REM-17: V2 overlay sat inside ver_e2e_v1a ([0..60) -> [60..120) after V1 reorder), so it moves +60 to rec 75
+    expect(v2).toMatchObject({ src: "ver_e2e_png", rec: 75, len: 45, opacity: 0.7, fade_in: 10, zoom: 1.4, pan: 80, rot: 5 });
     expect(finalTl.tracks.A1.items[0]).toMatchObject({ src: "ver_e2e_vo", rec: 20, len: 80 });
     expect(finalTl.tracks.A2.items[0]).toMatchObject({ src: "ver_e2e_bgm", rec: 0, len: 120, gainDb: -18 });
   });
@@ -1574,7 +1575,40 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(rJob.status).toBe(201);
     expect(readCards(id, "v1")?.done).toBe(false);
   });
+
+  it("POST /render supports stage: true (due: 1) for round-1 self-fix staging while keeping manual renders non-blocking (REM-20)", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    settle(id);
+    await saveDraft(id, "v1", { timeline: sampleTl(120), notes: [] });
+
+    // Default manual render leaves due unset
+    const manualRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, {});
+    expect(manualRes.status).toBe(200);
+    expect(readDraft(id, "v1")?.due).toBeUndefined();
+    settle(id);
+
+    // AI-initiated staged render sets due: 1 so previewStep pauses before Review for round-1 critique/self-fix
+    const stagedRes = await call("maker", "POST", `/api/editor/${id}/drafts/v1/render`, { stage: true });
+    expect(stagedRes.status).toBe(200);
+    expect(await json(stagedRes)).toMatchObject({ stage: true });
+    expect(readDraft(id, "v1")?.due).toBe(1);
+    settle(id);
+
+    // MCP editor_render tool forwards stage: true to POST /render
+    const { editorAgentTools } = await import("../mcp-tools/editor-agent");
+    const mockJson = vi.fn(async (url: string, method?: string, body?: unknown) => {
+      if (method === "POST") return { id, name: "Stage Test", step: "post", ...(body as object) };
+      return { id, name: "Stage Test", drafts: ["v1"], previews: {}, flags: {} };
+    });
+    const out = await editorAgentTools.handlers.editor_render!(
+      { edit: id, version: "v1", stage: true },
+      { json: mockJson, origin: "http://localhost:4310" } as never,
+    );
+    expect(mockJson).toHaveBeenCalledWith(`/api/editor/${id}/drafts/v1/render`, "POST", { stage: true });
+    expect(out).toMatchObject({ id, draft: "v1", queued: true, stage: true });
+  });
 });
+
 
 
 

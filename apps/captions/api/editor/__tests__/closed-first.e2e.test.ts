@@ -915,4 +915,110 @@ describe("Closed-First Full E2E Harness (T11)", () => {
       expect(stillInReview?.detail).toBe("In Review");
     });
   });
+
+  describe("Scenario E — Real-FFmpeg Closed-First Multi-Scene Pipeline (REM-21 Gate 1)", () => {
+    it("runs detectSceneBoundaries -> buildClosedManifest -> materializeStep -> verifyMaterializeParity on a real multi-scene master.mp4 with zero virtual stubs", async () => {
+      const { detectSceneBoundaries } = await import("../symbolic");
+      const { verifyMaterializeParity } = await import("../materialize");
+
+      const edit = (await createEdit("claire", { name: "Real Multi-Scene Master" }, false, undefined, homeOf("claire")))!;
+      const fps = 25;
+      const multiMaster = path.join(dir, "real-multi-scene-master.mp4");
+      // 3 high-luma-contrast scenes (2 s dark, 2 s bright white, 2 s dark navy = 6 s / 150 frames) + real audio track
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-f", "lavfi", "-i", `color=c=#080808:s=160x284:r=${fps}:d=2`,
+          "-f", "lavfi", "-i", `color=c=#f5f5f5:s=160x284:r=${fps}:d=2`,
+          "-f", "lavfi", "-i", `color=c=#0a1428:s=160x284:r=${fps}:d=2`,
+          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+          "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+          "-map", "[v]", "-map", "3:a",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+          "-c:a", "aac", "-b:a", "128k", "-shortest",
+          multiMaster,
+        ],
+        { stdio: "pipe" },
+      );
+
+      // 1. Real FFmpeg scene-boundary detection detects the 2s (frame 50) and 4s (frame 100) scene cuts
+      const cuts = await detectSceneBoundaries(multiMaster, fps, 150);
+      expect(cuts.length).toBeGreaterThanOrEqual(4);
+      expect(cuts.some((f) => Math.abs(f - 50) <= 2)).toBe(true);
+      expect(cuts.some((f) => Math.abs(f - 100) <= 2)).toBe(true);
+
+      // 2. Build real ClosedManifest from detected scene boundaries (no /virtual/master.mp4)
+      const manifest = await buildClosedManifest({
+        fps,
+        width: 160,
+        height: 284,
+        durationFrames: 150,
+        generator: "closed_pipeline",
+        recipeRef: "recipes/real-multi-scene.json",
+        mp4Path: multiMaster,
+        detectCuts: true,
+      });
+      expect(manifest.masterPath).toBe(multiMaster);
+      expect(manifest.symbols.filter((s) => s.track === "V1").length).toBeGreaterThanOrEqual(3);
+
+      const reviewAsset = await createStubReviewAsset("claire", "Real Multi-Scene Master.mp4");
+      await writeClosedManifest(draftManifestPath(edit.id, "v1"), manifest);
+      await saveDraft(edit.id, "v1", {
+        timeline: blankTimeline(`${edit.name} v1`, fps, 160, 284),
+        notes: [],
+        symbolic: {
+          generator: "closed_pipeline",
+          materialized: false,
+          manifestRef: "drafts/v1.manifest.json",
+          editId: edit.id,
+          variant: "v1",
+        },
+      });
+      await saveStep(edit.id, "review", {
+        v1: { assetId: reviewAsset.meta.id, n: reviewAsset.n, by: "claire" },
+      });
+
+      // 3. Run real materializeStep (bakes real plate + real audio stems via FFmpeg, runs real verifyMaterializeParity)
+      const fakeJob: JobRow = {
+        id: 901,
+        library_id: "",
+        edit_id: edit.id,
+        version_id: `${edit.id}:v1`,
+        kind: "materialize",
+        state: "running",
+        actor: "claire",
+        attempts: 1,
+        run_after: 0,
+        lease_until: null,
+        device: null,
+        error: null,
+        created_at: Date.now(),
+        started_at: Date.now(),
+        done_at: null,
+      };
+      await materializeStep(edit.id, "v1", {
+        edit,
+        job: fakeJob,
+        variant: "v1",
+        signal: new AbortController().signal,
+      });
+
+      const afterDraft = readDraft(edit.id, "v1")!;
+      expect(afterDraft.symbolic?.materialized).toBe(true);
+      expect(afterDraft.timeline.tracks.V1.items.length).toBeGreaterThanOrEqual(3);
+      // Verify real parity check against the real master.mp4 passes with verified audio loudness parity
+      const actualFrames = Math.max(0, ...afterDraft.timeline.tracks.V1.items.map((i) => i.rec + i.len));
+      const parity = await verifyMaterializeParity({
+        expectedFrames: 150,
+        actualFrames,
+        masterPath: multiMaster,
+        timeline: afterDraft.timeline,
+        editId: edit.id,
+      });
+      expect(parity.ok).toBe(true);
+      if (parity.ok) expect(parity.audioParity).toBe("verified");
+    }, 60_000);
+  });
 });
+
