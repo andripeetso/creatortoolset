@@ -2238,7 +2238,7 @@ reviewApp.post("/assets/:id/v/:n/materialize", async (c) => {
       const linked = readEdit(version.draft.edit);
       if (linked && !linked.trashedAt) {
         const draftName = version.draft.name;
-        const res = await withVersionLock(`${linked.id}:${draftName}`, () => enqueueMaterialize(linked, draftName, actor));
+        const res = await enqueueMaterialize(linked, draftName, actor);
         if (res) {
           if (res.status === "running") {
             wakeEditorWorkers();
@@ -2302,7 +2302,7 @@ reviewApp.post("/assets/:id/v/:n/materialize", async (c) => {
       },
     });
 
-    const res = await withVersionLock(`${edit.id}:v1`, () => enqueueMaterialize(edit, "v1", actor));
+    const res = await enqueueMaterialize(edit, "v1", actor);
     if (!res) {
       return c.json({ error: "Could not enqueue materialization for this version" }, 500);
     }

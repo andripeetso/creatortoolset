@@ -120,11 +120,36 @@ enum NativeEditorMedia {
         return (variant, filename, ext)
     }
 
-    /// Deterministic cache key for an edit-owned card file, including optional `rev` so redrawn cards bust the disk cache.
+    /// Extracts a safe revision token (`Int > 0` or `[a-zA-Z0-9._-]{1,64}` content hash) from a source dictionary's `rev`.
+    static func parseSourceRevToken(_ raw: Any?) -> String? {
+        if raw is Bool { return nil }
+        if let n = raw as? Int { return n > 0 ? String(n) : nil }
+        if let d = raw as? Double, d.isFinite {
+            let n = Int(d)
+            return n > 0 ? String(n) : nil
+        }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 64 else { return nil }
+            guard trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }) else {
+                return nil
+            }
+            return trimmed
+        }
+        return nil
+    }
+
+    /// Deterministic cache key for an edit-owned card/baked file, including optional integer `rev` so updates bust the disk cache.
     static func editCardCacheKey(editId: String, file: String, rev: Int? = nil) -> String {
+        let token = rev.flatMap { $0 > 0 ? String($0) : nil }
+        return editCardCacheKey(editId: editId, file: file, revToken: token)
+    }
+
+    /// Deterministic cache key for an edit-owned card/baked file, including optional `revToken` (numeric or SHA-256 content hash).
+    static func editCardCacheKey(editId: String, file: String, revToken: String?) -> String {
         let raw: String
-        if let rev, rev > 0 {
-            raw = "\(editId)\0\(file)\0\(rev)"
+        if let revToken, !revToken.isEmpty {
+            raw = "\(editId)\0\(file)\0\(revToken)"
         } else {
             raw = "\(editId)\0\(file)"
         }
@@ -341,20 +366,15 @@ enum NativeEditorMedia {
                 return ResolvedMedia(filePath: real, proxyPath: nil)
             }
             guard let editId, isValidNativeEditorID(editId) else { return nil }
-            let rev: Int? = {
-                if source["rev"] is Bool { return nil }
-                if let n = source["rev"] as? Int { return n }
-                if let d = source["rev"] as? Double, d.isFinite { return Int(d) }
-                return nil
-            }()
+            let revToken = parseSourceRevToken(source["rev"])
+            let query = revToken.map { "?r=\($0)" } ?? ""
             let remotePath: String
             let fallbackExt: String?
             if let parsed = parseCardEditFile(file) {
-                let query = (rev ?? 0) > 0 ? "?r=\(rev!)" : ""
                 remotePath = "/api/editor/\(editId)/cards/\(parsed.variant)/\(parsed.card)/clip\(query)"
                 fallbackExt = parsed.ext
             } else if let baked = parseBakedEditFile(file) {
-                remotePath = "/api/editor/\(editId)/baked/\(baked.variant)/\(baked.filename)"
+                remotePath = "/api/editor/\(editId)/baked/\(baked.variant)/\(baked.filename)\(query)"
                 fallbackExt = baked.ext
             } else if isValidEditFileName(file) {
                 var allowed = CharacterSet.urlPathAllowed
@@ -367,7 +387,7 @@ enum NativeEditorMedia {
                 return nil
             }
             let cacheDir = cacheDirectory(for: site.base, cacheRoot: cacheRoot)
-            let cacheKey = editCardCacheKey(editId: editId, file: file, rev: rev)
+            let cacheKey = editCardCacheKey(editId: editId, file: file, revToken: revToken)
             if let cached = cachedFile(versionId: cacheKey, in: cacheDir, isThumb: false) {
                 return ResolvedMedia(filePath: cached.path, proxyPath: nil)
             }

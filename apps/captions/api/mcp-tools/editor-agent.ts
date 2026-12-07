@@ -789,6 +789,10 @@ export const editorAgentTools: ToolModule = {
           version,
           generator: { type: "string", enum: ["closed_pipeline", "unified_canvas", "animator", "plan_render", "external_closed"] },
           recipeRef: str,
+          masterPath: {
+            type: "string",
+            description: "Optional path relative to the edit folder pointing to an existing rendered/ingested closed master MP4 (e.g. previews/v1.mp4).",
+          },
           symbols: { type: "array", items: { type: "object" } },
           markers: { type: "array", items: { type: "object" } },
           durationFrames: { type: "integer" },
@@ -1608,6 +1612,7 @@ export const editorAgentTools: ToolModule = {
       const payload: Record<string, unknown> = {};
       if (typeof a.generator === "string") payload.generator = a.generator;
       if (typeof a.recipeRef === "string") payload.recipeRef = a.recipeRef;
+      if (typeof a.masterPath === "string" && a.masterPath.trim()) payload.masterPath = a.masterPath.trim();
       if (Array.isArray(a.symbols)) payload.symbols = a.symbols;
       if (Array.isArray(a.markers)) payload.markers = a.markers;
       if (typeof a.durationFrames === "number") payload.durationFrames = a.durationFrames;

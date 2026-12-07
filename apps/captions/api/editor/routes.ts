@@ -77,7 +77,7 @@ import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } f
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
 import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefault, stylesView, updateStyle } from "./styles";
 import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./style-proposals";
-import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, writeClosedManifest } from "./symbolic";
+import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, readClosedManifest, writeClosedManifest } from "./symbolic";
 import { cancelPendingMaterialize, markRead as markFeedbackRead, stopEdit, wakeEditorWorkers } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
 import { answerComments, readComments, readMeta } from "../review";
@@ -1035,7 +1035,7 @@ editorApp.post("/:id/drafts/:name/voice", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before updating voice", code: "local_unprocessed" }, 409);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "running" || (j.state === "queued" && j.kind !== "sound")))) {
+    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "running" || (j.state === "queued" && j.kind !== "sound")))) {
       return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     }
     const keys = Object.fromEntries(voiceGroups(d.timeline).map((src) => [stemKey(src), src]));
@@ -1341,6 +1341,13 @@ editorApp.put("/:id/lines", async (c) => {
 });
 
 /** Renders the draft's preview again and files it in Review as the next version (the chain does this after a draft). */
+/** True when a non-background job is queued or running for `name` (or edit-wide `""`). */
+function hasBlockingJob(editId: string, name: string): boolean {
+  return jobsOf(editId).some(
+    (j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"),
+  );
+}
+
 editorApp.post("/:id/drafts/:name/review", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
@@ -1349,7 +1356,7 @@ editorApp.post("/:id/drafts/:name/review", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending to Review", code: "local_unprocessed" }, 409);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) {
+    if (hasBlockingJob(r.e.id, name)) {
       return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     }
     await clearCritiqueOnly(r.e.id, name);
@@ -1373,7 +1380,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     cancelPendingMaterialize(r.e.id, name);
-    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     if (isSymbolicUnmaterialized(d.symbolic)) {
       const chat = editChat(r.user, r.e.id);
       if (chat && chatBusy(r.user, chat.id)) return c.json({ error: "The AI Editor's chat is answering: try again when it is done", code: "busy" }, 409);
@@ -1599,7 +1606,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       on = ` on version ${at.n}`;
     }
     cancelPendingMaterialize(r.e.id, name);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
     // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
     if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
     const edits = cleanEdits(b.edits);
@@ -1672,7 +1679,7 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
-    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     await clearCritiqueOnly(r.e.id, name);
     const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     return c.json({ ...viewFor(r), step: kind });
@@ -1703,7 +1710,7 @@ async function runIntentDraft(
         409,
       );
     }
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) {
+    if (hasBlockingJob(r.e.id, name)) {
       return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     }
     let result: { timeline: Timeline; summary: string; extra: Record<string, unknown> } | { error: string };
@@ -1845,7 +1852,7 @@ editorApp.post("/:id/drafts/:name/critique", async (c) => {
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before critiquing", code: "local_unprocessed" }, 409);
     if (d.due) return c.json({ error: "This version is still awaiting its initial Review filing", code: "conflict" }, 409);
-    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     const prev = previewFile(r.e.id, name);
     if (!existsSync(prev)) {
       const filedMp4 = critiqueVideoFile(r.e.id, name, true);
@@ -1948,7 +1955,11 @@ async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<Return
   await saveDraft(
     r.e.id,
     name,
-    { timeline, notes: [...d.notes.filter((n) => !isCut(n) || --older < 0), `${by} ${what}`] },
+    {
+      timeline,
+      notes: [...d.notes.filter((n) => !isCut(n) || --older < 0), `${by} ${what}`],
+      ...(d.symbolic ? { symbolic: d.symbolic } : {}),
+    },
     expectedRev !== undefined ? { expectedRev } : undefined,
   );
 }
@@ -1976,8 +1987,17 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json(
+        {
+          error: "This version is in Map view. Apply edits with AI Revise, or click Open in Editor to split into editable tracks first.",
+          code: "SYMBOLIC_DRAFT",
+        },
+        409,
+      );
+    }
     cancelPendingMaterialize(r.e.id, name);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
     const nle = compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
     if (!nle) return bad("timeline must be an object with tracks");
     // Library sources added (or previously local and now relinked) must pass editSources + SQLite probe;
@@ -2005,7 +2025,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
             ...rest,
             file: prev.file,
             ...(prev.alpha ? { alpha: prev.alpha } : {}),
-            ...(typeof prev.rev === "number" ? { rev: prev.rev } : {}),
+            ...(typeof prev.rev === "number" || typeof prev.rev === "string" ? { rev: prev.rev } : {}),
           }
         : rest;
     }
@@ -2174,7 +2194,7 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     cancelPendingMaterialize(r.e.id, name);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     let restoredRev: number | undefined;
     let restoredReviewVersion: number | undefined;
     const revOpts = expected.rev !== undefined ? { expectedRev: expected.rev } : undefined;
@@ -2264,9 +2284,30 @@ editorApp.post("/:id/drafts/:name/duplicate", async (c) => {
     if (!to) return { kind: "conflict" as const };
     const title = cur.marks?.[name]?.label ?? readStep(cur.id, "plan")?.plans.find((p) => p.name === name)?.title ?? name;
     const tl = d.timeline;
-    await saveDraft(cur.id, to, { timeline: { ...tl, name: tl.name?.endsWith(name) ? `${tl.name.slice(0, -name.length)}${to}` : tl.name }, notes: d.notes });
+    let copiedSymbolic: SymbolicMeta | undefined;
+    if (d.symbolic) {
+      const srcManifest = draftManifestPath(cur.id, name);
+      const dstManifest = draftManifestPath(cur.id, to);
+      if (existsSync(srcManifest)) {
+        await copyFile(srcManifest, dstManifest);
+      }
+      copiedSymbolic = {
+        ...d.symbolic,
+        editId: cur.id,
+        variant: to,
+        manifestRef: `drafts/${to}.manifest.json`,
+        materializing: false,
+      };
+    }
+    await saveDraft(cur.id, to, {
+      timeline: { ...tl, name: tl.name?.endsWith(name) ? `${tl.name.slice(0, -name.length)}${to}` : tl.name },
+      notes: d.notes,
+      ...(copiedSymbolic ? { symbolic: copiedSymbolic } : {}),
+    });
     await saveEdit({ ...cur, marks: { ...cur.marks, [to]: { label: `${title} copy`.slice(0, 120) } } });
-    if (!hasLocalSources(tl)) enqueueJob(libraryDb(), cur.workspaceId, `${cur.id}:${to}`, "post", r.user, true, "edit_jobs");
+    if (!hasLocalSources(tl) && !isSymbolicUnmaterialized(copiedSymbolic)) {
+      enqueueJob(libraryDb(), cur.workspaceId, `${cur.id}:${to}`, "post", r.user, true, "edit_jobs");
+    }
     return { kind: "ok" as const, to };
   });
   if (outcome.kind === "missing") return notFound(c);
@@ -2327,13 +2368,11 @@ editorApp.post("/:id/drafts/:name/materialize", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
   if (!r) return notFound(c);
-  return withVersionLock(`${r.e.id}:${name}`, async () => {
-    const res = await enqueueMaterialize(r.e, name, r.user);
-    if (!res) return notFound(c);
-    if (res.status === "ready") return c.json(res, 200);
-    wakeEditorWorkers();
-    return c.json(res, 202);
-  });
+  const res = await enqueueMaterialize(r.e, name, r.user);
+  if (!res) return notFound(c);
+  if (res.status === "ready") return c.json(res, 200);
+  wakeEditorWorkers();
+  return c.json(res, 202);
 });
 
 /** Current materialization status for a draft (`unmaterialized` | `running` | `ready` | `failed`). */
@@ -2450,7 +2489,9 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       } catch {
         return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
       }
-      if (safe && existsSync(safe)) mp4Path = safe;
+      if (!safe) return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+      if (!existsSync(safe)) return c.json({ error: "masterPath does not exist in edit directory", code: "invalid" }, 400);
+      mp4Path = safe;
     } else {
       const prev = previewFile(r.e.id, name);
       if (existsSync(prev)) mp4Path = prev;
@@ -2698,7 +2739,7 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending a timeline back", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
-    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
     const asker = c.req.query("device");
     const m = await mediaPaths(r.e, Object.keys(d.timeline.sources), d.timeline.sources, false, asker && deviceOf(asker)?.owner === r.user ? asker : undefined);
     const files = { ...m.files, ...postFiles(r.e.id, name) };

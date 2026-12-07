@@ -1,5 +1,7 @@
-import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   isSymbolicUnmaterialized,
@@ -9,6 +11,7 @@ import {
 } from "../../contracts/closed-manifest";
 import {
   defaultTrackName,
+  trackIdsOf,
   type AnyTrackId,
   type Item,
   type Key,
@@ -25,20 +28,27 @@ import { enqueueJob } from "../library/jobs";
 import type { ProbeSummary } from "../library/media/probe";
 import { runMediaTool } from "../library/media/run";
 import { fileTimelineView } from "../review";
+import { renderAudioMixdown } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
 import { BED_BASE_DB, cutEnd, duckKeyframes, resolveDuckParams, speechSpansOf } from "./bed";
+import { withVersionLock } from "./cards/routes";
 import { draftView } from "./edits";
 import type { StepContext } from "./engine";
 import { frameForMode } from "./framing";
+import { safeEditFile } from "./media";
+import { sfxMix } from "./plan-render";
+import { localFiles } from "./preview";
 import { wordsFor } from "./revise";
 import { SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
 import {
+  draftRev,
   editDir,
   markDraft,
   readDraft,
   readStep,
   saveDraft,
   saveFiled,
+  VersionConflictError,
   type DraftFile,
   type EditMeta,
 } from "./store";
@@ -86,10 +96,52 @@ export interface MaterializeResult {
 export interface BakedClipOutput {
   file: string;
   alpha?: boolean;
+  rev?: number | string;
   w?: number;
   h?: number;
   dur?: number;
   fps?: number;
+}
+
+function fileContentRev(absPath: string): string {
+  return createHash("sha256").update(readFileSync(absPath)).digest("hex").slice(0, 12);
+}
+
+/**
+ * Splices an opaque flattened `baked_plate` span onto `V1`, trimming or splitting any underlying
+ * `V1` clips around `[plate.rec, plate.rec + plate.len)` so opaque master slices are never
+ * placed onto `V2..V9` over `V1`.
+ */
+function splicePlateIntoV1(
+  v1Items: MaterializedItem[],
+  plate: MaterializedItem,
+  sources: Record<string, TimelineSource>,
+  fps: number,
+): MaterializedItem[] {
+  const pStart = plate.rec;
+  const pEnd = plate.rec + plate.len;
+  const next: MaterializedItem[] = [];
+  for (const it of v1Items) {
+    const iStart = it.rec;
+    const iEnd = it.rec + it.len;
+    if (iEnd <= pStart || iStart >= pEnd) {
+      next.push(it);
+      continue;
+    }
+    const srcFps = sources[it.src]?.fps || fps;
+    const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
+    const rate = (srcFps / fps) * spd;
+    if (iStart < pStart) {
+      next.push({ ...it, len: pStart - iStart });
+    }
+    if (iEnd > pEnd) {
+      const delta = pEnd - iStart;
+      next.push({ ...it, rec: pEnd, len: iEnd - pEnd, in: Math.max(0, Math.round(it.in + delta * rate)) });
+    }
+  }
+  next.push(plate);
+  next.sort((a, b) => a.rec - b.rec);
+  return next;
 }
 
 export interface DecomposeManifestOptions {
@@ -326,56 +378,73 @@ export async function decomposeManifestToTimeline(
     return key;
   };
 
-  const bakeSymbol = async (sym: ClosedSymbol): Promise<{ srcKey: string; source: TimelineSource }> => {
+  const bakeSymbol = async (
+    sym: ClosedSymbol,
+    startFrame: number,
+    durationFrames: number,
+  ): Promise<{ srcKey: string; source: TimelineSource }> => {
     const isAudio = AUDIO_KINDS.has(sym.kind);
-    const isAlphaOverlay = sym.kind === "graphic" || sym.kind === "effect";
     const stem = safeFileStem(sym.id);
     const srcKey = claimSourceKey(`baked-${stem}`);
 
     if (opts?.bakeClip) {
       const baked = await opts.bakeClip(sym, manifest);
+      let rev = baked.rev;
+      if (rev === undefined && opts.editId && baked.file) {
+        try {
+          const abs = safeEditFile(opts.editId, baked.file);
+          if (existsSync(abs) && statSync(abs).size > 0) rev = fileContentRev(abs);
+        } catch {
+          /* ignore non-local virtual test path */
+        }
+      }
       const source: TimelineSource = {
         versionId: srcKey,
         name: sym.label || sym.id,
         fps: baked.fps ?? fps,
         tc: 0,
-        dur: baked.dur ?? Math.max(1, sym.durationFrames),
+        dur: baked.dur ?? Math.max(1, durationFrames),
         w: isAudio ? 0 : (baked.w ?? width),
         h: isAudio ? 0 : (baked.h ?? height),
         file: baked.file,
         ...(baked.alpha ? { alpha: true } : {}),
+        ...(rev !== undefined ? { rev } : {}),
       };
       sources[srcKey] = source;
       return { srcKey, source };
     }
 
-    const defaultExt = isAudio ? "wav" : isAlphaOverlay ? "webm" : "mp4";
-    let relFile = `baked/${variant}/${stem}.${defaultExt}`;
-    let alpha = isAlphaOverlay;
+    if (!opts?.editId || !manifest.masterPath || !existsSync(manifest.masterPath)) {
+      const err = new Error(
+        `Materialization failed: closed master file is missing (${manifest.masterPath ?? "none"}) — cannot bake symbol ${sym.id}`,
+      ) as Error & { terminal?: boolean };
+      err.terminal = true;
+      throw err;
+    }
 
-    if (opts?.editId && manifest.masterPath && existsSync(manifest.masterPath)) {
-      const sliceExt = isAudio ? "wav" : "mp4";
-      const sliceRel = `baked/${variant}/${stem}.${sliceExt}`;
-      const absOut = path.join(editDir(opts.editId), sliceRel);
-      try {
-        await mkdir(path.dirname(absOut), { recursive: true });
-        const sliced = await runFfmpegSlice(
-          manifest.masterPath,
-          absOut,
-          sym.startFrame / fps,
-          sym.durationFrames / fps,
-          isAudio,
-          opts.signal,
-        );
-        if (sliced) {
-          relFile = sliceRel;
-          alpha = false;
-        } else {
-          warnings.push(`Could not slice ${sym.id} from master; kept deterministic baked reference ${relFile}`);
-        }
-      } catch {
-        warnings.push(`Could not slice ${sym.id} from master; kept deterministic baked reference ${relFile}`);
-      }
+    const sliceExt = isAudio ? "wav" : "mp4";
+    const sliceRel = `baked/${variant}/${stem}.${sliceExt}`;
+    const absOut = path.join(editDir(opts.editId), sliceRel);
+    await mkdir(path.dirname(absOut), { recursive: true });
+    let sliced = false;
+    try {
+      sliced = await runFfmpegSlice(
+        manifest.masterPath,
+        absOut,
+        startFrame / fps,
+        durationFrames / fps,
+        isAudio,
+        opts.signal,
+      );
+    } catch {
+      sliced = false;
+    }
+    if (!sliced || !existsSync(absOut) || statSync(absOut).size === 0) {
+      const err = new Error(
+        `Materialization failed: could not slice ${sym.id} from master (${manifest.masterPath})`,
+      ) as Error & { terminal?: boolean };
+      err.terminal = true;
+      throw err;
     }
 
     const source: TimelineSource = {
@@ -383,24 +452,27 @@ export async function decomposeManifestToTimeline(
       name: sym.label || sym.id,
       fps,
       tc: 0,
-      dur: Math.max(1, sym.durationFrames),
+      dur: Math.max(1, durationFrames),
       w: isAudio ? 0 : width,
       h: isAudio ? 0 : height,
-      file: relFile,
-      ...(alpha ? { alpha: true } : {}),
+      file: sliceRel,
+      rev: fileContentRev(absOut),
     };
     sources[srcKey] = source;
     return { srcKey, source };
   };
 
-  const tryExistingCardFile = (sym: ClosedSymbol): { srcKey: string; source: TimelineSource } | null => {
+  const tryExistingCardFile = (
+    sym: ClosedSymbol,
+    durationFrames: number,
+  ): { srcKey: string; source: TimelineSource } | null => {
     if (!opts?.editId || typeof sym.meta?.cardId !== "string") return null;
     const cardId = sym.meta.cardId.trim();
     if (!cardId || !/^[a-zA-Z0-9_-]+$/.test(cardId)) return null;
     for (const ext of ["webm", "mp4"] as const) {
       const rel = `cards/${variant}/${cardId}.${ext}`;
       const abs = path.join(editDir(opts.editId), rel);
-      if (existsSync(abs)) {
+      if (existsSync(abs) && statSync(abs).size > 0) {
         const srcKey = `card-${cardId}`;
         if (!sources[srcKey]) {
           sources[srcKey] = {
@@ -408,11 +480,12 @@ export async function decomposeManifestToTimeline(
             name: sym.label || cardId,
             fps,
             tc: 0,
-            dur: Math.max(1, sym.durationFrames),
+            dur: Math.max(1, durationFrames),
             w: width,
             h: height,
             file: rel,
             ...(ext === "webm" ? { alpha: true } : {}),
+            rev: fileContentRev(abs),
           };
           usedSourceKeys.add(srcKey);
         }
@@ -422,15 +495,26 @@ export async function decomposeManifestToTimeline(
     return null;
   };
 
+  const manifestDur = Math.max(1, Math.round(manifest.durationFrames));
   const sortedSymbols = [...manifest.symbols].sort((a, b) => a.startFrame - b.startFrame || a.id.localeCompare(b.id));
   const musicEntries: Array<{ item: MaterializedItem; srcFps: number }> = [];
+  const opaqueV1Plates: MaterializedItem[] = [];
   let hasVoiceSymbol = false;
 
   for (const sym of sortedSymbols) {
     if (opts?.signal?.aborted) break;
-    const startFrame = Math.max(0, Math.round(sym.startFrame));
-    const durationFrames = Math.max(1, Math.round(sym.durationFrames));
-    const endFrame = startFrame + durationFrames;
+    const rawStart = Math.max(0, Math.round(sym.startFrame));
+    if (rawStart >= manifestDur) {
+      warnings.push(`Skipped out-of-range symbol ${sym.id} starting at frame ${rawStart} (>= ${manifestDur})`);
+      continue;
+    }
+    const startFrame = rawStart;
+    const rawEnd = startFrame + Math.max(1, Math.round(sym.durationFrames));
+    const endFrame = Math.min(manifestDur, rawEnd);
+    const durationFrames = Math.max(1, endFrame - startFrame);
+    if (rawEnd > manifestDur) {
+      warnings.push(`Clamped symbol ${sym.id} end frame from ${rawEnd} to ${manifestDur}`);
+    }
 
     // 1. Primary video base layer (V1): scene / cut
     if (sym.kind === "scene" || sym.kind === "cut") {
@@ -452,7 +536,7 @@ export async function decomposeManifestToTimeline(
         ensureTrack(tracks, "V1").items.push(item);
         nativeCount++;
       } else {
-        const { srcKey } = await bakeSymbol(sym);
+        const { srcKey } = await bakeSymbol(sym, startFrame, durationFrames);
         const item: MaterializedItem = {
           src: srcKey,
           in: 0,
@@ -468,19 +552,21 @@ export async function decomposeManifestToTimeline(
       continue;
     }
 
-    // 2. Video overlays (V2..V9): broll, graphic, effect
+    // 2. Video overlays (V2..V9 for true alpha / native B-roll; V1 baked_plate for opaque flattened slices)
     if (sym.kind === "broll" || sym.kind === "graphic" || sym.kind === "effect") {
-      const lane = allocateLane<OverlayVideoTrackId>(
-        isOverlayVideoTrack(sym.track) ? sym.track : "V2",
-        OVERLAY_VIDEO_TRACKS,
-        videoOccupied,
-        startFrame,
-        endFrame,
-      );
-
-      // Reuse pre-rendered card webm/mp4 on disk when graphic declares a cardId
-      const reusedCard = sym.kind === "graphic" && !sym.requiresBake ? tryExistingCardFile(sym) : null;
-      if (reusedCard) {
+      // Reuse pre-rendered alpha card webm on disk when graphic/effect declares a cardId
+      const reusedCard =
+        (sym.kind === "graphic" || sym.kind === "effect") && !sym.requiresBake
+          ? tryExistingCardFile(sym, durationFrames)
+          : null;
+      if (reusedCard && reusedCard.source.alpha) {
+        const lane = allocateLane<OverlayVideoTrackId>(
+          isOverlayVideoTrack(sym.track) ? sym.track : "V2",
+          OVERLAY_VIDEO_TRACKS,
+          videoOccupied,
+          startFrame,
+          endFrame,
+        );
         const item: MaterializedItem = {
           src: reusedCard.srcKey,
           in: 0,
@@ -496,6 +582,13 @@ export async function decomposeManifestToTimeline(
 
       // Native B-roll or native graphic with source
       if ((sym.kind === "broll" || sym.kind === "graphic") && sym.src && !sym.requiresBake) {
+        const lane = allocateLane<OverlayVideoTrackId>(
+          isOverlayVideoTrack(sym.track) ? sym.track : "V2",
+          OVERLAY_VIDEO_TRACKS,
+          videoOccupied,
+          startFrame,
+          endFrame,
+        );
         const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
         sources[source.versionId] = source;
         usedSourceKeys.add(source.versionId);
@@ -515,8 +608,8 @@ export async function decomposeManifestToTimeline(
         continue;
       }
 
-      // Lossless Baked-Layer Fallback for unsupported effects, shaders, particles, or requiresBake overlays
-      const { srcKey } = await bakeSymbol(sym);
+      // Bake fallback: true alpha overlays sit on V2..V9; opaque flattened master slices splice honestly onto V1 as baked_plate
+      const { srcKey, source } = await bakeSymbol(sym, startFrame, durationFrames);
       const item: MaterializedItem = {
         src: srcKey,
         in: 0,
@@ -526,7 +619,22 @@ export async function decomposeManifestToTimeline(
         symbolId: sym.id,
         manifestRef,
       };
-      ensureTrack(tracks, lane).items.push(item);
+      if (source.alpha) {
+        const lane = allocateLane<OverlayVideoTrackId>(
+          isOverlayVideoTrack(sym.track) ? sym.track : "V2",
+          OVERLAY_VIDEO_TRACKS,
+          videoOccupied,
+          startFrame,
+          endFrame,
+        );
+        ensureTrack(tracks, lane).items.push(item);
+      } else {
+        source.name = `${sym.label || sym.id} (baked_plate)`;
+        opaqueV1Plates.push(item);
+        warnings.push(
+          `Placed opaque baked layer "${sym.label || sym.id}" on V1 as baked_plate [${startFrame}..${endFrame}) (no alpha layer available)`,
+        );
+      }
       bakedCount++;
       continue;
     }
@@ -552,7 +660,7 @@ export async function decomposeManifestToTimeline(
         ensureTrack(tracks, "A1").items.push(item);
         nativeCount++;
       } else {
-        const { srcKey } = await bakeSymbol(sym);
+        const { srcKey } = await bakeSymbol(sym, startFrame, durationFrames);
         const item: MaterializedItem = {
           src: srcKey,
           in: 0,
@@ -590,7 +698,7 @@ export async function decomposeManifestToTimeline(
         musicEntries.push({ item, srcFps: source.fps || fps });
         nativeCount++;
       } else {
-        const { srcKey, source } = await bakeSymbol(sym);
+        const { srcKey, source } = await bakeSymbol(sym, startFrame, durationFrames);
         const item: MaterializedItem = {
           src: srcKey,
           in: 0,
@@ -635,7 +743,7 @@ export async function decomposeManifestToTimeline(
         ensureTrack(tracks, lane).items.push(item);
         nativeCount++;
       } else {
-        const { srcKey } = await bakeSymbol(sym);
+        const { srcKey } = await bakeSymbol(sym, startFrame, durationFrames);
         const item: MaterializedItem = {
           src: srcKey,
           in: 0,
@@ -650,6 +758,17 @@ export async function decomposeManifestToTimeline(
         bakedCount++;
       }
     }
+  }
+
+  // Splice opaque flattened baked plates honestly onto V1 (never occluding V1 from V2..V9)
+  if (opaqueV1Plates.length > 0) {
+    opaqueV1Plates.sort((a, b) => a.rec - b.rec);
+    const v1Track = ensureTrack(tracks, "V1");
+    let items = v1Track.items as MaterializedItem[];
+    for (const plate of opaqueV1Plates) {
+      items = splicePlateIntoV1(items, plate, sources, fps);
+    }
+    v1Track.items = items;
   }
 
   // Preserve existing A1 voice items when manifest declared no voice symbol of its own
@@ -753,49 +872,69 @@ export function getMaterializeStatus(editId: string, variant: string): Materiali
 }
 
 /**
- * Idempotently enqueues a Pass-2 `materialize` job for `(edit, variant)`.
+ * Idempotently and atomically enqueues a Pass-2 `materialize` job for `(edit, variant)`.
+ * - Serializes concurrent callers via `withVersionLock` + a SQLite transaction so N simultaneous
+ *   requests create at most 1 queued/running `materialize` row.
  * - Returns `{ status: "ready", ... }` immediately if the draft is already materialized.
  * - Returns `{ status: "running", jobId, ... }` without creating a duplicate job if one is already queued/running.
- * - Otherwise marks `draft.symbolic.materializing = true` and enqueues the `materialize` step in `edit_jobs`.
+ * - Otherwise marks `draft.symbolic.materializing = true` (and linked Review version) and enqueues `materialize`.
  */
 export async function enqueueMaterialize(
   edit: EditMeta,
   variant: string,
   actor: string,
 ): Promise<MaterializeEnqueueResult | null> {
-  const draft = readDraft(edit.id, variant);
-  if (!draft) return null;
-  const editorHref = `/editor/${edit.id}/${variant}`;
-  if (!isSymbolicUnmaterialized(draft.symbolic)) {
-    return { status: "ready", editId: edit.id, variant, editorHref };
-  }
-
-  const db = libraryDb();
   const versionId = `${edit.id}:${variant}`;
-  const existing = db
-    .prepare("SELECT id, state FROM edit_jobs WHERE version_id = ? AND kind = 'materialize' ORDER BY id DESC LIMIT 1")
-    .get(versionId) as { id: number; state: string } | undefined;
+  return withVersionLock(versionId, async () => {
+    const draft = readDraft(edit.id, variant);
+    if (!draft) return null;
+    const editorHref = `/editor/${edit.id}/${variant}`;
+    if (!isSymbolicUnmaterialized(draft.symbolic)) {
+      return { status: "ready", editId: edit.id, variant, editorHref };
+    }
 
-  if (existing && (existing.state === "queued" || existing.state === "running")) {
-    return { status: "running", jobId: existing.id, editId: edit.id, variant, editorHref };
-  }
+    const db = libraryDb();
+    let jobId = 0;
+    let inserted = false;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = db
+        .prepare("SELECT id, state FROM edit_jobs WHERE version_id = ? AND kind = 'materialize' ORDER BY id DESC LIMIT 1")
+        .get(versionId) as { id: number; state: string } | undefined;
 
-  await markDraft(edit.id, variant, {
-    ...draft,
-    symbolic: { ...draft.symbolic!, materializing: true },
+      if (existing && (existing.state === "queued" || existing.state === "running")) {
+        jobId = existing.id;
+        inserted = false;
+      } else {
+        enqueueJob(db, edit.workspaceId, versionId, "materialize", actor, true, "edit_jobs");
+        const row = db
+          .prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'materialize' ORDER BY id DESC LIMIT 1")
+          .get(versionId) as { id: number } | undefined;
+        jobId = row?.id ?? 0;
+        inserted = true;
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+
+    if (inserted) {
+      await markDraft(edit.id, variant, {
+        ...draft,
+        symbolic: { ...draft.symbolic!, materializing: true },
+      });
+      await syncReviewMaterializingFlag(edit.id, variant, true);
+    }
+
+    return {
+      status: "running",
+      jobId,
+      editId: edit.id,
+      variant,
+      editorHref,
+    };
   });
-  enqueueJob(db, edit.workspaceId, versionId, "materialize", actor, true, "edit_jobs");
-
-  const row = db
-    .prepare("SELECT id FROM edit_jobs WHERE version_id = ? AND kind = 'materialize' ORDER BY id DESC LIMIT 1")
-    .get(versionId) as { id: number } | undefined;
-  return {
-    status: "running",
-    jobId: row?.id ?? 0,
-    editId: edit.id,
-    variant,
-    editorHref,
-  };
 }
 
 function announceMaterialize(actor: string | null | undefined, owner: string): void {
@@ -808,6 +947,23 @@ function announceMaterialize(actor: string | null | undefined, owner: string): v
   }
 }
 
+async function syncReviewMaterializingFlag(editId: string, variant: string, materializing: boolean): Promise<void> {
+  const rev = readStep(editId, "review")?.[variant];
+  if (!rev) return;
+  try {
+    const { readMetaSync, setVersion } = await import("../review");
+    const meta = readMetaSync(rev.assetId);
+    const ver = meta?.versions.find((x) => x.n === rev.n);
+    if (ver?.symbolic && !ver.symbolic.materialized && Boolean(ver.symbolic.materializing) !== materializing) {
+      await setVersion(rev.assetId, rev.n, {
+        symbolic: { ...ver.symbolic, materializing },
+      });
+    }
+  } catch {
+    /* best-effort Review flag sync */
+  }
+}
+
 async function clearMaterializingFlag(editId: string, variant: string): Promise<void> {
   const cur = readDraft(editId, variant);
   if (cur?.symbolic && !cur.symbolic.materialized && cur.symbolic.materializing) {
@@ -816,21 +972,7 @@ async function clearMaterializingFlag(editId: string, variant: string): Promise<
       symbolic: { ...cur.symbolic, materializing: false },
     });
   }
-  const rev = readStep(editId, "review")?.[variant];
-  if (rev) {
-    try {
-      const { readMetaSync, setVersion } = await import("../review");
-      const meta = readMetaSync(rev.assetId);
-      const ver = meta?.versions.find((x) => x.n === rev.n);
-      if (ver?.symbolic && !ver.symbolic.materialized && ver.symbolic.materializing) {
-        await setVersion(rev.assetId, rev.n, {
-          symbolic: { ...ver.symbolic, materializing: false },
-        });
-      }
-    } catch {
-      /* best-effort Review flag cleanup */
-    }
-  }
+  await syncReviewMaterializingFlag(editId, variant, false);
 }
 
 export const MATERIALIZE_PARITY_LIMITS = {
@@ -839,20 +981,91 @@ export const MATERIALIZE_PARITY_LIMITS = {
 } as const;
 
 export type MaterializeParityResult =
-  | { ok: true; masterLufs?: number | null; materializedLufs?: number | null }
+  | {
+      ok: true;
+      masterLufs?: number | null;
+      materializedLufs?: number | null;
+      audioParity?: "verified" | "no_audio";
+    }
   | { ok: false; error: string };
+
+/** Resolves readable on-disk audio files only for sources referenced by active (unmuted, enabled) `A1..A9` items. */
+async function resolveTimelineAudioFiles(
+  timeline: Timeline,
+  editId?: string,
+  customResolve?: (srcKey: string, source: TimelineSource) => string | null,
+): Promise<Record<string, string>> {
+  const audioTracks = trackIdsOf(timeline.tracks, "A");
+  const needed = new Set<string>();
+  for (const tid of audioTracks) {
+    const tr = timeline.tracks[tid];
+    if (!tr || tr.mute) continue;
+    for (const it of tr.items) {
+      if (it.enabled === false) continue;
+      if (timeline.sources[it.src]?.sound === false) continue;
+      needed.add(it.src);
+    }
+  }
+  const files: Record<string, string> = {};
+  const libraryOnly: Record<string, TimelineSource> = {};
+
+  for (const key of needed) {
+    const src = timeline.sources[key];
+    if (!src) continue;
+    if (customResolve) {
+      const resolved = customResolve(key, src);
+      if (resolved && existsSync(resolved)) {
+        files[key] = resolved;
+        continue;
+      }
+    }
+    if (src.file && editId) {
+      try {
+        const abs = safeEditFile(editId, src.file);
+        if (existsSync(abs)) {
+          files[key] = abs;
+          continue;
+        }
+      } catch {
+        /* ignore invalid path */
+      }
+    }
+    if (!src.file && !src.local) {
+      libraryOnly[key] = src;
+    }
+  }
+
+  if (Object.keys(libraryOnly).length > 0) {
+    try {
+      const libFiles = await localFiles({ ...timeline, sources: libraryOnly }, editId, true);
+      for (const [k, p] of Object.entries(libFiles)) {
+        if (p && existsSync(p)) files[k] = p;
+      }
+    } catch {
+      /* missing library files will surface as missing audio parity if master has audio */
+    }
+  }
+
+  return files;
+}
 
 /**
  * Parity Verification Gate for Pass-2 materialization:
  * - Rejects total duration drift > 1 frame from `expectedFrames`.
- * - When both closed master and a rendered/baked full-duration materialized audio file are present (or a custom
- *   `measureLufs` callback is supplied), rejects loudness drift > 1.5 LUFS.
+ * - When `masterPath` exists (or custom `measureLufs` is supplied), verifies real audio loudness parity
+ *   within ±1.5 LUFS by rendering an audio-only mixdown of all active materialized `A1..A9` tracks via
+ *   `sfxMix` + `renderAudioMixdown` and comparing EBU R128 integrated LUFS against `masterPath`.
+ * - Returns `{ ok: true, audioParity: "no_audio" }` explicitly when `masterPath` has no audio stream.
+ * - Fails closed (`{ ok: false, error }`) if loudness measurement or mixdown fails.
  */
 export async function verifyMaterializeParity(opts: {
   expectedFrames: number;
   actualFrames: number;
   masterPath?: string;
   materializedAudioPath?: string;
+  timeline?: Timeline;
+  editId?: string;
+  resolveAudioFile?: (srcKey: string, source: TimelineSource) => string | null;
   measureLufs?: (filePath: string) => Promise<number | null>;
   signal?: AbortSignal;
 }): Promise<MaterializeParityResult> {
@@ -864,15 +1077,14 @@ export async function verifyMaterializeParity(opts: {
   }
 
   const master = opts.masterPath;
-  const matAudio = opts.materializedAudioPath;
-  if (master && matAudio && (opts.measureLufs || (existsSync(master) && existsSync(matAudio)))) {
-    const measure =
-      opts.measureLufs ??
-      (async (filePath: string) => {
-        const qc = await analyzeAudioQc(filePath, { signal: opts.signal });
-        return qc.integratedLufs;
-      });
-    const [masterLufs, materializedLufs] = await Promise.all([measure(master), measure(matAudio)]);
+  if (!master) return { ok: true };
+
+  // Custom measureLufs callback path (unit tests)
+  if (opts.measureLufs && opts.materializedAudioPath) {
+    const [masterLufs, materializedLufs] = await Promise.all([
+      opts.measureLufs(master),
+      opts.measureLufs(opts.materializedAudioPath),
+    ]);
     if (
       typeof masterLufs === "number" &&
       Number.isFinite(masterLufs) &&
@@ -885,31 +1097,96 @@ export async function verifyMaterializeParity(opts: {
         error: `Materialization audio loudness parity check failed: master ${masterLufs.toFixed(1)} LUFS vs materialized ${materializedLufs.toFixed(1)} LUFS (max ±${MATERIALIZE_PARITY_LIMITS.maxLufsDrift} LUFS)`,
       };
     }
-    return { ok: true, masterLufs, materializedLufs };
+    return { ok: true, masterLufs, materializedLufs, audioParity: "verified" };
   }
 
-  return { ok: true };
-}
+  if (!existsSync(master)) return { ok: true };
 
-function findFullDurationBakedAudioPath(editId: string, timeline: Timeline, expectedFrames: number): string | undefined {
-  const a1Items = timeline.tracks.A1?.items ?? [];
-  const otherAudioCount = (["A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const).reduce(
-    (sum, tr) => sum + (timeline.tracks[tr]?.items.length ?? 0),
-    0,
-  );
-  if (a1Items.length !== 1 || otherAudioCount > 0) return undefined;
-  const sole = a1Items[0]!;
-  if (expectedFrames > 0 && Math.abs(sole.len - expectedFrames) > MATERIALIZE_PARITY_LIMITS.maxFrameDrift) return undefined;
-  const rel = timeline.sources[sole.src]?.file;
-  if (!rel || !rel.startsWith("baked/") || !rel.endsWith(".wav")) return undefined;
-  const abs = path.join(editDir(editId), rel);
-  return existsSync(abs) ? abs : undefined;
+  const masterQc = await analyzeAudioQc(master, { signal: opts.signal });
+  if (masterQc.unchecked) {
+    return {
+      ok: false,
+      error: `Materialization audio parity failed: could not analyze master (${masterQc.error ?? "unknown error"})`,
+    };
+  }
+  if (masterQc.integratedLufs === null || masterQc.integratedLufs <= -60) {
+    return { ok: true, masterLufs: masterQc.integratedLufs, audioParity: "no_audio" };
+  }
+  const masterLufs = masterQc.integratedLufs;
+
+  // Measure materialized audio: explicit audio path if provided, otherwise real multi-track A1..A9 mixdown
+  let tempWav: string | null = null;
+  try {
+    let audioPathToMeasure: string | null =
+      opts.materializedAudioPath && existsSync(opts.materializedAudioPath) ? opts.materializedAudioPath : null;
+
+    if (!audioPathToMeasure && opts.timeline) {
+      const audioTracks = trackIdsOf(opts.timeline.tracks, "A");
+      const files = await resolveTimelineAudioFiles(opts.timeline, opts.editId, opts.resolveAudioFile);
+      const mix = sfxMix(
+        opts.timeline,
+        files,
+        1,
+        "[0:a]",
+        audioTracks,
+        (it) => Boolean(files[it.src] && existsSync(files[it.src]!) && opts.timeline!.sources[it.src]?.sound !== false),
+      );
+      if (!mix) {
+        return {
+          ok: false,
+          error: `Materialization audio loudness parity check failed: master has audio (${masterLufs.toFixed(1)} LUFS) but materialized timeline has no playable audio tracks`,
+        };
+      }
+      const fps = Number.isFinite(opts.timeline.fps) && opts.timeline.fps > 0 ? opts.timeline.fps : 25;
+      const durationS = Math.max(opts.actualFrames, opts.expectedFrames, 1) / fps;
+      tempWav = path.join(tmpdir(), `ct-mat-parity-${randomUUID()}.wav`);
+      const mixed = await renderAudioMixdown({ durationS, mix, outWavPath: tempWav, signal: opts.signal });
+      if (!mixed.ok) {
+        return {
+          ok: false,
+          error: `Materialization audio parity mixdown failed: ${mixed.error}`,
+        };
+      }
+      audioPathToMeasure = tempWav;
+    }
+
+    if (!audioPathToMeasure) {
+      return {
+        ok: false,
+        error: `Materialization audio loudness parity check failed: master has audio (${masterLufs.toFixed(1)} LUFS) but no materialized audio was provided`,
+      };
+    }
+
+    const matQc = await analyzeAudioQc(audioPathToMeasure, { signal: opts.signal });
+    if (matQc.unchecked) {
+      return {
+        ok: false,
+        error: `Materialization audio parity failed: could not analyze materialized audio (${matQc.error ?? "unknown error"})`,
+      };
+    }
+    if (matQc.integratedLufs === null || matQc.integratedLufs <= -60) {
+      return {
+        ok: false,
+        error: `Materialization audio loudness parity check failed: master is ${masterLufs.toFixed(1)} LUFS but materialized mix is silent`,
+      };
+    }
+    const materializedLufs = matQc.integratedLufs;
+    if (Math.abs(materializedLufs - masterLufs) > MATERIALIZE_PARITY_LIMITS.maxLufsDrift) {
+      return {
+        ok: false,
+        error: `Materialization audio loudness parity check failed: master ${masterLufs.toFixed(1)} LUFS vs materialized ${materializedLufs.toFixed(1)} LUFS (max ±${MATERIALIZE_PARITY_LIMITS.maxLufsDrift} LUFS)`,
+      };
+    }
+    return { ok: true, masterLufs, materializedLufs, audioParity: "verified" };
+  } finally {
+    if (tempWav) await rm(tempWav, { force: true }).catch(() => {});
+  }
 }
 
 /**
  * Pass-2 worker step (`kind: "materialize"`):
  * Decomposes the draft's `ClosedManifest` into a full editable timeline, enforces the ±1 frame and ±1.5 LUFS parity gate,
- * atomically saves the materialized draft with `symbolic.materialized = true`, and updates any linked Review version.
+ * atomically saves the materialized draft with `symbolic.materialized = true` (guarded by `expectedRev`), and updates any linked Review version.
  */
 export async function materializeStep(editId: string, variant: string, ctx: StepContext): Promise<void> {
   const draft = readDraft(editId, variant);
@@ -923,6 +1200,7 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
     return;
   }
 
+  const startRev = draftRev(editId, variant);
   const manifest = resolveManifestForDraft(editId, variant, draft);
   if (!manifest) {
     await clearMaterializingFlag(editId, variant);
@@ -937,6 +1215,7 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
       ...draft,
       symbolic: { ...draft.symbolic!, materializing: true },
     });
+    await syncReviewMaterializingFlag(editId, variant, true);
   }
 
   try {
@@ -954,12 +1233,13 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
       return;
     }
 
-    // Parity Verification Gate: reject drift > 1 frame or > 1.5 LUFS (when master & baked audio exist)
+    // Parity Verification Gate: reject drift > 1 frame or > 1.5 LUFS (real A1..A9 audio mixdown vs masterPath)
     const parity = await verifyMaterializeParity({
       expectedFrames: manifest.durationFrames,
       actualFrames: result.durationFrames,
       masterPath: manifest.masterPath,
-      materializedAudioPath: findFullDurationBakedAudioPath(editId, result.timeline, manifest.durationFrames),
+      timeline: result.timeline,
+      editId,
       signal: ctx.signal,
     });
     if (!parity.ok) {
@@ -980,12 +1260,28 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
     const summaryNote = `Materialized from ${nextSymbolic.generator} (${result.nativeCount} native, ${result.bakedCount} baked)`;
     const notes = [...latest.notes, summaryNote, ...result.warnings];
 
-    await saveDraft(editId, variant, {
-      ...latest,
-      timeline: result.timeline,
-      notes,
-      symbolic: nextSymbolic,
-    });
+    try {
+      await saveDraft(
+        editId,
+        variant,
+        {
+          ...latest,
+          timeline: result.timeline,
+          notes,
+          symbolic: nextSymbolic,
+        },
+        { expectedRev: startRev },
+      );
+    } catch (saveErr) {
+      if (saveErr instanceof VersionConflictError) {
+        const conflict = new Error(
+          `Materialization aborted: draft ${variant} was modified concurrently (expected rev ${startRev}, found rev ${saveErr.currentRev})`,
+        ) as Error & { terminal?: boolean };
+        conflict.terminal = true;
+        throw conflict;
+      }
+      throw saveErr;
+    }
 
     const rev = readStep(editId, "review")?.[variant];
     if (rev) {

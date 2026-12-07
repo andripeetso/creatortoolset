@@ -1,4 +1,5 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -14,6 +15,19 @@ const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "close
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "closed-first-e2e-secret";
 process.env.PUBLIC_ORIGIN = "https://closed-first.example";
+
+const E2E_MASTER_MP4 = path.join(dir, "e2e-master.mp4");
+execFileSync(
+  "ffmpeg",
+  [
+    "-y",
+    "-f", "lavfi", "-i", "color=c=#335577:s=160x284:r=25:d=10",
+    "-an",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    E2E_MASTER_MP4,
+  ],
+  { stdio: "pipe" },
+);
 
 // Tiny test tool that opens a running cut work card (`cut:<editId>:<variant>`) in chat for Scenario D's `runEnded` check
 const { MODULES } = await import("../../mcp-tools");
@@ -65,7 +79,7 @@ const { arrangeTimelineSections, mixTimelineAudio, reframeTimeline } = await imp
 const { getMaterializeStatus, materializeStep } = await import("../materialize");
 const { compileSymbolicDeltas, readReviewTimelineView } = await import("../revise");
 const { SFX_TRACKS } = await import("../sfx");
-const { createEdit, readDraft, saveDraft, saveStep } = await import("../store");
+const { createEdit, editDir, readDraft, saveDraft, saveStep } = await import("../store");
 const {
   buildClosedManifest,
   draftManifestPath,
@@ -509,6 +523,7 @@ describe("Closed-First Full E2E Harness (T11)", () => {
       const reviewAsset = await createStubReviewAsset("claire", "Symbolic E2E Cut.mp4");
 
       const manifest: ClosedManifest = await buildClosedManifest({
+        mp4Path: E2E_MASTER_MP4,
         fps: 25,
         width: 1080,
         height: 1920,
@@ -670,14 +685,29 @@ describe("Closed-First Full E2E Harness (T11)", () => {
       const a2 = draft.timeline.tracks.A2.items as MaterializedItem[];
       const a3 = draft.timeline.tracks.A3.items as MaterializedItem[];
 
-      expect(v1).toHaveLength(2);
+      // Option A: opaque closed-only effect:1 [40..100) splices honestly into V1 as baked_plate; V2 has zero opaque overlays
+      expect(v1.map((it) => [it.rec, it.len])).toEqual([
+        [0, 40],
+        [40, 60],
+        [100, 25],
+        [125, 125],
+      ]);
       expect(v1[0]).toMatchObject({ symbolId: "scene:1" });
       expect(v1[0]!.baked).toBeUndefined();
-      expect(v1[1]).toMatchObject({ baked: true, symbolId: "scene:2" });
+      expect(v1[1]).toMatchObject({ baked: true, symbolId: "effect:1" });
+      expect(draft.timeline.sources[v1[1]!.src]?.name).toContain("baked_plate");
+      expect(v1[3]).toMatchObject({ baked: true, symbolId: "scene:2" });
+      expect(v2).toHaveLength(0);
 
-      expect(v2).toHaveLength(1);
-      expect(v2[0]).toMatchObject({ baked: true, symbolId: "effect:1" });
-      expect(draft.timeline.sources[v2[0]!.src]?.alpha).toBe(true);
+      // Every emitted baked/ file exists on disk with non-zero bytes and SHA-256 rev
+      const bakedSrcs = Object.values(draft.timeline.sources).filter((s) => s.file?.startsWith("baked/"));
+      expect(bakedSrcs.length).toBeGreaterThanOrEqual(2);
+      for (const src of bakedSrcs) {
+        const abs = path.join(editDir(edit.id), src.file!);
+        expect(existsSync(abs)).toBe(true);
+        expect(statSync(abs).size).toBeGreaterThan(0);
+        expect(String(src.rev ?? "")).toMatch(/^[0-9a-f]{12}$/);
+      }
 
       expect(a1).toHaveLength(1);
       expect(a1[0]).toMatchObject({ symbolId: "voice:1" });

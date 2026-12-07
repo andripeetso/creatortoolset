@@ -132,12 +132,12 @@ Short videos from a long recording (a podcast, a talk): editor_create with momen
 own and cuts each as a video of its own; editor_get then lists them with each one's title and what is said in it. A
 script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.
 
-High-level intent editing & symbolic Review maps: prefer high-level intent tools (timeline_reframe, timeline_audio_mix,
+Closed-First & High-level intent editing: prefer high-level intent tools (timeline_reframe, timeline_audio_mix,
 timeline_arrange) over large editor_patch arrays for reframing, audio mixing or ducking, and section reordering; reserve
 surgical editor_patch and nle_run calls for small targeted tweaks on materialized timelines. All edits, cards, and renders
 go through Creator Toolset MCP tools (never invoke local shell render commands unless explicitly asked). When attaching a
-symbolic Review timeline map to a rendered draft so Review stays lightweight until full tracks are needed, call
-timeline_map_emit.`;
+symbolic Review timeline map to a closed render from the app's render pipeline or an explicit ingested master file inside
+the edit folder, call timeline_map_emit (passing masterPath when referencing a specific edit-folder master).`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
 Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.

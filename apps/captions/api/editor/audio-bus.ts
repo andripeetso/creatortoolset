@@ -165,3 +165,46 @@ export function masterAudioChain(opts: {
   }
   return { filter: "[0:a]anull[a]", afOnly: "anull" };
 }
+
+/**
+ * Renders a fast audio-only PCM WAV mixdown (`A1..A9`) of a materialized timeline using the same
+ * `sfxMix` clip timing/gains/fades + master true-peak limiter so `verifyMaterializeParity` can
+ * measure real multi-track integrated loudness against the closed master.
+ */
+export async function renderAudioMixdown(opts: {
+  durationS: number;
+  mix: { inputs: string[]; filter: string };
+  outWavPath: string;
+  signal?: AbortSignal;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (opts.signal?.aborted) return { ok: false, error: "Aborted" };
+  const dur = Math.max(0.1, Number.isFinite(opts.durationS) ? opts.durationS : 0.1);
+  try {
+    const res = await runMediaTool(
+      [
+        "-nostdin",
+        "-y",
+        "-f", "lavfi",
+        "-t", dur.toFixed(6),
+        "-i", "anullsrc=r=48000:cl=stereo",
+        ...opts.mix.inputs,
+        "-filter_complex", `${opts.mix.filter};[sfxm]${MASTER_LIMITER_FILTER}[a]`,
+        "-map", "[a]",
+        "-vn",
+        "-c:a", "pcm_s16le",
+        "-ar", "48000",
+        "-ac", "2",
+        opts.outWavPath,
+      ],
+      { soon: true, timeoutMs: 30_000, signal: opts.signal },
+    );
+    if (res.aborted) return { ok: false, error: "Aborted" };
+    if (res.timedOut) return { ok: false, error: "Audio mixdown timed out" };
+    if (res.code !== 0 || !existsSync(opts.outWavPath)) {
+      return { ok: false, error: res.stderr.trim().split("\n").at(-1) || `mixdown exited ${res.code}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}

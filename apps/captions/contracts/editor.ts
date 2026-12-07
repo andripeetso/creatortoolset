@@ -508,8 +508,8 @@ export interface TimelineSource {
   file?: string;
   /** true when this source carries an alpha channel and composites over lower tracks even at zoom >= 1 */
   alpha?: true;
-  /** revision counter for edit-owned files (e.g. redrawn cards) so FilmCraft & Web NLE bust media caches */
-  rev?: number;
+  /** revision counter or content hash for edit-owned files (cards, baked clips) so FilmCraft & Web NLE bust media caches */
+  rev?: number | string;
   /** true while edited straight from this computer before being ingested into the Media Library */
   local?: boolean;
   /** absolute path on this Mac while `local` is true (removed once ingested into the Media Library) */

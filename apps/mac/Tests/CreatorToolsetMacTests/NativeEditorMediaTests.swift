@@ -387,4 +387,81 @@ final class NativeEditorMediaTests: XCTestCase {
         XCTAssertEqual(cached, webmPath)
         XCTAssertEqual(fake.requests.count, 2)
     }
+
+    func testResolveSourceInvalidatesBakedCacheWhenRevChanges() async throws {
+        let dir = tempDir()
+        let cacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        let proxyDir = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+        let places = Places(diskList: { [] }, lookup: { _ in true })
+
+        let fake = FakeSite()
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "127.0.0.1",
+            .path: "/",
+            .name: "ct_session",
+            .value: "sess_baked_rev",
+        ]))
+        let site = Site(base: fake.url, cookies: [cookie])
+
+        let v1Bytes = Data("ftypmp42".utf8) + Data(repeating: 0x11, count: 120)
+        let v2Bytes = Data("ftypmp42".utf8) + Data(repeating: 0x22, count: 120)
+        fake.bytes = { req in
+            switch req.path {
+            case "/api/editor/ed_10/baked/v1/scene_1.mp4?r=a1b2c3d4e5f6": return v1Bytes
+            case "/api/editor/ed_10/baked/v1/scene_1.mp4?r=ff0011223344": return v2Bytes
+            default: return nil
+            }
+        }
+
+        // First fetch downloads rev a1b2c3d4e5f6
+        let rawPath1 = await NativeEditorMedia.resolveSource(
+            key: "b1",
+            source: ["versionId": "b1", "file": "baked/v1/scene_1.mp4", "rev": "a1b2c3d4e5f6", "mediaKind": "video"],
+            site: site,
+            editId: "ed_10",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let path1 = try XCTUnwrap(rawPath1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path1)), v1Bytes)
+        XCTAssertEqual(fake.requests.count, 1)
+
+        // Same rev hits disk cache with 0 extra HTTP requests
+        let rawCached1 = await NativeEditorMedia.resolveSource(
+            key: "b1",
+            source: ["versionId": "b1", "file": "baked/v1/scene_1.mp4", "rev": "a1b2c3d4e5f6", "mediaKind": "video"],
+            site: site,
+            editId: "ed_10",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let cached1 = try XCTUnwrap(rawCached1)
+        XCTAssertEqual(cached1, path1)
+        XCTAssertEqual(fake.requests.count, 1)
+
+        // Changed rev after re-materialization fetches fresh bytes (1 new HTTP request) and returns updated content
+        let rawPath2 = await NativeEditorMedia.resolveSource(
+            key: "b1",
+            source: ["versionId": "b1", "file": "baked/v1/scene_1.mp4", "rev": "ff0011223344", "mediaKind": "video"],
+            site: site,
+            editId: "ed_10",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let path2 = try XCTUnwrap(rawPath2)
+        XCTAssertNotEqual(path2, path1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path2)), v2Bytes)
+        XCTAssertEqual(fake.requests.count, 2)
+        XCTAssertEqual(
+            fake.requests.map(\.path),
+            [
+                "/api/editor/ed_10/baked/v1/scene_1.mp4?r=a1b2c3d4e5f6",
+                "/api/editor/ed_10/baked/v1/scene_1.mp4?r=ff0011223344",
+            ]
+        )
+    }
 }

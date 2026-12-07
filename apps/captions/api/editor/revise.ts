@@ -996,7 +996,11 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
     const isCut = (x: string) => x.startsWith(HAND_NOTE) || x.startsWith(AI_NOTE);
     let older = d.notes.filter(isCut).length - 4;
     const note = `${AI_NOTE} from ${n} Review comment${n === 1 ? "" : "s"} on version ${at.n} (${describeEdits(plan.edits, tl.fps)})`;
-    await saveDraft(edit.id, variant, { timeline: plan.timeline, notes: [...d.notes.filter((x) => !isCut(x) || --older < 0), note] });
+    await saveDraft(edit.id, variant, {
+      timeline: plan.timeline,
+      notes: [...d.notes.filter((x) => !isCut(x) || --older < 0), note],
+      ...(d.symbolic ? { symbolic: d.symbolic } : {}),
+    });
   }
   await answerComments(at.assetId, at.n, AUTHOR, plan.replies);
   if (plan.timeline) enqueueJob(libraryDb(), edit.workspaceId, job.version_id ?? "", "post", job.actor, true, "edit_jobs");

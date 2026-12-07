@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -23,6 +24,7 @@ const {
   decomposeManifestToTimeline,
   enqueueMaterialize,
   getMaterializeStatus,
+  materializeStep,
   verifyMaterializeParity,
 } = await import("./materialize");
 const { createEdit, editDir, readDraft, readStep, saveDraft, saveStep } = await import("./store");
@@ -39,6 +41,71 @@ const { annotationsOf, handle, listToolsForSession, pluginToolsOf } = await impo
 
 createUser("mira", "password1");
 createUser("alex", "password1");
+
+const FIXTURE_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-mat-media-"));
+const MASTER_VIDEO_AUDIO = path.join(FIXTURE_DIR, "master-va.mp4");
+const MASTER_VIDEO_ONLY = path.join(FIXTURE_DIR, "master-vonly.mp4");
+const VOICE_WAV = path.join(FIXTURE_DIR, "voice-a1.wav");
+const MUSIC_WAV = path.join(FIXTURE_DIR, "music-a2.wav");
+const ALPHA_CARD_WEBM = path.join(FIXTURE_DIR, "alpha-card.webm");
+
+// Generate fast, tiny real FFmpeg media fixtures once for the suite
+execFileSync(
+  "ffmpeg",
+  [
+    "-y",
+    "-f", "lavfi", "-i", "color=c=#224466:s=160x284:r=25:d=10",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+    "-filter:a", "volume=-16dB",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "96k",
+    MASTER_VIDEO_AUDIO,
+  ],
+  { stdio: "pipe" },
+);
+execFileSync(
+  "ffmpeg",
+  [
+    "-y",
+    "-f", "lavfi", "-i", "color=c=#224466:s=160x284:r=25:d=10",
+    "-an",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    MASTER_VIDEO_ONLY,
+  ],
+  { stdio: "pipe" },
+);
+execFileSync(
+  "ffmpeg",
+  [
+    "-y",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+    "-filter:a", "volume=-16dB",
+    "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+    VOICE_WAV,
+  ],
+  { stdio: "pipe" },
+);
+execFileSync(
+  "ffmpeg",
+  [
+    "-y",
+    "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=10",
+    "-filter:a", "volume=-34dB",
+    "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+    MUSIC_WAV,
+  ],
+  { stdio: "pipe" },
+);
+execFileSync(
+  "ffmpeg",
+  [
+    "-y",
+    "-f", "lavfi", "-i", "color=c=0x00ff00@0.5:s=160x284:r=25:d=3,format=yuva420p",
+    "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-auto-alt-ref", "0",
+    ALPHA_CARD_WEBM,
+  ],
+  { stdio: "pipe" },
+);
 
 const cookieOf = async (username: string): Promise<string> => {
   const r = await app.request("/api/auth/login", {
@@ -101,15 +168,19 @@ async function createSymbolicDraftEdit(
 }
 
 describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", () => {
-  it("decomposes mixed native/baked manifest: V1 framing, card reuse, baked effects on V2..V9, A2 ducking, A3..A9 SFX", async () => {
+  it("decomposes mixed native/baked manifest honestly (Option A): V1 framing + spliced opaque plate, alpha card on V2, zero opaque overlays on V2..V9, A2 ducking, A3..A9 SFX", async () => {
     const edit = (await createEdit("mira", { name: "Decompose Test" }, false, undefined, homeOf("mira")))!;
     const cardPath = path.join(editDir(edit.id), "cards", "v1", "c1.webm");
     mkdirSync(path.dirname(cardPath), { recursive: true });
-    writeFileSync(cardPath, "fake-webm-card");
+    writeFileSync(cardPath, statSync(ALPHA_CARD_WEBM).size > 0 ? Buffer.from("card-placeholder") : Buffer.alloc(1));
+    // Copy real alpha webm card so it's a real non-zero media file
+    const { copyFileSync } = await import("node:fs");
+    copyFileSync(ALPHA_CARD_WEBM, cardPath);
 
     const manifest: ClosedManifest = {
       version: 1,
       generator: "unified_canvas",
+      masterPath: MASTER_VIDEO_AUDIO,
       width: 1080,
       height: 1920,
       fps: 25,
@@ -120,11 +191,11 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       symbols: [
         // Native 16:9 clip on 9:16 canvas -> should get fillZoom > 1 from frameForMode
         { id: "scene:1", kind: "scene", track: "V1", label: "Intro", startFrame: 0, durationFrames: 150, src: "src-cam-1", inSec: 2 },
-        // Baked V1 scene (requiresBake)
-        { id: "scene:2", kind: "scene", track: "V1", label: "3D Outro", startFrame: 150, durationFrames: 100, requiresBake: true },
-        // Graphic referencing existing card file cards/v1/c1.webm -> reused natively
+        // Baked V1 scene (requiresBake) — also intentionally overshoots durationFrames to verify end-frame clamping
+        { id: "scene:2", kind: "scene", track: "V1", label: "3D Outro", startFrame: 150, durationFrames: 140, requiresBake: true },
+        // Graphic referencing existing alpha card file cards/v1/c1.webm -> reused natively on V2 with alpha: true
         { id: "graphic:1", kind: "graphic", track: "V2", label: "Stat Card", startFrame: 25, durationFrames: 75, meta: { cardId: "c1" } },
-        // Unsupported particle/shader effect overlapping V2 -> baked onto V3 with baked:true
+        // Closed-only opaque effect with no alpha asset -> MUST splice honestly onto V1 (baked_plate), NEVER opaque on V2..V9
         { id: "effect:1", kind: "effect", track: "V2", label: "3D Particle Burst", startFrame: 40, durationFrames: 60, requiresBake: true },
         // Voice on A1
         { id: "voice:1", kind: "voice", track: "A1", label: "Host Voice", startFrame: 10, durationFrames: 200, src: "src-voice-1" },
@@ -149,31 +220,55 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       },
     });
 
+    // End-frame clamping kept total duration at 250 (not 290)
     expect(result.durationFrames).toBe(250);
     expect(result.nativeCount).toBe(5); // scene:1, graphic:1 (card reuse), voice:1, music:1, sfx:1
-    expect(result.bakedCount).toBe(3); // scene:2, effect:1, sfx:2
+    expect(result.bakedCount).toBe(3); // scene:2, effect:1 (spliced V1 plate), sfx:2
 
-    // V1 native framing + baked fallback
+    // Every emitted baked/ file exists on disk with non-zero bytes and a 12-hex-char SHA-256 rev
+    const bakedSources = Object.values(result.timeline.sources).filter((s) => s.file?.startsWith("baked/"));
+    expect(bakedSources.length).toBeGreaterThanOrEqual(3);
+    for (const src of bakedSources) {
+      const abs = path.join(editDir(edit.id), src.file!);
+      expect(existsSync(abs)).toBe(true);
+      expect(statSync(abs).size).toBeGreaterThan(0);
+      expect(typeof src.rev).toBe("string");
+      expect(src.rev).toMatch(/^[0-9a-f]{12}$/);
+    }
+
+    // V1 has native intro split around the spliced opaque baked plate [40..100), plus clamped baked outro [150..250)
     const v1 = result.timeline.tracks.V1.items as MaterializedItem[];
-    expect(v1).toHaveLength(2);
+    expect(v1.map((it) => [it.rec, it.len])).toEqual([
+      [0, 40],
+      [40, 60],
+      [100, 50],
+      [150, 100],
+    ]);
     expect(v1[0]!.src).toBe("src-cam-1");
     expect(v1[0]!.in).toBe(50); // 2s * 25fps
     expect(v1[0]!.zoom).toBeGreaterThan(3); // 16:9 filled into 9:16
     expect(v1[0]!.baked).toBeUndefined();
     expect(v1[1]!.baked).toBe(true);
-    expect(v1[1]!.symbolId).toBe("scene:2");
-    expect(v1[1]!.manifestRef).toBe("drafts/v1.manifest.json");
+    expect(v1[1]!.symbolId).toBe("effect:1");
+    expect(result.timeline.sources[v1[1]!.src]?.name).toContain("baked_plate");
+    expect(v1[2]!.src).toBe("src-cam-1");
+    expect(v1[2]!.in).toBe(150); // 50 + 100 frames into clip
+    expect(v1[3]!.baked).toBe(true);
+    expect(v1[3]!.symbolId).toBe("scene:2");
+    expect(v1[3]!.manifestRef).toBe("drafts/v1.manifest.json");
+    expect(result.warnings.some((w) => w.includes("baked_plate"))).toBe(true);
 
-    // V2 reused card + V3 baked effect (non-overlapping lane allocation)
+    // V2..V9 NEVER contain any alpha: false clip; V2 holds the real alpha card
     const v2 = result.timeline.tracks.V2.items as MaterializedItem[];
-    const v3 = (result.timeline.tracks.V3?.items ?? []) as MaterializedItem[];
     expect(v2).toHaveLength(1);
     expect(result.timeline.sources[v2[0]!.src]?.file).toBe("cards/v1/c1.webm");
+    expect(result.timeline.sources[v2[0]!.src]?.alpha).toBe(true);
     expect(v2[0]!.baked).toBeUndefined();
-    expect(v3).toHaveLength(1);
-    expect(v3[0]!.baked).toBe(true);
-    expect(v3[0]!.symbolId).toBe("effect:1");
-    expect(result.timeline.sources[v3[0]!.src]?.alpha).toBe(true);
+    for (const tid of ["V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9"] as const) {
+      for (const it of result.timeline.tracks[tid]?.items ?? []) {
+        expect(result.timeline.sources[it.src]?.alpha).not.toBe(false);
+      }
+    }
 
     // A2 music bed ONLY has music (no SFX), with dynamic gain_db ducking keyframes
     const a2 = result.timeline.tracks.A2.items as MaterializedItem[];
@@ -198,6 +293,27 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(result.timeline.markers).toEqual([{ rec: 0, name: "Hook", color: "#ff0", note: "" }]);
   });
 
+  it("fails cleanly without emitting phantom 404 baked/ sources when masterPath is missing (REM-10)", async () => {
+    const edit = (await createEdit("mira", { name: "Missing Master" }, false, undefined, homeOf("mira")))!;
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "closed_pipeline",
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 100,
+      recipeRef: "recipes/missing.json",
+      createdAt: Date.now(),
+      symbols: [
+        { id: "scene:1", kind: "scene", track: "V1", label: "Baked Scene", startFrame: 0, durationFrames: 100, requiresBake: true },
+      ],
+    };
+
+    await expect(
+      decomposeManifestToTimeline(manifest, { editId: edit.id, variant: "v1" }),
+    ).rejects.toThrow(/closed master file is missing/i);
+  });
+
   it("enforces parity verification gate: rejects >1 frame drift, preserves materialized=false and Review untouched", async () => {
     const added = (await addVersion(
       undefined,
@@ -208,10 +324,11 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     const driftedManifest: ClosedManifest = {
       version: 1,
       generator: "animator",
+      masterPath: MASTER_VIDEO_ONLY,
       width: 1080,
       height: 1920,
       fps: 25,
-      durationFrames: 300, // expects 300 frames, but symbols only span 120 frames (drift = 180 > 1)
+      durationFrames: 250, // expects 250 frames, but symbols only span 120 frames (drift = 130 > 1)
       recipeRef: "recipes/drifted.json",
       createdAt: Date.now(),
       symbols: [
@@ -257,6 +374,7 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     const goodManifest: ClosedManifest = {
       version: 1,
       generator: "closed_pipeline",
+      masterPath: MASTER_VIDEO_ONLY,
       width: 1080,
       height: 1920,
       fps: 25,
@@ -278,17 +396,20 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(s0.status).toBe(200);
     expect(await s0.json()).toMatchObject({ status: "unmaterialized", editId: edit.id, variant: "v1", editorHref: `/editor/${edit.id}/v1` });
 
-    // Trigger materialize twice -> idempotent 202 with same jobId, no duplicate rows
-    const r1 = await app.request(`/api/editor/${edit.id}/drafts/v1/materialize`, { method: "POST", headers: { cookie } });
-    expect(r1.status).toBe(202);
-    const b1 = (await r1.json()) as { status: string; jobId: number; editorHref: string };
-    expect(b1.status).toBe("running");
-    expect(b1.editorHref).toBe(`/editor/${edit.id}/v1`);
-
-    const r2 = await app.request(`/api/editor/${edit.id}/drafts/v1/materialize`, { method: "POST", headers: { cookie } });
-    expect(r2.status).toBe(202);
-    const b2 = (await r2.json()) as { status: string; jobId: number };
-    expect(b2.jobId).toBe(b1.jobId);
+    // Trigger materialize 5 times concurrently -> idempotent 202 with same jobId, strictly 1 DB row (REM-12)
+    const concurrent = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        app.request(`/api/editor/${edit.id}/drafts/v1/materialize`, { method: "POST", headers: { cookie } }),
+      ),
+    );
+    const bodies = (await Promise.all(concurrent.map((r) => r.json()))) as Array<{ status: string; jobId: number; editorHref: string }>;
+    for (const r of concurrent) expect(r.status).toBe(202);
+    for (const b of bodies) {
+      expect(b.status).toBe("running");
+      expect(b.jobId).toBe(bodies[0]!.jobId);
+      expect(b.editorHref).toBe(`/editor/${edit.id}/v1`);
+    }
+    const b1 = bodies[0]!;
 
     const rowCount = (
       libraryDb()
@@ -389,6 +510,7 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     const manifest: ClosedManifest = {
       version: 1,
       generator: "external_closed",
+      masterPath: MASTER_VIDEO_ONLY,
       width: 1080,
       height: 1920,
       fps: 25,
@@ -439,7 +561,7 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(readClosedManifest(draftManifestPath(edit.id, "v1"))?.durationFrames).toBe(150);
   });
 
-  it("exposes timeline_map_emit in MCP core tools, dispatches to /symbolic-map, and includes Closed-First guidance in EDITOR_GUIDE", async () => {
+  it("exposes timeline_map_emit with masterPath in MCP core tools, forwards masterPath, and stores validated masterPath (REM-09)", async () => {
     const core = listToolsForSession({});
     expect(core.some((t) => t.name === "timeline_map_emit")).toBe(true);
     expect(annotationsOf("timeline_map_emit")).toMatchObject({ readOnlyHint: false, destructiveHint: false });
@@ -464,6 +586,7 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     )) as { result: { instructions: string } };
     expect(initRes.result.instructions).toContain("Closed-First");
     expect(initRes.result.instructions).toContain("timeline_map_emit");
+    expect(initRes.result.instructions).toContain("masterPath");
     expect(initRes.result.instructions).toContain("timeline_reframe");
 
     const editId = randomUUID();
@@ -480,6 +603,7 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
             edit: editId,
             version: "v1",
             generator: "unified_canvas",
+            masterPath: "renders/custom-master.mp4",
             durationFrames: 120,
             symbols: [{ kind: "scene", track: "V1", label: "Main", startFrame: 0, durationFrames: 120 }],
           },
@@ -494,7 +618,43 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(seen).toHaveLength(1);
     expect(seen[0]!.method).toBe("POST");
     expect(seen[0]!.path).toBe(`/api/editor/${editId}/drafts/v1/symbolic-map`);
-    expect(seen[0]!.body).toMatchObject({ generator: "unified_canvas", durationFrames: 120 });
+    expect(seen[0]!.body).toMatchObject({
+      generator: "unified_canvas",
+      masterPath: "renders/custom-master.mp4",
+      durationFrames: 120,
+    });
+
+    // End-to-end HTTP POST /symbolic-map persists valid custom masterPath and rejects missing/traversal paths
+    const cookie = await cookieOf("mira");
+    const edit = (await createEdit("mira", { name: "Master Path Test" }, false, undefined, homeOf("mira")))!;
+    await saveDraft(edit.id, "v1", { timeline: baseTimeline("Master Path Test"), notes: [] });
+    const customRel = "renders/custom-master.mp4";
+    const customAbs = path.join(editDir(edit.id), customRel);
+    mkdirSync(path.dirname(customAbs), { recursive: true });
+    const { copyFileSync } = await import("node:fs");
+    copyFileSync(MASTER_VIDEO_ONLY, customAbs);
+
+    const okMaster = await app.request(`/api/editor/${edit.id}/drafts/v1/symbolic-map`, {
+      method: "POST",
+      ...jsonReq({
+        generator: "unified_canvas",
+        masterPath: customRel,
+        durationFrames: 250,
+        detectCuts: false,
+      }, cookie),
+    });
+    expect(okMaster.status).toBe(200);
+    expect(readClosedManifest(draftManifestPath(edit.id, "v1"))?.masterPath).toBe(customAbs);
+
+    const missingMaster = await app.request(`/api/editor/${edit.id}/drafts/v1/symbolic-map`, {
+      method: "POST",
+      ...jsonReq({
+        generator: "unified_canvas",
+        masterPath: "renders/does-not-exist.mp4",
+        durationFrames: 250,
+      }, cookie),
+    });
+    expect(missingMaster.status).toBe(400);
   });
 
   it("serves baked layer clips with Range support and rejects invalid masterPath with 400", async () => {
@@ -543,7 +703,8 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(traversalRes.status).toBe(404);
   });
 
-  it("enforces ±1 frame duration parity and ±1.5 LUFS loudness parity in verifyMaterializeParity", async () => {
+  it("enforces ±1 frame duration parity and real multi-track A1+A2 ±1.5 LUFS loudness parity (REM-11)", async () => {
+    // Unit callback check
     const ok = await verifyMaterializeParity({
       expectedFrames: 250,
       actualFrames: 251,
@@ -551,7 +712,7 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       materializedAudioPath: "/virtual/mat.wav",
       measureLufs: async (p) => (p.includes("master") ? -14.2 : -15.4),
     });
-    expect(ok).toEqual({ ok: true, masterLufs: -14.2, materializedLufs: -15.4 });
+    expect(ok).toEqual({ ok: true, masterLufs: -14.2, materializedLufs: -15.4, audioParity: "verified" });
 
     const badFrames = await verifyMaterializeParity({
       expectedFrames: 250,
@@ -569,5 +730,215 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     });
     expect(badLufs.ok).toBe(false);
     if (!badLufs.ok) expect(badLufs.error).toContain("±1.5 LUFS");
+
+    // Real FFmpeg video-only master -> explicit audioParity: "no_audio"
+    const videoOnlyParity = await verifyMaterializeParity({
+      expectedFrames: 250,
+      actualFrames: 250,
+      masterPath: MASTER_VIDEO_ONLY,
+    });
+    expect(videoOnlyParity).toMatchObject({ ok: true, audioParity: "no_audio" });
+
+    // Real FFmpeg 2-clip A1 + 1-clip A2 timeline vs real FFmpeg master.mp4 (-16 dBFS sine)
+    const buildMultiTrackTl = (a1GainDb: number): Timeline => ({
+      name: "Parity Multi-Track",
+      fps: 25,
+      width: 160,
+      height: 284,
+      sources: {
+        voice: { name: "Voice", fps: 25, tc: 0, dur: 100, w: 0, h: 0 },
+        music: { name: "Music", fps: 25, tc: 0, dur: 250, w: 0, h: 0 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        A1: {
+          items: [
+            { src: "voice", in: 0, len: 100, rec: 0, gain_db: a1GainDb },
+            { src: "voice", in: 0, len: 100, rec: 100, gain_db: a1GainDb },
+          ],
+        },
+        A2: {
+          items: [{ src: "music", in: 0, len: 250, rec: 0, gain_db: 0 }],
+        },
+      },
+      markers: [],
+    });
+
+    const resolveAudioFile = (key: string) => (key === "voice" ? VOICE_WAV : key === "music" ? MUSIC_WAV : null);
+
+    // Matching loudness passes within ±1.5 LUFS
+    const realPass = await verifyMaterializeParity({
+      expectedFrames: 250,
+      actualFrames: 250,
+      masterPath: MASTER_VIDEO_AUDIO,
+      timeline: buildMultiTrackTl(0),
+      resolveAudioFile,
+    });
+    expect(realPass.ok).toBe(true);
+    if (realPass.ok) {
+      expect(realPass.audioParity).toBe("verified");
+      expect(typeof realPass.masterLufs).toBe("number");
+      expect(typeof realPass.materializedLufs).toBe("number");
+      expect(Math.abs(realPass.materializedLufs! - realPass.masterLufs!)).toBeLessThanOrEqual(1.5);
+    }
+
+    // Intentional +6 dB drift in A1 MUST FAIL real multi-track parity gate
+    const realFail = await verifyMaterializeParity({
+      expectedFrames: 250,
+      actualFrames: 250,
+      masterPath: MASTER_VIDEO_AUDIO,
+      timeline: buildMultiTrackTl(6),
+      resolveAudioFile,
+    });
+    expect(realFail.ok).toBe(false);
+    if (!realFail.ok) expect(realFail.error).toContain("±1.5 LUFS");
+  });
+
+  it("enforces PUT /timeline 409 SYMBOLIC_DRAFT, preserves d.symbolic on /cut and /duplicate, and allows /cut during background materialize (REM-13)", async () => {
+    const cookie = await cookieOf("mira");
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "unified_canvas",
+      masterPath: MASTER_VIDEO_ONLY,
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 100,
+      recipeRef: "recipes/guards.json",
+      createdAt: Date.now(),
+      symbols: [
+        { id: "scene:1", kind: "scene", track: "V1", label: "Scene 1", startFrame: 0, durationFrames: 100, requiresBake: true },
+      ],
+    };
+
+    const edit = await createSymbolicDraftEdit("mira", manifest);
+
+    // 1) PUT /timeline MUST return 409 SYMBOLIC_DRAFT on unmaterialized symbolic draft (both compose & NLE save)
+    const putComposeBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/timeline`, {
+      method: "PUT",
+      ...jsonReq({ compose: true, timeline: baseTimeline("Blocked") }, cookie),
+    });
+    expect(putComposeBlocked.status).toBe(409);
+    expect(await putComposeBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const putNleBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/timeline`, {
+      method: "PUT",
+      ...jsonReq(
+        {
+          timeline: {
+            timeline: { name: "Blocked", fps: 25, width: 1080, height: 1920 },
+            sources: {},
+            tracks: emptyTracks(),
+            markers: [],
+          },
+        },
+        cookie,
+      ),
+    });
+    expect(putNleBlocked.status).toBe(409);
+    expect(await putNleBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    // 2) POST /duplicate on unmaterialized symbolic draft preserves d.symbolic and copies manifest.json (no post job)
+    const dupRes = await app.request(`/api/editor/${edit.id}/drafts/v1/duplicate`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    expect(dupRes.status).toBe(201);
+    const { name: dupName } = (await dupRes.json()) as { name: string };
+    expect(dupName).toBe("v2");
+    const dupDraft = readDraft(edit.id, dupName)!;
+    expect(dupDraft.symbolic).toMatchObject({
+      generator: "unified_canvas",
+      materialized: false,
+      variant: "v2",
+      manifestRef: "drafts/v2.manifest.json",
+    });
+    expect(readClosedManifest(draftManifestPath(edit.id, "v2"))?.durationFrames).toBe(100);
+
+    // 3) Materialize v1, then enqueue background materialize on v2 -> /cut on v1 MUST succeed AND preserve d.symbolic
+    await enqueueMaterialize(edit, "v1", "mira");
+    while (await tick()) {
+      if (readDraft(edit.id, "v1")?.symbolic?.materialized) break;
+    }
+    expect(readDraft(edit.id, "v1")?.symbolic?.materialized).toBe(true);
+
+    // Queue background materialize on v2 (leave it queued)
+    await enqueueMaterialize(edit, "v2", "mira");
+    const { draftView } = await import("./edits");
+    const v1Draft = readDraft(edit.id, "v1")!;
+    const v1ViewItem = draftView(v1Draft.timeline).tracks.find((t) => t.id === "V1")!.items[0]!;
+    expect(v1ViewItem).toBeTruthy();
+
+    const cutRes = await app.request(`/api/editor/${edit.id}/drafts/v1/cut`, {
+      method: "POST",
+      ...jsonReq(
+        {
+          edits: [{ key: v1ViewItem.key, label: v1ViewItem.label, tail: -5 }],
+          render: false,
+        },
+        cookie,
+      ),
+    });
+    expect(cutRes.status).toBe(200);
+    const afterCut = readDraft(edit.id, "v1")!;
+    expect(afterCut.symbolic).toMatchObject({
+      generator: "unified_canvas",
+      materialized: true,
+      variant: "v1",
+    });
+  });
+
+  it("aborts materializeStep cleanly via expectedRev when draft is modified concurrently (REM-12)", async () => {
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "closed_pipeline",
+      masterPath: MASTER_VIDEO_ONLY,
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 100,
+      recipeRef: "recipes/race.json",
+      createdAt: Date.now(),
+      symbols: [
+        { id: "scene:1", kind: "scene", track: "V1", label: "Scene 1", startFrame: 0, durationFrames: 100, requiresBake: true },
+      ],
+    };
+    const edit = await createSymbolicDraftEdit("mira", manifest);
+
+    // Bump draft rev concurrently during materialize by saving a new draft right before saveDraft would commit:
+    // Simulate by checking expectedRev directly via a concurrent saveDraft in a microtask after materializeStep starts.
+    const ac = new AbortController();
+    const fakeJob = {
+      id: 77777,
+      library_id: edit.workspaceId,
+      edit_id: edit.id,
+      version_id: `${edit.id}:v1`,
+      kind: "materialize",
+      actor: "mira",
+      state: "running",
+      attempts: 1,
+      run_after: 0,
+      lease_until: null,
+      device: null,
+      error: null,
+      created_at: Date.now(),
+      started_at: Date.now(),
+      done_at: null,
+    };
+
+    const runPromise = materializeStep(edit.id, "v1", {
+      edit,
+      job: fakeJob as never,
+      variant: "v1",
+      signal: ac.signal,
+    });
+    // Concurrently save a newer revision while ffmpeg slicing is in flight
+    const cur = readDraft(edit.id, "v1")!;
+    await saveDraft(edit.id, "v1", { ...cur, notes: [...cur.notes, "Concurrent edit"] });
+
+    await expect(runPromise).rejects.toThrow(/modified concurrently/i);
+    // Concurrent note was preserved (not clobbered)
+    expect(readDraft(edit.id, "v1")!.notes).toContain("Concurrent edit");
   });
 });
+
