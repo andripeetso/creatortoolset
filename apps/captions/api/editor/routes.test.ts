@@ -1499,8 +1499,10 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     };
     await saveDraft(id, "v1", { timeline: tl, notes: [] });
     await saveCards(id, "v1", {
-      cards: [{ id: "c1", kind: "title", rec: 0, len: 60, seconds: 2, content: { text: "Hello" } }],
+      style: "default",
+      cards: [{ id: "c1", text: "Hello", seconds: 2, at: { from: 0, to: 2 } }],
       drawn: [],
+      liked: [],
       done: true,
       note: "timed out making animation cards",
       calls: 2,
