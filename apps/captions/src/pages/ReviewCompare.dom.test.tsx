@@ -7,11 +7,11 @@ import type { ReviewVersion } from "@/lib/review";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const playFromCalls = vi.hoisted(() => [] as Array<{ url: string; file: unknown }>);
+const playFromCalls = vi.hoisted(() => [] as Array<{ url: string; file: unknown; opts?: unknown }>);
 vi.mock("@/lib/play-here", () => ({
-  usePlayFrom: (url: string, file?: unknown) => {
-    playFromCalls.push({ url, file });
-    return { src: url, onError: () => {} };
+  useReviewPlay: (url: string, file?: unknown, opts?: unknown) => {
+    playFromCalls.push({ url, file, opts });
+    return { src: url, onError: () => {}, local: false, upgraded: false };
   },
 }));
 
@@ -96,7 +96,7 @@ describe("ReviewCompare", () => {
     expect(active.size).toBe(0);
   });
 
-  it("only passes local file to usePlayFrom when localDeviceId matches this Mac", async () => {
+  it("only passes local file to useReviewPlay when localDeviceId matches this Mac", async () => {
     document.documentElement.dataset.macDevice = "mac-a";
     await act(async () => {
       root!.render(
@@ -107,8 +107,8 @@ describe("ReviewCompare", () => {
     });
     // Left is v1 (mac-a -> matches), right is v2 (mac-b -> skipped)
     expect(playFromCalls).toEqual([
-      { url: "/api/review/assets/a1/v/1/play", file: { path: "/Users/alice/v1.mp4", bytes: 1000 } },
-      { url: "/api/review/assets/a1/v/2/play", file: undefined },
+      { url: "/api/review/assets/a1/v/1/play", file: { path: "/Users/alice/v1.mp4", bytes: 1000 }, opts: { bytes: 1000, checkOnly: true } },
+      { url: "/api/review/assets/a1/v/2/play", file: undefined, opts: { bytes: 1000, checkOnly: true } },
     ]);
   });
 
