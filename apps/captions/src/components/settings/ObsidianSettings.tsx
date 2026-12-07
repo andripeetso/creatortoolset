@@ -134,7 +134,6 @@ function TemplateField({ value, onChange, options }: { value: string; onChange: 
           value={value}
           onChange={(ev) => onChange(ev.target.value)}
           spellCheck={false}
-          required
           aria-label="Frontmatter"
           className={`absolute inset-0 h-full min-h-0 resize-none overflow-hidden bg-transparent text-transparent caret-foreground dark:bg-transparent ${box}`}
         />
@@ -143,73 +142,139 @@ function TemplateField({ value, onChange, options }: { value: string; onChange: 
   );
 }
 
+const SAVE_DELAY_MS = 400;
+
+/** Enough to pass PUT /api/workshop/obsidian-format without a 400 when folding a pending draft into a switch toggle. */
+function isValidDraft(f: ObsidianFormatSettings): boolean {
+  return Boolean(
+    f.template.trim() &&
+      f.template.length <= 4000 &&
+      !/^---\s*$/m.test(f.template) &&
+      Object.values(f.statuses).every((v) => v.trim()),
+  );
+}
+
 /**
  * Settings → Content Workshop: Obsidian exports switch and optional custom frontmatter configuration.
  * Both switches start off; turning Custom frontmatter off preserves saved values until turned back on or reset.
+ * Typing saves automatically after a short pause (and flushes on leave); Reset to default restores defaults.
  */
 export function ObsidianSettings() {
   const [state, setState] = useState<ObsidianFormatResponse | null>(null);
   const [draft, setDraft] = useState<ObsidianFormatSettings | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const seqRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
+  const pendingRef = useRef<ObsidianFormatSettings | null>(null);
+
+  const cancelPending = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const pending = pendingRef.current;
+    pendingRef.current = null;
+    return pending;
+  };
 
   useEffect(() => {
+    let active = true;
     void getObsidianFormat().then(
       (res) => {
-        if (!res || !res.format) return;
+        if (!active || !res || !res.format) return;
         setState(res);
         setDraft(res.format);
       },
-      (e) => setError(msg(e)),
+      (e) => active && setError(msg(e)),
     );
+    return () => {
+      active = false;
+    };
   }, []);
+
+  useEffect(
+    () => () => {
+      const pending = cancelPending();
+      if (pending) {
+        void markSave(saveObsidianFormat({ customFrontmatter: true, format: pending })).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const commit = (format: ObsidianFormatSettings, seq: number) => {
+    void markSave(saveObsidianFormat({ customFrontmatter: true, format })).then(
+      (res) => {
+        if (seqRef.current !== seq) return;
+        setState(res);
+        setError(null);
+      },
+      (e) => {
+        if (seqRef.current !== seq) return;
+        setError(msg(e));
+      },
+    );
+  };
 
   const toggle = (patch: { enabled?: boolean; customFrontmatter?: boolean }) => {
     if (!state) return;
     const prev = state;
+    const pending = cancelPending();
+    const seq = ++seqRef.current;
     setState({ ...state, ...patch });
-    void markSave(saveObsidianFormat(patch)).then(
+    const body = pending && isValidDraft(pending) ? { ...patch, format: pending } : patch;
+    void markSave(saveObsidianFormat(body)).then(
       (res) => {
+        if (seqRef.current !== seq) return;
         setState(res);
-        if (!dirty) setDraft(res.format);
+        if (!pending) setDraft(res.format);
         setError(null);
       },
       (e) => {
+        if (seqRef.current !== seq) return;
         setState(prev);
         saveFailed(msg(e));
       },
     );
   };
 
-  const edit = (next: ObsidianFormatSettings) => {
+  const edit = (next: ObsidianFormatSettings, immediate = false) => {
     setDraft(next);
-    setDirty(true);
     setError(null);
-  };
-
-  const saveFormat = () => {
-    if (!draft) return;
-    void markSave(saveObsidianFormat({ customFrontmatter: true, format: draft })).then(
-      (res) => {
-        setState(res);
-        setDraft(res.format);
-        setDirty(false);
-        setError(null);
-      },
-      (e) => setError(msg(e)),
-    );
+    cancelPending();
+    const seq = ++seqRef.current;
+    if (immediate) {
+      commit(next, seq);
+      return;
+    }
+    pendingRef.current = next;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      pendingRef.current = null;
+      commit(next, seq);
+    }, SAVE_DELAY_MS);
   };
 
   const reset = () => {
-    void markSave(resetObsidianFormat()).then(
-      (res) => {
-        setState(res);
-        setDraft(res.format);
-        setDirty(false);
-        setError(null);
-      },
-      (e) => setError(msg(e)),
-    );
+    cancelPending();
+    const seq = ++seqRef.current;
+    setResetting(true);
+    setError(null);
+    void markSave(resetObsidianFormat())
+      .then(
+        (res) => {
+          if (seqRef.current !== seq) return;
+          setState(res);
+          setDraft(res.format);
+          setError(null);
+        },
+        (e) => {
+          if (seqRef.current !== seq) return;
+          setError(msg(e));
+        },
+      )
+      .finally(() => setResetting(false));
   };
 
   return (
@@ -234,13 +299,7 @@ export function ObsidianSettings() {
               />
             )}
             {state.enabled && state.customFrontmatter && (
-              <form
-                className="space-y-3 border-t border-border/50 px-3 py-3 sm:px-4"
-                onSubmit={(ev) => {
-                  ev.preventDefault();
-                  saveFormat();
-                }}
-              >
+              <div className="space-y-3 border-t border-border/50 px-3 py-3 sm:px-4">
                 <TemplateField
                   value={draft.template}
                   onChange={(template) => edit({ ...draft, template })}
@@ -256,7 +315,7 @@ export function ObsidianSettings() {
                                 key={f}
                                 type="button"
                                 aria-pressed={draft.dateFormat === f}
-                                onClick={() => edit({ ...draft, dateFormat: f })}
+                                onClick={() => edit({ ...draft, dateFormat: f }, true)}
                                 className="rounded-md border border-border px-2 py-1 text-left text-xs text-foreground hover:bg-muted aria-pressed:border-violet-500 aria-pressed:bg-violet-500/10"
                               >
                                 {formatDay(localDay(), f)}
@@ -294,15 +353,12 @@ export function ObsidianSettings() {
                   <pre className="overflow-x-auto rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs leading-5 text-foreground">{previewOf(draft)}</pre>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button type="submit" size="sm">
-                    Save
-                  </Button>
-                  <Button type="button" variant="ghost" size="sm" onClick={reset}>
+                  <Button type="button" variant="ghost" size="sm" disabled={resetting} onClick={reset}>
                     <RotateCcw /> Reset to default
                   </Button>
                 </div>
                 {error && <Notice tone="error">{error}</Notice>}
-              </form>
+              </div>
             )}
           </>
         )}
