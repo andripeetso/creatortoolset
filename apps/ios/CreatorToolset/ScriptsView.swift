@@ -4,17 +4,20 @@ import UIKit
 /// The script, read big: hooks first (numbered), then each block as a
 /// paragraph (carousel slides numbered). Under it three controls, like a camera:
 /// the slow scroll, the big record button (the camera with the script by the lens),
-/// and the scroll's speed. The screen stays awake while it is open.
+/// and the scroll's speed. Prompter opens full screen with no camera for filming on
+/// another camera. The screen stays awake while it is open.
 struct ScriptReaderView: View {
     let session: WorkshopSession
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @AppStorage("scriptTextSize") private var textSize = 26.0
     @AppStorage("scriptSpeed") private var speed = ScrollSpeed.base
+    @AppStorage("scriptMarginX") private var marginX = ScriptLayout.defaultMarginX
     @State private var docs: [WorkshopDoc]?
     @State private var error: String?
     @State private var needsSignIn = false
     @State private var playing = false
     @State private var recorder = false
+    @State private var prompter = false
     @State private var sizing = false
     @State private var orientationToken = UUID()
 
@@ -46,11 +49,18 @@ struct ScriptReaderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Prompter") {
+                    playing = false
+                    prompter = true
+                }
+                .disabled(!hasScript)
+
                 Button("Aa") { sizing = true }
-                    .accessibilityLabel("Text size")
+                    .accessibilityLabel("Prompter settings")
                     .popover(isPresented: $sizing) {
-                        TextSizeControl(size: $textSize).presentationCompactAdaptation(.popover)
+                        ScriptSettingsControl(size: $textSize, speed: $speed, marginX: $marginX)
+                            .presentationCompactAdaptation(.popover)
                     }
             }
         }
@@ -59,16 +69,15 @@ struct ScriptReaderView: View {
             // a debug build opens the text size without taps: -TextSize YES
             if debugArg("TextSize") != nil { sizing = true }
         }
+        .fullScreenCover(isPresented: $prompter) {
+            ScriptPrompterView(docs: docs ?? [], size: $textSize, speed: $speed, marginX: $marginX)
+        }
         .fullScreenCover(isPresented: $recorder) {
-            PrompterRecorder(docs: docs ?? [], size: $textSize, speed: $speed)
+            PrompterRecorder(docs: docs ?? [], size: $textSize, speed: $speed, marginX: $marginX)
         }
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            Orientation.allowLandscape(true, token: orientationToken)
-        }
+        .onAppear { ScriptSession.enter(orientationToken) }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            Orientation.allowLandscape(false, token: orientationToken)
+            ScriptSession.leave(orientationToken)
             playing = false
         }
     }
@@ -84,7 +93,7 @@ struct ScriptReaderView: View {
     @ViewBuilder private var script: some View {
         if let docs {
             if hasScript {
-                ScriptText(docs: docs, size: CGFloat(textSize), playing: playing, speed: CGFloat(speed)) {
+                ScriptText(docs: docs, size: CGFloat(textSize), playing: playing, speed: CGFloat(speed), marginX: CGFloat(marginX)) {
                     playing = false
                 }
             } else {
@@ -139,6 +148,146 @@ struct ScriptReaderView: View {
             needsSignIn = error.needsToolsetSignIn
             self.error = needsSignIn ? nil : error.localizedDescription
         }
+    }
+}
+
+/// Full-screen teleprompter with no camera: black background, editable text size, speed and X margins,
+/// and tap-to-hide controls so the phone can sit beside another camera.
+struct ScriptPrompterView: View {
+    let docs: [WorkshopDoc]
+    @Binding var size: Double
+    @Binding var speed: Double
+    @Binding var marginX: Double
+    @Environment(\.dismiss) private var dismiss
+    @State private var playing = false
+    @State private var sizing = false
+    @State private var controlsHidden = false
+    @State private var resetToken = 0
+    @State private var orientationToken = UUID()
+
+    var body: some View {
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            ZStack {
+                Color.black.ignoresSafeArea()
+                ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed),
+                           marginX: CGFloat(marginX), prompter: true, resetToken: resetToken,
+                           onTap: { withAnimation(.easeInOut(duration: 0.2)) { controlsHidden.toggle() } }) {
+                    playing = false
+                }
+                .padding(geo.safeAreaInsets)
+            }
+            .overlay(alignment: landscape ? .leading : .top) {
+                utilityBar(landscape: landscape)
+                    .padding(.top, geo.safeAreaInsets.top)
+                    .padding(.leading, geo.safeAreaInsets.leading)
+                    .padding(.trailing, landscape ? 0 : geo.safeAreaInsets.trailing)
+                    .padding(.bottom, landscape ? geo.safeAreaInsets.bottom : 0)
+                    .opacity(controlsHidden ? 0 : 1)
+                    .allowsHitTesting(!controlsHidden)
+            }
+            .overlay(alignment: landscape ? .trailing : .bottom) {
+                playbackBar(landscape: landscape)
+                    .padding(.top, landscape ? geo.safeAreaInsets.top : 0)
+                    .padding(.leading, landscape ? 0 : geo.safeAreaInsets.leading)
+                    .padding(.trailing, geo.safeAreaInsets.trailing)
+                    .padding(.bottom, geo.safeAreaInsets.bottom)
+                    .opacity(controlsHidden ? 0 : 1)
+                    .allowsHitTesting(!controlsHidden)
+            }
+            .ignoresSafeArea()
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden()
+        .onAppear { ScriptSession.enter(orientationToken) }
+        .onDisappear {
+            ScriptSession.leave(orientationToken)
+            playing = false
+        }
+    }
+
+    private func utilityBar(landscape: Bool) -> some View {
+        let layout = landscape ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark").font(.title3.weight(.semibold)).frame(width: 44, height: 44)
+                    .background(.black.opacity(0.6), in: Circle())
+            }
+            .accessibilityLabel("Close")
+            Spacer()
+            Button {
+                playing = false
+                resetToken += 1
+            } label: {
+                Image(systemName: "arrow.counterclockwise").font(.title3).frame(width: 44, height: 44)
+                    .background(.black.opacity(0.6), in: Circle())
+            }
+            .accessibilityLabel("Back to top")
+            Button("Aa") { sizing = true }
+                .font(.headline)
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.6), in: Circle())
+                .accessibilityLabel("Prompter settings")
+                .popover(isPresented: $sizing) {
+                    ScriptSettingsControl(size: $size, speed: $speed, marginX: $marginX)
+                        .presentationCompactAdaptation(.popover)
+                }
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, landscape ? 8 : 12)
+        .padding(.vertical, landscape ? 12 : 6)
+    }
+
+    private func playbackBar(landscape: Bool) -> some View {
+        let layout = landscape ? AnyLayout(VStackLayout(spacing: 16)) : AnyLayout(HStackLayout(spacing: 24))
+        return layout {
+            RoundControl(label: playing ? "Pause scrolling" : "Scroll the script") { playing.toggle() } content: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+            }
+            if !landscape { Spacer() }
+            SpeedControl(speed: $speed)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, landscape ? 12 : 40)
+        .padding(.vertical, landscape ? 16 : 0)
+        .padding(.bottom, landscape ? 0 : 20)
+    }
+}
+
+/// Keeps the screen awake and landscape unlocked while any script or prompter screen is open,
+/// including across fullScreenCover handoffs.
+@MainActor
+enum ScriptSession {
+    private static var tokens: Set<UUID> = []
+
+    static func enter(_ token: UUID) {
+        tokens.insert(token)
+        UIApplication.shared.isIdleTimerDisabled = true
+        Orientation.allowLandscape(true, token: token)
+    }
+
+    static func leave(_ token: UUID) {
+        tokens.remove(token)
+        Orientation.allowLandscape(false, token: token)
+        Task { @MainActor in
+            if tokens.isEmpty { UIApplication.shared.isIdleTimerDisabled = false }
+        }
+    }
+}
+
+/// Ranges and horizontal margin math shared by the reader, standalone prompter and camera prompter.
+enum ScriptLayout {
+    static let sizeRange: ClosedRange<Double> = 16...72
+    static let speedRange: ClosedRange<Double> = 5...100
+    static let marginXRange: ClosedRange<Double> = 0...35
+    static let defaultMarginX = 5.0
+    static let minTextWidth: CGFloat = 140
+
+    /// Horizontal inset per side in points for a percentage of `width`, always leaving at least `minTextWidth`.
+    static func horizontalInset(marginPercent: CGFloat, width: CGFloat) -> CGFloat {
+        let clamped = min(max(marginPercent, marginXRange.lowerBound), marginXRange.upperBound)
+        let maxInset = max(0, (width - minTextWidth) / 2)
+        return min(width * clamped / 100, maxInset)
     }
 }
 
@@ -207,24 +356,37 @@ struct RecordMark: View {
     }
 }
 
-/// Smaller and bigger text for the script.
-struct TextSizeControl: View {
+/// Font size, scroll speed and horizontal margins for reading and prompting.
+struct ScriptSettingsControl: View {
     @Binding var size: Double
+    @Binding var speed: Double
+    @Binding var marginX: Double
 
     var body: some View {
-        HStack(spacing: 0) {
-            Button { size = max(16, size - 2) } label: {
-                Text("A").font(.system(size: 15, weight: .semibold)).frame(width: 64, height: 48).contentShape(Rectangle())
-            }
-            .accessibilityLabel("Smaller text")
-            Divider().frame(height: 24)
-            Button { size = min(44, size + 2) } label: {
-                Text("A").font(.system(size: 24, weight: .semibold)).frame(width: 64, height: 48).contentShape(Rectangle())
-            }
-            .accessibilityLabel("Bigger text")
+        VStack(spacing: 14) {
+            slider("Text size", "\(Int(size.rounded())) pt", value: $size, range: ScriptLayout.sizeRange, step: 1)
+            slider("Speed", ScrollSpeed.label(speed), value: $speed, range: ScriptLayout.speedRange, step: 2.5)
+            slider("X margins", "\(Int(marginX.rounded()))%", value: $marginX, range: ScriptLayout.marginXRange, step: 1)
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 4)
+        .padding(16)
+        .frame(width: 260)
+    }
+
+    private func slider(_ title: String, _ shown: String, value: Binding<Double>,
+                        range: ClosedRange<Double>, step: Double) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).font(.subheadline.weight(.medium))
+                Spacer()
+                Text(shown).font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+            }
+            // rounded here, not `step:`: a stepped slider draws a tick per step
+            Slider(value: Binding(get: { min(max(value.wrappedValue, range.lowerBound), range.upperBound) },
+                                  set: { value.wrappedValue = ($0 / step).rounded() * step }),
+                   in: range) {
+                Text(title)
+            }
+        }
     }
 }
 
@@ -235,29 +397,73 @@ struct ScriptText: UIViewRepresentable {
     let size: CGFloat
     let playing: Bool
     let speed: CGFloat
+    var marginX: CGFloat = CGFloat(ScriptLayout.defaultMarginX)
     /// over the camera (PrompterRecorder): white text with a shadow
     var onCamera = false
+    /// full-screen standalone prompter: extra top/bottom padding so lines clear the chrome and scroll to eye level
+    var prompter = false
+    var resetToken = 0
+    var onTap: (() -> Void)?
     let onEnd: () -> Void
+
+    final class TextView: UITextView {
+        var marginXPercent: CGFloat = CGFloat(ScriptLayout.defaultMarginX) {
+            didSet { if oldValue != marginXPercent { applyInsets() } }
+        }
+        var prompterPadding = false {
+            didSet { if oldValue != prompterPadding { applyInsets() } }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            applyInsets()
+        }
+
+        func applyInsets() {
+            guard bounds.width > 0 else { return }
+            let x = ScriptLayout.horizontalInset(marginPercent: marginXPercent, width: bounds.width)
+            let top: CGFloat = prompterPadding ? 64 : 12
+            let bottom: CGFloat = prompterPadding ? max(120, bounds.height * 0.45) : 40
+            let inset = UIEdgeInsets(top: top, left: x, bottom: bottom, right: x)
+            if textContainerInset != inset {
+                textContainerInset = inset
+            }
+        }
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+    func makeUIView(context: Context) -> TextView {
+        let view = TextView()
         view.isEditable = false
+        view.isSelectable = onTap == nil
         view.backgroundColor = .clear
-        view.textContainerInset = UIEdgeInsets(top: 12, left: 20, bottom: 40, right: 20)
         view.alwaysBounceVertical = true
+        view.marginXPercent = marginX
+        view.prompterPadding = prompter
+        if onTap != nil {
+            let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+            tap.cancelsTouchesInView = false
+            view.addGestureRecognizer(tap)
+        }
         return view
     }
 
-    func updateUIView(_ view: UITextView, context: Context) {
+    func updateUIView(_ view: TextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.speed = speed
+        coordinator.onTap = onTap
         coordinator.onEnd = onEnd
+        view.marginXPercent = marginX
+        view.prompterPadding = prompter
         if coordinator.size != size || coordinator.docCount != docs.count {
             coordinator.size = size
             coordinator.docCount = docs.count
             view.attributedText = Self.render(docs, size: size, onCamera: onCamera)
+        }
+        if coordinator.resetToken != resetToken {
+            coordinator.resetToken = resetToken
+            view.setContentOffset(CGPoint(x: 0, y: -view.adjustedContentInset.top), animated: true)
         }
         if playing, coordinator.timer == nil {
             coordinator.timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak coordinator, weak view] _ in
@@ -270,7 +476,7 @@ struct ScriptText: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
+    static func dismantleUIView(_ view: TextView, coordinator: Coordinator) {
         coordinator.timer?.invalidate()
         coordinator.timer = nil
     }
@@ -309,16 +515,20 @@ struct ScriptText: UIViewRepresentable {
         return text
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject {
         var size: CGFloat = 0
         var docCount = -1
         var speed: CGFloat = 25
+        var resetToken = 0
+        var onTap: (() -> Void)?
         var onEnd: () -> Void = {}
         var timer: Timer?
 
+        @objc func tapped() { onTap?() }
+
         /// One tick: the offset moves by the speed (points per second) over the frame.
         func step(_ view: UITextView) {
-            let bottom = max(0, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+            let bottom = max(-view.adjustedContentInset.top, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
             let y = view.contentOffset.y + speed / 30
             if y >= bottom {
                 view.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)

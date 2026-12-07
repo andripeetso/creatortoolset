@@ -244,4 +244,35 @@ final class FinalsTests: XCTestCase {
         await Task.yield()
         XCTAssertEqual(Orientation.allowed, .portrait)
     }
+
+    @MainActor
+    func testScriptLayoutMarginsAndSessionAwakeHandoff() async {
+        // landscape 800pt: 0% → 0, 25% → 200pt each side (400pt column), 35% → 280pt each side
+        XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 0, width: 800), 0)
+        XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 25, width: 800), 200)
+        XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 35, width: 800), 280)
+        // portrait 320pt at 35% clamps to keep at least 140pt of readable text width (90pt each side)
+        XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 35, width: 320), 90)
+        // out-of-range values clamp cleanly
+        XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: -10, width: 400), 0)
+        XCTAssertEqual(ScriptLayout.horizontalInset(marginPercent: 80, width: 800), 280)
+
+        let reader = UUID()
+        let prompter = UUID()
+        ScriptSession.enter(reader)
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
+
+        // fullScreenCover handoff keeps both screen awake and landscape enabled
+        ScriptSession.enter(prompter)
+        ScriptSession.leave(reader)
+        await Task.yield()
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        XCTAssertEqual(Orientation.allowed, .allButUpsideDown)
+
+        ScriptSession.leave(prompter)
+        await Task.yield()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        XCTAssertEqual(Orientation.allowed, .portrait)
+    }
 }

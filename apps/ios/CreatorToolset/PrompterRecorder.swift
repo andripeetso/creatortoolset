@@ -8,9 +8,11 @@ struct PrompterRecorder: View {
     let docs: [WorkshopDoc]
     @Binding var size: Double
     @Binding var speed: Double
+    @Binding var marginX: Double
     @Environment(\.dismiss) private var dismiss
     @StateObject private var camera = PrompterCamera()
     @State private var playing = false
+    @State private var sizing = false
     @State private var orientationToken = UUID()
 
     var body: some View {
@@ -24,7 +26,8 @@ struct PrompterRecorder: View {
                     topBar(landscape: landscape)
                     VStack(spacing: 0) {
                         // by the lens, so the eyes stay near the camera while reading
-                        ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed), onCamera: true) {
+                        ScriptText(docs: docs, size: CGFloat(size), playing: playing, speed: CGFloat(speed),
+                                   marginX: CGFloat(marginX), onCamera: true) {
                             playing = false
                         }
                         .frame(height: geo.size.height * (landscape ? 0.55 : 0.38))
@@ -46,12 +49,13 @@ struct PrompterRecorder: View {
             }
             .ignoresSafeArea()
         }
+        .preferredColorScheme(.dark)
         .statusBarHidden()
         .task { await camera.setUp() }
-        .onAppear { Orientation.allowLandscape(true, token: orientationToken) }
+        .onAppear { ScriptSession.enter(orientationToken) }
         .onDisappear {
             camera.tearDown()
-            Orientation.allowLandscape(false, token: orientationToken)
+            ScriptSession.leave(orientationToken)
         }
         .onChange(of: camera.recording) { _, on in playing = on }
     }
@@ -63,10 +67,14 @@ struct PrompterRecorder: View {
                 .accessibilityLabel("Close")
                 .disabled(camera.recording)
             Spacer()
-            Button { size = max(16, size - 2) } label: { Text("A").font(.system(size: 15, weight: .semibold)).frame(width: 44, height: 44) }
-                .accessibilityLabel("Smaller text")
-            Button { size = min(44, size + 2) } label: { Text("A").font(.system(size: 24, weight: .semibold)).frame(width: 44, height: 44) }
-                .accessibilityLabel("Bigger text")
+            Button("Aa") { sizing = true }
+                .font(.headline)
+                .frame(width: 44, height: 44)
+                .accessibilityLabel("Prompter settings")
+                .popover(isPresented: $sizing) {
+                    ScriptSettingsControl(size: $size, speed: $speed, marginX: $marginX)
+                        .presentationCompactAdaptation(.popover)
+                }
             Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").font(.title3).frame(width: 44, height: 44) }
                 .accessibilityLabel("Switch camera")
                 .disabled(camera.recording)
