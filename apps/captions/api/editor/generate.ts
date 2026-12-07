@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
@@ -1185,4 +1186,227 @@ export async function renderCardsOnServer(
   }
   return { arrived, engine: "playwright", ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}) };
 }
+
+/**
+ * Isolated no-egress headless browser frame renderer for the Universal Render Sandbox (`GAP-15`).
+ * Blocks all external network requests (allowing only `data:`, `blob:`, `about:`, and `file://`
+ * strictly within `workdir` or bundled `public/fonts`), steps a deterministic virtual clock
+ * (`window.__SANDBOX_FRAME__(frameIdx, timeS, durationS, fps)` or Web Animations API), and
+ * streams PNG frames directly into FFmpeg stdin for O(1) memory encoding (H.264 MP4 or VP9+alpha WebM).
+ */
+export async function renderHtmlFramesToVideo(opts: {
+  html: string;
+  transparent: boolean;
+  width: number;
+  height: number;
+  fps: number;
+  durationS: number;
+  maxFrames: number;
+  outPath: string;
+  workdir: string;
+  contextPack: unknown;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ blockedRequests: string[] }> {
+  const { writeFile } = await import("node:fs/promises");
+  const { spawn } = await import("node:child_process");
+  const { ffmpegCommand } = await import("../ffmpeg-runtime");
+  const { heavyMediaSlot } = await import("../library/media/run");
+
+  const w = even(opts.width);
+  const h = even(opts.height);
+  const totalFrames = Math.max(1, Math.min(opts.maxFrames, Math.ceil(opts.durationS * opts.fps)));
+  const trimmed = opts.html.trim();
+  const baseCss = `<style>html,body{margin:0;padding:0;width:${w}px;height:${h}px;overflow:hidden;${opts.transparent ? "background:transparent !important;" : ""}}</style>`;
+  const doc = /<html[\s>]/i.test(trimmed)
+    ? /<\/head>/i.test(trimmed)
+      ? trimmed.replace(/<\/head>/i, `${baseCss}</head>`)
+      : `${baseCss}${trimmed}`
+    : `<!doctype html><html><head><meta charset="utf-8">${baseCss}</head><body>${trimmed}</body></html>`;
+
+  const htmlPath = path.join(opts.workdir, `scene-${Math.random().toString(36).slice(2, 8)}.html`);
+  await writeFile(htmlPath, doc, "utf8");
+
+  const fontsDir = path.resolve(process.cwd(), "public", "fonts");
+  const within = (candidate: string, root: string): boolean => {
+    const rel = path.relative(path.resolve(root), path.resolve(candidate));
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  };
+  const scrubbedEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    TMPDIR: opts.workdir,
+    HOME: opts.workdir,
+    LANG: "C.UTF-8",
+  };
+  const blockedRequests: string[] = [];
+  const noSandbox = process.getuid?.() === 0 || process.env.CT_CHROME_NO_SANDBOX === "1";
+
+  const { chromium } = await import("playwright-chromium");
+  const browser = await chromium.launch({
+    headless: true,
+    env: scrubbedEnv,
+    args: [
+      ...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+      "--disable-dev-shm-usage",
+      "--disable-background-networking",
+      "--disable-component-update",
+    ],
+  });
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: w, height: h },
+      deviceScaleFactor: 1,
+      offline: true,
+    });
+    try {
+      const page = await context.newPage();
+      await page.route("**/*", (route) => {
+        const url = route.request().url();
+        if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) {
+          return route.continue();
+        }
+        if (url.startsWith("file://")) {
+          try {
+            const fsPath = decodeURIComponent(new URL(url).pathname);
+            if (within(fsPath, opts.workdir) || (existsSync(fontsDir) && within(fsPath, fontsDir))) {
+              return route.continue();
+            }
+          } catch {
+            /* fall through */
+          }
+        }
+        blockedRequests.push(url);
+        return route.abort("blockedbyclient");
+      });
+
+      await page.addInitScript((ctxPack) => {
+        (globalThis as unknown as Record<string, unknown>).__SANDBOX_CONTEXT__ = ctxPack;
+      }, opts.contextPack);
+
+      await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded", timeout: Math.min(15_000, opts.timeoutMs) });
+      await page.evaluate(() => {
+        const doc = (globalThis as unknown as { document?: { fonts?: { ready?: Promise<unknown> } } }).document;
+        return doc?.fonts?.ready?.catch(() => {});
+      });
+
+      const encArgs = opts.transparent
+        ? [
+            "-y",
+            "-f", "image2pipe",
+            "-vcodec", "png",
+            "-framerate", String(opts.fps),
+            "-i", "pipe:0",
+            "-c:v", "libvpx-vp9",
+            "-pix_fmt", "yuva420p",
+            "-auto-alt-ref", "0",
+            "-b:v", "1500k",
+            "-deadline", "realtime",
+            "-cpu-used", "6",
+            opts.outPath,
+          ]
+        : [
+            "-y",
+            "-f", "image2pipe",
+            "-vcodec", "png",
+            "-framerate", String(opts.fps),
+            "-i", "pipe:0",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            opts.outPath,
+          ];
+
+      await heavyMediaSlot(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const child = spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...encArgs], {
+              cwd: opts.workdir,
+              env: scrubbedEnv,
+              stdio: ["pipe", "ignore", "pipe"],
+            });
+            let stderr = "";
+            let settled = false;
+            const done = (err?: Error) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (err) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  /* ignore */
+                }
+                reject(err);
+              } else {
+                resolve();
+              }
+            };
+            const timer = setTimeout(() => done(new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
+            child.stderr.on("data", (chunk: Buffer) => {
+              stderr += chunk.toString("utf8");
+              if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
+            });
+            child.on("error", (err) => done(err));
+            child.on("close", (code) => {
+              if (code === 0) done();
+              else done(new Error(`Sandbox encoder exited ${code}: ${stderr.trim().split(/\r?\n/).slice(-3).join(" | ")}`));
+            });
+
+            (async () => {
+              try {
+                for (let f = 0; f < totalFrames; f++) {
+                  if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+                  if (settled) return;
+                  const timeS = f / opts.fps;
+                  await page.evaluate(
+                    ({ frameIdx, t, dur, fps }) => {
+                      const g = globalThis as unknown as {
+                        __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
+                        document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
+                      };
+                      if (typeof g.__SANDBOX_FRAME__ === "function") {
+                        g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
+                      } else if (typeof g.document?.getAnimations === "function") {
+                        for (const anim of g.document.getAnimations()) {
+                          anim.pause();
+                          anim.currentTime = t * 1000;
+                        }
+                      }
+                    },
+                    { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
+                  );
+                  const png = await page.screenshot({
+                    type: "png",
+                    omitBackground: opts.transparent,
+                    animations: "allow",
+                  });
+                  if (!child.stdin.write(png)) {
+                    await new Promise<void>((res) => child.stdin.once("drain", res));
+                  }
+                }
+                child.stdin.end();
+              } catch (err) {
+                try {
+                  child.stdin.destroy();
+                } catch {
+                  /* ignore */
+                }
+                done(err instanceof Error ? err : new Error(String(err)));
+              }
+            })();
+          }),
+      );
+    } finally {
+      await context.close().catch(() => {});
+    }
+  } finally {
+    await browser.close().catch(() => {});
+  }
+
+  return { blockedRequests };
+}
+
 

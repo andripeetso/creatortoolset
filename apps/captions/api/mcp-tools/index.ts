@@ -14,12 +14,13 @@ import { memoryTools } from "./memory";
 import { nleTools } from "./nle";
 import { notesTools } from "./notes";
 import { reviewTools } from "./review";
+import { sandboxTools } from "./sandbox";
 import { skillsTools } from "./skills";
 import type { ToolDef, ToolModule } from "./types";
 import { workshopTools } from "./workshop";
 
 /** The tools kept in their own files, in the order the AI lists them (after api/mcp.ts's own). */
-export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, foldersTools, editorTools, editorAgentTools, animatorTools, designTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
+export const MODULES: ToolModule[] = [workshopTools, analyzerTools, channelsTools, libraryTools, foldersTools, editorTools, editorAgentTools, sandboxTools, animatorTools, designTools, reviewTools, finalsTools, captionsTools, notesTools, memoryTools, skillsTools, chatsTools, nleTools];
 
 /**
  * Clean MCP tool domains:
@@ -126,6 +127,7 @@ export const TOOL_DOMAIN_MAP: Readonly<Record<string, ToolDomain>> = {
   timeline_audio_mix: "core",
   timeline_arrange: "core",
   timeline_map_emit: "core",
+  render_sandbox: "core",
   editor_timeline: "core",
   card_make: "core",
   visual_generate: "core",

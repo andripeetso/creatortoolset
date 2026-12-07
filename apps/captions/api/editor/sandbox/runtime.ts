@@ -1,0 +1,437 @@
+import { existsSync, statSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import {
+  graphSpecOf,
+  SANDBOX_MODE_GRAPH,
+  SANDBOX_MODE_HTML,
+  SANDBOX_MODE_HYBRID,
+  SANDBOX_MODES,
+  type SandboxAudioCue,
+  type SandboxRecipe,
+} from "../../../contracts/sandbox";
+import { runScrubbedMediaTool } from "../../library/media/run";
+import { MASTER_LIMITER_FILTER, VOICE_TARGET_LUFS, voiceBusGainDb } from "../audio-bus";
+import { parseEbur128Output } from "../audio-qc";
+import { renderHtmlFramesToVideo } from "../generate";
+import { sfxNormalizationDb } from "../sfx";
+import type { MountedSandboxContext } from "./context";
+
+/**
+ * Isolated ephemeral Render Sandbox runtime (`GAP-15`).
+ *
+ * Delegates low-level browser capture and scrubbed media encoding to `generate.ts`
+ * (`renderHtmlFramesToVideo`) and `library/media/run.ts` (`runScrubbedMediaTool`),
+ * enforcing strict asset alias allowlisting, filtergraph safety, frame/duration/size caps,
+ * and shared `audio-bus.ts` loudness & peak mastering.
+ */
+
+export const SANDBOX_MAX_DURATION_S = 180;
+export const SANDBOX_MIN_DURATION_S = 0.5;
+export const SANDBOX_MAX_FRAMES = 5400;
+export const SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
+export const SANDBOX_DEFAULT_TIMEOUT_MS = 120_000;
+export const SANDBOX_MAX_TIMEOUT_MS = 300_000;
+
+export interface RenderedAlphaLayer {
+  name: string;
+  index: number;
+  /** Path inside the ephemeral workdir (e.g. `<workdir>/layers/layer-0.webm`). */
+  workdirPath: string;
+  /** Relative filename (`layers/layer-0.webm`). */
+  relPath: string;
+  atS: number;
+  durS: number;
+}
+
+export interface SandboxRuntimeResult {
+  masterPath: string;
+  hasAudio: boolean;
+  layers: RenderedAlphaLayer[];
+  blockedRequests: string[];
+  bytes: number;
+}
+
+const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
+
+const UNSAFE_ALIAS_RE = /(?:^|[\\/])\.\.(?:$|[\\/])|^[\\/]|^[a-zA-Z]:[\\/]|^(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|data):/i;
+const FORBIDDEN_FILTER_RE = /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lavfi|subtitles|ass)\s*=|(?:textfile|fontfile)\s*=|(?:file|http|https|ftp|pipe|concat):\/\//i;
+const HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
+
+/** Normalizes and validates recipe geometry, timing, and security constraints before execution. */
+export function normalizeSandboxRecipe(raw: SandboxRecipe): SandboxRecipe {
+  if (!raw || typeof raw !== "object") throw new Error("Sandbox recipe is required.");
+  const mode = raw.mode;
+  if (!SANDBOX_MODES.includes(mode)) {
+    throw new Error(`Unsupported sandbox mode "${String(mode)}". Use ${SANDBOX_MODES.join(", ")}.`);
+  }
+  const width = even(Math.max(128, Math.min(3840, Number(raw.width) || 1080)));
+  const height = even(Math.max(128, Math.min(3840, Number(raw.height) || 1920)));
+  const fps = Math.max(1, Math.min(60, Math.round(Number(raw.fps) || 30)));
+  const durationS = Number(raw.durationS);
+  if (!Number.isFinite(durationS) || durationS < SANDBOX_MIN_DURATION_S || durationS > SANDBOX_MAX_DURATION_S) {
+    throw new Error(`duration_s must be between ${SANDBOX_MIN_DURATION_S} and ${SANDBOX_MAX_DURATION_S} seconds.`);
+  }
+  const totalFrames = Math.ceil(durationS * fps);
+  if (totalFrames > SANDBOX_MAX_FRAMES) {
+    throw new Error(`Render exceeds ${SANDBOX_MAX_FRAMES} frame cap (${totalFrames} frames at ${fps} fps).`);
+  }
+  if (mode === SANDBOX_MODE_HTML && (!raw.html || typeof raw.html.html !== "string" || !raw.html.html.trim())) {
+    throw new Error(`mode="${SANDBOX_MODE_HTML}" requires recipe.html.html content.`);
+  }
+  if (mode === SANDBOX_MODE_GRAPH) {
+    const spec = graphSpecOf(raw);
+    if (!spec || !Array.isArray(spec.inputs) || typeof spec.filterComplex !== "string" || !spec.filterComplex.trim()) {
+      throw new Error(`mode="${SANDBOX_MODE_GRAPH}" requires graph inputs and filterComplex.`);
+    }
+    if (FORBIDDEN_FILTER_RE.test(spec.filterComplex) || spec.filterComplex.includes("..")) {
+      throw new Error("Sandbox rejected unsafe file/network directive in filterComplex.");
+    }
+  }
+  if (mode === SANDBOX_MODE_HYBRID && !raw.layers?.length && !raw.baseVideo?.asset) {
+    throw new Error(`mode="${SANDBOX_MODE_HYBRID}" requires at least one overlay layer or baseVideo.asset.`);
+  }
+  return {
+    ...raw,
+    mode,
+    width,
+    height,
+    fps,
+    durationS,
+  };
+}
+
+/** Resolves an asset alias strictly against mounted read-only workspace assets. */
+export function resolveMountedAlias(mounted: MountedSandboxContext, alias: string): string {
+  const trimmed = typeof alias === "string" ? alias.trim() : "";
+  if (!trimmed || UNSAFE_ALIAS_RE.test(trimmed)) {
+    throw new Error(`Sandbox rejected unauthorized asset reference "${alias}".`);
+  }
+  const resolved = mounted.aliasPaths[trimmed];
+  if (!resolved) {
+    throw new Error(`Unknown sandbox asset alias "${alias}". Declare it in \`assets\` first.`);
+  }
+  return resolved;
+}
+
+/** Measures integrated LUFS of a single audio/video file segment for pre-mix voice calibration. */
+async function measureCueLufs(
+  filePath: string,
+  inS: number,
+  durS: number,
+  workdir: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  try {
+    const { stderr } = await runScrubbedMediaTool(
+      [
+        "-ss", Math.max(0, inS).toFixed(3),
+        "-t", Math.max(0.1, durS).toFixed(3),
+        "-i", filePath,
+        "-vn",
+        "-af", "ebur128=peak=none",
+        "-f", "null",
+        "-",
+      ],
+      { workdir, timeoutMs: Math.min(20_000, timeoutMs), signal },
+    );
+    const report = parseEbur128Output(stderr);
+    return report.integratedLufs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Renders and masters all declared `voice`, `music`, and `sfx` audio cues through the shared
+ * `audio-bus.ts` contract (-16 LUFS voice calibration, ducked music, onset-aligned & RMS-normalized
+ * SFX, and `MASTER_LIMITER_FILTER` true-peak ceiling) into a stereo 48 kHz WAV.
+ */
+async function renderSandboxAudioBus(opts: {
+  cues: SandboxAudioCue[];
+  durationS: number;
+  mounted: MountedSandboxContext;
+  workdir: string;
+  outWavPath: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const hasVoice = opts.cues.some((c) => c.kind === "voice");
+  const inputs: string[] = ["-f", "lavfi", "-t", opts.durationS.toFixed(4), "-i", "anullsrc=r=48000:cl=stereo"];
+  const filters: string[] = [];
+  const mixPads: string[] = ["[0:a]"];
+
+  for (let i = 0; i < opts.cues.length; i++) {
+    const cue = opts.cues[i]!;
+    const filePath = resolveMountedAlias(opts.mounted, cue.asset);
+    const meta = opts.mounted.byAlias[cue.asset.trim()];
+
+    let atS = Math.max(0, Number.isFinite(cue.atS) ? cue.atS : 0);
+    let inS = Math.max(0, Number.isFinite(cue.inS) ? cue.inS! : 0);
+    const maxRem = Math.max(0.05, opts.durationS - atS);
+    const durS = Math.max(0.05, Math.min(maxRem, Number.isFinite(cue.durS) && cue.durS! > 0 ? cue.durS! : meta?.durS || maxRem));
+
+    let gainDb = 0;
+    if (cue.kind === "voice") {
+      const measured = await measureCueLufs(filePath, inS, durS, opts.workdir, opts.timeoutMs, opts.signal);
+      gainDb = voiceBusGainDb(measured, VOICE_TARGET_LUFS) + (typeof cue.gainDb === "number" ? cue.gainDb : 0);
+    } else if (cue.kind === "music") {
+      const base = typeof cue.gainDb === "number" ? cue.gainDb : -18;
+      const duck = hasVoice ? (typeof cue.duckUnderVoiceDb === "number" ? cue.duckUnderVoiceDb : -8) : 0;
+      gainDb = base + duck;
+    } else {
+      const onsetS = cue.align === "start" ? 0 : (meta?.onsetS ?? 0);
+      if (onsetS > 0.01) {
+        if (atS >= onsetS) {
+          atS = atS - onsetS;
+        } else {
+          inS += onsetS - atS;
+          atS = 0;
+        }
+      }
+      const normDb = cue.rawGain ? 0 : sfxNormalizationDb(meta?.activeRmsDbfs, meta?.peakDbfs);
+      gainDb = (typeof cue.gainDb === "number" ? cue.gainDb : -12) + normDb;
+    }
+
+    const clampedGain = Math.max(-48, Math.min(24, Math.round(gainDb * 100) / 100));
+    const idx = i + 1;
+    inputs.push("-ss", inS.toFixed(4), "-t", durS.toFixed(4), "-i", filePath);
+
+    const chain: string[] = [
+      "aresample=48000",
+      "aformat=sample_fmts=fltp:channel_layouts=stereo",
+      `volume=${clampedGain.toFixed(2)}dB`,
+    ];
+    if (cue.fadeInS && cue.fadeInS > 0.01) {
+      chain.push(`afade=t=in:st=0:d=${Math.min(durS / 2, cue.fadeInS).toFixed(3)}`);
+    }
+    if (cue.fadeOutS && cue.fadeOutS > 0.01) {
+      const d = Math.min(durS / 2, cue.fadeOutS);
+      chain.push(`afade=t=out:st=${Math.max(0, durS - d).toFixed(3)}:d=${d.toFixed(3)}`);
+    }
+    const delayMs = Math.max(0, Math.round(atS * 1000));
+    if (delayMs > 0) chain.push(`adelay=${delayMs}|${delayMs}`);
+
+    const pad = `[ac${i}]`;
+    filters.push(`[${idx}:a]${chain.join(",")}${pad}`);
+    mixPads.push(pad);
+  }
+
+  filters.push(`${mixPads.join("")}amix=inputs=${mixPads.length}:duration=first:normalize=0,atrim=0:${opts.durationS.toFixed(4)},${MASTER_LIMITER_FILTER}[a]`);
+
+  await runScrubbedMediaTool(
+    [
+      "-y",
+      ...inputs,
+      "-filter_complex", filters.join(";"),
+      "-map", "[a]",
+      "-vn",
+      "-c:a", "pcm_s16le",
+      "-ar", "48000",
+      "-ac", "2",
+      opts.outWavPath,
+    ],
+    { workdir: opts.workdir, timeoutMs: opts.timeoutMs, signal: opts.signal },
+  );
+}
+
+/**
+ * Executes a normalized `SandboxRecipe` in `workdir`, returning the rendered `master.mp4`,
+ * any transparent alpha `layers/*.webm` (in `hybrid` mode), and blocked-egress telemetry.
+ */
+export async function executeSandboxRecipe(opts: {
+  recipe: SandboxRecipe;
+  mounted: MountedSandboxContext;
+  workdir: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<SandboxRuntimeResult> {
+  const recipe = normalizeSandboxRecipe(opts.recipe);
+  const timeoutMs = Math.max(5_000, Math.min(SANDBOX_MAX_TIMEOUT_MS, opts.timeoutMs ?? SANDBOX_DEFAULT_TIMEOUT_MS));
+  const blockedRequests: string[] = [];
+  const layers: RenderedAlphaLayer[] = [];
+
+  const videoOnlyPath = path.join(opts.workdir, "video-only.mp4");
+  const masterPath = path.join(opts.workdir, "master.mp4");
+  let graphHasAudio = false;
+
+  if (recipe.mode === SANDBOX_MODE_HTML) {
+    const res = await renderHtmlFramesToVideo({
+      html: recipe.html!.html,
+      transparent: false,
+      width: recipe.width,
+      height: recipe.height,
+      fps: recipe.fps,
+      durationS: recipe.durationS,
+      maxFrames: SANDBOX_MAX_FRAMES,
+      outPath: videoOnlyPath,
+      workdir: opts.workdir,
+      contextPack: opts.mounted.context,
+      timeoutMs,
+      signal: opts.signal,
+    });
+    blockedRequests.push(...res.blockedRequests);
+  } else if (recipe.mode === SANDBOX_MODE_GRAPH) {
+    const spec = graphSpecOf(recipe)!;
+    const inputArgs: string[] = [];
+    for (const alias of spec.inputs) {
+      inputArgs.push("-i", resolveMountedAlias(opts.mounted, alias));
+    }
+    const vMap = spec.videoMap?.trim() || "[v]";
+    const aMap = spec.audioMap?.trim();
+    graphHasAudio = Boolean(aMap);
+    await runScrubbedMediaTool(
+      [
+        "-y",
+        ...inputArgs,
+        "-filter_complex", spec.filterComplex,
+        "-map", vMap,
+        ...(aMap ? ["-map", aMap, "-c:a", "aac", "-b:a", "192k"] : ["-an"]),
+        "-t", recipe.durationS.toFixed(4),
+        "-r", String(recipe.fps),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        videoOnlyPath,
+      ],
+      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+    );
+  } else {
+    // hybrid: render transparent VP9+alpha WebM layers, then composite over baseVideo
+    const layersDir = path.join(opts.workdir, "layers");
+    await mkdir(layersDir, { recursive: true });
+    for (let i = 0; i < (recipe.layers?.length ?? 0); i++) {
+      const layer = recipe.layers![i]!;
+      const atS = Math.max(0, Math.min(recipe.durationS - 0.05, Number(layer.atS) || 0));
+      const durS = Math.max(0.05, Math.min(recipe.durationS - atS, Number(layer.durS) || (recipe.durationS - atS)));
+      const relPath = `layers/layer-${i}.webm`;
+      const workdirPath = path.join(opts.workdir, relPath);
+      const res = await renderHtmlFramesToVideo({
+        html: layer.html,
+        transparent: true,
+        width: recipe.width,
+        height: recipe.height,
+        fps: recipe.fps,
+        durationS: durS,
+        maxFrames: SANDBOX_MAX_FRAMES,
+        outPath: workdirPath,
+        workdir: opts.workdir,
+        contextPack: opts.mounted.context,
+        timeoutMs,
+        signal: opts.signal,
+      });
+      blockedRequests.push(...res.blockedRequests);
+      layers.push({
+        name: layer.name?.trim() || `Overlay ${i + 1}`,
+        index: i,
+        workdirPath,
+        relPath,
+        atS,
+        durS,
+      });
+    }
+
+    const compInputs: string[] = [];
+    const compFilters: string[] = [];
+    const base = recipe.baseVideo;
+    if (base?.asset) {
+      const basePath = resolveMountedAlias(opts.mounted, base.asset);
+      const inS = Math.max(0, Number(base.inS) || 0);
+      const fit = base.fit === "contain"
+        ? `scale=${recipe.width}:${recipe.height}:force_original_aspect_ratio=decrease,pad=${recipe.width}:${recipe.height}:(ow-iw)/2:(oh-ih)/2:color=black`
+        : `scale=${recipe.width}:${recipe.height}:force_original_aspect_ratio=increase,crop=${recipe.width}:${recipe.height}`;
+      compInputs.push("-ss", inS.toFixed(4), "-t", recipe.durationS.toFixed(4), "-i", basePath);
+      compFilters.push(`[0:v]${fit},fps=${recipe.fps},setpts=PTS-STARTPTS,format=rgba[base0]`);
+    } else {
+      const bgRaw = base?.background && HEX_COLOR_RE.test(base.background) ? base.background.replace(/^#/, "0x") : "0x111318";
+      compInputs.push("-f", "lavfi", "-i", `color=c=${bgRaw}:s=${recipe.width}x${recipe.height}:r=${recipe.fps}:d=${recipe.durationS.toFixed(4)}`);
+      compFilters.push(`[0:v]format=rgba[base0]`);
+    }
+
+    let curPad = "[base0]";
+    for (let i = 0; i < layers.length; i++) {
+      const l = layers[i]!;
+      const inIdx = i + 1;
+      compInputs.push("-c:v", "libvpx-vp9", "-i", l.workdirPath);
+      const shiftedPad = `[ov${i}]`;
+      const nextPad = `[comp${i}]`;
+      compFilters.push(`[${inIdx}:v]setpts=PTS-STARTPTS+(${l.atS.toFixed(4)}/TB)${shiftedPad}`);
+      compFilters.push(`${curPad}${shiftedPad}overlay=eof_action=pass:format=auto:enable='between(t,${l.atS.toFixed(4)},${(l.atS + l.durS).toFixed(4)})'${nextPad}`);
+      curPad = nextPad;
+    }
+    compFilters.push(`${curPad}format=yuv420p[vout]`);
+
+    await runScrubbedMediaTool(
+      [
+        "-y",
+        ...compInputs,
+        "-filter_complex", compFilters.join(";"),
+        "-map", "[vout]",
+        "-an",
+        "-t", recipe.durationS.toFixed(4),
+        "-r", String(recipe.fps),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        videoOnlyPath,
+      ],
+      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+    );
+  }
+
+  const hasExplicitAudio = Boolean(recipe.audio?.length);
+  if (hasExplicitAudio) {
+    const audioWav = path.join(opts.workdir, "master-audio.wav");
+    await renderSandboxAudioBus({
+      cues: recipe.audio!,
+      durationS: recipe.durationS,
+      mounted: opts.mounted,
+      workdir: opts.workdir,
+      outWavPath: audioWav,
+      timeoutMs,
+      signal: opts.signal,
+    });
+    await runScrubbedMediaTool(
+      [
+        "-y",
+        "-i", videoOnlyPath,
+        "-i", audioWav,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-shortest",
+        "-movflags", "+faststart",
+        masterPath,
+      ],
+      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+    );
+  } else {
+    await runScrubbedMediaTool(
+      ["-y", "-i", videoOnlyPath, "-c", "copy", "-movflags", "+faststart", masterPath],
+      { workdir: opts.workdir, timeoutMs, signal: opts.signal },
+    );
+  }
+
+  if (!existsSync(masterPath)) {
+    throw new Error("Sandbox finished without producing master.mp4.");
+  }
+  const bytes = statSync(masterPath).size;
+  if (bytes > SANDBOX_MAX_OUTPUT_BYTES) {
+    throw new Error(`Sandbox output exceeded ${Math.round(SANDBOX_MAX_OUTPUT_BYTES / (1024 * 1024))} MB limit.`);
+  }
+
+  return {
+    masterPath,
+    hasAudio: hasExplicitAudio || graphHasAudio,
+    layers,
+    blockedRequests,
+    bytes,
+  };
+}
