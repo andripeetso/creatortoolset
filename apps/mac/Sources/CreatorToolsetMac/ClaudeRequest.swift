@@ -13,8 +13,12 @@ struct RelayError: LocalizedError {
 
 /// llm.MODEL and llm.EFFORT.
 let defaultModel = "claude-opus-5-5"
-let defaultEffort = "xhigh"
-let claudeEfforts = ["low", "medium", "high", "xhigh", "max"]
+let defaultEffort = "recommended"
+let claudeEfforts = ["recommended", "low", "medium", "high", "xhigh", "max"]
+/// Non-nil only when an explicit thinking level was picked; "recommended" (and empty) omits the CLI flag so each tool uses its model default.
+func explicitEffort(_ effort: String) -> String? {
+    effort.isEmpty || effort == defaultEffort ? nil : effort
+}
 let readTools = "Read,Glob,Grep"
 let webTools = "WebSearch,WebFetch"
 /// This Mac's own tools for the assistant (RelayRequest.asks): Claude Code's permission rules decide what asks first.
@@ -343,10 +347,11 @@ func effectivePermissionMode(_ req: RelayRequest, chatAnswers: () -> Bool) -> St
 
 func claudeArguments(model: String, effort: String, systemFile: String, tools: String, session: Bool, resume: String,
                      mcpConfigFile: String = "", asks: Bool = false, permissionMode: String = "manual") -> [String] {
-    var args = ["-p", "--model", model, "--effort", effort,
-                "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-                "--system-prompt-file", systemFile, "--tools", tools, "--strict-mcp-config",
-                "--setting-sources", ""]
+    var args = ["-p", "--model", model]
+    if let e = explicitEffort(effort) { args += ["--effort", e] }
+    args += ["--output-format", "stream-json", "--verbose", "--include-partial-messages",
+             "--system-prompt-file", systemFile, "--tools", tools, "--strict-mcp-config",
+             "--setting-sources", ""]
     if !session { args.append("--no-session-persistence") }   // a cold run leaves no transcript behind
     if !resume.isEmpty { args += ["--resume", resume] }
     if !mcpConfigFile.isEmpty { args += ["--mcp-config", mcpConfigFile] }
@@ -779,10 +784,11 @@ func codexRunFolder() -> URL {
 /// `mcpURL`: the app's own MCP server for this run only (the assistant), its token read from `codexTokenEnv`. Its calls
 /// need no approval (exec has no one to ask).
 func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "") -> [String] {
-    var args = ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-C", cwd, "-c", "model_reasoning_effort=" + effort,
-                "-c", "default_permissions=\"\(codexProfile)\"",
-                "-c", "permissions.\(codexProfile).filesystem={\":minimal\"=\"read\",\":project_roots\"=\"read\"}",
-                "-c", "shell_environment_policy.inherit=\"core\""]
+    var args = ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-C", cwd]
+    if let e = explicitEffort(effort) { args += ["-c", "model_reasoning_effort=" + e] }
+    args += ["-c", "default_permissions=\"\(codexProfile)\"",
+             "-c", "permissions.\(codexProfile).filesystem={\":minimal\"=\"read\",\":project_roots\"=\"read\"}",
+             "-c", "shell_environment_policy.inherit=\"core\""]
     if !mcpURL.isEmpty {
         let server = "mcp_servers.creator-toolset."
         args += ["-c", server + "url=\"\(mcpURL)\"", "-c", server + "bearer_token_env_var=\"\(codexTokenEnv)\"",
@@ -853,8 +859,10 @@ func grokInline(_ user: String, files: [String: String]) -> String? {
 func grokArguments(cwd: String, model: String, effort: String, system: String, web: Bool, promptFile: String, mcp: Bool = false) -> [String] {
     var args = ["--prompt-file", promptFile, "--verbatim",
                 "--output-format", "streaming-messages-json", "--include-partial-messages", "--no-memory", "--no-subagents",
-                "--cwd", cwd, "--reasoning-effort", effort, "--permission-mode", "dontAsk",
-                "--system-prompt-override", system, "--disallowed-tools", "run_terminal_cmd,search_replace,Agent"]
+                "--cwd", cwd]
+    if let e = explicitEffort(effort) { args += ["--reasoning-effort", e] }
+    args += ["--permission-mode", "dontAsk",
+             "--system-prompt-override", system, "--disallowed-tools", "run_terminal_cmd,search_replace,Agent"]
     if !model.isEmpty { args += ["-m", model] }
     args += ["--tools", web ? grokWebTools : "todo_write"]
     for rule in ["Read(**)", "Edit", "Write", "Bash"] { args += ["--deny", rule] }
@@ -1152,7 +1160,9 @@ struct MuseStream: RunStream {
                 if !model.isEmpty { start["modelId"] = model }
                 return [.write(jsonLine(["jsonrpc": "2.0", "method": "initialized"]) + rpc(2, "session/start", start))]
             case 2:
-                return [.write(rpc(3, "turn/start", ["commandId": uuidV7(), "sessionId": session, "input": [["type": "text", "text": prompt]], "reasoningEffort": effort]))]
+                var turn: [String: Any] = ["commandId": uuidV7(), "sessionId": session, "input": [["type": "text", "text": prompt]]]
+                if let e = explicitEffort(effort) { turn["reasoningEffort"] = e }
+                return [.write(rpc(3, "turn/start", turn))]
             default:
                 return []
             }

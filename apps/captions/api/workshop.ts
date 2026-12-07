@@ -1964,7 +1964,7 @@ function fableProvider(user: SessionUser, model = reviewModel()): MacOpts["provi
   // the workspace's Claude answers admins only (lib/providers.ts routeFor), and only on a device they own
   if (user.role !== "admin") return p;
   const c = ws.instances.find((i) => i.enabled && i.driver === "claude" && (!i.device || deviceOf(i.device)?.owner === user.username));
-  return c ? { instance: c.id, driver: c.driver, home: c.home, device: c.device ?? "", scope: "workspace", model, effort: p?.effort ?? "xhigh" } : p;
+  return c ? { instance: c.id, driver: c.driver, home: c.home, device: c.device ?? "", scope: "workspace", model, effort: p?.effort ?? "recommended" } : p;
 }
 
 /** The name of the AI that reads a follower's review: Mac CLI when paired, else Cloud AI. */

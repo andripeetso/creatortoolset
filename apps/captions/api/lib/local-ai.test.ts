@@ -311,7 +311,7 @@ describe("connect your AI", () => {
     expect(r).toEqual({ state: "ready", signedIn: true, answered: true, ms: 7 });
     const s = ownSettings("fay");
     expect(s?.instances).toEqual([expect.objectContaining({ id: "local-claude", driver: "claude", name: "Claude Code", enabled: true, device: device.id })]);
-    expect(s?.default).toEqual({ instance: "local-claude", model: "claude-opus-5-5", effort: "xhigh" });
+    expect(s?.default).toEqual({ instance: "local-claude", model: "claude-opus-5-5", effort: "recommended" });
     expect(s?.instances[0]?.lastCheck).toMatchObject({ ok: true, ms: 7 });
     expect(connectedOwn("fay")).toBe(true);
   });
@@ -344,7 +344,7 @@ describe("connect your AI", () => {
     mockCheck.next = { ok: true, ms: 9, error: undefined, note: undefined };
     expect(await local.connectCli("kit", "codex", home, device.id)).toMatchObject({ state: "ready" });
     const saved = ownSettings("kit");
-    expect(saved?.default).toEqual({ instance: "local-codex", model: "gpt-6-luna", effort: "xhigh" });
+    expect(saved?.default).toEqual({ instance: "local-codex", model: "gpt-6-luna", effort: "recommended" });
     expect(() => parseSettings(JSON.parse(JSON.stringify(saved)), "kit")).not.toThrow();
   });
 

@@ -44,7 +44,7 @@ describe("the local provider: Claude Code on this machine, for scripts", () => {
     expect(fake.read("base")).toBe("none");
   });
 
-  it("runs claude -p on Opus 5.5 at xhigh with no API key, the text on stdin, and parses the answer", async () => {
+  it("runs claude -p on Opus 5.5 at its default thinking level with no API key, the text on stdin, and parses the answer", async () => {
     const fake = fakeClaude();
     process.env.CT_CLAUDE = fake.bin;
     process.env.ANTHROPIC_API_KEY = "a-key-that-must-not-reach-claude";
@@ -52,7 +52,8 @@ describe("the local provider: Claude Code on this machine, for scripts", () => {
       { only: ["local"], retries: 0, mac: { label: "captions" } });
     expect(out).toEqual([1, 0, 1]);
     const args = fake.read("args").split("\n");
-    expect(args.slice(0, 5)).toEqual(["-p", "--model", LOCAL_MODEL, "--effort", "xhigh"]);
+    expect(args.slice(0, 3)).toEqual(["-p", "--model", LOCAL_MODEL]);
+    expect(args).not.toContain("--effort");
     expect(args).toContain("SYSTEM");
     expect(fake.read("stdin")).toBe("the words");
     expect(fake.read("key")).toBe("none"); // the subscription, never API billing

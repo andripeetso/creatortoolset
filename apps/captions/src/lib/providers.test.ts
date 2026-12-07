@@ -86,6 +86,7 @@ describe("addInstanceTo", () => {
 
   it("keeps the Default when another AI is added, and replaces an AI with the same id", () => {
     const first = addInstanceTo(null, claude("claude"));
+    expect(first.default.effort).toBe("recommended");
     const second = addInstanceTo(first, claude("claude_work"));
     expect(second.default.instance).toBe("claude");
     const again = addInstanceTo(second, claude("claude", { name: "Renamed" }));
@@ -137,7 +138,8 @@ describe("driverFields", () => {
 });
 
 describe("shortSelectionLabel: the message box's AI button", () => {
-  it("drops the maker's name, and names the AI when it has no model of its own", () => {
+  it("drops the maker's name, omits Recommended, and names the AI when it has no model of its own", () => {
+    expect(shortSelectionLabel({ instance: "claude", model: "claude-opus-5-5", effort: "recommended" }, "Claude")).toBe("Opus 5.5");
     expect(shortSelectionLabel({ instance: "claude", model: "claude-opus-5-5", effort: "high" }, "Claude")).toBe("Opus 5.5 High");
     expect(shortSelectionLabel({ instance: "codex", model: "gpt-5", effort: "xhigh" }, "Codex")).toBe("GPT 5 Extra high");
     expect(shortSelectionLabel({ instance: "codex", model: "", effort: "low" }, "Codex")).toBe("Codex Low");

@@ -469,12 +469,14 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
 
 /* ---- routing ---- */
 
-/** Returns the lower-ranked thinking level of `effort` and `max` in EFFORTS order. */
+const EFFORT_RANK: Record<Effort, number> = { low: 0, medium: 1, recommended: 2, high: 2, xhigh: 3, max: 4 };
+
+/** Returns the lower-ranked thinking level of `effort` and `max`. */
 export function capEffort(effort: Effort, max: Effort): Effort {
-  const a = EFFORTS.indexOf(effort);
-  const b = EFFORTS.indexOf(max);
-  if (a < 0) return max;
-  if (b < 0) return effort;
+  const a = EFFORT_RANK[effort];
+  const b = EFFORT_RANK[max];
+  if (a === undefined) return max;
+  if (b === undefined) return effort;
   return a <= b ? effort : max;
 }
 

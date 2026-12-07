@@ -527,9 +527,9 @@ final class AcpRun {
                 activeModel = target
             }
         }
-        if !effort.isEmpty,
+        if let e = explicitEffort(effort),
            let thoughtOpt = acpConfigOption(options, category: "thought_level", ids: acpEffortConfigIds),
-           let target = acpMatchEffort(effort, in: thoughtOpt.values),
+           let target = acpMatchEffort(e, in: thoughtOpt.values),
            target.lowercased() != thoughtOpt.currentValue.lowercased() {
             _ = try? connection.request("session/set_config_option",
                                         ["sessionId": session, "configId": thoughtOpt.id, "value": target],

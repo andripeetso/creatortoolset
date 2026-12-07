@@ -6,7 +6,7 @@ import path from "node:path";
 /**
  * Claude Code on this machine, for scripts only (scripts/cadence-lines-for.ts): the provider "local" in
  * ai-complete.ts. The site's providers answer through a paired Mac's relay, which a script can't reach. So this runs
- * `claude -p` on the person's own subscription (no API key in its environment), Opus 5.5 at xhigh, no tools, no
+ * `claude -p` on the person's own subscription (no API key in its environment), Opus 5.5 at its default thinking level, no tools, no
  * settings, no CLAUDE.md, a fresh folder. An answer from any other model fails (never a downgrade).
  * The binary: CT_CLAUDE, else `claude` on PATH. Nothing the site serves names this provider.
  */
@@ -41,7 +41,7 @@ export function localEnv(env: NodeJS.ProcessEnv = process.env, baseUrl?: string)
 }
 
 export function localArgs(system: string): string[] {
-  return ["-p", "--model", LOCAL_MODEL, "--effort", "xhigh", "--output-format", "json", "--system-prompt", system,
+  return ["-p", "--model", LOCAL_MODEL, "--output-format", "json", "--system-prompt", system,
     "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"];
 }
 

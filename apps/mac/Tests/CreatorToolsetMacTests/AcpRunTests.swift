@@ -235,6 +235,25 @@ final class AcpRunTests: XCTestCase {
         XCTAssertEqual(answer.usage["thinking"] as? Int, 20)
     }
 
+    func testAcpRecommendedEffortKeepsAgentDefaultThinkingLevel() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-rec-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("full_agent.py")
+        try Self.fullAgent.write(to: script, atomically: true, encoding: .utf8)
+
+        let raw = #"{"id":"r2","system":"S","user":"U","driver":"antigravity","model":"gemini-3.1-pro"}"#
+        let req = RelayRequest(json: Data(raw.utf8))!
+        XCTAssertEqual(req.effort, "recommended")
+        let opts = RelayOptions(model: "gemini-3.1-pro", effort: req.effort, home: "", resume: "", driver: "antigravity",
+                                acp: AcpLaunch(command: "/usr/bin/python3", args: [script.path]))
+        let answer = try acpAnswer(req, opts, work: dir, send: { _ in true }, step: { _ in })
+        let summary = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(answer.text.utf8)) as? [String: Any])
+        XCTAssertEqual(summary["model"] as? String, "gemini-3.1-pro")
+        // switching to gemini-3.1-pro sets its default level to "low"; "recommended" must not override it to "high"
+        XCTAssertEqual(summary["level"] as? String, "low")
+    }
+
     func testEffortAndModelMatchingHelpers() {
         XCTAssertEqual(acpMatchEffort("xhigh", in: ["high", "medium", "low"]), "high")
         XCTAssertEqual(acpMatchEffort("max", in: ["high", "low"]), "high")

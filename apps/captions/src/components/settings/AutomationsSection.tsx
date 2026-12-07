@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { MessageSquare, Pencil, Play, Plus, Square } from "lucide-react";
 import { AUTOMATION_NAME_MAX, AUTOMATION_PROMPT_MAX, type Destination, type Weekday } from "@contracts/automations";
-import { EFFORTS, type Effort, type LimitsIdentity, type ProviderInstance, type ProvidersView, type Selection } from "@contracts/providers";
+import { DEFAULT_EFFORT, EFFORTS, type Effort, type LimitsIdentity, type ProviderInstance, type ProvidersView, type Selection } from "@contracts/providers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -247,7 +247,7 @@ function TaskDialog({ initial, providers, w, onClose, onSaved }: { initial: Auto
   const pickDevice = (device: string) => {
     const inst = ais.find((i) => i.device === device);
     const m = inst ? modelsOf(providers, inst)[0] : undefined;
-    set({ device, ai: inst && m ? { instance: inst.id, model: m, effort: d.ai?.effort ?? "high" } : null });
+    set({ device, ai: inst && m ? { instance: inst.id, model: m, effort: d.ai?.effort ?? DEFAULT_EFFORT } : null });
   };
 
   const save = async () => {
@@ -358,7 +358,7 @@ function TaskDialog({ initial, providers, w, onClose, onSaved }: { initial: Auto
               value={aiKey}
               onValueChange={(v) => {
                 const [instance, model] = v.split("\n") as [string, string];
-                set({ ai: { instance, model, effort: d.ai?.effort ?? "high" } });
+                set({ ai: { instance, model, effort: d.ai?.effort ?? DEFAULT_EFFORT } });
               }}
               options={modelOptions}
               disabled={!modelOptions.length}
@@ -368,7 +368,7 @@ function TaskDialog({ initial, providers, w, onClose, onSaved }: { initial: Auto
         <Row
           title="Thinking"
           control={
-            <SettingsSelect label="Thinking" value={d.ai?.effort ?? "high"} onValueChange={(v) => d.ai && set({ ai: { ...d.ai, effort: v as Effort } })} options={EFFORTS.map((e) => ({ value: e, label: effortLabel(e) }))} disabled={!d.ai} />
+            <SettingsSelect label="Thinking" value={d.ai?.effort ?? DEFAULT_EFFORT} onValueChange={(v) => d.ai && set({ ai: { ...d.ai, effort: v as Effort } })} options={EFFORTS.map((e) => ({ value: e, label: effortLabel(e) }))} disabled={!d.ai} />
           }
         />
         <Row

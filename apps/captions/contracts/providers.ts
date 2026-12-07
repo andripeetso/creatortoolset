@@ -98,8 +98,9 @@ export const driverFields = (driver: Driver): { home: boolean; program: boolean;
 /** A driver's name as people say the tool: "Claude Code", not the short label. */
 export const TOOL_NAMES: Partial<Record<Driver, string>> = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", grok: "Grok" };
 
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORTS = ["recommended", "low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
+export const DEFAULT_EFFORT: Effort = "recommended";
 
 export interface ProviderInstance {
   /** "claude_work", "codex"… stable: jobs point at it */
@@ -391,7 +392,7 @@ export const DRIVER_MODELS: Partial<Record<Driver, string[]>> = {
 /** Nothing is added, connected or signed in before a person presses Connect (setup, api/lib/local-ai.ts). */
 export const DEFAULT_SETTINGS: ProviderSettings = {
   instances: [],
-  default: { instance: "", model: "", effort: "xhigh" },
+  default: { instance: "", model: "", effort: DEFAULT_EFFORT },
   jobs: {},
 };
 
@@ -405,7 +406,7 @@ export function addInstanceTo(set: ProviderSettings | null, inst: ProviderInstan
   const instances = cur.instances.some((i) => i.id === inst.id) ? cur.instances.map((i) => (i.id === inst.id ? inst : i)) : [...cur.instances, inst];
   const def: Selection = cur.default.instance
     ? cur.default
-    : { instance: inst.id, model: inst.model ?? DRIVER_MODELS[inst.driver]?.[0] ?? "", effort: inst.effort ?? "xhigh" };
+    : { instance: inst.id, model: inst.model ?? DRIVER_MODELS[inst.driver]?.[0] ?? "", effort: inst.effort ?? DEFAULT_EFFORT };
   return { ...cur, instances, default: def };
 }
 

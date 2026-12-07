@@ -59,7 +59,7 @@ export const renameDevice = (id: string, name: string) =>
 export const removeDevice = (id: string) =>
   fetch(`/api/devices/${encodeURIComponent(id)}`, { method: "DELETE" }).then((r) => json<unknown>(r));
 
-export const effortLabel = (e: Effort) => ({ low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" })[e];
+export const effortLabel = (e: Effort) => ({ recommended: "Recommended", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" })[e];
 
 /** "claude-opus-5-5" → "Claude Opus 5.5". Other ids are shown as they are, capitalised. */
 export function modelName(id: string): string {
@@ -75,8 +75,11 @@ export function modelName(id: string): string {
 /** "Claude Opus 5.5 · High" */
 export const selectionLabel = (s: Selection) => `${modelName(s.model)} · ${effortLabel(s.effort)}`;
 
-/** The message box's short form: "Opus 5.5 High" (the maker's name dropped), or the AI's name with no model of its own. */
-export const shortSelectionLabel = (s: Selection, name: string) => `${s.model ? modelName(s.model).replace(/^Claude /, "") : name} ${effortLabel(s.effort)}`;
+/** The message box's short form: "Opus 5.5" at Recommended (default), "Opus 5.5 High" when overridden, or the AI's name with no model of its own. */
+export const shortSelectionLabel = (s: Selection, name: string) => {
+  const base = s.model ? modelName(s.model).replace(/^Claude /, "") : name;
+  return s.effort === "recommended" ? base : `${base} ${effortLabel(s.effort)}`;
+};
 
 /** A failed test is not repeated by itself for this long (the person can press Test at any time). */
 export const RETEST_AFTER_MS = 5 * 60_000;

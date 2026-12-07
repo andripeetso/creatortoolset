@@ -284,6 +284,14 @@ describe("onApiKey: the Descriptions model on the person's own Anthropic key", (
     await saveSettings({ instances: [claude, other], default: { instance: "claude_own", model: "claude-opus-5-5", effort: "low" }, jobs: { library: { instance: "claude_own", model: "claude-sonnet-5", effort: "medium" } } }, "alex");
     expect(onApiKey("alex", "library", "Media Library describe")).toMatchObject({ only: ["anthropic"], apiKey: "own-anthropic-key", model: "claude-sonnet-5", effort: "medium" });
     expect(onApiKey("alex", "analyzer", "Idea board")).not.toHaveProperty("model");
+    await saveSettings({ instances: [claude, other], default: { instance: "claude_own", model: "claude-opus-5-5", effort: "low" }, jobs: { library: { instance: "claude_own", model: "claude-sonnet-5", effort: "recommended" } } }, "alex");
+    vi.stubEnv("ANTHROPIC_EFFORT", "");
+    expect(onApiKey("alex", "library", "Media Library describe")).toMatchObject({ only: ["anthropic"], apiKey: "own-anthropic-key", model: "claude-sonnet-5" });
+    expect(onApiKey("alex", "library", "Media Library describe")).not.toHaveProperty("effort");
+    expect(onApiKey("alex", "library", "Media Library describe", "low")?.effort).toBe("low");
+    vi.stubEnv("ANTHROPIC_EFFORT", "xhigh");
+    expect(onApiKey("alex", "library", "Media Library describe", "recommended")?.effort).toBe("high");
+    vi.stubEnv("ANTHROPIC_EFFORT", "");
     await saveSettings({ instances: [claude, other], default: { instance: "claude_own", model: "claude-opus-5-5", effort: "low" }, jobs: { library: { instance: "codex_own", model: "gpt-5-codex", effort: "high" } } }, "alex");
     expect(onApiKey("alex", "library", "Media Library describe")).not.toHaveProperty("model");
     saveMyKey("alex", "ANTHROPIC_API_KEY", null);
@@ -321,6 +329,11 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     expect(capEffort("low", "high")).toBe("low");
     expect(capEffort("max", "medium")).toBe("medium");
     expect(capEffort("medium", "medium")).toBe("medium");
+    expect(capEffort("recommended", "low")).toBe("low");
+    expect(capEffort("recommended", "medium")).toBe("medium");
+    expect(capEffort("recommended", "high")).toBe("recommended");
+    expect(capEffort("xhigh", "recommended")).toBe("recommended");
+    expect(capEffort("low", "recommended")).toBe("low");
 
     expect(routeFor("alex", true, "editor")?.source).toBe("default");
     expect(routeFor("alex", true, "editor", { instance: "codex_fb", model: "gpt-6-luna", effort: "high" })?.source).toBe("own");
@@ -492,6 +505,44 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     expect(req2).toMatchObject({ instance: "codex_fb", effort: "low" });
     await postRelay(`/${req2.id}/done`, { text: "seen" });
     expect(await vision).toEqual({ value: "seen", provider: "codex_fb" });
+  });
+
+  it("recommended effort omits effort on the Mac relay wire, steps down to medium on timeout, and resolves to Anthropic default", async () => {
+    await saveSettings({
+      instances: [claudeInst, codexInst],
+      default: { instance: "claude_p", model: "claude-opus-5-5", effort: "recommended" },
+      jobs: {},
+    });
+    const opts = aiFor(admin, "editor", "Editor");
+    expect(opts.mac?.provider?.effort).toBe("recommended");
+    const run = completeWithFallback("sys", "edit", undefined, (t) => t, opts);
+
+    const req1 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort?: string };
+    expect(req1.instance).toBe("claude_p");
+    expect(req1.effort).toBeUndefined();
+    await postRelay(`/${req1.id}/fail`, { error: "timed out", timeout: true });
+
+    const req2 = (await (await postRelay("/wait")).json()) as { id: string; instance: string; effort?: string };
+    expect(req2).toMatchObject({ instance: "claude_p", effort: "medium" });
+    await postRelay(`/${req2.id}/done`, { text: "ok" });
+    expect(await run).toBe("ok");
+
+    vi.stubEnv("ANTHROPIC_EFFORT", "");
+    const { anthropicParams } = await import("./ai-complete");
+    expect(anthropicParams("recommended")).toMatchObject({ output_config: { effort: "high" } });
+    vi.stubEnv("ANTHROPIC_EFFORT", "recommended");
+    expect(anthropicParams()).toMatchObject({ output_config: { effort: "high" } });
+
+    // direct API calls enforce recommended/high caps even when ANTHROPIC_EFFORT=xhigh
+    vi.stubEnv("ANTHROPIC_EFFORT", "xhigh");
+    const fetchMock = vi.fn((_url?: unknown, _init?: RequestInit) => jsonResp(200, anthropicContent("ok")));
+    vi.stubGlobal("fetch", fetchMock);
+    await completeWithFallback("sys", "user", undefined, (t) => t, { only: ["anthropic"], apiKey: "k", effort: "recommended", maxEffort: "high", mac: { label: "Test" } });
+    await completeWithFallback("sys", "user", undefined, (t) => t, { only: ["anthropic"], apiKey: "k", maxEffort: "recommended", mac: { label: "Test" } });
+    expect((JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { output_config: { effort: string } }).output_config.effort).toBe("high");
+    expect((JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { output_config: { effort: string } }).output_config.effort).toBe("high");
+    vi.unstubAllGlobals();
+    vi.stubEnv("ANTHROPIC_EFFORT", "");
   });
 });
 

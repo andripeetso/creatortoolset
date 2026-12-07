@@ -5,7 +5,7 @@ import {
   isOutOfCredits,
   outOfCreditsMessage,
 } from "./credits";
-import { DRIVERS, EFFORTS, type JobId, type ProviderInstance, type Selection } from "../contracts/providers";
+import { DRIVERS, type Effort, type JobId, type ProviderInstance, type Selection } from "../contracts/providers";
 import type { WorkAiReq } from "../contracts/work";
 import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKind, type MacOpts, type MacUsage } from "./lib/mac-claude";
 import { recordService } from "./lib/service-usage";
@@ -64,7 +64,7 @@ export class AiProviderError extends Error {
 // "server" = on a computer running a server's step (work/on-computer.ts): that server asks the asker's own AI.
 export type ProviderId = "anthropic" | "mac" | "local" | "localModel" | "server";
 
-export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export type { Effort };
 
 export type ProviderOpts = {
   /** Extra attempts on the same provider after a retryable failure. */
@@ -198,11 +198,12 @@ export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Ef
   const own = job === "library" ? ownSettings(name) : null;
   const pick = own?.jobs.library;
   const claude = pick && own?.instances.find((i) => i.id === pick.instance)?.driver === "claude";
-  const baseEffort = pick && claude ? pick.effort : undefined;
-  const envEffort = (process.env.ANTHROPIC_EFFORT || "high") as Effort;
+  const baseEffort = pick && claude && pick.effort !== "recommended" ? pick.effort : undefined;
+  const envEffort = apiDefaultEffort();
+  const ceiling = maxEffort ? apiCap(maxEffort) : undefined;
   const effort = baseEffort
-    ? (maxEffort ? capEffort(baseEffort, maxEffort) : baseEffort)
-    : (maxEffort && capEffort(envEffort, maxEffort) !== envEffort ? capEffort(envEffort, maxEffort) : undefined);
+    ? (ceiling ? capEffort(baseEffort, ceiling) : baseEffort)
+    : (ceiling && capEffort(envEffort, ceiling) !== envEffort ? capEffort(envEffort, ceiling) : undefined);
   return {
     only: ["anthropic"],
     retries: 1,
@@ -240,8 +241,9 @@ function onBudget(name: string, job: JobId, label: string, maxEffort?: Effort, w
   if (job === "workshop") return { only: [], off: "Content Workshop runs on your own AI (it reads the whole project folder): connect yours in Settings → Providers" };
   const route = teamAiKey(name, job, wsArg);
   if (route.missing) return { only: [], off: route.missing };
-  const envEffort = (process.env.ANTHROPIC_EFFORT || "high") as Effort;
-  const effort = maxEffort && capEffort(envEffort, maxEffort) !== envEffort ? capEffort(envEffort, maxEffort) : undefined;
+  const envEffort = apiDefaultEffort();
+  const ceiling = maxEffort ? apiCap(maxEffort) : undefined;
+  const effort = ceiling && capEffort(envEffort, ceiling) !== envEffort ? capEffort(envEffort, ceiling) : undefined;
   const resolvedWsId = wsHit?.workspaceId ?? wsArg ?? workspaceOf(name)?.id;
   return {
     only: ["anthropic"],
@@ -349,6 +351,15 @@ function reserveAnthropicBudget(opts: ProviderOpts, system: string, user: string
   return res.reservation;
 }
 
+function apiDefaultEffort(): Exclude<Effort, "recommended"> {
+  const raw = process.env.ANTHROPIC_EFFORT;
+  return raw && raw !== "recommended" ? (raw as Exclude<Effort, "recommended">) : "high";
+}
+
+function apiCap(maxEffort: Effort): Exclude<Effort, "recommended"> {
+  return maxEffort === "recommended" ? "high" : maxEffort;
+}
+
 /**
  * Model and effort for every Anthropic request. Claude Opus 5.5 always
  * thinks (it can't be turned off, and thinking counts toward max_tokens);
@@ -357,7 +368,7 @@ function reserveAnthropicBudget(opts: ProviderOpts, system: string, user: string
 export function anthropicParams(effort?: Effort, model?: string) {
   return {
     model: model || process.env.ANTHROPIC_MODEL || "claude-opus-5-5",
-    output_config: { effort: effort ?? (process.env.ANTHROPIC_EFFORT || "high") },
+    output_config: { effort: effort && effort !== "recommended" ? effort : apiDefaultEffort() },
   };
 }
 
@@ -373,8 +384,8 @@ const STEPDOWN_TIMEOUT_MS = 6 * 60_000;
 const MIN_RETRY_MS = 3 * 60_000;
 
 function effectiveApiEffort(opts: ProviderOpts): Effort | undefined {
-  let effort = opts.effort;
-  if (opts.maxEffort) effort = capEffort(effort ?? ((process.env.ANTHROPIC_EFFORT || "high") as Effort), opts.maxEffort);
+  let effort = opts.effort && opts.effort !== "recommended" ? opts.effort : undefined;
+  if (opts.maxEffort) effort = capEffort(effort ?? apiDefaultEffort(), apiCap(opts.maxEffort));
   return effort;
 }
 
@@ -419,7 +430,7 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
 
   const deadline = Date.now() + SINGLE_SHOT_BUDGET_MS;
   const remaining = () => deadline - Date.now();
-  const canStepDown = singleShot && EFFORTS.indexOf(primaryEffort) > EFFORTS.indexOf("medium");
+  const canStepDown = singleShot && capEffort(primaryEffort, "medium") !== primaryEffort;
   const timeoutFallback = singleShot ? fallbacks.slice(0, 1)[0] : undefined;
   const hasTimeoutRecovery = canStepDown || Boolean(timeoutFallback);
 

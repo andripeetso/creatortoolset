@@ -91,6 +91,16 @@ final class MuseTests: XCTestCase {
         XCTAssertEqual(result["result"] as? String, "echo: " + s.prompt)
     }
 
+    func testRecommendedEffortOmitsReasoningEffortInMuseTurnStart() throws {
+        var s = stream(effort: "recommended")
+        let recorded = lines(Recorded.echoRun, recorded: echoSession, as: s)
+        _ = s.feed(recorded[0])
+        var updates: [StreamUpdate] = []
+        for line in recorded.dropFirst() { updates += s.feed(line) }
+        let turn = try XCTUnwrap(written(updates).first { $0["method"] as? String == "turn/start" }?["params"] as? [String: Any])
+        XCTAssertNil(turn["reasoningEffort"])
+    }
+
     func testANamedModelGoesOnTheSession() {
         var s = stream(model: "muse-spark-1.3")
         let start = written(s.feed(lines(Recorded.echoRun, recorded: echoSession, as: s)[0]))[1]["params"] as? [String: Any]

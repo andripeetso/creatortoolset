@@ -25,7 +25,7 @@ final class RelayTests: XCTestCase {
         let r = request(#"{"id":"j1","system":"S","user":"U","files":{"a.md":"x","n":3},"session":"s-1"}"#)
         XCTAssertEqual(r.id, "j1")
         XCTAssertEqual(r.driver, "claude")
-        XCTAssertEqual(r.effort, "xhigh")
+        XCTAssertEqual(r.effort, "recommended")
         XCTAssertEqual(r.files, ["a.md": "x"])
         XCTAssertFalse(r.web)
         XCTAssertNil(RelayRequest(json: Data(#"{"system":"S"}"#.utf8)))   // no id: nothing to answer
@@ -87,7 +87,8 @@ final class RelayTests: XCTestCase {
     func testEffortModelAndResumeAreChecked() throws {
         let root = temp()
         let ok = try requestOptions(request(#"{"id":"j","system":"","user":""}"#), root: root)
-        XCTAssertEqual(ok, RelayOptions(model: "claude-opus-5-5", effort: "xhigh", home: "", resume: ""))
+        XCTAssertEqual(ok, RelayOptions(model: "claude-opus-5-5", effort: "recommended", home: "", resume: ""))
+        XCTAssertEqual(try requestOptions(request(#"{"id":"j","system":"","user":"","effort":"recommended"}"#), root: root).effort, "recommended")
         XCTAssertThrowsError(try requestOptions(request(#"{"id":"j","system":"","user":"","effort":"ultra"}"#), root: root))
         XCTAssertThrowsError(try requestOptions(request(#"{"id":"j","system":"","user":"","model":"gpt-5"}"#), root: root))
         XCTAssertThrowsError(try requestOptions(request(#"{"id":"j","system":"","user":"","resume":"a b"}"#), root: root))
@@ -118,6 +119,15 @@ final class RelayTests: XCTestCase {
         XCTAssertEqual(args[args.firstIndex(of: "--tools")! + 1], "")
         XCTAssertFalse(args.contains("--allowedTools"))
         XCTAssertFalse(args.contains("--resume"))
+    }
+
+    func testRecommendedEffortOmitsCliEffortFlags() {
+        let claude = claudeArguments(model: "claude-opus-5-5", effort: "recommended", systemFile: "/tmp/s.txt", tools: "", session: false, resume: "")
+        XCTAssertFalse(claude.contains("--effort"))
+        let codex = codexArguments(cwd: "/tmp/run", model: "gpt-6-luna", effort: "recommended")
+        XCTAssertFalse(codex.contains { $0.hasPrefix("model_reasoning_effort=") })
+        let grok = grokArguments(cwd: "/tmp/run", model: "grok-4", effort: "recommended", system: "S", web: false, promptFile: "/tmp/p.txt")
+        XCTAssertFalse(grok.contains("--reasoning-effort"))
     }
 
     func testFolderAndWebGetTheReadTools() {
@@ -1286,7 +1296,7 @@ final class RelayTests: XCTestCase {
     func testGeminiOptionsModelAndHome() throws {
         let root = temp()
         let ok = try requestOptions(request(#"{"id":"j","system":"","user":"","driver":"gemini"}"#), root: root)
-        XCTAssertEqual(ok, RelayOptions(model: "", effort: "xhigh", home: "", resume: "", driver: "gemini"))
+        XCTAssertEqual(ok, RelayOptions(model: "", effort: "recommended", home: "", resume: "", driver: "gemini"))
         XCTAssertThrowsError(try requestOptions(request(#"{"id":"j","system":"","user":"","driver":"gemini","model":"bad model!"}"#), root: root))
         let hub = root.appendingPathComponent(".gemini-work")
         try FileManager.default.createDirectory(at: hub, withIntermediateDirectories: true)
