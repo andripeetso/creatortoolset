@@ -496,6 +496,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if a.runModal() == .alertFirstButtonReturn { shell.addServer(link) }
                 continue
             }
+            // a page link for a specific server: creatortoolset://open?link=https://<server>/review/<id>. Known servers
+            // switch and open right away; an unknown server asks before adding itself.
+            if let link = openLink(from: url) {
+                if !shell.openKnown(link), let host = link.site.host {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let a = NSAlert()
+                    a.messageText = "Open \(host) in Creator Toolset?"
+                    a.informativeText = "Creator Toolset adds this server and opens the link there. Open only if you trust this server."
+                    a.addButton(withTitle: "Open")
+                    a.addButton(withTitle: "Cancel")
+                    if a.runModal() == .alertFirstButtonReturn { shell.addServer(link.site.absoluteString, href: link.href) }
+                }
+                continue
+            }
+            if ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+               let link = siteLink(from: url.absoluteString), shell.openKnown(link) {
+                continue
+            }
             if let href = appHref(from: url, site: shell.base) { shell.showWindow(href: href) }
         }
     }

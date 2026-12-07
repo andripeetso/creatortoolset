@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
-import { Lock, UserRound } from "lucide-react";
+import { ExternalLink, Lock, UserRound } from "lucide-react";
 import { ToolsetLogo } from "@/components/HomeLink";
 import { hasTeam, returnTo, useAuth, type Me, type ServerKind } from "@/lib/auth";
 import { useWorkspace } from "@/lib/workspace";
@@ -76,8 +76,35 @@ function backHere(): string {
   return window.location.pathname + (s ? `?${s}` : "");
 }
 
+/** Deep link that opens this exact server and route in the Mac app (apps/mac openLink). */
+export function openInAppHref(origin: string, pathname: string, search = "", hash = ""): string {
+  const q = new URLSearchParams(search);
+  q.delete("error");
+  const s = q.toString();
+  const here = `${origin}${pathname}${s ? `?${s}` : ""}${hash}`;
+  const target = returnTo(search, origin) ?? here;
+  return `creatortoolset://open?link=${encodeURIComponent(target)}`;
+}
+
+const OPEN_IN_APP_KEY = "ct-open-in-app";
+function readOpenInApp(): boolean {
+  try {
+    return localStorage.getItem(OPEN_IN_APP_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function writeOpenInApp(on: boolean) {
+  try {
+    if (on) localStorage.setItem(OPEN_IN_APP_KEY, "1");
+    else localStorage.removeItem(OPEN_IN_APP_KEY);
+  } catch {
+    /* storage off */
+  }
+}
+
 /** One "Continue with …" button per provider this server offers (api/sign-in.ts, GET /api/account/providers), as on setup's sign-in card. */
-export function ProviderButtons({ providers }: { providers: SignInProviders }) {
+export function ProviderButtons({ providers, onSelect }: { providers: SignInProviders; onSelect?: () => void }) {
   return (
     <>
       {(Object.keys(PROVIDER_NAME) as SignInProvider[])
@@ -86,6 +113,7 @@ export function ProviderButtons({ providers }: { providers: SignInProviders }) {
           <a
             key={p}
             href={`/api/account/login/${p}?for=site&next=${encodeURIComponent(backHere())}`}
+            onClick={onSelect}
             className={SIGN_IN_BUTTON}
           >
             <ProviderMark provider={p} className="size-4 shrink-0" />
@@ -128,7 +156,7 @@ if (snap) useAuth.getState().setAuth(snap.required, snap.user, { kind: snap.kind
  * login screen so a pasted clip or published document just opens.
  */
 export function AuthGate({ children }: { children: React.ReactNode }) {
-  const { pathname } = useLocation();
+  const { pathname, search, hash } = useLocation();
   const publicShare = isPublicSharePath(pathname) || isPublicReviewPath(pathname) || isPublicLibraryPath(pathname);
   const [state, setState] = useState<"checking" | "login" | "link" | "ok">(snap ? "ok" : "checking");
   const [username, setUsername] = useState("");
@@ -147,6 +175,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const team = useAuth((s) => hasTeam(s.kind));
   // /join/<token> is an invite to a team: a Server or Cloud only (elsewhere the path is just an unknown page)
   const invite = joinToken(pathname);
+  const connecting = connectingApp(search);
+  const appHref = openInAppHref(window.location.origin, pathname, search, hash);
+  const autoOpened = useRef<string | null>(null);
 
   useEffect(() => {
     fetch("/api/auth/check")
@@ -192,6 +223,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       .catch(() => setProviders({ apple: false, google: false, github: false }));
   }, [state]);
 
+  // shortcut: browsers block silent detection of custom URL schemes, so auto-open runs once the person has clicked "Open in Creator Toolset" in this browser
+  useEffect(() => {
+    if (state !== "login" || publicShare || (invite && team) || inMacApp() || connecting || !readOpenInApp()) return;
+    if (autoOpened.current === appHref) return;
+    autoOpened.current = appHref;
+    window.location.assign(appHref);
+  }, [state, publicShare, invite, team, connecting, appHref]);
+
   // a plug-in's product site on its own host (the hosted front page): shown signed in or not
   const site = siteFrameFor(window.location.hostname, pathname, window.location.search, webPlugins);
   if (site) return <>{site.element}</>;
@@ -219,6 +258,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    writeOpenInApp(false);
     setBusy(true);
     setError("");
     try {
@@ -264,14 +304,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       <div className="flex items-center gap-3">
         <ToolsetLogo className="h-10 w-10" />
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">{connectingApp() ? `Sign in to connect ${connectingApp()}` : "Sign in to Creator Toolset"}</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{connecting ? `Sign in to connect ${connecting}` : "Sign in to Creator Toolset"}</h1>
           <p className="text-sm text-muted-foreground">{window.location.host}</p>
         </div>
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
       {providers && (
         <div className="flex flex-col gap-2">
-          <ProviderButtons providers={providers} />
+          <ProviderButtons providers={providers} onSelect={() => writeOpenInApp(false)} />
           {anyProvider && passwords && !usePassword && (
             <button type="button" onClick={() => setUsePassword(true)} className="py-1 text-xs text-muted-foreground hover:text-foreground">
               Use a password instead
@@ -312,6 +352,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           {busy ? "Checking…" : "Sign in"}
         </button>
       </form>
+      )}
+      {!inMacApp() && !connecting && (
+        <div className="border-t border-border pt-4">
+          <a href={appHref} onClick={() => writeOpenInApp(true)} className={SIGN_IN_BUTTON}>
+            <ExternalLink className="size-4 shrink-0" />
+            <span>Open in Creator Toolset</span>
+          </a>
+        </div>
       )}
       </section>
       {/* in the Mac app, on another server: back to the one on this Mac, which needs no sign-in (Shell.swift select) */}

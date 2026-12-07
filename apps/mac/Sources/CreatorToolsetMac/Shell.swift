@@ -457,7 +457,7 @@ final class Shell: NSObject, ObservableObject {
 
     /// The window opens this server: This Mac starts the server here, another one stops it (and This Mac's runner with it;
     /// the other servers' runners keep running).
-    func select(_ id: String?) {
+    func select(_ id: String?, href: String = "/") {
         guard id != current else { return }
         current = id
         UserDefaults.standard.set(id, forKey: currentKey)
@@ -466,25 +466,42 @@ final class Shell: NSObject, ObservableObject {
         runsHere = here
         switchTo(Self.url(of: id, in: listed, local: server))
         if here {
+            if href != "/" { pluginWatch.returnTo = URL(string: href, relativeTo: base)?.absoluteURL }
             startServer()
         } else if hasServer {
-            open("/")
+            open(href)
         } else {
             webView.loadHTMLString("", baseURL: nil)
         }
     }
 
     /// "Add server": the address (or a pasted one-time sign-in link), added once and opened. Returns what's wrong, or nil.
-    @discardableResult func addServer(_ text: String, name: String = "") -> String? {
+    @discardableResult func addServer(_ text: String, name: String = "", href: String? = nil) -> String? {
         guard let input = serverInput(text) else {
             return "Use the server's address, such as https://tools.example.com (http only for this Mac)."
         }
         let added = addingServer(input.url, name: name, to: servers)
         saveServers(added.servers)
-        select(added.id)
-        if let path = input.signInPath { open(path) }   // signs the window in on that server
+        let path = input.signInPath ?? href
+        if added.id == current {
+            if let path { open(path) }
+        } else {
+            select(added.id, href: path ?? "/")
+        }
         showWindow()
         return nil
+    }
+
+    /// Opens a link on a server already in `listed` (switching to it if needed). Returns false when the server isn't added yet.
+    func openKnown(_ link: OpenLink) -> Bool {
+        guard let id = matchingServerID(for: link.site, in: listed, local: server?.url) else { return false }
+        if id == current {
+            showWindow(href: link.href)
+        } else {
+            select(id, href: link.href)
+            showWindow()
+        }
+        return true
     }
 
     func removeServer(_ id: String) {
@@ -542,7 +559,9 @@ final class Shell: NSObject, ObservableObject {
     /// comes on here only when it was on before; a first run leaves it off until the person presses Connect (startThisMac).
     private func serverReady() {
         Task {
+            guard runsHere else { return }
             await signIn()
+            guard runsHere else { return }
             // This Mac is paired on its first run, AI off: its location agent reports its folders (LocationAgent.swift)
             if runsHere, !pairedHere { try? await pairThisMac() }
             LocationAgents.shared.poke()
@@ -928,7 +947,13 @@ final class Shell: NSObject, ObservableObject {
     }
 
     func showWindow(href: String? = nil) {
-        if let href { open(href) }
+        if let href {
+            if runsHere, server?.state != .running {
+                pluginWatch.returnTo = URL(string: href, relativeTo: base)?.absoluteURL
+            } else {
+                open(href)
+            }
+        }
         openScene("main")
     }
 

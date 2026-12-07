@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { ProviderButtons, connectingApp } from "./AuthGate";
+import { ProviderButtons, connectingApp, openInAppHref } from "./AuthGate";
 
 it("shows a Continue with button only for each provider this server has keys for, Google first", () => {
   const html = renderToStaticMarkup(<ProviderButtons providers={{ apple: true, google: true, github: true }} />);
@@ -21,4 +21,17 @@ it("names the AI app a sign-in is for, from the Allow page it goes back to", () 
   expect(connectingApp("?next=/oauth/authorize?client_id=garbage")).toBe("an AI app");
   expect(connectingApp("?next=/workshop")).toBeNull();
   expect(connectingApp("")).toBeNull();
+});
+
+it("builds a server-qualified creatortoolset://open link preserving path, query, and hash", () => {
+  expect(openInAppHref("https://studio.tinyacrobatics.example", "/review/11111111-2222-3333-4444-555555555555", "?v=2&error=bad", "#c1")).toBe(
+    `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/review/11111111-2222-3333-4444-555555555555?v=2#c1")}`,
+  );
+  // follows an on-site ?next= target, never an off-site redirect
+  expect(openInAppHref("https://studio.tinyacrobatics.example", "/login", "?next=%2Freview%2Fa1%3Fv%3D3")).toBe(
+    `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/review/a1?v=3")}`,
+  );
+  expect(openInAppHref("https://studio.tinyacrobatics.example", "/review/a1", "?next=https://evil.example/x")).toBe(
+    `creatortoolset://open?link=${encodeURIComponent("https://studio.tinyacrobatics.example/review/a1?next=https%3A%2F%2Fevil.example%2Fx")}`,
+  );
 });

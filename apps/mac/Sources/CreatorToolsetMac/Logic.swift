@@ -50,6 +50,36 @@ func inviteLink(from url: URL) -> String? {
     return link
 }
 
+/// A link to a specific server's page: creatortoolset://open?link=https://studio.example.com/review/<id>?v=2.
+/// Returns the server's origin and the path, query and fragment to load there; nil for anything else.
+struct OpenLink: Equatable {
+    let site: URL
+    let href: String
+}
+
+func openLink(from url: URL) -> OpenLink? {
+    guard url.scheme?.lowercased() == "creatortoolset", url.host?.lowercased() == "open",
+          let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "link" })?.value else { return nil }
+    return siteLink(from: raw)
+}
+
+/// An https (or loopback http) link split into its server origin and on-site href; nil when invalid or non-https remote.
+func siteLink(from raw: String) -> OpenLink? {
+    guard let site = siteURL(from: raw), let parts = URLComponents(string: raw) else { return nil }
+    let path = "/" + parts.percentEncodedPath.drop(while: { $0 == "/" })
+    let href = path + (parts.percentEncodedQuery.map { "?" + $0 } ?? "") + (parts.percentEncodedFragment.map { "#" + $0 } ?? "")
+    guard let resolved = URL(string: href, relativeTo: site)?.absoluteURL, isSite(resolved, site) else { return nil }
+    return OpenLink(site: site, href: href)
+}
+
+/// The id of a listed server matching `site` (same scheme, host and port), or nil when it isn't in the list yet.
+func matchingServerID(for site: URL, in list: [ServerEntry], local: URL?) -> String? {
+    if let local, isSite(site, local), list.contains(where: { $0.id == thisMacID }) { return thisMacID }
+    return list.first { entry in
+        entry.id != thisMacID && siteURL(from: entry.url).map { isSite(site, $0) } == true
+    }?.id
+}
+
 /// A link the window should open: creatortoolset://review/<id>?v=2 (the scheme the app registers), or the site's own
 /// https link, as `open -a "Creator Toolset" <url>` delivers it. The path, query and fragment to load in the window;
 /// nil for anything else.
