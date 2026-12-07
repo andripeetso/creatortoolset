@@ -646,6 +646,34 @@ final class CardJobsTests: XCTestCase {
         XCTAssertTrue(afterCannot.contains(libraryLookKind))
     }
 
+    func testCardCuesAreCapturedAndUploadedAsOptionalMultipartPart() async throws {
+        let cueScript = """
+        let emitted = false;
+        function kitFrame(t, card) {
+          const stage = document.getElementById('stage');
+          stage.style.background = 'rgb(40,120,200)';
+          stage.textContent = card.text;
+          if (!emitted && t >= 0.2) {
+            emitted = true;
+            card.cue?.(0.25, 'impact', 'drop');
+          }
+        }
+        """
+        let site = site(sheet(["Cue Card"], seconds: 0.5, script: cueScript))
+        let (end, _) = await run(site)
+        XCTAssertEqual(end, .done)
+        let upload = try XCTUnwrap(site.requests.first { $0.path.hasSuffix("/cards/c1") })
+        let parts = readMultipart(upload.body, contentType: upload.headers["content-type"] ?? "")
+        let cuesPart = try XCTUnwrap(parts.first { $0.name == "cues" })
+        XCTAssertEqual(cuesPart.filename, "cues.json")
+        XCTAssertEqual(cuesPart.type, "application/json")
+        let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: cuesPart.data) as? [[String: Any]])
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded[0]["kind"] as? String, "impact")
+        XCTAssertEqual(decoded[0]["label"] as? String, "drop")
+        XCTAssertEqual((decoded[0]["at"] as? Double) ?? -1, 0.25, accuracy: 0.001)
+    }
+
     // MARK: one clip a person can watch
 
     /// `CT_CARD_REPORT=<folder> swift test --filter testReportOneCard`: one made-up card at an edit's real size goes

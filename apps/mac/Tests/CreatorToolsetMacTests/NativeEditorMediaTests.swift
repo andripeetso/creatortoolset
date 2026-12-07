@@ -287,4 +287,104 @@ final class NativeEditorMediaTests: XCTestCase {
         XCTAssertEqual(resolved, shared.path)
         XCTAssertTrue(fake.requests.isEmpty, "Shared ThumbCache hit must not make any HTTP request")
     }
+
+    func testParseBakedEditFileAcceptsValidPathsAndRejectsTraversal() {
+        let valid: [(String, String, String, String)] = [
+            ("baked/v1/effect_1.webm", "v1", "effect_1.webm", "webm"),
+            ("baked/v9/scene-1.mp4", "v9", "scene-1.mp4", "mp4"),
+            ("baked/m12/voice_stem.wav", "m12", "voice_stem.wav", "wav"),
+        ]
+        for (input, variant, filename, ext) in valid {
+            let parsed = NativeEditorMedia.parseBakedEditFile(input)
+            XCTAssertEqual(parsed?.variant, variant, input)
+            XCTAssertEqual(parsed?.filename, filename, input)
+            XCTAssertEqual(parsed?.ext, ext, input)
+        }
+
+        let invalid = [
+            "",
+            "baked/v0/a.mp4",
+            "baked/v10/a.mp4",
+            "baked/v1/.hidden.mp4",
+            "baked/v1/..secret.mp4",
+            "baked/v1/sub/a.mp4",
+            "baked/v1/a.mov",
+            "baked/v1/.mp4",
+            "cards/v1/c1.mp4",
+        ]
+        for bad in invalid {
+            XCTAssertNil(NativeEditorMedia.parseBakedEditFile(bad), "expected nil for \(bad.debugDescription)")
+        }
+    }
+
+    func testResolveSourceDownloadsBakedLayerClipsAndCachesLocally() async throws {
+        let dir = tempDir()
+        let cacheRoot = dir.appendingPathComponent("cache", isDirectory: true)
+        let proxyDir = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+        let places = Places(diskList: { [] }, lookup: { _ in true })
+
+        let fake = FakeSite()
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "127.0.0.1",
+            .path: "/",
+            .name: "ct_session",
+            .value: "sess_baked_1",
+        ]))
+        let site = Site(base: fake.url, cookies: [cookie])
+
+        let webmBytes = Data([0x1A, 0x45, 0xDF, 0xA3]) + Data(repeating: 0x44, count: 124)
+        let wavBytes = Data("RIFF".utf8) + Data(repeating: 0x55, count: 124)
+        fake.bytes = { req in
+            switch req.path {
+            case "/api/editor/ed_9/baked/v1/effect_1.webm": return webmBytes
+            case "/api/editor/ed_9/baked/v1/voice_1.wav": return wavBytes
+            default: return nil
+            }
+        }
+
+        let rawWebmPath = await NativeEditorMedia.resolveSource(
+            key: "b1",
+            source: ["versionId": "b1", "file": "baked/v1/effect_1.webm", "mediaKind": "video"],
+            site: site,
+            editId: "ed_9",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let webmPath = try XCTUnwrap(rawWebmPath)
+        XCTAssertTrue(webmPath.hasSuffix(".webm"), webmPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: webmPath)), webmBytes)
+
+        let rawWavPath = await NativeEditorMedia.resolveSource(
+            key: "b2",
+            source: ["versionId": "b2", "file": "baked/v1/voice_1.wav", "mediaKind": "audio"],
+            site: site,
+            editId: "ed_9",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        let wavPath = try XCTUnwrap(rawWavPath)
+        XCTAssertTrue(wavPath.hasSuffix(".wav"), wavPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: wavPath)), wavBytes)
+
+        XCTAssertEqual(
+            fake.requests.map(\.path),
+            ["/api/editor/ed_9/baked/v1/effect_1.webm", "/api/editor/ed_9/baked/v1/voice_1.wav"]
+        )
+
+        // Second lookup hits disk cache with zero new HTTP requests
+        let cached = await NativeEditorMedia.resolveSource(
+            key: "b1",
+            source: ["versionId": "b1", "file": "baked/v1/effect_1.webm", "mediaKind": "video"],
+            site: site,
+            editId: "ed_9",
+            cacheRoot: cacheRoot,
+            places: places,
+            proxyFolder: proxyDir.path
+        )
+        XCTAssertEqual(cached, webmPath)
+        XCTAssertEqual(fake.requests.count, 2)
+    }
 }

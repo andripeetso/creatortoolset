@@ -40,7 +40,7 @@ const { localFiles, renderPreview } = await import("../preview");
 const { addFeedback, editDir, readDraft, readEdit, saveDraft, saveEdit, saveStep } = await import("../store");
 const { emptyTracks } = await import("../timeline");
 const { tick } = await import("../worker");
-const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, PLAN_MAX_CARDS, SCRIPT_MAX, notesKeyOf, readCards, saveCards, sheetFile } = await import("./state");
+const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, PLAN_MAX_CARDS, SCRIPT_MAX, notesKeyOf, readCardCues, readCards, saveCards, sheetFile } = await import("./state");
 const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
 const { cardsDraw, scriptThrew, scriptTimedOut } = await import("./device");
@@ -130,7 +130,7 @@ const claim = (token = mac.token, kinds: string[] = [CARDS_DRAW_KIND]) =>
   (due(), json<{ job: { id: number; kind: string; editId: string; variant: string } | null }>(relay(token, "POST", "/claim", JSON.stringify({ kinds }))));
 const red = path.join(dir, "red.png");
 /** A card's upload, as the Mac sends it: `clip`, then `still` three times. */
-function cardForm(seconds: number, colour = "red", transparent = false): FormData {
+function cardForm(seconds: number, colour = "red", transparent = false, cues?: unknown): FormData {
   const ext = transparent ? "webm" : "mp4";
   const clip = path.join(dir, `card-${colour}-${seconds}.${ext}`);
   if (!existsSync(clip)) {
@@ -143,10 +143,13 @@ function cardForm(seconds: number, colour = "red", transparent = false): FormDat
   const form = new FormData();
   form.append("clip", new File([readFileSync(clip)], `card.${ext}`, { type: transparent ? "video/webm" : "video/mp4" }));
   for (const name of ["first", "middle", "last"]) form.append("still", new File([readFileSync(red)], `${name}.png`, { type: "image/png" }));
+  if (cues !== undefined) {
+    form.append("cues", new File([JSON.stringify(cues)], "cues.json", { type: "application/json" }));
+  }
   return form;
 }
 /** Plays the Mac for one draw: its poll is told a step waits, it takes the step, reads the cards, sends each one (but `skip`), then done, or fail with `fail`. */
-async function drawOnMac(o: { fail?: string; skip?: string[]; colour?: string; pollBody?: { blobs?: boolean; editor?: string[] } } = {}): Promise<CardsDraw> {
+async function drawOnMac(o: { fail?: string; skip?: string[]; colour?: string; pollBody?: { blobs?: boolean; editor?: string[] }; cuesByCard?: Record<string, unknown> } = {}): Promise<CardsDraw> {
   const told = await poll(mac.token, o.pollBody ?? LISTS);
   expect([told.status, await told.json()]).toEqual([200, EDITOR_HINT]);
   const { job } = await claim(mac.token, o.pollBody?.editor ?? [CARDS_DRAW_KIND]);
@@ -155,7 +158,7 @@ async function drawOnMac(o: { fail?: string; skip?: string[]; colour?: string; p
   const sheet = await json<CardsDraw>(relay(mac.token, "GET", `/job/${job.id}/cards`, undefined, ""));
   for (const c of sheet.cards) {
     if (o.skip?.includes(c.id)) continue;
-    const sent = await relay(mac.token, "POST", `/job/${job.id}/cards/${c.id}`, cardForm(c.seconds, o.colour, Boolean(c.transparent)), "");
+    const sent = await relay(mac.token, "POST", `/job/${job.id}/cards/${c.id}`, cardForm(c.seconds, o.colour, Boolean(c.transparent), o.cuesByCard?.[c.id]), "");
     expect(sent.status).toBe(200);
   }
   expect(await json(relay(mac.token, "POST", `/job/${job.id}/${o.fail ? "fail" : "done"}`, JSON.stringify(o.fail ? { error: o.fail } : {})))).toMatchObject({ ok: true });
@@ -2408,4 +2411,33 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     expect(readDraft(id, "v1")!.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
     settle(id);
   }, 60_000);
+
+  it("persists optional cues multipart field uploaded by Mac through POST /relay/editor/job/:id/cards/:cardId", async () => {
+    const script = `function kitFrame(t, card) { ctx.fillStyle = "#fff"; ctx.fillText(card.text, 20, 40); }`;
+    const id = await newEdit("maker", null);
+    settle(id);
+    const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Cue Test", from: 1, to: 3, mode: "overlay", script }],
+      render: true,
+    });
+    expect(req.status).toBe(200);
+
+    only(id);
+    await step();
+    await drawOnMac({
+      pollBody: ALPHA_LISTS,
+      cuesByCard: {
+        c1: [
+          { at: 0.45, kind: "impact", label: "title lands" },
+          { at: 1.2, kind: "whoosh", label: "wipe out" },
+        ],
+      },
+    });
+
+    expect(readCardCues(id, "v1", "c1")).toEqual([
+      { at: 0.45, kind: "impact", label: "title lands" },
+      { at: 1.2, kind: "whoosh", label: "wipe out" },
+    ]);
+    settle(id);
+  }, 30_000);
 });

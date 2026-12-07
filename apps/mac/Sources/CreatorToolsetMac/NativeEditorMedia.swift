@@ -54,23 +54,27 @@ enum NativeEditorMedia {
             && !file.contains("/") && !file.contains("\\") && !file.contains("..")
     }
 
+    /// Validates an edit variant segment matching `^(v[1-9]|m[1-9]\d?)$`.
+    private static func isValidEditVariant(_ variant: String) -> Bool {
+        let vBytes = Array(variant.utf8)
+        let d0 = UInt8(ascii: "0"), d1 = UInt8(ascii: "1"), d9 = UInt8(ascii: "9")
+        if vBytes.count == 2 && (vBytes[0] == UInt8(ascii: "v") || vBytes[0] == UInt8(ascii: "m")) {
+            return (d1...d9).contains(vBytes[1])
+        }
+        if vBytes.count == 3 && vBytes[0] == UInt8(ascii: "m") {
+            return (d1...d9).contains(vBytes[1]) && (d0...d9).contains(vBytes[2])
+        }
+        return false
+    }
+
     /// Parses an edit-owned card path matching `^cards/(v[1-9]|m[1-9]\d?)/(c(?:[1-9]|1\d|2[0-4]))\.(mp4|webm)$`.
     static func parseCardEditFile(_ file: String) -> (variant: String, card: String, ext: String)? {
         let parts = file.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 3, parts[0] == "cards" else { return nil }
         let variant = String(parts[1])
-        let vBytes = Array(variant.utf8)
-        let d0 = UInt8(ascii: "0"), d1 = UInt8(ascii: "1"), d2 = UInt8(ascii: "2"), d4 = UInt8(ascii: "4"), d9 = UInt8(ascii: "9")
-        let validVariant: Bool
-        if vBytes.count == 2 && (vBytes[0] == UInt8(ascii: "v") || vBytes[0] == UInt8(ascii: "m")) {
-            validVariant = (d1...d9).contains(vBytes[1])
-        } else if vBytes.count == 3 && vBytes[0] == UInt8(ascii: "m") {
-            validVariant = (d1...d9).contains(vBytes[1]) && (d0...d9).contains(vBytes[2])
-        } else {
-            validVariant = false
-        }
-        guard validVariant else { return nil }
+        guard isValidEditVariant(variant) else { return nil }
 
+        let d0 = UInt8(ascii: "0"), d1 = UInt8(ascii: "1"), d2 = UInt8(ascii: "2"), d4 = UInt8(ascii: "4"), d9 = UInt8(ascii: "9")
         let nameParts = parts[2].split(separator: ".", omittingEmptySubsequences: false)
         guard nameParts.count == 2 else { return nil }
         let card = String(nameParts[0])
@@ -90,6 +94,30 @@ enum NativeEditorMedia {
         }
         guard validCard else { return nil }
         return (variant, card, ext)
+    }
+
+    /// Parses a materialized baked layer clip path matching `^baked/(v[1-9]|m[1-9]\d?)/([a-zA-Z0-9._-]+\.(mp4|webm|wav))$`.
+    static func parseBakedEditFile(_ file: String) -> (variant: String, filename: String, ext: String)? {
+        let parts = file.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "baked" else { return nil }
+        let variant = String(parts[1])
+        guard isValidEditVariant(variant) else { return nil }
+
+        let filename = String(parts[2])
+        guard !filename.isEmpty, filename.count <= 255, !filename.hasPrefix("."), !filename.contains("..") else { return nil }
+        guard filename.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-") }) else { return nil }
+        let ext: String
+        if filename.hasSuffix(".mp4") {
+            ext = "mp4"
+        } else if filename.hasSuffix(".webm") {
+            ext = "webm"
+        } else if filename.hasSuffix(".wav") {
+            ext = "wav"
+        } else {
+            return nil
+        }
+        guard filename.count > ext.count + 1 else { return nil }
+        return (variant, filename, ext)
     }
 
     /// Deterministic cache key for an edit-owned card file, including optional `rev` so redrawn cards bust the disk cache.
@@ -325,6 +353,9 @@ enum NativeEditorMedia {
                 let query = (rev ?? 0) > 0 ? "?r=\(rev!)" : ""
                 remotePath = "/api/editor/\(editId)/cards/\(parsed.variant)/\(parsed.card)/clip\(query)"
                 fallbackExt = parsed.ext
+            } else if let baked = parseBakedEditFile(file) {
+                remotePath = "/api/editor/\(editId)/baked/\(baked.variant)/\(baked.filename)"
+                fallbackExt = baked.ext
             } else if isValidEditFileName(file) {
                 var allowed = CharacterSet.urlPathAllowed
                 allowed.remove(charactersIn: "/?#")

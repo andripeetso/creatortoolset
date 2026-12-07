@@ -23,6 +23,7 @@ const {
   decomposeManifestToTimeline,
   enqueueMaterialize,
   getMaterializeStatus,
+  verifyMaterializeParity,
 } = await import("./materialize");
 const { createEdit, editDir, readDraft, readStep, saveDraft, saveStep } = await import("./store");
 const {
@@ -540,5 +541,33 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       headers: { cookie },
     });
     expect(traversalRes.status).toBe(404);
+  });
+
+  it("enforces ±1 frame duration parity and ±1.5 LUFS loudness parity in verifyMaterializeParity", async () => {
+    const ok = await verifyMaterializeParity({
+      expectedFrames: 250,
+      actualFrames: 251,
+      masterPath: "/virtual/master.mp4",
+      materializedAudioPath: "/virtual/mat.wav",
+      measureLufs: async (p) => (p.includes("master") ? -14.2 : -15.4),
+    });
+    expect(ok).toEqual({ ok: true, masterLufs: -14.2, materializedLufs: -15.4 });
+
+    const badFrames = await verifyMaterializeParity({
+      expectedFrames: 250,
+      actualFrames: 253,
+    });
+    expect(badFrames.ok).toBe(false);
+    if (!badFrames.ok) expect(badFrames.error).toContain("expected 250 frames (±1)");
+
+    const badLufs = await verifyMaterializeParity({
+      expectedFrames: 250,
+      actualFrames: 250,
+      masterPath: "/virtual/master.mp4",
+      materializedAudioPath: "/virtual/mat.wav",
+      measureLufs: async (p) => (p.includes("master") ? -14.0 : -16.8),
+    });
+    expect(badLufs.ok).toBe(false);
+    if (!badLufs.ok) expect(badLufs.error).toContain("±1.5 LUFS");
   });
 });

@@ -258,7 +258,7 @@ devicesApp.post("/relay/editor/job/:id/cards/:cardId", async (c) => {
   const d = deviceCaller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const form = await c.req.parseBody({ all: true }).catch(() => ({}) as Record<string, unknown>);
-  const wrong = await saveCard(d.id, jobId(c), c.req.param("cardId"), form.clip, form.still);
+  const wrong = await saveCard(d.id, jobId(c), c.req.param("cardId"), form.clip, form.still, form.cues);
   return wrong ? c.json({ error: wrong }, wrong === "Not found" ? 404 : 400) : c.json({ ok: true });
 });
 

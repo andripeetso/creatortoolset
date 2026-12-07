@@ -164,17 +164,29 @@ private protocol CardFrameWriter {
 extension CardClipWriter: CardFrameWriter {}
 extension AlphaCardClipWriter: CardFrameWriter {}
 
-/// Draws one card: its clip at `clip`, and its three stills as PNG. Throws with nothing left at `clip`.
+/// Result of drawing one card: its three PNG stills plus optional JSON cues recorded via `card.cue(...)`.
+struct DrawnCard: Sendable {
+    let stills: [Data]
+    let cuesJSON: String?
+}
+
+/// Draws one card: its clip at `clip`, its three stills as PNG, and optional cues JSON. Throws with nothing left at `clip`.
 @MainActor
-func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval, ffmpeg: URL? = nil) async throws -> [Data] {
+func drawCardWithCues(_ card: KitCard, clip: URL, limit: TimeInterval, ffmpeg: URL? = nil) async throws -> DrawnCard {
     let deadline = Date().addingTimeInterval(limit)
     let writer: any CardFrameWriter = card.transparent
         ? try AlphaCardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps, seconds: card.seconds, ffmpeg: ffmpeg, deadline: deadline)
         : try CardClipWriter(to: clip, width: card.width, height: card.height, fps: card.fps, seconds: card.seconds)
     let wanted = CardStill.frames(of: card.frameCount)
     var stills: [Int: (data: Data, blank: Bool)] = [:]
+    var capturedCues: String?
     do {
-        try await KitRunner.draw(card, limit: limit) { index, image in
+        try await KitRunner.draw(card, limit: limit, onCues: { json in
+            let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), trimmed != "[]" {
+                capturedCues = trimmed
+            }
+        }) { index, image in
             try await writer.append(image, index: index)
             if wanted.contains(index) {
                 stills[index] = try CardStill.png(image, cardWidth: card.width, cardHeight: card.height, transparent: card.transparent)
@@ -185,11 +197,17 @@ func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval, ffmpeg: URL? = ni
         // a card whose first, middle and last frame are all the empty stage has nothing to show
         if three.allSatisfy(\.blank) { throw KitRunnerError.blank }
         try await writer.finish(frames: card.frameCount)
-        return three.map(\.data)
+        return DrawnCard(stills: three.map(\.data), cuesJSON: capturedCues)
     } catch {
         await writer.cancel()
         throw error
     }
+}
+
+/// Draws one card: its clip at `clip`, and its three stills as PNG. Throws with nothing left at `clip`.
+@MainActor
+func drawCard(_ card: KitCard, clip: URL, limit: TimeInterval, ffmpeg: URL? = nil) async throws -> [Data] {
+    try await drawCardWithCues(card, clip: clip, limit: limit, ffmpeg: ffmpeg).stills
 }
 
 private final class Answer<T>: @unchecked Sendable {
@@ -304,19 +322,22 @@ struct CardJob {
             let kit = KitCard(kit: kitScript, width: sheet.width, height: sheet.height, seconds: card.seconds, fps: sheet.fps, content: card.content, transparent: card.transparent)
             let limit = self.limit ?? KitRunner.limit(forFrames: kit.frameCount, transparent: kit.transparent)
             let ffmpeg = self.ffmpeg
-            let drawn: Result<[Data], Error> = waitFor {
-                do { return .success(try await drawCard(kit, clip: clip, limit: limit, ffmpeg: ffmpeg)) } catch { return .failure(error) }
+            let drawn: Result<DrawnCard, Error> = waitFor {
+                do { return .success(try await drawCardWithCues(kit, clip: clip, limit: limit, ffmpeg: ffmpeg)) } catch { return .failure(error) }
             }
             defer { try? FileManager.default.removeItem(at: clip) }
             // this Mac can't shut a script in: none of the cards is drawn
             if case .failure(let error) = drawn, case KitRunnerError.unsafe(let why) = error { return .cannot("Cards can't be drawn on this Mac: \(why).") }
-            guard case .success(let stills) = drawn, let film = try? Data(contentsOf: clip) else {
+            guard case .success(let cardResult) = drawn, let film = try? Data(contentsOf: clip) else {
                 if case .failure(let error) = drawn { failed.append("\(name) \(cardFailure(error, limit: limit))") } else { failed.append("\(name) could not be made into a clip.") }
                 continue
             }
             if lease.isLost || stopped() { return .gone }
-            let parts = [FormPart(name: "clip", filename: "card.\(ext)", type: mime, data: film)]
-                + zip(["first", "middle", "last"], stills).map { FormPart(name: "still", filename: "\($0).png", type: "image/png", data: $1) }
+            var parts = [FormPart(name: "clip", filename: "card.\(ext)", type: mime, data: film)]
+                + zip(["first", "middle", "last"], cardResult.stills).map { FormPart(name: "still", filename: "\($0).png", type: "image/png", data: $1) }
+            if let cuesJSON = cardResult.cuesJSON {
+                parts.append(FormPart(name: "cues", filename: "cues.json", type: "application/json", data: Data(cuesJSON.utf8)))
+            }
             let safe = card.id.addingPercentEncoding(withAllowedCharacters: CardJob.idCharacters) ?? ""
             do {
                 let reply = try api.upload("\(base)/cards/\(safe)", parts, tries: 3, timeout: 300)

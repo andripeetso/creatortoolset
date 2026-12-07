@@ -25,6 +25,7 @@ import { enqueueJob } from "../library/jobs";
 import type { ProbeSummary } from "../library/media/probe";
 import { runMediaTool } from "../library/media/run";
 import { fileTimelineView } from "../review";
+import { analyzeAudioQc } from "./audio-qc";
 import { BED_BASE_DB, cutEnd, duckKeyframes, resolveDuckParams, speechSpansOf } from "./bed";
 import { draftView } from "./edits";
 import type { StepContext } from "./engine";
@@ -832,9 +833,82 @@ async function clearMaterializingFlag(editId: string, variant: string): Promise<
   }
 }
 
+export const MATERIALIZE_PARITY_LIMITS = {
+  maxFrameDrift: 1,
+  maxLufsDrift: 1.5,
+} as const;
+
+export type MaterializeParityResult =
+  | { ok: true; masterLufs?: number | null; materializedLufs?: number | null }
+  | { ok: false; error: string };
+
+/**
+ * Parity Verification Gate for Pass-2 materialization:
+ * - Rejects total duration drift > 1 frame from `expectedFrames`.
+ * - When both closed master and a rendered/baked full-duration materialized audio file are present (or a custom
+ *   `measureLufs` callback is supplied), rejects loudness drift > 1.5 LUFS.
+ */
+export async function verifyMaterializeParity(opts: {
+  expectedFrames: number;
+  actualFrames: number;
+  masterPath?: string;
+  materializedAudioPath?: string;
+  measureLufs?: (filePath: string) => Promise<number | null>;
+  signal?: AbortSignal;
+}): Promise<MaterializeParityResult> {
+  if (opts.expectedFrames > 0 && Math.abs(opts.actualFrames - opts.expectedFrames) > MATERIALIZE_PARITY_LIMITS.maxFrameDrift) {
+    return {
+      ok: false,
+      error: `Materialization parity check failed: expected ${opts.expectedFrames} frames (±${MATERIALIZE_PARITY_LIMITS.maxFrameDrift}), got ${opts.actualFrames}`,
+    };
+  }
+
+  const master = opts.masterPath;
+  const matAudio = opts.materializedAudioPath;
+  if (master && matAudio && (opts.measureLufs || (existsSync(master) && existsSync(matAudio)))) {
+    const measure =
+      opts.measureLufs ??
+      (async (filePath: string) => {
+        const qc = await analyzeAudioQc(filePath, { signal: opts.signal });
+        return qc.integratedLufs;
+      });
+    const [masterLufs, materializedLufs] = await Promise.all([measure(master), measure(matAudio)]);
+    if (
+      typeof masterLufs === "number" &&
+      Number.isFinite(masterLufs) &&
+      typeof materializedLufs === "number" &&
+      Number.isFinite(materializedLufs) &&
+      Math.abs(materializedLufs - masterLufs) > MATERIALIZE_PARITY_LIMITS.maxLufsDrift
+    ) {
+      return {
+        ok: false,
+        error: `Materialization audio loudness parity check failed: master ${masterLufs.toFixed(1)} LUFS vs materialized ${materializedLufs.toFixed(1)} LUFS (max ±${MATERIALIZE_PARITY_LIMITS.maxLufsDrift} LUFS)`,
+      };
+    }
+    return { ok: true, masterLufs, materializedLufs };
+  }
+
+  return { ok: true };
+}
+
+function findFullDurationBakedAudioPath(editId: string, timeline: Timeline, expectedFrames: number): string | undefined {
+  const a1Items = timeline.tracks.A1?.items ?? [];
+  const otherAudioCount = (["A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const).reduce(
+    (sum, tr) => sum + (timeline.tracks[tr]?.items.length ?? 0),
+    0,
+  );
+  if (a1Items.length !== 1 || otherAudioCount > 0) return undefined;
+  const sole = a1Items[0]!;
+  if (expectedFrames > 0 && Math.abs(sole.len - expectedFrames) > MATERIALIZE_PARITY_LIMITS.maxFrameDrift) return undefined;
+  const rel = timeline.sources[sole.src]?.file;
+  if (!rel || !rel.startsWith("baked/") || !rel.endsWith(".wav")) return undefined;
+  const abs = path.join(editDir(editId), rel);
+  return existsSync(abs) ? abs : undefined;
+}
+
 /**
  * Pass-2 worker step (`kind: "materialize"`):
- * Decomposes the draft's `ClosedManifest` into a full editable timeline, enforces the ±1 frame parity gate,
+ * Decomposes the draft's `ClosedManifest` into a full editable timeline, enforces the ±1 frame and ±1.5 LUFS parity gate,
  * atomically saves the materialized draft with `symbolic.materialized = true`, and updates any linked Review version.
  */
 export async function materializeStep(editId: string, variant: string, ctx: StepContext): Promise<void> {
@@ -880,11 +954,16 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
       return;
     }
 
-    // Parity Verification Gate: reject drift > 1 frame from manifest.durationFrames
-    if (manifest.durationFrames > 0 && Math.abs(result.durationFrames - manifest.durationFrames) > 1) {
-      const err = new Error(
-        `Materialization parity check failed: expected ${manifest.durationFrames} frames (±1), got ${result.durationFrames}`,
-      ) as Error & { terminal?: boolean };
+    // Parity Verification Gate: reject drift > 1 frame or > 1.5 LUFS (when master & baked audio exist)
+    const parity = await verifyMaterializeParity({
+      expectedFrames: manifest.durationFrames,
+      actualFrames: result.durationFrames,
+      masterPath: manifest.masterPath,
+      materializedAudioPath: findFullDurationBakedAudioPath(editId, result.timeline, manifest.durationFrames),
+      signal: ctx.signal,
+    });
+    if (!parity.ok) {
+      const err = new Error(parity.error) as Error & { terminal?: boolean };
       err.terminal = true;
       throw err;
     }

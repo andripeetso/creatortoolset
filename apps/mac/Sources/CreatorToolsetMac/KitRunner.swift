@@ -171,17 +171,17 @@ enum KitRunner {
     /// card: loading the page (the script's own top level runs then), every call into the script and every picture.
     /// Past it the card fails with `timedOut`.
     @MainActor
-    static func draw(_ card: KitCard, limit: TimeInterval? = nil, frame: @MainActor (Int, CGImage) async throws -> Void) async throws {
+    static func draw(_ card: KitCard, limit: TimeInterval? = nil, onCues: (@MainActor (String) -> Void)? = nil, frame: @MainActor (Int, CGImage) async throws -> Void) async throws {
         if !checked {
             try await probe()
             checked = true
         }
-        try await draw(card, on: try KitWebView(width: card.width, height: card.height, transparent: card.transparent), limit: limit ?? Self.limit(forFrames: card.frameCount, transparent: card.transparent), frame: frame)
+        try await draw(card, on: try KitWebView(width: card.width, height: card.height, transparent: card.transparent), limit: limit ?? Self.limit(forFrames: card.frameCount, transparent: card.transparent), onCues: onCues, frame: frame)
     }
 
     /// The same on a web view the caller made (the tests look at its process afterwards).
     @MainActor
-    static func draw(_ card: KitCard, on page: KitWebView, limit: TimeInterval, frame: @MainActor (Int, CGImage) async throws -> Void) async throws {
+    static func draw(_ card: KitCard, on page: KitWebView, limit: TimeInterval, onCues: (@MainActor (String) -> Void)? = nil, frame: @MainActor (Int, CGImage) async throws -> Void) async throws {
         let late = DispatchWorkItem { MainActor.assumeIsolated { page.stop(.timedOut) } }
         DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: late)
         defer {
@@ -192,6 +192,9 @@ enum KitRunner {
         for i in 0..<card.frameCount {
             try await page.paint(at: Double(i) / card.fps)
             try await frame(i, try await page.picture())
+        }
+        if let onCues, let cues = try? await page.cuesJSON() {
+            onCues(cues)
         }
     }
 }
