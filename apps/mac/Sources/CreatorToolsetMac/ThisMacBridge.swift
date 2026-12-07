@@ -125,7 +125,12 @@ extension Shell {
         // dictation:<what>:<value> (Dictation.swift `command`)
         // dictation:test:1|0 runs Settings' microphone level as `mac-mic-level` events
         case "dictation" where arg == "test":
-            MicTest.run(parts.count > 2 && parts[2] == "1") { [weak self] level, name, error in
+            let recorderUsingMic: Bool = switch recorder.phase {
+            case .toolbar, .countdown, .recording, .paused: true
+            case .idle, .saving, .uploading: false
+            }
+            let busy = Dictation.shared.phase == .recording || recorderUsingMic
+            MicTest.run(parts.count > 2 && parts[2] == "1", busy: busy) { [weak self] level, name, error in
                 let detail: [String: Any] = [
                     "level": level.map { Double($0) } ?? NSNull(),
                     "name": name ?? NSNull(),
@@ -419,6 +424,7 @@ final class AiInstall: @unchecked Sendable {
 /// `error` explaining why it could not start).
 @MainActor enum MicTest {
     enum StartPlan<Device: Equatable>: Equatable {
+        case pause
         case ask
         case use(Device)
         case fail(String)
@@ -430,13 +436,13 @@ final class AiInstall: @unchecked Sendable {
     private nonisolated static let lock = NSLock()
     private nonisolated(unsafe) static var latestID = 0
     private static var active = false
-    private static var stopper: Task<Void, Never>?
     private static var activeSend: (@MainActor (Float?, String?, String?) -> Void)?
 
-    /// Pure decision for starting the test: ask for mic permission, pick the chosen/default device, or say why it cannot start.
+    /// Pure decision for starting the test: stay paused while a recording uses the mic, ask for mic permission, pick the chosen/default device, or say why it cannot start.
     nonisolated static func plan<Device: Equatable>(
-        status: AVAuthorizationStatus, chosen: Device?, fallback: Device?
+        busy: Bool = false, status: AVAuthorizationStatus, chosen: Device?, fallback: Device?
     ) -> StartPlan<Device> {
+        if busy { return .pause }
         switch status {
         case .notDetermined: return .ask
         case .authorized:
@@ -458,13 +464,11 @@ final class AiInstall: @unchecked Sendable {
         return latestID == id
     }
 
-    static func run(_ on: Bool, send: @escaping @MainActor (Float?, String?, String?) -> Void) {
+    static func run(_ on: Bool, busy: Bool = false, send: @escaping @MainActor (Float?, String?, String?) -> Void) {
         guard on else { return stop(notify: false) }
-        stopper?.cancel()
-        stopper = nil
         active = true
         activeSend = send
-        begin(id: nextID(), send: send)
+        begin(id: nextID(), busy: busy, send: send)
     }
 
     /// Stops any running test. `wait: true` drains the capture queue so the device is released before dictation or
@@ -477,19 +481,19 @@ final class AiInstall: @unchecked Sendable {
         }
         active = false
         _ = nextID()
-        stopper?.cancel()
-        stopper = nil
         let send = activeSend
         activeSend = nil
         if notify || error != nil { send?(nil, nil, error) }
         if wait { queue.sync { meter.stop() } } else { queue.async { meter.stop() } }
     }
 
-    private static func begin(id: Int, send: @escaping @MainActor (Float?, String?, String?) -> Void) {
+    private static func begin(id: Int, busy: Bool = false, send: @escaping @MainActor (Float?, String?, String?) -> Void) {
         let uid = UserDefaults.standard.string(forKey: InputDevice.micKey) ?? ""
         let chosen = uid.isEmpty ? nil : AVCaptureDevice(uniqueID: uid)
         let fallback = AVCaptureDevice.default(for: .audio)
-        switch plan(status: AVCaptureDevice.authorizationStatus(for: .audio), chosen: chosen, fallback: fallback) {
+        switch plan(busy: busy, status: AVCaptureDevice.authorizationStatus(for: .audio), chosen: chosen, fallback: fallback) {
+        case .pause:
+            stop(ifCurrent: id)
         case .ask:
             Task { @MainActor in
                 let granted = await AVCaptureDevice.requestAccess(for: .audio)
@@ -513,11 +517,6 @@ final class AiInstall: @unchecked Sendable {
                     Task { @MainActor in
                         guard isCurrent(id) else { return }
                         send(0, name, nil)
-                        // the microphone is never left open when the page goes away without saying so
-                        stopper = Task {
-                            try? await Task.sleep(for: .seconds(60))
-                            if !Task.isCancelled { stop(ifCurrent: id) }
-                        }
                     }
                 } catch {
                     Task { @MainActor in stop(error: "Could not open the microphone.", ifCurrent: id) }

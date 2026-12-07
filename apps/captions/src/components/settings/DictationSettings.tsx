@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Keyboard } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
 import { useVoice } from "@/lib/voice";
 import { Card, InUse, ListRow, LoadingRow, markSave, Row, RowMenu, Section, SettingsSelect, Status } from "./ui";
 import { hasThisMac, tell, useThisMac, type DictationAction, type ThisMacState } from "./ThisMacSection";
@@ -26,6 +27,7 @@ export function DictationSection() {
 }
 
 const KEEP = [5, 10, 25, 50, 100];
+const METER_SEGMENTS = Array.from({ length: 16 }, (_, i) => i);
 /** Each key's row: its title, and what the key does in one sentence. */
 const KEYS: Record<DictationAction, { title: string; does?: string }> = {
   talk: { title: "Talk", does: "Starts dictation on a tap, or while it is held." },
@@ -61,64 +63,205 @@ function ServerField({ value, save }: { value: string; save: (v: string) => void
   );
 }
 
+const BLUR_STOP_MS = 30_000;
+
 /**
- * Listens to the microphone dictation would record (ThisMacBridge.swift MicTest) and shows its name and level, so the
- * right one is picked up. The Mac stops it after a minute; leaving the page stops it at once.
+ * Always-live input level meter (ThisMacBridge.swift MicTest). Isolates 20 fps level updates from the microphone
+ * selector, restarts when `watch` changes, pauses on hide or after a short grace period when unfocused, and resumes on
+ * focus or show.
  */
-function MicTest({ watch }: { watch: string }) {
-  const [on, setOn] = useState(false);
-  const [heard, setHeard] = useState<{ level: number; name: string } | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+function InputLevelMeter({
+  watch,
+  onMeta,
+}: {
+  watch: string;
+  onMeta: (meta: { name: string | null; problem: string | null }) => void;
+}) {
+  const [level, setLevel] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [hasProblem, setHasProblem] = useState(false);
+  const active = useRef(false);
+  const prevWatch = useRef(watch);
+  const blurTimer = useRef<number | null>(null);
+  const lastMeta = useRef<{ name: string | null; problem: string | null }>({ name: null, problem: null });
+  const onMetaRef = useRef(onMeta);
+  onMetaRef.current = onMeta;
+
+  const report = (name: string | null, problem: string | null) => {
+    if (lastMeta.current.name === name && lastMeta.current.problem === problem) return;
+    lastMeta.current = { name, problem };
+    onMetaRef.current({ name, problem });
+  };
+
+  const clearBlurTimer = () => {
+    if (blurTimer.current !== null) {
+      window.clearTimeout(blurTimer.current);
+      blurTimer.current = null;
+    }
+  };
+
+  const start = () => {
+    if (document.visibilityState === "hidden") return;
+    active.current = true;
+    setHasProblem(false);
+    setPaused(false);
+    setLevel(0);
+    report(null, null);
+    tell("dictation:test:1");
+  };
+
   useEffect(() => {
-    if (!on) return;
-    const handle = (e: Event) => {
-      const { level, name, error } = (e as CustomEvent<{ level: number | null; name: string | null; error?: string | null }>).detail ?? {};
-      if (level == null) {
-        setOn(false);
-        if (error) setProblem(error);
+    const stop = (markPaused: boolean) => {
+      clearBlurTimer();
+      if (!active.current) return;
+      active.current = false;
+      tell("dictation:test:0");
+      setLevel(0);
+      if (markPaused) setPaused(true);
+    };
+    const onLevel = (e: Event) => {
+      const { level: next, name, error } = (e as CustomEvent<{ level: number | null; name: string | null; error?: string | null }>).detail ?? {};
+      if (next == null) {
+        clearBlurTimer();
+        active.current = false;
+        setLevel(0);
+        if (error) {
+          setHasProblem(true);
+          setPaused(false);
+          report(null, error);
+        } else {
+          setHasProblem(false);
+          setPaused(true);
+          report(null, null);
+        }
       } else {
-        setProblem(null);
-        setHeard({ level, name: name ?? "" });
+        setHasProblem(false);
+        setPaused(false);
+        setLevel(next);
+        report(name ?? "", null);
       }
     };
-    window.addEventListener("mac-mic-level", handle);
-    return () => {
-      window.removeEventListener("mac-mic-level", handle);
-      tell("dictation:test:0");
-      setHeard(null);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") stop(false);
+      else {
+        clearBlurTimer();
+        start();
+      }
     };
-  }, [on]);
-  // a new choice of microphone (or plugging/unplugging it) restarts the test on it without a redundant stop first
+    const onBlur = () => {
+      if (!active.current || blurTimer.current !== null) return;
+      blurTimer.current = window.setTimeout(() => stop(true), BLUR_STOP_MS);
+    };
+    const onFocus = () => {
+      clearBlurTimer();
+      if (!active.current) start();
+    };
+    window.addEventListener("mac-mic-level", onLevel);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    start();
+    return () => {
+      window.removeEventListener("mac-mic-level", onLevel);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      stop(false);
+      report(null, null);
+    };
+  }, []);
+
+  // a new choice of microphone (or plugging/unplugging it) restarts the meter on it without a redundant stop first
   useEffect(() => {
-    if (!on) return;
-    setHeard(null);
-    tell("dictation:test:1");
-  }, [on, watch]);
-  useEffect(() => setProblem(null), [watch]);
+    if (prevWatch.current === watch) return;
+    prevWatch.current = watch;
+    start();
+  }, [watch]);
+
+  const lit = Math.round(Math.min(1, Math.max(0, level)) * METER_SEGMENTS.length);
+  return (
+    <div className="flex items-center gap-3">
+      <span className="shrink-0 text-xs text-muted-foreground">Input level</span>
+      <div
+        role="meter"
+        aria-label="Input level"
+        aria-valuemin={0}
+        aria-valuemax={1}
+        aria-valuenow={level}
+        className="flex flex-1 items-center gap-1.5"
+      >
+        {METER_SEGMENTS.map((i) => (
+          <span
+            key={i}
+            aria-hidden
+            className={cn(
+              "h-2 flex-1 rounded-full transition-colors duration-75",
+              i < lit ? "bg-primary" : "bg-foreground/10",
+            )}
+          />
+        ))}
+      </div>
+      {(hasProblem || paused) && (
+        <Button size="xs" variant="ghost" onClick={() => { clearBlurTimer(); start(); }}>
+          {hasProblem ? "Retry" : "Resume"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Microphone selector paired with the live input level meter when the Mac app supports it. */
+function MicrophoneRow({
+  mic,
+  defaultMic,
+  mics,
+  canMeter,
+  onSelect,
+}: {
+  mic: string;
+  defaultMic?: string;
+  mics: Array<{ id: string; name: string }>;
+  canMeter: boolean;
+  onSelect: (next: string) => void;
+}) {
+  const connected = !mic || mics.some((m) => m.id === mic);
+  const watch =
+    mic && connected
+      ? `c:${mic}`
+      : defaultMic !== undefined
+        ? `d:${defaultMic}`
+        : `d:${mics.map((m) => m.id).sort().join("\0")}`;
+
+  const [meta, setMeta] = useState<{ name: string | null; problem: string | null }>({ name: null, problem: null });
+  const defaultName = defaultMic ? mics.find((m) => m.id === defaultMic)?.name : undefined;
+
   return (
     <Row
-      id="dictation-mic-test"
-      title="Test microphone"
-      description={on ? (heard ? `Listening to ${heard.name}` : "Starting…") : "Shows the level of what the microphone hears."}
-      status={!on && problem ? <Status tone="attention">{problem}</Status> : undefined}
-      control={
-        <div className="flex items-center gap-3">
-          {on && (
-            <div
-              role="meter"
-              aria-label="Microphone level"
-              aria-valuemin={0}
-              aria-valuemax={1}
-              aria-valuenow={heard?.level ?? 0}
-              className="h-1.5 w-32 overflow-hidden rounded-full bg-muted"
-            >
-              <div className="h-full bg-primary transition-[width] duration-75" style={{ width: `${Math.round((heard?.level ?? 0) * 100)}%` }} />
-            </div>
-          )}
-          <Button size="sm" variant="outline" onClick={() => { setProblem(null); setOn((v) => !v); }}>{on ? "Stop" : "Test"}</Button>
-        </div>
+      id="dictation-mic"
+      title="Microphone"
+      status={
+        meta.problem ? (
+          <Status tone="attention">{meta.problem}</Status>
+        ) : !connected && meta.name ? (
+          `Using ${meta.name}`
+        ) : undefined
       }
-    />
+      control={
+        <SettingsSelect
+          label="Microphone"
+          value={mic || "default"}
+          onValueChange={(v) => onSelect(v === "default" ? "" : v)}
+          options={[
+            { value: "default", label: defaultName ? `System default (${defaultName})` : "System default" },
+            ...mics.map((m) => ({ value: m.id, label: m.name })),
+            // a chosen microphone that is unplugged stays chosen; dictation uses the default meanwhile
+            ...(!connected ? [{ value: mic, label: "Not connected" }] : []),
+          ]}
+        />
+      }
+    >
+      {canMeter && <InputLevelMeter watch={watch} onMeta={setMeta} />}
+    </Row>
   );
 }
 
@@ -166,33 +309,12 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
             <>
               <Row title="Setup" control={open("guide", "Open setup")} />
               {d.mics && (
-                <Row
-                  id="dictation-mic"
-                  title="Microphone"
-                  control={
-                    <SettingsSelect
-                      label="Microphone"
-                      value={d.mic || "default"}
-                      onValueChange={(v) => pref("mic", v === "default" ? "" : v)}
-                      options={[
-                        { value: "default", label: "System default" },
-                        ...d.mics.map((m) => ({ value: m.id, label: m.name })),
-                        // a chosen microphone that is unplugged stays chosen; dictation uses the default meanwhile
-                        ...(d.mic && !d.mics.some((m) => m.id === d.mic) ? [{ value: d.mic, label: "Not connected" }] : []),
-                      ]}
-                    />
-                  }
-                />
-              )}
-              {d.test && (
-                <MicTest
-                  watch={
-                    d.mic && d.mics?.some((m) => m.id === d.mic)
-                      ? `c:${d.mic}`
-                      : d.defaultMic !== undefined
-                        ? `d:${d.defaultMic}`
-                        : `d:${(d.mics ?? []).map((m) => m.id).sort().join("\0")}`
-                  }
+                <MicrophoneRow
+                  mic={d.mic ?? ""}
+                  defaultMic={d.defaultMic}
+                  mics={d.mics}
+                  canMeter={!!d.test}
+                  onSelect={(v) => pref("mic", v)}
                 />
               )}
               <Row id="dictation-file" title="File transcription" description="Transcribes an audio or video file on this Mac." control={open("file", "Open file transcription")} />

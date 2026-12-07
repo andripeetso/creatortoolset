@@ -18,6 +18,8 @@ final class MicMeterTests: XCTestCase {
     }
 
     func testMicTestPlanChecksPermissionAndFallsBackToDefault() {
+        XCTAssertEqual(MicTest.plan(busy: true, status: .authorized, chosen: "ssl", fallback: "builtin"), .pause)
+        XCTAssertEqual(MicTest.plan(busy: true, status: .notDetermined, chosen: "ssl", fallback: "builtin"), .pause)
         XCTAssertEqual(MicTest.plan(status: .notDetermined, chosen: "ssl", fallback: "builtin"), .ask)
         XCTAssertEqual(MicTest.plan(status: .denied, chosen: "ssl", fallback: "builtin"), .fail("Allow microphone access in System Settings."))
         XCTAssertEqual(MicTest.plan(status: .restricted, chosen: "ssl", fallback: "builtin"), .fail("Allow microphone access in System Settings."))
