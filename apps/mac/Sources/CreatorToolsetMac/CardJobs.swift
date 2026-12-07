@@ -183,7 +183,7 @@ func drawCardWithCues(_ card: KitCard, clip: URL, limit: TimeInterval, ffmpeg: U
     do {
         try await KitRunner.draw(card, limit: limit, onCues: { json in
             let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), trimmed != "[]" {
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
                 capturedCues = trimmed
             }
         }) { index, image in

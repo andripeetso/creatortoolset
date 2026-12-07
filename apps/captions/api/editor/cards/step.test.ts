@@ -2412,7 +2412,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     settle(id);
   }, 60_000);
 
-  it("persists optional cues multipart field uploaded by Mac through POST /relay/editor/job/:id/cards/:cardId", async () => {
+  it("stages cues in draw/, promotes atomically via takeDraw, does not leak failed draws, and cleans up on replan (REM-02)", async () => {
     const script = `function kitFrame(t, card) { ctx.fillStyle = "#fff"; ctx.fillText(card.text, 20, 40); }`;
     const id = await newEdit("maker", null);
     settle(id);
@@ -2433,11 +2433,71 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
         ],
       },
     });
+    // Staged in draw/ before takeDraw runs; live cues not prematurely mutated
+    expect(readCardCues(id, "v1", "c1")).toEqual([]);
+    expect(readCardCues(id, "v1", "c1", undefined, true)).toEqual([
+      { at: 0.45, kind: "impact", label: "title lands" },
+      { at: 1.2, kind: "whoosh", label: "wipe out" },
+    ]);
 
+    // Vision QA approves as-is ("OK"), step runs takeDraw and promotes cues atomically
+    answers = ["OK"];
+    await step();
     expect(readCardCues(id, "v1", "c1")).toEqual([
       { at: 0.45, kind: "impact", label: "title lands" },
       { at: 1.2, kind: "whoosh", label: "wipe out" },
     ]);
+
+    // resetCardsForReplan clears .cues.json for non-`at` cards
+    const st = readCards(id, "v1")!;
+    const stripped = { ...st, cards: st.cards!.map((c) => ({ ...c, at: undefined })) };
+    await resetCardsForReplan(id, "v1", stripped);
+    expect(readCardCues(id, "v1", "c1")).toEqual([]);
     settle(id);
   }, 30_000);
+
+  it("reviews distinct custom card scripts independently in Vision QA without overwriting other cards (REM-01)", async () => {
+    const scriptA = `function kitFrame(t, card) { const s = document.getElementById("stage"); s.style.background = "#111"; s.textContent = "A:" + card.text; }`;
+    const fixedA = `function kitFrame(t, card) { const s = document.getElementById("stage"); s.style.background = "#222"; s.textContent = "A-FIXED:" + card.text; }`;
+    const scriptB = `function kitFrame(t, card) { const s = document.getElementById("stage"); s.style.background = "#333"; s.textContent = "B:" + card.text; }`;
+
+    const id = await newEdit("maker", null);
+    settle(id);
+    const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [
+        { text: "Card One", from: 1, to: 3, mode: "overlay", script: scriptA },
+        { text: "Card Two", from: 4, to: 6, mode: "overlay", script: scriptB },
+      ],
+      render: true,
+    });
+    expect(req.status).toBe(200);
+
+    only(id);
+    await step();
+    const firstSheet = await drawOnMac({ pollBody: ALPHA_LISTS });
+    expect(firstSheet.cards.map((c) => c.id)).toEqual(["c1", "c2"]);
+
+    // Vision QA runs once per distinct script: fixes c1, leaves c2 ("OK") untouched
+    answers = [fixedA, "OK"];
+    await step();
+    expect(asked).toHaveLength(2);
+    expect(asked[0]!.text).toContain(scriptA);
+    expect(asked[0]!.text).not.toContain(scriptB);
+    expect(asked[1]!.text).toContain(scriptB);
+    expect(asked[1]!.text).not.toContain(scriptA);
+
+    // c1 gets fixedA; c2 keeps scriptB intact and is marked kept so only c1 redraws
+    expect(readFileSync(cardScriptFile(id, "v1", "c1")!, "utf8")).toBe(fixedA);
+    expect(readFileSync(cardScriptFile(id, "v1", "c2")!, "utf8")).toBe(scriptB);
+
+    const secondSheet = await drawOnMac({ pollBody: ALPHA_LISTS });
+    expect(secondSheet.cards.map((c) => c.id)).toEqual(["c1"]);
+    expect(secondSheet.cards[0]?.script).toBe(fixedA);
+
+    await step();
+    expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+    expect(readFileSync(cardScriptFile(id, "v1", "c2")!, "utf8")).toBe(scriptB);
+    settle(id);
+  }, 60_000);
 });
+

@@ -144,7 +144,7 @@ enum KitRunner {
         <meta http-equiv="Content-Security-Policy" content="\(policy)">
         <style>html,body{margin:0;padding:0;overflow:hidden;background:\(bg);color:#fff}#stage{position:relative;width:\(card.width)px;height:\(card.height)px;overflow:hidden}</style>
         </head><body><div id="stage"></div>
-        <script>const card = \(content);window.__ctCues=[];card.cue=globalThis.cue=function(at,kind,label){if(window.__ctCues.length<2000)window.__ctCues.push({at:at,kind:kind,label:label});};</script>
+        <script>const card = \(content);window.__ctCues=[];window.__ctCueSeen=new Set();card.cue=globalThis.cue=function(at,kind,label){var t=typeof at==="number"&&isFinite(at)?Math.round(at*1000):NaN;var k=typeof kind==="string"?kind.trim().toLowerCase():"";var l=typeof label==="string"?label.trim():"";var key=t+"|"+k+"|"+l;if(!isNaN(t)&&k&&!window.__ctCueSeen.has(key)&&window.__ctCues.length<2000){window.__ctCueSeen.add(key);window.__ctCues.push({at:at,kind:kind,label:label});}};</script>
         <script>
         \(kit)
         </script>
@@ -193,8 +193,12 @@ enum KitRunner {
             try await page.paint(at: Double(i) / card.fps)
             try await frame(i, try await page.picture())
         }
-        if let onCues, let cues = try? await page.cuesJSON() {
-            onCues(cues)
+        if let onCues {
+            do {
+                onCues(try await page.cuesJSON())
+            } catch {
+                fputs("KitRunner cuesJSON failed: \(error)\n", stderr)
+            }
         }
     }
 }

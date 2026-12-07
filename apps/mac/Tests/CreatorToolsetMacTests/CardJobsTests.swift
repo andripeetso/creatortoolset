@@ -674,6 +674,46 @@ final class CardJobsTests: XCTestCase {
         XCTAssertEqual((decoded[0]["at"] as? Double) ?? -1, 0.25, accuracy: 0.001)
     }
 
+    func testCardCuesDeduplicateAcrossHighVolumeCallsAndUploadEmptyArrayAuthoritatively() async throws {
+        let highVolumeScript = """
+        function kitFrame(t, card) {
+          const stage = document.getElementById('stage');
+          stage.style.background = 'rgb(20,160,90)';
+          stage.textContent = card.text;
+          for (let i = 0; i < 300; i++) {
+            card.cue?.(0.1, 'impact', 'repeat');
+          }
+          if (t >= 0.4) {
+            card.cue?.(0.45, 'whoosh', 'late-cue');
+          }
+        }
+        """
+        let site1 = site(sheet(["Dedup Card"], seconds: 0.5, script: highVolumeScript))
+        let (end1, _) = await run(site1)
+        XCTAssertEqual(end1, .done)
+        let upload1 = try XCTUnwrap(site1.requests.first { $0.path.hasSuffix("/cards/c1") })
+        let parts1 = readMultipart(upload1.body, contentType: upload1.headers["content-type"] ?? "")
+        let cuesPart1 = try XCTUnwrap(parts1.first { $0.name == "cues" })
+        let decoded1 = try XCTUnwrap(try JSONSerialization.jsonObject(with: cuesPart1.data) as? [[String: Any]])
+        XCTAssertEqual(decoded1.count, 2)
+        XCTAssertEqual(decoded1.map { $0["label"] as? String }, ["repeat", "late-cue"])
+
+        let noCueScript = """
+        function kitFrame(t, card) {
+          const stage = document.getElementById('stage');
+          stage.style.background = 'rgb(80,40,160)';
+          stage.textContent = card.text;
+        }
+        """
+        let site2 = site(sheet(["Empty Cue Card"], seconds: 0.3, script: noCueScript))
+        let (end2, _) = await run(site2)
+        XCTAssertEqual(end2, .done)
+        let upload2 = try XCTUnwrap(site2.requests.first { $0.path.hasSuffix("/cards/c1") })
+        let parts2 = readMultipart(upload2.body, contentType: upload2.headers["content-type"] ?? "")
+        let cuesPart2 = try XCTUnwrap(parts2.first { $0.name == "cues" })
+        XCTAssertEqual(String(data: cuesPart2.data, encoding: .utf8), "[]")
+    }
+
     // MARK: one clip a person can watch
 
     /// `CT_CARD_REPORT=<folder> swift test --filter testReportOneCard`: one made-up card at an edit's real size goes

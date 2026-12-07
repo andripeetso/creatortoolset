@@ -1022,10 +1022,6 @@ export async function renderCardsOnServer(
 
   const arrived: string[] = [];
   const cuesByCard: Record<string, CardCue[]> = {};
-  const isCardsDrawDir =
-    path.basename(outDir) === "draw" &&
-    /^(v[1-9]|m[1-9]\d?)$/.test(path.basename(path.dirname(outDir))) &&
-    path.basename(path.dirname(path.dirname(outDir))) === "cards";
   try {
     const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1 });
     try {
@@ -1053,8 +1049,16 @@ export async function renderCardsOnServer(
             #stage{position:relative;width:${w}px;height:${h}px;overflow:hidden;background:${bg};color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
           </style><script>
             globalThis.__ctCues = [];
+            globalThis.__ctCueSeen = new Set();
             globalThis.__ctCueFn = function(at, kind, label) {
-              if (globalThis.__ctCues.length < 2000) globalThis.__ctCues.push({ at: at, kind: kind, label: label });
+              var t = typeof at === "number" && isFinite(at) ? Math.round(at * 1000) : NaN;
+              var k = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+              var l = typeof label === "string" ? label.trim() : "";
+              var key = t + "|" + k + "|" + l;
+              if (!isNaN(t) && k && !globalThis.__ctCueSeen.has(key) && globalThis.__ctCues.length < 2000) {
+                globalThis.__ctCueSeen.add(key);
+                globalThis.__ctCues.push({ at: at, kind: kind, label: label });
+              }
             };
             globalThis.cue = globalThis.__ctCueFn;
           </script></head><body><div id="stage"></div></body></html>`,
@@ -1149,9 +1153,6 @@ export async function renderCardsOnServer(
             await writeJsonAtomic(path.join(outDir, `${card.id}.cues.json`), normalizedCues).catch(() => {});
             if (normalizedCues.length > 0) {
               cuesByCard[card.id] = normalizedCues;
-              if (isCardsDrawDir) {
-                await writeJsonAtomic(path.join(path.dirname(outDir), `${card.id}.cues.json`), normalizedCues).catch(() => {});
-              }
             }
             arrived.push(card.id);
           } catch (err) {

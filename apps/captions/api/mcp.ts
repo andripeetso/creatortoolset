@@ -101,7 +101,7 @@ sets the winner, orders its versions and writes a version's name or post descrip
 the trash or back. A version's id is the one finals_pieces gives.`;
 
 /** The built-in AI Editor's recipes, said only where its tools are (voice_make, editor_create's moments and plan): not on an install whose plug-in answers /api/editor. */
-const EDITOR_GUIDE = `Any kind of edit: the Editor cuts footage where nobody speaks (gameplay, B-roll, a trip, a performance) to a song
+export const EDITOR_GUIDE = `Any kind of edit: the Editor cuts footage where nobody speaks (gameplay, B-roll, a trip, a performance) to a song
 or to the brief, and with plan=true it does the same with footage where people talk. Put what the user wants in brief, in
 their words (the kind of edit, its pace, effects, words on screen: "an overdone hard edit cut on the beat", "a calm
 recap"), and the length in target_s; the workspace's setup and the editing style are read with it. The song: the one
@@ -132,12 +132,12 @@ Short videos from a long recording (a podcast, a talk): editor_create with momen
 own and cuts each as a video of its own; editor_get then lists them with each one's title and what is said in it. A
 script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.
 
-Closed-First and high-level editing: default to Closed-First for creative builds, animated graphics, and multi-clip
-restructuring — render the finished video first and attach its symbolic map with timeline_map_emit so Review opens
-immediately while full track materialization waits until requested (or Pass 2). Prefer high-level intent tools
-(timeline_reframe, timeline_audio_mix, timeline_arrange) over large editor_patch arrays for reframing, audio mixing or
-ducking, and section reordering; reserve surgical editor_patch and nle_run calls for small targeted tweaks on
-materialized timelines.`;
+High-level intent editing & symbolic Review maps: prefer high-level intent tools (timeline_reframe, timeline_audio_mix,
+timeline_arrange) over large editor_patch arrays for reframing, audio mixing or ducking, and section reordering; reserve
+surgical editor_patch and nle_run calls for small targeted tweaks on materialized timelines. All edits, cards, and renders
+go through Creator Toolset MCP tools (never invoke local shell render commands unless explicitly asked). When attaching a
+symbolic Review timeline map to a rendered draft so Review stays lightweight until full tracks are needed, call
+timeline_map_emit.`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
 Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.

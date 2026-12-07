@@ -32,6 +32,7 @@ import { fixPrompt, lookPrompt, makePrompt, parseLook, parsePlan, parseScript, p
 import {
   cardAudioFile,
   cardClipFile,
+  cardCuesFile,
   cardExtOf,
   cardFile,
   cardsDir,
@@ -384,6 +385,16 @@ async function takeDraw(editId: string, variant: string, cards: PlannedCard[]): 
     // Remove any stale clip of the opposite extension so mode switches leave zero orphan files
     const staleExt = c.mode === "overlay" ? "mp4" : "webm";
     await rm(cardFile(editId, variant, c.id, undefined, false, staleExt)!, { force: true });
+    // Promote staged cues sidecar atomically, or clear stale live cues if this draw emitted none
+    const drawCues = cardCuesFile(editId, variant, c.id, false, true);
+    const finalCues = cardCuesFile(editId, variant, c.id, false, false);
+    if (drawCues && finalCues) {
+      if (existsSync(drawCues)) {
+        await rename(drawCues, finalCues);
+      } else {
+        await rm(finalCues, { force: true });
+      }
+    }
     arrived.push(c.id);
   }
   await rm(path.join(cardsDir(editId, variant), "draw"), { recursive: true, force: true });
@@ -581,6 +592,8 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
           if (sf) await rm(sf, { force: true });
           const af = cardAudioFile(edit.id, variant, c.id);
           if (af) await rm(af, { force: true });
+          const cf = cardCuesFile(edit.id, variant, c.id);
+          if (cf) await rm(cf, { force: true });
         }
         const cards = [...keep, ...fresh];
         await save({
@@ -633,48 +646,70 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       if (st.done) return st;
     }
     // Run Vision QA (lookPrompt) over drawn cards (including direct custom scripts) before placing;
-    // skip only when drawing offline on server (no Mac/picture task available for lookSheet).
+    // review each distinct script group independently so rewriting one custom card never overwrites another.
     if (on) {
       const shown = pending.filter((c) => st.drawn.includes(c.id));
-      // the stills on one sheet. Stills that cannot be laid out are not looked at: the cards are drawn, and no call is made
-      const sheet = !shown.length || st.looked || st.draws >= MAX_DRAWS ? null : await lookSheet(owner, edit.id, variant, shown.map((c) => c.id), frame.width, frame.height).catch((e) => {
-              if (e instanceof Waiting) throw e;
-              return null;
-            });
-      if (sheet && (await spend())) {
-        await save({ ...st, looked: true });
-        const pictures = style ? await stylePictures(owner, style, LOOK_PICTURES) : { images: [], made: 0, inspirations: 0 };
+      if (shown.length && !st.looked && st.draws < MAX_DRAWS) {
+        type LookGroup = { kind: "shared" | "custom"; cards: PlannedCard[]; script: string };
+        const groups: LookGroup[] = [];
         const aiShown = shown.filter((c) => !c.customScript);
         const customShown = shown.filter((c) => c.customScript === true);
-        let script = "";
-        if (aiShown.length && !customShown.length) {
-          script = await readFile(scriptFile(edit.id, variant), "utf8");
-        } else if (customShown.length && !aiShown.length) {
-          const texts = await Promise.all(
-            customShown.map(async (c) => ({ id: c.id, text: await readFile(cardScriptFile(edit.id, variant, c.id)!, "utf8") })),
-          );
-          const unique = new Set(texts.map((t) => t.text));
-          script = unique.size === 1 ? texts[0]!.text : texts.map((t) => `// Card ${t.id}\n${t.text}`).join("\n\n");
-        } else {
-          const parts: string[] = [];
+        if (aiShown.length) {
           const shared = await readFile(scriptFile(edit.id, variant), "utf8").catch(() => "");
-          if (shared) parts.push(`// Shared script\n${shared}`);
-          for (const c of customShown) {
-            const text = await readFile(cardScriptFile(edit.id, variant, c.id)!, "utf8").catch(() => "");
-            if (text) parts.push(`// Card ${c.id}\n${text}`);
-          }
-          script = parts.join("\n\n");
+          if (shared) groups.push({ kind: "shared", cards: aiShown, script: shared });
         }
-        const fixed = await answer(actor, lookPrompt({ ...frame, cards: shown, script, columns: sheet.columns, pictures: pictures.images.length }), [sheet.image, ...pictures.images], parseLook, signal);
-        if (fixed && fixed !== script) {
-          for (const c of customShown) {
-            const sf = cardScriptFile(edit.id, variant, c.id);
-            if (sf) {
-              await mkdir(path.dirname(sf), { recursive: true });
-              await writeFile(sf, fixed);
+        const customByScript = new Map<string, PlannedCard[]>();
+        for (const c of customShown) {
+          const sf = cardScriptFile(edit.id, variant, c.id);
+          const text = sf ? await readFile(sf, "utf8").catch(() => "") : "";
+          if (!text) continue;
+          const bucket = customByScript.get(text);
+          if (bucket) bucket.push(c);
+          else customByScript.set(text, [c]);
+        }
+        for (const [text, cards] of customByScript) {
+          groups.push({ kind: "custom", cards, script: text });
+        }
+
+        const pictures = style ? await stylePictures(owner, style, LOOK_PICTURES) : { images: [], made: 0, inspirations: 0 };
+        let nextSharedScript = "";
+        const changedIds = new Set<string>();
+        for (const group of groups) {
+          const sheet = await lookSheet(actor, edit.id, variant, group.cards.map((c) => c.id), frame.width, frame.height).catch((e) => {
+            if (e instanceof Waiting) throw e;
+            return null;
+          });
+          if (!sheet) continue;
+          if (!(await spend())) break;
+          if (!st.looked) await save({ ...st, looked: true });
+          const fixed = await answer(
+            actor,
+            lookPrompt({ ...frame, cards: group.cards, script: group.script, columns: sheet.columns, pictures: pictures.images.length }),
+            [sheet.image, ...pictures.images],
+            parseLook,
+            signal,
+          );
+          if (fixed && fixed !== group.script) {
+            if (group.kind === "shared") {
+              nextSharedScript = fixed;
+            } else {
+              for (const c of group.cards) {
+                const sf = cardScriptFile(edit.id, variant, c.id);
+                if (sf) {
+                  await mkdir(path.dirname(sf), { recursive: true });
+                  await writeFile(sf, fixed);
+                }
+              }
             }
+            for (const c of group.cards) changedIds.add(c.id);
           }
-          const w = await runDraw(aiShown.length ? fixed : "");
+        }
+        if (changedIds.size > 0) {
+          const unchangedIds = shown.filter((c) => !changedIds.has(c.id)).map((c) => c.id);
+          if (unchangedIds.length > 0) {
+            await save({ ...st, kept: [...new Set([...(st.kept ?? []), ...unchangedIds])] });
+          }
+          const w = await runDraw(nextSharedScript);
           if (w) throw w;
           if (st.done) return st;
         }
@@ -960,6 +995,8 @@ export async function resetCardsForReplan(
     if (sf) await rm(sf, { force: true });
     const af = cardAudioFile(editId, variant, c.id);
     if (af) await rm(af, { force: true });
+    const cf = cardCuesFile(editId, variant, c.id);
+    if (cf) await rm(cf, { force: true });
   }
   await rm(sheetFile(editId, variant), { force: true });
   const next: CardsState = {
@@ -1072,6 +1109,8 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
           if (sf) await rm(sf, { force: true });
           const af = cardAudioFile(edit.id, variant, c.id);
           if (af) await rm(af, { force: true });
+          const cf = cardCuesFile(edit.id, variant, c.id);
+          if (cf) await rm(cf, { force: true });
         }
         if (dropped.length) {
           await rm(scriptFile(edit.id, variant), { force: true });

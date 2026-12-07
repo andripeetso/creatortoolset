@@ -173,10 +173,10 @@ export function cardAudioFile(editId: string, variant: string, id: string): stri
   if (!VARIANT.test(variant) || !CARD_ID_RE.test(id)) return null;
   return path.join(cardsDir(editId, variant), "audio", `${id}.json`);
 }
-/** Optional per-card visual impact cues sidecar (`cards/<variant>/<cardId>.cues.json`). */
-export function cardCuesFile(editId: string, variant: string, cardId: string, createDir = false): string | null {
+/** Optional per-card visual impact cues sidecar (`cards/<variant>/<cardId>.cues.json`, or under `draw/` while staging). */
+export function cardCuesFile(editId: string, variant: string, cardId: string, createDir = false, draw = false): string | null {
   if (!VARIANT.test(variant) || !CARD_ID_RE.test(cardId)) return null;
-  const dir = cardsDir(editId, variant);
+  const dir = draw ? path.join(cardsDir(editId, variant), "draw") : cardsDir(editId, variant);
   if (createDir) mkdirSync(dir, { recursive: true });
   return path.join(dir, `${cardId}.cues.json`);
 }
@@ -222,8 +222,8 @@ export function normalizeCardCues(raw: unknown, maxSeconds: number): CardCue[] {
 }
 
 /** Reads and normalizes persisted cues for one card (`cards/<variant>/<cardId>.cues.json`); returns `[]` when absent or unreadable. */
-export function readCardCues(editId: string, variant: string, cardId: string, maxSeconds = MAX_CARD_SECONDS): CardCue[] {
-  const file = cardCuesFile(editId, variant, cardId);
+export function readCardCues(editId: string, variant: string, cardId: string, maxSeconds = MAX_CARD_SECONDS, draw = false): CardCue[] {
+  const file = cardCuesFile(editId, variant, cardId, false, draw);
   if (!file) return [];
   try {
     return normalizeCardCues(JSON.parse(readFileSync(file, "utf8")), maxSeconds);
@@ -232,15 +232,16 @@ export function readCardCues(editId: string, variant: string, cardId: string, ma
   }
 }
 
-/** Normalizes and atomically writes cues for one card (`cards/<variant>/<cardId>.cues.json`). */
+/** Normalizes and atomically writes cues for one card (`cards/<variant>/<cardId>.cues.json`, or `draw/` when staging). */
 export async function writeCardCues(
   editId: string,
   variant: string,
   cardId: string,
   cues: unknown,
   maxSeconds = MAX_CARD_SECONDS,
+  draw = false,
 ): Promise<CardCue[]> {
-  const file = cardCuesFile(editId, variant, cardId);
+  const file = cardCuesFile(editId, variant, cardId, false, draw);
   if (!file) return [];
   const normalized = normalizeCardCues(cues, maxSeconds);
   await mkdir(path.dirname(file), { recursive: true });

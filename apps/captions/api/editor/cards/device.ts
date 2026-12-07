@@ -531,7 +531,7 @@ export async function saveCard(
   await writeFile(file, parsed.film);
   for (const [k, s] of STILLS.entries()) await writeFile(cardFile(at.editId, at.variant, card.id, s, true)!, parsed.pictures[k]!);
 
-  // Persist optional cues from updated Mac uploads, or run deterministic VM fallback for older Macs (never fails upload)
+  // Persist optional cues into staging `draw/` (promoted atomically by `takeDraw`), or run deterministic VM fallback for older Macs (never fails upload)
   try {
     const maxSeconds = Math.min(MAX_CARD_SECONDS, Math.max(MIN_CARD_SECONDS, card.seconds));
     if (cues !== undefined && cues !== null && cues !== "") {
@@ -545,7 +545,7 @@ export async function saveCard(
       } else if (typeof cues === "string") {
         rawCues = JSON.parse(cues);
       }
-      await writeCardCues(at.editId, at.variant, card.id, rawCues, maxSeconds);
+      await writeCardCues(at.editId, at.variant, card.id, rawCues, maxSeconds, true);
     } else {
       let script = "";
       try {
@@ -555,6 +555,20 @@ export async function saveCard(
         /* missing script */
       }
       if (script && CUE_REF_RE.test(script)) {
+        const tl = readDraft(at.editId, at.variant)?.timeline;
+        const allWords = tl ? timelineWords(tl, wordsFor(tl)) : [];
+        let win: { from: number; to: number } | null = null;
+        if (tl) {
+          if (card.at) {
+            win = placeAt(tl, card.at, card.anchor);
+          } else {
+            const planLines = readStep(at.editId, "plan")?.plans.find((p) => p.name === at.variant)?.lines ?? [];
+            const line = planLines.find((l) => l.take.first === card.first && l.take.last === card.last)?.line;
+            const w = line ? cardWindow(tl, line, card.whole) : null;
+            win = w ? { from: w.rec / tl.fps, to: (w.rec + w.len) / tl.fps } : null;
+          }
+        }
+        const words = win ? cardWordsIn(allWords, win.from, win.to, maxSeconds) : [];
         const extracted = extractScriptCues(script, {
           id: card.id,
           text: card.text,
@@ -563,13 +577,14 @@ export async function saveCard(
           width: st.width ?? 1080,
           height: st.height ?? 1920,
           fps: st.fps ?? 30,
+          words,
           mode: card.mode,
           note: card.note,
           audio: readCardAudio(at.editId, at.variant, card.id),
         });
-        if (extracted.length > 0) {
-          await writeCardCues(at.editId, at.variant, card.id, extracted, maxSeconds);
-        }
+        await writeCardCues(at.editId, at.variant, card.id, extracted, maxSeconds, true);
+      } else {
+        await writeCardCues(at.editId, at.variant, card.id, [], maxSeconds, true);
       }
     }
   } catch {
