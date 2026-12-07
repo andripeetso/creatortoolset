@@ -274,4 +274,16 @@ describe("AI Editor cut", () => {
     expect(keptPause).toBeLessThanOrEqual(frame(ytPolicy.silenceCut.keepTailS) + frame(ytPolicy.silenceCut.keepHeadS) + 1);
     expect(keptPause).toBeGreaterThan(0);
   });
+
+  it("clamps tail padding to maxFrame so a cut never runs past source EOF", () => {
+    // speech ends at 7.68 s on a 233-frame (7.767 s) 30 fps clip: without maxFrame, +pad/+lineTailS would overshoot to 239
+    const w = [{ w: "hello", s: 0.08, e: 4.56 }, { w: "world", s: 5.28, e: 7.68 }];
+    const e = new Float32Array(Math.ceil(7.77 * ENERGY_PER_SECOND)).fill(0.5);
+    const res = cutTake(w, 0, w.length, "hello world", e, 30, { ...CUT, lineTailS: 0.2 }, undefined, 233);
+    expect(res.segments.length).toBeGreaterThan(0);
+    expect(res.segments.at(-1)![1]).toBeLessThanOrEqual(233);
+
+    const pastEof = cutTake([{ w: "late", s: 8.5, e: 8.9 }], 0, 1, "late", new Float32Array(), 30, CUT, undefined, 233);
+    expect(pastEof.segments).toEqual([]);
+  });
 });

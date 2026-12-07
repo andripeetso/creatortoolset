@@ -530,7 +530,7 @@ export function buildVisualChain(
 
   const fgFilters: string[] = [];
   if (opts.prep) fgFilters.push(opts.prep);
-  fgFilters.push(`fps=${den}/${num}`, `trim=end_frame=${opts.frames}`, "setpts=PTS-STARTPTS");
+  fgFilters.push(`fps=${den}/${num}`, `tpad=stop_mode=clone:stop=${opts.frames}`, `trim=end_frame=${opts.frames}`, "setpts=PTS-STARTPTS");
   fgFilters.push(...flips);
   if (ec) fgFilters.push(`crop=w='max(2,iw*${r4(cropWFrac)})':h='max(2,ih*${r4(cropHFrac)})':x='iw*${r4(ec[0])}':y='ih*${r4(ec[1])}'`);
   fgFilters.push(`scale=w='trunc(max(2,${r4(bw)}*(${zoomExpr}))/2)*2':h='trunc(max(2,${r4(bh)}*(${zoomExpr}))/2)*2':eval=frame`, "setsar=1");
@@ -988,17 +988,14 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
         const cSpeed = clipSpeed(c);
         const cOff = c ? ((effAt - c.rec) / tl.fps) * cSpeed : 0;
         const vStill = isStillSource(vs);
-        const needTailHold = p.tailPad > 0;
-        const tailPadFilter = needTailHold ? `tpad=stop_mode=clone:stop_duration=${secs(p.tailPad + 2)}` : "";
+        // Hold the last frame after fps normalization if a source hits EOF before effFrames (VFR rounding, transition tail, or over-length clip); downstream trim stops it.
+        const tailHold = `tpad=stop_mode=clone:stop=${effFrames}`;
 
         const baseTarget = p.overs.length ? `b_${pi}_0` : `pv${pi}`;
         if (c) {
           const cSrc = tl.sources[c.src]!;
           const cInIdx = addInput(inputArgs(files[c.src]!, cStill ? 0 : c.in / cSrc.fps + cOff, cStill, cSrc), files[c.src]!);
-          const cPrep = [
-            cStill || c.freeze ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : cSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${cSpeed}` : "setpts=PTS-STARTPTS",
-            ...(tailPadFilter && !cStill && !c.freeze ? [tailPadFilter] : []),
-          ].join(",");
+          const cPrep = cStill || c.freeze ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : cSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${cSpeed}` : "setpts=PTS-STARTPTS";
           if (hasDynamicSpatialKeys(c)) {
             chains.push(
               ...buildVisualChain(`${cInIdx}:v`, baseTarget, tl, c, {
@@ -1012,15 +1009,12 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
             );
           } else {
             chains.push(
-              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)},trim=end_frame=${effFrames},format=yuv420p[${baseTarget}]`,
+              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)},${tailHold},trim=end_frame=${effFrames},format=yuv420p[${baseTarget}]`,
             );
           }
         } else if (vs.w > 0) {
           const vInIdx = addInput(inputArgs(files[v.src]!, vStill ? 0 : v.in / vs.fps + (v.freeze ? 0 : off), vStill, tl.sources[v.src]), files[v.src]!);
-          const vPrep = [
-            v.freeze || vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : vSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${vSpeed}` : "setpts=PTS-STARTPTS",
-            ...(tailPadFilter && !vStill && !v.freeze ? [tailPadFilter] : []),
-          ].join(",");
+          const vPrep = v.freeze || vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone" : vSpeed !== 1 ? `setpts=(PTS-STARTPTS)/${vSpeed}` : "setpts=PTS-STARTPTS";
           // Skip clip fade on an edge taken over by a transition (picture.ts: a transition replaces the fade on its edge)
           const fadeItem: Pick<Item, "len" | "fade_in" | "fade_out"> = {
             len: v.len,
@@ -1043,7 +1037,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
             );
           } else {
             chains.push(
-              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed), ...vFades, `trim=end_frame=${effFrames}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
+              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed), tailHold, ...vFades, `trim=end_frame=${effFrames}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
             );
           }
         } else {
@@ -1103,7 +1097,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
               );
             } else {
               chains.push(
-                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed), ...overFades, `trim=end_frame=${effFrames}`, "format=yuva420p"].join(",")}[${oLabel}]`,
+                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed), tailHold, ...overFades, `trim=end_frame=${effFrames}`, "format=yuva420p"].join(",")}[${oLabel}]`,
               );
             }
             const isLast = oi === p.overs.length - 1;

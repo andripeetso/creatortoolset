@@ -12,15 +12,17 @@ import { sourceOf } from "./timeline";
  * isn't measured yet is cut by its words alone, never decoded here.
  */
 export function takeCuts(line: Line, sentences: Sentence[], words: Record<string, TimedWord[]>, energy: Record<string, Float32Array>,
-  fps: Record<string, number>, cut?: CutSettings): TakeCut[] {
+  fps: Record<string, number>, cut?: CutSettings, dur?: Record<string, number>): TakeCut[] {
   const byN = new Map(sentences.map((s) => [s.n, s]));
   return line.takes.flatMap((t) => {
     const a = byN.get(t.first);
     const b = byN.get(t.last);
     if (!a || !b || a.src !== b.src || !fps[a.src]) return [];
-    const c = cutTake(words[a.src] ?? [], a.w0, b.w1 + 1, line.text, energy[a.src] ?? new Float32Array(), fps[a.src]!, cut);
+    const maxF = dur?.[a.src];
+    const c = cutTake(words[a.src] ?? [], a.w0, b.w1 + 1, line.text, energy[a.src] ?? new Float32Array(), fps[a.src]!, cut, undefined, maxF);
     // no speech found by the cut: the take as said, first word to last
-    const parts = c.segments.length ? c.segments : [[Math.round(a.s * fps[a.src]!), Math.round(b.e * fps[a.src]!)] as [number, number]];
+    const endF = maxF && maxF > 0 ? Math.min(Math.round(b.e * fps[a.src]!), maxF) : Math.round(b.e * fps[a.src]!);
+    const parts = c.segments.length ? c.segments : [[Math.round(a.s * fps[a.src]!), endF] as [number, number]];
     return [{ ...t, src: a.src, s: a.s, e: b.e, cut: parts.filter(([x, y]) => y > x) }];
   });
 }
@@ -42,5 +44,6 @@ export async function lineTakes(line: Line, sentences: Sentence[], cut?: CutSett
     energy[id] = await energyOf(id, () => Promise.reject(new Error("not measured"))).catch(() => new Float32Array());
   }
   const fps = Object.fromEntries(Object.entries(sources).map(([k, s]) => [k, s.fps]));
-  return { line: line.id, text: line.text, takes: takeCuts(line, sentences, words, energy, fps, cut), sources };
+  const dur = Object.fromEntries(Object.entries(sources).map(([k, s]) => [k, s.dur]));
+  return { line: line.id, text: line.text, takes: takeCuts(line, sentences, words, energy, fps, cut, dur), sources };
 }

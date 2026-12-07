@@ -1049,6 +1049,47 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
       expect(w!.resume, `expected resume for ${tool}`).toBeTruthy();
       expect(w!.resume).not.toContain("note's checklist");
     }
+    for (const [tool, result] of [
+      ["editor_render", { id: EDIT, name: "Tiny", draft: "v1", queued: true, director: false }],
+      ["editor_patch", { id: EDIT, name: "Tiny", draft: "v1", director: false }],
+      ["editor_rebuild", { id: EDIT, name: "Tiny", queued: true, director: false }],
+      ["editor_restore", { id: EDIT, name: "Tiny", draft: "v1", queued: true, director: false }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const w = editorAgentTools.work!(tool, {}, result);
+      expect(w?.card, `expected card for ${tool} with director=false`).toBeTruthy();
+      expect(w?.resume, `expected no auto-resume for ${tool} with director=false`).toBeUndefined();
+    }
+  });
+
+  it("propagates flags.director=false from edit handlers so work() omits auto-resume", async () => {
+    const emptyTl = { name: "v1", fps: 30, width: 1080, height: 1920, sources: {}, tracks: { V1: { items: [] } }, markers: [] };
+    const editNoDir = { id: EDIT, name: "Tiny", drafts: ["v1"], previews: { v1: { assetId: "ast1", n: 1 } }, flags: { director: false } };
+    const { ctx } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") return editNoDir;
+      if (path === `/api/editor/${EDIT}/drafts/v1` && method === "GET") return { timeline: emptyTl };
+      if (path === `/api/editor/${EDIT}/drafts/v1/render` && method === "POST") return { id: EDIT, name: "Tiny", step: "preview" };
+      if (path === `/api/editor/${EDIT}/drafts/v1/timeline` && method === "PUT") return { id: EDIT, name: "Tiny" };
+      if (path === `/api/editor/${EDIT}/drafts/v1/restore` && method === "POST") return { id: EDIT, name: "Tiny", restored: true, rev: 1, queued: true };
+      if (path === `/api/editor/${EDIT}/feedback` && method === "POST") return { ...editNoDir, queued: true };
+      if (path === `/api/editor/${EDIT}/pass` && method === "POST") {
+        return { ...editNoDir, jobs: [{ id: 88, kind: "broll", variant: "v1", state: "queued" }] };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const runs: Array<[string, Record<string, unknown>]> = [
+      ["editor_render", (await handler("editor_render")({ edit: EDIT, version: "v1" }, ctx)) as Record<string, unknown>],
+      ["timeline_compose", (await handler("timeline_compose")({ edit: EDIT, version: "v1", tracks: { V1: [] } }, ctx)) as Record<string, unknown>],
+      ["editor_restore", (await handler("editor_restore")({ edit: EDIT, version: "v1", rev: 1 }, ctx)) as Record<string, unknown>],
+      ["editor_rebuild", (await handler("editor_rebuild")({ edit: EDIT, note: "Start clean" }, ctx)) as Record<string, unknown>],
+      ["editor_pass_advance", (await handler("editor_pass_advance")({ edit: EDIT }, ctx)) as Record<string, unknown>],
+    ];
+    for (const [tool, res] of runs) {
+      expect(res.director, `expected director=false on ${tool}`).toBe(false);
+      const w = editorAgentTools.work!(tool, {}, res);
+      expect(w?.card, `expected card for ${tool}`).toBeTruthy();
+      expect(w?.resume, `expected no resume for ${tool}`).toBeUndefined();
+    }
   });
 
   it("patchEditsOf accepts unified V1..V9/A1..A9 fields and emits exact field+reason diagnostics on rejection (WS-07)", () => {

@@ -117,6 +117,17 @@ describe("AI Editor preview", () => {
     expect(await checkRender(out, { duration: 2, sound: true })).toEqual({ ok: false, why: "Video is 1.0 s short" });
   }, 60_000);
 
+  it("holds the last frame if a clip runs slightly past its source EOF instead of failing short", async () => {
+    const t = timeline();
+    // fixture is 3.0 s (90 frames at 30 fps); schedule 12 frames past EOF (in: 72, len: 30 -> ends at 102)
+    t.tracks.V1.items = [{ src: "ver_a", in: 72, len: 30, rec: 0, link: "c1" }];
+    t.tracks.A1.items = [{ src: "ver_a", in: 72, len: 30, rec: 0, link: "c1" }];
+    const out = path.join(dir, "past-eof.mp4");
+    await renderPreview(t, { ver_a: fixture }, out);
+    expect(Number(ffprobe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(30);
+    expect(await checkRender(out, { duration: previewSeconds(t), sound: true })).toEqual({ ok: true });
+  }, 60_000);
+
   it("a take with no picture renders black under its voice, and a cutaway over it shows", async () => {
     const voice = path.join(dir, "Tiny Acrobatics voice.wav");
     execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=3", voice]);

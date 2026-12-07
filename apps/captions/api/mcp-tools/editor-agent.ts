@@ -244,6 +244,7 @@ async function patch(
   });
   const after = (await ctx.json<Draft>(draftOf(path, draft))).timeline;
   const changed = timelineDiff(before, after);
+  const directorOff = e.flags?.director === false;
   return {
     ...pick(made, ["id", "name"]),
     draft,
@@ -253,11 +254,14 @@ async function patch(
     sources: sources.map((id) => ({ key: id, name: after.sources[id]?.name ?? id })),
     changed,
     ...(!render ? { staged: true } : {}),
+    ...(directorOff ? { director: false } : {}),
     note: !changed.length
       ? "Nothing changed on the cut: the edits made no difference. Read the timeline (editor_view) before trying again."
       : !render
         ? "Changes staged without rendering; call editor_render when ready."
-        : "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
+        : directorOff
+          ? "Its next version is being made from these edits and will be filed in Review."
+          : "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
     link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
   };
 }
@@ -831,6 +835,7 @@ export const editorAgentTools: ToolModule = {
         ...Object.values(after.tracks ?? {}).flatMap((tr) => (tr?.items ?? []).map((it) => it.rec + it.len)),
       );
       const p = e.previews?.[draft];
+      const directorOff = e.flags?.director === false;
       return {
         id: e.id,
         name: e.name,
@@ -843,10 +848,13 @@ export const editorAgentTools: ToolModule = {
         tracks: trackCounts,
         changed,
         ...(render ? { queued: true } : { staged: true }),
+        ...(directorOff ? { director: false } : {}),
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
         note: !render
           ? "Timeline composed and staged without rendering; call editor_render when ready."
-          : "Timeline composed and queued for rendering to Review. Inspect with editor_look after rendering. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
+          : directorOff
+            ? "Timeline composed and queued for rendering to Review."
+            : "Timeline composed and queued for rendering to Review. Inspect with editor_look after rendering. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
       };
     },
 
@@ -1192,14 +1200,18 @@ export const editorAgentTools: ToolModule = {
       if (!e.drafts.includes(draft)) throw new ToolError(`No version ${draft}: the edit's versions are ${e.drafts.join(", ") || "none yet"}.`);
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/render`, "POST", {});
       const p = e.previews?.[draft];
+      const directorOff = e.flags?.director === false;
       return {
         id: e.id,
         name: e.name,
         ...pick(made, ["id", "name", "step"]),
         draft,
         queued: true,
+        ...(directorOff ? { director: false } : {}),
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
-        note: "The version is being rendered with its staged changes and will be filed in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
+        note: directorOff
+          ? "The version is being rendered with its staged changes and will be filed in Review."
+          : "The version is being rendered with its staged changes and will be filed in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
       };
     },
 
@@ -1262,17 +1274,21 @@ export const editorAgentTools: ToolModule = {
       const made = await ctx.json<Args>(`${draftOf(path, draft)}/restore`, "POST", body);
       const p = e.previews?.[draft];
       const queued = render && made.queued !== false;
+      const directorOff = e.flags?.director === false;
       return {
         id: e.id,
         name: e.name,
         ...pick(made, ["id", "name", "restored", "rev", "reviewVersion"]),
         draft,
         ...(!render ? { staged: true } : { queued }),
+        ...(directorOff ? { director: false } : {}),
         link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
         note: !render
           ? "Changes staged without rendering; call editor_render when ready."
           : queued
-            ? "The prior version was restored and is being rendered to file in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling."
+            ? directorOff
+              ? "The prior version was restored and is being rendered to file in Review."
+              : "The prior version was restored and is being rendered to file in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling."
             : "The prior version was restored, but rendering was not queued.",
       };
     },
@@ -1345,9 +1361,11 @@ export const editorAgentTools: ToolModule = {
       if (!text) throw new ToolError("Give note: what the person asked for a start over, word for word.");
       // a run in progress is answered 409 (the route keeps the note out): the reply's words say to call this again then
       const e = await ctx.json(`${path}/feedback`, "POST", { text, rebuild: true });
+      const directorOff = (e.flags as Args | undefined)?.director === false;
       return {
         ...pick(e, ["id", "name"]),
         queued: e.queued === true,
+        ...(directorOff ? { director: false } : {}),
         note: "The edit is made again from its script with this note, and the chat says when it is in Review: end your reply rather than wait.",
       };
     },
@@ -1414,6 +1432,7 @@ export const editorAgentTools: ToolModule = {
           applied: true,
           ...(staged ? { staged: true } : {}),
           ...(queued ? { queued: true } : {}),
+          ...(updated.flags?.director === false ? { director: false } : {}),
           steps: updated.steps ?? [],
           note: actionNote,
         };
@@ -1435,6 +1454,7 @@ export const editorAgentTools: ToolModule = {
       const pass = activeJobs.find((j) => j.kind === "broll" || j.kind === "cards")?.kind;
       const variants = [...new Set(activeJobs.map((j) => j.variant).filter(Boolean))];
       const jobId = activeJobs.length === 1 && activeJobs[0]!.id != null ? activeJobs[0]!.id : undefined;
+      const directorOff = updated.flags?.director === false;
       return {
         id: updated.id,
         name: updated.name,
@@ -1444,7 +1464,10 @@ export const editorAgentTools: ToolModule = {
         ...(variants.length ? { drafts: variants } : {}),
         ...(updated.passes ? { passes: updated.passes } : {}),
         ...(jobId != null ? { jobId } : {}),
-        note: `Advanced "${updated.name}" to the ${pass ?? "next"} pass. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
+        ...(directorOff ? { director: false } : {}),
+        note: directorOff
+          ? `Advanced "${updated.name}" to the ${pass ?? "next"} pass.`
+          : `Advanced "${updated.name}" to the ${pass ?? "next"} pass. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
       };
     },
   },
@@ -1472,6 +1495,7 @@ export const editorAgentTools: ToolModule = {
     const id = r.id ? String(r.id) : r.edit ? String(r.edit) : "";
     if (!id) return null;
     const jobSuffix = r.jobId != null && String(r.jobId).trim() ? `:${String(r.jobId).trim()}` : "";
+    const withResume = (resume: string) => (r.director === false ? {} : { resume });
     const card = (suffix: string, detail: string): WorkCard["card"] => ({
       id: `edit:${id}:${suffix}`,
       kind: "edit",
@@ -1486,35 +1510,35 @@ export const editorAgentTools: ToolModule = {
       // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
         card: { ...card("cut", detail), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        resume: `The new cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch (at most two fix rounds), and report what changed.`,
+        ...withResume(`The new cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch (at most two fix rounds), and report what changed.`),
       };
     }
     if (name === "card_make" && r.cards && r.staged !== true && r.draft) {
       const draft = String(r.draft);
       return {
         card: { ...card("cards", "Making the cards on the cut"), id: `cut:${id}:${draft}${jobSuffix}` },
-        resume: `The cards on ${draft} are placed and the version is filed in Review. Inspect them with editor_look, fix any issues with card_make or editor_patch, and report the result.`,
+        ...withResume(`The cards on ${draft} are placed and the version is filed in Review. Inspect them with editor_look, fix any issues with card_make or editor_patch, and report the result.`),
       };
     }
     if (name === "visual_generate" && r.staged !== true && r.draft) {
       const draft = String(r.draft);
       return {
         card: { ...card("visual", "Rendering the visualizer on the cut"), id: `cut:${id}:${draft}${jobSuffix}` },
-        resume: `The visualizer on ${draft} is placed and the version is filed in Review. Inspect it with editor_look, adjust if needed with visual_generate or editor_patch, and report the result.`,
+        ...withResume(`The visualizer on ${draft} is placed and the version is filed in Review. Inspect it with editor_look, adjust if needed with visual_generate or editor_patch, and report the result.`),
       };
     }
     if (name === "editor_render" && r.queued === true && r.draft) {
       const draft = String(r.draft);
       return {
         card: { ...card("cut", "Rendering the version with staged changes"), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        resume: `The rendered cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch (at most two fix rounds), and report what changed.`,
+        ...withResume(`The rendered cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch (at most two fix rounds), and report what changed.`),
       };
     }
     if (name === "editor_restore" && r.queued === true && r.staged !== true && r.draft) {
       const draft = String(r.draft);
       return {
         card: { ...card("cut", "Restoring the version and rendering"), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        resume: `The restored cut of ${draft} is filed in Review. Inspect it with editor_look and confirm the rollback matches what was requested.`,
+        ...withResume(`The restored cut of ${draft} is filed in Review. Inspect it with editor_look and confirm the rollback matches what was requested.`),
       };
     }
     if (name === "editor_critique" && r.queued === true && r.draft) {
@@ -1528,13 +1552,13 @@ export const editorAgentTools: ToolModule = {
       const draft = r.draft ? String(r.draft) : "";
       return {
         card: card(draft ? `${draft}:post${jobSuffix}` : `post${jobSuffix}`, "Running post-processing on the cut"),
-        resume: `Post-processing finished on "${String(r.name ?? "the edit")}". Inspect the updated cut with editor_look and report the result.`,
+        ...withResume(`Post-processing finished on "${String(r.name ?? "the edit")}". Inspect the updated cut with editor_look and report the result.`),
       };
     }
     if (name === "editor_rebuild" && r.queued === true) {
       return {
         card: card(`rebuild${jobSuffix}`, "Making the edit again"),
-        resume: `The rebuilt edit "${String(r.name ?? "the edit")}" is ready in Review. Inspect the new cut with editor_view and editor_look, and report the result.`,
+        ...withResume(`The rebuilt edit "${String(r.name ?? "the edit")}" is ready in Review. Inspect the new cut with editor_view and editor_look, and report the result.`),
       };
     }
     if (name === "editor_pass_advance" && r.queued === true) {
@@ -1542,7 +1566,7 @@ export const editorAgentTools: ToolModule = {
       const pass = r.pass ? String(r.pass) : "next";
       return {
         card: card(draft ? `${draft}:pass${jobSuffix}` : `pass${jobSuffix}`, r.pass ? `Running ${pass} pass` : "Running next pass"),
-        resume: `The ${pass} pass on "${String(r.name ?? "the edit")}" is done and filed in Review. Inspect the updated cut with editor_view and editor_look, and report what was added.`,
+        ...withResume(`The ${pass} pass on "${String(r.name ?? "the edit")}" is done and filed in Review. Inspect the updated cut with editor_view and editor_look, and report what was added.`),
       };
     }
     return null;

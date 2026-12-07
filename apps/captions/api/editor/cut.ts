@@ -319,6 +319,7 @@ export function cutTake(
   fps: number,
   c: CutSettings = CUT,
   policy?: Pick<EditPolicy, "silenceCut"> | null,
+  maxFrame?: number,
 ): CutResult {
   const eff = cutSettingsFor(c, policy);
   const take = words.slice(from, to);
@@ -330,6 +331,7 @@ export function cutTake(
   const e = frameEnergy(energy, fps);
   const f = (s: number) => Math.round(s * fps);
   const pad = Math.round(fps / 3);
+  const cap = (frame: number) => (maxFrame && maxFrame > 0 ? Math.min(frame, maxFrame) : frame);
   // the cut between two words, in the pause next to the words that stay (the first one after them, the last one before
   // them), so speech between two takes that nobody wrote down stays out; with no pause there, the quietest frame
   // between the two words (2-frame leeway only toward the dropped side, never into the kept word)
@@ -337,7 +339,7 @@ export function cutTake(
     const prev = words[i - 1];
     const next = words[i];
     if (!prev) return Math.max(f(next!.s) - pad, 0);
-    if (!next) return f(prev.e) + pad;
+    if (!next) return cap(f(prev.e) + pad);
     const end = f(prev.e);
     const start = f(next.s);
     if (!e.length) return Math.round((end + start) / 2);
@@ -345,8 +347,9 @@ export function cutTake(
     const b = stay === "after" ? start : Math.max(end, start) + 2;
     return pause(e, a, b, stay === "before" ? 1 : -1, Math.max(1, Math.round(eff.minSilenceS * fps)), eff.threshold) ?? quietest(e, a, b);
   };
-  const head = between(i0, "after");
-  const tail = between(i1, "before");
+  const tail = cap(between(i1, "before"));
+  const head = Math.min(between(i0, "after"), tail);
+  if (head >= tail) return { segments: [], removed: [] };
   const removed: string[] = [];
   const quote = (a: number, b: number) => words.slice(a, b).map((w) => w.w).join(" ");
   if (i0 > from) removed.push(`before the line: ${quote(from, i0)}`);

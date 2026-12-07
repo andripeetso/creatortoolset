@@ -242,6 +242,7 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
       src.fps,
       i.cut,
       i.cut && i.policy?.silenceCut.enabled !== false ? undefined : i.policy,
+      src.dur,
     );
     notes.push(...cut.removed.map((r) => `Line ${line}: cut ${r}`));
     if (!cut.segments.length) {
@@ -252,7 +253,9 @@ export function buildTimeline(i: BuildInput): { timeline: Timeline; notes: strin
     tl.markers.push({ rec, name: line, color: "BLUE", note: text.get(line) ?? "" });
     const roll = i.rolls?.[a.src];
     let firstInLine = true;
-    for (const [rawS, rawE] of cut.segments) {
+    for (const [segS, segE] of cut.segments) {
+      const rawS = Math.max(0, segS);
+      const rawE = src.dur > 0 ? Math.min(segE, src.dur) : segE;
       const rawLen = Math.round(((rawE - rawS) * fps) / src.fps);
       if (rawLen <= 0) continue;
       // every other line on the second camera (a new line, a new angle; inside a line punch-ins hide longer cuts), its

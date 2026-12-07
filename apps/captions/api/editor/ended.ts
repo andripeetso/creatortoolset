@@ -45,11 +45,13 @@ export function cutMedia(edit: EditMeta, variant: string): AssistantMedia | null
  * is the Version (a moment of a long recording goes by its title instead).
  */
 export function cutName(edit: EditMeta, variant: string): string {
-  const n = readStep(edit.id, "review")?.[variant]?.n ?? 1;
+  const review = readStep(edit.id, "review") ?? {};
+  const n = review[variant]?.n ?? 1;
   const plans = readStep(edit.id, "plan")?.plans ?? [];
   const i = plans.findIndex((x) => x.name === variant);
   if (edit.moments) return `${plans[i]?.title ? `${plans[i]!.title} · ` : ""}${draftName(n)}`;
-  return draftName(n, plans.length > 1 && i >= 0 ? String.fromCharCode(65 + i) : undefined);
+  if (plans.length > 1 && i >= 0) return draftName(n, String.fromCharCode(65 + i));
+  return Object.keys(review).length > 1 && variant ? `${draftName(n)} · ${variant}` : draftName(n);
 }
 
 /** The cuts a line plays (workEnded keeps this many). */
@@ -116,11 +118,14 @@ export function runEnded(job: JobRow): void {
     if (row.kind === "critique" && row.state === "done" && !!variant && !variantBusy) {
       const draft = readDraft(edit.id, variant);
       const skipped = draft?.unchecked || (!draft?.critique ? "Critique did not produce a verdict" : undefined);
+      const skippedWhy = skipped?.replace(/^Not checked before Review(?::\s*)?/i, "").trim().slice(0, 200);
       const critEnd = skipped
         ? {
             status: "failed" as const,
             detail: skipped.slice(0, 200),
-            say: `Could not check ${cutName(edit, variant)} of “${edit.name}”: ${skipped.slice(0, 200)}.`,
+            say: skippedWhy
+              ? `Could not check ${cutName(edit, variant)} of “${edit.name}”: ${skippedWhy}.`
+              : `Could not check ${cutName(edit, variant)} of “${edit.name}” — the draft is still ready in Review.`,
             error: skipped,
           }
         : {

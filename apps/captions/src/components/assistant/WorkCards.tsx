@@ -168,12 +168,19 @@ function WorkCardRow({ w }: { w: AssistantWork }) {
 export function servedWork(messages: AssistantMessage[]): Set<AssistantWork> {
   const hidden = new Set<AssistantWork>();
   const served = new Set<string>();
+  const seen = new Set<string>();
   for (const m of [...messages].reverse()) {
     for (const v of m.media ?? []) {
       const id = /^\/editor\/([^/?#]+)/.exec(v.cut?.editor ?? "")?.[1];
       if (id) served.add(id);
     }
     for (const w of m.work ?? []) {
+      const sig = `${w.id}\0${w.status}\0${w.detail ?? ""}`;
+      if (seen.has(sig)) {
+        hidden.add(w);
+        continue;
+      }
+      seen.add(sig);
       const id = w.kind === "edit" && w.status === "done" ? /^(?:edit|cut):([^:]+)/.exec(w.id)?.[1] : undefined;
       if (id && served.has(id)) hidden.add(w);
     }

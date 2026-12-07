@@ -480,4 +480,32 @@ describe("a version's cut card ends by its own version's work", () => {
       detail: "Not checked before Review: rate limited",
     });
   });
+
+  it("formats bare 'Not checked before Review' without repeating itself and includes variant in cutName when multiple Review variants exist", async () => {
+    const { noteWork } = await import("../assistant");
+    const { saveDraft, saveStep } = await import("./store");
+    const { cutName } = await import("./ended");
+    const cookie = await cookieOf("rita");
+    const id = await editWith("rita");
+    await saveStep(id, "review", { v1: { assetId: "ast_1", n: 1 }, v2: { assetId: "ast_2", n: 3 } });
+    await saveStep(id, "plan", { lines: [], plans: [{ name: "v1", title: "Clean", lines: [] }], notes: [] });
+    expect(cutName(readEdit(id)!, "v1")).toBe("Draft 1 · v1");
+
+    const t = await sent(cookie, "Bare unchecked critique test");
+    const reply = (await messagesOf(cookie)).at(-1)!.id;
+    noteWork("rita", reply, { id: `edit:${id}:v1:critique:303`, kind: "edit", title: "Tiny edit", href: `/editor/${id}`, status: "running" });
+    await finish(t.id);
+
+    await saveDraft(id, "v1", {
+      timeline: { name: "v1", fps: 30, width: 1080, height: 1920, sources: {}, tracks: {} as any, markers: [] },
+      notes: [],
+      unchecked: "Not checked before Review",
+    });
+    const before = (await messagesOf(cookie)).length;
+    runEnded(jobFor(id, "v1", "critique", "done"));
+
+    const msgs = (await messagesOf(cookie)).slice(before);
+    const line = msgs.find((m) => m.text?.includes("Could not check"));
+    expect(line?.text).toBe("Could not check Draft 1 · v1 of “Tiny edit” — the draft is still ready in Review.");
+  });
 });

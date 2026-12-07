@@ -234,4 +234,18 @@ describe("servedWork", () => {
     act(() => root!.render(<MemoryRouter><WorkCards work={[said]} hidden={hidden} /></MemoryRouter>));
     expect(host.textContent).toBe("");
   });
+
+  it("hides duplicate earlier work cards sharing the same id/status/detail while keeping distinct earlier runs", () => {
+    const earlier: AssistantWork = { id: "cut:e1:v1", kind: "edit", title: "Vlog", href: "/editor/e1", status: "failed", detail: "Video is 0.2 s short" };
+    const terminal: AssistantWork = { ...earlier };
+    const retry: AssistantWork = { id: "cut:e1:v1", kind: "edit", title: "Vlog", href: "/editor/e1", status: "running", detail: "Rendering" };
+    const hidden = servedWork([
+      { id: "m1", role: "assistant", text: "Queued render", at: 1, work: [earlier] },
+      { id: "m2", role: "assistant", text: "Did not finish", at: 2, work: [terminal] },
+      { id: "m3", role: "assistant", text: "Retrying render", at: 3, work: [retry] },
+    ]);
+    expect(hidden.has(earlier)).toBe(true);
+    expect(hidden.has(terminal)).toBe(false);
+    expect(hidden.has(retry)).toBe(false);
+  });
 });
