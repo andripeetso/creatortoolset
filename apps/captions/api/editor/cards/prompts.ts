@@ -160,7 +160,7 @@ const stage = (w: number, h: number, policy: EditPolicy, style: CardVisualStyle,
 
 ${surface}${band(w, h, policy)} ${STYLE_GUIDE[style]} The script has the DOM, CSS, SVG, a 2D canvas and the system's fonts. Pictures only as data: addresses written into the script. Nothing can be loaded by address, and there is no WebGL, WebAssembly or audio playback (when card.audio is provided, use its precomputed 0..1 rms, bass, and beats arrays indexed by Math.round(t * card.audio.fps) for audio-reactive graphics and beat pulses). Keep per-frame drawing lightweight so all frames finish within the scaled draw limit (20 s minimum, up to 3–5 min for long scenes).
 
-card is ${shape} (words lists spoken words during this card with at/end in seconds from card start, when available; audio holds per-frame rms/bass/beats when active audio is present); how long each card shows is in card.seconds and the list of cards, by its id. ${timing} The script is at most ${SCRIPT_MAX} characters.`;
+card is ${shape} (words lists spoken words during this card with at/end in seconds from card start, when available; audio holds per-frame rms/bass/beats when active audio is present); how long each card shows is in card.seconds and the list of cards, by its id. To mark exact visual impact moments for sound effects, scripts may call optional \`card.cue?.(atSeconds, kind, label)\` using optional chaining \`?.\` so older runners never throw (for example \`card.cue?.(0.45, "pop", "badge lands")\`; kinds include \`"pop"\`, \`"whoosh"\`, \`"tear"\`, \`"impact"\`, \`"chime"\`, \`"click"\`, \`"swipe"\`, \`"riser"\`, \`"glitch"\`). ${timing} The script is at most ${SCRIPT_MAX} characters.`;
 };
 
 const modesOf = (cards: PlannedCard[]) => {

@@ -124,6 +124,32 @@ describe("where sounds go", () => {
     const [custom] = placeSfx([{ at: 1, prio: 4, types: ["hit"], gainDb: -4 }], sounds, FPS, 10 * FPS, { style: "subtle" });
     expect(custom!.gainDb).toBe(-4);
   });
+
+  it("onset-aligns sounds with onsetS and anti-stacks colliding same-type card-cue moments", () => {
+    const sounds: SfxSound[] = [
+      { ...sound("p1", "pop", 0.6), onsetS: 0.1 },
+      sound("p2", "pop", 0.6),
+      sound("h1", "hit", 0.5),
+    ];
+    const placed = placeSfx(
+      [
+        { at: 2.0, prio: 5, types: ["pop"], kind: "pop", label: "gift lands", source: "card-cue" },
+        { at: 2.08, prio: 5, types: ["pop"], kind: "pop", label: "stacked dup", source: "card-cue" },
+        { at: 2.0, prio: 5, types: ["hit"], kind: "impact", label: "distinct layer", source: "card-cue" },
+      ],
+      sounds,
+      FPS,
+      10 * FPS,
+    );
+    expect(placed).toHaveLength(2);
+    const pop = placed.find((p) => p.sound.versionId === "p1")!;
+    const hit = placed.find((p) => p.sound.versionId === "h1")!;
+    // Onset-aligned 0.1 s earlier (60 - 3 = 57 frames)
+    expect(pop.rec).toBe(57);
+    expect(pop.kind).toBe("pop");
+    expect(pop.label).toBe("gift lands");
+    expect(hit.track).toBe("A4");
+  });
 });
 
 describe("the moments a plan marks", () => {

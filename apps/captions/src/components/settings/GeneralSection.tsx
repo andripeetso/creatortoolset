@@ -104,6 +104,7 @@ function Working() {
         />
         <AskFit />
         <CommandApprovals />
+        <TimelineMode />
         <UsageLimits />
         <SetupRows />
       </Card>
@@ -148,6 +149,26 @@ function CommandApprovals() {
           value={prefs.macPermissions ?? DEFAULT_MAC_PERMISSIONS}
           onValueChange={(v) => putPref({ macPermissions: v as MacPermissionMode })}
           options={PERMISSION_OPTIONS}
+        />
+      }
+    />
+  );
+}
+
+/** Whether AI edits automatically run a second pass to split into full Editor tracks after Review filing (work-prefs timelineMode). */
+function TimelineMode() {
+  const prefs = useWorkPrefs((s) => s.prefs);
+  if (!prefs) return null;
+  return (
+    <Row
+      id="always-materialize"
+      title="Always build editable timeline"
+      description="After an AI edit finishes in Review, automatically run a second pass to split it into full Editor tracks. Off splits only when you click Open in Editor."
+      control={
+        <Switch
+          checked={prefs.timelineMode === "always_materialize"}
+          aria-label="Always build editable timeline"
+          onCheckedChange={(on) => putPref({ timelineMode: on ? "always_materialize" : "symbolic_first" })}
         />
       }
     />

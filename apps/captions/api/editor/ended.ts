@@ -29,6 +29,7 @@ export function cutMedia(edit: EditMeta, variant: string): AssistantMedia | null
   const p = readStep(edit.id, "review")?.[variant];
   if (!p) return null;
   const pass = nextPass(edit, variant);
+  const draft = readDraft(edit.id, variant);
   const api = `/api/review/assets/${p.assetId}/v/${p.n}`;
   return {
     id: `review:${p.assetId}:${p.n}`,
@@ -38,7 +39,13 @@ export function cutMedia(edit: EditMeta, variant: string): AssistantMedia | null
     src: `${api}/play`,
     poster: `${api}/thumb`,
     href: `/review/${p.assetId}?v=${p.n}`,
-    cut: { asset: p.assetId, n: p.n, editor: `/editor/${edit.id}/${variant}`, ...(pass ? { next: PASS_WORD[pass] } : {}) },
+    cut: {
+      asset: p.assetId,
+      n: p.n,
+      editor: `/editor/${edit.id}/${variant}`,
+      ...(pass ? { next: PASS_WORD[pass] } : {}),
+      ...(draft?.symbolic ? { symbolic: draft.symbolic } : {}),
+    },
   };
 }
 /**
@@ -59,6 +66,9 @@ export function cutName(edit: EditMeta, variant: string): string {
 const MAX_CUTS = 4;
 const cutsOf = (edit: EditMeta, variants: string[]) => variants.slice(0, MAX_CUTS).flatMap((v) => cutMedia(edit, v) ?? []);
 
+/** Background Pass-2 kinds that must never block or fail Pass-1 delivery or Review/chat cards. */
+export const BACKGROUND_KINDS = new Set(["materialize"]);
+
 type Row = Pick<JobRow, "id" | "kind" | "state" | "error"> & { version_id: string };
 const bad = (r: Row) => r.state === "failed" || r.state === "needs_key";
 
@@ -73,12 +83,12 @@ export function runEnded(job: JobRow): void {
     const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as Row[];
     const variantOf = (r: Row) => r.version_id.slice(edit.id.length + 1);
     const row = rows.find((r) => r.id === job.id);
-    // still going (claimed, waiting, or queued for another try), or stopped by the person: stopEdit ended the cards
-    if (!row || row.state === "queued" || row.state === "running" || row.error === "Stopped") return;
+    // still going (claimed, waiting, or queued for another try), background-only (Pass 2 materialize), or stopped by the person
+    if (!row || BACKGROUND_KINDS.has(row.kind) || row.state === "queued" || row.state === "running" || row.error === "Stopped") return;
     const who = job.actor || edit.createdBy;
     const recipients = who !== edit.createdBy ? [who, edit.createdBy] : [who];
     const variant = variantOf(row);
-    const variantBusy = !!variant && rows.some((r) => (variantOf(r) === variant || variantOf(r) === "") && (r.state === "queued" || r.state === "running"));
+    const variantBusy = !!variant && rows.some((r) => !BACKGROUND_KINDS.has(r.kind) && (variantOf(r) === variant || variantOf(r) === "") && (r.state === "queued" || r.state === "running"));
     const directorDueNow =
       row.kind === "file" &&
       row.state === "done" &&
@@ -175,12 +185,12 @@ export function runEnded(job: JobRow): void {
         if (cutFailed || critFailed) ownFailedBy.add(user);
       }
     }
-    if (rows.some((r) => r.state === "queued" || r.state === "running")) return;
+    if (rows.some((r) => !BACKGROUND_KINDS.has(r.kind) && (r.state === "queued" || r.state === "running"))) return;
     if (!bad(row) && row.kind === "file") {
       // ready = a planned version whose preview is filed and none of whose own steps failed (a file step done before a
       // step above it failed is from an earlier run)
       const planned = (readStep(edit.id, "plan")?.plans ?? []).map((p) => p.name);
-      const ready = planned.filter((v) => rows.some((r) => variantOf(r) === v && r.kind === "file" && r.state === "done") && !rows.some((r) => variantOf(r) === v && bad(r)));
+      const ready = planned.filter((v) => rows.some((r) => variantOf(r) === v && r.kind === "file" && r.state === "done") && !rows.some((r) => !BACKGROUND_KINDS.has(r.kind) && variantOf(r) === v && bad(r)));
       const n = ready.length;
       // what the look before Review left on each, in words (only the chat says it)
       const left = ready.map((v) => {
@@ -267,7 +277,9 @@ checkWork("edit", (id) => {
   const parts = id.split(":");
   const edit = readEdit(parts[1] ?? "");
   if (!edit) return undefined;
-  const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[];
+  const rows = (
+    libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[]
+  ).filter((r) => !BACKGROUND_KINDS.has(r.kind));
   if (parts[3] === "critique" && parts[2]) {
     const variant = parts[2];
     const relevant = rows.filter((r) => {
@@ -296,7 +308,9 @@ checkWork("cut", (id) => {
   const edit = readEdit(parts[1] ?? "");
   if (!edit) return undefined;
   const variant = parts[2] ?? "";
-  const rows = libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[];
+  const rows = (
+    libraryDb().prepare("SELECT id, version_id, kind, state, error, started_at, done_at FROM edit_jobs WHERE edit_id = ?").all(edit.id) as unknown as CheckRow[]
+  ).filter((r) => !BACKGROUND_KINDS.has(r.kind));
   const relevant = variant
     ? rows.filter((r) => {
         const v = r.version_id.slice(edit.id.length + 1);

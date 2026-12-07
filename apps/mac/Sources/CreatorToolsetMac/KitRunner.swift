@@ -144,7 +144,7 @@ enum KitRunner {
         <meta http-equiv="Content-Security-Policy" content="\(policy)">
         <style>html,body{margin:0;padding:0;overflow:hidden;background:\(bg);color:#fff}#stage{position:relative;width:\(card.width)px;height:\(card.height)px;overflow:hidden}</style>
         </head><body><div id="stage"></div>
-        <script>const card = \(content);</script>
+        <script>const card = \(content);window.__ctCues=[];card.cue=globalThis.cue=function(at,kind,label){if(window.__ctCues.length<2000)window.__ctCues.push({at:at,kind:kind,label:label});};</script>
         <script>
         \(kit)
         </script>
@@ -337,6 +337,11 @@ final class KitWebView: NSObject, WKNavigationDelegate {
             throw KitRunnerError.badCard(error.localizedDescription)
         }
         guard said == "ok" else { throw KitRunnerError.badCard(said.hasPrefix("error: ") ? String(said.dropFirst(7)) : "the script answered nothing") }
+    }
+
+    /// Reads cues recorded via `card.cue` / `globalThis.cue` as JSON, or `"[]"` when none were recorded.
+    func cuesJSON() async throws -> String {
+        try await run("(function () { try { return JSON.stringify(window.__ctCues || []); } catch (e) { return '[]'; } })()")
     }
 
     func picture() async throws -> CGImage {

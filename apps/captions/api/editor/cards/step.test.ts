@@ -1635,7 +1635,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     settle(noScriptId);
   }, 60_000);
 
-  it("fast-paths direct customScript cards with 0 AI calls, preserves custom cards on re-run, and surfaces Mac throw without AI fixPrompt", async () => {
+  it("fast-paths direct customScript script generation, runs Vision QA after draw, preserves custom cards on re-run, and surfaces Mac throw without AI fixPrompt", async () => {
     // Edit with NO animation style
     const id = await newEdit("maker", null);
     settle(id);
@@ -1645,7 +1645,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     });
     expect(req.status).toBe(200);
 
-    // 0 AI calls: answers is empty!
+    // 0 AI calls before draw (skips planPrompt & makePrompt)
     only(id);
     await step();
     expect(asked).toEqual([]);
@@ -1662,14 +1662,18 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       },
     ]);
 
+    // After draw, Vision QA (lookPrompt) inspects the rendered stills + custom script
+    answers = ["OK"];
     await step();
-    // Still 0 AI calls (no lookPrompt either)
-    expect(asked).toEqual([]);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.images).toHaveLength(1);
+    expect(asked[0]!.text).toContain(`The script:\n${CUSTOM_SCRIPT}`);
     expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
-    expect(readCards(id, "v1")).toMatchObject({ style: "custom", calls: 0, draws: 1, drawn: ["c1"], placed: ["c1"], done: true });
+    expect(readCards(id, "v1")).toMatchObject({ style: "custom", calls: 1, draws: 1, looked: true, drawn: ["c1"], placed: ["c1"], done: true });
     expect(readDraft(id, "v1")!.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
 
-    // Re-running cardsStep on this style: "custom" edit (with no animation style) preserves cards instead of clearing them
+    // Re-running cardsStep on this style: "custom" edit (with no animation style) preserves cards with 0 additional AI calls
+    asked.length = 0;
     settle(id);
     enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
     only(id);
@@ -1699,6 +1703,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
   it("mode switch cutaway -> overlay deletes stale .mp4, writes .webm, bumps rev to 2, and moves item from V2 to V3", async () => {
     const id = await newEdit();
     settle(id);
+    answers = ["OK", "OK"];
     await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
       cards: [{ text: "Switch me", from: 1, to: 3, script: CUSTOM_SCRIPT }],
       render: true,
@@ -1984,6 +1989,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       render: true,
     })).status).toBe(200);
     only(id);
+    answers = ["OK"];
     await step();
     await drawOnMac({ pollBody: ALPHA_LISTS });
     await step();
@@ -1991,6 +1997,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     settle(id);
 
     // Add an animation style to the edit and re-run cardsStep -> preserves c1 under anim.id (does NOT clearCards)
+    asked.length = 0;
     await saveEdit({ ...readEdit(id)!, animation: anim.id });
     enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
     only(id);
@@ -2042,6 +2049,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       render: true,
     })).status).toBe(200);
     only(id);
+    answers = ["OK"];
     await step();
     await drawOnMac({ pollBody: ALPHA_LISTS });
     await step();
@@ -2297,6 +2305,7 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
         for (const s of ["first", "middle", "last"]) await copyFile(red, path.join(outDir, `c1.${s}.png`));
         return { arrived: ["c1"], engine: "playwright" };
       };
+      answers = ["OK"];
       await step();
       expect(serverCalls).toBe(1);
       expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
@@ -2344,4 +2353,59 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       serverDraw.enabled = prevEnabled;
     }
   });
+
+  it("runs Vision QA over custom-script rendered stills and auto-fixes blank/clipped cards without looping", async () => {
+    const brokenScript = `function kitFrame(t, card) { /* draws blank/clipped frame */ }`;
+    const fixedScript = `function kitFrame(t, card) { ctx.fillStyle = "#fff"; ctx.font = "bold 48px sans-serif"; ctx.fillText(card.text, 40, 200); }`;
+
+    // Edit with NO animation style (style === "custom", style object is null)
+    const id = await newEdit("maker", null);
+    settle(id);
+    const req = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cards`, {
+      cards: [{ text: "Big headline", from: 1, to: 3, mode: "overlay", script: brokenScript }],
+      render: true,
+    });
+    expect(req.status).toBe(200);
+
+    // Attempt 1: draws custom script directly (0 AI calls before draw)
+    only(id);
+    await step();
+    expect(asked).toEqual([]);
+
+    const firstSheet = await drawOnMac({ pollBody: ALPHA_LISTS });
+    expect(firstSheet.cards[0]?.script).toBe(brokenScript);
+
+    // Vision QA sees the rendered stills sheet + brokenScript and returns fixedScript
+    answers = [fixedScript];
+    await step();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.images).toHaveLength(1);
+    expect(asked[0]!.text).toContain(`The script:\n${brokenScript}`);
+    // Fixed script is persisted to scripts/c1.js and a redraw is queued
+    expect(readFileSync(cardScriptFile(id, "v1", "c1")!, "utf8")).toBe(fixedScript);
+    expect(readCards(id, "v1")).toMatchObject({ looked: true, calls: 1, draws: 2 });
+    expect(readCards(id, "v1")?.done).toBeFalsy();
+    expect(jobOf(id, CARDS_DRAW_KIND)).toMatchObject({ state: "queued" });
+
+    // Attempt 2: Mac receives the Vision-fixed script and renders the corrected stills + clip
+    const secondSheet = await drawOnMac({ pollBody: ALPHA_LISTS });
+    expect(secondSheet.script).toBe("");
+    expect(secondSheet.cards[0]?.script).toBe(fixedScript);
+
+    // Completes after the single QA fix pass without looping Vision QA again
+    await step();
+    expect(asked).toHaveLength(1);
+    expect(jobOf(id, "cards")).toMatchObject({ state: "done" });
+    expect(readCards(id, "v1")).toMatchObject({
+      style: "custom",
+      calls: 1,
+      draws: 2,
+      looked: true,
+      drawn: ["c1"],
+      placed: ["c1"],
+      done: true,
+    });
+    expect(readDraft(id, "v1")!.timeline.tracks.V3?.items).toEqual([{ src: "card-c1", in: 0, len: 60, rec: 30 }]);
+    settle(id);
+  }, 60_000);
 });

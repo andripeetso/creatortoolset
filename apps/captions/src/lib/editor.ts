@@ -5,6 +5,7 @@ import type { ItemEdit } from "@contracts/edit-timeline";
 import type { NleRun } from "./nle/commands";
 import type { NleTimeline } from "./nle/model";
 import type { CleanupReason, CleanupView, DiscardCutResult, Draft, EditorTrashList, LineTakes, TimelineSource, Edit, EditPatch, EditSlot, EditStep, EditSummary, EditVoice, EditorDefaults, FootageTarget, MadeVoice, NewEdit, NewVoice, PlansPatch, Take, VersionMark, VersionPlan, VoicesView } from "@contracts/editor";
+import type { SymbolicMeta } from "@contracts/closed-manifest";
 import { bodyOf } from "@/lib/body";
 
 /** The Editor's calls to api/editor/routes.ts. */
@@ -155,7 +156,8 @@ export const ensureEditProxies = (editId: string, versions?: string[], opts?: { 
   send<EditProxies>(`${base(editId)}/proxies`, "POST", { ...(versions ? { versions } : {}), ...(opts?.check ? { check: true } : {}), ...(opts?.retry ? { retry: true } : {}) });
 /** The same check for someone who may only read the edit: nothing is queued. */
 export const editProxies = (editId: string, draft: string) => send<EditProxies>(`${base(editId)}/proxies?draft=${encodeURIComponent(draft)}`);
-export const getDraft = (id: string, name: string) => send<Draft>(`${base(id)}/drafts/${encodeURIComponent(name)}`);
+export type EditorDraft = Draft & { symbolic?: SymbolicMeta };
+export const getDraft = (id: string, name: string) => send<EditorDraft>(`${base(id)}/drafts/${encodeURIComponent(name)}`);
 /** The version's timeline as a new version (no AI); its preview is made. */
 export const duplicateVersion = (id: string, name: string) => send<{ name: string }>(`${base(id)}/drafts/${name}/duplicate`, "POST");
 /** The person's cut by hand back as the draft, after a run or a revise took its place (Draft.handCut). */

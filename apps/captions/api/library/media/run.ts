@@ -188,6 +188,129 @@ export function runMediaBuffer(args: string[], opts?: { soon?: boolean; timeoutM
   }, soon);
 }
 
+export interface MediaToolResult {
+  code: number | null;
+  stdout: Buffer;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+/**
+ * Unified helper for callers outside `api/library/media` (audio-qc, look, symbolic, materialize)
+ * to run raw media CLI invocations through the bounded media pool with timeout and AbortSignal support.
+ */
+export function runMediaTool(
+  args: string[],
+  opts?: {
+    soon?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    captureStdout?: boolean;
+    maxStderrBytes?: number;
+    onStderrChunk?: (chunk: string) => void;
+  },
+): Promise<MediaToolResult> {
+  const soon = opts?.soon ?? true;
+  const timeoutMs = opts?.timeoutMs;
+  const maxStderrBytes = opts?.maxStderrBytes ?? 4000;
+
+  return ffmpegSlot(
+    () =>
+      new Promise<MediaToolResult>((resolve, reject) => {
+        if (opts?.signal?.aborted) {
+          resolve({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true });
+          return;
+        }
+        let p: ChildProcessWithoutNullStreams;
+        try {
+          p = spawnKillable(ffmpegCommand(), args);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        const out: Buffer[] = [];
+        let stderr = "";
+        let settled = false;
+        let timedOut = false;
+        let aborted = false;
+        let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const terminate = () => {
+          try {
+            p.kill("SIGTERM");
+          } catch {
+            /* already exited */
+          }
+          killTimer = setTimeout(() => {
+            if (p.exitCode === null && p.signalCode === null) {
+              try {
+                p.kill("SIGKILL");
+              } catch {
+                /* already exited */
+              }
+            }
+          }, 1500);
+          killTimer.unref?.();
+        };
+
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          if (killTimer) clearTimeout(killTimer);
+          opts?.signal?.removeEventListener("abort", onAbort);
+        };
+
+        const finish = (res: MediaToolResult) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(res);
+        };
+
+        const onAbort = () => {
+          aborted = true;
+          terminate();
+        };
+
+        const timer =
+          timeoutMs && timeoutMs > 0
+            ? setTimeout(() => {
+                timedOut = true;
+                terminate();
+              }, timeoutMs)
+            : null;
+        timer?.unref?.();
+
+        opts?.signal?.addEventListener("abort", onAbort, { once: true });
+
+        if (opts?.captureStdout) {
+          p.stdout.on("data", (d: Buffer) => out.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+        }
+        p.stderr.on("data", (d: Buffer) => {
+          const text = d.toString("utf8");
+          stderr = (stderr + text).slice(-maxStderrBytes);
+          opts?.onStderrChunk?.(text);
+        });
+        p.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        });
+        p.on("close", (code) => {
+          finish({
+            code,
+            stdout: opts?.captureStdout ? Buffer.concat(out) : Buffer.alloc(0),
+            stderr,
+            timedOut,
+            aborted,
+          });
+        });
+      }),
+    soon,
+  );
+}
+
 /** A JSON file written whole or not at all. Its temp name is its own: two writers of one file at once (two computers'
  *  results for one edit, api/work/result.ts) never rename each other's temp away. */
 export { writeJsonAtomic } from "../../lib/write-json";

@@ -6,7 +6,8 @@ import path from "node:path";
 import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
 import type { GenSpec } from "../../contracts/edit-plan";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { atomically, ffmpegSlot } from "../library/media/run";
+import { atomically, ffmpegSlot, writeJsonAtomic } from "../library/media/run";
+import { normalizeCardCues, type CardCue } from "./cards/state";
 
 /**
  * Generated clips: pictures made from nothing but a style and the sound, for an edit with footage or without. Each
@@ -667,6 +668,7 @@ export interface ServerCardRenderResult {
   arrived: string[];
   engine: "playwright" | "canvas-fallback";
   error?: string;
+  cues?: Record<string, CardCue[]>;
 }
 
 export interface ServerCardRenderOptions {
@@ -1019,6 +1021,11 @@ export async function renderCardsOnServer(
   };
 
   const arrived: string[] = [];
+  const cuesByCard: Record<string, CardCue[]> = {};
+  const isCardsDrawDir =
+    path.basename(outDir) === "draw" &&
+    /^(v[1-9]|m[1-9]\d?)$/.test(path.basename(path.dirname(outDir))) &&
+    path.basename(path.dirname(path.dirname(outDir))) === "cards";
   try {
     const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1 });
     try {
@@ -1044,7 +1051,13 @@ export async function renderCardsOnServer(
               `<!doctype html><html><head><meta charset="utf-8"><style>
             html,body{margin:0;padding:0;width:${w}px;height:${h}px;overflow:hidden;background:${bg};}
             #stage{position:relative;width:${w}px;height:${h}px;overflow:hidden;background:${bg};color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
-          </style></head><body><div id="stage"></div></body></html>`,
+          </style><script>
+            globalThis.__ctCues = [];
+            globalThis.__ctCueFn = function(at, kind, label) {
+              if (globalThis.__ctCues.length < 2000) globalThis.__ctCues.push({ at: at, kind: kind, label: label });
+            };
+            globalThis.cue = globalThis.__ctCueFn;
+          </script></head><body><div id="stage"></div></body></html>`,
               { waitUntil: "domcontentloaded" },
             ),
             frameTimeoutMs,
@@ -1055,7 +1068,19 @@ export async function renderCardsOnServer(
           try {
             await raceTimeout(page.addScriptTag({ content: script }), frameTimeoutMs, "script load", killPage);
             const hasFn = await raceTimeout(
-              page.evaluate(() => typeof (globalThis as unknown as { kitFrame?: unknown }).kitFrame === "function"),
+              page.evaluate((payload) => {
+                const g = globalThis as unknown as {
+                  kitFrame?: unknown;
+                  __ctCueFn?: (at: number, kind: string, label?: string) => void;
+                  cue?: (at: number, kind: string, label?: string) => void;
+                  __ctCard?: Record<string, unknown>;
+                };
+                const cardObj = payload && typeof payload === "object" ? { ...(payload as Record<string, unknown>) } : {};
+                cardObj.cue = g.__ctCueFn ?? g.cue;
+                g.cue = cardObj.cue as (at: number, kind: string, label?: string) => void;
+                g.__ctCard = cardObj;
+                return typeof g.kitFrame === "function";
+              }, card.content),
               frameTimeoutMs,
               "script check",
               killPage,
@@ -1064,7 +1089,12 @@ export async function renderCardsOnServer(
           } catch (err) {
             if (signal?.aborted) throw err;
             const msg = err instanceof Error ? err.message : String(err);
-            return { arrived, engine: "playwright", error: `Card ${idx + 1} of ${draw.cards.length} has a script that failed (${msg}).` };
+            return {
+              arrived,
+              engine: "playwright",
+              error: `Card ${idx + 1} of ${draw.cards.length} has a script that failed (${msg}).`,
+              ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}),
+            };
           }
 
           try {
@@ -1083,13 +1113,13 @@ export async function renderCardsOnServer(
                 const stepMs = Math.max(100, Math.min(frameTimeoutMs, remaining));
                 const t = frameIdx / fps;
                 await raceTimeout(
-                  page.evaluate(
-                    ({ time, payload }) => {
-                      const fn = (globalThis as unknown as { kitFrame: (t: number, c: unknown) => void }).kitFrame;
-                      fn(time, payload);
-                    },
-                    { time: t, payload: card.content },
-                  ),
+                  page.evaluate((time) => {
+                    const g = globalThis as unknown as {
+                      kitFrame: (t: number, c: unknown) => void;
+                      __ctCard?: Record<string, unknown>;
+                    };
+                    g.kitFrame(time, g.__ctCard);
+                  }, t),
                   stepMs,
                   `frame ${frameIdx} evaluation`,
                   killPage,
@@ -1109,14 +1139,38 @@ export async function renderCardsOnServer(
               signal,
               true,
             );
+            const rawCues = await raceTimeout(
+              page.evaluate(() => (globalThis as unknown as { __ctCues?: unknown[] }).__ctCues ?? []),
+              Math.max(100, Math.min(frameTimeoutMs, Math.max(1000, cardDeadline - Date.now()))),
+              "cue read",
+              killPage,
+            ).catch(() => [] as unknown[]);
+            const normalizedCues = normalizeCardCues(rawCues, card.seconds);
+            await writeJsonAtomic(path.join(outDir, `${card.id}.cues.json`), normalizedCues).catch(() => {});
+            if (normalizedCues.length > 0) {
+              cuesByCard[card.id] = normalizedCues;
+              if (isCardsDrawDir) {
+                await writeJsonAtomic(path.join(path.dirname(outDir), `${card.id}.cues.json`), normalizedCues).catch(() => {});
+              }
+            }
             arrived.push(card.id);
           } catch (err) {
             if (signal?.aborted) throw err;
             if (err instanceof BlankCardError) {
-              return { arrived, engine: "playwright", error: `Card ${idx + 1} of ${draw.cards.length} drew nothing.` };
+              return {
+                arrived,
+                engine: "playwright",
+                error: `Card ${idx + 1} of ${draw.cards.length} drew nothing.`,
+                ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}),
+              };
             }
             const msg = err instanceof Error ? err.message : String(err);
-            return { arrived, engine: "playwright", error: `Card ${idx + 1} of ${draw.cards.length} has a script that failed (${msg}).` };
+            return {
+              arrived,
+              engine: "playwright",
+              error: `Card ${idx + 1} of ${draw.cards.length} has a script that failed (${msg}).`,
+              ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}),
+            };
           }
         } finally {
           await killPage();
@@ -1128,6 +1182,6 @@ export async function renderCardsOnServer(
   } finally {
     await closeSoon(() => browser.close(), killBrowser);
   }
-  return { arrived, engine: "playwright" };
+  return { arrived, engine: "playwright", ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}) };
 }
 

@@ -337,3 +337,94 @@ describe("isLocalOnThisMac and stable window keydown listener", () => {
     }
   });
 });
+
+describe("Open in Editor for symbolic vs materialized versions", () => {
+  const mount = async (v: ReviewView) => {
+    useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
+    h.view = v;
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter initialEntries={["/review/a1"]}>
+          <Routes>
+            <Route path="/review/:assetId" element={<ReviewAssetPage />} />
+            <Route path="/editor/:id/:name" element={<p data-editor-page>Editor page</p>} />
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => {});
+  };
+
+  it("shows Open in Editor for a standalone symbolic version and opens the confirm dialog on click", async () => {
+    const calls: Array<{ url: string; method?: string }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push({ url, method: init?.method });
+      if (url === "/api/review/assets/a1/v/1/materialize" && init?.method === "POST") {
+        return Response.json({ status: "ready", editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" });
+      }
+      return Response.json({});
+    }));
+
+    await mount({
+      ...view,
+      asset: {
+        ...view.asset,
+        versions: [
+          {
+            ...version,
+            symbolic: { generator: "animator", materialized: false, manifestRef: "v1/manifest.json" },
+          },
+        ],
+      },
+    });
+
+    const openBtn = [...host!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Open in Editor",
+    );
+    expect(openBtn).toBeDefined();
+
+    await act(async () => openBtn!.click());
+    expect(document.body.textContent).toContain("Prepare this video for the Editor?");
+    expect(calls.some((c) => c.url.includes("/materialize"))).toBe(false);
+
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Prepare & Open in Editor",
+    )!;
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls).toContainEqual({ url: "/api/review/assets/a1/v/1/materialize", method: "POST" });
+    expect(host!.querySelector("[data-editor-page]")).not.toBeNull();
+  });
+
+  it("keeps a direct Link with no modal for a materialized or legacy draft version", async () => {
+    await mount({
+      ...view,
+      asset: {
+        ...view.asset,
+        versions: [
+          {
+            ...version,
+            draft: { edit: "e1", name: "v1" },
+            symbolic: { generator: "closed_pipeline", materialized: true, manifestRef: "drafts/v1/manifest.json" },
+          },
+        ],
+      },
+    });
+
+    const link = [...host!.querySelectorAll<HTMLAnchorElement>("a")].find(
+      (a) => a.textContent?.trim() === "Open in Editor",
+    );
+    expect(link).toBeDefined();
+    expect(link!.getAttribute("href")).toBe("/editor/e1/v1");
+  });
+});
+

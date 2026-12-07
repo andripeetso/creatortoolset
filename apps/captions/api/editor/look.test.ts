@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
@@ -12,7 +12,8 @@ mkdirSync(scratch, { recursive: true });
 process.env.DATA_DIR = mkdtempSync(path.join(scratch, "editor-look-"));
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 
-const { extractOverlayPng, LOOK_MAX, lookAt, lookNotes, lookTimes, sheetsOf, spreadTimes, tileLabel, visibleAt } = await import("./look");
+const { extractOverlayPng, framingFilter, itemNeedsFraming, LOOK_MAX, lookAt, lookNotes, lookTimes, sheetsOf, spreadTimes, tileLabel, verifiedCompositedMp4, visibleAt } = await import("./look");
+const { previewFile, previewSigPath, renderPreview, timelineSignature } = await import("./preview");
 const { editDir, saveDraft, saveEdit } = await import("./store");
 const { writeServerWork } = await import("../work/server-work");
 const { isStillFile } = await import("../work/tasks/review");
@@ -416,7 +417,8 @@ describe("still image detection & lookAt integration", () => {
     expect(res.images).toHaveLength(1);
     expect(res.tiles).toHaveLength(1);
     expect(res.tiles[0]!.key).toBe("V1:0");
-    expect(res.notes).toEqual(["Raw source frames: active zoom/reframe/crop are not composited in quick look."]);
+    expect(res.source).toBe("staged_framed");
+    expect(res.notes).toBeUndefined();
 
     // Direct REVIEW_FRAME call on a .png with at: 5 and NO explicit still flag still succeeds via extension detection
     const { startTask, dropTask } = await import("../work/tasks");
@@ -706,4 +708,323 @@ describe("still image detection & lookAt integration", () => {
     const abortedRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5], signal: ac.signal });
     expect(abortedRes.notes?.join(" ") ?? "").toContain("transparent overlays");
   });
+});
+
+describe("timelineSignature + composited / staged_framed lookAt", () => {
+  it("timelineSignature is deterministic (key-order invariant) and sensitive to framing, timing, source, grade, opacity, mute, and canvas", () => {
+    const base = timeline();
+    const sigBase = timelineSignature(base);
+    expect(sigBase).toMatch(/^[a-f0-9]{64}$/);
+
+    // Same timeline with reversed object key order -> identical digest
+    const reordered: Timeline = {
+      markers: [],
+      tracks: {
+        A3: base.tracks.A3,
+        A2: base.tracks.A2,
+        A1: base.tracks.A1,
+        V2: base.tracks.V2,
+        V1: {
+          items: base.tracks.V1.items.map((it) => ({ rec: it.rec, len: it.len, in: it.in, src: it.src })),
+          name: base.tracks.V1.name,
+        },
+      },
+      sources: {
+        card: base.sources.card,
+        broll: base.sources.broll,
+        clip: base.sources.clip,
+      },
+      height: base.height,
+      width: base.width,
+      fps: base.fps,
+      name: base.name,
+    } as unknown as Timeline;
+    expect(timelineSignature(reordered)).toBe(sigBase);
+
+    const mutate = (fn: (t: Timeline) => void) => {
+      const clone = structuredClone(base);
+      fn(clone);
+      return timelineSignature(clone);
+    };
+
+    expect(mutate((t) => { t.width = 1080; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.height = 1920; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.fps = 30; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.rec = 5; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.in = 510; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.len = 90; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.src = "broll"; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.sources.clip!.rev = 2; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.zoom = 1.25; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.pan = 0.2; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.items[0]!.tilt = -0.15; })).not.toBe(sigBase);
+    type ExtendedItem = Omit<Item, "crop"> & { crop?: Item["crop"] | [number, number, number, number]; fit?: string; grade?: unknown; opacity?: number; mute?: boolean };
+    const ext = (t: Timeline) => t.tracks.V1.items[0] as unknown as ExtendedItem;
+    expect(mutate((t) => { ext(t).crop = [0.1, 0, 0, 0]; })).not.toBe(sigBase);
+    expect(mutate((t) => { ext(t).fit = "contain"; })).not.toBe(sigBase);
+    expect(mutate((t) => { ext(t).grade = { exposure: 0.4 }; })).not.toBe(sigBase);
+    expect(mutate((t) => { ext(t).opacity = 0.7; })).not.toBe(sigBase);
+    expect(mutate((t) => { ext(t).mute = true; })).not.toBe(sigBase);
+    expect(mutate((t) => { t.tracks.V1.mute = true; })).not.toBe(sigBase);
+  });
+
+  it("framingFilter and itemNeedsFraming recognize zoom/pan/tilt/crop/fit transforms", () => {
+    const tl = timeline();
+    expect(itemNeedsFraming(item("clip", 0, 50))).toBe(false);
+    expect(itemNeedsFraming(item("clip", 0, 50, 0, { zoom: 1.5 }))).toBe(true);
+    expect(itemNeedsFraming(item("clip", 0, 50, 0, { pan: 0.25 }))).toBe(true);
+    expect(itemNeedsFraming(item("clip", 0, 50, 0, { tilt: -0.2 }))).toBe(true);
+    expect(itemNeedsFraming(item("clip", 0, 50, 0, { crop: [0.1, 0, 0.1, 0] } as unknown as Partial<Item>))).toBe(true);
+    expect(itemNeedsFraming(item("clip", 0, 50, 0, { fit: "contain" } as unknown as Partial<Item>))).toBe(true);
+    const vf = framingFilter(tl, item("clip", 0, 50, 0, { zoom: 2, pan: 0.5, tilt: -0.5 }), 0, { tile: 320 });
+    expect(vf).toContain("scale=");
+    expect(vf).toContain("crop=");
+    expect(vf).toContain("pad=320:180:");
+  });
+
+  it.skipIf(!hasFfmpeg)(
+    "renderPreview writes .sig, lookAt uses composited preview when .sig matches, rejects stale preview after mutation, and supports filed Review MP4",
+    async () => {
+      const editId = randomUUID();
+      const projectId = "ws-composited-look";
+      writeServerWork({ on: true, projectIds: [projectId] });
+
+      // Create a solid blue source still
+      const cardDir = path.join(editDir(editId), "cards");
+      mkdirSync(cardDir, { recursive: true });
+      const bluePng = path.join(cardDir, "blue.png");
+      const c = createCanvas(320, 180);
+      const g = c.getContext("2d");
+      g.fillStyle = "#0033ff";
+      g.fillRect(0, 0, 320, 180);
+      writeFileSync(bluePng, await c.encode("png"));
+
+      await saveEdit({
+        id: editId,
+        workspaceId: "tester",
+        projectId,
+        createdBy: "tester",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        name: "Composited look test",
+        brief: "",
+        script: "",
+        versions: 1,
+        targetS: 0,
+        brollCollectionId: null,
+        framing: { punch: 1 },
+        flags: {},
+        sources: [],
+        bundle: BUILT_IN_BUNDLE,
+      });
+
+      const tl: Timeline = {
+        name: "comp-cut",
+        fps: 25,
+        width: 320,
+        height: 180,
+        sources: {
+          still: { name: "Blue Slide", fps: 25, versionId: "still", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/blue.png" },
+        },
+        tracks: {
+          V1: { name: "V1", items: [item("still", 0, 50, 0, { grade: { exposure: 0.2 } } as Partial<Item>)] },
+          V2: { name: "V2", items: [] },
+          A1: { name: "A1", items: [] },
+          A2: { name: "A2", items: [] },
+          A3: { name: "A3", items: [] },
+        },
+        markers: [],
+      };
+      await saveDraft(editId, "v1", { timeline: tl, notes: [] });
+
+      // 1) renderPreview writes preview.mp4 AND matching preview.sig atomically
+      const prevOut = previewFile(editId, "v1");
+      const sigOut = previewSigPath(editId, "v1");
+      mkdirSync(path.dirname(prevOut), { recursive: true });
+      await renderPreview(tl, { still: bluePng }, prevOut);
+      expect(existsSync(prevOut)).toBe(true);
+      expect(existsSync(sigOut)).toBe(true);
+      expect(readFileSync(sigOut, "utf8").trim()).toBe(timelineSignature(tl));
+      expect(verifiedCompositedMp4(editId, "v1", tl)).toBe(prevOut);
+
+      // Overwrite preview.mp4 with a distinctive solid-GREEN MP4 while keeping matching .sig
+      // so we can prove lookAt extracted from the composited MP4 rather than the blue source still.
+      const greenProc = spawnSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=#00ee00:s=320x180:d=2:r=25",
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", prevOut,
+      ]);
+      expect(greenProc.status).toBe(0);
+
+      const sampleCenterRgb = async (jpegBase64: string) => {
+        const img = await loadImage(Buffer.from(jpegBase64, "base64"));
+        const sc = createCanvas(img.width, img.height);
+        const sg = sc.getContext("2d");
+        sg.drawImage(img, 0, 0);
+        // Tile 0 sits at x=[0..256), y=[20..276); 16:9 frame box is 256x144 centered at y=76..220
+        const px = sg.getImageData(128, 148, 1, 1).data;
+        return { r: px[0]!, g: px[1]!, b: px[2]! };
+      };
+
+      // 2) Matching .sig -> lookAt reads composited preview.mp4 (GREEN), source: "composited", no raw-frame notes
+      const compRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+      expect(compRes.source).toBe("composited");
+      expect(compRes.notes).toBeUndefined();
+      expect(compRes.images).toHaveLength(1);
+      const greenPx = await sampleCenterRgb(compRes.images[0]!);
+      expect(greenPx.g).toBeGreaterThan(170);
+      expect(greenPx.b).toBeLessThan(80);
+
+      // 3) Mutate draft.json with render: false (zoom changes -> .sig mismatch) -> NEVER reads stale green MP4
+      const mutatedTl: Timeline = structuredClone(tl);
+      mutatedTl.tracks.V1.items[0]!.zoom = 1.4;
+      await saveDraft(editId, "v1", { timeline: mutatedTl, notes: [] });
+      expect(verifiedCompositedMp4(editId, "v1", mutatedTl)).toBeNull();
+
+      const staleFallback = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+      expect(staleFallback.source).toBe("staged_framed");
+      const bluePx = await sampleCenterRgb(staleFallback.images[0]!);
+      expect(bluePx.b).toBeGreaterThan(170);
+      expect(bluePx.g).toBeLessThan(90);
+
+      // 4) Missing .sig even with original timeline -> also refuses preview.mp4
+      await saveDraft(editId, "v1", { timeline: tl, notes: [] });
+      rmSync(sigOut, { force: true });
+      expect(verifiedCompositedMp4(editId, "v1", tl)).toBeNull();
+
+      // 5) Filed Review MP4 matching filedAs -> lookAt extracts from Review MP4 as source: "composited"
+      const { saveFiled, saveStep } = await import("./store");
+      const { sourcePath } = await import("../review");
+      const filedAssetId = `rev_${randomUUID().slice(0, 8)}`;
+      const filedVideo = sourcePath(filedAssetId, 1);
+      mkdirSync(path.dirname(filedVideo), { recursive: true });
+      const redProc = spawnSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=#ee0000:s=320x180:d=2:r=25",
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-f", "mp4", filedVideo,
+      ]);
+      expect(redProc.status).toBe(0);
+      rmSync(prevOut, { force: true });
+      await saveFiled(editId, filedAssetId, 1, { variant: "v1", timeline: tl });
+      await saveStep(editId, "review", { v1: { assetId: filedAssetId, n: 1 } });
+
+      expect(verifiedCompositedMp4(editId, "v1", tl)).toBe(filedVideo);
+      const filedRes = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+      expect(filedRes.source).toBe("composited");
+      expect(filedRes.notes).toBeUndefined();
+      const redPx = await sampleCenterRgb(filedRes.images[0]!);
+      expect(redPx.r).toBeGreaterThan(170);
+      expect(redPx.b).toBeLessThan(80);
+    },
+    30_000,
+  );
+
+  it.skipIf(!hasFfmpeg)(
+    "staged_framed applies zoom, pan, tilt, and 4-edge crop accurately to extracted frames",
+    async () => {
+      const editId = randomUUID();
+      const projectId = "ws-framed-look";
+      writeServerWork({ on: true, projectIds: [projectId] });
+
+      // 4-quadrant image (320x180):
+      // top-left: RED (#ff0000), top-right: GREEN (#00ff00)
+      // bottom-left: BLUE (#0000ff), bottom-right: YELLOW (#ffff00)
+      const cardDir = path.join(editDir(editId), "cards");
+      mkdirSync(cardDir, { recursive: true });
+      const quadPng = path.join(cardDir, "quad.png");
+      const c = createCanvas(320, 180);
+      const g = c.getContext("2d");
+      g.fillStyle = "#ff0000";
+      g.fillRect(0, 0, 160, 90);
+      g.fillStyle = "#00ff00";
+      g.fillRect(160, 0, 160, 90);
+      g.fillStyle = "#0000ff";
+      g.fillRect(0, 90, 160, 90);
+      g.fillStyle = "#ffff00";
+      g.fillRect(160, 90, 160, 90);
+      writeFileSync(quadPng, await c.encode("png"));
+
+      await saveEdit({
+        id: editId,
+        workspaceId: "tester",
+        projectId,
+        createdBy: "tester",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        name: "Framing look test",
+        brief: "",
+        script: "",
+        versions: 1,
+        targetS: 0,
+        brollCollectionId: null,
+        framing: { punch: 1 },
+        flags: {},
+        sources: [],
+        bundle: BUILT_IN_BUNDLE,
+      });
+
+      const runWith = async (extra: Partial<Item>) => {
+        const tl: Timeline = {
+          name: "frame-cut",
+          fps: 25,
+          width: 320,
+          height: 180,
+          sources: {
+            quad: { name: "Quad", fps: 25, versionId: "quad", tc: 0, dur: 0, w: 320, h: 180, mediaKind: "image", file: "cards/quad.png" },
+          },
+          tracks: {
+            V1: { name: "V1", items: [item("quad", 0, 50, 0, extra)] },
+            V2: { name: "V2", items: [] },
+            A1: { name: "A1", items: [] },
+            A2: { name: "A2", items: [] },
+            A3: { name: "A3", items: [] },
+          },
+          markers: [],
+        };
+        await saveDraft(editId, "v1", { timeline: tl, notes: [] });
+        const res = await lookAt(editId, "v1", { actor: "tester", times: [0.5] });
+        expect(res.source).toBe("staged_framed");
+        expect(res.notes).toBeUndefined();
+        const img = await loadImage(Buffer.from(res.images[0]!, "base64"));
+        const sc = createCanvas(img.width, img.height);
+        const sg = sc.getContext("2d");
+        sg.drawImage(img, 0, 0);
+        // Tile 0 sits at x=[0..256), y=[20..276); 16:9 frame box is 256x144 centered at y=76..220
+        const fw = 256;
+        const fh = 144;
+        const fy0 = 20 + (256 - fh) / 2;
+        const pxAt = (fx: number, fy: number) => {
+          const d = sg.getImageData(Math.floor(fw * fx), Math.floor(fy0 + fh * fy), 1, 1).data;
+          return { r: d[0]!, g: d[1]!, b: d[2]! };
+        };
+        return { img, pxAt };
+      };
+
+      // zoom=2, pan=+160, tilt=-90 moves top-left RED quadrant into center of 320x180 canvas
+      const topLeft = await runWith({ zoom: 2, pan: 160, tilt: -90 });
+      const tlCenter = topLeft.pxAt(0.5, 0.5);
+      expect(tlCenter.r).toBeGreaterThan(180);
+      expect(tlCenter.g).toBeLessThan(70);
+      expect(tlCenter.b).toBeLessThan(70);
+
+      // zoom=2, pan=-160, tilt=+90 moves bottom-right YELLOW quadrant into center
+      const botRight = await runWith({ zoom: 2, pan: -160, tilt: 90 });
+      const brCenter = botRight.pxAt(0.5, 0.5);
+      expect(brCenter.r).toBeGreaterThan(180);
+      expect(brCenter.g).toBeGreaterThan(180);
+      expect(brCenter.b).toBeLessThan(70);
+
+      // 4-edge crop [left=0.5, top=0.5, right=0, bottom=0] masks out left & top halves (black), leaving bottom-right YELLOW intact
+      const cropped = await runWith({ crop: [0.5, 0.5, 0, 0] } as unknown as Partial<Item>);
+      const topLeftCropped = cropped.pxAt(0.25, 0.25);
+      expect(topLeftCropped.r).toBeLessThan(30);
+      expect(topLeftCropped.g).toBeLessThan(30);
+      expect(topLeftCropped.b).toBeLessThan(30);
+      const botRightKept = cropped.pxAt(0.75, 0.75);
+      expect(botRightKept.r).toBeGreaterThan(180);
+      expect(botRightKept.g).toBeGreaterThan(180);
+      expect(botRightKept.b).toBeLessThan(70);
+    },
+    30_000,
+  );
 });

@@ -2,9 +2,11 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
 import { AlertCircle, ChevronRight, Loader2, MoreHorizontal, Save, Upload } from "lucide-react";
-import { hasLocalSources, isLocalSource, type Draft, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
+import { hasLocalSources, isLocalSource, type Edit, type Renders, type TimelineSource } from "@contracts/editor";
+import { isSymbolicUnmaterialized } from "@contracts/closed-manifest";
 import type { AssetCard, LibrarySummary } from "@contracts/library";
 import { AppBar } from "@/components/AppBar";
+import { MaterializeGuardCard } from "@/components/MaterializeConfirmDialog";
 import { NleEditor, type NleControl, type NleFile } from "@/components/nle/NleEditor";
 import { PickFiles } from "@/components/nle/NleMediaPool";
 import { Picture } from "@/components/Picture";
@@ -34,7 +36,7 @@ import {
   type NativeEditorEvent,
   type NativeViewport,
 } from "@/lib/native-editor";
-import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, nlePending, nleReply, saveTimeline, type NleAsk } from "@/lib/editor";
+import { duplicateVersion, editProxies, ensureEditProxies, exportUrl, getDraft, getEdit, markVersion, nlePending, nleReply, saveTimeline, type EditorDraft, type NleAsk } from "@/lib/editor";
 import { onImported } from "@/lib/import-queue";
 import { listAssets, useLibraryChanges } from "@/lib/library";
 import { useCachedLoad } from "@/lib/local-cache";
@@ -150,14 +152,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   nativePhaseRef.current = nativePhase;
   const pendingNativeMutationsRef = useRef<NativeMutation[]>([]);
 
+  const [draft, setDraft] = useState<EditorDraft | null>(null);
+  const [draftFetchRev, setDraftFetchRev] = useState(0);
+  const [reloadRev, setReloadRev] = useState(0);
+  const [pendingDraft, setPendingDraft] = useState<EditorDraft | null>(null);
+  const unmaterializedSymbolic = isSymbolicUnmaterialized(draft?.symbolic);
   const inNativeMode = nativePhase !== "off";
   const showWebEditor = !inNativeMode;
   // the editor is drawn under the slot: only now does the page paint nothing there
-  const showNative = nativePhase === "open";
-
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [reloadRev, setReloadRev] = useState(0);
-  const [pendingDraft, setPendingDraft] = useState<Draft | null>(null);
+  const showNative = nativePhase === "open" && !unmaterializedSymbolic;
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const unsavedRef = useRef(unsaved);
@@ -172,7 +175,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
   liveTlRef.current = liveTl;
   const [funnel, setFunnel] = useState<{ open: boolean; reason: IngestReason; after?: () => void }>({ open: false, reason: "manual" });
   // the Review version that is exactly the saved timeline
-  const [filed, setFiled] = useState<Draft["filed"]>(null);
+  const [filed, setFiled] = useState<EditorDraft["filed"]>(null);
   // what the server said of each library clip's proxy (none until it answers): on its way ("light": its original plays
   // meanwhile), there ("proxied": /play gives it), or not made. A clip whose proxy lands gets a new retryRev, so NlePlayer
   // loads /play again and plays it
@@ -281,6 +284,10 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
           if (gone) return;
           setDraft(d);
           setFiled(d.filed ?? null);
+          if (isSymbolicUnmaterialized(d.symbolic)) {
+            sendViewport(HIDDEN);
+            return;
+          }
           const dirty = Boolean(status.dirty);
           setNativeDirty(dirty);
           setUnsaved(dirty ? "Unsaved edits" : "");
@@ -291,8 +298,13 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
         }
         const bundle = await fetchNativeBundle(id, name);
         if (gone) return;
-        setDraft(bundle.draft);
-        setFiled(bundle.draft.filed ?? null);
+        const bundleDraft = bundle.draft as EditorDraft;
+        setDraft(bundleDraft);
+        setFiled(bundleDraft.filed ?? null);
+        if (isSymbolicUnmaterialized(bundleDraft.symbolic)) {
+          sendViewport(HIDDEN);
+          return;
+        }
         asked = true;
         const opened = await openNativeEditor({ editId: id, draftName: name, bundle, rect: readViewport(hostSlotRef.current) });
         if (gone) return;
@@ -361,15 +373,15 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       setFiled(d.filed ?? null);
     }, (x) => !gone && setLoadError(message(x)));
     return () => void (gone = true);
-  }, [id, name, showWebEditor]);
+  }, [id, name, showWebEditor, draftFetchRev]);
 
   useEffect(() => {
-    if (!draft || !showWebEditor) return;
+    if (!draft || !showWebEditor || unmaterializedSymbolic) return;
     const versions = [...new Set(Object.entries(draft.timeline.sources).flatMap(([k, s]) => (s.file || isLocalSource(s) ? [] : [String(s.versionId ?? k)])))];
     seenSources.current = new Set(versions);
     setVersions(versions);
     ensureProxies(versions);
-  }, [draft, showWebEditor, ensureProxies]);
+  }, [draft, showWebEditor, unmaterializedSymbolic, ensureProxies]);
 
   const waitingRef = useRef(waiting);
   waitingRef.current = waiting;
@@ -377,7 +389,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     if (showWebEditor && waitingRef.current.length) ensureProxies(waitingRef.current, { check: true });
   });
 
-  const initial = useMemo(() => (draft ? toNle(draft.timeline) : null), [draft]);
+  const initial = useMemo(() => (draft && !unmaterializedSymbolic ? toNle(draft.timeline) : null), [draft, unmaterializedSymbolic]);
   useEffect(() => {
     if (!initial) return;
     files.hydrate(initial);
@@ -400,8 +412,9 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
       if (gone) return;
       setFiled(d.filed ?? null);
       if (!showWebEditor || !draftRef.current) return;
+      const symbolicChanged = isSymbolicUnmaterialized(draftRef.current.symbolic) !== isSymbolicUnmaterialized(d.symbolic);
       const nextJson = JSON.stringify(d.timeline);
-      if (nextJson === JSON.stringify(draftRef.current.timeline) || nextJson === savedTimelineJsonRef.current) return;
+      if (!symbolicChanged && (nextJson === JSON.stringify(draftRef.current.timeline) || nextJson === savedTimelineJsonRef.current)) return;
       if (!unsavedRef.current) {
         savedTimelineJsonRef.current = null;
         setPendingDraft(null);
@@ -721,11 +734,17 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     const s = tl.sources[src];
     if (!s) return null;
     if (typeof s.file === "string") {
-      const m = /^cards\/(v[1-9]|m[1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.(mp4|webm)$/.exec(s.file);
-      if (!m) return null;
       const q = typeof s.rev === "number" && s.rev > 0 ? `?r=${encodeURIComponent(String(s.rev))}` : "";
-      const base = `/api/editor/${encodeURIComponent(id)}/cards/${encodeURIComponent(m[1]!)}/${encodeURIComponent(m[2]!)}`;
-      return { url: `${base}/clip${q}`, thumb: `${base}/still${q}` };
+      const cardMatch = /^cards\/(v[1-9]|m[1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.(mp4|webm)$/.exec(s.file);
+      if (cardMatch) {
+        const base = `/api/editor/${encodeURIComponent(id)}/cards/${encodeURIComponent(cardMatch[1]!)}/${encodeURIComponent(cardMatch[2]!)}`;
+        return { url: `${base}/clip${q}`, thumb: `${base}/still${q}` };
+      }
+      const bakedMatch = /^baked\/(v[1-9]|m[1-9]\d?)\/([a-zA-Z0-9._-]+\.(mp4|webm|wav))$/.exec(s.file);
+      if (bakedMatch) {
+        return { url: `/api/editor/${encodeURIComponent(id)}/baked/${encodeURIComponent(bakedMatch[1]!)}/${encodeURIComponent(bakedMatch[2]!)}${q}` };
+      }
+      return null;
     }
     if (isLocalSource(s)) return files.urlForLocal(src, s);
     const ver = String(s.versionId ?? src);
@@ -899,7 +918,26 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
             if (after) after();
           }}
         />
-        {inNativeMode ? (
+        {unmaterializedSymbolic && draft ? (
+          <MaterializeGuardCard
+            target={{ kind: "draft", editId: id, variant: name }}
+            alreadyRunning={Boolean(draft.symbolic?.materializing)}
+            backHref={filed ? `/review/${encodeURIComponent(filed.assetId)}?v=${filed.n}` : `/editor/${encodeURIComponent(id)}`}
+            backLabel={filed ? "Back to Review" : "Back"}
+            onReady={(editorHref) => {
+              void edit.refresh().catch(() => {});
+              const expected = `/editor/${encodeURIComponent(id)}/${encodeURIComponent(name)}`;
+              const raw = `/editor/${id}/${name}`;
+              if (editorHref && editorHref !== expected && editorHref !== raw) {
+                navigate(editorHref, { replace: true });
+              } else if (inNativeMode) {
+                setNativeRetry((n) => n + 1);
+              } else {
+                setDraftFetchRev((n) => n + 1);
+              }
+            }}
+          />
+        ) : inNativeMode ? (
           <>
             {/* the Mac app draws the editor under this: while it is open nothing is painted here, up to <html> (index.css) */}
             <div ref={hostSlotRef} data-editor-slot={showNative ? "open" : ""} className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-3${showNative ? "" : " bg-background"}`}>

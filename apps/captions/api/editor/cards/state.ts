@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { EditCards, VideoOverlayTrackId } from "../../../contracts/editor";
@@ -43,6 +43,21 @@ export const STILLS = ["first", "middle", "last"] as const;
 
 export type CardMode = "cutaway" | "overlay";
 export type CardExt = "mp4" | "webm";
+
+/** Visual impact cue emitted by a card script (`card.cue?.(atSeconds, kind, label)`) for exact SFX placement. */
+export interface CardCue {
+  /** Seconds from the card's start (`0 <= at <= card.seconds`). */
+  at: number;
+  /** Cue kind (e.g. "pop", "whoosh", "tear", "impact", "chime"). */
+  kind: string;
+  /** Optional human-readable description of the visual moment (e.g. "gift lands"). */
+  label?: string;
+}
+
+/** Maximum number of cues retained per card. */
+export const MAX_CARD_CUES = 100;
+/** Deduplication window in seconds for cues of the same kind. */
+export const CARD_CUE_DEDUPE_S = 0.04;
 
 export interface PlannedCard {
   /** c1..c24 */
@@ -157,6 +172,80 @@ export function cardScriptFile(editId: string, variant: string, id: string): str
 export function cardAudioFile(editId: string, variant: string, id: string): string | null {
   if (!VARIANT.test(variant) || !CARD_ID_RE.test(id)) return null;
   return path.join(cardsDir(editId, variant), "audio", `${id}.json`);
+}
+/** Optional per-card visual impact cues sidecar (`cards/<variant>/<cardId>.cues.json`). */
+export function cardCuesFile(editId: string, variant: string, cardId: string, createDir = false): string | null {
+  if (!VARIANT.test(variant) || !CARD_ID_RE.test(cardId)) return null;
+  const dir = cardsDir(editId, variant);
+  if (createDir) mkdirSync(dir, { recursive: true });
+  return path.join(dir, `${cardId}.cues.json`);
+}
+
+/**
+ * Validates and normalizes raw card cues:
+ * - keeps finite `0 <= at <= maxSeconds` with non-empty `kind`
+ * - sorts by `at` ascending (tie-breaking by `kind`)
+ * - deduplicates cues of the same `kind` within `CARD_CUE_DEDUPE_S` (0.04 s)
+ * - caps at `MAX_CARD_CUES` (100)
+ */
+export function normalizeCardCues(raw: unknown, maxSeconds: number): CardCue[] {
+  if (!Number.isFinite(maxSeconds) || maxSeconds < 0) return [];
+  const capSeconds = Math.min(MAX_CARD_SECONDS, maxSeconds);
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { cues?: unknown }).cues)
+      ? (raw as { cues: unknown[] }).cues
+      : [];
+  const parsed: CardCue[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { at?: unknown; kind?: unknown; label?: unknown };
+    if (typeof rec.at !== "number" || !Number.isFinite(rec.at)) continue;
+    if (rec.at < 0 || rec.at > capSeconds) continue;
+    const kind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase().slice(0, 40) : "";
+    if (!kind) continue;
+    const at = Math.round(rec.at * 1000) / 1000;
+    const label = typeof rec.label === "string" ? rec.label.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+    parsed.push(label ? { at, kind, label } : { at, kind });
+  }
+  parsed.sort((a, b) => a.at - b.at || a.kind.localeCompare(b.kind));
+  const out: CardCue[] = [];
+  const lastByKind = new Map<string, number>();
+  for (const cue of parsed) {
+    const prevAt = lastByKind.get(cue.kind);
+    if (prevAt !== undefined && cue.at - prevAt <= CARD_CUE_DEDUPE_S + 1e-9) continue;
+    lastByKind.set(cue.kind, cue.at);
+    out.push(cue);
+    if (out.length >= MAX_CARD_CUES) break;
+  }
+  return out;
+}
+
+/** Reads and normalizes persisted cues for one card (`cards/<variant>/<cardId>.cues.json`); returns `[]` when absent or unreadable. */
+export function readCardCues(editId: string, variant: string, cardId: string, maxSeconds = MAX_CARD_SECONDS): CardCue[] {
+  const file = cardCuesFile(editId, variant, cardId);
+  if (!file) return [];
+  try {
+    return normalizeCardCues(JSON.parse(readFileSync(file, "utf8")), maxSeconds);
+  } catch {
+    return [];
+  }
+}
+
+/** Normalizes and atomically writes cues for one card (`cards/<variant>/<cardId>.cues.json`). */
+export async function writeCardCues(
+  editId: string,
+  variant: string,
+  cardId: string,
+  cues: unknown,
+  maxSeconds = MAX_CARD_SECONDS,
+): Promise<CardCue[]> {
+  const file = cardCuesFile(editId, variant, cardId);
+  if (!file) return [];
+  const normalized = normalizeCardCues(cues, maxSeconds);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeJsonAtomic(file, normalized);
+  return normalized;
 }
 /** The notes on one version's look sheets that make the cards again; then the go, or Make cards again. */
 export const MAX_SHEET_NOTES = 5;

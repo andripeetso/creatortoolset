@@ -1,0 +1,90 @@
+/**
+ * Closed-first manifest and symbolic timeline contracts.
+ *
+ * A closed generator renders a finished master video together with a lightweight
+ * symbolic manifest so Review can open immediately without splitting into full
+ * editable tracks first. Materializing into full Editor tracks happens on demand
+ * (or as a second pass when `WorkPrefs.timelineMode === "always_materialize"`).
+ */
+
+export type ClosedGenerator =
+  | "closed_pipeline"
+  | "unified_canvas"
+  | "animator"
+  | "plan_render"
+  | "external_closed";
+
+export type SymbolKind =
+  | "scene"
+  | "cut"
+  | "broll"
+  | "graphic"
+  | "effect"
+  | "voice"
+  | "music"
+  | "sfx";
+
+export interface ClosedSymbol {
+  id: string;
+  kind: SymbolKind;
+  track: string;
+  label: string;
+  startFrame: number;
+  durationFrames: number;
+  requiresBake?: boolean;
+  src?: string;
+  inSec?: number;
+  gainDb?: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface ClosedManifest {
+  version: 1;
+  generator: ClosedGenerator;
+  width: number;
+  height: number;
+  fps: number;
+  durationFrames: number;
+  masterPath?: string;
+  recipeRef: string;
+  symbols: ClosedSymbol[];
+  markers?: { frame: number; label: string; color?: string }[];
+  createdAt: number;
+}
+
+export interface SymbolicDelta {
+  symbolId?: string;
+  key: string;
+  track: string;
+  label?: string;
+  action:
+    | "trim_head"
+    | "trim_tail"
+    | "delete"
+    | "reorder"
+    | "mute"
+    | "gain"
+    | "speed"
+    | "placeholder"
+    | "comment";
+  deltaFrames?: number;
+  atFrame?: number;
+  toFrame?: number;
+  gainDb?: number;
+  rate?: number;
+  text?: string;
+}
+
+export interface SymbolicMeta {
+  generator: ClosedGenerator;
+  materialized: boolean;
+  manifestRef: string;
+  editId?: string;
+  variant?: string;
+  materializing?: boolean;
+}
+
+/** True only when symbolic metadata is present and has not yet been materialized (missing metadata reads as legacy materialized). */
+export function isSymbolicUnmaterialized(meta?: Pick<SymbolicMeta, "materialized"> | null): boolean {
+  return Boolean(meta && !meta.materialized);
+}

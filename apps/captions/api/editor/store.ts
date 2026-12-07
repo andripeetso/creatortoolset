@@ -10,6 +10,7 @@ import { pluginEditFlags } from "../lib/plugin";
 import type { EditStepChoice } from "../../contracts/editor-steps";
 import type { EditStyleCopy, WorkingSize } from "../../contracts/editor-styles";
 import type { Coverage, Critique, EditPlan } from "../../contracts/edit-plan";
+import type { SymbolicMeta } from "../../contracts/closed-manifest";
 import { cardsView, readCards } from "./cards/state";
 import { downloadsAsk, waitLine } from "./reach";
 import { passesView } from "./passes";
@@ -295,6 +296,8 @@ export interface DraftFile {
   /** the look, or the fix after it, could not be made (a usage limit, no AI connected, a failure): the cut went to
    *  Review as it was, and this line says so on its Review version (critique.ts) */
   unchecked?: string;
+  /** closed-first symbolic metadata when the draft is backed by a closed manifest before materialization */
+  symbolic?: SymbolicMeta;
   /** monotonic revision incremented on every saveDraft() for optimistic concurrency; legacy files default to 0 */
   rev?: number;
 }
@@ -1147,7 +1150,7 @@ export function summaryOf(e: EditMeta, drafts?: string[]): EditSummary {
   // a step the person stopped is saved as failed with "Stopped" (worker.ts): `stopped` keeps it off Home's failed list
   // active rows beat higher-id rows from an earlier run because reruns update edit_jobs in place (UNIQUE(version_id, kind))
   const row = libraryDb()
-    .prepare("SELECT id, kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, id DESC LIMIT 1")
+    .prepare("SELECT id, kind, state, error = 'Stopped' AS stopped FROM edit_jobs WHERE edit_id = ? AND kind != 'materialize' ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, id DESC LIMIT 1")
     .get(e.id) as
     { id: number; kind: EditJob["kind"]; state: EditJob["state"]; stopped: number | null } | undefined;
   const last = row ? { id: row.id, kind: row.kind, state: row.state, ...(row.stopped ? { stopped: true as const } : {}) } : null;
@@ -1193,7 +1196,7 @@ export function viewOf(e: EditMeta, viewer = ownerOf(e)): Edit {
   const drafts = draftNames(e.id);
   const cards = cardsView(e.id, drafts);
   const jobs = jobsOf(e.id);
-  const passes = passesView(e, drafts, jobs.some((j) => j.state === "queued" || j.state === "running"));
+  const passes = passesView(e, drafts, jobs.some((j) => j.kind !== "materialize" && (j.state === "queued" || j.state === "running")));
   const stepDefs = availableSteps(viewer);
   const owner = ownerOf(e);
   const rawPreviews = readStep(e.id, "review") ?? {};

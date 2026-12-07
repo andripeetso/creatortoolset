@@ -32,6 +32,11 @@ export const MAC_PERMISSIONS = ["ask", "auto", "allow"] as const;
 export type MacPermissionMode = (typeof MAC_PERMISSIONS)[number];
 export const DEFAULT_MAC_PERMISSIONS: MacPermissionMode = "auto";
 
+/** Whether closed AI edits stay symbolic until opened in Editor or automatically materialize as a second pass after Review filing. */
+export const TIMELINE_MODES = ["symbolic_first", "always_materialize"] as const;
+export type TimelineMode = (typeof TIMELINE_MODES)[number];
+export const DEFAULT_TIMELINE_MODE: TimelineMode = "symbolic_first";
+
 export interface WorkPrefs {
   talk: (typeof TALK)[number];
   check: (typeof CHECK)[number];
@@ -47,6 +52,11 @@ export interface WorkPrefs {
   snoozeLimited?: boolean;
   /** When the assistant asks before running commands or changing files on the computer (absent = "auto"). */
   macPermissions?: MacPermissionMode;
+  /**
+   * Closed-first timeline mode (absent = "symbolic_first").
+   * "always_materialize" always runs strictly as a 2nd pass after Review filing.
+   */
+  timelineMode?: TimelineMode;
   /** The editor's key preset (absent = default). */
   keyPreset?: (typeof KEY_PRESETS)[number];
   /** The editor's keys changed over the preset: chord → command id, "" = none. */

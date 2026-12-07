@@ -38,7 +38,7 @@ import {
 } from "./lib/uploads";
 import { env } from "./lib/env";
 import { clipReadyToEdit, createProjectFromFile, linkOrCopy } from "./projects";
-import { findUser, mayUse, USERNAME_RE, type SessionUser } from "./users";
+import { findUser, mayChange, mayUse, USERNAME_RE, type SessionUser } from "./users";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { inProjectOf, projectOf, sharedTo } from "./lib/project-of";
 import { memberIn, memberRbacRole, workspacePermissionsOf, workspacesOf, type WorkspaceMember } from "./lib/workspaces";
@@ -58,6 +58,7 @@ import type { FrameInput, REVIEW_FRAME, Stroke } from "./work/tasks/review";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources, type TimelineView } from "../contracts/timeline-import";
 import { payloadError } from "../contracts/review-payload";
 import type { Critique } from "../contracts/edit-plan";
+import type { ClosedGenerator } from "../contracts/closed-manifest";
 import { writeJsonAtomic as writeJsonRaw } from "./lib/write-json";
 import { createBoundedPool, deleteReviewIndex, listReviewFromIndex, rebuildReviewIndexIfEmpty, upsertReviewIndex } from "./review-index";
 
@@ -106,6 +107,7 @@ const assetDir = (id: string) => path.join(ROOT, id);
 const metaPath = (id: string) => path.join(assetDir(id), "meta.json");
 const commentsPath = (id: string) => path.join(assetDir(id), "comments.json");
 const versionDir = (id: string, n: number) => path.join(assetDir(id), `v${n}`);
+export const reviewVersionDir = versionDir;
 export const sourcePath = (id: string, n: number) => path.join(versionDir(id, n), "source");
 const proxyPath = (id: string, n: number) => path.join(versionDir(id, n), "proxy.mp4");
 const thumbPath = (id: string, n: number) => path.join(versionDir(id, n), "thumb.jpg");
@@ -139,6 +141,15 @@ export const APPROVAL_MOVES: Moves<Approval> = {
 /** What a reviewer on the share link may set. */
 const REVIEWER_APPROVALS: Approval[] = ["changes", "approved"];
 
+/** Lightweight closed-first symbolic summary persisted on a Review version. */
+export interface VersionSymbolicSummary {
+  materialized: boolean;
+  generator: ClosedGenerator;
+  editId?: string;
+  variant?: string;
+  materializing?: boolean;
+}
+
 interface Version {
   n: number;
   /** Its Media Library version (toLibrary): stable while `n` changes with order, stack and unstack. */
@@ -165,6 +176,8 @@ interface Version {
   screen?: boolean;
   /** The timeline file from the editing app, kept as sent (v<n>/timeline); shows under the player. */
   timelineFile?: string;
+  /** Lightweight closed-first symbolic summary when this version's timeline is backed by a symbolic map. */
+  symbolic?: VersionSymbolicSummary;
   /** The AI Editor draft it previews, filed by a plug-in: managers see it; the draft's files come from the editor. `fails`: as `draft`'s. */
   edit?: { project: string; draft: string; fails?: Critique["fails"] };
   /** The app's own AI Editor draft it was rendered from (api/editor): its timeline's hand edits can be cut into the next version. `fails`: the shots the look before Review found still don't hold up. */
@@ -868,7 +881,7 @@ function ffmpeg(key: string, args: string[], duration = 0, onProgress?: (f: numb
   });
 }
 
-function setVersion(id: string, n: number, patch: Partial<Version>) {
+export function setVersion(id: string, n: number, patch: Partial<Version>) {
   return updateMeta(id, (m) => {
     const v = m.versions.find((x) => x.n === n);
     if (v) Object.assign(v, patch);
@@ -1645,6 +1658,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
       madeFrom: v.madeFrom,
       timeline: !!v.timelineFile,
       ...(manage && v.timelineFile ? { timelineFile: v.timelineFile } : {}),
+      ...(manage && v.symbolic ? { symbolic: v.symbolic } : {}),
       ...(manage && v.edit ? { edit: v.edit } : {}),
       ...(manage && v.draft ? { draft: v.draft } : {}),
       ...(manage && v.source ? { source: v.source } : {}),
@@ -2145,10 +2159,20 @@ export async function attachStems(id: string, n: number, set: StemSet, place: (d
 
 /** A plug-in files its own timeline view for a version (the AI Editor's draft): path-free, served as it is. */
 export async function fileTimelineView(id: string, n: number, name: string, view: TimelineView): Promise<void> {
+  await mkdir(versionDir(id, n), { recursive: true });
   const tmp = `${timelinePath(id, n)}.tmp-${randomUUID()}`;
   await writeFile(tmp, JSON.stringify(view));
   await rename(tmp, timelinePath(id, n));
-  await setVersion(id, n, { timelineFile: name });
+  const symbolic: VersionSymbolicSummary | undefined = view.symbolic
+    ? {
+        materialized: Boolean(view.symbolic.materialized),
+        generator: view.symbolic.generator,
+        ...(view.symbolic.editId ? { editId: view.symbolic.editId } : {}),
+        ...(view.symbolic.variant ? { variant: view.symbolic.variant } : {}),
+        ...(view.symbolic.materializing ? { materializing: true } : {}),
+      }
+    : undefined;
+  await setVersion(id, n, symbolic ? { timelineFile: name, symbolic } : { timelineFile: name });
 }
 
 /** A version's timeline from the editing app (OTIO, FCP 7 XML, FCPXML or EDL), owners only.
@@ -2176,6 +2200,118 @@ reviewApp.put("/assets/:id/v/:n/timeline", async (c) => {
   await rename(tmp, timelinePath(v.meta.id, n));
   const meta = await setVersion(v.meta.id, n, { timelineFile: name });
   return meta ? c.json(publicAsset(meta, true)) : c.json({ error: "Not found" }, 404);
+});
+
+/**
+ * Trigger on-demand Pass-2 materialization for a Review version ("Open in Editor"):
+ * - Manager-gated (`v.manage`).
+ * - If `version.draft` points to an existing Edit draft, delegates to the Editor materializer idempotently.
+ * - Else if a standalone symbolic `manifest.json` exists in `v<n>/`, bootstraps a linked Edit + symbolic draft,
+ *   copies the manifest to `drafts/v1.manifest.json`, links `version.draft`, and enqueues materialization.
+ * - Otherwise returns 404.
+ */
+reviewApp.post("/assets/:id/v/:n/materialize", async (c) => {
+  const v = await viewer(c);
+  const n = Number(c.req.param("n"));
+  const initialVersion = v?.manage ? v.meta.versions.find((x) => x.n === n) : undefined;
+  if (!v || !initialVersion) return c.json({ error: "Not found" }, 404);
+  const user = c.get("user");
+  if (!user || !mayUse(user, "editor") || !mayChange(user, "editor")) {
+    return c.json({ error: "AI Editor write access is required", code: "forbidden" }, 403);
+  }
+  const actor = user.username;
+
+  const [{ enqueueMaterialize }, { wakeEditorWorkers }, { createEdit, readEdit, saveDraft, saveStep }, { withVersionLock }] =
+    await Promise.all([
+      import("./editor/materialize"),
+      import("./editor/worker"),
+      import("./editor/store"),
+      import("./editor/cards/routes"),
+    ]);
+
+  return withVersionLock(`review:${v.meta.id}:${n}`, async () => {
+    const freshMeta = readMetaSync(v.meta.id) ?? v.meta;
+    const version = freshMeta.versions.find((x) => x.n === n);
+    if (!version) return c.json({ error: "Not found" }, 404);
+
+    if (version.draft) {
+      const linked = readEdit(version.draft.edit);
+      if (linked && !linked.trashedAt) {
+        const draftName = version.draft.name;
+        const res = await withVersionLock(`${linked.id}:${draftName}`, () => enqueueMaterialize(linked, draftName, actor));
+        if (res) {
+          if (res.status === "running") {
+            wakeEditorWorkers();
+            return c.json(res, 202);
+          }
+          return c.json(res, 200);
+        }
+      }
+    }
+
+    const [{ draftManifestPath, readClosedManifest, reviewManifestPath, writeClosedManifest }, { emptyTracks }] =
+      await Promise.all([import("./editor/symbolic"), import("./editor/timeline")]);
+    const manifest = readClosedManifest(reviewManifestPath(freshMeta.id, n));
+    if (!manifest) {
+      return c.json({ error: "No timeline or manifest available to materialize for this version" }, 404);
+    }
+
+    const projectId = await workspaceOfVideo(freshMeta);
+    const edit =
+      (await createEdit(actor, { name: freshMeta.name || `Review v${n}` }, false, projectId, homeOf(freshMeta.owner))) ??
+      (await createEdit(actor, { name: freshMeta.name || `Review v${n}` }, false, projectId, homeOf(actor)));
+    if (!edit) {
+      return c.json({ error: "Could not create an edit for this version" }, 500);
+    }
+
+    const srcFile = sourcePath(freshMeta.id, n);
+    const draftManifest =
+      manifest.masterPath || !existsSync(srcFile) ? manifest : { ...manifest, masterPath: srcFile };
+    await writeClosedManifest(draftManifestPath(edit.id, "v1"), draftManifest);
+
+    const timeline = {
+      name: `${edit.name} v1`,
+      fps: draftManifest.fps || version.fps || 25,
+      width: draftManifest.width || version.width || 1080,
+      height: draftManifest.height || version.height || 1920,
+      sources: {},
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    await saveDraft(edit.id, "v1", {
+      timeline,
+      notes: [],
+      symbolic: {
+        generator: draftManifest.generator,
+        materialized: false,
+        manifestRef: "drafts/v1.manifest.json",
+        editId: edit.id,
+        variant: "v1",
+        materializing: false,
+      },
+    });
+    await saveStep(edit.id, "review", { v1: { assetId: freshMeta.id, n, by: actor } });
+    await setVersion(freshMeta.id, n, {
+      draft: { edit: edit.id, name: "v1", by: actor },
+      symbolic: {
+        materialized: false,
+        generator: draftManifest.generator,
+        editId: edit.id,
+        variant: "v1",
+        materializing: true,
+      },
+    });
+
+    const res = await withVersionLock(`${edit.id}:v1`, () => enqueueMaterialize(edit, "v1", actor));
+    if (!res) {
+      return c.json({ error: "Could not enqueue materialization for this version" }, 500);
+    }
+    if (res.status === "running") {
+      wakeEditorWorkers();
+      return c.json(res, 202);
+    }
+    return c.json(res, 200);
+  });
 });
 
 /** Where an imported timeline's files are on the editor's computer ({ [src]: path }): managers only, never on a link

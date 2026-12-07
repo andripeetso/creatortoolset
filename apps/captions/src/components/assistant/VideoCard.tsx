@@ -3,7 +3,10 @@ import { useLocation, useNavigate } from "react-router";
 import { ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronRight, Loader2, MessageSquareText, Play, RotateCcw, Trash2, X } from "lucide-react";
 import type { AssistantMedia, CutState } from "@contracts/assistant";
 import type { DiscardCutResult } from "@contracts/editor";
+import { isSymbolicUnmaterialized } from "@contracts/closed-manifest";
+import { MaterializeConfirmDialog } from "@/components/MaterializeConfirmDialog";
 import { useChatMode, washTo } from "@/lib/chat-mode";
+import type { MaterializeTarget } from "@/lib/materialize";
 import { undoable } from "@/lib/undo";
 import { useFeedback } from "@/lib/review-feedback";
 import { FeedbackComments } from "./FeedbackComments";
@@ -176,6 +179,7 @@ function CutButtons({
   state,
   stage,
   open,
+  openHref,
   onReject,
   onDelete,
   rejecting,
@@ -186,6 +190,7 @@ function CutButtons({
   state?: CutState;
   stage: Stage;
   open: (e: MouseEvent, href: string) => void;
+  openHref: (href: string) => void;
   onReject?: () => void;
   onDelete?: () => void;
   rejecting: boolean;
@@ -193,6 +198,18 @@ function CutButtons({
 }) {
   const [passState, setPassState] = useState<"idle" | "busy" | "done">("idle");
   const [passError, setPassError] = useState("");
+  const [materializeOpen, setMaterializeOpen] = useState(false);
+  const unmaterializedSymbolic = isSymbolicUnmaterialized(cut.symbolic);
+  const materializeTarget: MaterializeTarget | null = unmaterializedSymbolic
+    ? (() => {
+        const ed = editorRef(cut.editor);
+        if (ed?.editId && ed.variant) return { kind: "draft", editId: ed.editId, variant: ed.variant };
+        if (cut.symbolic?.editId && cut.symbolic?.variant) {
+          return { kind: "draft", editId: cut.symbolic.editId, variant: cut.symbolic.variant };
+        }
+        return { kind: "review", assetId: cut.asset, version: cut.n };
+      })()
+    : null;
   const startNext = async () => {
     setPassState("busy");
     setPassError("");
@@ -215,17 +232,30 @@ function CutButtons({
     stage === "editor"
       ? "whitespace-nowrap border border-sky-500/60 bg-sky-500/10 text-foreground"
       : outline;
+  const onEditorClick = (e: MouseEvent) => {
+    if (!unmaterializedSymbolic) {
+      open(e, cut.editor!);
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    setMaterializeOpen(true);
+  };
   return (
     <div className="space-y-1 border-t border-border/60 px-2.5 py-2">
       <div className="flex flex-wrap items-center gap-1.5">
         <a href={media.href} onClick={(e) => open(e, media.href)} aria-current={stage === "review" ? "page" : undefined} className={`${btn} ${reviewBtn}`}>
           Open in Review
         </a>
-        {cut.editor && (
-          <a href={cut.editor!} onClick={(e) => open(e, cut.editor!)} aria-current={stage === "editor" ? "page" : undefined} className={`${btn} ${editorBtn}`}>
+        {cut.editor ? (
+          <a href={cut.editor!} onClick={onEditorClick} aria-current={stage === "editor" ? "page" : undefined} className={`${btn} ${editorBtn}`}>
             Open in Editor
           </a>
-        )}
+        ) : unmaterializedSymbolic ? (
+          <button type="button" onClick={() => setMaterializeOpen(true)} className={`${btn} ${editorBtn}`}>
+            Open in Editor
+          </button>
+        ) : null}
         {cut.next && (
           <button type="button" disabled={passState !== "idle" || rejecting} onClick={() => void startNext()} className={`${btn} ${primary} inline-flex items-center gap-1`}>
             <span className="truncate">{passState === "done" ? `Adding ${cut.next}` : `Add ${cut.next}`}</span>
@@ -263,6 +293,18 @@ function CutButtons({
         )}
       </div>
       {error && <p className="text-xs text-destructive">{error}</p>}
+      {unmaterializedSymbolic && (
+        <MaterializeConfirmDialog
+          open={materializeOpen}
+          target={materializeTarget}
+          alreadyRunning={Boolean(cut.symbolic?.materializing)}
+          onClose={() => setMaterializeOpen(false)}
+          onReady={(editorHref) => {
+            setMaterializeOpen(false);
+            openHref(editorHref);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -272,12 +314,14 @@ const COLLAPSED = new Set<CutState>(["replaced", "updating", "rejected", "remove
 function CutCard({
   media: v,
   open,
+  openHref,
   pathname,
   search,
   pageHidden,
 }: {
   media: AssistantMedia;
   open: (e: MouseEvent, href: string) => void;
+  openHref: (href: string) => void;
   pathname: string;
   search: string;
   pageHidden: boolean;
@@ -530,7 +574,7 @@ function CutCard({
           <FeedbackComments asset={cut.asset} n={cut.n} href={v.href} countHint={totalComments} />
         </div>
       )}
-      <CutButtons media={v} cut={cut} state={state} stage={stage} open={open} onReject={() => void reject()} onDelete={trashable ? () => void remove() : undefined} rejecting={busy} rejectError={error} />
+      <CutButtons media={v} cut={cut} state={state} stage={stage} open={open} openHref={openHref} onReject={() => void reject()} onDelete={trashable ? () => void remove() : undefined} rejecting={busy} rejectError={error} />
     </li>
   );
 }
@@ -545,18 +589,21 @@ export function VideoCards({ media }: { media?: AssistantMedia[] }) {
   const pageHidden = useChatMode((s) => s.on && (s.bare || !s.page));
   const current = useFeedback((s) => s.current);
   if (!media?.length) return null;
-  const open = (e: MouseEvent, href: string) => {
-    // a modified click still opens a tab
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-    e.preventDefault();
+  const openHref = (href: string) => {
     const cm = useChatMode.getState();
     if (cm.on && (!cm.page || cm.bare)) washTo({ page: true, bare: false });
     navigate(href);
   };
+  const open = (e: MouseEvent, href: string) => {
+    // a modified click still opens a tab
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    openHref(href);
+  };
   return (
     <ul className="my-1.5 space-y-2">
       {media.map((v) => {
-        if (v.cut) return <CutCard key={v.id} media={v} open={open} pathname={pathname} search={search} pageHidden={pageHidden} />;
+        if (v.cut) return <CutCard key={v.id} media={v} open={open} openHref={openHref} pathname={pathname} search={search} pageHidden={pageHidden} />;
         const stage: Stage = pageHidden
           ? null
           : matchesHref(pathname, search, v.href) || (!!current && current.href === v.href)

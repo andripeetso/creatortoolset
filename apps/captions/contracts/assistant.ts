@@ -26,6 +26,7 @@
 import type { Selection } from "./providers";
 import type { ActionNeeded } from "./library";
 import type { CleanupEdit } from "./editor";
+import type { SymbolicMeta } from "./closed-manifest";
 
 /** "none" = no AI connected yet (the dock can't talk), "claude" = Claude Code on a paired Mac (the only one for now), "other" = any other provider. */
 export type AssistantProvider = "none" | "claude" | "other";
@@ -148,7 +149,7 @@ export interface AssistantMedia {
    * /api/review/assets/<asset>/approval to queue that pass. Without `next`, final approval stays in Review.
    * `state`, `latest`, `rejected`, `comments` and `openComments` are computed live when the chat is read (absent = current version, awaiting review, no comments).
    */
-  cut?: { asset: string; n: number; next?: string; editor?: string; state?: CutState; latest?: number; rejected?: true; comments?: number; openComments?: number };
+  cut?: { asset: string; n: number; next?: string; editor?: string; state?: CutState; latest?: number; rejected?: true; comments?: number; openComments?: number; symbolic?: SymbolicMeta };
 }
 
 /**

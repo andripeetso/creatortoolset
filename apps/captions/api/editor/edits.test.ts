@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Timeline } from "../../contracts/editor";
 import { cleanEdits, describeEdit, mergeEdit, playPlan, splitView, voicePieces, type ItemEdit } from "../../contracts/edit-timeline";
-import { applyEdits, draftView, EditRefused, timelineDiff } from "./edits";
+import { applyEdits, draftView, EditRefused, sanitizeItemEdits, timelineDiff } from "./edits";
 import { pickKey } from "./framing";
 import { emptyTracks } from "./timeline";
 
@@ -831,3 +831,137 @@ describe("clips added and takes swapped by hand", () => {
     expect(swapped.tracks.V1.items[1]!.zoom).toBeGreaterThan(3);
   });
 });
+
+describe("sanitizeItemEdits & universal framing clamp (T1)", () => {
+  it("reroutes a short SFX added to A2 (rewriting both key and add.track), applies default gain, and passes applyEdits/refusals", () => {
+    const t = three();
+    t.sources.SFX = { versionId: "SFX", name: "Whoosh", fps: 30, tc: 0, dur: 90, w: 0, h: 0, mediaKind: "audio" };
+    const input: ItemEdit[] = [
+      edit({ key: "A2:whoosh1", label: "Whoosh", add: { track: "A2", src: "SFX", in: 0, rec: 15, len: 30 } }),
+    ];
+
+    const { edits, notes } = sanitizeItemEdits(t, input);
+    // Input is never mutated
+    expect(input[0]!.key).toBe("A2:whoosh1");
+    expect(input[0]!.add!.track).toBe("A2");
+    expect(input[0]!.gain).toBeUndefined();
+
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.key).toBe("A3:whoosh1");
+    expect(edits[0]!.add!.track).toBe("A3");
+    expect(edits[0]!.gain).toBe(-12);
+    expect(notes.some((n) => n.includes("A2") && n.includes("A3"))).toBe(true);
+
+    // Passes refusals() and addWhy() cleanly inside applyEdits
+    const out = applyEdits(t, edits);
+    expect(out.tracks.A2.items).toEqual([]);
+    expect(out.tracks.A3.items).toEqual([{ src: "SFX", in: 0, len: 30, rec: 15, gainDb: -12 }]);
+  });
+
+  it("allocates A3, A4, A5 without overlap for 3 overlapping SFX added to A2 and respects pre-existing A3 clips", () => {
+    const t = three();
+    t.sources.SFX = { versionId: "SFX", name: "Hit", fps: 30, tc: 0, dur: 90, w: 0, h: 0, mediaKind: "audio" };
+    const overlapping: ItemEdit[] = [
+      edit({ key: "A2:hit1", label: "Hit 1", add: { track: "A2", src: "SFX", in: 0, rec: 10, len: 30 } }),
+      edit({ key: "A2:hit2", label: "Hit 2", add: { track: "A2", src: "SFX", in: 0, rec: 20, len: 30 } }),
+      edit({ key: "A2:hit3", label: "Hit 3", add: { track: "A2", src: "SFX", in: 0, rec: 25, len: 30 } }),
+    ];
+
+    const { edits, notes } = sanitizeItemEdits(t, overlapping, { defaultSfxGainDb: -15 });
+    expect(edits.map((e) => [e.key, e.add!.track, e.gain])).toEqual([
+      ["A3:hit1", "A3", -15],
+      ["A4:hit2", "A4", -15],
+      ["A5:hit3", "A5", -15],
+    ]);
+    expect(notes.filter((n) => n.startsWith("Rerouted SFX"))).toHaveLength(3);
+
+    const out = applyEdits(t, edits);
+    expect(out.tracks.A3.items).toEqual([{ src: "SFX", in: 0, len: 30, rec: 10, gainDb: -15 }]);
+    expect(out.tracks.A4?.items).toEqual([{ src: "SFX", in: 0, len: 30, rec: 20, gainDb: -15 }]);
+    expect(out.tracks.A5?.items).toEqual([{ src: "SFX", in: 0, len: 30, rec: 25, gainDb: -15 }]);
+
+    // Existing A3 clip on timeline forces overlapping A2 SFX straight to A4
+    const withExisting = three();
+    withExisting.sources.SFX = t.sources.SFX;
+    withExisting.tracks.A3.items = [{ src: "SFX", in: 0, len: 40, rec: 0, gainDb: -12 }];
+    const rerouted = sanitizeItemEdits(withExisting, [
+      edit({ key: "A2:whoosh2", label: "Whoosh", add: { track: "A2", src: "SFX", in: 0, rec: 10, len: 20 } }),
+    ]);
+    expect(rerouted.edits[0]!.key).toBe("A4:whoosh2");
+    expect(rerouted.edits[0]!.add!.track).toBe("A4");
+  });
+
+  it("keeps music on A2, applies default SFX gain on explicit A3..A9 adds, preserves explicit 0 dB, and clamps audio gain to [-60, 12]", () => {
+    const t = three();
+    t.sources.MUS = { versionId: "MUS", name: "Background Music", fps: 30, tc: 0, dur: 900, w: 0, h: 0, mediaKind: "audio" };
+    t.sources.SFX = { versionId: "SFX", name: "Pop", fps: 30, tc: 0, dur: 90, w: 0, h: 0, mediaKind: "audio" };
+    const batch: ItemEdit[] = [
+      // Music stays on A2 without forced -12 dB SFX default (even if short clip is explicitly named Music)
+      edit({ key: "A2:bgm1", label: "Background Music", add: { track: "A2", src: "MUS", in: 0, rec: 0, len: 60 } }),
+      // Explicit A3 SFX without gain gets default -12 dB
+      edit({ key: "A3:pop1", label: "Pop", add: { track: "A3", src: "SFX", in: 0, rec: 10, len: 15 } }),
+      // Explicit A4 SFX with gain: 0 keeps 0 dB
+      edit({ key: "A4:pop2", label: "Pop 0", add: { track: "A4", src: "SFX", in: 0, rec: 10, len: 15 }, gain: 0 }),
+      // Over-limit gain +24 clamps to 12; under-limit -90 clamps to -60
+      edit({ key: "A5:loud", label: "Loud", add: { track: "A5", src: "SFX", in: 0, rec: 10, len: 15 }, gain: 24 }),
+      edit({ key: "A1:0", label: "Voice", gain: -90 }),
+    ];
+
+    const { edits, notes } = sanitizeItemEdits(t, batch);
+    expect(edits[0]).toMatchObject({ key: "A2:bgm1", add: { track: "A2" } });
+    expect(edits[0]!.gain).toBeUndefined();
+    expect(edits[1]).toMatchObject({ key: "A3:pop1", add: { track: "A3" }, gain: -12 });
+    expect(edits[2]).toMatchObject({ key: "A4:pop2", add: { track: "A4" }, gain: 0 });
+    expect(edits[3]).toMatchObject({ key: "A5:loud", add: { track: "A5" }, gain: 12 });
+    expect(edits[4]).toMatchObject({ key: "A1:0", gain: -60 });
+    expect(notes.some((n) => n.includes("24 dB") && n.includes("12 dB"))).toBe(true);
+    expect(notes.some((n) => n.includes("-90 dB") && n.includes("-60 dB"))).toBe(true);
+
+    const out = applyEdits(t, edits);
+    expect(out.tracks.A2.items).toEqual([{ src: "MUS", in: 0, len: 60, rec: 0 }]);
+    expect(out.tracks.A3.items).toEqual([{ src: "SFX", in: 0, len: 15, rec: 10, gainDb: -12 }]);
+    expect(out.tracks.A4?.items).toEqual([{ src: "SFX", in: 0, len: 15, rec: 10 }]);
+    expect(out.tracks.A5?.items).toEqual([{ src: "SFX", in: 0, len: 15, rec: 10, gainDb: 12 }]);
+    expect(out.tracks.A1.items[0]!.gainDb).toBe(-60);
+  });
+
+  it("clamps standalone pan/tilt (without zoom) and out-of-bounds zoom/pan/tilt on V1 and V2..V9 overlays", () => {
+    // Standalone pan/tilt on unzoomed V1 & V2 (same-aspect 1080x1920 -> limit is 0) clamps to 0 (omitted)
+    const unzoomed = make(
+      three(),
+      { key: "V1:0", pan: 500, tilt: -400 },
+      { key: "V2:40", pan: 300, tilt: 250 },
+    );
+    expect(unzoomed.tracks.V1.items[0]!.pan).toBeUndefined();
+    expect(unzoomed.tracks.V1.items[0]!.tilt).toBeUndefined();
+    expect(unzoomed.tracks.V2.items[0]!.pan).toBeUndefined();
+    expect(unzoomed.tracks.V2.items[0]!.tilt).toBeUndefined();
+
+    // Standalone pan/tilt on already-zoomed V1 (1.2x -> pan<=108, tilt<=192) and V2 (1.5x -> pan<=270, tilt<=480)
+    const zoomedBase = three();
+    zoomedBase.tracks.V1.items[0]!.zoom = 1.2;
+    zoomedBase.tracks.V2.items[0]!.zoom = 1.5;
+    const clampedStandalone = make(
+      zoomedBase,
+      { key: "V1:0", pan: 999, tilt: -400 },
+      { key: "V2:40", pan: -999, tilt: 999 },
+    );
+    expect(clampedStandalone.tracks.V1.items[0]).toMatchObject({ zoom: 1.2, pan: 108, tilt: -192 });
+    expect(clampedStandalone.tracks.V2.items[0]).toMatchObject({ zoom: 1.5, pan: -270, tilt: 480 });
+
+    // V2 PiP (zoom 0.5 -> pan<=270, tilt<=480) clamps out-of-bounds pan/tilt to frame edges
+    const pipClamped = make(three(), { key: "V2:40", zoom: 0.5, pan: 999, tilt: -999 });
+    expect(pipClamped.tracks.V2.items[0]).toMatchObject({ zoom: 0.5, pan: 270, tilt: -480 });
+
+    // Direct applyEdits (bypassing cleanEdits) clamps extreme zoom into [0.05, 10] and pan/tilt to resulting bounds
+    const extremeZoom = applyEdits(three(), [
+      edit({ key: "V2:40", zoom: 25, pan: 99999, tilt: -99999 }),
+      edit({ key: "V1:0", zoom: 0.01, pan: 9999 }),
+    ]);
+    // zoom=10 on 1080x1920 -> panLimit=4860, tiltLimit=8640
+    expect(extremeZoom.tracks.V2.items[0]).toMatchObject({ zoom: 10, pan: 4860, tilt: -8640 });
+    // zoom=0.05 on 1080x1920 -> panLimit = |0.05*1080 - 1080|/2 = 513
+    expect(extremeZoom.tracks.V1.items[0]).toMatchObject({ zoom: 0.05, pan: 513 });
+  });
+});
+

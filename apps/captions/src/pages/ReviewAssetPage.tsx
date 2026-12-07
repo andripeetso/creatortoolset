@@ -113,6 +113,9 @@ import { resumeSound, useEditSound } from "@/lib/synced-sound";
 import { OriginalsPicture } from "@/components/OriginalsPicture";
 import { PlanOverlay } from "@/components/PlanOverlay";
 import { payloadError } from "@contracts/review-payload";
+import { isSymbolicUnmaterialized } from "@contracts/closed-manifest";
+import { MaterializeConfirmDialog } from "@/components/MaterializeConfirmDialog";
+import type { MaterializeTarget } from "@/lib/materialize";
 import { canChange, useMe } from "@/lib/auth";
 import { useKeymap } from "@/components/nle/NleKeyboard";
 import { keyAction } from "@/lib/nle/keys";
@@ -1519,6 +1522,23 @@ function Header({
     attachTimeline(asset.id, n, file).then(reload, (e: Error) => setTimelineError(e.message));
   };
   const version = asset.versions.find((v) => v.n === n)!;
+  const [materializeOpen, setMaterializeOpen] = useState(false);
+  useEffect(() => {
+    setMaterializeOpen(false);
+  }, [asset.id, version.n]);
+  const unmaterializedSymbolic = isSymbolicUnmaterialized(version.symbolic);
+  const editorLink = version.edit
+    ? `/editor/${encodeURIComponent(version.edit.project)}/${encodeURIComponent(version.edit.draft)}`
+    : version.draft
+      ? `/editor/${encodeURIComponent(version.draft.edit)}/${encodeURIComponent(version.draft.name)}`
+      : version.symbolic?.editId && version.symbolic?.variant
+        ? `/editor/${encodeURIComponent(version.symbolic.editId)}/${encodeURIComponent(version.symbolic.variant)}`
+        : null;
+  const materializeTarget: MaterializeTarget | null = unmaterializedSymbolic
+    ? version.draft
+      ? { kind: "draft", editId: version.draft.edit, variant: version.draft.name }
+      : { kind: "review", assetId: asset.id, version: version.n }
+    : null;
   const setAsset = (a: ReviewAsset) => setView((v) => (v ? { ...v, asset: { ...v.asset, ...a } } : v));
   const libraryPath = asset.projectId ? `/review?p=${asset.projectId}` : "/review";
   const back = manage ? libraryPath : ptoken ? `/rp/${ptoken}` : null;
@@ -1741,12 +1761,36 @@ function Header({
             <Download className="h-4 w-4" />
           </a>
         )}
-        {manage && version.status !== "error" && !version.removed && (version.edit || version.draft) && (
-          // a version an AI Editor cut: its timeline, to edit by hand (the chat sees what is changed there)
-          <Button asChild size="sm" variant="outline" className="h-7 border-zinc-800 bg-transparent text-xs" title="Open this version's timeline in the Editor">
-            <Link to={version.edit ? `/editor/${encodeURIComponent(version.edit.project)}/${encodeURIComponent(version.edit.draft)}`
-              : `/editor/${encodeURIComponent(version.draft!.edit)}/${encodeURIComponent(version.draft!.name)}`}>Open in Editor</Link>
-          </Button>
+        {manage && version.status !== "error" && !version.removed && (version.edit || version.draft || version.symbolic) && (
+          unmaterializedSymbolic ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 border-zinc-800 bg-transparent text-xs"
+                title="Open this version's timeline in the Editor"
+                onClick={() => setMaterializeOpen(true)}
+              >
+                Open in Editor
+              </Button>
+              <MaterializeConfirmDialog
+                open={materializeOpen}
+                target={materializeTarget}
+                alreadyRunning={Boolean(version.symbolic?.materializing)}
+                onClose={() => setMaterializeOpen(false)}
+                onReady={(editorHref) => {
+                  setMaterializeOpen(false);
+                  navigate(editorHref);
+                }}
+              />
+            </>
+          ) : editorLink ? (
+            // a version an AI Editor cut: its timeline, to edit by hand (the chat sees what is changed there)
+            <Button asChild size="sm" variant="outline" className="h-7 border-zinc-800 bg-transparent text-xs" title="Open this version's timeline in the Editor">
+              <Link to={editorLink}>Open in Editor</Link>
+            </Button>
+          ) : null
         )}
         {manage && version.status !== "error" && !version.removed &&
           (version.captioned ? (

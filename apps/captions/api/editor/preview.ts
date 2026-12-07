@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
@@ -34,6 +35,7 @@ import { nextPass, PASS_WORD } from "./passes";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
 import { emitEvent } from "../lib/events";
+import { draftManifestPath, fileSymbolicReviewMap, readClosedManifest } from "./symbolic";
 import type { StepContext } from "./worker";
 
 /**
@@ -868,7 +870,11 @@ const toolVersion = () => (tool ??= promisify(execFile)(ffmpegCommand(), ["-vers
  */
 export async function renderPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
-  if (tl.plan) return renderPlanPreview(tl, files, out, signal, grade);
+  if (tl.plan) {
+    await renderPlanPreview(tl, files, out, signal, grade);
+    await writeSigAtomic(sigPathFor(out), timelineSignature(tl));
+    return;
+  }
   const [num, den] = frameDuration(tl.fps);
   const secs = (frames: number) => ((frames * num) / den).toFixed(6);
   const parts = `${out}.parts`;
@@ -1185,6 +1191,7 @@ export async function renderPreview(tl: Timeline, files: Record<string, string>,
       "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);
+    await writeSigAtomic(sigPathFor(out), timelineSignature(tl));
     if (cache) await trimSegments(cache).catch((e) => console.warn(`[editor] segment cache: ${e}`));
   } finally {
     await rm(parts, { recursive: true, force: true });
@@ -1234,6 +1241,124 @@ export async function localFiles(tl: Timeline, editId?: string, proxies = false)
 
 /** Where a version's preview is rendered, before Review takes it. */
 export const previewFile = (editId: string, variant: string) => path.join(editDir(editId), "previews", `${variant}.mp4`);
+
+/** Sibling signature file written atomically alongside `preview.mp4` (`<variant>.sig`). */
+export const previewSigPath = (editId: string, variant: string) => path.join(editDir(editId), "previews", `${variant}.sig`);
+
+const sigPathFor = (mp4Path: string): string => (/\.mp4$/i.test(mp4Path) ? mp4Path.replace(/\.mp4$/i, ".sig") : `${mp4Path}.sig`);
+
+async function writeSigAtomic(sigPath: string, sig: string): Promise<void> {
+  await mkdir(path.dirname(sigPath), { recursive: true });
+  const tmp = `${sigPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, `${sig}\n`, "utf8");
+    await rename(tmp, sigPath);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function canonicalValue(val: unknown): unknown {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "number") return Object.is(val, -0) ? 0 : val;
+  if (typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map((v) => canonicalValue(v));
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(val as Record<string, unknown>).sort()) {
+    const v = (val as Record<string, unknown>)[key];
+    if (v !== undefined) out[key] = canonicalValue(v);
+  }
+  return out;
+}
+
+/**
+ * Deterministic SHA-256 hex digest of a timeline's render-relevant state: canvas (`width`, `height`, `fps`),
+ * source identities/revisions, track mute/hidden flags, and each item's timing, source, framing
+ * (`zoom`, `pan`, `tilt`, `crop`, `fit`, `frame`, `focus`, `path`, `rot`, `flip`, `keys`), grade, opacity, and mute.
+ */
+export function timelineSignature(tl: Timeline): string {
+  const tracks = timelineTrackIds(tl.tracks).map((tid) => {
+    const tr = tl.tracks[tid];
+    const items = [...(tr?.items ?? [])]
+      .sort((a, b) => a.rec - b.rec || a.len - b.len || a.src.localeCompare(b.src) || a.in - b.in)
+      .map((raw) => {
+        const it = raw as RenderItem & { fit?: unknown; mute?: unknown };
+        return {
+          src: it.src,
+          in: it.in,
+          len: it.len,
+          rec: it.rec,
+          enabled: it.enabled !== false,
+          freeze: Boolean(it.freeze),
+          speed: typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1,
+          ramp: it.ramp ?? null,
+          zoom: it.zoom ?? 1,
+          pan: it.pan ?? 0,
+          tilt: it.tilt ?? 0,
+          rot: it.rot ?? 0,
+          flip: it.flip ?? "",
+          crop: it.crop ?? null,
+          fit: it.fit ?? null,
+          frame: it.frame ?? null,
+          focus: it.focus ?? null,
+          path: it.path ?? null,
+          split: it.split ?? null,
+          fx: it.fx ?? null,
+          enter: it.enter ?? null,
+          grade: it.grade ?? null,
+          opacity: it.opacity ?? 1,
+          blend_mode: it.blend_mode ?? null,
+          fade_in: it.fade_in ?? 0,
+          fade_out: it.fade_out ?? 0,
+          trans: it.trans ?? null,
+          keys: it.keys ?? null,
+          mute: Boolean(it.mute),
+          gainDb: it.gainDb ?? it.gain_db ?? 0,
+          norm_db: it.norm_db ?? 0,
+        };
+      });
+    return {
+      id: tid,
+      hidden: Boolean(tr?.hidden),
+      mute: Boolean(tr?.mute),
+      items,
+    };
+  });
+
+  const sources = Object.keys(tl.sources ?? {})
+    .sort()
+    .map((id) => {
+      const s = tl.sources[id]!;
+      return {
+        id,
+        versionId: s.versionId ?? id,
+        file: s.file ?? null,
+        local: Boolean(s.local),
+        localPath: s.localPath ?? null,
+        alpha: Boolean(s.alpha),
+        rev: s.rev ?? 0,
+        w: s.w ?? 0,
+        h: s.h ?? 0,
+        fps: s.fps ?? 0,
+        dur: s.dur ?? 0,
+        mediaKind: s.mediaKind ?? null,
+        sound: s.sound ?? true,
+      };
+    });
+
+  const payload = {
+    v: 1,
+    width: tl.width,
+    height: tl.height,
+    fps: tl.fps,
+    sources,
+    tracks,
+    plan: tl.plan ?? null,
+    processing: tl.processing ?? null,
+  };
+  return createHash("sha256").update(JSON.stringify(canonicalValue(payload))).digest("hex");
+}
 
 /** What a cut honestly is (SPEC "Honest marks"): every picture in it a blurred render, or some of it as filmed. */
 export type CutMark = "blurred" | "asFilmed";
@@ -1330,7 +1455,10 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   if (signal.aborted) return;
   // the joined file as Review will play it (docs/video-output-checks-prd.md §4.2): a short, silent, or solid-black one fails the render
   const checked = await checkRender(out, { duration: previewSeconds(d.timeline), sound: true, rejectBlack: true });
-  if (!checked.ok) throw new Error(checked.why);
+  if (!checked.ok) {
+    await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
+    throw new Error(checked.why);
+  }
   if (d.due || d.critiqueOnly) return;
   await fileInReview(edit, variant, d.timeline, saidOf(d), job.actor);
 }
@@ -1408,6 +1536,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   // and the library take them instead of decoding the preview again
   const place = async (dest: string) => {
     await rename(out, dest);
+    await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
     const dir = path.dirname(dest);
     if (given.thumb) await rename(given.thumb, path.join(dir, "thumb.jpg"));
     if (given.wave) await rename(given.wave, path.join(dir, "wave.json"));
@@ -1432,7 +1561,43 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     const w = timeline.sources[id]!.file ? null : wordsOf(db, id);
     return w ? [[id, w]] : [];
   }));
-  await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, draftView(timeline, words));
+  const draft = readDraft(edit.id, variant);
+  const baseView = draftView(timeline, words);
+  const resolveManifest = () => {
+    const direct = readClosedManifest(draftManifestPath(edit.id, variant));
+    if (direct) return direct;
+    const ref = draft?.symbolic?.manifestRef;
+    if (!ref || path.isAbsolute(ref)) return null;
+    for (const rootDir of [editDir(edit.id), env.dataDir]) {
+      const candidate = path.resolve(rootDir, ref);
+      const rel = path.relative(rootDir, candidate);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        const loaded = readClosedManifest(candidate);
+        if (loaded) return loaded;
+      }
+    }
+    return null;
+  };
+  if (draft?.symbolic && !draft.symbolic.materialized) {
+    const manifest = resolveManifest();
+    if (manifest) {
+      await fileSymbolicReviewMap({
+        assetId: added.meta.id,
+        versionN: added.n,
+        manifest,
+        editId: edit.id,
+        variant,
+        materialized: false,
+        ...(draft.symbolic.materializing ? { materializing: true } : {}),
+        words: baseView.words,
+      });
+    } else {
+      await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, { ...baseView, symbolic: draft.symbolic });
+    }
+  } else {
+    const view = draft?.symbolic ? { ...baseView, symbolic: draft.symbolic } : baseView;
+    await fileTimelineView(added.meta.id, added.n, `${variant}-${added.n}.view.json`, view);
+  }
   await saveStep(edit.id, "review", { ...filed, [variant]: { assetId: added.meta.id, n: added.n, ...(by ? { by } : {}) } });
 }
 

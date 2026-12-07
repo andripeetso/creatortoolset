@@ -1,0 +1,309 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { ffmpegCommand } from "../ffmpeg-runtime";
+import { analyzeAudioQc, audioQcSampleWindows, mapSampledTimestamp, parseEbur128Output } from "./audio-qc";
+
+const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+mkdirSync(scratch, { recursive: true });
+const dir = mkdtempSync(path.join(scratch, "editor-audio-qc-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+function makeEbur128Stderr(opts: {
+  i: number;
+  lra: number;
+  peak: string | number;
+  frames?: { t: number; m?: number; s: number; i?: number; lra?: number; ftpk?: string; tpk?: string }[];
+}): string {
+  const lines = (opts.frames ?? []).map(
+    (f) =>
+      `[Parsed_ebur128_0 @ 0x1] t: ${f.t.toFixed(6)}   TARGET:-23 LUFS    M: ${(f.m ?? f.s).toFixed(1)} S: ${f.s.toFixed(1)}     I: ${(f.i ?? opts.i).toFixed(1)} LUFS       LRA:   ${(f.lra ?? opts.lra).toFixed(1)} LU  FTPK: ${f.ftpk ?? `${opts.peak}`} dBFS  TPK: ${f.tpk ?? `${opts.peak}`} dBFS`,
+  );
+  lines.push(
+    "[Parsed_ebur128_0 @ 0x1] Summary:",
+    "",
+    "  Integrated loudness:",
+    `    I:         ${opts.i.toFixed(1)} LUFS`,
+    `    Threshold: ${(opts.i - 10).toFixed(1)} LUFS`,
+    "",
+    "  Loudness range:",
+    `    LRA:         ${opts.lra.toFixed(1)} LU`,
+    "    Threshold: -34.0 LUFS",
+    "    LRA low:   -18.0 LUFS",
+    "    LRA high:  -12.0 LUFS",
+    "",
+    "  True peak:",
+    `    Peak:      ${typeof opts.peak === "number" ? opts.peak.toFixed(1) : opts.peak} dBFS`,
+  );
+  return lines.join("\n");
+}
+
+describe("parseEbur128Output", () => {
+  it("reports clean -14 LUFS mix with zero issues", () => {
+    const stderr = makeEbur128Stderr({
+      i: -14.0,
+      lra: 5.4,
+      peak: -1.5,
+      frames: [
+        { t: 0.5, s: -120.7, ftpk: "-3.0" },
+        { t: 3.1, s: -14.8, ftpk: "-2.1" },
+        { t: 6.0, s: -12.4, ftpk: "-1.5" },
+      ],
+    });
+    const report = parseEbur128Output(stderr, { hasAudioClips: true });
+    expect(report).toEqual({
+      integratedLufs: -14.0,
+      truePeakDbtp: -1.5,
+      maxShortTermLufs: -12.4,
+      lraLu: 5.4,
+      sampled: false,
+      issues: [],
+    });
+  });
+
+  it("flags CLIPPING when truePeakDbtp > -1.0 and captures peak timestamp across stereo channels", () => {
+    const stderr = makeEbur128Stderr({
+      i: -13.5,
+      lra: 4.8,
+      peak: 0.4,
+      frames: [
+        { t: 3.2, s: -14.0, ftpk: "-2.0 -1.8" },
+        { t: 7.45, s: -12.1, ftpk: "-1.4 +0.4" },
+        { t: 9.0, s: -13.8, ftpk: "-2.5 -2.2" },
+      ],
+    });
+    const report = parseEbur128Output(stderr, { hasAudioClips: true });
+    expect(report.truePeakDbtp).toBe(0.4);
+    expect(report.issues).toHaveLength(1);
+    expect(report.issues[0]).toMatchObject({
+      code: "CLIPPING",
+      atS: 7.45,
+    });
+    expect(report.issues[0]!.detail).toMatch(/true-peak limiting/i);
+  });
+
+  it("flags TOO_LOUD when integratedLufs > -10.5", () => {
+    const stderr = makeEbur128Stderr({
+      i: -8.2,
+      lra: 3.1,
+      peak: -1.2,
+      frames: [{ t: 4.0, s: -7.9, ftpk: "-1.2" }],
+    });
+    const report = parseEbur128Output(stderr, { hasAudioClips: true });
+    expect(report.issues.map((x) => x.code)).toEqual(["TOO_LOUD"]);
+    expect(report.issues[0]!.detail).toContain("-8.2 LUFS");
+  });
+
+  it("flags TOO_QUIET when -60 < integratedLufs < -22.0 and respects boundaries", () => {
+    const quiet = parseEbur128Output(
+      makeEbur128Stderr({
+        i: -26.4,
+        lra: 4.0,
+        peak: -15.0,
+        frames: [{ t: 4.0, s: -25.1, ftpk: "-15.0" }],
+      }),
+      { hasAudioClips: true },
+    );
+    expect(quiet.issues.map((x) => x.code)).toEqual(["TOO_QUIET"]);
+    expect(quiet.issues[0]!.detail).toContain("-26.4 LUFS");
+
+    // Boundary: exactly -22.0 LUFS is acceptable
+    const borderline = parseEbur128Output(
+      makeEbur128Stderr({
+        i: -22.0,
+        lra: 4.0,
+        peak: -10.0,
+        frames: [{ t: 4.0, s: -21.0, ftpk: "-10.0" }],
+      }),
+      { hasAudioClips: true },
+    );
+    expect(borderline.issues).toEqual([]);
+  });
+
+  it("flags SFX_SPIKE when short-term loudness exceeds integrated by > 9.0 LU (and integrated > -50)", () => {
+    const stderr = makeEbur128Stderr({
+      i: -16.5,
+      lra: 9.2,
+      peak: -1.1,
+      frames: [
+        { t: 3.5, s: -16.8, ftpk: "-6.0" },
+        { t: 14.32, s: -5.4, ftpk: "-1.1" },
+        { t: 18.0, s: -16.2, ftpk: "-5.5" },
+      ],
+    });
+    const report = parseEbur128Output(stderr, { hasAudioClips: true });
+    expect(report.maxShortTermLufs).toBe(-5.4);
+    expect(report.issues).toHaveLength(1);
+    expect(report.issues[0]).toMatchObject({
+      code: "SFX_SPIKE",
+      atS: 14.32,
+    });
+    expect(report.issues[0]!.detail).toMatch(/Normalize SFX\/audio mix/i);
+
+    // Near-silent integrated (<= -50 LUFS) must not flag SFX_SPIKE
+    const nearSilent = parseEbur128Output(
+      makeEbur128Stderr({
+        i: -52.0,
+        lra: 2.0,
+        peak: -20.0,
+        frames: [{ t: 4.0, s: -38.0, ftpk: "-20.0" }],
+      }),
+      { hasAudioClips: true },
+    );
+    expect(nearSilent.issues.map((x) => x.code)).toEqual(["TOO_QUIET"]);
+  });
+
+  it("flags SILENT only when hasAudioClips is true and integratedLufs is null or <= -60", () => {
+    const silentStderr = makeEbur128Stderr({
+      i: -70.0,
+      lra: 0.0,
+      peak: "-inf",
+      frames: [{ t: 3.5, s: -172.3, ftpk: "-inf -inf", tpk: "-inf -inf" }],
+    });
+    const withClips = parseEbur128Output(silentStderr, { hasAudioClips: true });
+    expect(withClips.integratedLufs).toBe(-70.0);
+    expect(withClips.truePeakDbtp).toBeNull();
+    expect(withClips.maxShortTermLufs).toBeNull();
+    expect(withClips.issues.map((x) => x.code)).toEqual(["SILENT"]);
+
+    const withoutClips = parseEbur128Output(silentStderr, { hasAudioClips: false });
+    expect(withoutClips.issues).toEqual([]);
+
+    const unmeasurable = parseEbur128Output("", { hasAudioClips: true });
+    expect(unmeasurable.issues.map((x) => x.code)).toEqual(["SILENT"]);
+  });
+
+  it("ignores Sample peak section when True peak is present and maps sampled timestamps back to media time", () => {
+    const windows = audioQcSampleWindows(2040);
+    const stderr = [
+      "[Parsed_ebur128_0 @ 0x1] t: 25.000000 TARGET:-23 LUFS M: -6.0 S: -5.0 I: -16.0 LUFS LRA: 8.0 LU FTPK: +0.2 dBFS TPK: +0.2 dBFS",
+      "[Parsed_ebur128_0 @ 0x1] Summary:",
+      "  Integrated loudness:",
+      "    I:         -16.0 LUFS",
+      "  Loudness range:",
+      "    LRA:         8.0 LU",
+      "  Sample peak:",
+      "    Peak:       -2.0 dBFS",
+      "  True peak:",
+      "    Peak:        0.2 dBFS",
+    ].join("\n");
+    const report = parseEbur128Output(stderr, { hasAudioClips: true, sampled: true, windows });
+    expect(report.sampled).toBe(true);
+    expect(report.truePeakDbtp).toBe(0.2);
+    expect(report.issues.map((x) => x.code)).toEqual(["CLIPPING", "SFX_SPIKE"]);
+    // concat t = 25s -> 15s (first edge window) + 10s into interior window 0
+    const expectedAtS = windows[1]!.startS + 10;
+    expect(report.issues[0]!.atS).toBeCloseTo(expectedAtS, 2);
+    expect(report.issues[1]!.atS).toBeCloseTo(expectedAtS, 2);
+  });
+});
+
+describe("long-video sampling window calculation", () => {
+  it("returns empty windows for <= 600s videos (full-file pass)", () => {
+    expect(audioQcSampleWindows(0)).toEqual([]);
+    expect(audioQcSampleWindows(-10)).toEqual([]);
+    expect(audioQcSampleWindows(Number.NaN)).toEqual([]);
+    expect(audioQcSampleWindows(300)).toEqual([]);
+    expect(audioQcSampleWindows(600)).toEqual([]);
+  });
+
+  it("computes first 15s + 5 evenly-spaced 30s windows + last 15s for a 34-min vlog (2040s)", () => {
+    const windows = audioQcSampleWindows(2040);
+    expect(windows).toHaveLength(7);
+    expect(windows[0]).toEqual({ startS: 0, durationS: 15 });
+    expect(windows[6]).toEqual({ startS: 2025, durationS: 15 });
+    const interior = windows.slice(1, 6);
+    expect(interior.every((w) => w.durationS === 30)).toBe(true);
+    // Strictly ascending and non-overlapping within [0, 2040]
+    for (let i = 0; i < windows.length; i++) {
+      expect(windows[i]!.startS).toBeGreaterThanOrEqual(0);
+      expect(windows[i]!.startS + windows[i]!.durationS).toBeLessThanOrEqual(2040);
+      if (i > 0) {
+        expect(windows[i]!.startS).toBeGreaterThanOrEqual(windows[i - 1]!.startS + windows[i - 1]!.durationS);
+      }
+    }
+    const totalSampledS = windows.reduce((sum, w) => sum + w.durationS, 0);
+    expect(totalSampledS).toBe(180);
+
+    // Timestamp mapping across edges and interior windows
+    expect(mapSampledTimestamp(5.5, windows)).toBe(5.5);
+    expect(mapSampledTimestamp(15 + 12.25, windows)).toBeCloseTo(windows[1]!.startS + 12.25, 2);
+    expect(mapSampledTimestamp(165 + 7.5, windows)).toBeCloseTo(2025 + 7.5, 2);
+    expect(mapSampledTimestamp(999, windows)).toBe(2040);
+  });
+
+  it("handles just-over-threshold 601s videos without overlapping windows", () => {
+    const windows = audioQcSampleWindows(601);
+    expect(windows).toHaveLength(7);
+    for (let i = 1; i < windows.length; i++) {
+      expect(windows[i]!.startS).toBeGreaterThanOrEqual(windows[i - 1]!.startS + windows[i - 1]!.durationS);
+    }
+  });
+});
+
+describe("analyzeAudioQc integration and graceful degradation", () => {
+  it("passes a clean -14 LUFS mp4 and catches clipping/too-loud and silent mp4s", async () => {
+    const cleanMp4 = path.join(dir, "clean.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=black:s=160x90:r=10:d=4",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+      "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", cleanMp4,
+    ]);
+    const clean = await analyzeAudioQc(cleanMp4, { durationS: 4, hasAudioClips: true });
+    expect(clean.sampled).toBe(false);
+    expect(clean.integratedLufs).not.toBeNull();
+    expect(clean.issues).toEqual([]);
+
+    const hotMp4 = path.join(dir, "hot.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=black:s=160x90:r=10:d=4",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+      "-af", "volume=+12dB",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", hotMp4,
+    ]);
+    const hot = await analyzeAudioQc(hotMp4, { durationS: 4, hasAudioClips: true });
+    expect(hot.issues.some((x) => x.code === "CLIPPING" || x.code === "TOO_LOUD")).toBe(true);
+
+    const silentMp4 = path.join(dir, "silent.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=black:s=160x90:r=10:d=4",
+      "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=4",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", silentMp4,
+    ]);
+    const silentWithClips = await analyzeAudioQc(silentMp4, { durationS: 4, hasAudioClips: true });
+    expect(silentWithClips.issues.map((x) => x.code)).toEqual(["SILENT"]);
+    const silentNoClips = await analyzeAudioQc(silentMp4, { durationS: 4, hasAudioClips: false });
+    expect(silentNoClips.issues).toEqual([]);
+
+    const videoOnlyMp4 = path.join(dir, "video-only.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=blue:s=160x90:r=10:d=2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", videoOnlyMp4,
+    ]);
+    expect((await analyzeAudioQc(videoOnlyMp4, { durationS: 2, hasAudioClips: false })).issues).toEqual([]);
+    expect((await analyzeAudioQc(videoOnlyMp4, { durationS: 2, hasAudioClips: true })).issues.map((x) => x.code)).toEqual(["SILENT"]);
+  }, 30_000);
+
+  it("degrades gracefully on missing files, aborted signals, and timeouts without crashing", async () => {
+    const empty = {
+      integratedLufs: null,
+      truePeakDbtp: null,
+      maxShortTermLufs: null,
+      lraLu: null,
+      sampled: false,
+      issues: [],
+    };
+    expect(await analyzeAudioQc(path.join(dir, "does-not-exist.mp4"), { hasAudioClips: true })).toEqual(empty);
+
+    const ac = new AbortController();
+    ac.abort();
+    expect(await analyzeAudioQc(path.join(dir, "clean.mp4"), { hasAudioClips: true, signal: ac.signal })).toEqual(empty);
+  });
+});

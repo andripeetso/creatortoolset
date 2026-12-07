@@ -22,6 +22,7 @@ import {
   clampCrop,
   cropToFraming,
   framingToCrop,
+  isSymbolicUnmaterialized,
   PLACEHOLDER_LOOKS,
   picturePieces,
   playPlan,
@@ -122,7 +123,10 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   const [live, setLive] = useState<[TimelineItem, Partial<ItemEdit>][] | null>(null);
   const [previewOn, setPreviewOn] = useState(true);
   // a cut of the app's own AI Editor: its timeline edits can be made into the next version, and it is being asked for
-  const own = manage ? version.draft : undefined;
+  const isSymbolic = isSymbolicUnmaterialized(view?.symbolic);
+  const own = manage
+    ? (version.draft ?? (view?.symbolic?.editId && view?.symbolic?.variant ? { edit: view.symbolic.editId, name: view.symbolic.variant } : undefined))
+    : undefined;
   const [making, setMaking] = useState(false);
   const ownEdit = useCachedLoad<Edit>(own ? `/api/editor/${own.edit}` : null, () => getEdit(own!.edit));
   const ownJobs = own ? (ownEdit.data?.jobs ?? []).filter((j) => j.variant === own.name) : [];
@@ -349,6 +353,29 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   const undo = () => setHist(histUndo);
   const redo = () => setHist(histRedo);
   const makeNext = () => {
+    if (isSymbolic) {
+      if (!own) return;
+      setMaking(true);
+      fetch(`/api/editor/${encodeURIComponent(own.edit)}/drafts/${encodeURIComponent(own.name)}/revise`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ asset: asset.id, n: version.n, edits: planEdits, symbolic: true }),
+      })
+        .then(async (r) => {
+          const out = (await r.json().catch(() => ({}))) as Edit & { error?: string };
+          if (!r.ok) throw new Error(out.error ?? `Request failed (${r.status})`);
+          return out;
+        })
+        .then((e) => {
+          ownEdit.set(e);
+          setHist(freshHist(EMPTY_PENDING));
+          setCrop(null);
+          setWin(null);
+          toast.success("Sent edits to the AI Editor");
+        }, (e: Error) => toast.error(e.message || "Could not apply edits with AI"))
+        .finally(() => setMaking(false));
+      return;
+    }
     if (theirs && edit) {
       const ctl = (theirAsk.current = new AbortController());
       setTheir({ line: "" });
@@ -560,6 +587,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   // an own moment's shot: its frame over the whole picture (WindowBox), where the playhead is in it or at its start
   const winItem = win ? shown.tracks.find((t) => t.id === "V1")?.items.find((i) => i.key === win && i.window) : undefined;
   const openWindow = (item: TimelineItem) => {
+    if (isSymbolic && !(item.window && item.src)) return;
     setCrop(null);
     setColour(null);
     setFace(null);
@@ -573,6 +601,14 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
       {shotLook && <GradeFilter id={LIVE_GRADE} from={shotLook.was} to={shotLook.grade} />}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[11px] text-zinc-500">
+          {isSymbolic && (
+            <span
+              className="rounded-full border border-zinc-700/80 bg-zinc-900/70 px-2 py-0.5 text-[11px] text-zinc-300"
+              title="Tweaks guide the AI to rebuild cleanly. Click Open in Editor to split into editable tracks."
+            >
+              Map view · Edits guide the AI
+            </span>
+          )}
           {!own && !theirs && !manage && "Click a clip to comment on it"}
           {originals && lost.length > 0 && !pathLine && (
             <button onClick={() => void allowOriginals()} className="rounded px-1.5 py-0.5 text-violet-300 hover:bg-zinc-800"
@@ -595,11 +631,17 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
           {offLine && <span>{offLine}</span>}
           {originals?.tried && !originalsOn && voiceFiles.length > 0 && <span>{filesFound} of {voiceFiles.length} files found</span>}
         </div>
-        {((own && ownEdit.data && !working) || (theirs && !(their && "line" in their))) && planEdits.length > 0 && !crop && (
+        {((own && ownEdit.data && !working) || (!isSymbolic && theirs && !(their && "line" in their))) && planEdits.length > 0 && !crop && (
           <button type="button" disabled={making || !!hole} onClick={makeNext}
-            title={hole ? "A placeholder goes with a comment: send it or remove it first" : "Cut the next version from these timeline edits exactly as they are"}
+            title={
+              hole
+                ? "A placeholder goes with a comment: send it or remove it first"
+                : isSymbolic
+                  ? "Send these timeline tweaks to AI Revise to rebuild the next version"
+                  : "Cut the next version from these timeline edits exactly as they are"
+            }
             className="ml-auto rounded-full bg-violet-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-violet-500 disabled:opacity-40">
-            {making ? "Starting…" : "Make the next version"}
+            {making ? "Starting…" : isSymbolic ? "Apply edits with AI" : "Make the next version"}
           </button>
         )}
         {(planned || !previewOn) && !crop && (
@@ -733,7 +775,15 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
             setHole(p);
             slots.current.player.pause();
           },
-          onReframe: own ? openWindow : edit && hooks.camera && w && h ? reframe : undefined,
+          onReframe: own
+            ? openWindow
+            : edit && hooks.camera && w && h
+              ? isSymbolic
+                ? (item: TimelineItem) => {
+                    if (item.window && item.src) reframe(item);
+                  }
+                : reframe
+              : undefined,
           // a per-shot grade is not something the app's own AI Editor cuts in: not offered on its cuts
           onColor: own ? undefined : (item: TimelineItem) => {
             slots.current.player.pause();
@@ -746,7 +796,11 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
           },
           onFace: edit && hooks.face ? (item: TimelineItem) => openFace(item) : undefined,
           history: { back: hist.past.length, ahead: hist.future.length, undo, redo },
-          rules: own ? OWN_CUT_RULES : undefined,
+          rules: isSymbolic
+            ? { ...(own ? OWN_CUT_RULES : {}), reframe: (it: TimelineItem) => !!(it.window && it.src) }
+            : own
+              ? OWN_CUT_RULES
+              : undefined,
         } : {})}
       />
     </div>

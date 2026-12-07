@@ -1,0 +1,470 @@
+import { describe, expect, it, vi } from "vitest";
+import type { Item, Timeline, TimelineSource } from "../../contracts/editor";
+import { TIMELINE_MODES } from "../../contracts/work-prefs";
+import type { KeyedItem } from "./bed";
+import { fitted, panLimit, tiltLimit } from "./framing";
+import { arrangeTimelineSections, mixTimelineAudio, reframeTimeline } from "./intent";
+import { SFX_ANTISTACK_SAME_S, SFX_TRACKS } from "./sfx";
+import { editorAgentTools } from "../mcp-tools/editor-agent";
+import { TOOL_DOMAIN_MAP } from "../mcp-tools/index";
+import { annotationsOf, LABELLED, listToolsForSession } from "../mcp";
+
+const src = (id: string, name: string, overrides: Partial<TimelineSource> = {}): TimelineSource => ({
+  versionId: id,
+  name,
+  fps: 30,
+  tc: 0,
+  dur: 3000,
+  w: 1920,
+  h: 1080,
+  ...overrides,
+});
+
+function makeTimeline(overrides: Partial<Timeline> = {}): Timeline {
+  return {
+    name: "v1",
+    fps: 30,
+    width: 1080,
+    height: 1920,
+    sources: {
+      cam1: src("cam1", "Cam 1"),
+    },
+    tracks: {
+      V1: { name: "Speaker", items: [] },
+      V2: { name: "B-roll", items: [] },
+      A1: { name: "Voice", items: [] },
+      A2: { name: "Music", items: [] },
+      A3: { name: "Sound effects", items: [] },
+    },
+    markers: [],
+    ...overrides,
+  };
+}
+
+describe("reframeTimeline", () => {
+  it("reframes 150 16:9 clips inside 9:16 with mode='fill' in one call with zero out-of-bounds pan/tilt", () => {
+    const v1Items: Item[] = Array.from({ length: 150 }, (_, idx) => ({
+      src: "cam1",
+      in: idx * 15,
+      len: 15,
+      rec: idx * 15,
+      // Intentionally extreme pan/tilt to verify strict clamping
+      pan: idx % 2 === 0 ? 9999 : -9999,
+      tilt: 5000,
+    }));
+    const tl = makeTimeline({
+      tracks: {
+        V1: { name: "Speaker", items: v1Items },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [] },
+        A3: { name: "Sound effects", items: [] },
+      },
+    });
+    const snapshot = JSON.stringify(tl);
+
+    const res = reframeTimeline(tl, { mode: "fill" });
+
+    expect(res.updated).toBe(150);
+    expect(res.skipped).toBe(0);
+    expect(res.timeline.tracks.V1.items).toHaveLength(150);
+    expect(JSON.stringify(tl)).toBe(snapshot);
+
+    const f = fitted(tl.sources.cam1!, tl.width, tl.height);
+    for (const item of res.timeline.tracks.V1.items) {
+      expect(item.zoom).toBeGreaterThan(3.1);
+      const zoom = item.zoom ?? 1;
+      const pLim = panLimit(f.w, tl.width, zoom);
+      const tLim = tiltLimit(f.h, tl.height, zoom);
+      expect(Math.abs(item.pan ?? 0)).toBeLessThanOrEqual(pLim);
+      expect(Math.abs(item.tilt ?? 0)).toBeLessThanOrEqual(tLim);
+      expect(item.frame).toBeUndefined();
+    }
+  });
+
+  it("supports fit, blur_bg, and letterbox modes and strips stale zoom/pan/tilt/path", () => {
+    const tl = makeTimeline({
+      tracks: {
+        V1: {
+          name: "Speaker",
+          items: [{ src: "cam1", in: 0, len: 90, rec: 0, zoom: 2.5, pan: 200, tilt: 100, path: [{ t: 0, x: 0.2 }] }],
+        },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [] },
+        A3: { name: "Sound effects", items: [] },
+      },
+    });
+
+    for (const [mode, expectedFrame] of [
+      ["fit", "fit"],
+      ["blur_bg", "blur"],
+      ["letterbox", "letterbox"],
+    ] as const) {
+      const res = reframeTimeline(tl, { mode });
+      expect(res.updated).toBe(1);
+      const item = res.timeline.tracks.V1.items[0]!;
+      expect(item.frame).toBe(expectedFrame);
+      expect(item.zoom).toBeUndefined();
+      expect(item.pan).toBeUndefined();
+      expect(item.tilt).toBeUndefined();
+      expect(item.path).toBeUndefined();
+    }
+  });
+
+  it("attaches face-tracking paths from tl.reframe when faceTrack is enabled and respects faceTrack=false", () => {
+    const tl = makeTimeline({
+      reframe: {
+        cam1: {
+          auto: [
+            { t: 0, x: 0.25 },
+            { t: 2, x: 0.75 },
+          ],
+          speakers: {},
+        },
+      },
+      tracks: {
+        V1: { name: "Speaker", items: [{ src: "cam1", in: 0, len: 90, rec: 0 }] },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [] },
+        A3: { name: "Sound effects", items: [] },
+      },
+    });
+
+    const withTrack = reframeTimeline(tl, { mode: "fill", faceTrack: true });
+    expect(withTrack.timeline.tracks.V1.items[0]!.path?.length).toBeGreaterThanOrEqual(2);
+
+    const withoutTrack = reframeTimeline(tl, { mode: "fill", faceTrack: false });
+    expect(withoutTrack.timeline.tracks.V1.items[0]!.path).toBeUndefined();
+  });
+
+  it("clamps portrait-in-landscape eyeline tilt strictly within tiltLimit and skips audio-only sources", () => {
+    const tl = makeTimeline({
+      width: 1920,
+      height: 1080,
+      sources: {
+        portrait: src("portrait", "Portrait Cam", { w: 1080, h: 1920 }),
+        audioOnly: src("audioOnly", "Audio", { w: 0, h: 0, mediaKind: "audio" }),
+      },
+      tracks: {
+        V1: {
+          name: "Speaker",
+          items: [
+            { src: "portrait", in: 0, len: 60, rec: 0 },
+            { src: "audioOnly", in: 0, len: 60, rec: 60 },
+          ],
+        },
+        V2: { name: "B-roll", items: [{ src: "portrait", in: 0, len: 30, rec: 0 }] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [] },
+        A3: { name: "Sound effects", items: [] },
+      },
+    });
+
+    const res = reframeTimeline(tl, { mode: "fill", tracks: ["V1", "V2"], eyeline: { portrait: 0.2 } });
+    expect(res.updated).toBe(2);
+    expect(res.skipped).toBe(1);
+    const v1 = res.timeline.tracks.V1.items[0]!;
+    const f = fitted(tl.sources.portrait!, tl.width, tl.height);
+    expect(Math.abs(v1.tilt ?? 0)).toBeLessThanOrEqual(tiltLimit(f.h, tl.height, v1.zoom ?? 1));
+    expect(v1.tilt).not.toBe(0);
+  });
+});
+
+describe("mixTimelineAudio", () => {
+  it("moves misplaced 0 dB SFX off A2 onto A3..A9, anti-stacks collisions, clamps gains, and ducks A2 music", () => {
+    const tl = makeTimeline({
+      sources: {
+        voice: src("voice", "Host Mic", { w: 0, h: 0, mediaKind: "audio" }),
+        song: src("song", "Chill BGM Track", { w: 0, h: 0, mediaKind: "audio", dur: 9000 }),
+        whoosh: src("whoosh", "Fast Whoosh SFX", { w: 0, h: 0, mediaKind: "audio", dur: 45 }),
+        pop: src("pop", "UI Pop", { w: 0, h: 0, mediaKind: "audio", dur: 30 }),
+        hit: src("hit", "Impact Hit", { w: 0, h: 0, mediaKind: "audio", dur: 30 }),
+      },
+      tracks: {
+        V1: { name: "Speaker", items: [] },
+        V2: { name: "B-roll", items: [] },
+        A1: {
+          name: "Voice",
+          items: [
+            { src: "voice", in: 0, len: 90, rec: 30, gainDb: 28 },
+            { src: "voice", in: 90, len: 90, rec: 210, gainDb: -80 },
+          ],
+        },
+        A2: {
+          name: "Music",
+          items: [
+            { src: "song", in: 0, len: 360, rec: 0, gainDb: 0 },
+            // Misplaced 0 dB SFX on A2
+            { src: "whoosh", in: 0, len: 30, rec: 60, gainDb: 0 },
+          ],
+        },
+        A3: {
+          name: "Sound effects",
+          items: [
+            // Same-lane collision (< 0.25s = 8 frames apart at 30fps)
+            { src: "pop", in: 0, len: 20, rec: 120, gainDb: 0 },
+            { src: "hit", in: 0, len: 20, rec: 122, gainDb: 0 },
+          ],
+        },
+      },
+    });
+    const snapshot = JSON.stringify(tl);
+
+    const res = mixTimelineAudio(tl, { preset: "voice_first" });
+    expect(JSON.stringify(tl)).toBe(snapshot);
+
+    // 1. Misplaced SFX moved off A2, music kept on A2
+    expect(res.timeline.tracks.A2.items).toHaveLength(1);
+    expect(res.timeline.tracks.A2.items[0]!.src).toBe("song");
+    expect(res.sfxRerouted).toBeGreaterThanOrEqual(2); // whoosh from A2 + colliding hit from A3
+
+    // 2. All SFX normalized to voice_first (-12 dB) & no identical-lane collisions < 0.25s
+    const minGap = Math.ceil(SFX_ANTISTACK_SAME_S * tl.fps);
+    let totalSfx = 0;
+    for (const tid of SFX_TRACKS) {
+      const items = res.timeline.tracks[tid]?.items ?? [];
+      totalSfx += items.length;
+      for (let i = 0; i < items.length; i++) {
+        expect(items[i]!.gainDb).toBe(-12);
+        if (i > 0) {
+          expect(items[i]!.rec - items[i - 1]!.rec).toBeGreaterThanOrEqual(minGap);
+        }
+      }
+    }
+    expect(totalSfx).toBe(3);
+    expect(res.sfxNormalized).toBe(3);
+
+    // 3. Extreme A1 gains clamped to [-60, 12]
+    expect(res.timeline.tracks.A1.items[0]!.gainDb).toBe(12);
+    expect(res.timeline.tracks.A1.items[1]!.gainDb).toBe(-60);
+
+    // 4. A2 music has dynamic duckKeyframes ducking to preset musicDb (-20 dB) under speech
+    const bed = res.timeline.tracks.A2.items[0] as KeyedItem;
+    expect(res.duckPoints).toBeGreaterThan(0);
+    expect(bed.keys?.gain_db?.length).toBe(res.duckPoints);
+    const minDuckDb = Math.min(...(bed.keys?.gain_db ?? []).map((k) => k[1]));
+    expect(minDuckDb).toBe(-20);
+  });
+
+  it("nudges SFX spacing >= 0.25s when all 7 SFX lanes are occupied at the same frame", () => {
+    const tl = makeTimeline({
+      sources: { pop: src("pop", "Pop SFX", { w: 0, h: 0, mediaKind: "audio", dur: 30 }) },
+      tracks: {
+        V1: { name: "Speaker", items: [] },
+        V2: { name: "B-roll", items: [] },
+        A1: { name: "Voice", items: [] },
+        A2: { name: "Music", items: [] },
+        A3: {
+          name: "Sound effects",
+          items: Array.from({ length: 8 }, () => ({ src: "pop", in: 0, len: 15, rec: 60, gainDb: 0 })),
+        },
+      },
+    });
+
+    const res = mixTimelineAudio(tl, { preset: "punchy" });
+    const minGap = Math.ceil(SFX_ANTISTACK_SAME_S * tl.fps);
+    let count = 0;
+    for (const tid of SFX_TRACKS) {
+      const items = res.timeline.tracks[tid]?.items ?? [];
+      count += items.length;
+      for (let i = 0; i < items.length; i++) {
+        expect(items[i]!.gainDb).toBe(-8);
+        if (i > 0) expect(items[i]!.rec - items[i - 1]!.rec).toBeGreaterThanOrEqual(minGap);
+      }
+    }
+    expect(count).toBe(8);
+  });
+});
+
+describe("arrangeTimelineSections", () => {
+  function make4SectionTimeline(): Timeline {
+    return makeTimeline({
+      sources: {
+        cam1: src("cam1", "Cam 1"),
+        broll: src("broll", "Demo B-Roll"),
+        sfx: src("sfx", "Pop SFX", { w: 0, h: 0, mediaKind: "audio", dur: 30 }),
+        song: src("song", "Background Music", { w: 0, h: 0, mediaKind: "audio", dur: 3000 }),
+      },
+      markers: [
+        { rec: 0, name: "Intro", color: "BLUE", note: "Hook opening" },
+        { rec: 90, name: "Problem", color: "RED", note: "Pain point" },
+        { rec: 210, name: "Demo", color: "GREEN", note: "Product walkthrough" },
+        { rec: 360, name: "Outro", color: "PURPLE", note: "Call to action" },
+      ],
+      tracks: {
+        V1: {
+          name: "Speaker",
+          items: [
+            { src: "cam1", in: 0, len: 90, rec: 0, link: "s1" },
+            { src: "cam1", in: 90, len: 120, rec: 90, link: "s2" },
+            { src: "cam1", in: 210, len: 150, rec: 210, link: "s3" },
+            { src: "cam1", in: 360, len: 60, rec: 360, link: "s4" },
+          ],
+        },
+        A1: {
+          name: "Voice",
+          items: [
+            { src: "cam1", in: 0, len: 90, rec: 0, link: "s1" },
+            { src: "cam1", in: 90, len: 120, rec: 90, link: "s2" },
+            { src: "cam1", in: 210, len: 150, rec: 210, link: "s3" },
+            { src: "cam1", in: 360, len: 60, rec: 360, link: "s4" },
+          ],
+        },
+        V2: {
+          name: "B-roll",
+          items: [
+            // Inside Demo (+30f after Demo start)
+            { src: "broll", in: 0, len: 60, rec: 240 },
+          ],
+        },
+        A2: {
+          name: "Music",
+          items: [
+            // Continuous full-timeline music bed
+            { src: "song", in: 0, len: 420, rec: 0, gainDb: -18 },
+          ],
+        },
+        A3: {
+          name: "Sound effects",
+          items: [
+            // Inside Demo (+30f after Demo start)
+            { src: "sfx", in: 0, len: 15, rec: 240, gainDb: -12 },
+          ],
+        },
+      },
+    });
+  }
+
+  it("reorders 4 marker sections in lockstep across V1, A1, V2, A3, and markers with 0-frame AV drift", () => {
+    const tl = make4SectionTimeline();
+    const snapshot = JSON.stringify(tl);
+
+    const res = arrangeTimelineSections(tl, ["Demo", "Intro", "Outro", "Problem"]);
+    expect(JSON.stringify(tl)).toBe(snapshot);
+    expect(res.sectionsMoved).toBe(4);
+    expect(res.durationS).toBe(14); // 420 frames / 30fps
+
+    // Markers in new order: Demo(0, len 150), Intro(150, len 90), Outro(240, len 60), Problem(300, len 120)
+    expect(res.timeline.markers.map((m) => [m.name, m.rec])).toEqual([
+      ["Demo", 0],
+      ["Intro", 150],
+      ["Outro", 240],
+      ["Problem", 300],
+    ]);
+
+    // V1 and A1 move with exact 0-frame drift
+    const v1 = res.timeline.tracks.V1.items;
+    const a1 = res.timeline.tracks.A1.items;
+    expect(v1.map((i) => [i.link, i.rec, i.len])).toEqual([
+      ["s3", 0, 150],
+      ["s1", 150, 90],
+      ["s4", 240, 60],
+      ["s2", 300, 120],
+    ]);
+    expect(a1.map((i) => [i.link, i.rec, i.len])).toEqual(v1.map((i) => [i.link, i.rec, i.len]));
+
+    // V2 overlay and A3 SFX inside Demo stayed at exact +30f offset from Demo's new start (0 + 30 = 30)
+    expect(res.timeline.tracks.V2.items).toHaveLength(1);
+    expect(res.timeline.tracks.V2.items[0]!.rec).toBe(30);
+    expect(res.timeline.tracks.A3.items).toHaveLength(1);
+    expect(res.timeline.tracks.A3.items[0]!.rec).toBe(30);
+
+    // Continuous A2 music bed remains intact (1 unsplit item)
+    expect(res.timeline.tracks.A2.items).toHaveLength(1);
+    expect(res.timeline.tracks.A2.items[0]).toMatchObject({ src: "song", rec: 0, len: 420 });
+  });
+
+  it("matches case-insensitively by substring/note and appends unmentioned sections in original order", () => {
+    const tl = make4SectionTimeline();
+    const res = arrangeTimelineSections(tl, ["walkthrough", "OUTRO"]);
+    expect(res.timeline.markers.map((m) => m.name)).toEqual(["Demo", "Outro", "Intro", "Problem"]);
+  });
+
+  it("throws a clear error when markers are missing or zero sections match", () => {
+    const tl = make4SectionTimeline();
+    expect(() => arrangeTimelineSections(tl, [])).toThrow(/at least one section/i);
+    expect(() => arrangeTimelineSections(tl, ["Nonexistent"])).toThrow(/No timeline markers matched/i);
+    expect(() => arrangeTimelineSections(makeTimeline(), ["Intro"])).toThrow(/no markers/i);
+  });
+});
+
+describe("MCP intent tool registration and work-prefs schema", () => {
+  const intentTools = ["timeline_reframe", "timeline_audio_mix", "timeline_arrange"] as const;
+
+  it("registers all 3 intent tools as core, annotated non-destructive ADDS, with defs/handlers/steps", () => {
+    for (const name of intentTools) {
+      expect(TOOL_DOMAIN_MAP[name]).toBe("core");
+      expect(editorAgentTools.defs.some((d) => d.name === name)).toBe(true);
+      expect(typeof editorAgentTools.handlers[name]).toBe("function");
+      expect(editorAgentTools.steps?.[name]).toBeTruthy();
+      expect(LABELLED.has(name)).toBe(true);
+      expect(annotationsOf(name)).toMatchObject({ readOnlyHint: false, destructiveHint: false });
+    }
+  });
+
+  it("wires timeline_reframe, timeline_audio_mix, and timeline_arrange handlers to /intent/* routes", async () => {
+    const json = vi.fn(async (path: string, method?: string, body?: unknown) => ({
+      id: "ed1",
+      name: "My Edit",
+      rev: 3,
+      summary: `ok ${path}`,
+      updated: 12,
+      skipped: 0,
+      sfxNormalized: 4,
+      sfxRerouted: 2,
+      duckPoints: 8,
+      sectionsMoved: 3,
+      durationS: 14,
+      staged: (body as Record<string, unknown> | undefined)?.render === false,
+      _method: method,
+    }));
+    const ctx = { json, origin: "http://localhost:4310" } as unknown as Parameters<
+      NonNullable<typeof editorAgentTools.handlers.timeline_reframe>
+    >[1];
+
+    const r1 = await editorAgentTools.handlers.timeline_reframe!(
+      { edit: "ed1", version: "v1", mode: "fill", tracks: ["V1", "V2"], render: false },
+      ctx,
+    );
+    expect(json).toHaveBeenCalledWith("/api/editor/ed1/drafts/v1/intent/reframe", "POST", {
+      mode: "fill",
+      tracks: ["V1", "V2"],
+      render: false,
+    });
+    expect(r1).toMatchObject({ id: "ed1", draft: "v1", updated: 12, staged: true });
+
+    const r2 = await editorAgentTools.handlers.timeline_audio_mix!(
+      { edit: "ed1", version: "v1", preset: "punchy", duckMusic: true },
+      ctx,
+    );
+    expect(json).toHaveBeenCalledWith("/api/editor/ed1/drafts/v1/intent/audio-mix", "POST", {
+      preset: "punchy",
+      duckMusic: true,
+    });
+    expect(r2).toMatchObject({ sfxNormalized: 4, sfxRerouted: 2, duckPoints: 8 });
+    expect(editorAgentTools.work?.("timeline_audio_mix", {}, r2 as Record<string, unknown>)).toBeTruthy();
+
+    const r3 = await editorAgentTools.handlers.timeline_arrange!(
+      { edit: "ed1", version: "v1", sections: ["Demo", "Intro"] },
+      ctx,
+    );
+    expect(json).toHaveBeenCalledWith("/api/editor/ed1/drafts/v1/intent/arrange", "POST", {
+      sections: ["Demo", "Intro"],
+    });
+    expect(r3).toMatchObject({ sectionsMoved: 3, durationS: 14 });
+  });
+
+  it("exposes timelineMode on set_work_prefs and lists all 3 intent tools in default core session", () => {
+    const coreTools = listToolsForSession({});
+    for (const name of intentTools) {
+      expect(coreTools.some((t) => t.name === name)).toBe(true);
+    }
+    const allTools = listToolsForSession({ includeAll: true });
+    const setPrefs = allTools.find((t) => t.name === "set_work_prefs");
+    expect(setPrefs).toBeDefined();
+    const props = (setPrefs!.inputSchema as { properties?: Record<string, { enum?: string[] }> }).properties;
+    expect(props?.timelineMode?.enum).toEqual([...TIMELINE_MODES]);
+  });
+});

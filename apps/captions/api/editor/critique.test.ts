@@ -748,6 +748,69 @@ describe("the look's parts", () => {
     };
     expect((await renderChecks(missingPicTl, fadeFile, {}, undefined, doc)).some((f) => f.why === "the video ends on black")).toBe(true);
   }, 60_000);
+
+  it("integrates Audio QC into renderChecks and keeps failing round-1 AI cuts in private staging while running auto-fix", async () => {
+    const { renderChecks } = await import("./critique");
+    const { isStagingQaDue } = await import("./engine");
+
+    // Staging QA gate helper & nextFor preserve human /cut (due unset / 0) while gating AI drafts (due 1 / 2)
+    expect(isStagingQaDue(null)).toBe(false);
+    expect(isStagingQaDue({})).toBe(false);
+    expect(isStagingQaDue({ due: 1 })).toBe(true);
+    expect(isStagingQaDue({ due: 2 })).toBe(true);
+    expect(isStagingQaDue({ critiqueOnly: true })).toBe(true);
+    expect(nextFor("preview", {}, NEXT, [], 0)).toEqual(["file"]);
+    expect(nextFor("preview", {}, NEXT, [], 1)).toEqual(["critique"]);
+    expect(nextFor("preview", {}, NEXT, [], 2)).toEqual(["critique"]);
+
+    // renderChecks detects clipping/too-loud audio on disk and includes concrete repair advice
+    const clippedFile = path.join(dir, "clipped-audio-qc.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=blue:s=160x90:r=30:d=3",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+      "-af", "volume=+12dB",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clippedFile,
+    ]);
+    const audioTl: Timeline = {
+      name: "clipped",
+      fps: 30,
+      width: 160,
+      height: 90,
+      sources: { v: { versionId: "v", name: "V", fps: 30, tc: 0, dur: 300, w: 160, h: 90 } },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "V1", items: [{ src: "v", in: 0, len: 90, rec: 0 }] },
+        A1: { name: "A1", items: [{ src: "v", in: 0, len: 90, rec: 0 }] },
+      },
+      markers: [],
+    };
+    const found = await renderChecks(audioTl, clippedFile, {});
+    expect(found.some((f) => /Audio QC \[(CLIPPING|TOO_LOUD)\]/.test(f.why) && /true-peak limiting/i.test(f.why))).toBe(true);
+
+    // Round-1 AI cut whose preview fails Audio QC (even when Vision critique returns ok: true) stays in private staging
+    // (previews/), triggers round-1 self-fix (round: 2), and does NOT file in Review until round 2 finishes
+    const e = await planned();
+    await renderDraftPreview(e);
+    // Replace staged preview with the clipping render to trigger deterministic Audio QC failure in round 1
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-i", previewFile(e.id, "v1"),
+      "-af", "volume=+18dB",
+      "-c:v", "copy", "-c:a", "aac",
+      `${previewFile(e.id, "v1")}.hot.mp4`,
+    ]);
+    const { renameSync } = await import("node:fs");
+    renameSync(`${previewFile(e.id, "v1")}.hot.mp4`, previewFile(e.id, "v1"));
+
+    answers = [{ ok: true, fails: [] }];
+    await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
+    // Kept in private staging: NOT filed in Review yet, round 2 scheduled via draft
+    expect(readStep(e.id, "review")).toBeNull();
+    expect(readStep(e.id, "shots")!.v1!.round).toBe(2);
+    expect(fixes).toHaveLength(1);
+    expect(fixes[0]).toMatch(/Audio QC \[(CLIPPING|TOO_LOUD)\]/);
+  }, 120_000);
 });
 
 

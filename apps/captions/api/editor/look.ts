@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { isLocalSource, isStillSource, trackIdsOf, type Item, type Timeline, type TimelineSource } from "../../contracts/editor";
+import { isLocalSource, isStillSource, trackIdsOf, type Item, type Key, type Timeline, type TimelineSource } from "../../contracts/editor";
 import type { Device } from "../../contracts/providers";
 import { offOf } from "../lib/balance";
 import type { FrameInput } from "../work/tasks/review";
@@ -10,20 +11,24 @@ import { env } from "../lib/env";
 import { homeOf } from "../library/access";
 import { libraryDb, playOf } from "../library/db";
 import { clock } from "../library/look";
+import { runMediaTool } from "../library/media/run";
+import { sourcePath } from "../review";
 import { shotFrames } from "./critique";
-import { extractOverlayPng, localFiles } from "./preview";
+import { fillZoom, fitted, pathAt } from "./framing";
+import { alphaDecoderArgs, edgeCropOf, extractOverlayPng, localFiles, previewFile, previewSigPath, timelineSignature, type EdgeCrop, type RenderItem } from "./preview";
 import { fileFor, foldersOf, type FileRow } from "./reach";
-import { ownerOf, readDraft, readEdit, type EditMeta } from "./store";
+import { filedAs, ownerOf, readDraft, readEdit, type EditMeta } from "./store";
 
 export { extractOverlayPng };
 
 /**
- * What the viewer sees at chosen times of a draft's current timeline, as labelled contact sheets, without a full render:
- * each frame is cut straight from its source (the library's original or proxy, a paired computer's local file, or a card
- * in the edit's folder) by the review-frame task, so it runs where startTask places it (the server when its video work is
- * on for the edit's workspace, else one of the asker's computers). Picture rule: V2..V9 over V1, skipping disabled items,
- * hidden tracks, and audio-only sources; active transparent overlays (WebM VP9+alpha / RGBA stills) are extracted as RGBA
- * PNGs and composited onto the tiles. Sheets are built here from the small JPEGs + overlay PNGs.
+ * What the viewer sees at chosen times of a draft's current timeline, as labelled contact sheets:
+ * - First checks for a signature-verified composited MP4 (either the local `preview.mp4` whose sibling `.sig`
+ *   matches `timelineSignature(draft.timeline)`, or a filed Review MP4 matching `filedAs`), extracting frames
+ *   directly from the composited video so every overlay, grade, transition, and framing transform is exact.
+ * - Otherwise (e.g. after a `render: false` staged edit mutated `draft.json`), never reads the stale MP4: falls
+ *   back to source-clip extraction with accurate `framing.ts` FFmpeg filtergraph (`zoom`, `pan`, `tilt`, `crop`,
+ *   `fit`, `focus`, `path`, `rot`, `flip`) and RGBA overlay compositing onto the tiles.
  */
 
 /** Frames per sheet and the most frames a call makes by default (a sheet of 4 across, 6 down). */
@@ -38,6 +43,9 @@ const TILE = 256;
 const BAR = 20;
 /** Waiting for frames stops here, under an MCP tool call's ~55 s limit; what is made by then is returned */
 export const LOOK_BUDGET_MS = 45_000;
+const LOCAL_FRAME_TIMEOUT_MS = 15_000;
+const STILL_EXT = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)$/i;
+const even = (x: number) => Math.max(2, Math.round(x / 2) * 2);
 
 export interface LookTile {
   t: number;
@@ -50,6 +58,8 @@ export interface LookResult {
   /** contact sheets, JPEG as base64 */
   images: string[];
   tiles: LookTile[];
+  /** whether frames came from a signature-verified composited MP4 or staged source clips with framing applied */
+  source?: "composited" | "staged_framed";
   note?: string;
   /** honest disclosures when active transforms, grades, or overlays are not composited in raw source stills */
   notes?: string[];
@@ -58,25 +68,25 @@ export interface LookResult {
 const hasPicture = (s: TimelineSource | undefined): boolean => !!s && s.mediaKind !== "audio" && s.w > 0 && s.h > 0;
 const isAudioOnly = (s: TimelineSource | undefined): boolean => !!s && (s.mediaKind === "audio" || s.w === 0 || s.h === 0);
 
-type ItemHit = { key: string; src: string; inS: number; item: Item };
+type ItemHit = { key: string; src: string; inS: number; elapsedS: number; item: Item };
 
 function itemHit(tl: Timeline, track: string, item: Item, f: number): ItemHit {
   const src = tl.sources[item.src];
   const sfps = src?.fps || tl.fps;
+  const speed = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+  const elapsedS = item.freeze ? 0 : Math.max(0, ((f - item.rec) / tl.fps) * speed);
   let inS: number;
   if (isStillSource(src)) {
     inS = 0;
   } else {
     const baseS = item.in / sfps;
-    const speed = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
-    const elapsedS = item.freeze ? 0 : ((f - item.rec) / tl.fps) * speed;
     inS = Math.max(0, baseS + elapsedS);
     if (src && typeof src.dur === "number" && src.dur > 0) {
       const maxS = Math.max(0, (src.dur - 1) / sfps);
       inS = Math.min(inS, maxS);
     }
   }
-  return { key: `${track}:${item.rec}`, src: item.src, inS, item };
+  return { key: `${track}:${item.rec}`, src: item.src, inS, elapsedS, item };
 }
 
 function visibleItemAt(
@@ -128,22 +138,16 @@ export function lookNotes(
   tl: Timeline,
   items: Item[],
   edit?: Pick<EditMeta, "bundle"> | null,
-  opts?: { uncompositedOverlays?: boolean },
+  opts?: { uncompositedOverlays?: boolean; uncompositedFraming?: boolean },
 ): string[] {
   const active: string[] = [];
-  const hasTransform = items.some(
-    (it) =>
-      (typeof it.zoom === "number" && it.zoom !== 1) ||
-      (typeof it.pan === "number" && it.pan !== 0) ||
-      (typeof it.tilt === "number" && it.tilt !== 0) ||
-      it.crop !== undefined ||
-      (Array.isArray(it.path) && it.path.length > 0) ||
-      it.focus !== undefined ||
-      it.frame !== undefined ||
-      (Array.isArray(it.split) && it.split.length > 0) ||
-      (Array.isArray(it.fx) && it.fx.length > 0),
+  const hasFraming = items.some((it) => itemNeedsFraming(it));
+  const hasUncompositedFx = items.some(
+    (it) => (Array.isArray(it.split) && it.split.length > 0) || (Array.isArray(it.fx) && it.fx.length > 0),
   );
-  if (hasTransform) active.push("zoom/reframe/crop");
+  if ((opts?.uncompositedFraming !== false && hasFraming) || hasUncompositedFx) {
+    active.push("zoom/reframe/crop");
+  }
   const hasGrade =
     items.some((it) => Boolean((it as Item & { grade?: unknown }).grade)) ||
     Boolean(edit?.bundle?.grade && edit.bundle.grade !== "none");
@@ -361,10 +365,246 @@ function resolveMacTarget(
   return undefined;
 }
 
+/** Whether an item carries spatial framing transforms that require a framing filtergraph in staged look fallback. */
+export function itemNeedsFraming(item: Item): boolean {
+  const it = item as RenderItem & { fit?: string };
+  return (
+    (typeof it.zoom === "number" && Number.isFinite(it.zoom) && Math.abs(it.zoom - 1) > 1e-4) ||
+    (typeof it.pan === "number" && Number.isFinite(it.pan) && Math.abs(it.pan) > 1e-4) ||
+    (typeof it.tilt === "number" && Number.isFinite(it.tilt) && Math.abs(it.tilt) > 1e-4) ||
+    (typeof it.rot === "number" && Number.isFinite(it.rot) && Math.abs(it.rot) > 1e-3) ||
+    Boolean(it.flip) ||
+    it.crop !== undefined ||
+    (Array.isArray(it.path) && it.path.length > 0) ||
+    it.focus !== undefined ||
+    it.frame !== undefined ||
+    Boolean(it.fit) ||
+    Boolean(it.keys && (it.keys.zoom?.length || it.keys.pan?.length || it.keys.tilt?.length || it.keys.rot?.length))
+  );
+}
+
+function evalKeys(keys: Key[] | undefined, srcFrame: number, fallback: number): number {
+  if (!keys?.length) return fallback;
+  const sorted = [...keys].sort((a, b) => a[0] - b[0]);
+  if (srcFrame <= sorted[0]![0]) return sorted[0]![1];
+  const last = sorted[sorted.length - 1]!;
+  if (srcFrame >= last[0]) return last[1];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const [f0, v0, ease] = sorted[i]!;
+    const [f1, v1] = sorted[i + 1]!;
+    if (srcFrame > f1) continue;
+    if (ease === "hold" || f1 <= f0) return v0;
+    const u = Math.max(0, Math.min(1, (srcFrame - f0) / (f1 - f0)));
+    const curve = ease === "linear" ? u : u * u * (3 - 2 * u);
+    return v0 + (v1 - v0) * curve;
+  }
+  return last[1];
+}
+
 /**
- * The look at a draft's current timeline: one review-frame task per frame (its source's file on the server, or its Mac-local
- * clip ref for a paired computer), run with bounded concurrency and waited for up to LOOK_BUDGET_MS in all; frames not made
- * by then, or whose footage cannot be reached, are left out and the note says which.
+ * Builds an FFmpeg `-vf` filtergraph that applies an item's framing (`zoom`, `pan`, `tilt`, `crop`, `fit`/`frame`,
+ * `focus`, `path`, `rot`, `flip`, and spatial `keys`) inside the timeline's `width × height` canvas scaled to fit
+ * `tile × tile`, matching `framing.ts` and `preview.ts` `shotFilter`.
+ */
+export function framingFilter(
+  tl: Timeline,
+  item: Item,
+  elapsedS = 0,
+  opts: { tile?: number; clear?: boolean } = {},
+): string {
+  const it = item as RenderItem & { fit?: string };
+  const src = tl.sources[it.src];
+  const tile = Math.max(2, Math.floor(opts.tile ?? TILE));
+  const clear = opts.clear === true;
+  const W = tl.width > 0 ? tl.width : src?.w || tile;
+  const H = tl.height > 0 ? tl.height : src?.h || tile;
+  const k = Math.min(tile / W, tile / H);
+  const tw = even(W * k);
+  const th = even(H * k);
+  const srcDims = src && src.w > 0 && src.h > 0 ? src : { w: W, h: H };
+  const f = fitted(srcDims, W, H);
+
+  const srcFps = src?.fps || tl.fps || 30;
+  const srcFrame = it.in + elapsedS * srcFps;
+
+  let baseZoom = typeof it.zoom === "number" && Number.isFinite(it.zoom) && it.zoom > 0 ? it.zoom : 1;
+  if (it.zoom === undefined && (it.fit === "fill" || it.fit === "cover" || it.frame === "fill")) {
+    baseZoom = fillZoom(srcDims, W, H);
+  }
+  const zoom = Math.max(1e-3, evalKeys(it.keys?.zoom, srcFrame, baseZoom));
+  const pan = evalKeys(it.keys?.pan, srcFrame, it.pan ?? 0);
+  const tilt = evalKeys(it.keys?.tilt, srcFrame, it.tilt ?? 0);
+  const rot = evalKeys(it.keys?.rot, srcFrame, it.rot ?? 0);
+
+  const sw = even(f.w * k * zoom);
+  const sh = even(f.h * k * zoom);
+
+  const flips: string[] = [];
+  if (it.flip === "h") flips.push("hflip");
+  else if (it.flip === "v") flips.push("vflip");
+  else if (it.flip === "hv") flips.push("hflip", "vflip");
+
+  const rawCrop = edgeCropOf(it);
+  const ec: EdgeCrop | null = rawCrop
+    ? [
+        it.flip === "h" || it.flip === "hv" ? rawCrop[2] : rawCrop[0],
+        it.flip === "v" || it.flip === "hv" ? rawCrop[3] : rawCrop[1],
+        it.flip === "h" || it.flip === "hv" ? rawCrop[0] : rawCrop[2],
+        it.flip === "v" || it.flip === "hv" ? rawCrop[1] : rawCrop[3],
+      ]
+    : null;
+
+  const objCrop = it.crop && !Array.isArray(it.crop) ? it.crop : undefined;
+  let fx = 0.5;
+  if (sw > tw) {
+    if (it.path?.length) fx = pathAt(it.path, elapsedS);
+    else if (objCrop && "x" in objCrop && typeof objCrop.x === "number") fx = Math.min(1, Math.max(0, objCrop.x));
+    else if (it.focus) fx = it.focus.x;
+    else if (objCrop && "subject" in objCrop) fx = Math.min(1, Math.max(0, objCrop.subject.x));
+  }
+  let fy = 0.5;
+  if (sh > th) {
+    if (it.focus) fy = it.focus.y;
+    else if (objCrop && "subject" in objCrop) fy = Math.min(1, Math.max(0, objCrop.subject.y));
+  }
+
+  const padBg = clear ? "black@0" : "black";
+
+  if (Math.abs(rot) > 1e-3) {
+    const el = ec ? Math.round(sw * ec[0]) : 0;
+    const et = ec ? Math.round(sh * ec[1]) : 0;
+    const er = ec ? Math.round(sw * ec[2]) : 0;
+    const eb = ec ? Math.round(sh * ec[3]) : 0;
+    const ew = Math.max(2, sw - el - er);
+    const eh = Math.max(2, sh - et - eb);
+    const preCrop = ec ? [`crop=${ew}:${eh}:${el}:${et}`, "format=yuva420p", `pad=${sw}:${sh}:${el}:${et}:black@0`] : [];
+    const rad = (-rot * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const rw = even(Math.ceil(sw * cos + sh * sin));
+    const rh = even(Math.ceil(sw * sin + sh * cos));
+    const rx = Math.round((tw - rw) / 2 + pan * k);
+    const ry = Math.round((th - rh) / 2 - tilt * k);
+    const rcx = Math.max(0, -rx);
+    const rcy = Math.max(0, -ry);
+    const rcw = Math.min(rw - rcx, tw - Math.max(0, rx));
+    const rch = Math.min(rh - rcy, th - Math.max(0, ry));
+    if (rcw < 2 || rch < 2) {
+      return [`scale=${tw}:${th}`, ...(clear ? ["format=rgba"] : []), `drawbox=c=${padBg}:t=fill:replace=1`, "setsar=1"].join(",");
+    }
+    return [
+      ...flips,
+      `scale=${sw}:${sh}`,
+      ...preCrop,
+      "format=yuva420p",
+      `rotate=${rad.toFixed(6)}:ow=${rw}:oh=${rh}:c=${padBg}`,
+      `crop=${rcw}:${rch}:${rcx}:${rcy}`,
+      `pad=${tw}:${th}:${Math.max(0, rx)}:${Math.max(0, ry)}:${padBg}`,
+      "setsar=1",
+      ...(clear ? ["format=rgba"] : []),
+    ].join(",");
+  }
+
+  const x = Math.round((sw > tw ? -(sw - tw) * fx : (tw - sw) / 2) + pan * k);
+  const y = Math.round((sh > th ? -(sh - th) * fy : (th - sh) / 2) - tilt * k);
+  const el = ec ? Math.round(sw * ec[0]) : 0;
+  const et = ec ? Math.round(sh * ec[1]) : 0;
+  const er = ec ? Math.round(sw * ec[2]) : 0;
+  const eb = ec ? Math.round(sh * ec[3]) : 0;
+  const vx0 = Math.max(0, x + el);
+  const vy0 = Math.max(0, y + et);
+  const vx1 = Math.min(tw, x + sw - er);
+  const vy1 = Math.min(th, y + sh - eb);
+  const cw = vx1 - vx0;
+  const ch = vy1 - vy0;
+  const cx = vx0 - x;
+  const cy = vy0 - y;
+  if (cw < 2 || ch < 2) {
+    return [`scale=${tw}:${th}`, ...(clear ? ["format=rgba"] : []), `drawbox=c=${padBg}:t=fill:replace=1`, "setsar=1"].join(",");
+  }
+  return [
+    ...flips,
+    `scale=${sw}:${sh}`,
+    `crop=${cw}:${ch}:${cx}:${cy}`,
+    ...(clear ? ["format=yuva420p"] : []),
+    `pad=${tw}:${th}:${vx0}:${vy0}:${padBg}`,
+    "setsar=1",
+    ...(clear ? ["format=rgba"] : []),
+  ].join(",");
+}
+
+/**
+ * Returns the path to a composited MP4 that is provably up-to-date with `tl`, or `null` when none exists or the
+ * local preview is stale (missing/mismatched `.sig` after a `render: false` mutation).
+ */
+export function verifiedCompositedMp4(editId: string, variant: string, tl: Timeline): string | null {
+  const prev = previewFile(editId, variant);
+  const sigFile = previewSigPath(editId, variant);
+  if (existsSync(prev) && existsSync(sigFile)) {
+    try {
+      const saved = readFileSync(sigFile, "utf8").trim();
+      if (saved && saved === timelineSignature(tl)) return prev;
+    } catch {
+      /* unreadable sig: treat preview as stale */
+    }
+  }
+  const filed = filedAs(editId, variant, tl);
+  if (filed) {
+    const filedVideo = sourcePath(filed.assetId, filed.n);
+    if (existsSync(filedVideo)) return filedVideo;
+  }
+  return null;
+}
+
+/** Extracts one framed JPEG or RGBA PNG frame directly from a local media file via FFmpeg. */
+async function extractLocalFrame(
+  file: string,
+  atS: number,
+  vf: string,
+  opts: { still?: boolean; alpha?: boolean; format: "jpeg" | "png"; signal?: AbortSignal; deadline: number },
+): Promise<Buffer> {
+  if (opts.signal?.aborted) throw new Error("Aborted");
+  if (opts.deadline - Date.now() <= 0) throw new Error("Timed out");
+  const isStill = opts.still === true || STILL_EXT.test(file);
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    ...(opts.alpha ? alphaDecoderArgs({ alpha: true }, file) : []),
+    ...(isStill ? [] : ["-ss", String(Math.max(0, atS))]),
+    "-i",
+    file,
+    "-frames:v",
+    "1",
+    "-vf",
+    vf,
+    ...(opts.format === "png"
+      ? ["-f", "image2pipe", "-vcodec", "png", "-pix_fmt", "rgba", "pipe:1"]
+      : ["-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]),
+  ];
+  if (opts.signal?.aborted) throw new Error("Aborted");
+  const remain = Math.min(LOCAL_FRAME_TIMEOUT_MS, opts.deadline - Date.now());
+  if (remain <= 0) throw new Error("Timed out");
+  const res = await runMediaTool(args, {
+    soon: true,
+    timeoutMs: remain,
+    signal: opts.signal,
+    captureStdout: true,
+    maxStderrBytes: 2000,
+  });
+  if (res.aborted) throw new Error("Aborted");
+  if (res.timedOut) throw new Error(`Media frame extract timed out after ${remain}ms`);
+  if (res.code === 0 && res.stdout.length > 0) return res.stdout;
+  throw new Error(res.stderr || `Media frame extract failed (${res.code})`);
+}
+
+/**
+ * The look at a draft's current timeline:
+ * 1. If a signature-verified composited MP4 exists (`preview.mp4` + matching `.sig`, or a filed Review MP4 matching
+ *    `filedAs`), extracts frames directly from that composited MP4 (`source: "composited"`).
+ * 2. Otherwise falls back to source-clip extraction (`source: "staged_framed"`), applying `framing.ts` FFmpeg
+ *    filtergraphs (`zoom`, `pan`, `tilt`, `crop`, `fit`, `focus`, `path`, `rot`, `flip`) on local clips and
+ *    compositing active RGBA overlays onto the tiles.
  */
 export async function lookAt(
   editId: string,
@@ -383,10 +623,51 @@ export async function lookAt(
   );
   if (!times.length) return { images: [], tiles: [], note: "Nothing plays on the cut to look at" };
   const deadline = Date.now() + LOOK_BUDGET_MS;
+  const seen = times.map((t) => visibleItemAt(tl, t));
+  const tiles = times.map((t, k) => ({ t, key: seen[k]?.key ?? "gap", label: tileLabel(tl, t, seen[k]) }));
+  const frame = tl.width > 0 && tl.height > 0 ? { width: tl.width, height: tl.height } : undefined;
 
+  // 1. Signature-verified composited MP4 fast path (local preview with matching .sig, or filed Review MP4 matching filedAs)
+  const compositedPath = verifiedCompositedMp4(editId, variant, tl);
+  if (compositedPath) {
+    const why: string[] = [];
+    const vf = `scale=${TILE}:${TILE}:force_original_aspect_ratio=decrease`;
+    const made = await mapLimit(
+      times,
+      LOOK_CONCURRENCY,
+      async (t, k): Promise<{ jpg?: Buffer; gap?: boolean }> => {
+        if (!seen[k] && !tl.plan) return { gap: true };
+        if (opts.signal?.aborted) return {};
+        try {
+          const jpg = await extractLocalFrame(compositedPath, t, vf, {
+            still: false,
+            format: "jpeg",
+            signal: opts.signal,
+            deadline,
+          });
+          return { jpg };
+        } catch {
+          return {};
+        }
+      },
+    );
+    const missed = made.filter((m) => !m.jpg && !m.gap).length;
+    if (missed) why.push(`${missed} of ${times.length} frames not made in time from composited preview`);
+    const images = await sheetsOf(
+      tiles.map((tile, k) => ({ label: tile.label, jpg: made[k]!.jpg, gap: made[k]!.gap })),
+      frame,
+    );
+    return {
+      images,
+      tiles,
+      source: "composited",
+      ...(why.length ? { note: why.join(". ") } : {}),
+    };
+  }
+
+  // 2. Staged source-clip fallback (never reads a stale preview.mp4); applies clip framing via FFmpeg filtergraph
   const { authorizedLocalPath, canTakeTask, startTask, awaitTask, dropTask } = await import("../work/tasks");
   const { REVIEW_FRAME } = await import("../work/tasks/review");
-  const seen = times.map((t) => visibleItemAt(tl, t));
 
   // each footage's file on this server (originals, else proxies; a card in the edit's folder), or its paired-Mac ref
   const targets: Record<string, SourceTarget> = {};
@@ -410,14 +691,17 @@ export async function lookAt(
   }
 
   let uncompositedOverlays = false;
+  let uncompositedFraming = false;
   const made = await mapLimit(
     seen,
     LOOK_CONCURRENCY,
     async (v): Promise<{ jpg?: Buffer; overlays?: Buffer[]; gap?: boolean }> => {
       if (!v) return { gap: true };
       const hasAlpha = Boolean(v.overlayHits?.length || tl.sources[v.src]?.alpha);
+      const baseFramed = itemNeedsFraming(v.item);
       const failTile = (): Record<string, never> => {
         if (hasAlpha) uncompositedOverlays = true;
+        if (baseFramed) uncompositedFraming = true;
         return {};
       };
       if (opts.signal?.aborted) return failTile();
@@ -430,16 +714,32 @@ export async function lookAt(
       if (tl.sources[v.src]?.alpha && target.src) {
         if (deadline - Date.now() > 0) {
           try {
-            overlays.push(await extractOverlayPng(target.src, v.inS, target.still, opts.signal, deadline));
+            if (baseFramed) {
+              const vf = framingFilter(tl, v.item, v.elapsedS, { tile: TILE, clear: true });
+              overlays.push(await extractLocalFrame(target.src, v.inS, vf, { still: target.still, alpha: true, format: "png", signal: opts.signal, deadline }));
+            } else {
+              overlays.push(await extractOverlayPng(target.src, v.inS, target.still, opts.signal, deadline));
+            }
           } catch {
             uncompositedOverlays = true;
+            if (baseFramed) uncompositedFraming = true;
           }
         } else {
           uncompositedOverlays = true;
+          if (baseFramed) uncompositedFraming = true;
+        }
+      } else if (target.src && baseFramed) {
+        // Local source clip with active framing: apply zoom/pan/tilt/crop/fit via FFmpeg filtergraph
+        try {
+          const vf = framingFilter(tl, v.item, v.elapsedS, { tile: TILE, clear: false });
+          jpg = await extractLocalFrame(target.src, v.inS, vf, { still: target.still, format: "jpeg", signal: opts.signal, deadline });
+        } catch {
+          return failTile();
         }
       } else {
-        // Mac-local alpha clip over a gap falls back to opaque JPEG via REVIEW_FRAME, losing alpha compositing
+        // Un-transformed local clip or Mac-local-only clip via REVIEW_FRAME
         if (tl.sources[v.src]?.alpha) uncompositedOverlays = true;
+        if (baseFramed) uncompositedFraming = true;
         const ref = `look:${randomUUID()}`;
         const dir = path.join(env.dataDir, "editor", "looks", ref.slice(5));
         const out = path.join(dir, "frame.jpg");
@@ -472,19 +772,28 @@ export async function lookAt(
 
       if (v.overlayHits?.length) {
         for (const ov of v.overlayHits) {
+          const ovFramed = itemNeedsFraming(ov.item);
           if (opts.signal?.aborted) {
             uncompositedOverlays = true;
+            if (ovFramed) uncompositedFraming = true;
             break;
           }
           const ovTarget = targets[ov.src];
           if (!ovTarget?.src || deadline - Date.now() <= 0) {
             uncompositedOverlays = true;
+            if (ovFramed) uncompositedFraming = true;
             continue;
           }
           try {
-            overlays.push(await extractOverlayPng(ovTarget.src, ov.inS, ovTarget.still, opts.signal, deadline));
+            if (ovFramed) {
+              const vf = framingFilter(tl, ov.item, ov.elapsedS, { tile: TILE, clear: true });
+              overlays.push(await extractLocalFrame(ovTarget.src, ov.inS, vf, { still: ovTarget.still, alpha: true, format: "png", signal: opts.signal, deadline }));
+            } else {
+              overlays.push(await extractOverlayPng(ovTarget.src, ov.inS, ovTarget.still, opts.signal, deadline));
+            }
           } catch {
             uncompositedOverlays = true;
+            if (ovFramed) uncompositedFraming = true;
           }
         }
       }
@@ -496,10 +805,8 @@ export async function lookAt(
     },
   );
 
-  const tiles = times.map((t, k) => ({ t, key: seen[k]?.key ?? "gap", label: tileLabel(tl, t, seen[k]) }));
   const missed = made.filter((m) => !m.jpg && !m.overlays?.length && !m.gap).length;
   if (missed) why.push(`${missed} of ${times.length} frames not made in time (no computer or the server took them)`);
-  const frame = tl.width > 0 && tl.height > 0 ? { width: tl.width, height: tl.height } : undefined;
   const images = await sheetsOf(
     tiles.map((tile, k) => ({ label: tile.label, jpg: made[k]!.jpg, overlays: made[k]!.overlays, gap: made[k]!.gap })),
     frame,
@@ -508,11 +815,12 @@ export async function lookAt(
     tl,
     seen.flatMap((v) => (v ? [v.item, ...(v.overlayItems ?? [])] : [])),
     edit,
-    { uncompositedOverlays },
+    { uncompositedOverlays, uncompositedFraming },
   );
   return {
     images,
     tiles,
+    source: "staged_framed",
     ...(why.length ? { note: why.join(". ") } : {}),
     ...(notes.length ? { notes } : {}),
   };

@@ -7,6 +7,14 @@
 
 import { TRANS_TYPES, type EdjTrans, type WindowCrop } from "./editor";
 import { cleanGrade, describeGrade, type Grade } from "./grade";
+import {
+  isSymbolicUnmaterialized,
+  type ClosedGenerator,
+  type SymbolKind,
+  type SymbolicMeta,
+} from "./closed-manifest";
+
+export { isSymbolicUnmaterialized, type ClosedGenerator, type SymbolKind, type SymbolicMeta };
 
 /** Four-edge NLE crop fractions [left, top, right, bottom], each in [0, 1) with left+right < 1 and top+bottom < 1. */
 export type EdgeCrop = [number, number, number, number];
@@ -53,6 +61,10 @@ export interface TimelineItem {
    * picture's, what a hand set it to (`crop`), and the paths it can be set to: "0" following who talks, "n" Speaker n.
    */
   window?: { path: { t: number; x: number }[]; from: number; w: number; crop?: WindowCrop; follow: Record<string, { t: number; x: number }[]> };
+  /** Closed-first symbolic manifest id, kind, and whether this item was baked into the master. */
+  symbolId?: string;
+  symbolKind?: SymbolKind;
+  baked?: boolean;
 }
 
 export interface TimelineView {
@@ -66,6 +78,8 @@ export interface TimelineView {
   markers: { frame: number; name: string; color?: string }[];
   words: { t: string; rs: number; re: number }[];
   flags: { rec: number; len?: number; check: string; what: string }[];
+  /** Present on timelines derived from a closed-first symbolic manifest. */
+  symbolic?: SymbolicMeta;
 }
 
 // ---- hand edits in Review ---------------------------------------------------
@@ -277,7 +291,7 @@ export function cleanEdits(v: unknown): ItemEdit[] {
   const out = new Map<string, ItemEdit>();
   for (const raw of Array.isArray(v) ? v.slice(0, 200) : []) {
     const e = raw as Record<string, unknown> | null;
-    if (!e || typeof e.key !== "string" || !/^[VA][1-9]:(\d{1,7}|new\w{0,12})$/.test(e.key)) continue;
+    if (!e || typeof e.key !== "string" || !/^[VA][1-9]:(\d{1,7}|new\w{0,12}|[a-zA-Z][\w:.-]{0,63})$/.test(e.key)) continue;
     const track = e.key.slice(0, 2);
     const talent = track === "V1";
     const voice = track === "A1";

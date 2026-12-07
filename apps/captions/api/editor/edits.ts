@@ -1,9 +1,11 @@
 import { DEFAULT_EYELINE, defaultTrackName, isOverlayTrack, isStillSource, isTrackId, timelineTrackIds, TRACKS, type AnyTrackId, type EdjTrans, type Item, type Timeline, type TimelineSource, type Track } from "../../contracts/editor";
 import { editedSpan, isEdgeCrop, playPlan, splitView, type EdgeCrop, type ItemEdit, type TakeSwap, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
 import type { TimedWord } from "../library/transcribe";
+import { nameWords, sfxTypeOf } from "../library/sfx-type";
 import { coverZoom } from "./broll";
 import type { PathKey } from "./framing";
-import { centreOn, fillZoom, fitted, pathIn, pickKey, tiltFor, tiltLimit, windowOf } from "./framing";
+import { centreOn, fillZoom, fitted, panLimit, pathIn, pickKey, tiltFor, tiltLimit, windowOf } from "./framing";
+import { SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
 
 /**
  * A draft on Review's timeline, and the hand/agent edits cut into the draft's next version with no AI.
@@ -62,42 +64,43 @@ function applyItemMods(item: RichItem, e: ItemEdit | undefined, src: TimelineSou
   const video = track[0] === "V";
   const audio = track[0] === "A";
   if (video) {
-    if (e.zoom !== undefined) {
-      delete item.zoom;
-      delete item.pan;
-      delete item.tilt;
-      if (e.zoom !== 1) {
-        item.zoom = e.zoom;
-        if (track === "V1" && e.zoom > 1) {
-          const f = src?.w ? fitted(src, tl.width, tl.height) : null;
-          const clamp = (v: number, lim: number) => Math.round(Math.max(-lim, Math.min(lim, v)) * 100) / 100;
-          if (e.pan !== undefined) {
-            const pan = f ? clamp(e.pan, tiltLimit(f.w, tl.width, e.zoom)) : e.pan;
-            if (pan) item.pan = pan;
-          }
-          if (e.tilt !== undefined) {
-            const tilt = f ? clamp(e.tilt, tiltLimit(f.h, tl.height, e.zoom)) : e.tilt;
-            if (tilt) item.tilt = tilt;
-          } else if (e.pan === undefined && src?.w) {
-            const autoTilt = tiltFor(src, tl.width, tl.height, e.zoom, DEFAULT_EYELINE);
-            if (autoTilt) item.tilt = autoTilt;
-          }
-        } else {
-          if (e.pan) item.pan = e.pan;
-          if (e.tilt) item.tilt = e.tilt;
+    if (e.zoom !== undefined || e.pan !== undefined || e.tilt !== undefined) {
+      const f = src?.w && tl.width > 0 && tl.height > 0 ? fitted(src, tl.width, tl.height) : null;
+      const clamp2 = (v: number, lim: number) => Math.round(Math.max(-lim, Math.min(lim, v)) * 100) / 100;
+      const clampZoom = (v: number) => (Number.isFinite(v) ? Math.max(0.05, Math.min(10, v)) : 1);
+      if (e.zoom !== undefined) {
+        const z = clampZoom(e.zoom);
+        delete item.zoom;
+        delete item.pan;
+        delete item.tilt;
+        if (z !== 1) item.zoom = z;
+        if (e.pan !== undefined && Number.isFinite(e.pan)) {
+          const pan = f ? clamp2(e.pan, panLimit(f.w, tl.width, z)) : e.pan;
+          if (pan) item.pan = pan;
         }
-      } else if (track !== "V1") {
-        if (e.pan) item.pan = e.pan;
-        if (e.tilt) item.tilt = e.tilt;
-      }
-    } else {
-      if (e.pan !== undefined) {
-        if (e.pan === 0) delete item.pan;
-        else item.pan = e.pan;
-      }
-      if (e.tilt !== undefined) {
-        if (e.tilt === 0) delete item.tilt;
-        else item.tilt = e.tilt;
+        if (e.tilt !== undefined && Number.isFinite(e.tilt)) {
+          const tilt = f ? clamp2(e.tilt, tiltLimit(f.h, tl.height, z)) : e.tilt;
+          if (tilt) item.tilt = tilt;
+        } else if (track === "V1" && z > 1 && e.pan === undefined && src?.w) {
+          const autoTilt = tiltFor(src, tl.width, tl.height, z, DEFAULT_EYELINE);
+          if (autoTilt) item.tilt = autoTilt;
+        }
+      } else {
+        const z = clampZoom(item.zoom ?? 1);
+        if (item.zoom !== undefined) {
+          if (z === 1) delete item.zoom;
+          else item.zoom = z;
+        }
+        if (e.pan !== undefined) {
+          const pan = Number.isFinite(e.pan) ? (f ? clamp2(e.pan, panLimit(f.w, tl.width, z)) : e.pan) : 0;
+          if (pan === 0) delete item.pan;
+          else item.pan = pan;
+        }
+        if (e.tilt !== undefined) {
+          const tilt = Number.isFinite(e.tilt) ? (f ? clamp2(e.tilt, tiltLimit(f.h, tl.height, z)) : e.tilt) : 0;
+          if (tilt === 0) delete item.tilt;
+          else item.tilt = tilt;
+        }
       }
     }
     if (e.rot !== undefined) {
@@ -425,6 +428,142 @@ export function timelineDiff(before: Timeline, after: Timeline): string[] {
     for (const a of now) out.push(`${t} ${name(after, a)}: added at ${sec(a.rec)}`);
   }
   return out;
+}
+
+const SFX_AUTO_ROUTE_MAX_S = 8;
+const AUDIO_GAIN_MIN_DB = -60;
+const AUDIO_GAIN_MAX_DB = 12;
+const SFX_EXTRA_WORDS = new Set(["sfx", "foley", "stinger", "ambience", "ambient", "fx", "soundeffect", "soundeffects"]);
+const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing"]);
+const isSfxTrack = (t: string): t is SfxTrackId => (SFX_TRACKS as readonly string[]).includes(t);
+const clampAudioGain = (g: number) => Math.max(AUDIO_GAIN_MIN_DB, Math.min(AUDIO_GAIN_MAX_DB, g));
+
+function looksLikeSfxAdd(tl: Timeline, e: ItemEdit): boolean {
+  const a = e.add;
+  if (!a || a.track !== "A2") return false;
+  const src = tl.sources[a.src];
+  if (src && isStillSource(src)) return false;
+  const colonIdx = e.key.indexOf(":");
+  const keySuffix = colonIdx >= 0 ? e.key.slice(colonIdx + 1) : e.key;
+  const hintText = [e.label, keySuffix, a.src, src?.name ?? ""].filter(Boolean).join(" ");
+  const words = nameWords(hintText);
+  if (sfxTypeOf(hintText, 99) !== null || words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hintText)) {
+    return true;
+  }
+  if (words.some((w) => MUSIC_WORDS.has(w))) return false;
+  const sfps = src?.fps || tl.fps || 30;
+  const spd = typeof e.speed === "number" && Number.isFinite(e.speed) && e.speed > 0 ? e.speed : 1;
+  const durS = sfps > 0 && a.len > 0 ? a.len / (sfps * spd) : 0;
+  return durS > 0 && durS <= SFX_AUTO_ROUTE_MAX_S;
+}
+
+/**
+ * Pure sanitizer for agent/hand `ItemEdit[]` batches before `applyEdits`:
+ * - Reroutes SFX-like `A2` adds onto the first non-overlapping lane in `A3..A9` (rewriting both `add.track` and `key` prefix).
+ * - Applies default SFX gain (`opts.defaultSfxGainDb ?? SFX_DB`, -12 dB) to SFX adds (`A3..A9` or rerouted from `A2`) with no explicit gain.
+ * - Clamps any explicit audio `gain` / `gainDb` to `[-60, 12]`.
+ * Note: `opts.defaultSfxNormTarget` is accepted for caller compatibility; `ItemEdit`/`Item` represent clip level via `gain`/`gainDb` only.
+ */
+export function sanitizeItemEdits(
+  tl: Timeline,
+  edits: ItemEdit[],
+  opts?: { defaultSfxGainDb?: number; defaultSfxNormTarget?: number },
+): { edits: ItemEdit[]; notes: string[] } {
+  const notes: string[] = [];
+  const defaultGain = clampAudioGain(
+    typeof opts?.defaultSfxGainDb === "number" && Number.isFinite(opts.defaultSfxGainDb) ? opts.defaultSfxGainDb : SFX_DB,
+  );
+
+  const addSpan = (e: ItemEdit): [number, number] => {
+    const a = e.add!;
+    const sfps = tl.sources[a.src]?.fps || tl.fps || 30;
+    const baseLen = recFrames(a.len, sfps, tl.fps);
+    const spd = typeof e.speed === "number" && Number.isFinite(e.speed) && e.speed > 0 ? e.speed : 1;
+    const recLen = Math.max(1, e.speed !== undefined ? Math.round(baseLen / spd) : baseLen);
+    return [a.rec, a.rec + recLen];
+  };
+
+  // Seed occupied intervals on A3..A9 from existing timeline items and explicit A3..A9 adds in this batch
+  const occupied = new Map<SfxTrackId, [number, number][]>(
+    SFX_TRACKS.map((tid) => [tid, (tl.tracks[tid]?.items ?? []).map((it): [number, number] => [it.rec, end(it)])]),
+  );
+  const rerouteIdx = new Set<number>();
+  const usedKeys = new Set<string>();
+  edits.forEach((e, i) => {
+    if (e.add && looksLikeSfxAdd(tl, e)) {
+      rerouteIdx.add(i);
+    } else {
+      usedKeys.add(e.key);
+      if (e.add && isSfxTrack(e.add.track)) {
+        occupied.get(e.add.track)!.push(addSpan(e));
+      }
+    }
+  });
+
+  const pickSfxTrack = (rec: number, endRec: number): SfxTrackId => {
+    for (const tid of SFX_TRACKS) {
+      const spans = occupied.get(tid)!;
+      if (!spans.some(([s0, s1]) => s0 < endRec && rec < s1)) {
+        spans.push([rec, endRec]);
+        return tid;
+      }
+    }
+    occupied.get("A3")!.push([rec, endRec]);
+    return "A3";
+  };
+
+  const out: ItemEdit[] = edits.map((e, i) => {
+    const next: ItemEdit = e.add ? { ...e, add: { ...e.add } } : { ...e };
+    let effectiveTrack = next.add ? next.add.track : (next.track ?? next.key.split(":")[0] ?? "");
+
+    // 1. Track hygiene: reroute SFX-like A2 adds to first free A3..A9 lane (updating both add.track and key prefix)
+    if (next.add && rerouteIdx.has(i)) {
+      const [rec, endRec] = addSpan(next);
+      const chosenTrack = pickSfxTrack(rec, endRec);
+      const colonIdx = next.key.indexOf(":");
+      const suffix = colonIdx >= 0 ? next.key.slice(colonIdx + 1) : next.key;
+      let nextKey = `${chosenTrack}:${suffix}`;
+      if (usedKeys.has(nextKey)) {
+        let n = 2;
+        while (usedKeys.has(`${chosenTrack}:${suffix}${n}`)) n++;
+        nextKey = `${chosenTrack}:${suffix}${n}`;
+      }
+      usedKeys.add(nextKey);
+      next.key = nextKey;
+      next.add.track = chosenTrack;
+      effectiveTrack = chosenTrack;
+      notes.push(`Rerouted SFX "${next.label}" from A2 to ${chosenTrack}`);
+    }
+
+    // 2. Audio mix defaults & gain clamping
+    if (effectiveTrack.startsWith("A")) {
+      const addRecord = next.add as (typeof next.add & { gain?: number | null; gainDb?: number | null }) | undefined;
+      const rawGain = next.gain ?? next.gainDb ?? addRecord?.gain ?? addRecord?.gainDb;
+      if (rawGain === undefined || rawGain === null) {
+        if (next.add && isSfxTrack(effectiveTrack)) {
+          next.gain = defaultGain;
+          notes.push(`Applied default SFX gain ${defaultGain} dB to "${next.label}" on ${effectiveTrack}`);
+        }
+      } else if (typeof rawGain === "number" && Number.isFinite(rawGain)) {
+        const clamped = clampAudioGain(rawGain);
+        if (clamped !== rawGain) {
+          next.gain = clamped;
+          delete next.gainDb;
+          if (addRecord && "gain" in addRecord) delete addRecord.gain;
+          if (addRecord && "gainDb" in addRecord) delete addRecord.gainDb;
+          notes.push(`Clamped gain on "${next.label}" from ${rawGain} dB to ${clamped} dB`);
+        } else if (next.gain === undefined && next.gainDb === undefined) {
+          next.gain = clamped;
+          if (addRecord && "gain" in addRecord) delete addRecord.gain;
+          if (addRecord && "gainDb" in addRecord) delete addRecord.gainDb;
+        }
+      }
+    }
+
+    return next;
+  });
+
+  return { edits: out, notes };
 }
 
 /** `tl` with the hand/agent edits made on its view (draftView) cut in. Throws EditRefused, naming every edit it can't make. */

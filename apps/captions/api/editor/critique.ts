@@ -18,6 +18,7 @@ import { ffmpegCommand } from "../ffmpeg-runtime";
 import { NeedsKey, wordsOf } from "../library/transcribe";
 import { sourcePath } from "../review";
 import { ask, onComputer } from "../work/on-computer";
+import { analyzeAudioQc, type AudioQcIssue } from "./audio-qc";
 import { blackAtEnd, cutsOf, hasPictureToEnd, oddAt, probeFrameSize, TAIL_S, wordSlips, withFound, type Found } from "./checks";
 import { Waiting } from "./analyze";
 import type { StepContext } from "./engine";
@@ -347,6 +348,33 @@ export async function endsOnBlack(
   return blackAtEnd(err, duration, options);
 }
 
+/** True when the timeline has at least one unmuted, enabled clip on A1..A9 whose source can carry sound. */
+export function timelineHasAudioClips(tl: Timeline): boolean {
+  return trackIdsOf(tl.tracks, "A").some((t) => {
+    const tr = tl.tracks[t];
+    if (!tr || tr.mute) return false;
+    return tr.items.some((i) => {
+      if (i.enabled === false) return false;
+      const src = tl.sources[i.src];
+      if (src && (src.sound === false || isStillSource(src))) return false;
+      return true;
+    });
+  });
+}
+
+/** Converts deterministic Audio QC issues into structured render-check failures (`Found`) with repair advice. */
+export function audioQcIssuesToFound(issues: AudioQcIssue[], fps: number, endFrames: number): Found[] {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const maxRec = Math.max(0, endFrames - 1);
+  return issues.map((issue) => {
+    const rec =
+      issue.atS !== undefined && Number.isFinite(issue.atS) && issue.atS >= 0
+        ? Math.max(0, Math.min(maxRec, Math.round(issue.atS * safeFps)))
+        : 0;
+    return { rec, why: `Audio QC [${issue.code}]: ${issue.detail}` };
+  });
+}
+
 /** Every check on the rendered `file` of cut `tl`; `words`: each take's transcript, for the word checks. */
 export async function renderChecks(
   tl: Timeline,
@@ -360,7 +388,16 @@ export async function renderChecks(
   // Only exempt intentional fade-to-black when the timeline actually has picture covering the end (never hide missing-video gaps)
   const allowFadeToBlack = Boolean(policy?.qaRules.allowFadeToBlack) && hasPictureToEnd(tl);
   const black = (await endsOnBlack(file, end / tl.fps, signal, { allowFadeToBlack })) ? [{ rec: Math.max(0, end - 1), why: "the video ends on black" }] : [];
-  return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black].sort((a, b) => a.rec - b.rec);
+  let audioFound: Found[] = [];
+  if (existsSync(file)) {
+    const qc = await analyzeAudioQc(file, {
+      durationS: tl.fps > 0 ? end / tl.fps : undefined,
+      hasAudioClips: timelineHasAudioClips(tl),
+      signal,
+    });
+    audioFound = audioQcIssuesToFound(qc.issues, tl.fps, end);
+  }
+  return [...flashes, ...(tl.plan ? [] : wordSlips(tl, words)), ...black, ...audioFound].sort((a, b) => a.rec - b.rec);
 }
 
 /** One shot of a cut as the picture shows it: when it plays (seconds), which footage and where in it, and whether it is a cutaway. */
@@ -735,9 +772,9 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
     if (d.critique) return finish(d.critique);
     return finish(undefined, d.unchecked ?? "Not checked before Review: critique was not due for this cut");
   }
-  const round: 1 | 2 = due === 2 ? 2 : 1;
   // a planned cut is read as its plan; any other cut the AI made (around speech) as the shots its picture shows
   const saved = readStep(edit.id, "shots")?.[variant];
+  const round: 1 | 2 = due === 2 || (!critiqueOnly && saved?.round === 2) ? 2 : 1;
   // words for checks & rhythm diagnostics: load for talking cuts and any planned cut that has A1 spoken audio
   const words = !saved || d.timeline.tracks.A1?.items.length ? await spokenOf(d.timeline).catch(() => ({})) : {};
   let cut: LookCut;

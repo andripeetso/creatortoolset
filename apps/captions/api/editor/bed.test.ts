@@ -150,4 +150,25 @@ describe("the sound of a cut around speech", () => {
     const noted = { timeline: cut(), notes: [`${MUSIC_NOTE}: a song`, `${SFX_NOTE}: 3`] };
     expect(laySound(edit, noted)).toBe(noted);
   });
+
+  it("places exact card-cue SFX moments at cardStartS + cue.at (±1 frame) on A3..A9 and prioritizes them over generic card entry", () => {
+    const tl = cut();
+    // card at 12 s on V2 (cards/v1/c1.mov) with duration extended to 3 s
+    tl.tracks.V2.items[2] = it_("card", 12 * FPS, 3 * FPS);
+    tl.sources.card = src("card", 3, 1080, "cards/v1/c1.mov");
+    const moments = cutMoments(tl, {
+      cardCues: { c1: [{ at: 1.42, kind: "pop", label: "gift lands" }] },
+    });
+    const cueMoment = moments.find((m) => m.source === "card-cue");
+    expect(cueMoment).toMatchObject({ at: 13.42, prio: 5, kind: "pop", label: "gift lands", cardId: "c1" });
+    // Generic card-entry pop at 12.0 s is replaced by the card's explicit cue
+    expect(moments.some((m) => m.at === 12 && m.types[0] === "pop")).toBe(false);
+
+    const laid = laySfx(tl, [sound("w1", "whoosh"), sound("w2", "whoosh"), sound("p1", "pop", 0.5)], {
+      cardCues: { c1: [{ at: 1.42, kind: "pop", label: "gift lands" }] },
+    });
+    const pop = laid.tracks.A3.items.find((i) => i.src === "p1");
+    expect(pop).toBeDefined();
+    expect(Math.abs(pop!.rec - Math.round((12 + 1.42) * FPS))).toBeLessThanOrEqual(1);
+  });
 });

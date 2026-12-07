@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
+import { isSymbolicUnmaterialized } from "../../contracts/closed-manifest";
 import { libraryDb } from "../library/db";
 import { MAX_ATTEMPTS, type JobRow, type JobTable } from "../library/jobs";
+import { readWorkPrefs } from "../work-prefs";
 import { deviceKindSpecs, registerDeviceKinds as registerDeviceKindSpecs, usesFootage } from "./device-kinds";
 import { announce } from "../lib/sync";
 import { analyzeStep, energyFile, pairsLeft } from "./analyze";
@@ -9,6 +11,7 @@ import { brollStep } from "./broll";
 import { cardsStep } from "./cards/step";
 import { critiqueStep } from "./critique";
 import { eyelineFile } from "./eyeline";
+import { materializeStep } from "./materialize";
 import { allBroll, isPlanned } from "./plan";
 import { postStep } from "./post";
 import { fileStep, previewFile, previewStep } from "./preview";
@@ -17,7 +20,7 @@ import { scriptStep } from "./script";
 import { speakersFile } from "./speakers";
 import { draftStep, reframeSpan } from "./timeline";
 import { soundDue, soundStep } from "./voice-mix";
-import { animationOf, readEdit, readStep, type EditMeta } from "./store";
+import { animationOf, readEdit, readStep, type DraftFile, type EditMeta } from "./store";
 
 /**
  * The AI Editor's step registry: one entry per step kind, with where it runs. A `core` kind runs on the server's
@@ -123,6 +126,16 @@ function coreKindsMap(): Record<string, EditKind> {
   });
 }
 
+/**
+ * Pass-2 background steps that run on the server without belonging to Pass-1 `coreKinds()` / `STEPS`
+ * (so `In Review` completion and Pass-1 step registries stay isolated from background materialization).
+ */
+export function backgroundSteps(): Record<string, StepRun> {
+  return {
+    materialize: (ctx) => materializeStep(ctx.edit.id, ctx.variant, ctx),
+  };
+}
+
 function kinds(): Record<string, EditKind> {
   return { ...deviceKindSpecs(), ...coreKindsMap() };
 }
@@ -142,7 +155,7 @@ export const coreKinds = (): string[] => Object.keys(coreKindsMap());
 
 /** Registers kinds that a device runs. Called once per kind (at boot, or by tests). */
 export function registerDeviceKinds(kindsList: string[]): void {
-  registerDeviceKindSpecs(kindsList, new Set(Object.keys(coreKindsMap())));
+  registerDeviceKindSpecs(kindsList, new Set([...Object.keys(coreKindsMap()), ...Object.keys(backgroundSteps())]));
 }
 
 /** Handler per core kind. The worker's STEPS is this object, so a test can swap one kind's handler. */
@@ -158,6 +171,20 @@ export function nextKinds(): Record<string, string[]> {
 }
 
 /**
+ * True when a rendered draft must go through private staging QA (`critique`) before filing to Review:
+ * AI-built drafts carry `due: 1 | 2` (or on-demand `critiqueOnly`), whereas human `/cut` drafts leave `due` unset/0.
+ */
+export function isStagingQaDue(draft: Pick<DraftFile, "due" | "critiqueOnly"> | null | undefined): boolean {
+  return Boolean((draft?.due && draft.due > 0) || draft?.critiqueOnly);
+}
+
+/** Optional extra context for `nextFor` (Pass-2 materialization checks). */
+export interface NextForOptions {
+  actor?: string | null;
+  draft?: Pick<DraftFile, "symbolic"> | null;
+}
+
+/**
  * What a finished step queues for this edit: `next`'s list, except that the cards come after the B-roll when the edit's
  * style names an animation style. An edit in passes (passes.ts) goes from a draft or a B-roll straight to post, so each
  * pass ends in a preview and waits; only a version whose cards pass ran (`done`) goes on to its cards after a B-roll
@@ -166,10 +193,26 @@ export function nextKinds(): Record<string, string[]> {
  * A moment of a long recording is one line with no room for a card (cards/place.ts keeps the last line clear), so an
  * edit of moments never goes to the cards: no AI call and no Mac draw is spent on them. A preview of a cut that waits for
  * its look (`due`, critique.ts) goes to the look, which files it. Post goes to the sound step for an edit with a bed, sound
- * effects or a voice to make (soundDue), else straight to its preview.
+ * effects or a voice to make (soundDue), else straight to its preview. After `file`, when the draft is unmaterialized
+ * symbolic and the actor's `WorkPrefs.timelineMode === "always_materialize"`, Pass 2 queues `"materialize"`.
  */
-export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments" | "animation"> & Partial<EditMeta>, next: Record<string, string[]>, done: string[] = [], due = false, hasCards = false): string[] =>
-  kind === "preview" && due
+export const nextFor = (
+  kind: string,
+  edit: Pick<EditMeta, "style" | "moments" | "animation"> & Partial<EditMeta>,
+  next: Record<string, string[]>,
+  done: string[] = [],
+  due: boolean | 0 | 1 | 2 = false,
+  hasCards = false,
+  opts?: NextForOptions,
+): string[] => {
+  if (kind === "file") {
+    const actor = opts?.actor ?? edit.createdBy;
+    if (actor && isSymbolicUnmaterialized(opts?.draft?.symbolic) && readWorkPrefs(actor).timelineMode === "always_materialize") {
+      return ["materialize"];
+    }
+    return next[kind] ?? [];
+  }
+  return kind === "preview" && Boolean(due)
     ? ["critique"]
     : kind === "post" && soundDue(edit)
     ? ["sound"]
@@ -178,6 +221,7 @@ export const nextFor = (kind: string, edit: Pick<EditMeta, "style" | "moments" |
     : edit.style?.passes && ((kind === "draft" && !done.includes("broll")) || (kind === "broll" && !done.includes("cards")))
     ? ["post"]
     : kind === "broll" && animationOf(edit) && !edit.moments ? ["cards"] : (next[kind] ?? []);
+};
 
 const deviceKinds = (): string[] => Object.keys(kinds()).filter((k) => kinds()[k]!.source === "device");
 

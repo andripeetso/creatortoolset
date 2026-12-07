@@ -22,12 +22,122 @@ export const SFX_DB = -12;
 export const SFX_TRACKS = ["A3", "A4", "A5", "A6", "A7", "A8", "A9"] as const;
 export type SfxTrackId = (typeof SFX_TRACKS)[number];
 
+/** Minimum separation (seconds) between same-type card-cue moments to prevent stacked hits. */
+export const SFX_ANTISTACK_SAME_S = 0.25;
+/** Minimum same-type separation (seconds) even when layering is enabled. */
+const SFX_ANTISTACK_MIN_S = 0.04;
+
 const SUSTAINED_TYPES = new Set<SfxType>(["riser"]);
+
+/** Maps a free-form card cue kind (e.g. "pop", "whoosh", "tear", "impact", "chime") to ordered library `SfxType` candidates. */
+export function sfxTypesForCueKind(kind: string): readonly SfxType[] {
+  const k = kind.trim().toLowerCase();
+  if (!k) return ["pop", "click", "ding"];
+  switch (k) {
+    case "pop":
+    case "bubble":
+    case "bloop":
+    case "plop":
+      return ["pop", "click", "ding"];
+    case "whoosh":
+    case "woosh":
+    case "swoosh":
+    case "whip":
+    case "fly":
+    case "zoom":
+      return ["whoosh", "swipe", "transition"];
+    case "swipe":
+    case "slide":
+    case "wipe":
+      return ["swipe", "whoosh", "transition"];
+    case "tear":
+    case "rip":
+    case "paper":
+    case "crumple":
+    case "page":
+    case "flip":
+      return ["paper", "swipe", "whoosh"];
+    case "impact":
+    case "hit":
+    case "slam":
+    case "thud":
+    case "boom":
+    case "punch":
+    case "stomp":
+    case "drop":
+      return ["hit", "pop"];
+    case "chime":
+    case "ding":
+    case "bell":
+    case "sparkle":
+    case "ping":
+    case "coin":
+    case "success":
+    case "win":
+      return ["ding", "notification", "pop"];
+    case "click":
+    case "tap":
+    case "tick":
+    case "snap":
+    case "switch":
+    case "toggle":
+    case "button":
+      return ["click", "pop"];
+    case "riser":
+    case "swell":
+    case "build":
+    case "buildup":
+    case "sweep":
+      return ["riser", "whoosh", "transition"];
+    case "glitch":
+    case "static":
+    case "zap":
+    case "buzz":
+    case "error":
+      return ["glitch", "click", "hit"];
+    case "typing":
+    case "type":
+    case "key":
+    case "keyboard":
+      return ["typing", "click"];
+    case "camera":
+    case "shutter":
+    case "flash":
+    case "photo":
+      return ["camera", "click", "hit"];
+    case "notification":
+    case "notify":
+    case "alert":
+    case "message":
+    case "badge":
+      return ["notification", "ding", "pop"];
+    case "transition":
+    case "reveal":
+    case "appear":
+    case "enter":
+    case "exit":
+      return ["transition", "whoosh", "pop"];
+  }
+  if (/tear|rip|paper|page/.test(k)) return ["paper", "swipe", "whoosh"];
+  if (/impact|hit|slam|boom|punch|thud/.test(k)) return ["hit", "pop"];
+  if (/chime|ding|bell|sparkle|ping/.test(k)) return ["ding", "notification", "pop"];
+  if (/whoosh|woosh|swoosh|whip/.test(k)) return ["whoosh", "swipe", "transition"];
+  if (/swipe|slide|wipe/.test(k)) return ["swipe", "whoosh", "transition"];
+  if (/riser|swell|build/.test(k)) return ["riser", "whoosh", "transition"];
+  if (/glitch|zap|static/.test(k)) return ["glitch", "click", "hit"];
+  if (/camera|shutter|flash/.test(k)) return ["camera", "click", "hit"];
+  if (/typ|key/.test(k)) return ["typing", "click"];
+  if (/notif|alert|badge/.test(k)) return ["notification", "ding", "pop"];
+  if (/click|tap|snap|tick/.test(k)) return ["click", "pop"];
+  return ["pop", "click", "ding"];
+}
 
 /** A library sound the Editor may place: its timeline source and type (null: a general sound, placed on no moment). */
 export interface SfxSound {
   src: TimelineSource;
   type: SfxType | null;
+  /** Optional audio onset lead-in in seconds; when > 0, shifts placement earlier so the impact aligns with `moment.at`. */
+  onsetS?: number;
 }
 
 /** A moment a sound can mark, in seconds on the cut; `types` in the order to try them; higher `prio` is kept first. */
@@ -41,6 +151,14 @@ export interface SfxMoment {
   gainDb?: number;
   /** Allow this cue to overlap other cues by layering onto the next free audio track (A3..A9). */
   layer?: boolean;
+  /** Optional raw cue kind (e.g. from `card.cue?.(at, kind, label)`). */
+  kind?: string;
+  /** Optional human-readable cue label (e.g. "gift lands"). */
+  label?: string;
+  /** Optional card id that emitted this cue. */
+  cardId?: string;
+  /** Origin tag for explicit card-script cues (prioritized and anti-stacked across A3..A9). */
+  source?: "card-cue";
 }
 
 /** Policy and layering options for `placeSfx`. */
@@ -141,10 +259,16 @@ export interface SfxPlaced {
   sound: TimelineSource;
   rec: number;
   len: number;
+  /** Optional source in-frame trim when onset alignment precedes timeline frame 0. */
+  in?: number;
   /** Audio track assigned in A3..A9; overlapping cues layer cleanly onto separate free tracks. */
   track: SfxTrackId;
   /** Effective gain in dB (per-cue override or policy-aware sfxStyle gain). */
   gainDb: number;
+  /** Optional raw cue kind when placed from a card cue. */
+  kind?: string;
+  /** Optional cue label when placed from a card cue. */
+  label?: string;
 }
 
 function cueMaxS(m: SfxMoment): number {
@@ -164,7 +288,7 @@ const sharesType = (a: SfxMoment, b: SfxMoment): boolean => a.types.some((t) => 
  * Places sounds on the moments:
  * - Honors `opts.style === "none"` by returning `[]`.
  * - Supports per-cue `maxS` up to `SFX_MAX_CUE_S` (30 s) for risers, ambiences, swells, and drones (punctual cues default to `SFX_MAX_S = 2`).
- * - Allows overlapping / layered cues across `A3..A9` (when `opts.allowOverlap`, `m.layer`, or sustained/riser cues overlap distinct cues such as a 6s riser + 0.3s impact hit), while keeping unlayered auto-transition spam spaced by `minGapS` (default `SFX_GAP_S = 2`).
+ * - Prioritizes explicit `card-cue` moments, anti-stacks same-type collisions, aligns audio onsets, and layers distinct overlapping cues cleanly across `A3..A9`.
  * - Computes per-cue or `sfxStyle`-aware `gainDb`.
  */
 export function placeSfx(
@@ -180,12 +304,18 @@ export function placeSfx(
   const tracks = opts?.tracks?.length ? opts.tracks : SFX_TRACKS;
 
   const canCoexist = (m: SfxMoment, k: SfxMoment): boolean => {
+    const dt = Math.abs(k.at - m.at);
+    // Anti-stack: never double-trigger the same SFX type at the exact same instant
+    if (dt < SFX_ANTISTACK_MIN_S && sharesType(m, k)) return false;
+    if (m.source === "card-cue" && k.source === "card-cue") {
+      return sharesType(m, k) ? dt >= SFX_ANTISTACK_SAME_S : true;
+    }
     if (allowOverlap || m.layer || k.layer) return true;
     if (isSustainedCue(m) || isSustainedCue(k)) {
       // Sustained cues (e.g. riser/swell/drone) layer cleanly with distinct cues (e.g. impact hit)
       if (!sharesType(m, k)) return true;
     }
-    return Math.abs(k.at - m.at) >= minGapS;
+    return dt >= minGapS;
   };
 
   const kept: SfxMoment[] = [];
@@ -209,9 +339,15 @@ export function placeSfx(
       break;
     }
     if (!pick) continue;
-    const rec = Math.round(m.at * fps);
+    const targetRec = Math.round(m.at * fps);
+    const onsetS = typeof pick.onsetS === "number" && Number.isFinite(pick.onsetS) && pick.onsetS > 0 ? pick.onsetS : 0;
+    const onsetFrames = Math.round(onsetS * fps);
+    const rec = Math.max(0, targetRec - onsetFrames);
+    const trimInTl = Math.max(0, onsetFrames - targetRec);
+    const trimInSrc = trimInTl > 0 ? Math.round((trimInTl * pick.src.fps) / fps) : 0;
+    const availFrames = Math.round((Math.max(0, pick.src.dur - trimInSrc) / pick.src.fps) * fps);
     const maxS = cueMaxS(m);
-    const len = Math.min(Math.round((pick.src.dur / pick.src.fps) * fps), Math.round(maxS * fps), endFrames - rec);
+    const len = Math.min(availFrames, Math.round(maxS * fps), endFrames - rec);
     if (len <= 0) continue;
 
     // Pick the first free track in A3..A9 that has no overlapping cue on [rec, rec + len)
@@ -224,7 +360,16 @@ export function placeSfx(
     occupied.get(freeTrack)!.push([rec, rec + len]);
     uses.set(pick.src.versionId, (uses.get(pick.src.versionId) ?? 0) + 1);
     prev = pick.src.versionId;
-    out.push({ sound: pick.src, rec, len, track: freeTrack, gainDb });
+    out.push({
+      sound: pick.src,
+      rec,
+      len,
+      ...(trimInSrc > 0 ? { in: trimInSrc } : {}),
+      track: freeTrack,
+      gainDb,
+      ...(m.kind ? { kind: m.kind } : {}),
+      ...(m.label ? { label: m.label } : {}),
+    });
   }
   return out;
 }

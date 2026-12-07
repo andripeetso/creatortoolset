@@ -632,9 +632,10 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       if (w) throw w;
       if (st.done) return st;
     }
-    // Skip lookPrompt AI auto-rewrite when all pending cards use direct custom scripts or when drawing offline on server
-    if (on && !pendingAllCustom) {
-      const shown = aiCards.filter((c) => st.drawn.includes(c.id));
+    // Run Vision QA (lookPrompt) over drawn cards (including direct custom scripts) before placing;
+    // skip only when drawing offline on server (no Mac/picture task available for lookSheet).
+    if (on) {
+      const shown = pending.filter((c) => st.drawn.includes(c.id));
       // the stills on one sheet. Stills that cannot be laid out are not looked at: the cards are drawn, and no call is made
       const sheet = !shown.length || st.looked || st.draws >= MAX_DRAWS ? null : await lookSheet(owner, edit.id, variant, shown.map((c) => c.id), frame.width, frame.height).catch((e) => {
               if (e instanceof Waiting) throw e;
@@ -642,11 +643,38 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
             });
       if (sheet && (await spend())) {
         await save({ ...st, looked: true });
-        const pictures = await stylePictures(owner, style!, LOOK_PICTURES);
-        const script = await readFile(scriptFile(edit.id, variant), "utf8");
+        const pictures = style ? await stylePictures(owner, style, LOOK_PICTURES) : { images: [], made: 0, inspirations: 0 };
+        const aiShown = shown.filter((c) => !c.customScript);
+        const customShown = shown.filter((c) => c.customScript === true);
+        let script = "";
+        if (aiShown.length && !customShown.length) {
+          script = await readFile(scriptFile(edit.id, variant), "utf8");
+        } else if (customShown.length && !aiShown.length) {
+          const texts = await Promise.all(
+            customShown.map(async (c) => ({ id: c.id, text: await readFile(cardScriptFile(edit.id, variant, c.id)!, "utf8") })),
+          );
+          const unique = new Set(texts.map((t) => t.text));
+          script = unique.size === 1 ? texts[0]!.text : texts.map((t) => `// Card ${t.id}\n${t.text}`).join("\n\n");
+        } else {
+          const parts: string[] = [];
+          const shared = await readFile(scriptFile(edit.id, variant), "utf8").catch(() => "");
+          if (shared) parts.push(`// Shared script\n${shared}`);
+          for (const c of customShown) {
+            const text = await readFile(cardScriptFile(edit.id, variant, c.id)!, "utf8").catch(() => "");
+            if (text) parts.push(`// Card ${c.id}\n${text}`);
+          }
+          script = parts.join("\n\n");
+        }
         const fixed = await answer(actor, lookPrompt({ ...frame, cards: shown, script, columns: sheet.columns, pictures: pictures.images.length }), [sheet.image, ...pictures.images], parseLook, signal);
         if (fixed && fixed !== script) {
-          const w = await runDraw(fixed);
+          for (const c of customShown) {
+            const sf = cardScriptFile(edit.id, variant, c.id);
+            if (sf) {
+              await mkdir(path.dirname(sf), { recursive: true });
+              await writeFile(sf, fixed);
+            }
+          }
+          const w = await runDraw(aiShown.length ? fixed : "");
           if (w) throw w;
           if (st.done) return st;
         }

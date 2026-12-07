@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { AssistantImage } from "../../contracts/assistant";
+import { isSymbolicUnmaterialized, type SymbolicDelta } from "../../contracts/closed-manifest";
 import type { Timeline } from "../../contracts/editor";
 import { describeEdits } from "../../contracts/edit-summary";
-import { cleanEdits, playPlan, splitView, type ItemEdit, type TakeSwap, type TimelineView } from "../../contracts/edit-timeline";
+import { cleanEdits, describeEdit, playPlan, splitView, type ItemEdit, type TakeSwap, type TimelineView } from "../../contracts/edit-timeline";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
 import { parseJsonObject } from "../lib/instagram/vision";
@@ -14,7 +17,7 @@ import { answerComments, frameJpeg, readComments, refLooks, sourcePath } from ".
 import { applyEdits, draftView, EditRefused } from "./edits";
 import type { StepContext } from "./engine";
 import { macAway } from "./script";
-import { readDraft, readFiled, readStep, saveDraft } from "./store";
+import { addFeedback, queueVersion, readDraft, readFiled, readStep, saveDraft } from "./store";
 
 /**
  * Revise a cut from its Review comments: a targeted revision of the version filed in Review, never a new plan. Each open
@@ -633,10 +636,326 @@ export async function openComments(
   return { at, tl: filed.timeline, open, all, ...(handAlreadyApplied ? { handAlreadyApplied: true } : {}) };
 }
 
+export interface SymbolicCommentInput {
+  id?: string;
+  /** Seconds into the version (`ReviseComment.t` / `ReviewComment.t`). */
+  t?: number;
+  /** Alias for `t` (seconds into the version). */
+  time?: number;
+  tEnd?: number;
+  text?: string;
+  anchor?: { track?: string; rec?: number; len?: number; label?: string };
+  anchors?: Array<{ track?: string; rec?: number; len?: number; label?: string }>;
+  key?: string;
+  /** Optional placeholder region attached to a Review comment (`plugins["timeline-edits"].hole`). */
+  hole?: { track: string; rec: number; len: number; text?: string };
+}
+
+/** Reads a filed Review version's TimelineView JSON from disk if present. */
+export async function readReviewTimelineView(assetId: string, n: number): Promise<TimelineView | null> {
+  try {
+    const file = path.join(path.dirname(sourcePath(assetId, n)), "timeline");
+    const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<TimelineView>;
+    return parsed && Array.isArray(parsed.tracks) ? (parsed as TimelineView) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compiles hand timeline edits (`ItemEdit[]`) and Review comments against a symbolic `TimelineView` into structured
+ * `SymbolicDelta[]` referencing each item's `symbolId` (when present), `key`, `track`, and `label`.
+ */
+export function compileSymbolicDeltas(
+  view: TimelineView,
+  edits: ItemEdit[],
+  comments?: SymbolicCommentInput[],
+): SymbolicDelta[] {
+  const fps = view.fps || 25;
+  const items = view.tracks.flatMap((t) => t.items);
+  const itemsByKey = new Map(items.map((it) => [it.key, it]));
+  const v1Items = view.tracks.find((t) => t.id === "V1")?.items ?? [];
+  const deltas: SymbolicDelta[] = [];
+
+  for (const e of edits) {
+    const item = itemsByKey.get(e.key);
+    const track = item?.track ?? (e.key.includes(":") ? e.key.split(":")[0]! : "V1");
+    const label = e.label || item?.label;
+    const base = {
+      ...(item?.symbolId ? { symbolId: item.symbolId } : {}),
+      key: e.key,
+      track,
+      ...(label ? { label } : {}),
+    };
+
+    if (e.add) {
+      deltas.push({
+        ...base,
+        track: e.add.track,
+        action: "placeholder",
+        atFrame: e.add.rec,
+        deltaFrames: e.add.len,
+        ...(label ? { text: label } : {}),
+      });
+      continue;
+    }
+
+    if (e.remove) {
+      deltas.push({
+        ...base,
+        action: "delete",
+        ...(item ? { atFrame: item.rec, deltaFrames: item.len } : {}),
+      });
+      continue;
+    }
+
+    if (typeof e.head === "number" && e.head !== 0) {
+      deltas.push({
+        ...base,
+        action: "trim_head",
+        deltaFrames: e.head,
+        ...(item ? { atFrame: item.rec } : {}),
+      });
+    }
+
+    if (typeof e.tail === "number" && e.tail !== 0) {
+      deltas.push({
+        ...base,
+        action: "trim_tail",
+        deltaFrames: e.tail,
+        ...(item ? { atFrame: item.rec + item.len } : {}),
+      });
+    }
+
+    if (e.off) {
+      deltas.push({
+        ...base,
+        action: "mute",
+        ...(item ? { atFrame: item.rec } : {}),
+      });
+    }
+
+    const gainDb = e.gain !== undefined ? e.gain : e.gainDb;
+    if (typeof gainDb === "number" && Number.isFinite(gainDb)) {
+      deltas.push({
+        ...base,
+        action: "gain",
+        gainDb,
+        ...(item ? { atFrame: item.rec } : {}),
+      });
+    }
+
+    if (typeof e.speed === "number" && Number.isFinite(e.speed)) {
+      deltas.push({
+        ...base,
+        action: "speed",
+        rate: e.speed,
+        ...(item ? { atFrame: item.rec } : {}),
+      });
+    }
+
+    if (typeof e.reorder === "number" && Number.isInteger(e.reorder)) {
+      const target = v1Items[e.reorder];
+      deltas.push({
+        ...base,
+        action: "reorder",
+        toFrame: target ? target.rec : e.reorder,
+        ...(item ? { atFrame: item.rec } : {}),
+        text: `reorder to slot ${e.reorder}`,
+      });
+    }
+
+    if (typeof e.move === "number" && e.move !== 0) {
+      deltas.push({
+        ...base,
+        action: "reorder",
+        deltaFrames: e.move,
+        toFrame: Math.max(0, (item?.rec ?? 0) + e.move),
+        ...(item ? { atFrame: item.rec } : {}),
+      });
+    }
+
+    // Preserve any additional non-primary modifiers (split, framing, grade, transitions, fades, slip, lane, take)
+    const extraEdit: ItemEdit = {
+      key: e.key,
+      label: e.label,
+      ...(e.track ? { track: e.track } : {}),
+      ...(e.slip ? { slip: e.slip } : {}),
+      ...(e.split?.length ? { split: e.split } : {}),
+      ...(e.copyOf ? { copyOf: e.copyOf } : {}),
+      ...(e.zoom !== undefined ? { zoom: e.zoom } : {}),
+      ...(e.pan !== undefined ? { pan: e.pan } : {}),
+      ...(e.tilt !== undefined ? { tilt: e.tilt } : {}),
+      ...(e.rot !== undefined ? { rot: e.rot } : {}),
+      ...(e.opacity !== undefined ? { opacity: e.opacity } : {}),
+      ...(e.grade ? { grade: e.grade } : {}),
+      ...(e.crop ? { crop: e.crop } : {}),
+      ...(e.edgeCrop ? { edgeCrop: e.edgeCrop } : {}),
+      ...(e.fade_in !== undefined ? { fade_in: e.fade_in } : {}),
+      ...(e.fade_out !== undefined ? { fade_out: e.fade_out } : {}),
+      ...(e.trans !== undefined ? { trans: e.trans } : {}),
+      ...(e.take ? { take: e.take } : {}),
+    };
+    const extraDesc = describeEdit(extraEdit, fps);
+    if (extraDesc) {
+      deltas.push({
+        ...base,
+        action: "comment",
+        ...(item ? { atFrame: item.rec } : {}),
+        text: extraDesc,
+      });
+    }
+  }
+
+  for (const c of comments ?? []) {
+    const anchors = c.anchors?.length ? c.anchors : c.anchor ? [c.anchor] : [];
+    const primary = anchors[0];
+    const sec =
+      typeof c.t === "number" && Number.isFinite(c.t)
+        ? c.t
+        : typeof c.time === "number" && Number.isFinite(c.time)
+          ? c.time
+          : undefined;
+    const timeFrame = sec !== undefined ? Math.max(0, Math.round(sec * fps)) : undefined;
+
+    let item = c.key ? itemsByKey.get(c.key) : undefined;
+    if (!item && primary?.track && primary.rec !== undefined) {
+      item =
+        itemsByKey.get(`${primary.track}:${primary.rec}`) ??
+        items.find((it) => it.track === primary.track && primary.rec! >= it.rec && primary.rec! < it.rec + it.len);
+    }
+
+    const rawText = typeof c.text === "string" ? c.text.trim() : "";
+    if (c.hole) {
+      const holeText = c.hole.text?.trim() || rawText;
+      deltas.push({
+        key: `${c.hole.track}:${c.hole.rec}`,
+        track: c.hole.track,
+        ...(c.hole.text?.trim() ? { label: c.hole.text.trim() } : {}),
+        action: "placeholder",
+        atFrame: c.hole.rec,
+        deltaFrames: c.hole.len,
+        ...(holeText ? { text: holeText } : {}),
+      });
+      if (!rawText || !c.hole.text?.trim() || rawText === c.hole.text.trim()) continue;
+    }
+
+    if (!rawText) continue;
+
+    const track = item?.track ?? primary?.track ?? (c.key?.includes(":") ? c.key.split(":")[0]! : "timeline");
+    const atFrame = timeFrame ?? primary?.rec ?? item?.rec;
+    const key =
+      item?.key ??
+      c.key ??
+      (primary?.track && primary.rec !== undefined
+        ? `${primary.track}:${primary.rec}`
+        : atFrame !== undefined
+          ? `${track}:${atFrame}`
+          : "timeline");
+    const label = item?.label ?? primary?.label;
+    deltas.push({
+      ...(item?.symbolId ? { symbolId: item.symbolId } : {}),
+      key,
+      track,
+      ...(label ? { label } : {}),
+      action: "comment",
+      ...(atFrame !== undefined ? { atFrame } : {}),
+      text: rawText,
+    });
+  }
+
+  return deltas;
+}
+
+/** Formats compiled `SymbolicDelta[]` into concise structured instructions for AI Revise / closed regeneration. */
+export function formatSymbolicDeltasPrompt(deltas: SymbolicDelta[], manifestRef?: string): string {
+  if (!deltas.length) return "";
+  const header = manifestRef
+    ? `Symbolic timeline feedback (manifest: ${manifestRef}):`
+    : "Symbolic timeline feedback:";
+  const signed = (n: number) => (n > 0 ? `+${n}` : `${n}`);
+  const lines = deltas.map((d) => {
+    const ref = [
+      `[${d.track}]`,
+      d.symbolId ? `symbol=${d.symbolId}` : "",
+      `(${d.key})`,
+      d.label ? JSON.stringify(d.label) : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    switch (d.action) {
+      case "delete":
+        return `- ${ref}: DELETE${d.atFrame !== undefined ? ` @frame ${d.atFrame}` : ""}`;
+      case "trim_head": {
+        const df = d.deltaFrames ?? 0;
+        return `- ${ref}: TRIM_HEAD ${signed(df)}f (${df < 0 ? "trim start shorter" : "extend start earlier"})`;
+      }
+      case "trim_tail": {
+        const df = d.deltaFrames ?? 0;
+        return `- ${ref}: TRIM_TAIL ${signed(df)}f (${df < 0 ? "trim end shorter" : "extend end later"})`;
+      }
+      case "mute":
+        return `- ${ref}: MUTE`;
+      case "gain":
+        return `- ${ref}: GAIN ${signed(d.gainDb ?? 0)} dB`;
+      case "speed":
+        return `- ${ref}: SPEED ${d.rate ?? 1}x`;
+      case "reorder":
+        return `- ${ref}: REORDER -> frame ${d.toFrame ?? 0}${d.deltaFrames !== undefined ? ` (${signed(d.deltaFrames)}f)` : ""}${d.text ? ` (${d.text})` : ""}`;
+      case "placeholder":
+        return `- ${ref}: PLACEHOLDER @frame ${d.atFrame ?? 0}${d.deltaFrames ? ` (${d.deltaFrames}f)` : ""}${d.text ? `: ${JSON.stringify(d.text)}` : ""}`;
+      case "comment":
+        return `- ${ref}: COMMENT${d.atFrame !== undefined ? ` @frame ${d.atFrame}` : ""}: ${JSON.stringify(d.text ?? "")}`;
+    }
+  });
+  return [
+    header,
+    "Apply these requested timeline adjustments when regenerating the closed cut:",
+    ...lines,
+  ].join("\n");
+}
+
+/** Builds a chat-turn prompt for revising an unmaterialized symbolic draft from compiled deltas. */
+export function symbolicRevisePrompt(
+  name: string,
+  variant: string,
+  deltas: SymbolicDelta[],
+  manifestRef?: string,
+  shown?: string[],
+): string {
+  const block = formatSymbolicDeltasPrompt(deltas, manifestRef);
+  return [
+    `Revise ${variant} of "${name}" from the reviewer's symbolic Map view edits.`,
+    "This version is a closed-first symbolic draft (not yet split into editable tracks). Do not apply raw track-level cuts to the symbolic stub; regenerate the closed cut with these adjustments or materialize into full tracks first if needed.",
+    "",
+    block,
+    ...(shown?.length ? ["", ...shown] : []),
+  ].join("\n");
+}
+
 /** The revise step (one version): the AI reads the comments, the cut is made, each comment is answered (planRevision). */
 export async function reviseStep({ edit, job, variant, signal }: StepContext): Promise<void> {
   const d = readDraft(edit.id, variant);
   if (!d) throw new Error(`No draft ${variant}`);
+  if (isSymbolicUnmaterialized(d.symbolic)) {
+    const at = readStep(edit.id, "review")?.[variant];
+    if (at) {
+      const all = await readComments(at.assetId).catch(() => []);
+      const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved);
+      if (open.length) {
+        const comments = [...open].sort((a, b) => a.createdAt - b.createdAt).map((x) => reviseComment(x, all));
+        const edits = comments.flatMap((cm) => cm.edits);
+        const view = (await readReviewTimelineView(at.assetId, at.n)) ?? draftView(d.timeline, wordsFor(d.timeline));
+        const deltas = compileSymbolicDeltas(view, edits, comments);
+        if (deltas.length) {
+          const promptBlock = formatSymbolicDeltasPrompt(deltas, d.symbolic?.manifestRef ?? view.symbolic?.manifestRef);
+          await addFeedback(edit.id, [{ at: Date.now(), from: "review", variant, text: promptBlock, by: job.actor ?? edit.createdBy }]);
+        }
+      }
+    }
+    queueVersion(edit, job.actor);
+    return;
+  }
   // a try after one that saved the revision (it stopped before its post was queued): not revised twice
   const n0 = readStep(edit.id, "review")?.[variant]?.n;
   if (job.attempts > 1 && n0 !== undefined && d.notes.at(-1)?.startsWith(AI_NOTE) && d.notes.at(-1)!.includes(` on version ${n0} (`)) {

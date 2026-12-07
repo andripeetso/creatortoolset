@@ -16,7 +16,7 @@ import { Waiting } from "./analyze";
 import { macRejectedLongCard, scriptThrew } from "./cards/device";
 import { readCards } from "./cards/state";
 import { editStopped, runEnded } from "./ended";
-import { claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
+import { backgroundSteps, claimableBy, claimStep, coreKinds, coreSteps, nextFor, nextKinds, releaseQuietDevices, type StepRun } from "./engine";
 import { jobFiles } from "./reach";
 import { fitsWork, gates, serverMayTake } from "../work/place";
 import { stepWorkspaceIds } from "../work/server-work";
@@ -49,10 +49,13 @@ export const EDITOR_WORKERS = editorWorkerCount();
 /** The server's handler per core kind, from the step registry (engine.ts). */
 export const STEPS: Record<string, StepRun> = coreSteps();
 
+/** Pass-2 background step handlers (run on server without participating in Pass-1 completion gates). */
+export const BACKGROUND_STEPS: Record<string, StepRun> = backgroundSteps();
+
 /** What a finished step queues next, for the same edit and variant (a whole-edit draft queues one per version itself). */
 export const NEXT: Record<string, string[]> = nextKinds();
 
-const running = new Map<number, { edit: string; variant: string; ctl: AbortController }>();
+const running = new Map<number, { edit: string; variant: string; kind: string; ctl: AbortController }>();
 /** Steps this server is running: an update waits for them (/api/health, server-update.ts draining). */
 export const editorStepsAtRisk = (): number => running.size;
 
@@ -70,8 +73,32 @@ const fail = (db: DatabaseSync, job: JobRow, why: string) => {
   moved(job);
 };
 
+/**
+ * Cancels any queued or running background Pass-2 `materialize` job for an edit (or a single variant),
+ * aborting an in-flight controller and clearing `draft.symbolic.materializing` so new edits/revises never race stale materialization.
+ */
+export function cancelPendingMaterialize(editId: string, variant?: string): void {
+  const db = libraryDb();
+  if (variant) {
+    db.prepare(`UPDATE ${T} SET state = 'failed', lease_until = NULL, error = 'Stopped' WHERE edit_id = ? AND version_id = ? AND kind = 'materialize' AND state IN ('queued', 'running')`).run(editId, `${editId}:${variant}`);
+  } else {
+    db.prepare(`UPDATE ${T} SET state = 'failed', lease_until = NULL, error = 'Stopped' WHERE edit_id = ? AND kind = 'materialize' AND state IN ('queued', 'running')`).run(editId);
+  }
+  for (const r of running.values()) {
+    if (r.edit === editId && r.kind === "materialize" && (!variant || r.variant === variant)) r.ctl.abort();
+  }
+  const names = variant ? [variant] : draftNames(editId);
+  for (const name of names) {
+    const d = readDraft(editId, name);
+    if (d?.symbolic && !d.symbolic.materialized && d.symbolic.materializing) {
+      void markDraft(editId, name, { ...d, symbolic: { ...d.symbolic, materializing: false } }).catch(() => {});
+    }
+  }
+}
+
 /** Stops an edit: its queued and running steps fail as "Stopped" (Retry or Run queues them again); a running one is aborted. */
 export function stopEdit(editId: string): void {
+  cancelPendingMaterialize(editId);
   libraryDb().prepare(`UPDATE ${T} SET state = 'failed', lease_until = NULL, error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')`).run(editId);
   for (const r of running.values()) if (r.edit === editId) r.ctl.abort();
   for (const name of draftNames(editId)) {
@@ -102,12 +129,23 @@ export const markRead = (edit: EditMeta) => saveStep(edit.id, "read", { at: Math
  * does (routes.ts). That version's script reads it, so it is asked for once.
  */
 function queueNext(db: DatabaseSync, job: JobRow, edit: EditMeta, variant: string): void {
-  const draft = job.kind === "preview" ? readDraft(edit.id, variant) : null;
-  const due = !!(draft?.due || draft?.critiqueOnly);
+  const draft = job.kind === "preview" || job.kind === "file" ? readDraft(edit.id, variant) : null;
+  const due = job.kind === "preview" && !!(draft?.due || draft?.critiqueOnly);
   const hasCards = job.kind === "broll" && !!variant && !!readCards(edit.id, variant)?.cards?.length;
-  if (variant || job.kind !== "draft") for (const kind of nextFor(job.kind, edit, NEXT, passesDone(edit.id, variant), due, hasCards)) enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
+  const actor = job.actor || edit.createdBy;
+  if (variant || job.kind !== "draft") {
+    for (const kind of nextFor(job.kind, edit, NEXT, passesDone(edit.id, variant), due, hasCards, { actor, draft })) {
+      enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
+      if (kind === "materialize" && draft?.symbolic && !draft.symbolic.materialized && !draft.symbolic.materializing) {
+        void markDraft(edit.id, variant, { ...draft, symbolic: { ...draft.symbolic, materializing: true } }).catch(() => {});
+      }
+    }
+  }
   const by = unreadNote(edit.id);
-  if (by && !db.prepare(`SELECT 1 FROM ${T} WHERE edit_id = ? AND state IN ('queued', 'running')`).get(edit.id)) queueVersion(edit, by);
+  if (by && !db.prepare(`SELECT 1 FROM ${T} WHERE edit_id = ? AND kind != 'materialize' AND state IN ('queued', 'running')`).get(edit.id)) {
+    cancelPendingMaterialize(edit.id);
+    queueVersion(edit, by);
+  }
 }
 
 /** "<editId>:<variant>" split: the variant is "" for a whole-edit step. */
@@ -168,11 +206,11 @@ function conflictsWithActive(job: JobRow, active: ReadonlyArray<{ edit: string; 
 function activeScopes(db: DatabaseSync): { edit: string; variant: string }[] {
   const scopes: { edit: string; variant: string }[] = [];
   for (const r of running.values()) scopes.push({ edit: r.edit, variant: r.variant });
-  const core = coreKinds();
-  if (core.length) {
+  const serverKinds = [...coreKinds(), ...Object.keys(BACKGROUND_STEPS)];
+  if (serverKinds.length) {
     const dbRunning = db
-      .prepare(`SELECT id, version_id FROM ${T} WHERE state = 'running' AND kind IN (${core.map(() => "?").join(", ")})`)
-      .all(...core) as { id: number; version_id: string | null }[];
+      .prepare(`SELECT id, version_id FROM ${T} WHERE state = 'running' AND kind IN (${serverKinds.map(() => "?").join(", ")})`)
+      .all(...serverKinds) as { id: number; version_id: string | null }[];
     for (const row of dbRunning) {
       if (running.has(row.id) || !row.version_id) continue;
       const cut = row.version_id.indexOf(":");
@@ -194,7 +232,7 @@ export async function tick(now = Date.now()): Promise<boolean> {
   const { editId, variant } = splitVersion(job);
   const ctl = new AbortController();
   // Register synchronously before any await so concurrent worker slots see this (edit, variant) immediately.
-  running.set(job.id, { edit: editId, variant, ctl });
+  running.set(job.id, { edit: editId, variant, kind: job.kind, ctl });
   try {
     moved(job);
     if (ctl.signal.aborted) return true;
@@ -227,7 +265,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortCon
   // read again at every step: footage trashed since the edit was made, or the asker no longer in its workspace
   if (!(await stillReadable(job.actor, edit))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), true;
   if (ctl.signal.aborted) return true;
-  const step = STEPS[job.kind];
+  const step = STEPS[job.kind] ?? BACKGROUND_STEPS[job.kind];
   if (!step) return fail(db, job, `No ${job.kind} step yet`), true;
   // what this version's pictures are made of as the step starts (editor/preview.ts markStart: the cut's honest mark)
   markStart(edit.id, variant, editLeaves(edit.id, variant).mark);

@@ -31,16 +31,26 @@ import { assetRef, canSee } from "../library/sources";
 import { ensureLibraryProxies } from "../library/places";
 import { PLACES_MAX } from "../../contracts/places";
 import { isId } from "../lib/ids";
-import { existsSync, statSync } from "node:fs";
-import { copyFile, link, mkdir, readFile } from "node:fs/promises";
+import { createReadStream, existsSync, statSync } from "node:fs";
+import { copyFile, link, mkdir, readFile, stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { PROPOSAL_STILLS } from "../../contracts/editor-styles";
 import path from "node:path";
 import { describeEdits } from "../../contracts/edit-summary";
-import { cleanEdits } from "../../contracts/edit-timeline";
+import { cleanEdits, isSymbolicUnmaterialized } from "../../contracts/edit-timeline";
+import type { ClosedGenerator, ClosedSymbol, SymbolicMeta } from "../../contracts/closed-manifest";
+import type { FramingMode } from "../../contracts/editor-policy";
 import type { TimelineSource } from "../../contracts/editor";
-import { applyEdits, clampFades, draftView, EditRefused } from "./edits";
-import { applyCommentEdits, AUTHOR, canonicalReviseHash, openComments, remapPendingComments, reviseComment, reviseImages, wordsFor } from "./revise";
+import { applyEdits, clampFades, draftView, EditRefused, sanitizeItemEdits } from "./edits";
+import {
+  AUDIO_MIX_PRESETS,
+  FRAMING_MODES,
+  arrangeTimelineSections,
+  mixTimelineAudio,
+  reframeTimeline,
+  type AudioMixPreset,
+} from "./intent";
+import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput } from "./revise";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
 import { BROLL_POOL_MAX, brollRows, buildBrollRanker, filterVisible, loadBrollCandidates, loadBrollQuality, rowsWorkspace } from "./broll";
@@ -51,6 +61,8 @@ import { handCheck, refusal } from "../../src/lib/nle/check";
 import { fromNle, toNle } from "../../src/lib/nle/draft";
 import type { NleItem, NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
+import { BACKGROUND_KINDS } from "./ended";
+import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
 import { previewFile, previewSize, rendersOf } from "./preview";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
@@ -65,7 +77,8 @@ import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } f
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
 import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefault, stylesView, updateStyle } from "./styles";
 import { dismiss, finishedText, keep, propose, stillFile, videoStills } from "./style-proposals";
-import { markRead as markFeedbackRead, stopEdit } from "./worker";
+import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, writeClosedManifest } from "./symbolic";
+import { cancelPendingMaterialize, markRead as markFeedbackRead, stopEdit, wakeEditorWorkers } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
 import { answerComments, readComments, readMeta } from "../review";
 import { inProjectOf, projectOf } from "../lib/project-of";
@@ -1068,6 +1081,7 @@ editorApp.post("/:id/run", async (c) => {
   });
   if (missing) return notFound(c);
   const db = libraryDb();
+  cancelPendingMaterialize(r.e.id, typeof b.draft === "string" ? b.draft : undefined);
   if (from === "broll" || from === "cards") {
     const cur = readEdit(r.e.id) ?? r.e;
     const allLive = draftNames(r.e.id).filter((n) => !cur.marks?.[n]?.trashedAt);
@@ -1108,7 +1122,8 @@ editorApp.post("/:id/feedback", async (c) => {
   const rebuild = b.rebuild !== false;
   const turnAi = aiScope.getStore();
   const result = await serialFor(r.e.id, async () => {
-    const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id);
+    if (rebuild) cancelPendingMaterialize(r.e.id);
+    const busy = !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind != 'materialize' AND state IN ('queued', 'running')").get(r.e.id);
     // a start over (the chat's editor_rebuild, or any rebuild-eligible feedback) while a run is going is refused before the note is kept
     if (rebuild && busy) return { conflict: true as const };
     const variant = newestDraft(r.e.id);
@@ -1188,8 +1203,9 @@ editorApp.post("/:id/jobs", async (c) => {
   const outcome = await serialFor(r.e.id, async () => {
     const cur = readEdit(r.e.id);
     if (!cur || cur.trashedAt) return "missing" as const;
+    cancelPendingMaterialize(r.e.id, whole ? undefined : variant);
     // one step of an edit at a time, as Carry on and feedback wait: a preview of a cut still being drafted would be half of it
-    if (db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(r.e.id)) return "conflict" as const;
+    if (db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind != 'materialize' AND state IN ('queued', 'running')").get(r.e.id)) return "conflict" as const;
     if (turnAi && JSON.stringify(turnAi) !== JSON.stringify(cur.ai)) await saveEdit({ ...cur, ai: turnAi });
     // an edit in passes: a pass started here is recorded as the go would record it, so it is not offered again
     if (nextPass(cur, variant) === kind) await markPasses(r.e.id, { [variant]: kind as Pass });
@@ -1352,10 +1368,99 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   if (!mayChange(c.get("user"), "review")) return c.json({ error: "Review is read-only for your account", code: "READ_ONLY" }, 403);
+  const b = await body(c);
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    cancelPendingMaterialize(r.e.id, name);
+    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      const chat = editChat(r.user, r.e.id);
+      if (chat && chatBusy(r.user, chat.id)) return c.json({ error: "The AI Editor's chat is answering: try again when it is done", code: "busy" }, 409);
+      const directEdits = cleanEdits(b.edits);
+      const note = typeof b.note === "string" ? b.note.trim().slice(0, EDIT_FEEDBACK_TEXT_MAX) : "";
+      const reviewAt = readStep(r.e.id, "review")?.[name];
+      if (typeof b.asset === "string" && b.asset && (!reviewAt || b.asset !== reviewAt.assetId)) {
+        return c.json({ error: "Review asset does not belong to this draft", code: "forbidden" }, 403);
+      }
+      const targetAsset = reviewAt?.assetId;
+      const targetN = typeof b.n === "number" && Number.isInteger(b.n) ? b.n : reviewAt?.n;
+      const allReview = targetAsset ? await readComments(targetAsset).catch(() => []) : [];
+      const openReview =
+        targetAsset && targetN !== undefined
+          ? allReview
+              .filter((x) => x.version === targetN && !x.parentId && !x.resolved)
+              .sort((a, b2) => a.createdAt - b2.createdAt)
+          : [];
+      const parsedComments = openReview.map((x) => {
+        const parsed = reviseComment(x, allReview);
+        const rawHole = (x.plugins?.["timeline-edits"] as { hole?: unknown } | undefined)?.hole as
+          | { track?: unknown; rec?: unknown; len?: unknown; text?: unknown }
+          | undefined;
+        const hole =
+          rawHole &&
+          typeof rawHole.track === "string" &&
+          typeof rawHole.rec === "number" &&
+          typeof rawHole.len === "number"
+            ? {
+                track: rawHole.track,
+                rec: rawHole.rec,
+                len: rawHole.len,
+                ...(typeof rawHole.text === "string" ? { text: rawHole.text } : {}),
+              }
+            : undefined;
+        return { parsed, hole };
+      });
+      const combinedEdits = mergeEditLists(
+        parsedComments.flatMap((x) => x.parsed.edits),
+        directEdits,
+      );
+      const commentInputs: SymbolicCommentInput[] = [
+        ...parsedComments.map(({ parsed, hole }) => ({
+          id: parsed.id,
+          t: parsed.t,
+          tEnd: parsed.tEnd,
+          text: parsed.text,
+          anchors: parsed.anchors,
+          ...(hole ? { hole } : {}),
+        })),
+        ...(note ? [{ text: note }] : []),
+      ];
+      const filedView = targetAsset && targetN !== undefined ? await readReviewTimelineView(targetAsset, targetN) : null;
+      const view = filedView ?? {
+        ...draftView(d.timeline, wordsFor(d.timeline)),
+        ...(d.symbolic ? { symbolic: d.symbolic } : {}),
+      };
+      const deltas = compileSymbolicDeltas(view, combinedEdits, commentInputs);
+      if (!deltas.length) {
+        return c.json({ error: "There are no timeline edits or open comments to revise", code: "invalid" }, 400);
+      }
+      const manifestRef = d.symbolic?.manifestRef ?? view.symbolic?.manifestRef;
+      const promptBlock = formatSymbolicDeltasPrompt(deltas, manifestRef);
+      await serialFor(r.e.id, () =>
+        addFeedback(r.e.id, [{ at: Date.now(), from: "review", variant: name, text: promptBlock, by: r.user }]),
+      );
+      const updatedEdit = readEdit(r.e.id) ?? r.e;
+      const admin = isAdminHere(r.user);
+      if (canStartEditTurn(r.user, r.e.id, admin)) {
+        const attachments =
+          targetAsset && targetN !== undefined && openReview.length
+            ? await reviseImages({ assetId: targetAsset, n: targetN }, openReview, r.user)
+            : { images: [], shown: [] };
+        const prompt = symbolicRevisePrompt(updatedEdit.name, name, deltas, manifestRef, attachments.shown);
+        const chatId = startEditTurn(
+          r.user,
+          updatedEdit,
+          prompt,
+          admin,
+          attachments.images.length ? { images: attachments.images } : undefined,
+        );
+        if (chatId) return c.json({ ...viewFor(r, updatedEdit), chatId, revisedBy: "chat" as const, deltas });
+      }
+      await clearCritiqueOnly(r.e.id, name);
+      enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, "revise", r.user, true, "edit_jobs");
+      return c.json({ ...viewFor(r, updatedEdit), revisedBy: "step" as const, deltas });
+    }
     const got = await openComments(r.e.id, name, d.timeline);
     if (typeof got === "string") return c.json({ error: got, code: "invalid" }, 400);
     // a reply already being written in the edit's chat takes the turn: refused, not a second writer on the cut
@@ -1472,6 +1577,15 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json(
+        {
+          error: "This version is in Map view. Apply edits with AI Revise, or click Open in Editor to split into editable tracks first.",
+          code: "SYMBOLIC_DRAFT",
+        },
+        409,
+      );
+    }
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before cutting", code: "local_unprocessed" }, 409);
     const inReview = b.asset !== undefined || b.n !== undefined;
     let base = d.timeline;
@@ -1484,6 +1598,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       base = filed.timeline;
       on = ` on version ${at.n}`;
     }
+    cancelPendingMaterialize(r.e.id, name);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
     // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
     if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
@@ -1495,17 +1610,25 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       const curRev = draftRev(r.e.id, name);
       if (curRev !== expected.rev) return versionConflict(c, new VersionConflictError(curRev));
     }
+    let sanitizeNotes: string[] = [];
     if (edits.length) {
+      const baseWithAdded = { ...base, sources: { ...base.sources, ...added } };
+      let effectiveEdits = edits;
+      if (viaTool(c)) {
+        const sanitized = sanitizeItemEdits(baseWithAdded, edits);
+        effectiveEdits = sanitized.edits;
+        sanitizeNotes = sanitized.notes;
+      }
       let timeline;
       try {
-        timeline = applyEdits({ ...base, sources: { ...base.sources, ...added } }, edits);
+        timeline = applyEdits(baseWithAdded, effectiveEdits);
       } catch (e) {
         if (e instanceof EditRefused) return bad(e.message, "invalid");
         throw e;
       }
-      const count = `${edits.length} timeline edit${edits.length === 1 ? "" : "s"}`;
+      const count = `${effectiveEdits.length} timeline edit${effectiveEdits.length === 1 ? "" : "s"}`;
       try {
-        await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(edits, base.fps)})`, expected.rev);
+        await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(effectiveEdits, base.fps)})`, expected.rev);
       } catch (err) {
         if (err instanceof VersionConflictError) return versionConflict(c, err);
         throw err;
@@ -1529,7 +1652,13 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
-    return c.json({ ...viewFor(r), rev, ...(render ? {} : { staged: true }) });
+    const view = viewFor(r);
+    return c.json({
+      ...view,
+      rev,
+      ...(render ? {} : { staged: true }),
+      ...(sanitizeNotes.length ? { sanitizeNotes, notes: [...view.notes, ...sanitizeNotes] } : {}),
+    });
   });
 });
 
@@ -1542,12 +1671,131 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    cancelPendingMaterialize(r.e.id, name);
+    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     await clearCritiqueOnly(r.e.id, name);
     const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     return c.json({ ...viewFor(r), step: kind });
   });
 });
+
+/** Shared transactional runner for high-level intent endpoints (`/intent/reframe`, `/intent/audio-mix`, `/intent/arrange`). */
+async function runIntentDraft(
+  c: C,
+  run: (d: NonNullable<ReturnType<typeof readDraft>>, r: Loaded, b: Record<string, unknown>) => { timeline: Timeline; summary: string; extra: Record<string, unknown> } | { error: string },
+) {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  if (!r || !name) return notFound(c);
+  const b = await body(c);
+  const expected = parseExpectedRev(c, b);
+  if (expected.invalid) return c.json({ error: "baseRev / If-Match must be a non-negative revision", code: "invalid" }, 400);
+  const render = b.render !== false;
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json(
+        {
+          error: "This version is in Map view. Apply edits with AI Revise, or click Open in Editor to split into editable tracks first.",
+          code: "SYMBOLIC_DRAFT",
+        },
+        409,
+      );
+    }
+    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) {
+      return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    }
+    let result: { timeline: Timeline; summary: string; extra: Record<string, unknown> } | { error: string };
+    try {
+      result = run(d, r, b);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
+    }
+    if ("error" in result) return c.json({ error: result.error, code: "invalid" }, 400);
+    try {
+      await saveCutDraft(c, r, name, d, result.timeline, result.summary, expected.rev);
+    } catch (err) {
+      if (err instanceof VersionConflictError) return versionConflict(c, err);
+      throw err;
+    }
+    await syncCardsAfterCut(r.e.id, name, result.timeline);
+    const shouldRender = render && !hasLocalSources(result.timeline);
+    if (shouldRender) {
+      await clearCritiqueOnly(r.e.id, name);
+      await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
+    }
+    const rev = draftRev(r.e.id, name);
+    c.header("ETag", `"rev-${rev}"`);
+    return c.json({
+      ...viewFor(r),
+      rev,
+      ...result.extra,
+      summary: result.summary,
+      ...(shouldRender ? {} : { staged: true }),
+    });
+  });
+}
+
+/** High-level intent: reframes all clips on selected video tracks (default V1) in one atomic pass. */
+editorApp.post("/:id/drafts/:name/intent/reframe", (c) =>
+  runIntentDraft(c, (d, r, b) => {
+    const mode = typeof b.mode === "string" ? b.mode : "";
+    if (!(FRAMING_MODES as readonly string[]).includes(mode)) {
+      return { error: `mode must be one of ${FRAMING_MODES.join(", ")}` };
+    }
+    const tracks = Array.isArray(b.tracks) ? b.tracks.filter((t): t is string => typeof t === "string") : undefined;
+    const faceTrack = typeof b.faceTrack === "boolean" ? b.faceTrack : undefined;
+    const eyeline =
+      b.eyeline && typeof b.eyeline === "object" && !Array.isArray(b.eyeline)
+        ? (b.eyeline as Record<string, number>)
+        : readStep(r.e.id, "analysis")?.eyeline;
+    const res = reframeTimeline(d.timeline, {
+      mode: mode as FramingMode,
+      ...(tracks?.length ? { tracks } : {}),
+      ...(faceTrack !== undefined ? { faceTrack } : {}),
+      ...(eyeline ? { eyeline } : {}),
+    });
+    return { timeline: res.timeline, summary: res.summary, extra: { updated: res.updated, skipped: res.skipped } };
+  }),
+);
+
+/** High-level intent: cleans A2/A3..A9 track hygiene, normalizes levels by preset, anti-stacks SFX, and ducks music under speech. */
+editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
+  runIntentDraft(c, (d, _r, b) => {
+    const presetRaw = b.preset;
+    if (presetRaw !== undefined && (typeof presetRaw !== "string" || !(AUDIO_MIX_PRESETS as readonly string[]).includes(presetRaw))) {
+      return { error: `preset must be one of ${AUDIO_MIX_PRESETS.join(", ")}` };
+    }
+    const res = mixTimelineAudio(d.timeline, {
+      ...(typeof presetRaw === "string" ? { preset: presetRaw as AudioMixPreset } : {}),
+      ...(typeof b.normalize === "boolean" ? { normalize: b.normalize } : {}),
+      ...(typeof b.duckMusic === "boolean" ? { duckMusic: b.duckMusic } : {}),
+      ...(typeof b.cleanTracks === "boolean" ? { cleanTracks: b.cleanTracks } : {}),
+    });
+    return {
+      timeline: res.timeline,
+      summary: res.summary,
+      extra: { sfxNormalized: res.sfxNormalized, sfxRerouted: res.sfxRerouted, duckPoints: res.duckPoints },
+    };
+  }),
+);
+
+/** High-level intent: reorders marker-delimited sections in lockstep across video, voice, overlays, SFX, and markers. */
+editorApp.post("/:id/drafts/:name/intent/arrange", (c) =>
+  runIntentDraft(c, (d, _r, b) => {
+    const sections = Array.isArray(b.sections) ? b.sections.filter((s): s is string => typeof s === "string" && !!s.trim()) : [];
+    if (!sections.length) {
+      return { error: "sections must be a non-empty array of marker/section names" };
+    }
+    const res = arrangeTimelineSections(d.timeline, sections);
+    return {
+      timeline: res.timeline,
+      summary: res.summary,
+      extra: { sectionsMoved: res.sectionsMoved, durationS: res.durationS },
+    };
+  }),
+);
 
 /**
  * Media Library clips named by version id, as the timeline holds them (`sources` of /cut, an `add` edit's src): in this
@@ -1597,7 +1845,7 @@ editorApp.post("/:id/drafts/:name/critique", async (c) => {
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before critiquing", code: "local_unprocessed" }, 409);
     if (d.due) return c.json({ error: "This version is still awaiting its initial Review filing", code: "conflict" }, 409);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
+    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     const prev = previewFile(r.e.id, name);
     if (!existsSync(prev)) {
       const filedMp4 = critiqueVideoFile(r.e.id, name, true);
@@ -1728,6 +1976,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    cancelPendingMaterialize(r.e.id, name);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
     const nle = compose ? normalizeComposeInput(b.timeline, d.timeline) : rawTl;
     if (!nle) return bad("timeline must be an object with tracks");
@@ -1924,6 +2173,7 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    cancelPendingMaterialize(r.e.id, name);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     let restoredRev: number | undefined;
     let restoredReviewVersion: number | undefined;
@@ -2072,6 +2322,255 @@ editorApp.get("/:id/drafts/:name/preview", async (c) => {
   return p ? c.redirect(`/api/review/assets/${encodeURIComponent(p.assetId)}/v/${p.n}/play`) : notFound(c);
 });
 
+/** Idempotently triggers Pass-2 materialization for a symbolic draft: 200 ready when already materialized, 202 running when queued/running. */
+editorApp.post("/:id/drafts/:name/materialize", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  if (!r) return notFound(c);
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const res = await enqueueMaterialize(r.e, name, r.user);
+    if (!res) return notFound(c);
+    if (res.status === "ready") return c.json(res, 200);
+    wakeEditorWorkers();
+    return c.json(res, 202);
+  });
+});
+
+/** Current materialization status for a draft (`unmaterialized` | `running` | `ready` | `failed`). */
+editorApp.get("/:id/drafts/:name/materialize/status", async (c) => {
+  const r = await load(c);
+  const name = c.req.param("name");
+  const d = r && readDraft(r.e.id, name);
+  if (!r || !d) return notFound(c);
+  return c.json(getMaterializeStatus(r.e.id, name));
+});
+
+const CLOSED_GENERATORS = new Set<ClosedGenerator>([
+  "closed_pipeline",
+  "unified_canvas",
+  "animator",
+  "plan_render",
+  "external_closed",
+]);
+const SYMBOL_KINDS = new Set<ClosedSymbol["kind"]>([
+  "scene",
+  "cut",
+  "broll",
+  "graphic",
+  "effect",
+  "voice",
+  "music",
+  "sfx",
+]);
+
+/**
+ * Emits and persists a lightweight symbolic `ClosedManifest` for a closed-rendered draft,
+ * marks `draft.symbolic = { generator, materialized: false, ... }`, and updates Review's symbolic map if filed.
+ */
+editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
+  const r = await load(c, true);
+  const name = c.req.param("name");
+  if (!r) return notFound(c);
+  const b = await body(c);
+  const rawGen = typeof b.generator === "string" && b.generator.trim() ? b.generator.trim() : "external_closed";
+  if (!CLOSED_GENERATORS.has(rawGen as ClosedGenerator)) {
+    return c.json({ error: `generator must be one of ${[...CLOSED_GENERATORS].join(", ")}`, code: "invalid" }, 400);
+  }
+  const generator = rawGen as ClosedGenerator;
+
+  let declaredSymbols: ClosedSymbol[] | undefined;
+  if (b.symbols !== undefined) {
+    if (!Array.isArray(b.symbols)) return c.json({ error: "symbols must be an array", code: "invalid" }, 400);
+    declaredSymbols = [];
+    for (let i = 0; i < b.symbols.length; i++) {
+      const s = b.symbols[i] as Record<string, unknown> | null;
+      if (!s || typeof s !== "object") return c.json({ error: `symbols[${i}] must be an object`, code: "invalid" }, 400);
+      if (typeof s.kind !== "string" || !SYMBOL_KINDS.has(s.kind as ClosedSymbol["kind"])) {
+        return c.json({ error: `symbols[${i}].kind is invalid`, code: "invalid" }, 400);
+      }
+      if (typeof s.track !== "string" || !s.track.trim()) {
+        return c.json({ error: `symbols[${i}].track must be a track id (e.g. V1, V2, A1, A3)`, code: "invalid" }, 400);
+      }
+      if (typeof s.startFrame !== "number" || !Number.isFinite(s.startFrame) || s.startFrame < 0) {
+        return c.json({ error: `symbols[${i}].startFrame must be a non-negative number`, code: "invalid" }, 400);
+      }
+      if (typeof s.durationFrames !== "number" || !Number.isFinite(s.durationFrames) || s.durationFrames <= 0) {
+        return c.json({ error: `symbols[${i}].durationFrames must be a positive number`, code: "invalid" }, 400);
+      }
+      declaredSymbols.push({
+        id: typeof s.id === "string" ? s.id.trim() : "",
+        kind: s.kind as ClosedSymbol["kind"],
+        track: s.track.trim(),
+        label: typeof s.label === "string" && s.label.trim() ? s.label.trim().slice(0, 200) : s.kind,
+        startFrame: Math.round(s.startFrame),
+        durationFrames: Math.max(1, Math.round(s.durationFrames)),
+        ...(s.requiresBake === true ? { requiresBake: true } : {}),
+        ...(typeof s.src === "string" && s.src.trim() ? { src: s.src.trim() } : {}),
+        ...(typeof s.inSec === "number" && Number.isFinite(s.inSec) && s.inSec >= 0 ? { inSec: s.inSec } : {}),
+        ...(typeof s.gainDb === "number" && Number.isFinite(s.gainDb) ? { gainDb: s.gainDb } : {}),
+        ...(s.meta && typeof s.meta === "object" && !Array.isArray(s.meta) ? { meta: s.meta as Record<string, unknown> } : {}),
+      });
+    }
+  }
+
+  let markers: Array<{ frame: number; label: string; color?: string }> | undefined;
+  if (b.markers !== undefined) {
+    if (!Array.isArray(b.markers)) return c.json({ error: "markers must be an array", code: "invalid" }, 400);
+    markers = b.markers
+      .filter((m): m is Record<string, unknown> => !!m && typeof m === "object")
+      .filter((m) => typeof m.frame === "number" && Number.isFinite(m.frame) && typeof m.label === "string" && m.label.trim().length > 0)
+      .map((m) => ({
+        frame: Math.max(0, Math.round(m.frame as number)),
+        label: (m.label as string).trim().slice(0, 120),
+        ...(typeof m.color === "string" && m.color.trim() ? { color: m.color.trim().slice(0, 32) } : {}),
+      }));
+  }
+
+  return withVersionLock(`${r.e.id}:${name}`, async () => {
+    const d = readDraft(r.e.id, name);
+    if (!d) return notFound(c);
+    cancelPendingMaterialize(r.e.id, name);
+
+    const endFrames = Math.max(0, ...Object.values(d.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? []));
+    const fps = typeof b.fps === "number" && Number.isFinite(b.fps) && b.fps > 0 ? b.fps : d.timeline.fps || 25;
+    const width = typeof b.width === "number" && Number.isFinite(b.width) && b.width > 0 ? Math.round(b.width) : d.timeline.width || 1080;
+    const height = typeof b.height === "number" && Number.isFinite(b.height) && b.height > 0 ? Math.round(b.height) : d.timeline.height || 1920;
+    const durationFrames =
+      typeof b.durationFrames === "number" && Number.isFinite(b.durationFrames) && b.durationFrames > 0
+        ? Math.round(b.durationFrames)
+        : Math.max(1, endFrames, ...(declaredSymbols ?? []).map((s) => s.startFrame + s.durationFrames));
+    const recipeRef =
+      typeof b.recipeRef === "string" && b.recipeRef.trim() ? b.recipeRef.trim().slice(0, 260) : `drafts/${name}.json`;
+
+    let mp4Path: string | undefined;
+    if (typeof b.masterPath === "string" && b.masterPath.trim()) {
+      let safe: string | null = null;
+      try {
+        safe = safeEditFile(r.e.id, b.masterPath.trim());
+      } catch {
+        return c.json({ error: "Invalid masterPath", code: "invalid" }, 400);
+      }
+      if (safe && existsSync(safe)) mp4Path = safe;
+    } else {
+      const prev = previewFile(r.e.id, name);
+      if (existsSync(prev)) mp4Path = prev;
+    }
+
+    const manifest = await buildClosedManifest({
+      ...(mp4Path ? { mp4Path } : {}),
+      fps,
+      width,
+      height,
+      durationFrames,
+      generator,
+      recipeRef,
+      ...(declaredSymbols ? { declaredSymbols } : {}),
+      ...(markers?.length ? { markers } : {}),
+      detectCuts: b.detectCuts !== false,
+    });
+
+    await writeClosedManifest(draftManifestPath(r.e.id, name), manifest);
+    const symbolic: SymbolicMeta = {
+      generator,
+      materialized: false,
+      manifestRef: `drafts/${name}.manifest.json`,
+      editId: r.e.id,
+      variant: name,
+      materializing: false,
+    };
+    await markDraft(r.e.id, name, { ...d, symbolic });
+
+    const rev = readStep(r.e.id, "review")?.[name];
+    if (rev) {
+      const spoken = wordsFor(d.timeline);
+      const baseView = draftView(d.timeline, spoken);
+      await fileSymbolicReviewMap({
+        assetId: rev.assetId,
+        versionN: rev.n,
+        manifest,
+        editId: r.e.id,
+        variant: name,
+        materialized: false,
+        words: baseView.words,
+      });
+    }
+
+    return c.json({
+      ok: true,
+      editId: r.e.id,
+      variant: name,
+      symbolic,
+      manifestRef: symbolic.manifestRef,
+      symbolCount: manifest.symbols.length,
+      durationFrames: manifest.durationFrames,
+      ...(rev ? { review: rev } : {}),
+    });
+  });
+});
+
+/** Authenticated Range-aware serving of materialized baked layer clips (`baked/<variant>/<file>`). */
+editorApp.get("/:id/baked/:variant/:file", async (c) => {
+  const r = await load(c);
+  if (!r) return notFound(c);
+  const { variant, file } = c.req.param();
+  if (!/^(v[1-9]|m[1-9]\d?)$/.test(variant) || !/^[a-zA-Z0-9._-]+\.(mp4|webm|wav)$/.test(file)) {
+    return notFound(c);
+  }
+  let absPath: string;
+  try {
+    absPath = safeEditFile(r.e.id, `baked/${variant}/${file}`);
+  } catch {
+    return notFound(c);
+  }
+  const info = await stat(absPath).catch(() => null);
+  if (!info?.isFile()) return notFound(c);
+  const size = info.size;
+  const contentType = file.endsWith(".webm") ? "video/webm" : file.endsWith(".wav") ? "audio/wav" : "video/mp4";
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-store",
+  };
+  const range = c.req.header("range");
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (!m || (!m[1] && !m[2]) || size === 0) {
+      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
+    }
+    let start: number;
+    let end: number;
+    if (!m[1]) {
+      const suffix = parseInt(m[2]!, 10);
+      if (!(suffix > 0)) return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
+      start = Math.max(0, size - suffix);
+      end = size - 1;
+    } else {
+      start = parseInt(m[1], 10);
+      end = m[2] ? Math.min(parseInt(m[2], 10), size - 1) : size - 1;
+    }
+    if (start >= size || start > end) {
+      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": `bytes */${size}` } });
+    }
+    const stream = Readable.toWeb(createReadStream(absPath, { start, end })) as unknown as ReadableStream;
+    return new Response(stream, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        "Content-Range": `bytes ${start}-${end}/${size}`,
+        "Content-Length": String(end - start + 1),
+      },
+    });
+  }
+  const stream = size === 0 ? new Uint8Array(0) : (Readable.toWeb(createReadStream(absPath)) as unknown as ReadableStream);
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      "Content-Length": String(size),
+    },
+  });
+});
+
 /**
  * A version's draft with its checks, run against the edit's other drafts as they are now; `view`, the draft as an editable
  * timeline (what /cut's edits name without a Review version), and `filed`, the Review version that is exactly this draft.
@@ -2198,7 +2697,8 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending a timeline back", code: "local_unprocessed" }, 409);
-    if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
+    cancelPendingMaterialize(r.e.id, name);
+    if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return bad("This version is still being made", "conflict");
     const asker = c.req.query("device");
     const m = await mediaPaths(r.e, Object.keys(d.timeline.sources), d.timeline.sources, false, asker && deviceOf(asker)?.owner === r.user ? asker : undefined);
     const files = { ...m.files, ...postFiles(r.e.id, name) };

@@ -235,5 +235,50 @@ describe("a ready cut in the chat", () => {
     expect(items[0]!.textContent).toContain("Fix jump cut here");
     expect(items[0]!.textContent).toContain("Audio pop");
   });
+
+  it("opens the materialization confirmation dialog instead of navigating immediately when cut.symbolic is unmaterialized", async () => {
+    const calls: Array<{ url: string; method?: string }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push({ url, method: init?.method });
+      if (url === "/api/editor/e1/drafts/v1/materialize" && init?.method === "POST") {
+        return Response.json({ status: "ready", editId: "e1", variant: "v1", editorHref: "/editor/e1/v1" });
+      }
+      return new Response(null, { status: 404 });
+    }));
+
+    const symbolicCut: AssistantMedia = {
+      ...cut,
+      cut: {
+        asset: "a1",
+        n: 2,
+        editor: "/editor/e1/v1",
+        symbolic: { generator: "closed_pipeline", materialized: false, manifestRef: "drafts/v1/manifest.json" },
+      },
+    };
+    const el = show([symbolicCut]);
+    const editorLink = [...el.querySelectorAll("a")].find((a) => a.textContent === "Open in Editor")!;
+    expect(editorLink).toBeDefined();
+
+    await act(async () => {
+      editorLink.click();
+    });
+
+    expect(document.body.textContent).toContain("Prepare this video for the Editor?");
+    expect(calls).toEqual([]);
+
+    const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Prepare & Open in Editor",
+    )!;
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls).toEqual([{ url: "/api/editor/e1/drafts/v1/materialize", method: "POST" }]);
+  });
 });
+
 

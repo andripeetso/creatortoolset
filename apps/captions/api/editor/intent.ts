@@ -1,0 +1,549 @@
+import {
+  DEFAULT_EYELINE,
+  defaultTrackName,
+  isStillSource,
+  isTrackId,
+  timelineTrackIds,
+  type AnyTrackId,
+  type Item,
+  type Timeline,
+  type Track,
+} from "../../contracts/editor";
+import type { FramingMode } from "../../contracts/editor-policy";
+import { nameWords, sfxTypeOf } from "../library/sfx-type";
+import { duckKeyframes, speechSpansOf, type KeyedItem } from "./bed";
+import { clampFades } from "./edits";
+import { fitted, frameForMode, panLimit, pathIn, tiltFor, tiltLimit } from "./framing";
+import { SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
+
+export const FRAMING_MODES = ["fill", "fit", "blur_bg", "letterbox"] as const;
+
+export const AUDIO_MIX_PRESETS = ["voice_first", "cinematic", "subtle", "punchy"] as const;
+export type AudioMixPreset = (typeof AUDIO_MIX_PRESETS)[number];
+
+const AUDIO_PRESET_LEVELS: Record<AudioMixPreset, { sfxDb: number; musicDb: number }> = {
+  voice_first: { sfxDb: -12, musicDb: -20 },
+  cinematic: { sfxDb: -10, musicDb: -16 },
+  subtle: { sfxDb: -16, musicDb: -22 },
+  punchy: { sfxDb: -8, musicDb: -18 },
+};
+
+const AUDIO_GAIN_MIN_DB = -60;
+const AUDIO_GAIN_MAX_DB = 12;
+const SFX_AUTO_ROUTE_MAX_S = 8;
+const SFX_EXTRA_WORDS = new Set(["sfx", "foley", "stinger", "ambience", "ambient", "fx", "soundeffect", "soundeffects"]);
+const MUSIC_WORDS = new Set(["music", "bgm", "song", "songs", "soundtrack", "score", "instrumental", "underscore", "ost", "lofi", "melody", "backing"]);
+
+const clampAudioGain = (db: number): number => Math.max(AUDIO_GAIN_MIN_DB, Math.min(AUDIO_GAIN_MAX_DB, db));
+
+/** Clamps `v` to `[-lim, lim]` and truncates toward zero to 2 decimals so `Math.abs(out) <= lim` strictly holds. */
+function clampTrunc2(v: number, lim: number): number {
+  if (!Number.isFinite(v) || !Number.isFinite(lim) || lim <= 0) return 0;
+  const clamped = Math.max(-lim, Math.min(lim, v));
+  const out = Math.trunc(clamped * 100) / 100;
+  return out === 0 ? 0 : out;
+}
+
+function cloneItem(item: Item): KeyedItem {
+  const k = item as KeyedItem;
+  return {
+    ...k,
+    ...(k.path ? { path: k.path.map((p) => ({ ...p })) } : {}),
+    ...(k.keys
+      ? {
+          keys: Object.fromEntries(
+            Object.entries(k.keys).map(([prop, list]) => [prop, list ? list.map((pt) => [...pt] as typeof pt) : list]),
+          ),
+        }
+      : {}),
+  };
+}
+
+function cloneTracks(tl: Timeline): Timeline["tracks"] {
+  const out: Record<string, Track> = {};
+  for (const tid of timelineTrackIds(tl.tracks)) {
+    const tr = tl.tracks[tid];
+    if (!tr) continue;
+    out[tid] = { ...tr, items: tr.items.map(cloneItem) };
+  }
+  return out as Timeline["tracks"];
+}
+
+export interface ReframeTimelineOptions {
+  mode: FramingMode;
+  tracks?: string[];
+  faceTrack?: boolean;
+  eyeline?: Record<string, number>;
+}
+
+export interface ReframeTimelineResult {
+  timeline: Timeline;
+  updated: number;
+  skipped: number;
+  summary: string;
+}
+
+/**
+ * Pure intent operation: reframes all video clips on the selected tracks (default `["V1"]`) in one atomic pass.
+ * Computes fill/fit/blur_bg/letterbox framing, optionally attaches face-tracking paths from `tl.reframe`,
+ * applies eyeline tilt, and strictly clamps pan/tilt within frame bounds. Never mutates `tl`.
+ */
+export function reframeTimeline(tl: Timeline, opts: ReframeTimelineOptions): ReframeTimelineResult {
+  const requested = opts.tracks?.length ? opts.tracks : ["V1"];
+  const targetIds = [...new Set(requested.filter((t): t is AnyTrackId => isTrackId(t) && t.startsWith("V") && !!tl.tracks[t]))];
+  const tracks = cloneTracks(tl);
+  const faceTrack = opts.faceTrack !== false;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const tid of targetIds) {
+    const track = tracks[tid]!;
+    track.items = track.items.map((item) => {
+      const src = tl.sources[item.src];
+      if (!src || !(src.w > 0 && src.h > 0) || src.mediaKind === "audio") {
+        skipped++;
+        return item;
+      }
+
+      const prevPan = item.pan;
+      const { zoom: _z, pan: _p, tilt: _t, frame: _f, focus: _fo, path: _pa, ...rest } = item;
+      const base = frameForMode(src, tl.width, tl.height, opts.mode);
+      const next: Item = { ...rest, ...base };
+
+      if (opts.mode === "fill") {
+        const zoom = next.zoom ?? 1;
+        const f = fitted(src, tl.width, tl.height);
+        const pLim = panLimit(f.w, tl.width, zoom);
+        const tLim = tiltLimit(f.h, tl.height, zoom);
+
+        if (faceTrack) {
+          const autoKeys = tl.reframe?.[item.src]?.auto;
+          if (autoKeys?.length) {
+            const sfps = src.fps || tl.fps || 30;
+            const spd = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+            const inS = item.in / sfps;
+            const lenS = (item.len / (tl.fps || 30)) * spd;
+            const path = pathIn(autoKeys, inS, lenS);
+            if (path.length) next.path = path;
+          }
+        }
+
+        if (!next.path && typeof prevPan === "number" && Number.isFinite(prevPan) && pLim > 0) {
+          const pan = clampTrunc2(prevPan, pLim);
+          if (pan !== 0) next.pan = pan;
+        }
+
+        const customEye = opts.eyeline?.[item.src] ?? opts.eyeline?.["*"];
+        const eye = typeof customEye === "number" && Number.isFinite(customEye)
+          ? customEye
+          : zoom > 1.001 && !isStillSource(src)
+            ? DEFAULT_EYELINE
+            : undefined;
+        if (eye !== undefined && tLim > 0) {
+          const rawTilt = tiltFor(src, tl.width, tl.height, zoom, eye);
+          const tilt = clampTrunc2(rawTilt, tLim);
+          if (tilt !== 0) next.tilt = tilt;
+        }
+      }
+
+      updated++;
+      return next;
+    });
+  }
+
+  const timeline: Timeline = { ...tl, tracks };
+  const trackList = targetIds.length ? targetIds.join(", ") : requested.join(", ");
+  const summary = `Reframed ${updated} clip${updated === 1 ? "" : "s"} to "${opts.mode}" on ${trackList}${skipped ? ` (${skipped} skipped)` : ""}.`;
+  return { timeline, updated, skipped, summary };
+}
+
+export interface MixTimelineAudioOptions {
+  preset?: AudioMixPreset;
+  normalize?: boolean;
+  duckMusic?: boolean;
+  cleanTracks?: boolean;
+}
+
+export interface MixTimelineAudioResult {
+  timeline: Timeline;
+  sfxNormalized: number;
+  sfxRerouted: number;
+  duckPoints: number;
+  summary: string;
+}
+
+function looksLikeMisplacedSfx(tl: Timeline, item: Item): boolean {
+  const src = tl.sources[item.src];
+  if (src && isStillSource(src)) return false;
+  const hint = [item.src, src?.name ?? ""].filter(Boolean).join(" ");
+  const words = nameWords(hint);
+  if (sfxTypeOf(hint, 99) !== null || words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hint)) {
+    return true;
+  }
+  if (words.some((w) => MUSIC_WORDS.has(w))) return false;
+  const durS = tl.fps > 0 ? item.len / tl.fps : 0;
+  return durS > 0 && durS <= SFX_AUTO_ROUTE_MAX_S;
+}
+
+function ensureTrack(tracks: Record<string, Track | undefined>, tid: AnyTrackId): Track {
+  let tr = tracks[tid];
+  if (!tr) {
+    tr = { name: defaultTrackName(tid), items: [] };
+    tracks[tid] = tr;
+  }
+  return tr;
+}
+
+/**
+ * Pure intent operation: enforces audio track hygiene (`A2` music vs `A3..A9` SFX), anti-stacks colliding SFX cues,
+ * normalizes SFX/music levels per preset (clamping all audio gains to `[-60, 12]`), and recomputes dynamic music
+ * ducking keyframes against active speech tracks. Never mutates `tl`.
+ */
+export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): MixTimelineAudioResult {
+  const presetName: AudioMixPreset = opts?.preset && opts.preset in AUDIO_PRESET_LEVELS ? opts.preset : "voice_first";
+  const preset = AUDIO_PRESET_LEVELS[presetName];
+  const cleanTracks = opts?.cleanTracks !== false;
+  const normalize = opts?.normalize !== false;
+  const duckMusic = opts?.duckMusic !== false;
+  const fps = tl.fps > 0 ? tl.fps : 30;
+  const minGapFrames = Math.max(1, Math.ceil(SFX_ANTISTACK_SAME_S * fps));
+
+  const tracks = cloneTracks(tl) as Record<string, Track | undefined>;
+  let sfxRerouted = 0;
+  let sfxNormalized = 0;
+  let duckPoints = 0;
+
+  const hasOverlap = (items: readonly Item[], rec: number, endRec: number) =>
+    items.some((it) => it.rec < endRec && rec < it.rec + it.len);
+  const hasStartCollision = (items: readonly Item[], rec: number) =>
+    items.some((it) => Math.abs(it.rec - rec) < minGapFrames);
+
+  const pickSfxLane = (item: Item, exclude?: SfxTrackId): SfxTrackId | null => {
+    const endRec = item.rec + item.len;
+    // Pass 1: no overlap AND no start collision within minGapFrames
+    for (const tid of SFX_TRACKS) {
+      if (tid === exclude) continue;
+      const items = tracks[tid]?.items ?? [];
+      if (!hasOverlap(items, item.rec, endRec) && !hasStartCollision(items, item.rec)) return tid;
+    }
+    // Pass 2: no start collision within minGapFrames
+    for (const tid of SFX_TRACKS) {
+      if (tid === exclude) continue;
+      const items = tracks[tid]?.items ?? [];
+      if (!hasStartCollision(items, item.rec)) return tid;
+    }
+    return null;
+  };
+
+  // 1. Clean tracks: move misplaced SFX off A2 onto A3..A9
+  if (cleanTracks && tracks.A2?.items.length) {
+    const keptA2: Item[] = [];
+    for (const item of tracks.A2.items) {
+      if (looksLikeMisplacedSfx(tl, item)) {
+        const target = pickSfxLane(item) ?? "A3";
+        ensureTrack(tracks, target).items.push(item);
+        sfxRerouted++;
+      } else {
+        keptA2.push(item);
+      }
+    }
+    tracks.A2.items = keptA2;
+  }
+
+  // 2. Anti-stack identical-lane SFX collisions (< 0.25s apart) by rerouting to free A3..A9 lanes (or nudging if all full)
+  if (normalize || cleanTracks) {
+    for (const tid of SFX_TRACKS) {
+      const tr = tracks[tid];
+      if (!tr || tr.items.length < 2) continue;
+      tr.items.sort((a, b) => a.rec - b.rec);
+      const kept: Item[] = [];
+      for (const item of tr.items) {
+        const prev = kept.at(-1);
+        if (prev && item.rec - prev.rec < minGapFrames) {
+          const alt = pickSfxLane(item, tid);
+          if (alt) {
+            ensureTrack(tracks, alt).items.push(item);
+            sfxRerouted++;
+            continue;
+          }
+          // All SFX lanes busy within minGapFrames: nudge start forward to guarantee >= 0.25s spacing
+          item.rec = prev.rec + minGapFrames;
+        }
+        kept.push(item);
+      }
+      tr.items = kept;
+    }
+  }
+
+  // 3. Normalize SFX gains and clamp all audio gains to [-60, 12]
+  for (const tid of timelineTrackIds(tracks as Record<string, Track | undefined>)) {
+    if (!tid.startsWith("A")) continue;
+    const tr = tracks[tid];
+    if (!tr) continue;
+    const isSfx = (SFX_TRACKS as readonly string[]).includes(tid);
+    for (const item of tr.items) {
+      if (isSfx) {
+        if (normalize) {
+          if (item.gainDb !== preset.sfxDb) {
+            item.gainDb = preset.sfxDb;
+            sfxNormalized++;
+          }
+        } else if (typeof item.gainDb === "number" && Number.isFinite(item.gainDb)) {
+          const clamped = clampAudioGain(item.gainDb);
+          if (clamped !== item.gainDb) {
+            item.gainDb = clamped;
+            sfxNormalized++;
+          }
+        }
+      } else if (typeof item.gainDb === "number" && Number.isFinite(item.gainDb)) {
+        item.gainDb = clampAudioGain(item.gainDb);
+      }
+    }
+    tr.items.sort((a, b) => a.rec - b.rec);
+  }
+
+  // 4. Music normalization + dynamic ducking on A2
+  const nextTl: Timeline = { ...tl, tracks: tracks as Timeline["tracks"] };
+  const speechSpans = duckMusic ? speechSpansOf(nextTl) : [];
+  if (tracks.A2?.items.length) {
+    // Base silence level is up to +10 dB above ducked target (capped at -6 dB) so ducked speech level hits preset.musicDb
+    const baseDb = clampAudioGain(Math.min(-6, preset.musicDb + 10));
+    const duckDb = preset.musicDb - baseDb;
+
+    tracks.A2.items = tracks.A2.items.map((raw) => {
+      const item = raw as KeyedItem;
+      const srcFps = tl.sources[item.src]?.fps || fps;
+      if (duckMusic && speechSpans.length > 0) {
+        const effBase = normalize ? baseDb : clampAudioGain(item.gainDb ?? baseDb);
+        const effDuck = normalize ? duckDb : Math.min(-4, preset.musicDb - effBase);
+        const keys = duckKeyframes(speechSpans, item, fps, srcFps, { baseDb: effBase, duckDb: effDuck });
+        if (keys.length) {
+          duckPoints += keys.length;
+          return {
+            ...item,
+            gainDb: effBase,
+            keys: { ...(item.keys ?? {}), gain_db: keys },
+          };
+        }
+      }
+      if (normalize) {
+        return { ...item, gainDb: preset.musicDb };
+      }
+      return item;
+    });
+  }
+
+  const summary = `Audio mix (${presetName}): ${sfxNormalized} SFX normalized, ${sfxRerouted} rerouted, ${duckPoints} music ducking keyframe${duckPoints === 1 ? "" : "s"}.`;
+  return { timeline: nextTl, sfxNormalized, sfxRerouted, duckPoints, summary };
+}
+
+export interface ArrangeTimelineSectionsResult {
+  timeline: Timeline;
+  sectionsMoved: number;
+  durationS: number;
+  summary: string;
+}
+
+interface SectionGroup {
+  idx: number;
+  start: number;
+  end: number;
+  markers: Timeline["markers"];
+  label: string;
+}
+
+interface SegmentMap {
+  srcStart: number;
+  srcEnd: number;
+  dstStart: number;
+  delta: number;
+  origIdx: number;
+  newIdx: number;
+}
+
+function remapItemBySegments(item: Item, tl: Timeline, segments: readonly SegmentMap[]): Item[] {
+  const itemStart = item.rec;
+  const itemEnd = item.rec + item.len;
+  const src = tl.sources[item.src];
+  const sfps = src?.fps || tl.fps || 30;
+  const fps = tl.fps > 0 ? tl.fps : 30;
+  const spd = typeof item.speed === "number" && Number.isFinite(item.speed) && item.speed > 0 ? item.speed : 1;
+  const pieces: Item[] = [];
+
+  for (const seg of segments) {
+    const a = Math.max(itemStart, seg.srcStart);
+    const b = Math.min(itemEnd, seg.srcEnd);
+    if (b <= a) continue;
+    const pieceLen = b - a;
+    const isSplit = a > itemStart || b < itemEnd;
+    const offsetFrames = a - itemStart;
+    const newIn =
+      offsetFrames === 0 || (src && isStillSource(src))
+        ? item.in
+        : item.in + Math.round((offsetFrames * spd * sfps) / fps);
+    const next = cloneItem(item);
+    next.in = newIn;
+    next.rec = a + seg.delta;
+    next.len = pieceLen;
+    if (next.link && isSplit) next.link = `${next.link}_s${seg.newIdx}`;
+    if (a > itemStart) delete next.fade_in;
+    if (b < itemEnd) delete next.fade_out;
+    clampFades(next, pieceLen);
+    pieces.push(next);
+  }
+  return pieces;
+}
+
+/**
+ * Pure intent operation: reorders marker-delimited timeline sections in lockstep across `V1`, linked `A1`,
+ * overlays (`V2..V9`), SFX (`A3..A9`), section-local `A2` items, markers, and speaker turns with exact integer
+ * frame math (0-frame AV drift). Continuous multi-section `A2` music beds stay intact. Never mutates `tl`.
+ */
+export function arrangeTimelineSections(tl: Timeline, sections: string[]): ArrangeTimelineSectionsResult {
+  const requested = sections.map((s) => s.trim()).filter(Boolean);
+  if (!requested.length) throw new Error("Provide at least one section name to arrange.");
+  if (!tl.markers.length) throw new Error("Timeline has no markers to define sections.");
+
+  const trackIds = timelineTrackIds(tl.tracks);
+  const totalEnd = Math.max(
+    0,
+    ...trackIds.flatMap((t) => (tl.tracks[t]?.items ?? []).map((i) => i.rec + i.len)),
+    ...tl.markers.map((m) => m.rec + 1),
+  );
+
+  // Group markers by identical `rec` so duplicate-frame markers move together cleanly
+  const sortedMarkers = [...tl.markers].sort((a, b) => a.rec - b.rec);
+  const grouped: Array<{ rec: number; markers: Timeline["markers"] }> = [];
+  for (const m of sortedMarkers) {
+    const last = grouped.at(-1);
+    if (last && last.rec === m.rec) last.markers.push({ ...m });
+    else grouped.push({ rec: m.rec, markers: [{ ...m }] });
+  }
+
+  const sectionList: SectionGroup[] = grouped.map((g, idx) => ({
+    idx,
+    start: g.rec,
+    end: idx + 1 < grouped.length ? grouped[idx + 1]!.rec : Math.max(totalEnd, g.rec),
+    markers: g.markers,
+    label: g.markers[0]!.name || `Section ${idx + 1}`,
+  }));
+
+  // Case-insensitive match: exact marker name first, then substring against name/note
+  const used = new Set<number>();
+  const orderedIndices: number[] = [];
+  for (const q of requested) {
+    const needle = q.toLowerCase();
+    const exact = sectionList.find((sec) => !used.has(sec.idx) && sec.markers.some((m) => m.name.trim().toLowerCase() === needle));
+    const partial =
+      exact ??
+      sectionList.find(
+        (sec) =>
+          !used.has(sec.idx) &&
+          sec.markers.some((m) => m.name.toLowerCase().includes(needle) || (m.note ?? "").toLowerCase().includes(needle)),
+      );
+    if (partial) {
+      used.add(partial.idx);
+      orderedIndices.push(partial.idx);
+    }
+  }
+
+  if (!orderedIndices.length) {
+    throw new Error(
+      `No timeline markers matched requested sections (${requested.join(", ")}). Available markers: ${sectionList.map((s) => s.label).join(", ")}`,
+    );
+  }
+
+  // Append unmentioned sections in their original order
+  for (const sec of sectionList) {
+    if (!used.has(sec.idx)) orderedIndices.push(sec.idx);
+  }
+
+  const prefixEnd = sectionList[0]!.start;
+  const segments: SegmentMap[] = [];
+  if (prefixEnd > 0) {
+    segments.push({ srcStart: 0, srcEnd: prefixEnd, dstStart: 0, delta: 0, origIdx: -1, newIdx: -1 });
+  }
+
+  let cursor = prefixEnd;
+  orderedIndices.forEach((origIdx, newIdx) => {
+    const sec = sectionList[origIdx]!;
+    const len = Math.max(0, sec.end - sec.start);
+    segments.push({
+      srcStart: sec.start,
+      srcEnd: sec.end,
+      dstStart: cursor,
+      delta: cursor - sec.start,
+      origIdx,
+      newIdx,
+    });
+    cursor += len;
+  });
+
+  const sectionsMoved = segments.filter((s) => s.origIdx >= 0 && s.delta !== 0).length;
+
+  const tracks = {} as Record<AnyTrackId, Track>;
+  for (const tid of trackIds) {
+    const tr = tl.tracks[tid]!;
+    const nextItems: Item[] = [];
+    for (const item of tr.items) {
+      // Leave continuous multi-section A2 music beds intact instead of chopping them across rearranged sections
+      if (tid === "A2" && !looksLikeMisplacedSfx(tl, item)) {
+        const touchedSections = segments.filter(
+          (seg) => seg.origIdx >= 0 && Math.min(item.rec + item.len, seg.srcEnd) > Math.max(item.rec, seg.srcStart),
+        );
+        if (touchedSections.length > 1) {
+          nextItems.push(cloneItem(item));
+          continue;
+        }
+      }
+      nextItems.push(...remapItemBySegments(item, tl, segments));
+    }
+    nextItems.sort((a, b) => a.rec - b.rec);
+    tracks[tid] = { ...tr, items: nextItems };
+  }
+
+  const segByOrig = new Map<number, SegmentMap>(segments.filter((s) => s.origIdx >= 0).map((s) => [s.origIdx, s]));
+  const markers: Timeline["markers"] = [];
+  for (const origIdx of orderedIndices) {
+    const sec = sectionList[origIdx]!;
+    const seg = segByOrig.get(origIdx)!;
+    for (const m of sec.markers) {
+      markers.push({ ...m, rec: m.rec + seg.delta });
+    }
+  }
+  markers.sort((a, b) => a.rec - b.rec);
+
+  let speakers: Timeline["speakers"];
+  if (tl.speakers) {
+    const remapped: NonNullable<Timeline["speakers"]> = [];
+    for (const sp of tl.speakers) {
+      const spStart = sp.rec;
+      const spEnd = sp.rec + sp.len;
+      for (const seg of segments) {
+        const a = Math.max(spStart, seg.srcStart);
+        const b = Math.min(spEnd, seg.srcEnd);
+        if (b > a) remapped.push({ rec: a + seg.delta, len: b - a, speaker: sp.speaker });
+      }
+    }
+    remapped.sort((a, b) => a.rec - b.rec);
+    speakers = remapped;
+  }
+
+  const maxEnd = Math.max(
+    cursor,
+    ...trackIds.flatMap((t) => tracks[t]!.items.map((i) => i.rec + i.len)),
+  );
+  const fps = tl.fps > 0 ? tl.fps : 30;
+  const durationS = Math.round((maxEnd / fps) * 100) / 100;
+
+  const timeline: Timeline = {
+    ...tl,
+    tracks: tracks as Timeline["tracks"],
+    markers,
+    ...(speakers !== undefined ? { speakers } : {}),
+  };
+
+  const orderLabels = orderedIndices.map((i) => sectionList[i]!.label).join(" → ");
+  const summary = `Arranged ${orderedIndices.length} sections (${orderLabels}); moved ${sectionsMoved} section${sectionsMoved === 1 ? "" : "s"} (${durationS}s).`;
+  return { timeline, sectionsMoved, durationS, summary };
+}

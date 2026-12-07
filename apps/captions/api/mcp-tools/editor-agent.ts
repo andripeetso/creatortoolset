@@ -253,6 +253,7 @@ async function patch(
     // a new library clip's key is its version id (the add edit's src and key prefix use it)
     sources: sources.map((id) => ({ key: id, name: after.sources[id]?.name ?? id })),
     changed,
+    ...(Array.isArray(made.sanitizeNotes) && made.sanitizeNotes.length ? { sanitize_notes: made.sanitizeNotes } : {}),
     ...(!render ? { staged: true } : {}),
     ...(directorOff ? { director: false } : {}),
     note: !changed.length
@@ -263,6 +264,27 @@ async function patch(
           ? "Its next version is being made from these edits and will be filed in Review."
           : "Its next version is being made from these edits and will be filed in Review. Check the changes above are the ones asked for; nothing else moved. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.",
     link: p ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${e.id}`,
+  };
+}
+
+/** Shared response formatter for high-level timeline intent calls (`timeline_reframe`, `timeline_audio_mix`, `timeline_arrange`). */
+function formatIntentResult(ctx: ToolContext, a: Args, draft: string, made: Args, statKeys: readonly string[]): Args {
+  const previews = obj(made.previews);
+  const p = previews[draft] as { assetId?: string } | undefined;
+  const directorOff = obj(made.flags).director === false;
+  const staged = made.staged === true;
+  const summary = typeof made.summary === "string" && made.summary ? made.summary : "Timeline updated.";
+  return {
+    ...pick(made, ["id", "name", "rev", "summary", ...statKeys]),
+    draft,
+    ...(staged ? { staged: true } : {}),
+    ...(directorOff ? { director: false } : {}),
+    note: staged
+      ? `${summary} Changes staged without rendering; call editor_render when ready.`
+      : directorOff
+        ? `${summary} Its next version is being made and will be filed in Review.`
+        : `${summary} Its next version is being made and will be filed in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
+    link: p?.assetId ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${String(made.id ?? a.edit)}`,
   };
 }
 
@@ -708,6 +730,74 @@ export const editorAgentTools: ToolModule = {
         type: "object",
         properties: { edit },
         required: ["edit"],
+      },
+    },
+    {
+      name: "timeline_reframe",
+      description: "Reframe all clips on selected video tracks (default V1) in one call: fill, fit, blur_bg, or letterbox, with optional face tracking.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          mode: { type: "string", enum: ["fill", "fit", "blur_bg", "letterbox"] },
+          tracks: { type: "array", items: str },
+          faceTrack: { type: "boolean" },
+          render: renderOpt,
+        },
+        required: ["edit", "version", "mode"],
+      },
+    },
+    {
+      name: "timeline_audio_mix",
+      description: "Clean A2/A3..A9 track hygiene, normalize SFX/music levels by preset, anti-stack SFX, and duck music under speech in one call.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          preset: { type: "string", enum: ["voice_first", "cinematic", "subtle", "punchy"] },
+          normalize: { type: "boolean" },
+          duckMusic: { type: "boolean" },
+          cleanTracks: { type: "boolean" },
+          render: renderOpt,
+        },
+        required: ["edit", "version"],
+      },
+    },
+    {
+      name: "timeline_arrange",
+      description: "Reorder marker-delimited sections in lockstep across V1, A1, overlays, SFX, and markers with zero AV drift.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          sections: { type: "array", items: str },
+          render: renderOpt,
+        },
+        required: ["edit", "version", "sections"],
+      },
+    },
+    {
+      name: "timeline_map_emit",
+      description: "Emit a lightweight symbolic ClosedManifest for a closed-rendered draft (and its Review map) for instant Review playback and on-demand materialization.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          edit,
+          version,
+          generator: { type: "string", enum: ["closed_pipeline", "unified_canvas", "animator", "plan_render", "external_closed"] },
+          recipeRef: str,
+          symbols: { type: "array", items: { type: "object" } },
+          markers: { type: "array", items: { type: "object" } },
+          durationFrames: { type: "integer" },
+          fps: { type: "number" },
+          width: { type: "integer" },
+          height: { type: "integer" },
+          detectCuts: { type: "boolean" },
+        },
+        required: ["edit", "version"],
       },
     },
   ],
@@ -1313,7 +1403,7 @@ export const editorAgentTools: ToolModule = {
       const draft = versionOf(a.version);
       const e = await ctx.json<Edit>(path);
       const d = await ctx.json<Args>(draftOf(path, draft));
-      const busy = ((e.jobs as unknown as Args[] | undefined) ?? []).some((j) => (j.variant === draft || j.variant === "") && going(j));
+      const busy = ((e.jobs as unknown as Args[] | undefined) ?? []).some((j) => j.kind !== "materialize" && (j.variant === draft || j.variant === "") && going(j));
       const crit = d.critique as { ok: boolean; fails: { at?: number; why: string; fix?: string }[]; flow?: string } | undefined;
       const unchecked = typeof d.unchecked === "string" && d.unchecked.trim() ? d.unchecked.trim() : undefined;
       // if critique was already skipped/unchecked on this cut (and no new edits cleared it), report skipped instead of re-queueing endlessly
@@ -1472,6 +1562,61 @@ export const editorAgentTools: ToolModule = {
           : `Advanced "${updated.name}" to the ${pass ?? "next"} pass. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
       };
     },
+
+    timeline_reframe: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const draft = versionOf(a.version ?? a.draft);
+      const mode = typeof a.mode === "string" ? a.mode.trim() : "";
+      if (!mode) throw new ToolError("Give mode: fill, fit, blur_bg, or letterbox.");
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/intent/reframe`, "POST", {
+        mode,
+        ...(Array.isArray(a.tracks) ? { tracks: a.tracks } : {}),
+        ...(typeof a.faceTrack === "boolean" ? { faceTrack: a.faceTrack } : {}),
+        ...(a.render === false ? { render: false } : {}),
+      });
+      return formatIntentResult(ctx, a, draft, made, ["updated", "skipped"]);
+    },
+
+    timeline_audio_mix: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const draft = versionOf(a.version ?? a.draft);
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/intent/audio-mix`, "POST", {
+        ...(typeof a.preset === "string" ? { preset: a.preset } : {}),
+        ...(typeof a.normalize === "boolean" ? { normalize: a.normalize } : {}),
+        ...(typeof a.duckMusic === "boolean" ? { duckMusic: a.duckMusic } : {}),
+        ...(typeof a.cleanTracks === "boolean" ? { cleanTracks: a.cleanTracks } : {}),
+        ...(a.render === false ? { render: false } : {}),
+      });
+      return formatIntentResult(ctx, a, draft, made, ["sfxNormalized", "sfxRerouted", "duckPoints"]);
+    },
+
+    timeline_arrange: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const draft = versionOf(a.version ?? a.draft);
+      const sections = Array.isArray(a.sections) ? a.sections.map(String).map((s) => s.trim()).filter(Boolean) : [];
+      if (!sections.length) throw new ToolError("Give sections: a non-empty list of marker/section names.");
+      const made = await ctx.json<Args>(`${draftOf(path, draft)}/intent/arrange`, "POST", {
+        sections,
+        ...(a.render === false ? { render: false } : {}),
+      });
+      return formatIntentResult(ctx, a, draft, made, ["sectionsMoved", "durationS"]);
+    },
+
+    timeline_map_emit: async (a, ctx) => {
+      const path = pathOf(a.edit);
+      const draft = versionOf(a.version ?? a.draft);
+      const payload: Record<string, unknown> = {};
+      if (typeof a.generator === "string") payload.generator = a.generator;
+      if (typeof a.recipeRef === "string") payload.recipeRef = a.recipeRef;
+      if (Array.isArray(a.symbols)) payload.symbols = a.symbols;
+      if (Array.isArray(a.markers)) payload.markers = a.markers;
+      if (typeof a.durationFrames === "number") payload.durationFrames = a.durationFrames;
+      if (typeof a.fps === "number") payload.fps = a.fps;
+      if (typeof a.width === "number") payload.width = a.width;
+      if (typeof a.height === "number") payload.height = a.height;
+      if (typeof a.detectCuts === "boolean") payload.detectCuts = a.detectCuts;
+      return ctx.json<Args>(`${draftOf(path, draft)}/symbolic-map`, "POST", payload);
+    },
   },
   steps: {
     editor_view: "Reading the edit",
@@ -1491,6 +1636,10 @@ export const editorAgentTools: ToolModule = {
     editor_answer: "Answering the comments",
     editor_step_use: "Setting a post step",
     editor_pass_advance: "Advancing to the next pass",
+    timeline_reframe: "Reframing the timeline",
+    timeline_audio_mix: "Mixing timeline audio",
+    timeline_arrange: "Arranging timeline sections",
+    timeline_map_emit: "Writing symbolic timeline map",
   },
   // a change that started work: its card opens the edit, and the chat resumes when the work ends (assistant.ts workEnded)
   work: (name, _a, r): WorkCard | null => {
@@ -1506,9 +1655,27 @@ export const editorAgentTools: ToolModule = {
       status: "running",
       detail,
     });
-    if ((name === "editor_patch" || name === "sfx_add" || name === "timeline_compose") && r.draft && r.staged !== true) {
+    if (
+      (name === "editor_patch" ||
+        name === "sfx_add" ||
+        name === "timeline_compose" ||
+        name === "timeline_reframe" ||
+        name === "timeline_audio_mix" ||
+        name === "timeline_arrange") &&
+      r.draft &&
+      r.staged !== true
+    ) {
       const draft = String(r.draft);
-      const detail = name === "timeline_compose" ? "Rendering the composed timeline" : "Making the next version from the timeline edits";
+      const detail =
+        name === "timeline_compose"
+          ? "Rendering the composed timeline"
+          : name === "timeline_reframe"
+            ? "Rendering the reframed timeline"
+            : name === "timeline_audio_mix"
+              ? "Rendering the mixed timeline"
+              : name === "timeline_arrange"
+                ? "Rendering the rearranged timeline"
+                : "Making the next version from the timeline edits";
       // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
         card: { ...card("cut", detail), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },

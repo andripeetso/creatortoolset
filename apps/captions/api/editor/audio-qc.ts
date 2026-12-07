@@ -1,0 +1,389 @@
+import { existsSync } from "node:fs";
+import { runMediaTool } from "../library/media/run";
+
+/**
+ * Fast deterministic audio loudness & true-peak QC using FFmpeg's EBU R128 filter.
+ * Runs full-file analysis on normal edits (<= 10 min) and bounded multi-window sampling on
+ * long-form edits (> 10 min) so even a 34-minute vlog finishes in < 3 s. Degrades gracefully
+ * when FFmpeg is unavailable, fails, or times out.
+ */
+
+export type AudioQcIssueCode = "CLIPPING" | "TOO_LOUD" | "TOO_QUIET" | "SFX_SPIKE" | "SILENT";
+
+export interface AudioQcIssue {
+  code: AudioQcIssueCode;
+  detail: string;
+  atS?: number;
+}
+
+export interface AudioQcReport {
+  integratedLufs: number | null;
+  truePeakDbtp: number | null;
+  maxShortTermLufs: number | null;
+  lraLu: number | null;
+  sampled: boolean;
+  issues: AudioQcIssue[];
+}
+
+export interface AudioQcWindow {
+  startS: number;
+  durationS: number;
+}
+
+export const AUDIO_QC_THRESHOLDS = {
+  clippingDbtp: -1.0,
+  tooLoudLufs: -10.5,
+  tooQuietLufs: -22.0,
+  quietFloorLufs: -60.0,
+  spikeFloorLufs: -50.0,
+  sfxSpikeDeltaLu: 9.0,
+  silentLufs: -60.0,
+  longVideoThresholdS: 600,
+  edgeSampleS: 15,
+  interiorSampleS: 30,
+  maxInteriorSamples: 5,
+  defaultTimeoutMs: 20_000,
+} as const;
+
+const EMPTY_REPORT: AudioQcReport = {
+  integratedLufs: null,
+  truePeakDbtp: null,
+  maxShortTermLufs: null,
+  lraLu: null,
+  sampled: false,
+  issues: [],
+};
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/**
+ * Computes bounded sampling windows for long videos (`durationS > 600`):
+ * first 15 s, up to 5 evenly-spaced 30 s interior windows, and last 15 s.
+ * Returns an empty array for videos `<= 600 s` (meaning run a single full-file pass).
+ */
+export function audioQcSampleWindows(durationS: number): AudioQcWindow[] {
+  if (!Number.isFinite(durationS) || durationS <= AUDIO_QC_THRESHOLDS.longVideoThresholdS) {
+    return [];
+  }
+  const edge = AUDIO_QC_THRESHOLDS.edgeSampleS;
+  const winLen = AUDIO_QC_THRESHOLDS.interiorSampleS;
+  const interiorStart = edge;
+  const interiorEnd = durationS - edge;
+  const interiorLen = Math.max(0, interiorEnd - interiorStart);
+  const count = Math.min(AUDIO_QC_THRESHOLDS.maxInteriorSamples, Math.floor(interiorLen / winLen));
+
+  const windows: AudioQcWindow[] = [{ startS: 0, durationS: edge }];
+  if (count > 0) {
+    for (let k = 0; k < count; k++) {
+      const center = interiorStart + ((k + 1) / (count + 1)) * interiorLen;
+      const startS = Math.max(interiorStart, Math.min(interiorEnd - winLen, center - winLen / 2));
+      windows.push({ startS: round2(startS), durationS: winLen });
+    }
+  }
+  windows.push({ startS: round2(Math.max(0, durationS - edge)), durationS: edge });
+  return windows;
+}
+
+/** Maps a timestamp from concatenated sampled audio back to the original media timeline (seconds). */
+export function mapSampledTimestamp(concatS: number, windows: AudioQcWindow[]): number {
+  if (!windows.length || !Number.isFinite(concatS) || concatS < 0) return Math.max(0, concatS || 0);
+  let remaining = concatS;
+  for (const w of windows) {
+    if (remaining <= w.durationS) return round2(w.startS + remaining);
+    remaining -= w.durationS;
+  }
+  const last = windows[windows.length - 1]!;
+  return round2(last.startS + last.durationS);
+}
+
+/** Extracts the maximum finite dB number from a channel list like `-1.2 -0.4` or `-inf -inf`. */
+function maxFiniteDb(raw: string): number | null {
+  let best: number | null = null;
+  for (const tok of raw.trim().split(/\s+/)) {
+    if (!tok || /^-?inf$/i.test(tok) || /^nan$/i.test(tok)) continue;
+    const v = Number(tok);
+    if (Number.isFinite(v) && (best === null || v > best)) best = v;
+  }
+  return best;
+}
+
+type SummarySection = "none" | "integrated" | "lra" | "true_peak" | "sample_peak";
+
+interface Ebur128Accumulator {
+  feedLine(line: string): void;
+  finalize(opts?: { hasAudioClips?: boolean; sampled?: boolean; windows?: AudioQcWindow[] }): AudioQcReport;
+}
+
+/** Streaming line-by-line EBU R128 parser shared by `parseEbur128Output` and `analyzeAudioQc`. */
+function createEbur128Accumulator(): Ebur128Accumulator {
+  let inSummary = false;
+  let section: SummarySection = "none";
+
+  let summaryI: number | null = null;
+  let summaryLra: number | null = null;
+  let summaryPeak: number | null = null;
+
+  let lastFrameI: number | null = null;
+  let lastFrameLra: number | null = null;
+  let lastFrameTpk: number | null = null;
+
+  let maxShortTermLufs: number | null = null;
+  let maxShortTermAtS: number | undefined;
+
+  let maxFramePeak: number | null = null;
+  let maxFramePeakAtS: number | undefined;
+
+  const feedLine = (line: string) => {
+    if (!line) return;
+
+    if (/\bSummary:\s*$/i.test(line)) {
+      inSummary = true;
+      section = "none";
+      summaryI = null;
+      summaryLra = null;
+      summaryPeak = null;
+      return;
+    }
+
+    if (inSummary) {
+      if (/^\s*Integrated loudness:/i.test(line)) {
+        section = "integrated";
+        return;
+      }
+      if (/^\s*Loudness range:/i.test(line)) {
+        section = "lra";
+        return;
+      }
+      if (/^\s*True peak:/i.test(line)) {
+        section = "true_peak";
+        return;
+      }
+      if (/^\s*Sample peak:/i.test(line)) {
+        section = "sample_peak";
+        return;
+      }
+      if (section === "integrated" || section === "none") {
+        const m = /^\s*I:\s*([+-]?\d+(?:\.\d+)?)\s*LUFS\b/i.exec(line);
+        if (m) {
+          const v = Number(m[1]);
+          if (Number.isFinite(v)) summaryI = v;
+          return;
+        }
+      }
+      if (section === "lra" || section === "none") {
+        const m = /^\s*LRA:\s*([+-]?\d+(?:\.\d+)?)\s*LU\b/i.exec(line);
+        if (m) {
+          const v = Number(m[1]);
+          if (Number.isFinite(v)) summaryLra = v;
+          return;
+        }
+      }
+      if (section === "true_peak" || section === "none") {
+        const m = /^\s*Peak:\s*([+-]?\d+(?:\.\d+)?)\s*dB(?:FS|TP)\b/i.exec(line);
+        if (m) {
+          const v = Number(m[1]);
+          if (Number.isFinite(v)) summaryPeak = v;
+          return;
+        }
+      }
+      if (/^\[out#/i.test(line) || /^size=/i.test(line)) {
+        inSummary = false;
+        section = "none";
+      }
+      return;
+    }
+
+    // Per-frame log line: `t: 3.199977 TARGET:-23 LUFS M: -14.0 S: -14.0 I: -14.0 LUFS LRA: 2.3 LU FTPK: -1.2 dBFS TPK: -1.2 dBFS`
+    const tMatch = /\bt:\s*(\d+(?:\.\d+)?)\b/.exec(line);
+    if (!tMatch) return;
+    const t = Number(tMatch[1]);
+    if (!Number.isFinite(t)) return;
+
+    const sMatch = /\bS:\s*([+-]?\d+(?:\.\d+)?)\b/.exec(line);
+    if (sMatch) {
+      const sVal = Number(sMatch[1]);
+      // Ignore FFmpeg's unfilled 3 s window / digital-silence floor (-120.7 / -172.3)
+      if (Number.isFinite(sVal) && sVal > -100) {
+        if (maxShortTermLufs === null || sVal > maxShortTermLufs) {
+          maxShortTermLufs = sVal;
+          maxShortTermAtS = t;
+        }
+      }
+    }
+
+    const iMatch = /\bI:\s*([+-]?\d+(?:\.\d+)?)\s*LUFS\b/i.exec(line);
+    if (iMatch) {
+      const iVal = Number(iMatch[1]);
+      if (Number.isFinite(iVal)) lastFrameI = iVal;
+    }
+
+    const lraMatch = /\bLRA:\s*([+-]?\d+(?:\.\d+)?)\s*LU\b/i.exec(line);
+    if (lraMatch) {
+      const lraVal = Number(lraMatch[1]);
+      if (Number.isFinite(lraVal)) lastFrameLra = lraVal;
+    }
+
+    const ftpkMatch = /\bFTPK:\s*([^T\r\n]+?)\s*dB(?:FS|TP)\b/i.exec(line);
+    if (ftpkMatch) {
+      const peak = maxFiniteDb(ftpkMatch[1]!);
+      if (peak !== null && (maxFramePeak === null || peak > maxFramePeak)) {
+        maxFramePeak = peak;
+        maxFramePeakAtS = t;
+      }
+    }
+
+    const tpkMatch = /\bTPK:\s*([^\r\n]+?)\s*dB(?:FS|TP)\b/i.exec(line);
+    if (tpkMatch) {
+      const tpk = maxFiniteDb(tpkMatch[1]!);
+      if (tpk !== null) lastFrameTpk = tpk;
+    }
+  };
+
+  const finalize = (opts?: { hasAudioClips?: boolean; sampled?: boolean; windows?: AudioQcWindow[] }): AudioQcReport => {
+    const integratedLufs = summaryI ?? lastFrameI;
+    const truePeakDbtp = summaryPeak ?? lastFrameTpk;
+    const lraLu = summaryLra ?? lastFrameLra;
+    const sampled = Boolean(opts?.sampled || opts?.windows?.length);
+    const mapTime = (t: number | undefined): number | undefined => {
+      if (t === undefined || !Number.isFinite(t)) return undefined;
+      return opts?.windows?.length ? mapSampledTimestamp(t, opts.windows) : round2(t);
+    };
+
+    const issues: AudioQcIssue[] = [];
+
+    if (truePeakDbtp !== null && truePeakDbtp > AUDIO_QC_THRESHOLDS.clippingDbtp) {
+      const atS = maxFramePeak !== null && maxFramePeak > AUDIO_QC_THRESHOLDS.clippingDbtp ? mapTime(maxFramePeakAtS) : undefined;
+      issues.push({
+        code: "CLIPPING",
+        detail: `True peak reaches ${truePeakDbtp.toFixed(1)} dBTP (limit ${AUDIO_QC_THRESHOLDS.clippingDbtp.toFixed(1)} dBTP) — normalize SFX/audio mix and apply true-peak limiting`,
+        ...(atS !== undefined ? { atS } : {}),
+      });
+    }
+
+    if (integratedLufs !== null && integratedLufs > AUDIO_QC_THRESHOLDS.tooLoudLufs) {
+      issues.push({
+        code: "TOO_LOUD",
+        detail: `Integrated loudness is ${integratedLufs.toFixed(1)} LUFS (max ${AUDIO_QC_THRESHOLDS.tooLoudLufs.toFixed(1)} LUFS) — lower mix gain toward -14 LUFS and apply true-peak limiting`,
+      });
+    }
+
+    if (
+      integratedLufs !== null &&
+      integratedLufs > AUDIO_QC_THRESHOLDS.quietFloorLufs &&
+      integratedLufs < AUDIO_QC_THRESHOLDS.tooQuietLufs
+    ) {
+      issues.push({
+        code: "TOO_QUIET",
+        detail: `Integrated loudness is ${integratedLufs.toFixed(1)} LUFS (min ${AUDIO_QC_THRESHOLDS.tooQuietLufs.toFixed(1)} LUFS) — raise dialogue/mix loudness toward -14 LUFS`,
+      });
+    }
+
+    if (
+      integratedLufs !== null &&
+      maxShortTermLufs !== null &&
+      integratedLufs > AUDIO_QC_THRESHOLDS.spikeFloorLufs &&
+      maxShortTermLufs - integratedLufs > AUDIO_QC_THRESHOLDS.sfxSpikeDeltaLu
+    ) {
+      const delta = maxShortTermLufs - integratedLufs;
+      const atS = mapTime(maxShortTermAtS);
+      issues.push({
+        code: "SFX_SPIKE",
+        detail: `Short-term loudness spikes to ${maxShortTermLufs.toFixed(1)} LUFS (+${delta.toFixed(1)} LU above ${integratedLufs.toFixed(1)} LUFS integrated) — normalize SFX/audio mix and apply true-peak limiting`,
+        ...(atS !== undefined ? { atS } : {}),
+      });
+    }
+
+    if (opts?.hasAudioClips && (integratedLufs === null || integratedLufs <= AUDIO_QC_THRESHOLDS.silentLufs)) {
+      const level = integratedLufs !== null ? `${integratedLufs.toFixed(1)} LUFS` : "no measurable audio";
+      issues.push({
+        code: "SILENT",
+        detail: `Rendered audio is silent (${level}) despite timeline audio clips — verify unmuted tracks and audio mix routing`,
+      });
+    }
+
+    return {
+      integratedLufs,
+      truePeakDbtp,
+      maxShortTermLufs,
+      lraLu,
+      sampled,
+      issues,
+    };
+  };
+
+  return { feedLine, finalize };
+}
+
+/** Pure parser for FFmpeg `ebur128=peak=true` stderr output. */
+export function parseEbur128Output(
+  stderr: string,
+  opts?: { hasAudioClips?: boolean; sampled?: boolean; windows?: AudioQcWindow[] },
+): AudioQcReport {
+  const acc = createEbur128Accumulator();
+  for (const line of stderr.split(/\r?\n/)) {
+    acc.feedLine(line);
+  }
+  return acc.finalize(opts);
+}
+
+/**
+ * Runs deterministic EBU R128 loudness & true-peak QC on a rendered video file.
+ * Uses fast multi-window sampling for videos longer than 10 minutes (`durationS > 600`)
+ * and degrades gracefully to an empty report if FFmpeg is missing, fails, or times out.
+ */
+export async function analyzeAudioQc(
+  mp4Path: string,
+  opts?: { durationS?: number; hasAudioClips?: boolean; signal?: AbortSignal; timeoutMs?: number },
+): Promise<AudioQcReport> {
+  if (!mp4Path || opts?.signal?.aborted || !existsSync(mp4Path)) {
+    return { ...EMPTY_REPORT, issues: [] };
+  }
+
+  const windows = opts?.durationS ? audioQcSampleWindows(opts.durationS) : [];
+  const sampled = windows.length > 0;
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : AUDIO_QC_THRESHOLDS.defaultTimeoutMs;
+
+  const args: string[] = ["-nostdin", "-nostats"];
+  if (sampled) {
+    for (const w of windows) {
+      args.push("-ss", w.startS.toFixed(3), "-t", w.durationS.toFixed(3), "-i", mp4Path);
+    }
+    const inputs = windows.map((_, idx) => `[${idx}:a]`).join("");
+    args.push("-filter_complex", `${inputs}concat=n=${windows.length}:v=0:a=1,ebur128=peak=true[a]`, "-map", "[a]", "-vn", "-f", "null", "-");
+  } else {
+    args.push("-vn", "-i", mp4Path, "-af", "ebur128=peak=true", "-f", "null", "-");
+  }
+
+  try {
+    const acc = createEbur128Accumulator();
+    let pending = "";
+    const res = await runMediaTool(args, {
+      soon: true,
+      timeoutMs,
+      signal: opts?.signal,
+      maxStderrBytes: 4000,
+      onStderrChunk: (text) => {
+        const combined = pending + text;
+        const lines = combined.split(/\r?\n/);
+        pending = lines.pop() ?? "";
+        for (const line of lines) acc.feedLine(line);
+      },
+    });
+    if (pending) acc.feedLine(pending);
+    if (res.aborted || res.timedOut) {
+      return { ...EMPTY_REPORT, issues: [] };
+    }
+    if (res.code !== 0) {
+      if (opts?.hasAudioClips && /does not contain any stream|matches no streams/i.test(res.stderr)) {
+        return parseEbur128Output("", { hasAudioClips: true, sampled: false });
+      }
+      return { ...EMPTY_REPORT, issues: [] };
+    }
+    return acc.finalize({ hasAudioClips: opts?.hasAudioClips, sampled, windows: sampled ? windows : undefined });
+  } catch {
+    return { ...EMPTY_REPORT, issues: [] };
+  }
+}

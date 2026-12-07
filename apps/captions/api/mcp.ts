@@ -15,7 +15,7 @@ import { reviewOf } from "./mcp-tools/review";
 import { Hono } from "hono";
 import { MY_KEYS } from "../contracts/service-keys";
 import { TOOLS as APP_TOOLS, TOOL_NAMES, readiness, type SetupView } from "../contracts/tools";
-import { CHECK, EDITORS, JOBS, MAKES, TALK } from "../contracts/work-prefs";
+import { CHECK, EDITORS, JOBS, MAKES, TALK, TIMELINE_MODES } from "../contracts/work-prefs";
 import { EDIT_STEPS } from "../contracts/editor";
 import { serverKind } from "./lib/env";
 import { routeFor } from "./lib/providers";
@@ -130,7 +130,14 @@ picture gets its whole picture from B-roll: the edit's broll_folder, or every cl
 
 Short videos from a long recording (a podcast, a talk): editor_create with moments finds the parts that stand on their
 own and cuts each as a video of its own; editor_get then lists them with each one's title and what is said in it. A
-script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.`;
+script from each goes in a new Workshop project: workshop_new_session, then workshop_new_piece (kind reel) with those words.
+
+Closed-First and high-level editing: default to Closed-First for creative builds, animated graphics, and multi-clip
+restructuring — render the finished video first and attach its symbolic map with timeline_map_emit so Review opens
+immediately while full track materialization waits until requested (or Pass 2). Prefer high-level intent tools
+(timeline_reframe, timeline_audio_mix, timeline_arrange) over large editor_patch arrays for reframing, audio mixing or
+ducking, and section reordering; reserve surgical editor_patch and nle_run calls for small targeted tweaks on
+materialized timelines.`;
 
 const INSTRUCTIONS = `Creator Toolset, as the signed-in user's account.
 Write replies in plain, everyday language for content creators: never mention internal tool names, parameter or field names, flag keys, raw setting values, IDs, or timeline track codes, and do not wrap ordinary words, settings, numbers, or aspect ratios in backticks.
@@ -356,11 +363,11 @@ export const TOOLS = [
   { name: "list_scheduled_tasks", description: "The user's scheduled tasks: id, name, prompt, schedule, destination, enabled, next_run and the last result (done, error or skipped, with its text). Use an id with schedule_task, run_scheduled_task_now or delete_scheduled_task.", inputSchema: { type: "object", properties: {} } },
   { name: "run_scheduled_task_now", description: "Run a scheduled task (id) now, as its schedule would. It runs in the background: its answer lands in its chat.", inputSchema: { type: "object", properties: { id: str }, required: ["id"] } },
   { name: "delete_scheduled_task", description: "Delete a scheduled task (id) for good. To pause it instead, schedule_task with enabled=false.", inputSchema: { type: "object", properties: { id: str }, required: ["id"] } },
-  { name: "get_work_prefs", description: "How the user wants to work: talk (app | chat | both), check (app | editor | both), their editor and what they make.", inputSchema: { type: "object", properties: {} } },
+  { name: "get_work_prefs", description: "How the user wants to work: talk (app | chat | both), check (app | editor | both), timelineMode (symbolic_first | always_materialize), their editor and what they make.", inputSchema: { type: "object", properties: {} } },
   {
     name: "set_work_prefs",
-    description: "Change how the user wants to work. talk = where they talk to the AI (app, chat = their own AI chat, both); check = where they check the work (app, editor, both); editor = which video editor (or null); makes = what they make; job = what they want to do first (or null).",
-    inputSchema: { type: "object", properties: { talk: { type: "string", enum: [...TALK] }, check: { type: "string", enum: [...CHECK] }, editor: { type: ["string", "null"], enum: [...EDITORS, null] }, makes: { type: "array", items: { type: "string", enum: [...MAKES] } }, job: { type: ["string", "null"], enum: [...JOBS, null] } } },
+    description: "Change how the user wants to work. talk = where they talk to the AI (app, chat = their own AI chat, both); check = where they check the work (app, editor, both); editor = which video editor (or null); makes = what they make; job = what they want to do first (or null); timelineMode = symbolic_first or always_materialize.",
+    inputSchema: { type: "object", properties: { talk: { type: "string", enum: [...TALK] }, check: { type: "string", enum: [...CHECK] }, editor: { type: ["string", "null"], enum: [...EDITORS, null] }, makes: { type: "array", items: { type: "string", enum: [...MAKES] } }, job: { type: ["string", "null"], enum: [...JOBS, null] }, timelineMode: { type: "string", enum: [...TIMELINE_MODES] } } },
   },
   {
     name: "upload_file",
@@ -1519,10 +1526,10 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       return { file: r.id, command, then: "When it ends, use_file with this file id. The link works for an hour." };
     },
     set_work_prefs: async (a) => {
-      const body = pick(a, ["talk", "check", "makes"]);
+      const body = pick(a, ["talk", "check", "makes", "timelineMode"]);
       if (a.editor !== undefined) body.editor = a.editor;
       if (a.job !== undefined) body.job = a.job;
-      if (!Object.keys(body).length) throw new ToolError("Nothing to change: give talk, check, editor, makes or job.");
+      if (!Object.keys(body).length) throw new ToolError("Nothing to change: give talk, check, editor, makes, job or timelineMode.");
       return json("/api/work-prefs", "PUT", body);
     },
     setup_status: async () => {
@@ -1663,6 +1670,10 @@ const STEPS: Record<string, string> = {
   instagram_add_account: "Adding the Instagram account",
   instagram_comments: "Reading the comments",
   tools_enable: "Enabling tool domain",
+  timeline_reframe: "Reframing the timeline",
+  timeline_audio_mix: "Mixing timeline audio",
+  timeline_arrange: "Arranging timeline sections",
+  timeline_map_emit: "Writing symbolic timeline map",
 };
 const PAGES: Record<string, string> = { review: "Review", workshop: "the Workshop", editor: "the Editor", settings: "Settings", instagram: "the Analyzer", analyzer: "the Analyzer" };
 export const stepFor = (name: string, args: Args, plugged: Record<string, string> = {}): string =>
@@ -2144,7 +2155,7 @@ export async function handle(call: Call, auth: Headers, msg: Args, origin: strin
  */
 const READS = new Set("anim_inspect anim_preview editor_view editor_takes editor_history broll_search editor_look captions_get captions_list chat_read chats_list design_get folder_list editor_get editor_list finals_pieces get_review get_work_prefs instagram_post instagram_posts instagram_search list_reviews list_scheduled_tasks media_folders media_get media_inspect media_look media_search nle_look nle_state notes_list notes_transcript setup_status skill_read tools_enable workshop_projects workshop_session workshop_sessions workshop_wait workspace_files navigate show_video offer_choices".split(" "));
 const REPLACES = new Set("anim_patch captions_edit delete_scheduled_task design_update editor_delete editor_patch card_make editor_rebuild editor_restore editor_step_use editor_stop editor_update finals_piece_trash finals_piece_update forget media_update review_trash review_update workshop_edit_piece workshop_project_update workshop_sources workshop_update_session".split(" "));
-const ADDS = new Set("anim_build anim_render report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
+const ADDS = new Set("anim_build anim_render report_bug captions_attach_script channel_posts editor_critique editor_answer editor_pass_advance editor_render sfx_add find_sound_effects instagram_comments nle_run review_folders ask_folder ask_secret captions_export design_make editor_create editor_cut editor_feedback editor_retry editor_run editor_timeline editor_style_save editor_style_propose animation_style_save carousel_style_save editor_style_use finals_link_session instagram_add_account instagram_refresh instagram_save media_add_to_folder media_import_folder media_share media_smart_folder notes_get remember resolve_comment review_comment review_set_approval review_share run_scheduled_task_now save_setup schedule_task set_work_prefs timeline_compose timeline_reframe timeline_audio_mix timeline_arrange timeline_map_emit upload_file use_file visual_generate workshop_chat workshop_new_piece workshop_new_session workshop_set_project voice_make".split(" "));
 const OUTSIDE = new Set(["report_bug", "channel_posts", "instagram_comments", "instagram_add_account", "instagram_refresh", "instagram_save", "media_share", "review_share", "sfx_add"]);
 export const LABELLED = new Set([...READS, ...REPLACES, ...ADDS]);
 export const annotationsOf = (name: string) => ({

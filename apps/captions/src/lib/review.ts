@@ -3,6 +3,7 @@ import type { ScreenEvents, ScreenLook } from "./screen-recording";
 import type { TimelineView } from "@contracts/timeline-import";
 import type { UploadRelayTus, UploadRelayView } from "@contracts/storage";
 import type { Critique } from "@contracts/edit-plan";
+import type { SymbolicMeta } from "@contracts/closed-manifest";
 import { whenSaid } from "./when-said";
 import { localThumb } from "./local-thumbs";
 
@@ -65,6 +66,8 @@ export interface ReviewVersion {
   approvedAsFilmed?: { by: string; at: number };
   /** What approving it starts ("B-roll", "cards"): an AI Editor edit in passes. */
   next?: string;
+  /** Closed-first symbolic manifest metadata when this version was generated without pre-splitting into full Editor tracks. */
+  symbolic?: SymbolicMeta;
   createdAt: number;
 }
 

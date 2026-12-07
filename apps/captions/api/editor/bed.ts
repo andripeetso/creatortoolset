@@ -14,7 +14,8 @@ import {
 import type { ProbeSummary } from "../library/media/probe";
 import { libraryDb } from "../library/db";
 import { songFor } from "./plan";
-import { librarySounds, placeSfx, SFX_TRACKS, type PlaceSfxOptions, type SfxMoment, type SfxSound } from "./sfx";
+import { CARD_ID_RE, normalizeCardCues, readCardCues, type CardCue } from "./cards/state";
+import { librarySounds, placeSfx, SFX_TRACKS, sfxTypesForCueKind, type PlaceSfxOptions, type SfxMoment, type SfxSound } from "./sfx";
 import type { EditMeta } from "./store";
 import { sourceOf } from "./timeline";
 
@@ -215,14 +216,87 @@ export function bedSong(edit: EditMeta): { id: string; title: string; src: Timel
 /** The cut's length in its frames: the end of its last item on any track. */
 export const cutEnd = (tl: Timeline): number => Math.max(0, ...Object.values(tl.tracks).flatMap((t) => t.items.map((i) => i.rec + i.len)));
 
+/** Options for reading or supplying per-card visual impact cues when extracting SFX moments. */
+export interface CutMomentsOptions {
+  /** Optional edit id to read persisted `cards/<variant>/<cardId>.cues.json` sidecars from disk. */
+  editId?: string;
+  /** Optional variant override (defaults to variant parsed from card source `file`, or `tl.name`). */
+  variant?: string;
+  /** Optional in-memory card cues keyed by cardId (e.g. "c1"), source key (e.g. "card-c1"), or source `file` path. */
+  cardCues?: Readonly<Record<string, readonly CardCue[]>>;
+}
+
+const CARD_FILE_RE = /^cards\/(v[1-9]|m[1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.[^/]+$/;
+const CARD_KEY_RE = /^card-(c(?:[1-9]|1\d|2[0-4]))$/;
+
+function parseCardRef(
+  srcKey: string,
+  src: TimelineSource | undefined,
+  fallbackVariant?: string,
+): { cardId?: string; variant?: string } {
+  const fileMatch = src?.file ? CARD_FILE_RE.exec(src.file) : null;
+  if (fileMatch) return { variant: fileMatch[1], cardId: fileMatch[2] };
+  const keyMatch = CARD_KEY_RE.exec(srcKey);
+  const cardId = keyMatch ? keyMatch[1] : CARD_ID_RE.test(srcKey) ? srcKey : undefined;
+  return { cardId, variant: fallbackVariant };
+}
+
+function cuesForCardItem(
+  item: Item,
+  tl: Timeline,
+  opts?: CutMomentsOptions,
+): { cues: CardCue[]; cardId?: string } {
+  if (!opts?.cardCues && !opts?.editId) return { cues: [] };
+  const src = tl.sources[item.src];
+  const fallbackVariant = opts.variant ?? tl.name;
+  const ref = parseCardRef(item.src, src, fallbackVariant);
+  const cardDurS = item.len / tl.fps;
+  const srcDurS = src && src.fps > 0 && src.dur > 0 ? src.dur / src.fps : cardDurS;
+  const maxS = Math.max(cardDurS, srcDurS);
+  if (opts.cardCues) {
+    const raw =
+      (ref.cardId ? opts.cardCues[ref.cardId] : undefined) ??
+      opts.cardCues[item.src] ??
+      (src?.file ? opts.cardCues[src.file] : undefined);
+    if (raw) return { cues: normalizeCardCues(raw, maxS), cardId: ref.cardId };
+  }
+  if (opts.editId && ref.cardId && ref.variant) {
+    return { cues: readCardCues(opts.editId, ref.variant, ref.cardId, maxS), cardId: ref.cardId };
+  }
+  return { cues: [], cardId: ref.cardId };
+}
+
 /**
  * The moments sound effects mark on a cut around speech: a whoosh where a run of B-roll comes in and where it leaves (not
- * at the very start or end), and a pop where a card comes in. Cards are the edit's own clips (TimelineSource.file).
+ * at the very start or end), exact prioritized visual impact cues for placed cards (`cardStartS + cue.at`, across V2..V9),
+ * and a fallback pop where a cueless V2 card comes in. Cards are the edit's own clips (`TimelineSource.file`).
  */
-export function cutMoments(tl: Timeline): SfxMoment[] {
+export function cutMoments(tl: Timeline, opts?: CutMomentsOptions): SfxMoment[] {
   const fps = tl.fps;
   const end = cutEnd(tl);
   const out: SfxMoment[] = [];
+
+  const pushCardCues = (i: Item, cues: readonly CardCue[], cardId?: string) => {
+    const cardStartS = i.rec / fps;
+    const cardDurS = i.len / fps;
+    const srcFps = tl.sources[i.src]?.fps || fps;
+    const inS = i.in > 0 && srcFps > 0 ? i.in / srcFps : 0;
+    const speed = typeof i.speed === "number" && Number.isFinite(i.speed) && i.speed > 0 ? i.speed : 1;
+    for (const cue of cues) {
+      const relS = (cue.at - inS) / speed;
+      if (relS < -1e-6 || relS > cardDurS + 1e-6) continue;
+      out.push({
+        at: r3(cardStartS + Math.max(0, relS)),
+        prio: 5,
+        types: sfxTypesForCueKind(cue.kind),
+        kind: cue.kind,
+        ...(cue.label ? { label: cue.label } : {}),
+        ...(cardId ? { cardId } : {}),
+        source: "card-cue",
+      });
+    }
+  };
+
   const v2 = tl.tracks.V2.items.filter((i) => i.enabled !== false).sort((a, b) => a.rec - b.rec);
   let run: { a: number; b: number } | null = null;
   const close = () => {
@@ -232,7 +306,9 @@ export function cutMoments(tl: Timeline): SfxMoment[] {
   };
   for (const i of v2) {
     if (tl.sources[i.src]?.file) {
-      out.push({ at: i.rec / fps, prio: 3, types: ["pop", "click", "ding"] });
+      const { cues, cardId } = cuesForCardItem(i, tl, opts);
+      if (cues.length > 0) pushCardCues(i, cues, cardId);
+      else out.push({ at: i.rec / fps, prio: 3, types: ["pop", "click", "ding"] });
       continue;
     }
     // two cutaways a frame or two apart are one run
@@ -243,7 +319,24 @@ export function cutMoments(tl: Timeline): SfxMoment[] {
     }
   }
   close();
-  return out.sort((a, b) => a.at - b.at);
+
+  // Also emit exact card-cue moments for overlay cards placed on V3..V9
+  if (opts?.cardCues || opts?.editId) {
+    for (const tid of trackIdsOf(tl.tracks, "V", true)) {
+      if (tid === "V2") continue;
+      const track = tl.tracks[tid];
+      if (!track) continue;
+      for (const i of track.items) {
+        if (i.enabled === false || i.len <= 0) continue;
+        const src = tl.sources[i.src];
+        if (!src?.file && !CARD_KEY_RE.test(i.src) && !CARD_ID_RE.test(i.src)) continue;
+        const { cues, cardId } = cuesForCardItem(i, tl, opts);
+        if (cues.length > 0) pushCardCues(i, cues, cardId);
+      }
+    }
+  }
+
+  return out.sort((a, b) => a.at - b.at || b.prio - a.prio);
 }
 
 /**
@@ -272,8 +365,12 @@ export function layBed(tl: Timeline, song: TimelineSource, opts?: BedDuckOptions
 /**
  * Sound effects across A3..A9 at the cut's moments (placeSfx's spacing, layering, per-cue maxS, and policy-aware gain).
  */
-export function laySfx(tl: Timeline, sounds: SfxSound[], opts?: PlaceSfxOptions & { moments?: SfxMoment[] }): Timeline {
-  const moments = opts?.moments ?? cutMoments(tl);
+export function laySfx(
+  tl: Timeline,
+  sounds: SfxSound[],
+  opts?: PlaceSfxOptions & CutMomentsOptions & { moments?: SfxMoment[] },
+): Timeline {
+  const moments = opts?.moments ?? cutMoments(tl, opts);
   const placed = placeSfx(moments, sounds, tl.fps, cutEnd(tl), opts);
   if (!placed.length) return tl;
   const sources = { ...tl.sources };
@@ -282,7 +379,7 @@ export function laySfx(tl: Timeline, sounds: SfxSound[], opts?: PlaceSfxOptions 
   for (const p of placed) {
     sources[p.sound.versionId] = p.sound;
     const list = byTrack.get(p.track) ?? [];
-    list.push({ src: p.sound.versionId, in: 0, len: p.len, rec: p.rec, gainDb: p.gainDb });
+    list.push({ src: p.sound.versionId, in: p.in ?? 0, len: p.len, rec: p.rec, gainDb: p.gainDb });
     byTrack.set(p.track, list);
   }
   for (const [trackId, items] of byTrack) {
@@ -313,16 +410,17 @@ export function laySound(edit: EditMeta, d: { timeline: Timeline; notes: string[
       if (timeline.tracks.A2.items.length) notes.push(`${MUSIC_NOTE}: ${song.title}, under the voice`);
     }
   }
+  const cueOpts: CutMomentsOptions = edit.id ? { editId: edit.id } : {};
   const sfxStyle = edit.policy?.sfxStyle;
   if (
     sfxStyle !== "none" &&
     edit.bundle.sfxSet === "library" &&
     !timeline.tracks.A3.items.length &&
     !notes.some((n) => n.startsWith(SFX_NOTE)) &&
-    cutMoments(timeline).length
+    cutMoments(timeline, cueOpts).length
   ) {
     const lib = (libraryDb().prepare("SELECT a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(edit.sources[0] ?? "") as { library_id: string } | undefined)?.library_id;
-    const laid = lib ? laySfx(timeline, librarySounds(lib), sfxStyle ? { style: sfxStyle } : undefined) : timeline;
+    const laid = lib ? laySfx(timeline, librarySounds(lib), { ...cueOpts, ...(sfxStyle ? { style: sfxStyle } : {}) }) : timeline;
     const placedCount = SFX_TRACKS.reduce((n, tr) => n + (laid.tracks[tr]?.items.length ?? 0), 0);
     if (placedCount > 0) {
       timeline = laid;
