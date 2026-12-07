@@ -786,8 +786,7 @@ async function encodeStreamedPngCard(
   const m = middlePng ?? f;
   const l = lastPng ?? m;
   if (rejectBlank) {
-    const blanks = await Promise.all([isPngBlank(f, transparent), isPngBlank(m, transparent), isPngBlank(l, transparent)]);
-    if (blanks.every(Boolean)) {
+    if ((await isPngBlank(m, transparent)) && (await isPngBlank(f, transparent)) && (await isPngBlank(l, transparent))) {
       await rm(clipPath, { force: true });
       throw new BlankCardError();
     }

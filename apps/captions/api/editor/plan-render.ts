@@ -445,7 +445,8 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "-af", af.join(","),
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
           "-fps_mode", "cfr", "-video_track_timescale", "90000",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+          "-maxrate", "6M", "-bufsize", "12M",
           "-g", String(gop),
           "-keyint_min", String(gop),
           "-sc_threshold", "0",
@@ -492,7 +493,14 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       ...(v2?.inputs ?? []),
       "-filter_complex", v2 ? `${mix};${v2.filter}` : mix,
       "-map", v2 ? "[v]" : "0:v", "-map", "[a]",
-      ...(v2 ? ["-fps_mode", "cfr", "-video_track_timescale", "90000", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"] : ["-c:v", "copy"]),
+      ...(v2
+        ? [
+            "-fps_mode", "cfr", "-video_track_timescale", "90000",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-maxrate", "6M", "-bufsize", "12M",
+            "-g", String(gop), "-keyint_min", String(gop), "-sc_threshold", "0",
+          ]
+        : ["-c:v", "copy"]),
       "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);

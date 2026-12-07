@@ -995,7 +995,7 @@ async function recutPost(e: EditMeta, names: string[], user: string) {
   for (const n of names) {
     if (hasLocalSources(readDraft(e.id, n)?.timeline)) continue;
     await clearCritiqueOnly(e.id, n);
-    enqueueJob(libraryDb(), e.workspaceId, `${e.id}:${n}`, renderKind(e.id, n), user, true, "edit_jobs");
+    await queueRender(libraryDb(), e.workspaceId, e.id, n, user);
   }
 }
 
@@ -1371,7 +1371,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
       ];
       await answerComments(got.at.assetId, got.at.n, AUTHOR, replies);
       await clearCritiqueOnly(r.e.id, name);
-      enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
+      await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
       return c.json({ ...viewFor(r), revisedBy: "step" as const });
     }
     const admin = isAdminHere(r.user);
@@ -1418,6 +1418,33 @@ const renderKind = (editId: string, name: string): "cards" | "post" => {
   const st = readCards(editId, name);
   return st?.cards?.some((x) => !st.drawn.includes(x.id)) ? "cards" : "post";
 };
+
+/** Resets stale `cards.done` when undrawn cards await drawing, then queues `cards` or `post`. */
+async function queueRender(
+  db: ReturnType<typeof libraryDb>,
+  workspaceId: string,
+  editId: string,
+  name: string,
+  user: string,
+): Promise<"cards" | "post"> {
+  const kind = renderKind(editId, name);
+  if (kind === "cards") {
+    const st = readCards(editId, name);
+    if (st?.done) {
+      await saveCards(editId, name, {
+        ...st,
+        done: false,
+        note: undefined,
+        askedAt: undefined,
+        threw: undefined,
+        calls: 0,
+        draws: 0,
+      });
+    }
+  }
+  enqueueJob(db, workspaceId, `${editId}:${name}`, kind, user, true, "edit_jobs");
+  return kind;
+}
 
 /**
  * Timeline edits cut into the draft with no AI: the edits as made, or none of them (edits.ts). With `asset` and `n`: made
@@ -1492,7 +1519,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     }
     if (render) {
       await clearCritiqueOnly(r.e.id, name);
-      enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
+      await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
@@ -1511,22 +1538,7 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     if (jobsOf(r.e.id).some((j) => (j.variant === name || j.variant === "") && (j.state === "queued" || j.state === "running"))) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     await clearCritiqueOnly(r.e.id, name);
-    const kind = renderKind(r.e.id, name);
-    if (kind === "cards") {
-      const st = readCards(r.e.id, name);
-      if (st?.done) {
-        await saveCards(r.e.id, name, {
-          ...st,
-          done: false,
-          note: undefined,
-          askedAt: undefined,
-          threw: undefined,
-          calls: 0,
-          draws: 0,
-        });
-      }
-    }
-    enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, kind, r.user, true, "edit_jobs");
+    const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     return c.json({ ...viewFor(r), step: kind });
   });
 });
@@ -1864,7 +1876,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     }
     if (render && !hasLocalSources(timeline)) {
       await clearCritiqueOnly(r.e.id, name);
-      enqueueJob(db, r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
+      await queueRender(db, r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
@@ -1963,7 +1975,7 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
     const queued = render && !hasLocalSources(restored?.timeline);
     if (queued) {
       await clearCritiqueOnly(r.e.id, name);
-      enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
+      await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const newRev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${newRev}"`);
@@ -2200,7 +2212,7 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
     }
     await syncCardsAfterCut(r.e.id, name, timeline);
     await clearCritiqueOnly(r.e.id, name);
-    enqueueJob(libraryDb(), r.e.workspaceId, `${r.e.id}:${name}`, renderKind(r.e.id, name), r.user, true, "edit_jobs");
+    await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     const rev = draftRev(r.e.id, name);
     c.header("ETag", `"rev-${rev}"`);
     return c.json({ ...viewFor(r), rev });

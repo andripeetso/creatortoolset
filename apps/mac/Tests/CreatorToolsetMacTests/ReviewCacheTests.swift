@@ -112,4 +112,146 @@ final class ReviewCacheTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: activePart.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshPart.path))
     }
+
+    func testSwitchingVideosMidDownloadCleansUpCancelledPartFile() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-switch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let origin = URL(string: "https://studio.example.com")!
+        let targetA = "/api/review/assets/a1/v/1/play?c=1"
+        let targetB = "/api/review/assets/a1/v/2/play?c=2"
+
+        let aStarted = expectation(description: "A started streaming")
+        let aStopped = expectation(description: "A cancelled")
+        let payloadB = Data(repeating: 0x42, count: 64)
+
+        StubReviewProtocol.reset { proto, req in
+            let url = req.url!
+            if url.path.contains("/v/1/") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "video/mp4", "Content-Length": "100000"]
+                )!
+                proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                proto.client?.urlProtocol(proto, didLoad: Data(repeating: 0x41, count: 128))
+                aStarted.fulfill()
+                // Hold open until cancelled when switching to targetB.
+                proto.onStop = { aStopped.fulfill() }
+            } else {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "video/mp4", "Content-Length": "\(payloadB.count)"]
+                )!
+                proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                proto.client?.urlProtocol(proto, didLoad: payloadB)
+                proto.client?.urlProtocolDidFinishLoading(proto)
+            }
+        }
+        defer { StubReviewProtocol.reset(nil) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+
+        let s1 = cache.ensure(accountFolder: tmp, origin: origin, target: targetA, expectedBytes: 100_000, cookies: [])
+        if case .downloading = s1 {} else { XCTFail("expected downloading, got \(s1)") }
+        wait(for: [aStarted], timeout: 5)
+
+        // Wait briefly so task A writes its initial chunk to its `.part` file.
+        let reviewsDir = tmp.appendingPathComponent(".reviews", isDirectory: true)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: reviewsDir.path)) ?? []
+            if files.contains(where: { $0.hasSuffix(".part") }) { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        // Switch to targetB while A is mid-download.
+        _ = cache.ensure(accountFolder: tmp, origin: origin, target: targetB, expectedBytes: Int64(payloadB.count), cookies: [])
+        wait(for: [aStopped], timeout: 5)
+
+        // Wait for targetB to become ready and for all `.part` files to disappear.
+        let destB = ReviewCache.file(in: tmp, target: targetB)
+        let doneDeadline = Date().addingTimeInterval(5)
+        while Date() < doneDeadline {
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: reviewsDir.path)) ?? []
+            if FileManager.default.fileExists(atPath: destB.path), !files.contains(where: { $0.hasSuffix(".part") }) {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: reviewsDir.path)) ?? []
+        XCTAssertFalse(remaining.contains(where: { $0.hasSuffix(".part") }), "leaked .part files: \(remaining)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ReviewCache.file(in: tmp, target: targetA).path))
+        XCTAssertEqual(try Data(contentsOf: destB), payloadB)
+    }
+
+    func testTruncatedDownloadIsRejectedAndNotSavedAsMp4() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-trunc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let origin = URL(string: "https://studio.example.com")!
+        let target = "/api/review/assets/a1/v/3/play?c=3"
+
+        StubReviewProtocol.reset { proto, req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "video/mp4", "Content-Length": "100"]
+            )!
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            // Deliver only 40 of 100 promised bytes, then finish cleanly.
+            proto.client?.urlProtocol(proto, didLoad: Data(repeating: 0x55, count: 40))
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+        defer { StubReviewProtocol.reset(nil) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+
+        _ = cache.ensure(accountFolder: tmp, origin: origin, target: target, expectedBytes: 100, cookies: [])
+
+        let deadline = Date().addingTimeInterval(5)
+        var finalStatus: ReviewCache.Status = .idle
+        while Date() < deadline {
+            finalStatus = cache.ensure(accountFolder: tmp, origin: origin, target: target, expectedBytes: 100, cookies: [], checkOnly: true)
+            if case .error = finalStatus { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        XCTAssertEqual(finalStatus, .error("incomplete download"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ReviewCache.file(in: tmp, target: target).path))
+        let reviewsDir = tmp.appendingPathComponent(".reviews", isDirectory: true)
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: reviewsDir.path)) ?? []
+        XCTAssertFalse(remaining.contains(where: { $0.hasSuffix(".part") }), "leaked .part: \(remaining)")
+    }
+}
+
+private final class StubReviewProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var handler: ((StubReviewProtocol, URLRequest) -> Void)?
+    var onStop: (() -> Void)?
+
+    static func reset(_ h: ((StubReviewProtocol, URLRequest) -> Void)?) {
+        lock.withLock { handler = h }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let h = Self.lock.withLock { Self.handler }
+        h?(self, request)
+    }
+
+    override func stopLoading() {
+        let cb = onStop
+        onStop = nil
+        cb?()
+    }
 }

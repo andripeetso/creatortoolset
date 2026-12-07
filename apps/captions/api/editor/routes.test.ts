@@ -1476,5 +1476,49 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(finalTl.tracks.A1.items[0]).toMatchObject({ src: "ver_e2e_vo", rec: 20, len: 80 });
     expect(finalTl.tracks.A2.items[0]).toMatchObject({ src: "ver_e2e_bgm", rec: 0, len: 120, gainDb: -18 });
   });
+
+  it("resets stale cards.done when re-rendering via /cut with undrawn cards", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    libraryDb().prepare("UPDATE edit_jobs SET state = 'failed', error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')").run(id);
+    const tl: Timeline = {
+      name: "Card retry cut",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: {
+        ver_a1: { versionId: "ver_a1", name: "Take 1", fps: 30, tc: 0, dur: 300, w: 1080, h: 1920 },
+        "card:c1": { versionId: "card:c1", name: "Intro card", fps: 30, tc: 0, dur: 60, w: 1080, h: 1920 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "Speaker", items: [{ src: "ver_a1", in: 0, len: 150, rec: 0, link: "k1" }] },
+        A1: { name: "Voice", items: [{ src: "ver_a1", in: 0, len: 150, rec: 0, link: "k1" }] },
+        V2: { name: "B-roll", items: [{ src: "card:c1", in: 0, len: 60, rec: 0 }] },
+      },
+      markers: [],
+    };
+    await saveDraft(id, "v1", { timeline: tl, notes: [] });
+    await saveCards(id, "v1", {
+      cards: [{ id: "c1", kind: "title", rec: 0, len: 60, seconds: 2, content: { text: "Hello" } }],
+      drawn: [],
+      done: true,
+      note: "timed out making animation cards",
+      calls: 2,
+      draws: 1,
+    });
+
+    const res = await call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, {
+      edits: [{ kind: "trim", track: "V1", rec: 0, end: 120 }],
+      render: true,
+    });
+    expect(res.status).toBe(200);
+    const after = readCards(id, "v1");
+    expect(after?.done).toBe(false);
+    expect(after?.note).toBeUndefined();
+    expect(after?.calls).toBe(0);
+    const queued = (libraryDb().prepare("SELECT kind FROM edit_jobs WHERE edit_id = ? AND state = 'queued'").all(id) as { kind: string }[]).map((r) => r.kind);
+    expect(queued).toEqual(["cards"]);
+  });
 });
+
 
