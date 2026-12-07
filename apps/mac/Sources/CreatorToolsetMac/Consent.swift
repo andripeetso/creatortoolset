@@ -62,7 +62,7 @@ enum ConsentWords {
     }
     static func askTrust(_ host: String) -> (String, String) {
         ("Let \(host) answer the assistant's questions?",
-         "Before the assistant runs a command or changes a file on this Mac, it asks. If you allow it, you answer in the assistant's chat on any phone or computer signed in to \(host). If not, each question is asked here on this Mac.")
+         "If you allow it, \(host) manages command approvals from its chat (Auto by default, or Ask / Allow all in Settings → General → Command approvals) on any phone or computer signed in there. If not, each question is asked here on this Mac.")
     }
     static func ask(_ description: String, _ detail: String) -> (String, String) {
         ("The assistant wants to: \(description)", detail)

@@ -100,8 +100,9 @@ describe("WS-01: prompt hygiene, compact non-tool system, and 16k workspace cap"
     expect(SYSTEM).not.toContain("Start with my usual setup");
     expect(SYSTEM).toContain("media_inspect");
     expect(SYSTEM).toContain("Never assume vertical talking-head Reels");
-    expect(MAC_NOTE).toContain("Read-only local file inspection");
-    expect(MAC_NOTE).toContain("JS syntax/dry-run verification");
+    expect(MAC_NOTE).toContain("Never use Bash");
+    expect(MAC_NOTE).toContain("folder_list");
+    expect(MAC_NOTE).not.toContain("JS syntax/dry-run verification");
   });
 
   it("sends compact NO_TOOLS_SYSTEM + NO_TOOLS_NOTE (not the full 15KB MCP manual) to non-tool drivers", async () => {

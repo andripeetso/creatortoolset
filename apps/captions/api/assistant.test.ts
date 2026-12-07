@@ -503,7 +503,7 @@ describe("approvals: what the reply asks to do on the Mac", () => {
     const cookie = await cookieOf("ana");
     const job = await start(cookie, "Make a file called made.txt");
     expect(job.asks).toBe(true);
-    expect(job.permissionMode).toBeUndefined();
+    expect(job.permissionMode).toBe("auto");
     const touch = { ask_id: "req-touch", tool: "Bash", description: "Create made.txt", reason: "", detail: "touch made.txt" };
     expect(await ask(job.id, touch)).toEqual({ code: 200, status: "waiting" });
     expect(await ask(job.id, touch)).toEqual({ code: 200, status: "waiting" }); // asked again: still one card
@@ -544,10 +544,16 @@ describe("approvals: what the reply asks to do on the Mac", () => {
     expect((await viewOf(cookie)).messages.at(-1)!.approvals!.map((a) => a.status)).toEqual(["expired", "expired"]);
   });
 
-  it("macPermissions forwards auto / bypassPermissions to the relay and allow immediately approves asks", async () => {
+  it("macPermissions forwards ask (manual) / auto / bypassPermissions to the relay and allow immediately approves asks", async () => {
     const cookie = await cookieOf("ana");
     const setPerm = (macPermissions: string) => app.request("/api/work-prefs", { method: "PUT", ...json({ macPermissions }, { cookie }) });
     try {
+      expect((await setPerm("ask")).status).toBe(200);
+      const askJob = await start(cookie, "Check with manual");
+      expect(askJob.asks).toBe(true);
+      expect(askJob.permissionMode).toBeUndefined();
+      await app.request(`/api/devices/relay/${askJob.id}/done`, { method: "POST", ...json({ text: "Manual." }, device) });
+
       expect((await setPerm("auto")).status).toBe(200);
       const autoJob = await start(cookie, "Check with auto");
       expect(autoJob.asks).toBe(true);
@@ -568,7 +574,7 @@ describe("approvals: what the reply asks to do on the Mac", () => {
       expect((await viewOf(cookie)).messages.at(-1)!.approvals).toBeUndefined();
       await app.request(`/api/devices/relay/${allowJob.id}/done`, { method: "POST", ...json({ text: "Fast." }, device) });
     } finally {
-      await setPerm("ask");
+      await setPerm("auto");
     }
   });
 });

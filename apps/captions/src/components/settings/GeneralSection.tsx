@@ -7,7 +7,7 @@ import { persistConfirmDeletes, persistStatusBars, storedConfirmDeletes, storedS
 import { canRecordScreen } from "@/lib/mac-record";
 import { useNavigate } from "react-router";
 import { needsLine } from "@contracts/tools";
-import type { MacPermissionMode } from "@contracts/work-prefs";
+import { DEFAULT_MAC_PERMISSIONS, type MacPermissionMode } from "@contracts/work-prefs";
 import { hideReminders, setupGaps, useReminders, useSetup, useWorkPrefs } from "@/lib/setup";
 import { Card, markSave, Row, Section, saveFailed, SettingsSelect } from "./ui";
 import { hasThisMac, tell, useThisMac, type ThisMacState } from "./ThisMacSection";
@@ -145,7 +145,7 @@ function CommandApprovals() {
       control={
         <SettingsSelect
           label="Command approvals"
-          value={prefs.macPermissions ?? "ask"}
+          value={prefs.macPermissions ?? DEFAULT_MAC_PERMISSIONS}
           onValueChange={(v) => putPref({ macPermissions: v as MacPermissionMode })}
           options={PERMISSION_OPTIONS}
         />

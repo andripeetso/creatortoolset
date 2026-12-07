@@ -400,7 +400,7 @@ usage, or `/fail` with the error (and `limit` / `gone` flags). A text post that 
 The assistant's turns (`asks` with `mcp`) also get this Mac's tools, Bash, Read, Glob, Grep, Edit and Write, in
 `~/Library/Application Support/Creator Toolset/assistant/<server>/` (kept between turns), with Claude Code's own permission
 rules (`--permission-mode <mode> --permission-prompt-tool stdio --input-format stream-json`, defaulting to `manual`): what Claude Code treats as
-safe runs at once, and each question it would ask a person arrives on its stdout as a `can_use_tool` request. Once this Mac has saved chat-approval consent for the server, the server may also request `auto` or `bypassPermissions` via `permissionMode` (matching Settings → General → Command approvals); without saved consent, the runner stays in `manual` so plain chat never pops an alert. The app posts
+safe runs at once, and each question it would ask a person arrives on its stdout as a `can_use_tool` request. Once this Mac has saved chat-approval consent for the server, the server may also request `auto` or `bypassPermissions` via `permissionMode` (matching Settings → General → Command approvals, which defaults to `Auto`); without saved consent, the runner stays in `manual` so plain chat never pops an alert. The app posts
 it to `/api/devices/relay/<id>/ask` every 2 s until the person answers it in the chat (allowed / denied / expired after
 10 min) and writes the answer to claude's stdin; a no tells Claude not to try another way. Only the web and the app's MCP
 tools are allowed up front. An older server never sends `asks`, so its turns run as before.

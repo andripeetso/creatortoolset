@@ -44,6 +44,7 @@ import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { exportsOf, FOLDER_LABELS, folderIn, sourcesOf, THIS_COMPUTER, type StorageFolder } from "../contracts/storage";
 import { onChatMoves, resolveProjectId, workspaceScope } from "./lib/workshop/workspace";
 import { readWorkPrefs, writeWorkPrefs } from "./work-prefs";
+import { DEFAULT_MAC_PERMISSIONS } from "../contracts/work-prefs";
 import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../contracts/library";
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
@@ -131,7 +132,7 @@ ${LINK_LOCAL}
 
 Where this workspace keeps its files on the user's computers is listed below when it has any folders (${FOLDER_LABELS.footage}; ${FOLDER_LABELS.library} for finished videos). Look for its footage and music there first, and save what you make on the Mac (a cut, a render) in its ${FOLDER_LABELS.library} folder. If you generate audio or media locally to pass to use_file, save it in your current working folder or <Media folder>/Imports/<chat name> (never /tmp, which the Mac app cannot read); for editor sound effects, try sfx_add before synthesizing files locally. With no folders listed, don't search the user's drives for footage, and don't ask for a folder: a tool that needs the Media Library answers with the setup card, so stop there in one line (see the tools' answers).
 
-Use folder_list and the Creator Toolset MCP tools as the primary way to find workspace files and mutate Creator Toolset state (edits, renders, library imports, styles, reviews). Read-only local file inspection (Read, Glob, Grep, or folder_list) and lightweight local JS syntax/dry-run verification (e.g. checking a script before sending it) are fine when helpful, while actual renders, animations, and app mutations must always go through Creator Toolset MCP tools (such as card_make, editor_render, and editor_look) rather than ad-hoc local renders. Prefer folder_list (match: words from what they said) over shell directory scans so you avoid unnecessary approval prompts.`;
+Never use Bash (ls, find, stat, afinfo, dd, curl, which, node, python3, ffmpeg) to inspect or list files, probe installed tools, or test, preview, or render card_make scripts or animations locally: each Bash command can interrupt the user with an approval prompt. Inspect your own working folder with Read, Glob, or Grep (which run without asking), and inspect workspace or Media Library folders with folder_list (match: words from what they said: it sees every subfolder without asking). All edits, cards, renders, animations, library imports, styles, and reviews must go through Creator Toolset MCP tools (pass scripts straight to card_make and inspect with editor_look). Only use Bash when the user explicitly asks to run a command on their computer, to fetch or convert a link with yt-dlp and ffmpeg, or to synthesize a local sound effect when sfx_add has no match.`;
 
 /**
  * The dock's line on this workspace's folders (Settings → Storage, devices-storage.ts), a folder a line with the
@@ -1991,7 +1992,7 @@ export async function answerWithTools(
     // only where the reply has the tool that opens a skill
     if (rToken && opts.skills) system += `\n\n${opts.skills}`;
     const asks = isClaude ? opts.onAsk : undefined;
-    const permPref = asks ? readWorkPrefs(username).macPermissions : undefined;
+    const permPref = asks ? (readWorkPrefs(username).macPermissions ?? DEFAULT_MAC_PERMISSIONS) : undefined;
     const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
     let hadDelta = false;
     try {
