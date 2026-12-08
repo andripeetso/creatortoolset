@@ -1387,7 +1387,75 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
       .get(`${withVoice.id}:v1`) as { kind: string; state: string } | undefined;
     expect(soundJob?.kind).toBe("sound");
     expect(soundJob?.state).toBe("queued");
+    expect(afterDraft.audioQcRetried).toBe(true);
   }, 45_000);
+
+  it("drives full tick() pipeline without premature file crash and caps sound re-queue to once under persistent CLIPPING", async () => {
+    const edit = (await createEdit("mem-a", { name: "Voice Stems Full Tick", sources: ["ver_a"] }))!;
+    const withVoice = { ...edit, brief: "add subtle background music" };
+    await saveEdit(withVoice);
+    await saveDraft(withVoice.id, "v1", { timeline: timeline(), notes: [] });
+
+    const clippingQc = {
+      integratedLufs: -12,
+      truePeakDbtp: 0.6,
+      maxShortTermLufs: -10,
+      maxMomentaryLufs: -9,
+      lraLu: 4,
+      sampled: false,
+      issues: [{ code: "CLIPPING" as const, detail: "True peak +0.6 dBTP exceeds -1.0 dBTP ceiling" }],
+      unchecked: false,
+    };
+    // Both first and second preview renders report CLIPPING to verify one-shot audioQcRetried guard
+    const qcCallsBefore = vi.mocked(audioQcMod.analyzeAudioQc).mock.calls.length;
+    vi.mocked(audioQcMod.analyzeAudioQc).mockResolvedValueOnce(clippingQc).mockResolvedValueOnce(clippingQc);
+
+    const d = libraryDb();
+    let clock = 2 * 10 ** 13;
+    enqueueJob(d, "mem-a", `${withVoice.id}:v1`, "preview", "mem-a", true, "edit_jobs");
+    for (let i = 0; i < 400; i++) {
+      const left = d.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')").get(withVoice.id);
+      if (!left) break;
+      await tick((clock += 60_000));
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    // enqueueJob reuses the (version_id, kind) row for preview, so we see preview, sound, file all done,
+    // and analyzeAudioQc ran exactly twice (initial preview -> sound -> retry preview -> file).
+    const jobs = d
+      .prepare("SELECT kind, state, error FROM edit_jobs WHERE edit_id = ? ORDER BY id")
+      .all(withVoice.id) as Array<{ kind: string; state: string; error: string | null }>;
+    expect(jobs).toEqual([
+      { kind: "preview", state: "done", error: null },
+      { kind: "sound", state: "done", error: null },
+      { kind: "file", state: "done", error: null },
+    ]);
+    expect(vi.mocked(audioQcMod.analyzeAudioQc).mock.calls.length - qcCallsBefore).toBe(2);
+    expect(readStep(withVoice.id, "review")?.v1?.assetId).toBeTruthy();
+    expect(readDraft(withVoice.id, "v1")?.audioQcRetried).toBeUndefined();
+  }, 60_000);
+
+  it("fixAudioIssues CLIPPING falls back to A1 when non-voice clips are already clamped at -40 dB", async () => {
+    const { fixAudioIssues } = await import("./critique");
+    const tl = timeline();
+    tl.tracks.A2 = {
+      name: "Music",
+      items: [{ src: "ver_a", in: 0, len: 30, rec: 0, gainDb: -40 }],
+    };
+    const fixed = fixAudioIssues(tl, {
+      integratedLufs: -12,
+      truePeakDbtp: 0.5,
+      maxShortTermLufs: -10,
+      maxMomentaryLufs: -9,
+      lraLu: 4,
+      sampled: false,
+      issues: [{ code: "CLIPPING", detail: "True peak +0.5 dBTP exceeds -1.0 dBTP ceiling" }],
+      unchecked: false,
+    });
+    expect(fixed.changed).toBe(true);
+    expect(fixed.timeline.tracks.A2?.items[0]?.gainDb).toBe(-40);
+    expect(fixed.timeline.tracks.A1.items[0]?.gainDb).toBeLessThan(0);
+  });
 });
 
 

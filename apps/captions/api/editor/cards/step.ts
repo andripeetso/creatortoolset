@@ -9,6 +9,7 @@ import type { AnimationStyle } from "../../../contracts/editor-styles";
 import { aiFor, completeWithFallback } from "../../ai-complete";
 import { completeVisionWithFallback, type VisionImage } from "../../ai-vision";
 import { isOnline, listDevices } from "../../lib/devices";
+import { isCloud } from "../../lib/env";
 import { MacClaudeError } from "../../lib/mac-claude";
 import { packInstructions } from "../../lib/packs";
 import { libraryRole } from "../../library/access";
@@ -95,7 +96,7 @@ export const clock = { now: () => Date.now() };
 
 /** Headless server fallback for rendering cards when no paired Mac is online. A test can toggle or stub this. */
 export const serverDraw = {
-  enabled: process.env.CT_SERVER_CARDS !== "0",
+  enabled: process.env.CT_SERVER_CARDS !== "0" && !isCloud(),
   render: renderCardsOnServer,
 };
 
@@ -372,16 +373,17 @@ export async function lookSheet(
     const rows = columns ? 3 : ids.length;
     const sheetPng = path.join(dir, "sheet.png");
     const sheetJpg = path.join(dir, "sheet.jpg");
+    const ws = readEdit(editId)?.workspaceId ?? null;
     // Prefer a paired Mac's `picture` task; when rendering cards server-side with no Mac online, tile/fit locally so Vision QA still runs.
     let usedLocal = false;
     for (const made of [
-      () => tilePictures(actor, dir, sheetPng, h, cols, rows),
-      () => fitJpeg(actor, sheetPng, sheetJpg, SHEET_MAX_SIDE, SHEET_MAX_BYTES),
+      () => tilePictures(actor, dir, sheetPng, h, cols, rows, ws),
+      () => fitJpeg(actor, sheetPng, sheetJpg, SHEET_MAX_SIDE, SHEET_MAX_BYTES, ws),
     ]) {
       const r = await made();
       if (r !== true) {
         if (r === "That picture could not be read") throw new Error(r);
-        if (!localFallback) throw new Waiting(60, r);
+        if (!localFallback || isCloud()) throw new Waiting(60, r);
         usedLocal = true;
         break;
       }
@@ -1073,7 +1075,7 @@ async function lookSheetWait(editId: string, variant: string, owner: string, st:
   if (st.go) return st;
   if (!st.sheet) {
     const shown = (st.cards ?? []).filter((c) => st.drawn.includes(c.id)).map((c) => c.id);
-    const made = await lookSheet(owner, editId, variant, shown, st.width!, st.height!, true).catch((e) => {
+    const made = await lookSheet(owner, editId, variant, shown, st.width!, st.height!, serverDraw.enabled).catch((e) => {
       if (e instanceof Waiting) throw e;
       return null;
     });

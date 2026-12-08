@@ -20,6 +20,7 @@ import {
 import { CARDS_DRAW_KIND } from "../contracts/devices";
 import {
   ANIMATOR_USER,
+  ANIMATOR_UUID,
   animatorClipPath,
   animatorEcScriptPath,
   animatorEngineOf,
@@ -66,6 +67,7 @@ import { SCRIPT_MAX, STILLS, type PlannedCard } from "./editor/cards/state";
 import { answer, macStatus, MAKE_PICTURES, stylePictures, withdraw } from "./editor/cards/step";
 import { escapeUntrusted, UNTRUSTED_BEGIN, UNTRUSTED_END } from "./editor/revise";
 import { DRAFT, editRole, ownerOf, plainWhy, readDraft, readEdit, seesEdit, type EditMeta } from "./editor/store";
+import { env } from "./lib/env";
 import { wakeEditorPolls } from "./lib/mac-claude";
 import { FILE_HEADERS, sendFile } from "./lib/send-file";
 import { announce } from "./lib/sync";
@@ -152,6 +154,36 @@ async function authorizeLinkedEdit(
     return { ok: false, status: 403, error: "You do not have access to this linked edit" };
   }
   return { ok: true, edit };
+}
+
+/**
+ * Resolves an animation owned by `caller`, or owned by a teammate when `meta.linkedEdit` points to a shared
+ * workspace edit that `caller` has both `editRole` and `seesEdit` access to.
+ */
+async function resolveAnimatorOwner(
+  caller: string,
+  id: string,
+): Promise<{ animOwner: string; meta: AnimatorMeta } | null> {
+  if (!ANIMATOR_UUID.test(id)) return null;
+  const own = readAnimatorMeta(caller, id);
+  if (own) return { animOwner: caller, meta: own };
+  const rootDir = path.join(env.dataDir, "animator");
+  const users = await readdir(rootDir).catch(() => [] as string[]);
+  for (const candidate of users) {
+    if (candidate === caller || !ANIMATOR_USER.test(candidate)) continue;
+    const meta = readAnimatorMeta(candidate, id);
+    if (!meta) continue;
+    if (!meta.linkedEdit?.editId) return null;
+    const auth = await authorizeLinkedEdit(caller, meta.linkedEdit);
+    return auth.ok ? { animOwner: candidate, meta } : null;
+  }
+  return null;
+}
+
+function resolveAnimatorCliOwner(caller: string, animOwner: string): string | null {
+  if (animatorEngineStatus(caller).cli) return caller;
+  if (animOwner !== caller && animatorEngineStatus(animOwner).cli) return animOwner;
+  return null;
 }
 
 function toSummary(meta: AnimatorMeta): AnimationSummary {
@@ -439,18 +471,19 @@ animatorApp.post("/", async (c) => {
   return c.json(detailView(owner, meta), 201);
 });
 
-animatorApp.get("/:id", (c) => {
-  const owner = c.get("user").username;
-  const meta = readAnimatorMeta(owner, c.req.param("id"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  return c.json(detailView(owner, meta));
+animatorApp.get("/:id", async (c) => {
+  const caller = c.get("user").username;
+  const resolved = await resolveAnimatorOwner(caller, c.req.param("id"));
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  return c.json(detailView(resolved.animOwner, resolved.meta));
 });
 
 animatorApp.patch("/:id", async (c) => {
-  const owner = c.get("user").username;
+  const caller = c.get("user").username;
   const id = c.req.param("id");
-  const initial = readAnimatorMeta(owner, id);
-  if (!initial) return c.json({ error: "Not found" }, 404);
+  const resolved = await resolveAnimatorOwner(caller, id);
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta: initial } = resolved;
   const b = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!b) return c.json({ error: "Expected JSON body" }, 400);
 
@@ -459,7 +492,7 @@ animatorApp.patch("/:id", async (c) => {
     cleanName = b.name.trim().slice(0, ANIMATOR_NAME_MAX);
     if (!cleanName) return c.json({ error: "Name cannot be empty" }, 400);
   }
-  if (typeof b.styleId === "string" && b.styleId && !findAnimation(owner, b.styleId)) {
+  if (typeof b.styleId === "string" && b.styleId && !findAnimation(caller, b.styleId) && !findAnimation(animOwner, b.styleId)) {
     return c.json({ error: "Animation style not found" }, 400);
   }
   let parsedLink: AnimationLinkedEdit | null | undefined;
@@ -468,7 +501,7 @@ animatorApp.patch("/:id", async (c) => {
   } else if (b.linkedEdit !== undefined) {
     const link = parseLinkedEdit(b.linkedEdit);
     if (!link) return c.json({ error: "Invalid linkedEdit" }, 400);
-    const auth = await authorizeLinkedEdit(owner, link);
+    const auth = await authorizeLinkedEdit(caller, link);
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
     parsedLink = link;
   }
@@ -476,12 +509,12 @@ animatorApp.patch("/:id", async (c) => {
   if (typeof b.script === "string") {
     const maxLen = nextEngine === "effectcraft" ? EC_SCRIPT_MAX : SCRIPT_MAX;
     if (b.script.length > maxLen) return c.json({ error: `Script is over ${maxLen.toLocaleString("en-US")} characters` }, 400);
-    await mkdir(animatorItemDir(owner, id), { recursive: true });
-    await writeFile(nextEngine === "effectcraft" ? animatorEcScriptPath(owner, id) : animatorScriptPath(owner, id), b.script);
+    await mkdir(animatorItemDir(animOwner, id), { recursive: true });
+    await writeFile(nextEngine === "effectcraft" ? animatorEcScriptPath(animOwner, id) : animatorScriptPath(animOwner, id), b.script);
   }
 
   // Re-read after awaits so we never overwrite a Mac draw completion, rev bump, or concurrent update.
-  const meta = readAnimatorMeta(owner, id);
+  const meta = readAnimatorMeta(animOwner, id);
   if (!meta) return c.json({ error: "Not found" }, 404);
   if (b.engine === "kit" || b.engine === "effectcraft") {
     if (b.engine !== animatorEngineOf(meta)) {
@@ -511,7 +544,7 @@ animatorApp.patch("/:id", async (c) => {
   if (typeof b.customScript === "boolean") meta.customScript = b.customScript;
   meta.updatedAt = Date.now();
   writeAnimatorMetaSync(meta);
-  return c.json(detailView(owner, meta));
+  return c.json(detailView(animOwner, meta));
 });
 
 animatorApp.delete("/:id", async (c) => {
@@ -675,21 +708,23 @@ animatorApp.post("/:id/like", async (c) => {
 });
 
 animatorApp.get("/:id/still/:which", async (c) => {
-  const owner = c.get("user").username;
-  const meta = readAnimatorMeta(owner, c.req.param("id"));
+  const caller = c.get("user").username;
+  const resolved = await resolveAnimatorOwner(caller, c.req.param("id"));
   const which = c.req.param("which");
-  if (!meta || !(STILLS as readonly string[]).includes(which)) return c.json({ error: "Not found" }, 404);
-  const bytes = await readFile(animatorStillPath(owner, meta.id, which as (typeof STILLS)[number])).catch(() => null);
+  if (!resolved || !(STILLS as readonly string[]).includes(which)) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta } = resolved;
+  const bytes = await readFile(animatorStillPath(animOwner, meta.id, which as (typeof STILLS)[number])).catch(() => null);
   if (!bytes) return c.json({ error: "Not found" }, 404);
   return new Response(bytes, { headers: { ...FILE_HEADERS, "Content-Type": "image/png", "Cache-Control": "no-store" } });
 });
 
 animatorApp.get("/:id/clip", async (c) => {
-  const owner = c.get("user").username;
-  const meta = readAnimatorMeta(owner, c.req.param("id"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
+  const caller = c.get("user").username;
+  const resolved = await resolveAnimatorOwner(caller, c.req.param("id"));
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta } = resolved;
   const clipMode = meta.clipMode ?? meta.mode;
-  const file = animatorClipPath(owner, meta.id, clipMode);
+  const file = animatorClipPath(animOwner, meta.id, clipMode);
   if (!existsSync(file)) return c.json({ error: "Not found" }, 404);
   const ext = animatorExtOf(clipMode);
   const contentType = ext === "webm" ? "video/webm" : "video/mp4";
@@ -701,19 +736,21 @@ animatorApp.get("/:id/clip", async (c) => {
 /* ---- Layered animation project endpoints ---- */
 
 animatorApp.post("/:id/build", async (c) => {
-  const owner = c.get("user").username;
+  const caller = c.get("user").username;
   const id = c.req.param("id");
-  const initial = readAnimatorMeta(owner, id);
-  if (!initial) return c.json({ error: "Not found" }, 404);
-  if (!animatorEngineStatus(owner).cli) {
+  const resolved = await resolveAnimatorOwner(caller, id);
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta: initial } = resolved;
+  const cliOwner = resolveAnimatorCliOwner(caller, animOwner);
+  if (!cliOwner) {
     return c.json({ error: LAYERED_UNAVAILABLE }, 409);
   }
-  const key = keyOf(owner, id);
+  const key = keyOf(animOwner, id);
   if (busyEc.has(key)) {
     return c.json({ error: BUSY_EC_MSG }, 409);
   }
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-  const rawScript = typeof b.script === "string" ? b.script : readAnimatorEcScript(owner, id);
+  const rawScript = typeof b.script === "string" ? b.script : readAnimatorEcScript(animOwner, id);
   if (rawScript.length > EC_SCRIPT_MAX) {
     return c.json({ error: `Animation script exceeds ${EC_SCRIPT_MAX.toLocaleString("en-US")} characters.` }, 400);
   }
@@ -726,19 +763,19 @@ animatorApp.post("/:id/build", async (c) => {
     seconds: initial.seconds,
   });
 
-  const itemDir = animatorItemDir(owner, id);
-  const projPath = animatorProjectPath(owner, id);
-  const scriptPath = animatorEcScriptPath(owner, id);
+  const itemDir = animatorItemDir(animOwner, id);
+  const projPath = animatorProjectPath(animOwner, id);
+  const scriptPath = animatorEcScriptPath(animOwner, id);
   const token = Symbol();
   busyEc.set(key, { token, kind: "build" });
   let backdropPath: string | undefined;
 
   try {
-    const built = await runAnimatorBuild(owner, id, itemDir, projPath, scriptPath, jsx, {
+    const built = await runAnimatorBuild(cliOwner, id, itemDir, projPath, scriptPath, jsx, {
       modifyExisting: b.modifyExisting === true,
     });
     if (busyEc.get(key)?.token !== token) return c.json({ error: "Animation build was cancelled." }, 409);
-    const meta = readAnimatorMeta(owner, id);
+    const meta = readAnimatorMeta(animOwner, id);
     if (!meta) return c.json({ error: "Not found" }, 404);
     syncMetaFromEcInfo(meta, built.info);
     meta.error = undefined;
@@ -748,22 +785,22 @@ animatorApp.post("/:id/build", async (c) => {
 
     let frames: Array<{ time: number; label: string; jpeg: string }> = [];
     if (b.preview !== false) {
-      backdropPath = await resolveBackdropFile(owner, itemDir, b.backdropVersion, b.backdropTime).catch(() => undefined);
+      backdropPath = await resolveBackdropFile(caller, itemDir, b.backdropVersion, b.backdropTime).catch(() => undefined);
       const times = parsePreviewTimes(b.times);
       const maxSide = typeof b.maxSide === "number" && Number.isFinite(b.maxSide) ? b.maxSide : 768;
-      const pv = await runAnimatorPreview(owner, id, itemDir, projPath, {
+      const pv = await runAnimatorPreview(cliOwner, id, itemDir, projPath, {
         times,
         maxSide,
         transparent: meta.mode === "overlay",
         backdropPath,
-        sheetPath: animatorPreviewSheetPath(owner, id),
+        sheetPath: animatorPreviewSheetPath(animOwner, id),
         updateStills: true,
       });
       frames = pv.frames.map((f) => ({ time: f.time, label: f.label, jpeg: f.jpegBase64 }));
     }
-    announce(owner, "animator");
+    announce(animOwner, "animator");
     return c.json({
-      ...detailView(owner, meta),
+      ...detailView(animOwner, meta),
       output: built.output,
       durationMs: built.durationMs,
       frames,
@@ -771,7 +808,7 @@ animatorApp.post("/:id/build", async (c) => {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (busyEc.get(key)?.token === token) {
-      const meta = readAnimatorMeta(owner, id);
+      const meta = readAnimatorMeta(animOwner, id);
       if (meta) {
         meta.error = msg.slice(0, 500);
         meta.updatedAt = Date.now();
@@ -786,14 +823,16 @@ animatorApp.post("/:id/build", async (c) => {
 });
 
 animatorApp.get("/:id/inspect", async (c) => {
-  const owner = c.get("user").username;
+  const caller = c.get("user").username;
   const id = c.req.param("id");
-  const initial = readAnimatorMeta(owner, id);
-  if (!initial) return c.json({ error: "Not found" }, 404);
-  if (!animatorEngineStatus(owner).cli) {
+  const resolved = await resolveAnimatorOwner(caller, id);
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner } = resolved;
+  const cliOwner = resolveAnimatorCliOwner(caller, animOwner);
+  if (!cliOwner) {
     return c.json({ error: LAYERED_UNAVAILABLE }, 409);
   }
-  const projPath = animatorProjectPath(owner, id);
+  const projPath = animatorProjectPath(animOwner, id);
   if (!existsSync(projPath)) {
     return c.json({ error: "No animation project has been built yet." }, 404);
   }
@@ -802,14 +841,14 @@ animatorApp.get("/:id/inspect", async (c) => {
   const timeRaw = c.req.query("time");
   const time = timeRaw !== undefined && Number.isFinite(Number(timeRaw)) ? Number(timeRaw) : undefined;
   try {
-    const inspected = await runAnimatorInspect(owner, id, animatorItemDir(owner, id), projPath, { layers, time });
-    const meta = readAnimatorMeta(owner, id);
+    const inspected = await runAnimatorInspect(cliOwner, id, animatorItemDir(animOwner, id), projPath, { layers, time });
+    const meta = readAnimatorMeta(animOwner, id);
     if (meta) {
       syncMetaFromEcInfo(meta, inspected.info);
       writeAnimatorMetaSync(meta);
     }
     return c.json({
-      ...(meta ? detailView(owner, meta) : {}),
+      ...(meta ? detailView(animOwner, meta) : {}),
       comp: {
         name: inspected.info.compName,
         width: inspected.info.width,
@@ -827,14 +866,16 @@ animatorApp.get("/:id/inspect", async (c) => {
 });
 
 animatorApp.post("/:id/patch", async (c) => {
-  const owner = c.get("user").username;
+  const caller = c.get("user").username;
   const id = c.req.param("id");
-  const initial = readAnimatorMeta(owner, id);
-  if (!initial) return c.json({ error: "Not found" }, 404);
-  if (!animatorEngineStatus(owner).cli) {
+  const resolved = await resolveAnimatorOwner(caller, id);
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner } = resolved;
+  const cliOwner = resolveAnimatorCliOwner(caller, animOwner);
+  if (!cliOwner) {
     return c.json({ error: LAYERED_UNAVAILABLE }, 409);
   }
-  const key = keyOf(owner, id);
+  const key = keyOf(animOwner, id);
   if (busyEc.has(key)) {
     return c.json({ error: BUSY_EC_MSG }, 409);
   }
@@ -855,16 +896,16 @@ animatorApp.post("/:id/patch", async (c) => {
     return c.json({ error: `Patch script exceeds ${EC_SCRIPT_MAX.toLocaleString("en-US")} characters.` }, 400);
   }
 
-  const itemDir = animatorItemDir(owner, id);
-  const projPath = animatorProjectPath(owner, id);
+  const itemDir = animatorItemDir(animOwner, id);
+  const projPath = animatorProjectPath(animOwner, id);
   const token = Symbol();
   busyEc.set(key, { token, kind: "patch" });
   let backdropPath: string | undefined;
 
   try {
-    const patched = await runAnimatorPatch(owner, id, itemDir, projPath, { edits, commands, script });
+    const patched = await runAnimatorPatch(cliOwner, id, itemDir, projPath, { edits, commands, script });
     if (busyEc.get(key)?.token !== token) return c.json({ error: "Animation patch was cancelled." }, 409);
-    const meta = readAnimatorMeta(owner, id);
+    const meta = readAnimatorMeta(animOwner, id);
     if (!meta) return c.json({ error: "Not found" }, 404);
     syncMetaFromEcInfo(meta, patched.info);
     meta.error = undefined;
@@ -874,22 +915,22 @@ animatorApp.post("/:id/patch", async (c) => {
 
     let frames: Array<{ time: number; label: string; jpeg: string }> = [];
     if (b.preview !== false) {
-      backdropPath = await resolveBackdropFile(owner, itemDir, b.backdropVersion, b.backdropTime).catch(() => undefined);
+      backdropPath = await resolveBackdropFile(caller, itemDir, b.backdropVersion, b.backdropTime).catch(() => undefined);
       const times = parsePreviewTimes(b.times);
       const maxSide = typeof b.maxSide === "number" && Number.isFinite(b.maxSide) ? b.maxSide : 768;
-      const pv = await runAnimatorPreview(owner, id, itemDir, projPath, {
+      const pv = await runAnimatorPreview(cliOwner, id, itemDir, projPath, {
         times,
         maxSide,
         transparent: meta.mode === "overlay",
         backdropPath,
-        sheetPath: animatorPreviewSheetPath(owner, id),
+        sheetPath: animatorPreviewSheetPath(animOwner, id),
         updateStills: true,
       });
       frames = pv.frames.map((f) => ({ time: f.time, label: f.label, jpeg: f.jpegBase64 }));
     }
-    announce(owner, "animator");
+    announce(animOwner, "animator");
     return c.json({
-      ...detailView(owner, meta),
+      ...detailView(animOwner, meta),
       applied: patched.applied,
       durationMs: patched.durationMs,
       frames,
@@ -903,14 +944,16 @@ animatorApp.post("/:id/patch", async (c) => {
 });
 
 animatorApp.post("/:id/preview", async (c) => {
-  const owner = c.get("user").username;
+  const caller = c.get("user").username;
   const id = c.req.param("id");
-  const meta = readAnimatorMeta(owner, id);
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  if (!animatorEngineStatus(owner).cli) {
+  const resolved = await resolveAnimatorOwner(caller, id);
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta } = resolved;
+  const cliOwner = resolveAnimatorCliOwner(caller, animOwner);
+  if (!cliOwner) {
     return c.json({ error: LAYERED_UNAVAILABLE }, 409);
   }
-  const projPath = animatorProjectPath(owner, id);
+  const projPath = animatorProjectPath(animOwner, id);
   if (!existsSync(projPath)) {
     return c.json({ error: "No animation project has been built yet." }, 404);
   }
@@ -918,31 +961,31 @@ animatorApp.post("/:id/preview", async (c) => {
   const times = parsePreviewTimes(b.times);
   const maxSide = typeof b.maxSide === "number" && Number.isFinite(b.maxSide) ? b.maxSide : 768;
   const transparent = typeof b.transparent === "boolean" ? b.transparent : meta.mode === "overlay";
-  const itemDir = animatorItemDir(owner, id);
+  const itemDir = animatorItemDir(animOwner, id);
   let backdropPath: string | undefined;
 
   try {
     if (b.backdropVersion) {
-      backdropPath = await resolveBackdropFile(owner, itemDir, b.backdropVersion, b.backdropTime);
+      backdropPath = await resolveBackdropFile(caller, itemDir, b.backdropVersion, b.backdropTime);
     }
-    const pv = await runAnimatorPreview(owner, id, itemDir, projPath, {
+    const pv = await runAnimatorPreview(cliOwner, id, itemDir, projPath, {
       times,
       maxSide,
       transparent,
       backdropPath,
-      sheetPath: animatorPreviewSheetPath(owner, id),
+      sheetPath: animatorPreviewSheetPath(animOwner, id),
       updateStills: true,
     });
-    const fresh = readAnimatorMeta(owner, id);
+    const fresh = readAnimatorMeta(animOwner, id);
     if (fresh) {
       syncMetaFromEcInfo(fresh, pv.info);
       fresh.rev += 1;
       fresh.updatedAt = Date.now();
       writeAnimatorMetaSync(fresh);
-      announce(owner, "animator");
+      announce(animOwner, "animator");
     }
     return c.json({
-      ...(fresh ? detailView(owner, fresh) : detailView(owner, meta)),
+      ...(fresh ? detailView(animOwner, fresh) : detailView(animOwner, meta)),
       frames: pv.frames.map((f) => ({ time: f.time, label: f.label, jpeg: f.jpegBase64 })),
       backdropUsed: !!backdropPath,
       durationMs: pv.durationMs,
@@ -954,7 +997,12 @@ animatorApp.post("/:id/preview", async (c) => {
   }
 });
 
-async function runEffectCraftRender(owner: string, id: string, modeOverride?: AnimationMode): Promise<{ meta: AnimatorMeta; bytes: number; durationMs: number }> {
+async function runEffectCraftRender(
+  owner: string,
+  id: string,
+  modeOverride?: AnimationMode,
+  cliOwner = owner,
+): Promise<{ meta: AnimatorMeta; bytes: number; durationMs: number }> {
   const key = keyOf(owner, id);
   if (busyEc.has(key)) throw new Error(BUSY_EC_MSG);
   const initial = readAnimatorMeta(owner, id);
@@ -974,7 +1022,7 @@ async function runEffectCraftRender(owner: string, id: string, modeOverride?: An
   announce(owner, "animator");
 
   try {
-    const rendered = await runAnimatorRender(owner, id, itemDir, projPath, outClip, {
+    const rendered = await runAnimatorRender(cliOwner, id, itemDir, projPath, outClip, {
       mode,
       sheetPath: animatorPreviewSheetPath(owner, id),
     });
@@ -1182,11 +1230,11 @@ export async function reviseAnimatorFromSymbolic(
   images?: AssistantImage[],
 ): Promise<void> {
   const edit = readEdit(editId);
-  if (edit && !(await editRole(owner, edit))) {
+  if (!edit || !(await editRole(owner, edit)) || !(await seesEdit(owner, edit))) {
     throw new Error("You do not have permission to revise this edit.");
   }
   const candidateOwners = [
-    ...new Set([owner, edit?.createdBy, edit ? ownerOf(edit) : undefined].filter((u): u is string => Boolean(u))),
+    ...new Set([owner, edit.createdBy, ownerOf(edit)].filter((u): u is string => Boolean(u))),
   ];
   let meta: AnimatorMeta | null = null;
   let animOwner = owner;
@@ -1198,13 +1246,20 @@ export async function reviseAnimatorFromSymbolic(
       break;
     }
   }
+  if (!meta) {
+    const resolved = await resolveAnimatorOwner(owner, animId);
+    if (resolved) {
+      meta = resolved.meta;
+      animOwner = resolved.animOwner;
+    }
+  }
   if (!meta) throw new Error(`Animator composition ${animId} was not found.`);
-  if (!animatorEngineStatus(owner).cli && !animatorEngineStatus(animOwner).cli) {
+  if (!resolveAnimatorCliOwner(owner, animOwner)) {
     throw new Error(LAYERED_UNAVAILABLE);
   }
   const { canStartEditTurn, isAdminHere, startEditTurn } = await import("./assistant");
   const admin = isAdminHere(owner);
-  if (edit && canStartEditTurn(owner, edit.id, admin)) {
+  if (canStartEditTurn(owner, edit.id, admin)) {
     const prompt = [
       `Revise Animator composition \`${animId}\` ("${meta.name}") for closed-first edit ${editId} (${variant}).`,
       "Use `anim_patch` to apply the reviewer's changes, visually verify with `_images`, then run `anim_render` with `file_to_review: true` so the new version lands in Review and resolves open comments.",
@@ -1223,18 +1278,20 @@ export async function reviseAnimatorFromSymbolic(
 }
 
 animatorApp.post("/:id/render", async (c) => {
-  const owner = c.get("user").username;
+  const caller = c.get("user").username;
   const id = c.req.param("id");
-  const meta = readAnimatorMeta(owner, id);
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  if (!animatorEngineStatus(owner).cli) {
+  const resolved = await resolveAnimatorOwner(caller, id);
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta } = resolved;
+  const cliOwner = resolveAnimatorCliOwner(caller, animOwner);
+  if (!cliOwner) {
     return c.json({ error: LAYERED_UNAVAILABLE }, 409);
   }
-  const projPath = animatorProjectPath(owner, id);
+  const projPath = animatorProjectPath(animOwner, id);
   if (!existsSync(projPath)) {
     return c.json({ error: "No animation project has been built yet." }, 404);
   }
-  if (busyEc.has(keyOf(owner, id))) {
+  if (busyEc.has(keyOf(animOwner, id))) {
     return c.json({ error: BUSY_EC_MSG }, 409);
   }
   const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1243,7 +1300,7 @@ animatorApp.post("/:id/render", async (c) => {
   if (meta.linkedEdit?.editId) {
     const draftName = meta.linkedEdit.draft || "v1";
     if (!DRAFT.test(draftName)) return c.json({ error: "Invalid linkedEdit draft" }, 400);
-    const auth = await authorizeLinkedEdit(owner, { ...meta.linkedEdit, draft: draftName });
+    const auth = await authorizeLinkedEdit(caller, { ...meta.linkedEdit, draft: draftName });
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
   }
   const isStandaloneCutaway =
@@ -1257,14 +1314,14 @@ animatorApp.post("/:id/render", async (c) => {
         ? b.file_to_review
         : isStandaloneCutaway;
   try {
-    const res = await runEffectCraftRender(owner, id, modeOverride);
+    const res = await runEffectCraftRender(animOwner, id, modeOverride, cliOwner);
     let review: { editId: string; variant: string; assetId: string; versionN: number } | undefined;
     if (fileToReview) {
-      const outClip = animatorClipPath(owner, id, res.meta.mode, false);
-      review = await fileAnimatorRenderToReview(owner, res.meta, outClip);
+      const outClip = animatorClipPath(animOwner, id, res.meta.mode, false);
+      review = await fileAnimatorRenderToReview(caller, res.meta, outClip);
     }
     return c.json({
-      ...detailView(owner, res.meta),
+      ...detailView(animOwner, res.meta),
       bytes: res.bytes,
       durationMs: res.durationMs,
       ...(review ? { review } : {}),
@@ -1359,20 +1416,22 @@ animatorApp.post("/:id/open", async (c) => {
 });
 
 animatorApp.get("/:id/project", async (c) => {
-  const owner = c.get("user").username;
-  const meta = readAnimatorMeta(owner, c.req.param("id"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  const file = animatorProjectPath(owner, meta.id);
+  const caller = c.get("user").username;
+  const resolved = await resolveAnimatorOwner(caller, c.req.param("id"));
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta } = resolved;
+  const file = animatorProjectPath(animOwner, meta.id);
   if (!existsSync(file)) return c.json({ error: "Not found" }, 404);
   const baseName = meta.name.replace(/[\\/\x00-\x1f]+/g, " ").trim().slice(0, 64) || "animation";
   return sendFile(c, file, "application/json", `${baseName}.ecproj`, "no-store");
 });
 
 animatorApp.get("/:id/preview.jpg", async (c) => {
-  const owner = c.get("user").username;
-  const meta = readAnimatorMeta(owner, c.req.param("id"));
-  if (!meta) return c.json({ error: "Not found" }, 404);
-  const bytes = await readFile(animatorPreviewSheetPath(owner, meta.id)).catch(() => null);
+  const caller = c.get("user").username;
+  const resolved = await resolveAnimatorOwner(caller, c.req.param("id"));
+  if (!resolved) return c.json({ error: "Not found" }, 404);
+  const { animOwner, meta } = resolved;
+  const bytes = await readFile(animatorPreviewSheetPath(animOwner, meta.id)).catch(() => null);
   if (!bytes) return c.json({ error: "Not found" }, 404);
   return new Response(bytes, { headers: { ...FILE_HEADERS, "Content-Type": "image/jpeg", "Cache-Control": "no-store" } });
 });

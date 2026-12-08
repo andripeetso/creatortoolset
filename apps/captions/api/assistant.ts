@@ -3316,9 +3316,10 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
   chat.messages.push(...(again ? [] : [asked]), reply);
+  const effectiveContext = input.context ?? chatContextOf(chat);
   if (chat.messages.length === 2 && chat.title === undefined && chat.id && namesOn()) {
     const attachments = [...files.map((f) => f.name), ...adds.map((a) => a.name), ...input.paths, ...input.local, ...input.images.map((im) => im.name), ...input.refs.map((r) => r.title)];
-    void nameChat(u.username, chat.id, { text: input.text, project: project?.name, page: input.context?.title, visible: input.context?.visible, quote: input.context?.selection, attachments }, chat.ai);
+    void nameChat(u.username, chat.id, { text: input.text, project: project?.name, page: effectiveContext?.title, visible: effectiveContext?.visible, quote: effectiveContext?.selection, attachments }, chat.ai);
   }
   // every turn goes through the queue: one with nothing ahead and its videos in starts in this call (Stop counts on that)
   if (input.context?.path) chat.context = keptContext(input.context);
@@ -3327,7 +3328,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     // its videos are the question's own: Retry sends only the words
     files: again ? (again.files ?? []).map((f) => f.id) : input.fileIds,
     pasted: input.pasted,
-    ...(input.context ? { context: input.context } : {}),
+    ...(effectiveContext ? { context: effectiveContext } : {}),
     url: `${publicOrigin(c)}/api/mcp`,
     admin: u.role === "admin",
     at: now,

@@ -816,4 +816,45 @@ describe("standalone Animator API", () => {
       resetEffectCraftCache();
     }
   });
+
+  it("allows workspace teammates to GET and PATCH a linked animation while returning 404 to outsiders", async () => {
+    const { createEdit } = await import("./editor/store");
+    const { homeOf } = await import("./library/access");
+    const { createWorkspace, addMember } = await import("./lib/workspaces");
+
+    await login("team_a");
+    await login("team_b");
+    await login("outsider_c");
+
+    const projRes = await call("team_a", "POST", "/api/workshop/projects", { name: "Shared Studio Project" });
+    expect(projRes.status).toBe(201);
+    const { id: projectId } = (await projRes.json()) as { id: string };
+
+    const ws = createWorkspace("team_a", "Shared Studio", { plan: "team" });
+    addMember(ws, "team_b", { rbacRole: "editor", workspaces: [projectId] });
+
+    const edit = await createEdit("team_a", { name: "Shared Cut" }, false, projectId, homeOf("team_a"));
+    expect(edit).toBeTruthy();
+
+    const created = await call("team_a", "POST", "/api/animator", {
+      name: "Shared Lower Third",
+      text: "Hello Team",
+      linkedEdit: { editId: edit!.id, draft: "v1" },
+    });
+    expect(created.status).toBe(201);
+    const { item } = (await created.json()) as { item: { id: string; name: string } };
+
+    // Teammate B in the same workspace can GET and PATCH the linked animation
+    const bGet = await call("team_b", "GET", `/api/animator/${item.id}`);
+    expect(bGet.status).toBe(200);
+    expect(((await bGet.json()) as { item: { id: string } }).item.id).toBe(item.id);
+
+    const bPatch = await call("team_b", "PATCH", `/api/animator/${item.id}`, { name: "Updated By Teammate B" });
+    expect(bPatch.status).toBe(200);
+    expect(((await bPatch.json()) as { item: { name: string } }).item.name).toBe("Updated By Teammate B");
+
+    // Unrelated user C outside the workspace gets 404 on GET and PATCH
+    expect((await call("outsider_c", "GET", `/api/animator/${item.id}`)).status).toBe(404);
+    expect((await call("outsider_c", "PATCH", `/api/animator/${item.id}`, { name: "Blocked" })).status).toBe(404);
+  });
 });

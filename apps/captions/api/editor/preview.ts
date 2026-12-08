@@ -1561,14 +1561,24 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   // Deterministic pre-file audio QC on all cuts that bypass critiqueStep (/cut, /render, /intent/*, PUT /timeline)
   let audioQc = await analyzeAudioQc(out, { durationS: durS, hasAudioClips: timelineHasAudio(d.timeline), signal });
   if (signal.aborted) return;
-  if (!audioQc.unchecked && audioQc.issues.some((i) => i.code === "CLIPPING" || i.code === "SFX_SPIKE")) {
+  if (!d.audioQcRetried && !audioQc.unchecked && audioQc.issues.some((i) => i.code === "CLIPPING" || i.code === "SFX_SPIKE")) {
     const { fixAudioIssues } = await import("./critique");
     const fixed = fixAudioIssues(d.timeline, audioQc);
     if (fixed.changed) {
-      await saveDraft(edit.id, variant, (d = { ...d, timeline: fixed.timeline, notes: [...d.notes, ...fixed.notes] }));
+      const needsSound = Boolean(stems || soundDue(edit));
+      await saveDraft(
+        edit.id,
+        variant,
+        (d = {
+          ...d,
+          timeline: fixed.timeline,
+          notes: [...d.notes, ...fixed.notes],
+          ...(needsSound ? { audioQcRetried: true as const } : {}),
+        }),
+      );
       // If voice stems were active (or sound step applies), stemsKey changed with the new gain:
-      // re-run soundStep to rebuild enhanced stems instead of filing raw un-enhanced voice audio.
-      if (stems || soundDue(edit)) {
+      // re-run soundStep once to rebuild enhanced stems instead of filing raw un-enhanced voice audio.
+      if (needsSound) {
         enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "sound", job.actor, true, "edit_jobs");
         return;
       }
@@ -1585,10 +1595,13 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
       if (signal.aborted) return;
     }
   }
+  const hadAudioQcRetried = Boolean(d.audioQcRetried);
+  const { audioQcRetried: _aqr, ...cleanDraft } = d;
+  d = cleanDraft;
   const prevNotes = d.notes.filter((n) => !n.startsWith(AUDIO_QC_NOTE));
   if (audioQc.unchecked) {
     const uncheckedNote = `${AUDIO_QC_NOTE}unchecked (${audioQc.error ?? "analysis unavailable"})`;
-    if (!d.notes.includes(uncheckedNote)) {
+    if (!d.notes.includes(uncheckedNote) || hadAudioQcRetried) {
       await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, uncheckedNote] }));
     }
   } else {
@@ -1606,7 +1619,7 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
         round: d.critique?.round ?? 1,
       };
       await markDraft(edit.id, variant, (d = { ...d, notes: [...prevNotes, qcNote], critique: nextCritique }));
-    } else if (hadStaleQcNote || hadStaleQcFail) {
+    } else if (hadStaleQcNote || hadStaleQcFail || hadAudioQcRetried) {
       const nextCritique = d.critique
         ? { ...d.critique, fails: nonQcFails, ok: nonQcFails.length === 0 && !d.critique.flow }
         : undefined;

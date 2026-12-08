@@ -291,6 +291,8 @@ export interface DraftFile {
   due?: 1 | 2;
   /** on-demand critique (POST /:id/drafts/:name/critique): runs critiqueStep without re-filing a duplicate Review version */
   critiqueOnly?: true;
+  /** one-shot guard set when pre-file audio QC auto-fix re-queues soundStep so clipping cannot loop preview -> sound -> preview */
+  audioQcRetried?: true;
   /** the look at this cut before Review: the shots that don't hold up */
   critique?: Critique;
   /** the look, or the fix after it, could not be made (a usage limit, no AI connected, a failure): the cut went to

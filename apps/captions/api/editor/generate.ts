@@ -7,6 +7,7 @@ import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
 import type { GenSpec } from "../../contracts/edit-plan";
 import { resolveFontsDir } from "../export";
 import { ffmpegCommand } from "../ffmpeg-runtime";
+import { isCloud } from "../lib/env";
 import { atomically, ffmpeg, ffmpegSlot, heavyMediaSlot, writeJsonAtomic } from "../library/media/run";
 import { normalizeCardCues, type CardCue } from "./cards/state";
 
@@ -1176,6 +1177,7 @@ export async function renderCardsOnServer(
   signal?: AbortSignal,
   opts?: ServerCardRenderOptions,
 ): Promise<ServerCardRenderResult> {
+  if (isCloud()) throw new Error("Server card rendering is disabled on Cloud");
   await mkdir(outDir, { recursive: true });
   if (opts?.forceFallback) {
     return renderCardsWithCanvasFallback(draw, outDir, signal);
@@ -1754,6 +1756,7 @@ export async function tileAndFitLookSheet(
   maxSide: number,
   maxBytes: number,
 ): Promise<void> {
+  if (isCloud()) throw new Error("Local card sheet rendering is disabled on Cloud");
   await ffmpeg(["-y", "-framerate", "1", "-i", path.join(dir, "%03d.png"), "-vf", `scale=540:${h},tile=${cols}x${rows}`, "-frames:v", "1", sheetPng]);
   for (let s = maxSide; s >= 64; s = Math.round(s * 0.7)) {
     for (const q of [3, 6, 10, 16, 24, 31]) {

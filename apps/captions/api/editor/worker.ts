@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { CARDS_DRAW_KIND, type DeviceJob } from "../../contracts/devices";
 import { isLimitLine, limitLine } from "../../contracts/plans";
@@ -24,6 +25,7 @@ import type { Device } from "../../contracts/providers";
 import { passesDone } from "./passes";
 import { syncReviewMaterializingFlag } from "./materialize";
 import { editLeaves, markStart } from "./preview";
+import { reviseReqPath } from "./revise";
 import { draining } from "../server-update";
 import { DRAFT, draftNames, editRole, editSources, markDraftSync, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
 
@@ -106,11 +108,12 @@ export function stopEdit(editId: string): void {
   for (const r of running.values()) if (r.edit === editId) r.ctl.abort();
   for (const name of draftNames(editId)) {
     if (!DRAFT.test(name)) continue;
+    rmSync(reviseReqPath(editId, name), { force: true });
     const d = readDraft(editId, name);
     if (!d) continue;
     const hasPendingRev = Boolean(d.symbolic?.pendingRevision);
-    if (d.critiqueOnly || d.due || hasPendingRev) {
-      const { critiqueOnly: _co, due: _due, ...rest } = d;
+    if (d.critiqueOnly || d.due || d.audioQcRetried || hasPendingRev) {
+      const { critiqueOnly: _co, due: _due, audioQcRetried: _aqr, ...rest } = d;
       if (hasPendingRev && rest.symbolic) {
         const { pendingRevision: _pr, ...cleanSymbolic } = rest.symbolic;
         rest.symbolic = cleanSymbolic;
@@ -139,6 +142,13 @@ export const markRead = (edit: EditMeta) => saveStep(edit.id, "read", { at: Math
  * does (routes.ts). That version's script reads it, so it is asked for once.
  */
 function queueNext(db: DatabaseSync, job: JobRow, edit: EditMeta, variant: string): void {
+  if (
+    job.kind === "preview" &&
+    variant &&
+    db.prepare(`SELECT 1 FROM ${T} WHERE version_id = ? AND kind = 'sound' AND state IN ('queued', 'running') LIMIT 1`).get(`${edit.id}:${variant}`)
+  ) {
+    return;
+  }
   const draft = job.kind === "preview" || job.kind === "file" ? readDraft(edit.id, variant) : null;
   const due = job.kind === "preview" && !!(draft?.due || draft?.critiqueOnly);
   const hasCards = job.kind === "broll" && !!variant && !!readCards(edit.id, variant)?.cards?.length;

@@ -1079,4 +1079,34 @@ describe("enrichMessages symbolic guards & edit-turn pendingRevision cleanup", (
       vi.unstubAllEnvs();
     }
   });
+
+  it("inherits persisted edit chat context in sendTurn on POST /api/editor/chat without explicit context", async () => {
+    const { pageOfTurn } = await import("./assistant");
+    const { createEdit } = await import("./editor/store");
+    const { jobTurn } = await import("./auth");
+
+    const edit = await createEdit("ana", { name: "Scoped Editor Chat" }, false, undefined, "ana");
+    expect(edit).toBeTruthy();
+
+    const cookie = await cookieOf("ana");
+    const res = await app.request("/api/editor/chat", {
+      method: "POST",
+      ...json({ edit: edit!.id, text: "Trim intro" }, { cookie }),
+    });
+    expect(res.status).toBe(202);
+
+    const job = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as {
+      id: string;
+      mcp?: { token: string };
+    };
+    expect(job.mcp?.token).toBeTruthy();
+    const turnId = jobTurn(`Bearer ${job.mcp!.token}`);
+    expect(pageOfTurn(turnId)?.path).toBe(`/editor/${encodeURIComponent(edit!.id)}`);
+
+    // Cleanly finish the turn so subsequent tests have an idle relay queue
+    await app.request(`/api/devices/relay/${job.id}/done`, {
+      method: "POST",
+      ...json({ text: "Trimmed." }, { authorization: `Bearer ${mac.token}` }),
+    });
+  });
 });

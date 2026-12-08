@@ -89,9 +89,9 @@ export const PICTURE_WAIT_MS = 60_000;
  * on (a picture is processing too). True when made; else the line why not (no computer can take it now, or it could
  * not be read).
  */
-export async function pictureMade(actor: string, input: PictureInput, waitMs = PICTURE_WAIT_MS): Promise<true | string> {
+export async function pictureMade(actor: string, input: PictureInput, waitMs = PICTURE_WAIT_MS, workspace: string | null = null): Promise<true | string> {
   try {
-    const r = await startTask("picture", input.to, actor, null, input);
+    const r = await startTask("picture", input.to, actor, workspace, input);
     if (r.state === "queued") {
       if (r.line) return r.line;
       if ((await awaitTask(r.id, waitMs)) !== "done") return taskFor("picture", input.to)?.state === "failed" ? "That picture could not be read" : FRAME_SOON;

@@ -2546,4 +2546,29 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     expect(jpg[1]).toBe(0xd8);
     expect(jpg.length).toBeGreaterThan(200);
   }, 30_000);
+
+  it("refuses local lookSheet and tileAndFitLookSheet fallback on Cloud", async () => {
+    const { lookSheet } = await import("./step");
+    const { Waiting } = await import("../analyze");
+    const { tileAndFitLookSheet } = await import("../generate");
+    const { cardFile } = await import("./state");
+    const { createCanvas } = await import("@napi-rs/canvas");
+    const editId = `cloud_sheet_${Date.now()}`;
+    const c = createCanvas(320, 180);
+    const png = c.toBuffer("image/png");
+    for (const s of ["first", "middle", "last"] as const) {
+      const f = cardFile(editId, "v1", "c1", s)!;
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, png);
+    }
+    vi.stubEnv("CT_SERVER", "cloud");
+    try {
+      await expect(lookSheet("no_mac_user", editId, "v1", ["c1"], 1920, 1080, true)).rejects.toBeInstanceOf(Waiting);
+      await expect(
+        tileAndFitLookSheet(path.dirname(cardFile(editId, "v1", "c1", "first")!), "/tmp/x.png", "/tmp/x.jpg", 304, 3, 1, 2048, 600_000),
+      ).rejects.toThrow(/disabled on Cloud/i);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

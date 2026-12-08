@@ -95,12 +95,37 @@ const ALLOWED_SANDBOX_FILTERS: ReadonlySet<string> = new Set([
 
 const FORBIDDEN_OPTION_KEYS: ReadonlySet<string> = new Set([
   "stats_file", "log_path", "model", "textfile", "fontfile", "psfile",
-  "file", "filename", "cmd", "commands",
+  "reload", "file", "filename", "cmd", "commands",
 ]);
 const FORBIDDEN_OPTION_KEY_RE =
-  /(?<![a-z0-9])(?:stats_file|log_path|model|textfile|fontfile|psfile|file|filename|cmd|commands)\s*=/i;
+  /(?<![a-z0-9])(?:stats_file|log_path|model|textfile|fontfile|psfile|reload|file|filename|cmd|commands)\s*=/i;
 const FORBIDDEN_PROTOCOL_RE = /(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):/i;
-const FS_PATH_VALUE_RE = /^['"]?(?:\/|[a-zA-Z]:[\\/])/;
+const FS_PATH_VALUE_RE = /^(?:~|[\\/]|[a-zA-Z]:[\\/])/;
+const PATH_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+
+/**
+ * File-capable allowlisted filters require explicit allowlisted `key=value` options (blocking positional
+ * file arguments such as `drawtext=::/etc/passwd` or `curves=::::::/data/users.acv`).
+ */
+const STRICT_NAMED_OPTIONS: Record<string, ReadonlySet<string>> = {
+  drawtext: new Set([
+    "text", "fontcolor", "fontcolor_expr", "fontsize", "x", "y",
+    "box", "boxcolor", "boxborderw", "boxw", "boxh",
+    "borderw", "bordercolor", "shadowx", "shadowy", "shadowcolor",
+    "alpha", "fix_bounds", "line_spacing", "text_align", "y_align", "tabsize",
+    "timecode", "timecode_rate", "rate", "tc24hmax", "start_number",
+    "expansion", "basetime", "enable", "font",
+  ]),
+  curves: new Set([
+    "preset", "master", "m", "red", "r", "green", "g", "blue", "b", "all", "interp", "enable",
+  ]),
+};
+
+/** Built-in FFmpeg `curves` preset names allowed as a sole positional shorthand (e.g. `curves=vintage`). */
+const CURVES_PRESETS: ReadonlySet<string> = new Set([
+  "none", "color_negative", "cross_process", "darker", "increase_contrast",
+  "lighter", "linear_contrast", "medium_contrast", "negative", "strong_contrast", "vintage",
+]);
 
 function splitFilterTokens(src: string, delimiters: string): string[] {
   const out: string[] = [];
@@ -144,10 +169,64 @@ function splitFilterTokens(src: string, delimiters: string): string[] {
   return out;
 }
 
+function findUnquotedEquals(src: string): number {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (!inSingle && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") inSingle = !inSingle;
+    else if (!inSingle && ch === '"') inDouble = !inDouble;
+    else if (!inSingle && !inDouble && ch === "=") return i;
+  }
+  return -1;
+}
+
+/** Strips outer matching quotes and FFmpeg backslash escapes (up to 4 passes for nested filtergraph unescaping). */
+function unescapeFfmpegValue(raw: string): string {
+  let cur = raw.trim();
+  for (let pass = 0; pass < 4; pass++) {
+    let next = cur;
+    if (
+      (next.length >= 2 && next.startsWith("'") && next.endsWith("'")) ||
+      (next.length >= 2 && next.startsWith('"') && next.endsWith('"'))
+    ) {
+      next = next.slice(1, -1);
+    }
+    let out = "";
+    let escaped = false;
+    for (let i = 0; i < next.length; i++) {
+      const ch = next[i]!;
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      out += ch;
+    }
+    if (escaped) out += "\\";
+    out = out.trim();
+    if (out === cur) break;
+    cur = out;
+  }
+  return cur;
+}
+
 /** Validates an FFmpeg `filter_complex` against a strict pure-transform filter allowlist and option-key denylist. */
 export function validateSandboxFilterComplex(filterComplex: string): void {
   if (
-    filterComplex.includes("..") ||
     FORBIDDEN_PROTOCOL_RE.test(filterComplex) ||
     FORBIDDEN_OPTION_KEY_RE.test(filterComplex)
   ) {
@@ -163,19 +242,8 @@ export function validateSandboxFilterComplex(filterComplex: string): void {
       .trim();
     if (!stripped) continue;
 
-    // Split filter name from optional `=args` (respecting quotes)
-    let eqIdx = -1;
-    let inSingle = false;
-    let inDouble = false;
-    for (let i = 0; i < stripped.length; i++) {
-      const ch = stripped[i]!;
-      if (!inDouble && ch === "'") inSingle = !inSingle;
-      else if (!inSingle && ch === '"') inDouble = !inDouble;
-      else if (!inSingle && !inDouble && ch === "=") {
-        eqIdx = i;
-        break;
-      }
-    }
+    // Split filter name from optional `=args` (respecting quotes and escapes)
+    const eqIdx = findUnquotedEquals(stripped);
     const rawName = (eqIdx >= 0 ? stripped.slice(0, eqIdx) : stripped).trim();
     if (!rawName || rawName.includes("\\") || !/^[a-z0-9_]+(?:@[a-z0-9_]+)?$/i.test(rawName)) {
       throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (invalid filter "${rawName}").`);
@@ -188,33 +256,55 @@ export function validateSandboxFilterComplex(filterComplex: string): void {
     if (eqIdx >= 0) {
       const rawArgs = stripped.slice(eqIdx + 1);
       const argTokens = splitFilterTokens(rawArgs, ":");
+      const strictAllowedKeys = STRICT_NAMED_OPTIONS[baseName];
       for (const tok of argTokens) {
         const trimmed = tok.trim();
         if (!trimmed) continue;
-        // Find first unquoted '=' to separate option key from option value
-        let optEq = -1;
-        let sQ = false;
-        let dQ = false;
-        for (let i = 0; i < trimmed.length; i++) {
-          const ch = trimmed[i]!;
-          if (!dQ && ch === "'") sQ = !sQ;
-          else if (!sQ && ch === '"') dQ = !dQ;
-          else if (!sQ && !dQ && ch === "=") {
-            optEq = i;
-            break;
-          }
-        }
+        // Find first unquoted/unescaped '=' to separate option key from option value
+        const optEq = findUnquotedEquals(trimmed);
         if (optEq >= 0) {
           const key = trimmed.slice(0, optEq).trim();
+          const keyLower = key.toLowerCase();
           const val = trimmed.slice(optEq + 1).trim();
-          if (!key || key.includes("\\") || !/^[a-z0-9_]+$/i.test(key) || FORBIDDEN_OPTION_KEYS.has(key.toLowerCase())) {
+          if (
+            !key ||
+            key.includes("\\") ||
+            !/^[a-z0-9_]+$/i.test(key) ||
+            FORBIDDEN_OPTION_KEYS.has(keyLower) ||
+            (strictAllowedKeys && !strictAllowedKeys.has(keyLower))
+          ) {
             throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (forbidden option "${key}").`);
           }
-          if (FS_PATH_VALUE_RE.test(val)) {
-            throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (path argument on "${key}").`);
+          const unescaped = unescapeFfmpegValue(val);
+          if (FORBIDDEN_PROTOCOL_RE.test(unescaped)) {
+            throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (protocol on "${key}").`);
           }
-        } else if (FS_PATH_VALUE_RE.test(trimmed)) {
-          throw new Error("Sandbox rejected unsafe file/network directive in filterComplex (path argument).");
+          if (baseName === "drawtext" && keyLower === "expansion" && unescaped !== "none" && unescaped !== "normal") {
+            throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (unsupported drawtext expansion "${unescaped}").`);
+          }
+          if (!(baseName === "drawtext" && keyLower === "text")) {
+            if (FS_PATH_VALUE_RE.test(unescaped) || PATH_TRAVERSAL_RE.test(unescaped)) {
+              throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (path argument on "${key}").`);
+            }
+          }
+        } else {
+          const unescaped = unescapeFfmpegValue(trimmed);
+          if (strictAllowedKeys) {
+            const allowCurvesPreset =
+              baseName === "curves" &&
+              argTokens.length === 1 &&
+              CURVES_PRESETS.has(unescaped.toLowerCase());
+            if (!allowCurvesPreset) {
+              throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (positional argument on "${baseName}").`);
+            }
+          }
+          if (
+            FORBIDDEN_PROTOCOL_RE.test(unescaped) ||
+            FS_PATH_VALUE_RE.test(unescaped) ||
+            PATH_TRAVERSAL_RE.test(unescaped)
+          ) {
+            throw new Error("Sandbox rejected unsafe file/network directive in filterComplex (path argument).");
+          }
         }
       }
     }

@@ -624,11 +624,10 @@ export function fixAudioIssues(
     } else if (issue.code === "CLIPPING") {
       const overshoot = qc.truePeakDbtp !== null ? Math.max(0, qc.truePeakDbtp - AUDIO_QC_THRESHOLDS.clippingDbtp) : 1;
       const delta = -Math.max(3, Math.min(8, Math.ceil(overshoot + 2)));
-      let targets = findTargets(nonVoiceTracks, issue.atS);
-      if (!targets.length) targets = findTargets(nonVoiceTracks, undefined);
-      if (!targets.length) targets = findTargets(["A1"], issue.atS);
-      if (!targets.length) targets = findTargets(["A1"], undefined);
-      const count = applyDelta(targets, delta);
+      let count = applyDelta(findTargets(nonVoiceTracks, issue.atS), delta);
+      if (!count) count = applyDelta(findTargets(nonVoiceTracks, undefined), delta);
+      if (!count) count = applyDelta(findTargets(["A1"], issue.atS), delta);
+      if (!count) count = applyDelta(findTargets(["A1"], undefined), delta);
       if (count > 0) {
         notes.push(
           `Audio QC auto-fix: trimmed ${count} audio clip${count === 1 ? "" : "s"} by ${delta} dB (${issue.code}${issue.atS !== undefined ? ` at ${issue.atS.toFixed(2)}s` : ""})`,

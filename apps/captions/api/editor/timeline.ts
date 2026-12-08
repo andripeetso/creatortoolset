@@ -478,10 +478,23 @@ export async function draftStep({ edit, job, variant, signal }: StepContext): Pr
   if (!timeline.tracks.V1.items.length) throw new Error(`No speech found in ${version.title}'s takes`);
   if (edit.intro) timeline = introduced(timeline, edit.intro, plan.plans.indexOf(version), plan.plans.length, notes);
   // a cut the AI made: looked at and checked before Review (critique.ts)
+  const prevSymbolic = readDraft(edit.id, version.name)?.symbolic;
   await saveDraft(edit.id, version.name, {
     timeline,
     notes,
     due: 1,
+    ...(prevSymbolic?.pendingRevision
+      ? {
+          symbolic: {
+            generator: prevSymbolic.generator ?? "closed_pipeline",
+            materialized: true,
+            manifestRef: prevSymbolic.manifestRef ?? `drafts/${version.name}.manifest.json`,
+            editId: edit.id,
+            variant: version.name,
+            pendingRevision: prevSymbolic.pendingRevision,
+          },
+        }
+      : {}),
   });
   await clearPasses(edit.id, version.name); // cut again: its passes start over
   // a cut with no picture: its B-roll is its picture, laid with the first cut and never a pass to wait for (engine.ts nextFor)

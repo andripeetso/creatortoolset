@@ -579,6 +579,26 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     }
   });
 
+  it("E2E-8b: blocks positional drawtext/curves file-read bypasses and backslash-escaped paths while allowing ellipsis text", () => {
+    for (const bad of [
+      "[0:v]drawtext=::\\/data\\/users.json:fontcolor=white:fontsize=24[v]",
+      "[0:v]drawtext=\\/etc\\/passwd[v]",
+      "[0:v]curves=::::::\\/data\\/users.acv[v]",
+      "[0:v]drawtext=textfile=\\/data\\/users.json[v]",
+      "[0:v]scale=w=..\\/secret[v]",
+      "[0:v]drawtext=text='hi':reload=1[v]",
+    ]) {
+      expect(() => validateSandboxFilterComplex(bad)).toThrow(/unsafe file\/network directive/i);
+    }
+
+    for (const good of [
+      "[0:v]drawtext=text='Coming soon...':fontcolor=white:fontsize=36:x=(w-text_w)/2:y=(h-text_h)/2[v]",
+      "[0:v]curves=preset=vintage[v]",
+    ]) {
+      expect(() => validateSandboxFilterComplex(good)).not.toThrow();
+    }
+  });
+
   it("E2E-9: invalid variant names, unmounted foreign symbol src/bakedAssetRef, and MCP viewOnly users are rejected/sanitized", async () => {
     for (const badVariant of ["hero", "v10", "../x"]) {
       await expect(

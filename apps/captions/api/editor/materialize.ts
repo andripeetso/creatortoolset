@@ -37,7 +37,7 @@ import { frameForMode } from "./framing";
 import { safeEditFile } from "./media";
 import { renderChunkedSfxMix } from "./plan-render";
 import { localFiles } from "./preview";
-import { wordsFor } from "./revise";
+import { reviseReqPath, wordsFor } from "./revise";
 import { SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
 import {
   DRAFT,
@@ -1569,6 +1569,7 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
         }
         throw saveErr;
       }
+      await rm(reviseReqPath(editId, variant), { force: true }).catch(() => {});
 
       const rev = readStep(editId, "review")?.[variant];
       if (rev) {

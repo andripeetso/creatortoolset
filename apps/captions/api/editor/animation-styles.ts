@@ -298,21 +298,46 @@ export async function deleteAnimation(username: string, id: string, kind: StyleK
  * then the size, until it fits. Made by the `picture` task (work/tasks/frames.ts): on one of `actor`'s computers unless
  * the server's video work is on. True when made, else the line why not.
  */
-export const fitJpeg = (actor: string, src: string, out: string, side: number, bytes: number): Promise<true | string> =>
-  pictureMade(actor, { files: { src }, out: [], ext: "jpg", to: out, fit: { side, bytes } });
+export const fitJpeg = (
+  actor: string,
+  src: string,
+  out: string,
+  side: number,
+  bytes: number,
+  workspaceId?: string | null,
+): Promise<true | string> =>
+  pictureMade(
+    actor,
+    { files: { src }, out: [], ext: "jpg", to: out, fit: { side, bytes } },
+    undefined,
+    workspaceId ?? workspaceScope.getStore()?.id ?? null,
+  );
 
 /**
  * Tiles the numbered pictures in `dir` (001.png, …) into one sheet at `out`, each 540 wide and `h` high, `cols` × `rows`:
  * the cards' stills a Mac drew, for the look call (cards/step.ts lookSheet), by the `picture` task as fitJpeg.
  */
-export const tilePictures = (actor: string, dir: string, out: string, h: number, cols: number, rows: number): Promise<true | string> =>
-  pictureMade(actor, {
-    files: Object.fromEntries(readdirSync(dir).filter((n) => /^\d{3}\.png$/.test(n)).map((n) => [n, path.join(dir, n)])),
-    out: [],
-    ext: "png",
-    to: out,
-    tile: { h, cols, rows },
-  });
+export const tilePictures = (
+  actor: string,
+  dir: string,
+  out: string,
+  h: number,
+  cols: number,
+  rows: number,
+  workspaceId?: string | null,
+): Promise<true | string> =>
+  pictureMade(
+    actor,
+    {
+      files: Object.fromEntries(readdirSync(dir).filter((n) => /^\d{3}\.png$/.test(n)).map((n) => [n, path.join(dir, n)])),
+      out: [],
+      ext: "png",
+      to: out,
+      tile: { h, cols, rows },
+    },
+    undefined,
+    workspaceId ?? workspaceScope.getStore()?.id ?? null,
+  );
 
 /**
  * Adds the picture at `src` to a style, made small (PICTURE_MAX_SIDE, PICTURE_MAX_BYTES). An inspiration over

@@ -1234,6 +1234,186 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     expect(sentPrompt).toContain("TRIM_TAIL -10f");
     expect(existsSync(reqPath)).toBe(false);
   });
+
+  it("preserves symbolic.pendingRevision in speech-led draftStep without leaving draft unmaterialized so fileInReview resolves comments (Task 4)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { isSymbolicUnmaterialized } = await import("../../contracts/closed-manifest");
+    const { saveTranscript } = await import("../library/transcribe");
+    const { ENERGY_PER_SECOND, energyFile } = await import("./analyze");
+    const { draftStep } = await import("./timeline");
+    const { fileInReview, previewFile } = await import("./preview");
+    const { ffmpeg } = await import("../library/media/run");
+
+    const db = libraryDb();
+    const words = [
+      { w: "we", s: 0.5, e: 0.75 },
+      { w: "roll.", s: 0.85, e: 1.1 },
+    ];
+    const probe = { duration: 4, width: 1080, height: 1920, fps: 25, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "aac" };
+    db.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES ('ast_t4', 'lib_s', 'video', 'Take T4', 'maker', 0, NULL)").run();
+    db.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES ('ver_t4', 'ast_t4', 1, 'k_t4', 1, 'sha_t4', ?, 'ready', 'maker', 0)").run(JSON.stringify(probe));
+    saveTranscript(db, "ver_t4", "deepgram", "en", [], words);
+    const energy = new Float32Array(4 * ENERGY_PER_SECOND);
+    for (const w of words) energy.fill(0.5, Math.round(w.s * ENERGY_PER_SECOND), Math.round(w.e * ENERGY_PER_SECOND));
+    mkdirSync(path.dirname(energyFile("ver_t4")), { recursive: true });
+    writeFileSync(energyFile("ver_t4"), energy);
+
+    const createRes = await call("POST", "/api/editor", { name: "Closed Pipeline Pending Rev", sources: ["ver_t4"] });
+    const { id } = (await createRes.json()) as { id: string };
+
+    await saveStep(id, "analysis", {
+      sentences: [{ n: 1, src: "ver_t4", text: "we roll.", s: 0.5, e: 1.1, w0: 0, w1: 1 }],
+      notes: [],
+    });
+    await saveStep(id, "plan", {
+      lines: [{ id: "L1", text: "we roll", takes: [{ first: 1, last: 1, score: 1 }] }],
+      plans: [{ name: "v1", title: "Main Cut", lines: [{ line: "L1", take: { first: 1, last: 1, score: 1 } }] }],
+      notes: [],
+    });
+
+    // Seed Review asset v1 with an open comment tied to pendingRevision
+    const assetId = "44444444-4444-4444-8444-444444444444";
+    const revDir = path.join(dir, "review", assetId);
+    mkdirSync(revDir, { recursive: true });
+    writeFileSync(
+      path.join(revDir, "meta.json"),
+      JSON.stringify({
+        id: assetId,
+        workspaceId: "maker",
+        owner: "maker",
+        name: "Closed Pipeline v1",
+        title: "Closed Pipeline v1",
+        createdBy: "maker",
+        createdAt: Date.now(),
+        approval: { status: "needs_review" },
+        versions: [{ n: 1, name: "cut.mp4", mime: "video/mp4", bytes: 1024, uploadedAt: 1000, status: "ready", timeline: true, draft: { edit: id, name: "v1" } }],
+      }),
+    );
+    writeFileSync(
+      path.join(revDir, "comments.json"),
+      JSON.stringify([
+        {
+          id: "cmt_t4_1",
+          version: 1,
+          author: "reviewer",
+          text: "Tighten the opening pause",
+          t: 0.2,
+          createdAt: 1000,
+          resolved: false,
+        },
+      ]),
+    );
+    await saveStep(id, "review", { v1: { assetId, n: 1 } });
+
+    await saveDraft(id, "v1", {
+      timeline: stubTimeline(),
+      notes: [],
+      symbolic: {
+        generator: "closed_pipeline",
+        materialized: false,
+        manifestRef: "drafts/v1.manifest.json",
+        pendingRevision: {
+          assetId,
+          fromVersion: 1,
+          commentIds: ["cmt_t4_1"],
+          queuedAt: Date.now(),
+        },
+      },
+    });
+
+    await draftStep({
+      edit: readEdit(id)!,
+      variant: "v1",
+      job: { id: 501, workspace_id: "maker", edit_id: id, version_id: `${id}:v1`, kind: "draft", state: "running", actor: "maker", attempts: 1, error: null, created_at: 0, lease_until: null, line: null } as never,
+      signal: new AbortController().signal,
+    });
+
+    const drafted = readDraft(id, "v1")!;
+    expect(isSymbolicUnmaterialized(drafted.symbolic)).toBe(false);
+    expect(drafted.symbolic?.pendingRevision?.commentIds).toEqual(["cmt_t4_1"]);
+
+    // When v2 lands via fileInReview, the open Review comment resolves automatically
+    const pvPath = previewFile(id, "v1");
+    mkdirSync(path.dirname(pvPath), { recursive: true });
+    await ffmpeg([
+      "-y",
+      "-f", "lavfi", "-i", "color=c=0x2a66cc:s=360x640:r=25:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+      pvPath,
+    ]);
+    await fileInReview(readEdit(id)!, "v1", drafted.timeline, [], "maker");
+
+    const commentsAfter = JSON.parse(readFileSync(path.join(revDir, "comments.json"), "utf8")) as Array<{ id: string; parentId?: string; resolved?: boolean; text: string }>;
+    expect(commentsAfter.find((c) => c.id === "cmt_t4_1")?.resolved).toBe(true);
+    expect(commentsAfter.some((c) => c.parentId === "cmt_t4_1" && c.text.includes("Applied in v2."))).toBe(true);
+    expect(readDraft(id, "v1")?.symbolic?.pendingRevision).toBeUndefined();
+  });
+
+  it("cleans up revise-req.json sidecar when stopEdit cancels an edit (Task 7)", async () => {
+    const { existsSync } = await import("node:fs");
+    const { reviseReqPath } = await import("./revise");
+    const { stopEdit } = await import("./worker");
+
+    const createRes = await call("POST", "/api/editor", { name: "Stop Edit Cleanup", sources: ["ver_a1"] });
+    const { id } = (await createRes.json()) as { id: string };
+    await saveDraft(id, "v1", { timeline: stubTimeline(), notes: [] });
+
+    const reqPath = reviseReqPath(id, "v1");
+    mkdirSync(path.dirname(reqPath), { recursive: true });
+    writeFileSync(reqPath, JSON.stringify({ note: "stale edit" }));
+    expect(existsSync(reqPath)).toBe(true);
+
+    stopEdit(id);
+    expect(existsSync(reqPath)).toBe(false);
+  });
+
+  it("blocks /voice, /jobs, and /restore with 409 SYMBOLIC_DRAFT on unmaterialized drafts and clears resurrected due on human /restore (Task 8)", async () => {
+    const createRes = await call("POST", "/api/editor", { name: "Symbolic Route Guards", sources: ["ver_a1"] });
+    const { id } = (await createRes.json()) as { id: string };
+    const tl = stubTimeline();
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: {
+        generator: "render_sandbox",
+        materialized: false,
+        manifestRef: "drafts/v1.manifest.json",
+      },
+    });
+
+    const voiceRes = await call("POST", `/api/editor/${id}/drafts/v1/voice`, { voice: "nvidia" });
+    expect(voiceRes.status).toBe(409);
+    expect(await voiceRes.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const jobRes = await call("POST", `/api/editor/${id}/jobs`, { kind: "preview", variant: "v1" });
+    expect(jobRes.status).toBe(409);
+    expect(await jobRes.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const restoreRes = await call("POST", `/api/editor/${id}/drafts/v1/restore`, { rev: 1 });
+    expect(restoreRes.status).toBe(409);
+    expect(await restoreRes.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    // Materialized draft with an earlier .r1.json snapshot containing due: 1 — human /restore must clear due
+    const createRes2 = await call("POST", "/api/editor", { name: "Restore Due Hygiene", sources: ["ver_a1"] });
+    const { id: id2 } = (await createRes2.json()) as { id: string };
+    const tlWithClip: Timeline = {
+      ...tl,
+      sources: {
+        ver_a1: { versionId: "ver_a1", name: "a1.mp4", fps: 25, tc: 0, dur: 100, w: 1080, h: 1920 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        V1: { name: "Video 1", items: [{ src: "ver_a1", in: 0, len: 50, rec: 0 }] },
+      },
+    };
+    await saveDraft(id2, "v1", { timeline: tlWithClip, notes: ["Cut by the AI"], due: 1 });
+    await saveDraft(id2, "v1", { timeline: tlWithClip, notes: ["Cut by hand"] });
+    // Snapshot r1 has due: 1; human restore to rev 1 must clear due so previewStep files to Review
+    const restored = await call("POST", `/api/editor/${id2}/drafts/v1/restore`, { rev: 1, render: false });
+    expect(restored.status).toBe(200);
+    expect(readDraft(id2, "v1")?.due).toBeUndefined();
+  });
 });
 
 

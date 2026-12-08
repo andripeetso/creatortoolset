@@ -17,7 +17,7 @@ import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, enrichPreview, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, enrichPreview, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -1007,18 +1007,18 @@ async function prepareRenderStaging(editId: string, name: string, stage: boolean
   const d = readDraft(editId, name);
   if (!d) return;
   if (stage === true) {
-    const { critiqueOnly: _co, ...rest } = d;
+    const { critiqueOnly: _co, audioQcRetried: _aqr, ...rest } = d;
     await markDraft(editId, name, { ...rest, due: 1 });
     return;
   }
   if (stage === undefined) {
-    if (!d.critiqueOnly) return;
-    const { critiqueOnly: _co, ...rest } = d;
+    if (!d.critiqueOnly && !d.audioQcRetried) return;
+    const { critiqueOnly: _co, audioQcRetried: _aqr, ...rest } = d;
     await markDraft(editId, name, rest);
     return;
   }
-  if (!d.critiqueOnly && !d.due) return;
-  const { critiqueOnly: _co, due: _due, ...rest } = d;
+  if (!d.critiqueOnly && !d.due && !d.audioQcRetried) return;
+  const { critiqueOnly: _co, due: _due, audioQcRetried: _aqr, ...rest } = d;
   await markDraft(editId, name, rest);
 }
 
@@ -1062,6 +1062,9 @@ editorApp.post("/:id/drafts/:name/voice", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before updating voice", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before updating voice", code: "local_unprocessed" }, 409);
     if (jobsOf(r.e.id).some((j) => !BACKGROUND_KINDS.has(j.kind) && (j.variant === name || j.variant === "") && (j.state === "running" || (j.state === "queued" && j.kind !== "sound")))) {
       return c.json({ error: "This version is still being made", code: "conflict" }, 409);
@@ -1222,8 +1225,14 @@ editorApp.post("/:id/jobs", async (c) => {
   // a version's cut is made from its plan; every other step works on a cut it has
   const known = kind === "draft" ? !!readStep(r.e.id, "plan")?.plans.some((p) => p.name === variant) : draftNames(r.e.id).includes(variant);
   if (!whole && !known) return c.json({ error: "Unknown version", code: "invalid" }, 400);
-  if (!whole && kind !== "draft" && hasLocalSources(readDraft(r.e.id, variant)?.timeline)) {
-    return c.json({ error: "Process and ingest local clips to Media Library before running this step", code: "local_unprocessed" }, 409);
+  if (!whole && kind !== "draft") {
+    const targetDraft = readDraft(r.e.id, variant);
+    if (isSymbolicUnmaterialized(targetDraft?.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before running this step", code: "SYMBOLIC_DRAFT" }, 409);
+    }
+    if (hasLocalSources(targetDraft?.timeline)) {
+      return c.json({ error: "Process and ingest local clips to Media Library before running this step", code: "local_unprocessed" }, 409);
+    }
   }
   const db = libraryDb();
   const vid = `${r.e.id}:${variant}`;
@@ -2254,6 +2263,10 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before restoring", code: "SYMBOLIC_DRAFT" }, 409);
+    }
+    const priorDue = d.due;
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
     let restoredRev: number | undefined;
@@ -2265,6 +2278,10 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
         const assetId = typeof b.assetId === "string" && b.assetId.trim() ? b.assetId.trim() : readStep(r.e.id, "review")?.[name]?.assetId;
         const target = assetId ? readFiled(r.e.id, assetId, reviewVersion) : null;
         if (!target || target.variant !== name) return notFound(c);
+        const targetHasItems = Object.values(target.timeline.tracks).some((tr) => (tr?.items.length ?? 0) > 0);
+        if (!targetHasItems && (d.symbolic || existsSync(draftManifestPath(r.e.id, name)))) {
+          return c.json({ error: "This Review version is a symbolic cut — materialize it into tracks first before restoring", code: "SYMBOLIC_DRAFT" }, 409);
+        }
         if (render && hasLocalSources(target.timeline)) {
           return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
         }
@@ -2273,8 +2290,11 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
       } else {
         const rev = b.rev !== undefined ? (b.rev as number) : handCut(r.e.id, name, d);
         if (rev === null) return notFound(c);
-        const peeked = await readFile(path.join(editDir(r.e.id), "drafts", `${name}.r${rev}.json`), "utf8").then((s) => JSON.parse(s) as { timeline?: Timeline }, () => null);
+        const peeked = await readFile(path.join(editDir(r.e.id), "drafts", `${name}.r${rev}.json`), "utf8").then((s) => JSON.parse(s) as Partial<DraftFile>, () => null);
         if (!peeked) return notFound(c);
+        if (isSymbolicUnmaterialized(peeked.symbolic)) {
+          return c.json({ error: "This revision is a symbolic cut — materialize it into tracks first before restoring", code: "SYMBOLIC_DRAFT" }, 409);
+        }
         if (render && hasLocalSources(peeked.timeline)) {
           return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
         }
@@ -2309,9 +2329,14 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
       }
       await syncCardsAfterCut(r.e.id, name, restored.timeline, { dropUndrawn: true, reattachFromTimeline: true });
     }
+    if (restored && viaTool(c) && b.stage === undefined && priorDue && restored.due !== priorDue) {
+      restored = { ...restored, due: priorDue };
+      await markDraft(r.e.id, name, restored);
+    }
+    const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
+    await prepareRenderStaging(r.e.id, name, stageArg);
     const queued = render && !hasLocalSources(restored?.timeline);
     if (queued) {
-      await clearCritiqueOnly(r.e.id, name);
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const newRev = draftRev(r.e.id, name);
