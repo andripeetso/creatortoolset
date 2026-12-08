@@ -645,8 +645,8 @@ export function Stage({
         // the line shows where they go in the box as it is shown without them, while their middle is over it (let go
         // outside it, they leave it: dropInto), transformed through the box's rotation and flips
         const flowRect = flows(flowing) ? inFrame(real[k]!.layers, flowing.id)! : null;
-        const at = inFlow && flows(flowing) && flowRect ? flowSlotLine(flowing, flowRect, ids, moved, measureWords) : null;
-        setSlot(at ? { x1: at.x1 + g.x, y1: at.y1 + g.y, x2: at.x2 + g.x, y2: at.y2 + g.y } : null);
+        const slotLine = inFlow && flows(flowing) && flowRect ? flowSlotLine(flowing, flowRect, ids, moved, measureWords) : null;
+        setSlot(slotLine ? { x1: slotLine.x1 + g.x, y1: slotLine.y1 + g.y, x2: slotLine.x2 + g.x, y2: slotLine.y2 + g.y } : null);
         // a copy, or a container landing in another frame: every layer inside it an id of its own there
         const placed = copy || to !== k ? reid(moved, moved.map((l) => l.id), [...(real[to] ?? host).layers, ...(copy ? [] : moving)]) : moved;
         // copies, and layers landing in another frame, are a group among themselves, not part of one that is there
