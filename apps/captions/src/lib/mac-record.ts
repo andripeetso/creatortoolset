@@ -180,6 +180,8 @@ export type RecorderMessage =
   | "save-drop"
   | `share:${string}:${ShareDest}`
   | `reveal:${string}`
+  /** Move to workspace: `workspace:<id>:<workspace>`, "" for none */
+  | `workspace:${string}:${string}`
   | `streams:${string}`
   | `delete:${string}`
   | `trash:${string}`
@@ -244,6 +246,8 @@ export type LocalRecording = {
   width: number;
   height: number;
   camera: boolean;
+  /** workspace picked in the recorder toolbar/preview for this recording, if any */
+  workspace?: string | null;
   /** where its screen and camera files are on this Mac (an app from 11-20 on) */
   screenPath?: string;
   cameraPath?: string | null;

@@ -1,11 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type DragEvent } from "react";
 import { Link } from "react-router";
-import { Circle, FolderOpen, Layers, MoreHorizontal, ScreenShare, Trash2 } from "lucide-react";
+import { Circle, FolderInput, FolderOpen, Layers, MoreHorizontal, ScreenShare, Trash2 } from "lucide-react";
 import { AppBar, ToolIntro } from "@/components/AppBar";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { Picture } from "@/components/Picture";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { canUse, useMe } from "@/lib/auth";
 import { useCachedList } from "@/lib/local-cache";
 import { canRecordScreen, openRecorder, tellRecorder, throwAwayRecording, useLocalRecordings, useRecorderState, type LocalRecording, type RecorderPhase, type ShareDest } from "@/lib/mac-record";
@@ -13,6 +21,9 @@ import { localFileUrl, localFilesOverlap } from "@/lib/local-files";
 import { listReviewAssets, thumbUrl } from "@/lib/review";
 import { timeAgo } from "@/lib/exports";
 import { cn } from "@/lib/utils";
+import { undoable } from "@/lib/undo";
+import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
+import type { WorkshopProject } from "@/lib/workshop";
 import { useMacRecorder } from "@/components/settings/ThisMacSection";
 import { BrowseBar } from "@/components/browse/Bar";
 import { byName, matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
@@ -69,11 +80,27 @@ const NAMED_BY_TIME = /^Screen recording \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}$/
 const when = (r: LocalRecording) => new Date(r.createdAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 const title = (r: LocalRecording) => (NAMED_BY_TIME.test(r.name) ? when(r) : r.name);
 
+/** Whether a recording lists in this workspace: its own, and one filed under no workspace (or under one since deleted) in every one. */
+export const inWorkspace = (r: Pick<LocalRecording, "workspace">, current: string | null, known: ReadonlySet<string>) =>
+  !current || !r.workspace || r.workspace === current || !known.has(r.workspace);
+
+/** Files a recording under another workspace (the Mac app writes it in the recording's folder), with Undo. */
+function moveRecording(r: LocalRecording, to: WorkshopProject) {
+  const was = r.workspace ?? "";
+  tellRecorder(`workspace:${r.id}:${to.id}`);
+  undoable(`moved to ${to.name}`, () => tellRecorder(`workspace:${r.id}:${was}`));
+}
+
+/** What a dragged recording carries, so only a recording drops on Move to. */
+const DRAG = "application/x-ct-recording";
+
+const Dot = ({ p }: { p: WorkshopProject }) => <span className={`h-2 w-2 shrink-0 rounded-full ${PROJECT_COLORS[projectColor(p)].dot}`} />;
+
 const SORTS = ["recent", "name"] as const;
 const SORT_KEY = "recorder:sort";
 
-/** A recording's Throw away and More (send on, Show in Finder): the same on its card and its row. */
-function RecordingActions({ r, onThrowAway, streams }: { r: LocalRecording; onThrowAway: () => void; streams: boolean }) {
+/** A recording's Throw away and More (send on, Move to workspace, Show in Finder): the same on its card and its row. */
+function RecordingActions({ r, onThrowAway, streams, moveTo }: { r: LocalRecording; onThrowAway: () => void; streams: boolean; moveTo: WorkshopProject[] }) {
   return (
     <>
       <button
@@ -101,6 +128,20 @@ function RecordingActions({ r, onThrowAway, streams }: { r: LocalRecording; onTh
             <DropdownMenuItem onSelect={() => tellRecorder(`streams:${r.id}`)}>
               <Layers /> Save the streams…
             </DropdownMenuItem>
+          )}
+          {moveTo.length > 0 && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <FolderInput /> Move to workspace
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent>
+                {moveTo.map((p) => (
+                  <DropdownMenuItem key={p.id} onSelect={() => moveRecording(r, p)}>
+                    <Dot p={p} /> {p.name}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
           )}
           <DropdownMenuItem onSelect={() => tellRecorder(`reveal:${r.id}`)}>
             <FolderOpen /> Show in Finder
@@ -138,8 +179,42 @@ export default function ScreenRecorderPage() {
   const [view, setView] = useBrowseView("recorder");
   const [find, setFind] = useState("");
   const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORTS));
+
+  // the window's workspace lists its own recordings; the others are where one moves to
+  const current = useWorkspace((s) => s.currentProjectId);
+  const projects = useWorkspace((s) => s.projects);
+  const known = new Set(projects.map((p) => p.id));
+  const here = (recordings ?? []).filter((r) => inWorkspace(r, current, known));
+  // an app that lists a recording's workspace (null for none) also moves one: an older one lists them all, unmoved
+  const moveTo = recordings?.some((r) => r.workspace !== undefined) ? projects.filter((p) => p.id !== current) : [];
+  const [dragging, setDragging] = useState(false);
+  const [over, setOver] = useState<string | null>(null);
+  const dropOn = (e: DragEvent, p: WorkshopProject) => {
+    e.preventDefault();
+    const r = here.find((x) => x.id === e.dataTransfer.getData(DRAG));
+    if (r) moveRecording(r, p);
+    setDragging(false); // the card leaves this list, so its dragend may not come
+    setOver(null);
+  };
+  // a card or row drags onto Move to, which shows while one is dragged
+  const drags = (r: LocalRecording) =>
+    moveTo.length === 0
+      ? {}
+      : {
+          draggable: true,
+          onDragStart: (e: DragEvent) => {
+            e.dataTransfer.setData(DRAG, r.id);
+            e.dataTransfer.effectAllowed = "move";
+            setDragging(true);
+          },
+          onDragEnd: () => {
+            setDragging(false);
+            setOver(null);
+          },
+        };
+
   // the Mac app sends them newest first; Name goes by the name a card shows
-  const listed = (recordings ?? [])
+  const listed = here
     .filter((r) => matches(find, title(r), r.name))
     .sort((a, b) => (sort === "name" ? byName({ name: title(a) }, { name: title(b) }) : 0));
 
@@ -162,6 +237,32 @@ export default function ScreenRecorderPage() {
         )}
       </AppBar>
 
+      {dragging && (
+        <div className="pointer-events-none fixed inset-x-0 top-16 z-50 flex justify-center px-4">
+          <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 p-2 shadow-2xl">
+            <span className="px-1 text-xs text-zinc-400">Move to</span>
+            {moveTo.map((p) => (
+              <div
+                key={p.id}
+                onDragEnter={() => setOver(p.id)}
+                onDragLeave={() => setOver((o) => (o === p.id ? null : o))}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                }}
+                onDrop={(e) => dropOn(e, p)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm text-zinc-200",
+                  over === p.id ? "border-violet-500 bg-violet-500/15" : "border-zinc-800",
+                )}
+              >
+                <Dot p={p} /> {p.name}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <main className="mx-auto w-full max-w-6xl px-4 py-6">
         <ToolIntro icon={ScreenShare} title="Screen Recorder" line="Record your screen, a window or an area, with your camera and voice" className="mt-4" />
         {!inApp ? (
@@ -174,7 +275,7 @@ export default function ScreenRecorderPage() {
             <div className="mb-4 flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1">
               <h2 className="text-sm font-medium text-zinc-300">
                 On this Mac
-                {!!recordings?.length && <span className="ml-1.5 tabular-nums text-zinc-500">{recordings.length}</span>}
+                {!!here.length && <span className="ml-1.5 tabular-nums text-zinc-500">{here.length}</span>}
               </h2>
               {folder && (
                 <div className="ml-auto flex min-w-0 items-center text-sm">
@@ -193,7 +294,7 @@ export default function ScreenRecorderPage() {
                 </div>
               )}
             </div>
-            {recordings === null ? null : recordings.length === 0 ? (
+            {recordings === null ? null : here.length === 0 ? (
               <button
                 type="button"
                 onClick={openRecorder}
@@ -225,7 +326,7 @@ export default function ScreenRecorderPage() {
               {view === "list" ? (
                 <div className="flex flex-col gap-1.5">
                   {listed.map((r) => (
-                    <div key={r.id} className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/50 py-1.5 pl-1.5 pr-2 transition-colors hover:border-violet-500/50">
+                    <div key={r.id} {...drags(r)} className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/50 py-1.5 pl-1.5 pr-2 transition-colors hover:border-violet-500/50">
                       <Link to={`/record/${r.id}`} className="flex min-w-0 flex-1 items-center gap-3">
                         <span className="relative block h-10 w-16 shrink-0 overflow-hidden rounded bg-black">
                           <LocalThumb id={r.id} />
@@ -240,14 +341,14 @@ export default function ScreenRecorderPage() {
                         </span>
                         <span className="shrink-0 text-xs tabular-nums text-zinc-500">{duration(r.durationMs)}</span>
                       </Link>
-                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} />
+                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo} />
                     </div>
                   ))}
                 </div>
               ) : (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 {listed.map((r) => (
-                  <div key={r.id} className="group relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-violet-500/60">
+                  <div key={r.id} {...drags(r)} className="group relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-violet-500/60">
                     <Link to={`/record/${r.id}`} className="relative block aspect-video bg-black">
                       <LocalThumb id={r.id} />
                       <span className="absolute bottom-2 right-2 rounded bg-black/70 px-1.5 py-0.5 text-[11px] tabular-nums text-white">
@@ -263,7 +364,7 @@ export default function ScreenRecorderPage() {
                           {r.camera ? " · camera" : ""}
                         </div>
                       </Link>
-                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} />
+                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo} />
                     </div>
                   </div>
                 ))}

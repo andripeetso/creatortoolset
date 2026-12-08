@@ -921,6 +921,11 @@ final class Shell: NSObject, ObservableObject {
             if let project, parts.count == 3, let destination = ShareDestination(rawValue: parts[2]) {
                 Task { await recorder.share(project, to: destination) }
             }
+        case "workspace":   // Move to workspace ("" files it under none, for Undo)
+            if var project, parts.count == 3, parts[2].count <= 200 {
+                do { try project.setWorkspace(parts[2].isEmpty ? nil : parts[2]) } catch { AppLog.write("recording workspace not saved: \(error.localizedDescription)") }
+                pushRecordings()
+            }
         case "reveal": if let project { NSWorkspace.shared.activateFileViewerSelecting([project.screenURL]) }
         case "streams": if let project { recorder.saveStreams(project) }   // Save the streams…
         case "faces": if let project { findFaces(project) }   // the editor's Follow my face
