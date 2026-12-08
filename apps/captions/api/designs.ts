@@ -1471,9 +1471,10 @@ async function forMac(d: Design, pid: string, tmp: string): Promise<Buffer> {
   return readFile(tmp);
 }
 
-/** A PNG a Mac made, kept smaller when it is over a picture's cap (a cut-out is often several times its photo's weight). */
+/** A PNG a Mac or Gemini made, kept smaller when it is over a picture's cap (a cut-out is often several times its photo's weight). */
 async function keepable(png: Buffer, tmp: string, what: string): Promise<Buffer> {
   if (png.length <= DESIGN_LIMITS.pictureBytes) return png;
+  await mkdir(path.dirname(tmp), { recursive: true });
   const whole = `${tmp}.whole.png`;
   await writeFile(whole, png);
   const made = await pictureInto("", { files: { src: whole }, vf: `scale=w='min(${CUT_SIDE},iw)':h='min(${CUT_SIDE},ih)':force_original_aspect_ratio=decrease`, out: ["-f", "image2", "-c:v", "png"], ext: "png", to: tmp }).finally(() => rm(whole, { force: true }));
@@ -1502,6 +1503,12 @@ const fromGemini = async <T>(ask: Promise<T>): Promise<T> => {
     if (e instanceof NanoBananaError) throw new DesignError(e.message, e.status === 502 ? 502 : 400);
     throw new DesignError(e instanceof Error ? e.message : String(e));
   }
+};
+
+/** File extension matching the real magic bytes of an image buffer. */
+const extOf = (bytes: Buffer): "png" | "jpg" | "webp" => {
+  const mime = imageMime(bytes);
+  return mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
 };
 
 /** Read an existing picture of `d` as raw bytes + MIME type. */
@@ -1533,6 +1540,31 @@ const aspectRatioOf = (v: unknown): Nb3AspectRatio | undefined =>
 const hexListOf = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^#[0-9a-f]{6}$/i.test(x.trim())).slice(0, 8) : [];
 
+/** Commit one or more new pictures inside the design's write turn, rolling back files on error. */
+async function commitPictures<T>(
+  c: C,
+  d: Pick<Design, "owner" | "id">,
+  write: (now: Design, add: (bytes: Buffer, ext?: "png" | "jpg" | "webp") => Promise<string>) => Promise<T>,
+): Promise<{ value: T; updatedAt: number; was: number }> {
+  return designTurn(c)(async () => {
+    const now = await read(d.owner, d.id);
+    // deleted while the picture was being made: it stays deleted
+    if (!now) throw new DesignError("Not found", 404);
+    if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const had = now.pictures.length;
+    try {
+      const value = await write(now, (bytes, ext) => addPicture(now, bytes, ext ?? extOf(bytes)));
+      const was = now.updatedAt;
+      const updatedAt = stamp(now);
+      await save({ ...now, updatedAt });
+      return { value, updatedAt, was };
+    } catch (e) {
+      await Promise.all(now.pictures.slice(had).map((pid) => rm(path.join(picturesOf(now.owner, now.id), pid), { force: true })));
+      throw e;
+    }
+  });
+}
+
 // Generate a new picture, transparent cutout, or layered SVG inside the design via Gemini Nano Banana 3.
 designsApp.post("/:id/pictures/generate", (c) =>
   answer(c, async (): Promise<PictureGenerateAnswer> => {
@@ -1555,36 +1587,17 @@ designsApp.post("/:id/pictures/generate", (c) =>
         const bgBytes = made.background ? await keepable(made.background, tmp, "The background") : undefined;
         const pieceBufs: Buffer[] = [];
         for (const p of made.pieces) pieceBufs.push(await keepable(p.png, tmp, "A layer"));
-        return await designTurn(c)(async (): Promise<PictureGenerateAnswer> => {
-          const now = await read(d.owner, d.id);
-          if (!now) throw new DesignError("Not found", 404);
-          if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-          const had = now.pictures.length;
-          try {
-            const id = await addPicture(now, preview, "png");
-            const background = bgBytes && now.pictures.length < DESIGN_LIMITS.pictures ? await addPicture(now, bgBytes, "png") : undefined;
-            const pieces: LayeredSvgParts["pieces"] = [];
-            for (let i = 0; i < made.pieces.length && now.pictures.length < DESIGN_LIMITS.pictures; i++) {
-              const p = made.pieces[i]!;
-              pieces.push({ ...p.box, picture: await addPicture(now, pieceBufs[i]!, "png"), ...(p.name ? { name: p.name } : {}) });
-            }
-            const was = now.updatedAt;
-            const updatedAt = stamp(now);
-            await save({ ...now, updatedAt });
-            return {
-              id,
-              width: made.width,
-              height: made.height,
-              interactionId: made.interactionId,
-              svg: { background, pieces, lines: made.lines, ...(made.drawing ? { drawing: made.drawing } : {}), rawSvg: made.rawSvg },
-              updatedAt,
-              was,
-            };
-          } catch (e) {
-            await Promise.all(now.pictures.slice(had).map((pid) => rm(path.join(picturesOf(now.owner, now.id), pid), { force: true })));
-            throw e;
+        const { value, updatedAt, was } = await commitPictures(c, d, async (now, add) => {
+          const id = await add(preview);
+          const background = bgBytes && now.pictures.length < DESIGN_LIMITS.pictures ? await add(bgBytes) : undefined;
+          const pieces: LayeredSvgParts["pieces"] = [];
+          for (let i = 0; i < made.pieces.length && now.pictures.length < DESIGN_LIMITS.pictures; i++) {
+            const p = made.pieces[i]!;
+            pieces.push({ ...p.box, picture: await add(pieceBufs[i]!), ...(p.name ? { name: p.name } : {}) });
           }
+          return { id, svg: { background, pieces, lines: made.lines, ...(made.drawing ? { drawing: made.drawing } : {}), rawSvg: made.rawSvg } };
         });
+        return { ...value, width: made.width, height: made.height, interactionId: made.interactionId, updatedAt, was };
       }
 
       const references = await readReferences(d, b.references, 14);
@@ -1601,16 +1614,8 @@ designsApp.post("/:id/pictures/generate", (c) =>
         }),
       );
       const kept = await keepable(made.png, tmp, "The generated picture");
-      return await designTurn(c)(async (): Promise<PictureGenerateAnswer> => {
-        const now = await read(d.owner, d.id);
-        if (!now) throw new DesignError("Not found", 404);
-        if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-        const id = await addPicture(now, kept, "png");
-        const was = now.updatedAt;
-        const updatedAt = stamp(now);
-        await save({ ...now, updatedAt });
-        return { id, width: made.width, height: made.height, interactionId: made.interactionId, updatedAt, was };
-      });
+      const { value: id, updatedAt, was } = await commitPictures(c, d, (_now, add) => add(kept));
+      return { id, width: made.width, height: made.height, interactionId: made.interactionId, updatedAt, was };
     } finally {
       await rm(tmp, { force: true });
     }
@@ -1652,14 +1657,8 @@ designsApp.post("/:id/pictures/:pid/edit", (c) =>
         }),
       );
       const kept = await keepable(made.png, tmp, "The edited picture");
-      return await designTurn(c)(async (): Promise<PictureEditAnswer> => {
-        const now = await read(d.owner, d.id);
-        if (!now) throw new DesignError("Not found", 404);
-        if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-        const id = await addPicture(now, kept, "png");
-        await save({ ...now, updatedAt: stamp(now) });
-        return { id, width: made.width, height: made.height, interactionId: made.interactionId };
-      });
+      const { value: id } = await commitPictures(c, d, (_now, add) => add(kept));
+      return { id, width: made.width, height: made.height, interactionId: made.interactionId };
     } finally {
       await rm(tmp, { force: true });
     }
@@ -1678,14 +1677,8 @@ designsApp.post("/:id/pictures/:pid/upscale", (c) =>
     const made = await fromGemini(upscaleWithGemini(d.owner, base, size, c.req.raw.signal));
     // Preserve full upscaled detail up to 4x pictureBytes; only reject truly enormous files
     if (made.png.length > 4 * DESIGN_LIMITS.pictureBytes) throw new DesignError("The upscaled picture is too large to keep in a design");
-    return await designTurn(c)(async (): Promise<PictureUpscaleAnswer> => {
-      const now = await read(d.owner, d.id);
-      if (!now) throw new DesignError("Not found", 404);
-      if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-      const id = await addPicture(now, made.png, "png");
-      await save({ ...now, updatedAt: stamp(now) });
-      return { id, width: made.width, height: made.height };
-    });
+    const { value: id } = await commitPictures(c, d, (_now, add) => add(made.png));
+    return { id, width: made.width, height: made.height };
   }),
 );
 
@@ -1708,16 +1701,8 @@ designsApp.post("/:id/pictures/:pid/cutout", (c) =>
         ? (await fromGemini(cutOutWithGemini(d.owner, await readDesignPicture(d, pid), { subject: subject || undefined, keepPosition, signal: c.req.raw.signal }))).png
         : await fromMac(cutOut(d.owner, await forMac(d, pid, tmp)));
       const cut = await keepable(raw, tmp, "The cut-out");
-      // onto the design as it is now, in its turn: the cutting took a while (outside it), and a hand or an AI may have changed it meanwhile
-      return await designTurn(c)(async () => {
-        const now = await read(d.owner, d.id);
-        // deleted while it was being cut: it stays deleted
-        if (!now) throw new DesignError("Not found", 404);
-        if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-        const id = await addPicture(now, cut, "png");
-        await save({ ...now, updatedAt: stamp(now) });
-        return { id };
-      });
+      const { value: id } = await commitPictures(c, d, (_now, add) => add(cut));
+      return { id };
     } finally {
       await rm(tmp, { force: true });
     }
@@ -1741,45 +1726,44 @@ designsApp.post("/:id/pictures/:pid/split", (c) =>
     const useGemini = engine === "gemini" || layers.length > 0 || (engine === "auto" && !!cutoutMissing(d.owner, SPLIT_KIND) && hasGeminiKey(d.owner));
     const tmp = path.join(picturesOf(d.owner, d.id), `.split-${randomBytes(6).toString("hex")}.png`);
     try {
-      let made: { layout: { lines: SplitAnswer["lines"]; pieces: { x: number; y: number; w: number; h: number }[] }; background: Buffer; pieces: Buffer[]; names?: string[] };
-      if (useGemini) {
-        made = await fromGemini(decomposeWithGemini(d.owner, await readDesignPicture(d, pid), { layers, extractText, size, signal: c.req.raw.signal }));
-      } else {
-        made = await fromMac(splitPicture(d.owner, await forMac(d, pid, tmp)));
-      }
+      const made: { layout: { lines: SplitAnswer["lines"]; pieces: { x: number; y: number; w: number; h: number }[] }; background: Buffer; pieces: Buffer[]; names?: string[] } = useGemini
+        ? await fromGemini(decomposeWithGemini(d.owner, await readDesignPicture(d, pid), { layers, extractText, size, signal: c.req.raw.signal }))
+        : await fromMac(splitPicture(d.owner, await forMac(d, pid, tmp)));
       // made small enough to keep outside the turn (making a picture smaller takes a while): the biggest pieces there may be room for
       const bySize = made.layout.pieces.map((box, n) => ({ ...box, n })).sort((a, b2) => b2.w * b2.h - a.w * a.h);
       const behind = await keepable(made.background, tmp, "The picture behind");
       const kept: Buffer[] = [];
       for (const { n } of bySize.slice(0, Math.max(0, DESIGN_LIMITS.pictures - 1 - d.pictures.length))) kept[n] = await keepable(made.pieces[n]!, tmp, "A piece");
-      // onto the design as it is now, in its turn (the Mac/Gemini work stays outside it)
-      return await designTurn(c)(async (): Promise<SplitAnswer> => {
-        const now = await read(d.owner, d.id);
-        // deleted while it was being split: it stays deleted
-        if (!now) throw new DesignError("Not found", 404);
-        if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
-        const had = now.pictures.length;
-        try {
-          const background = await addPicture(now, behind, "png");
-          const room = DESIGN_LIMITS.pictures - now.pictures.length;
-          const biggest = bySize.slice(0, room).sort((a, b2) => a.n - b2.n);
-          const pieces: SplitAnswer["pieces"] = [];
-          // (room made meanwhile: those pieces are made small enough here, in the turn; rare)
-          for (const { n, ...box } of biggest) {
-            const name = made.names?.[n];
-            pieces.push({ ...box, picture: await addPicture(now, (kept[n] ??= await keepable(made.pieces[n]!, tmp, "A piece")), "png"), ...(name ? { name } : {}) });
-          }
-          await save({ ...now, updatedAt: stamp(now) });
-          return { background, pieces, lines: made.layout.lines };
-        } catch (e) {
-          // nothing saved: the pictures this added go again, so none lies in the folder without the design naming it
-          await Promise.all(now.pictures.slice(had).map((id) => rm(path.join(picturesOf(now.owner, now.id), id), { force: true })));
-          throw e;
+      const { value } = await commitPictures(c, d, async (now, add) => {
+        const background = await add(behind);
+        const room = DESIGN_LIMITS.pictures - now.pictures.length;
+        const biggest = bySize.slice(0, room).sort((a, b2) => a.n - b2.n);
+        const pieces: SplitAnswer["pieces"] = [];
+        for (const { n, ...box } of biggest) {
+          const name = made.names?.[n];
+          pieces.push({ ...box, picture: await add((kept[n] ??= await keepable(made.pieces[n]!, tmp, "A piece"))), ...(name ? { name } : {}) });
         }
+        return { background, pieces, lines: made.layout.lines };
       });
+      return value;
     } finally {
       await rm(tmp, { force: true });
     }
+  }),
+);
+
+// Remove an unused picture (e.g. a discarded Picture Studio draft) if no page layer, fill, or override references it.
+designsApp.delete("/:id/pictures/:pid", (c) =>
+  answer(c, async () => {
+    const pid = c.req.param("pid");
+    if (!PICTURE.test(pid)) throw new DesignError("Not found", 404);
+    return designTurn(c)(async () => {
+      const now = await mine(c);
+      if (!now.pictures.includes(pid) || JSON.stringify(now.pages).includes(pid)) return { removed: false };
+      await save({ ...now, pictures: now.pictures.filter((p) => p !== pid), updatedAt: stamp(now) });
+      await rm(path.join(picturesOf(now.owner, now.id), pid), { force: true });
+      return { removed: true };
+    });
   }),
 );
 

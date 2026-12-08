@@ -226,4 +226,81 @@ describe("the Designer's tools", () => {
     expect(nothing.error).toBe(true);
     expect(nothing.text).toContain("is not in its own words");
   });
+
+  it("supports Nano Banana 3 picture.generate (omitting rawSvg), edit, upscale (preserving uncut), and clean Gemini cutout errors", async () => {
+    const { saveMyKey } = await import("../my-keys");
+    const { nb3Timing } = await import("../lib/nano-banana");
+    const realFetch = nb3Timing.fetch;
+    const png = execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64,format=rgba", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"]);
+    const rawSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#111111"/><text x="10" y="50" font-size="20" fill="#ffffff">HI</text></svg>`;
+
+    try {
+      const made = await tool(anaKey, "design_make", { format: "square", name: "NB3 MCP" });
+      const id = made.out.id;
+
+      // Without a Gemini key, explicit Gemini cutout says to add the key (NOT that the Mac app is closed)
+      const videoPic = (await tool(anaKey, "design_update", { id, picture: { version: "ver_t", t: 1 } })).out.picture_added!;
+      await tool(anaKey, "design_update", { id, frames: [{ id: "p1", layers: [{ id: "l1", type: "image", picture: videoPic, fit: "cover", x: 0, y: 0, w: 1080, h: 1080 }] }] });
+      const noKeyCut = await tool(anaKey, "design_update", { id, changes: [{ frame: "p1", layer: "l1", cutout: { subject: "the logo" } }] });
+      expect(noKeyCut.error).toBe(true);
+      expect(noKeyCut.text).toContain("Gemini");
+      expect(noKeyCut.text).not.toContain("Mac");
+
+      // Configure Gemini key and mock Interactions API
+      saveMyKey("ana", "GEMINI_API_KEY", "test-mcp-gemini-key");
+      nb3Timing.fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        const task = (body.generation_config as { image_config?: { task?: string } } | undefined)?.image_config?.task;
+        if (task === "svg_layering") {
+          return new Response(
+            JSON.stringify({
+              id: "int_mcp_svg",
+              outputs: [
+                { type: "image", mime_type: "image/png", data: Buffer.from(png).toString("base64") },
+                { type: "image", mime_type: "image/svg+xml", data: Buffer.from(rawSvg, "utf8").toString("base64") },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ id: "int_mcp_img", outputs: [{ type: "image", mime_type: "image/png", data: Buffer.from(png).toString("base64") }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      };
+
+      // picture.generate with svg: true omits rawSvg so base64 data never floods MCP context
+      const genSvg = await tool<Made & { svg?: Record<string, unknown>; interaction_id?: string }>(anaKey, "design_update", {
+        id,
+        picture: { generate: { prompt: "Simple badge", svg: true } },
+      });
+      expect(genSvg.error).toBe(false);
+      expect(genSvg.out.picture_added).toMatch(/\.png$/);
+      expect(genSvg.out.interaction_id).toBe("int_mcp_svg");
+      expect(genSvg.out.svg).toBeDefined();
+      expect(genSvg.out.svg).not.toHaveProperty("rawSvg");
+
+      // edit and upscale both preserve `uncut` on the image layer
+      const edited = await tool(anaKey, "design_update", {
+        id,
+        changes: [{ frame: "p1", layer: "l1", edit: { prompt: "Warm lighting" } }],
+      });
+      expect(edited.error).toBe(false);
+      type Pic = Layer & { picture: string; uncut?: string };
+      const afterEdit = (await tool<Read>(anaKey, "design_get", { id })).out.frames[0]!.layers[0] as Pic;
+      expect(afterEdit.picture).not.toBe(videoPic);
+      expect(afterEdit.uncut).toBe(videoPic);
+
+      const upscaled = await tool(anaKey, "design_update", {
+        id,
+        changes: [{ frame: "p1", layer: "l1", upscale: "4K" }],
+      });
+      expect(upscaled.error).toBe(false);
+      const afterUp = (await tool<Read>(anaKey, "design_get", { id })).out.frames[0]!.layers[0] as Pic;
+      expect(afterUp.picture).not.toBe(afterEdit.picture);
+      expect(afterUp.uncut).toBe(videoPic);
+    } finally {
+      nb3Timing.fetch = realFetch;
+    }
+  });
 });

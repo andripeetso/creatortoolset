@@ -440,5 +440,80 @@ describe("Designer Nano Banana 3 HTTP routes", () => {
     expect(sp.body.background).toMatch(/\.png$/);
     expect(sp.body.pieces).toHaveLength(1);
     expect(sp.body.pieces[0]!.name).toBe("Red box");
+
+    // 7. Unused draft pictures can be deleted; pictures referenced by a page layer stay protected
+    const draft = await req<PictureGenerateAnswer>("POST", `/api/designs/${id}/pictures/generate`, { prompt: "Draft to discard" });
+    expect(draft.status).toBe(200);
+    const delUnused = await req<{ removed: boolean }>("DELETE", `/api/designs/${id}/pictures/${draft.body.id}`);
+    expect(delUnused).toEqual({ status: 200, body: { removed: true } });
+
+    // Place gen.body.id on a frame, then confirm DELETE refuses to remove it
+    const placed = await req("POST", `/api/designs/${id}/pages`, {
+      frames: [{ id: "p1", layers: [{ id: "l1", type: "image", picture: gen.body.id, fit: "cover", x: 0, y: 0, w: 1080, h: 1080 }] }],
+    });
+    expect(placed.status).toBe(200);
+    const delUsed = await req<{ removed: boolean }>("DELETE", `/api/designs/${id}/pictures/${gen.body.id}`);
+    expect(delUsed).toEqual({ status: 200, body: { removed: false } });
+  });
+
+  it("reads text refusals and inline SVGs from outputs, handles zero-width/opaque-PNG SVGs, saves real JPEG extensions, and interpolates extractText", async () => {
+    // 1. outputs text refusal message surfaces to caller
+    nb3Timing.fetch = async () => jsonResponse({ id: "refused", outputs: [{ type: "text", text: "Blocked by safety policy" }] });
+    await expect(generatePicture("alex", { prompt: "Blocked prompt" })).rejects.toThrow("Blocked by safety policy");
+
+    // 2. inline <svg> inside outputs text block parses cleanly, opaque full-frame PNG becomes background, width="0" does not produce NaN
+    const opaqueBg = makePng(64, 64, (ctx) => {
+      ctx.fillStyle = "#112233";
+      ctx.fillRect(0, 0, 64, 64);
+    });
+    const fgBadge = makePng(64, 64, (ctx) => {
+      ctx.fillStyle = "#ff4400";
+      ctx.fillRect(16, 16, 20, 20);
+    });
+    const inlineSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="0" height="-10"><image x="0" y="0" width="1000" height="1000" href="data:image/png;base64,${opaqueBg.toString("base64")}" /><image id="sticker" x="100" y="100" width="300" height="300" href="data:image/png;base64,${fgBadge.toString("base64")}" /><text x="100" y="200" font-size="40" fill="#ffffff">Hi</text></svg>`;
+    nb3Timing.fetch = async () =>
+      jsonResponse({
+        id: "int_inline_svg",
+        outputs: [
+          { type: "image", mime_type: "image/png", data: opaqueBg.toString("base64") },
+          { type: "text", text: `Here is your graphic:\n${inlineSvg}` },
+        ],
+      });
+    const layered = await generateLayeredSvgPicture("alex", { prompt: "Poster" });
+    expect(layered.background).toBeDefined();
+    expect(layered.pieces).toHaveLength(1);
+    expect(layered.pieces[0]!.name).toBe("sticker");
+    expect(Number.isFinite(layered.lines[0]!.x)).toBe(true);
+    expect(Number.isFinite(layered.pieces[0]!.box.w)).toBe(true);
+
+    // 3. JPEG embedded inside a layered SVG is saved with .jpg extension instead of .png
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+    const jpegSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><image x="0" y="0" width="1000" height="1000" href="data:image/jpeg;base64,${fakeJpeg.toString("base64")}" /></svg>`;
+    nb3Timing.fetch = async () =>
+      jsonResponse({
+        id: "int_jpg_svg",
+        outputs: [
+          { type: "image", mime_type: "image/png", data: opaqueBg.toString("base64") },
+          { type: "image", mime_type: "image/svg+xml", data: Buffer.from(jpegSvg, "utf8").toString("base64") },
+        ],
+      });
+    const created = await req<Design>("POST", "/api/designs", { name: "SVG ext", format: "square", blank: true });
+    const genSvg = await req<PictureGenerateAnswer>("POST", `/api/designs/${created.body.id}/pictures/generate`, { prompt: "Poster", svg: true });
+    expect(genSvg.status).toBe(200);
+    expect(genSvg.body.svg?.background).toMatch(/\.jpg$/);
+
+    // 4. planSplit interpolates extractText instead of sending literal variable name
+    let plannerPrompt = "";
+    nb3Timing.fetch = async (input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (String(input).includes("generateContent")) {
+        plannerPrompt = String((body.contents as Array<{ parts: Array<{ text?: string }> }>)[0]!.parts[1]!.text);
+        return jsonResponse({ candidates: [{ content: { parts: [{ text: JSON.stringify({ objects: ["Mug"], lines: [] }) }] } }] });
+      }
+      return jsonResponse({ id: "sp", outputs: [{ type: "image", mime_type: "image/png", data: opaqueBg.toString("base64") }] });
+    };
+    await decomposeWithGemini("alex", { bytes: opaqueBg, mime: "image/png" }, { extractText: false });
+    expect(plannerPrompt).not.toContain("extractText");
+    expect(plannerPrompt).not.toContain("excluding plain text");
   });
 });

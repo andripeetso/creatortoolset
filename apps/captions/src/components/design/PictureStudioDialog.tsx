@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
-import { Brush, Check, Download, Eraser, Eye, Layers, Plus, RotateCcw, Scissors, X } from "lucide-react";
+import { Check, Download, Eye, Layers, Plus, RotateCcw, Scissors, X } from "lucide-react";
 import {
   NB3_ASPECT_RATIOS,
+  nearestAspectRatio,
   type Design,
   type Nb3AspectRatio,
   type Nb3GenSize,
@@ -15,7 +16,8 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { CHECKS } from "@/components/design/ColourPicker";
-import { cutOutPicture, editDesignPicture, generateDesignPicture, pictureUrl, splitPicture, type SendError } from "@/lib/designs";
+import { MaskCanvas, type MaskCanvasHandle } from "@/components/design/MaskCanvas";
+import { cutOutPicture, deleteDesignPicture, editDesignPicture, generateDesignPicture, pictureUrl, splitPicture, type SendError } from "@/lib/designs";
 import { downloadBlob } from "@/lib/download";
 import { cn } from "@/lib/utils";
 
@@ -24,27 +26,181 @@ export type PictureStudioMode = "generate" | "edit" | "extract" | "split";
 const GEN_SIZES: readonly Nb3GenSize[] = ["1K", "2K", "4K"];
 const MAX_REFS = 14;
 
-/** Nearest supported Nano Banana 3 aspect ratio for a frame or box. */
-function nearestRatio(w: number, h: number): Nb3AspectRatio {
-  if (!w || !h) return "1:1";
-  const target = w / h;
-  let best: Nb3AspectRatio = "1:1";
-  let diff = Infinity;
-  for (const r of NB3_ASPECT_RATIOS) {
-    const [rw, rh] = r.split(":").map(Number);
-    const d = Math.abs(Math.log(target / (rw! / rh!)));
-    if (d < diff) {
-      diff = d;
-      best = r;
-    }
-  }
-  return best;
-}
-
 const normalizeHex = (raw: string): string | null => {
   const m = raw.trim().replace(/^#/, "").match(/^([0-9a-f]{6})$/i);
   return m ? `#${m[1]!.toUpperCase()}` : null;
 };
+
+const MODE_COPY: Record<PictureStudioMode, { title: string; description: string }> = {
+  generate: {
+    title: "Generate picture",
+    description: "Create a picture, transparent cutout, or layered SVG with Nano Banana 3",
+  },
+  edit: {
+    title: "Edit picture",
+    description: "Describe edits or paint a mask over the exact region to change",
+  },
+  extract: {
+    title: "Extract object",
+    description: "Isolate a specific object onto a transparent background",
+  },
+  split: {
+    title: "Layer split",
+    description: "Separate the picture into a clean background, transparent foreground layers, and editable text",
+  },
+};
+
+function SizeTierPicker({ value, disabled, onChange }: { value: Nb3GenSize; disabled: boolean; onChange: (s: Nb3GenSize) => void }) {
+  return (
+    <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
+      {GEN_SIZES.map((s) => (
+        <button
+          key={s}
+          type="button"
+          disabled={disabled}
+          onClick={() => onChange(s)}
+          className={cn(
+            "rounded-sm px-2 py-0.5 transition",
+            value === s ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {s}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function PaletteAndRefs({
+  designId,
+  brandPalette,
+  selectedHex,
+  onToggleHex,
+  onAddHex,
+  otherPictures,
+  references,
+  onToggleRef,
+  onClearRefs,
+}: {
+  designId: string;
+  brandPalette: readonly string[];
+  selectedHex: readonly string[];
+  onToggleHex: (hex: string) => void;
+  onAddHex: (hex: string) => void;
+  otherPictures: readonly string[];
+  references: readonly string[];
+  onToggleRef: (pid: string) => void;
+  onClearRefs: () => void;
+}) {
+  const [customHex, setCustomHex] = useState("");
+  const submitHex = () => {
+    const n = normalizeHex(customHex);
+    if (!n) return;
+    onAddHex(n);
+    setCustomHex("");
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1.5">
+        <span className="text-xs font-medium text-muted-foreground">Brand colours (optional)</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {brandPalette.map((hex) => {
+            const on = selectedHex.includes(hex);
+            return (
+              <button
+                key={hex}
+                type="button"
+                onClick={() => onToggleHex(hex)}
+                title={hex}
+                className={cn(
+                  "flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] font-mono transition",
+                  on ? "border-violet-500 bg-violet-500/10 text-foreground" : "border-border hover:bg-muted/60",
+                )}
+              >
+                <span className="h-3 w-3 rounded-xs border border-black/15" style={{ background: hex }} />
+                {hex}
+              </button>
+            );
+          })}
+          {selectedHex
+            .filter((h) => !brandPalette.includes(h))
+            .map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                onClick={() => onToggleHex(hex)}
+                className="flex h-6 items-center gap-1 rounded-md border border-violet-500 bg-violet-500/10 px-1.5 text-[11px] font-mono"
+              >
+                <span className="h-3 w-3 rounded-xs border border-black/15" style={{ background: hex }} />
+                {hex}
+                <X className="h-2.5 w-2.5" />
+              </button>
+            ))}
+          <div className="flex items-center gap-1">
+            <input
+              value={customHex}
+              onChange={(e) => setCustomHex(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitHex();
+                }
+              }}
+              placeholder="#RRGGBB"
+              maxLength={7}
+              aria-label="Add HEX colour"
+              className="h-6 w-20 rounded-md border border-border bg-transparent px-1.5 text-[11px] font-mono outline-none focus:border-violet-500"
+            />
+            <button type="button" onClick={submitHex} aria-label="Add colour" className="flex h-6 w-6 items-center justify-center rounded-md border border-border hover:bg-muted/60">
+              <Plus className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {otherPictures.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-muted-foreground">
+              Reference pictures ({references.length}/{MAX_REFS})
+            </span>
+            {references.length > 0 && (
+              <button type="button" onClick={onClearRefs} className="text-[11px] text-muted-foreground hover:text-foreground">
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="flex gap-1.5 overflow-x-auto pb-1">
+            {otherPictures.map((pid) => {
+              const on = references.includes(pid);
+              return (
+                <button
+                  key={pid}
+                  type="button"
+                  onClick={() => onToggleRef(pid)}
+                  aria-pressed={on}
+                  className={cn(
+                    "relative h-12 w-12 shrink-0 overflow-hidden rounded-md border transition",
+                    on ? "border-violet-500 ring-2 ring-violet-500/40" : "border-border opacity-80 hover:opacity-100",
+                  )}
+                  style={{ background: CHECKS }}
+                >
+                  <img src={pictureUrl(designId, pid)} alt="" className="h-full w-full object-cover" />
+                  {on && (
+                    <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white">
+                      <Check className="h-2.5 w-2.5" />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface Props {
   open: boolean;
@@ -59,6 +215,8 @@ interface Props {
   onClose: () => void;
   /** Called after a picture is created/edited/extracted on the server so the parent adds it to design.pictures. */
   onPictureAdded: (pictureIds: string[]) => void;
+  /** Called when unplaced preview drafts are discarded so the parent drops them from design.pictures. */
+  onPicturesRemoved?: (pictureIds: string[]) => void;
   /** Place a newly generated picture (or layered SVG) onto the canvas. */
   onPlaceGenerated: (answer: PictureGenerateAnswer, transparent: boolean) => void;
   /** Replace the selected image layer's picture non-destructively (keeping `uncut`). */
@@ -81,11 +239,12 @@ export function PictureStudioDialog({
   colours,
   onClose,
   onPictureAdded,
+  onPicturesRemoved,
   onPlaceGenerated,
   onApplyPicture,
   onApplySplit,
 }: Props) {
-  const defaultRatio = useMemo(() => nearestRatio(frameSize?.w ?? design.width, frameSize?.h ?? design.height), [frameSize?.w, frameSize?.h, design.width, design.height]);
+  const defaultRatio = useMemo(() => nearestAspectRatio(frameSize?.w ?? design.width, frameSize?.h ?? design.height), [frameSize?.w, frameSize?.h, design.width, design.height]);
 
   // Shared request state
   const [prompt, setPrompt] = useState("");
@@ -94,35 +253,51 @@ export function PictureStudioDialog({
   const [error, setError] = useState<{ text: string; needsKey?: boolean } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Generate options
+  // Unplaced preview drafts created in this session (cleaned up on discard/close so designs don't hit the 60-picture cap)
+  const draftIdsRef = useRef<Set<string>>(new Set());
+
+  // Generate state
   const [kind, setKind] = useState<"picture" | "cutout" | "svg">("picture");
   const [aspectRatio, setAspectRatio] = useState<Nb3AspectRatio>(defaultRatio);
   const [genResult, setGenResult] = useState<PictureGenerateAnswer | null>(null);
 
-  // Edit options & mask painter state
+  // Edit state
   const [keepTransparent, setKeepTransparent] = useState(false);
   const [editResult, setEditResult] = useState<PictureEditAnswer | null>(null);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [brushMode, setBrushMode] = useState<"paint" | "erase">("paint");
-  const [brushSize, setBrushSize] = useState(48);
   const [hasMask, setHasMask] = useState(false);
-  const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
-  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const drawingRef = useRef<{ active: boolean; lastX: number; lastY: number }>({ active: false, lastX: 0, lastY: 0 });
+  const maskRef = useRef<MaskCanvasHandle | null>(null);
 
-  // Brand HEX colours & design reference pictures (shared by generate & edit)
+  // Shared brand HEX colours & reference pictures
   const [selectedHex, setSelectedHex] = useState<string[]>([]);
-  const [customHex, setCustomHex] = useState("");
   const [references, setReferences] = useState<string[]>([]);
 
-  // Extract object options
+  // Extract & split state
   const [subject, setSubject] = useState("");
   const [keepPosition, setKeepPosition] = useState(true);
   const [extractResultId, setExtractResultId] = useState<string | null>(null);
-
-  // Split options
   const [splitObjects, setSplitObjects] = useState("");
   const [extractText, setExtractText] = useState(true);
+
+  const onRemovedRef = useRef(onPicturesRemoved);
+  onRemovedRef.current = onPicturesRemoved;
+
+  const discardDrafts = useCallback(
+    (keep: readonly string[] = []) => {
+      const keepSet = new Set(keep);
+      const stale = [...draftIdsRef.current].filter((id) => !keepSet.has(id));
+      draftIdsRef.current.clear();
+      if (!stale.length) return;
+      onRemovedRef.current?.(stale);
+      void Promise.allSettled(stale.map((pid) => deleteDesignPicture(design.id, pid)));
+    },
+    [design.id],
+  );
+
+  const recordDrafts = (ids: string[]) => {
+    for (const id of ids) draftIdsRef.current.add(id);
+    onPictureAdded(ids);
+  };
 
   const brandPalette = useMemo(() => {
     const seen = new Set<string>();
@@ -145,6 +320,7 @@ export function PictureStudioDialog({
       abortRef.current?.abort();
       abortRef.current = null;
       setBusy(false);
+      discardDrafts();
       return;
     }
     setPrompt("");
@@ -156,109 +332,29 @@ export function PictureStudioDialog({
     setKeepTransparent(false);
     setEditResult(null);
     setShowOriginal(false);
-    setBrushMode("paint");
     setHasMask(false);
-    setImgDims(null);
     setSelectedHex([]);
-    setCustomHex("");
     setReferences([]);
     setSubject("");
     setKeepPosition(true);
     setExtractResultId(null);
     setSplitObjects("");
     setExtractText(true);
-  }, [open, mode, targetPicture, defaultRatio]);
+  }, [open, mode, targetPicture, defaultRatio, discardDrafts]);
 
-  // Abort on unmount
-  useEffect(() => () => abortRef.current?.abort(), []);
-
-  const clearMask = () => {
-    const c = maskCanvasRef.current;
-    if (c) c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
-    setHasMask(false);
-  };
-
-  /** Export painted strokes as a lossless binary white-on-black PNG (base64, no data URL prefix). */
-  const exportBinaryMask = (): string | undefined => {
-    const c = maskCanvasRef.current;
-    if (!c || !hasMask || !c.width || !c.height) return undefined;
-    const srcCtx = c.getContext("2d");
-    if (!srcCtx) return undefined;
-    const out = document.createElement("canvas");
-    out.width = c.width;
-    out.height = c.height;
-    const outCtx = out.getContext("2d");
-    if (!outCtx) return undefined;
-    const src = srcCtx.getImageData(0, 0, c.width, c.height);
-    const dst = outCtx.createImageData(c.width, c.height);
-    const s = src.data;
-    const d = dst.data;
-    let painted = false;
-    for (let i = 0; i < s.length; i += 4) {
-      const on = s[i + 3]! > 0;
-      if (on) painted = true;
-      const v = on ? 255 : 0;
-      d[i] = v;
-      d[i + 1] = v;
-      d[i + 2] = v;
-      d[i + 3] = 255;
-    }
-    if (!painted) return undefined;
-    outCtx.putImageData(dst, 0, 0);
-    return out.toDataURL("image/png").split(",")[1];
-  };
-
-  const paintAt = (e: React.PointerEvent<HTMLCanvasElement>, start: boolean) => {
-    const c = maskCanvasRef.current;
-    if (!c || !c.width || !c.height) return;
-    const rect = c.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const x = ((e.clientX - rect.left) / rect.width) * c.width;
-    const y = ((e.clientY - rect.top) / rect.height) * c.height;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    // Scale brush radius relative to the natural image dimensions so it feels consistent on any resolution
-    const scale = c.width / rect.width;
-    const width = Math.max(4, brushSize * scale);
-    ctx.save();
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.lineWidth = width;
-    if (brushMode === "erase") {
-      ctx.globalCompositeOperation = "destination-out";
-      ctx.strokeStyle = "rgba(0,0,0,1)";
-      ctx.fillStyle = "rgba(0,0,0,1)";
-    } else {
-      ctx.globalCompositeOperation = "source-over";
-      ctx.strokeStyle = "rgba(139, 92, 246, 0.55)";
-      ctx.fillStyle = "rgba(139, 92, 246, 0.55)";
-    }
-    if (start) {
-      ctx.beginPath();
-      ctx.arc(x, y, width / 2, 0, Math.PI * 2);
-      ctx.fill();
-      drawingRef.current = { active: true, lastX: x, lastY: y };
-    } else if (drawingRef.current.active) {
-      ctx.beginPath();
-      ctx.moveTo(drawingRef.current.lastX, drawingRef.current.lastY);
-      ctx.lineTo(x, y);
-      ctx.stroke();
-      drawingRef.current.lastX = x;
-      drawingRef.current.lastY = y;
-    }
-    ctx.restore();
-    if (brushMode === "paint") setHasMask(true);
-  };
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      discardDrafts();
+    },
+    [discardDrafts],
+  );
 
   const toggleHex = (hex: string) =>
     setSelectedHex((prev) => (prev.includes(hex) ? prev.filter((x) => x !== hex) : [...prev, hex].slice(0, 8)));
 
-  const addCustomHex = () => {
-    const n = normalizeHex(customHex);
-    if (!n) return;
-    if (!selectedHex.includes(n)) setSelectedHex((prev) => [...prev, n].slice(0, 8));
-    setCustomHex("");
-  };
+  const addHex = (hex: string) =>
+    setSelectedHex((prev) => (prev.includes(hex) ? prev : [...prev, hex].slice(0, 8)));
 
   const toggleRef = (pid: string) =>
     setReferences((prev) => (prev.includes(pid) ? prev.filter((x) => x !== pid) : prev.length < MAX_REFS ? [...prev, pid] : prev));
@@ -298,12 +394,11 @@ export function PictureStudioDialog({
         ctrl.signal,
       );
       if (ctrl.signal.aborted) return;
-      const added = [
+      recordDrafts([
         answer.id,
         ...(answer.svg?.background ? [answer.svg.background] : []),
         ...(answer.svg?.pieces.map((p) => p.picture) ?? []),
-      ];
-      onPictureAdded(added);
+      ]);
       setGenResult(answer);
       setPrompt("");
     } catch (e) {
@@ -319,7 +414,7 @@ export function PictureStudioDialog({
     const ctrl = startCall();
     try {
       const sourceId = editResult?.id ?? targetPicture;
-      const mask = editResult ? undefined : exportBinaryMask();
+      const mask = editResult ? undefined : maskRef.current?.exportBinaryMask();
       const answer = await editDesignPicture(
         design.id,
         sourceId,
@@ -335,10 +430,10 @@ export function PictureStudioDialog({
         ctrl.signal,
       );
       if (ctrl.signal.aborted) return;
-      onPictureAdded([answer.id]);
+      recordDrafts([answer.id]);
       setEditResult(answer);
       setShowOriginal(false);
-      clearMask();
+      maskRef.current?.clear();
       setPrompt("");
     } catch (e) {
       handleError(e, ctrl);
@@ -354,15 +449,11 @@ export function PictureStudioDialog({
       const id = await cutOutPicture(
         design.id,
         targetPicture,
-        {
-          engine: "gemini",
-          ...(subject.trim() ? { subject: subject.trim() } : {}),
-          keepPosition,
-        },
+        { engine: "gemini", ...(subject.trim() ? { subject: subject.trim() } : {}), keepPosition },
         ctrl.signal,
       );
       if (ctrl.signal.aborted) return;
-      onPictureAdded([id]);
+      recordDrafts([id]);
       setExtractResultId(id);
     } catch (e) {
       handleError(e, ctrl);
@@ -375,19 +466,11 @@ export function PictureStudioDialog({
     if (!targetPicture || busy) return;
     const ctrl = startCall();
     try {
-      const layers = splitObjects
-        .split(/[,\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const layers = splitObjects.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
       const answer = await splitPicture(
         design.id,
         targetPicture,
-        {
-          engine: "gemini",
-          ...(layers.length ? { layers } : {}),
-          extractText,
-          size,
-        },
+        { engine: "gemini", ...(layers.length ? { layers } : {}), extractText, size },
         ctrl.signal,
       );
       if (ctrl.signal.aborted) return;
@@ -401,140 +484,13 @@ export function PictureStudioDialog({
     }
   };
 
-  const title =
-    mode === "generate"
-      ? "Generate picture"
-      : mode === "edit"
-        ? "Edit picture"
-        : mode === "extract"
-          ? "Extract object"
-          : "Layer split";
-
-  const description =
-    mode === "generate"
-      ? "Create a picture, transparent cutout, or layered SVG with Nano Banana 3"
-      : mode === "edit"
-        ? "Describe edits or paint a mask over the exact region to change"
-        : mode === "extract"
-          ? "Isolate a specific object onto a transparent background"
-          : "Separate the picture into a clean background, transparent foreground layers, and editable text";
-
   const otherPictures = useMemo(
-    () => design.pictures.filter((p) => p !== targetPicture).slice(-24).reverse(),
+    () => design.pictures.filter((p) => p !== targetPicture && !draftIdsRef.current.has(p)).slice(-24).reverse(),
     [design.pictures, targetPicture],
   );
 
-  const renderPaletteAndRefs = () => (
-    <div className="flex flex-col gap-3">
-      {/* Brand / HEX colours */}
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs font-medium text-muted-foreground">Brand colours (optional)</span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {brandPalette.map((hex) => {
-            const on = selectedHex.includes(hex);
-            return (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => toggleHex(hex)}
-                title={hex}
-                className={cn(
-                  "flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] font-mono transition",
-                  on ? "border-violet-500 bg-violet-500/10 text-foreground" : "border-border hover:bg-muted/60",
-                )}
-              >
-                <span className="h-3 w-3 rounded-xs border border-black/15" style={{ background: hex }} />
-                {hex}
-              </button>
-            );
-          })}
-          {selectedHex
-            .filter((h) => !brandPalette.includes(h))
-            .map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => toggleHex(hex)}
-                className="flex h-6 items-center gap-1 rounded-md border border-violet-500 bg-violet-500/10 px-1.5 text-[11px] font-mono"
-              >
-                <span className="h-3 w-3 rounded-xs border border-black/15" style={{ background: hex }} />
-                {hex}
-                <X className="h-2.5 w-2.5" />
-              </button>
-            ))}
-          <div className="flex items-center gap-1">
-            <input
-              value={customHex}
-              onChange={(e) => setCustomHex(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addCustomHex();
-                }
-              }}
-              placeholder="#RRGGBB"
-              maxLength={7}
-              aria-label="Add HEX colour"
-              className="h-6 w-20 rounded-md border border-border bg-transparent px-1.5 text-[11px] font-mono outline-none focus:border-violet-500"
-            />
-            <button
-              type="button"
-              onClick={addCustomHex}
-              aria-label="Add colour"
-              className="flex h-6 w-6 items-center justify-center rounded-md border border-border hover:bg-muted/60"
-            >
-              <Plus className="h-3 w-3" />
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Reference pictures from the design */}
-      {otherPictures.length > 0 && (
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">
-              Reference pictures ({references.length}/{MAX_REFS})
-            </span>
-            {references.length > 0 && (
-              <button type="button" onClick={() => setReferences([])} className="text-[11px] text-muted-foreground hover:text-foreground">
-                Clear
-              </button>
-            )}
-          </div>
-          <div className="flex gap-1.5 overflow-x-auto pb-1">
-            {otherPictures.map((pid) => {
-              const on = references.includes(pid);
-              return (
-                <button
-                  key={pid}
-                  type="button"
-                  onClick={() => toggleRef(pid)}
-                  aria-pressed={on}
-                  className={cn(
-                    "relative h-12 w-12 shrink-0 overflow-hidden rounded-md border transition",
-                    on ? "border-violet-500 ring-2 ring-violet-500/40" : "border-border opacity-80 hover:opacity-100",
-                  )}
-                  style={{ background: CHECKS }}
-                >
-                  <img src={pictureUrl(design.id, pid)} alt="" className="h-full w-full object-cover" />
-                  {on && (
-                    <span className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white">
-                      <Check className="h-2.5 w-2.5" />
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-
-  const currentEditUrl = targetPicture
-    ? pictureUrl(design.id, editResult && !showOriginal ? editResult.id : targetPicture)
-    : null;
+  const currentEditUrl = targetPicture ? pictureUrl(design.id, editResult && !showOriginal ? editResult.id : targetPicture) : null;
+  const { title, description } = MODE_COPY[mode];
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
@@ -547,10 +503,8 @@ export function PictureStudioDialog({
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
 
-        {/* GENERATE MODE */}
         {mode === "generate" && (
           <div className="flex flex-col gap-4">
-            {/* Output kind & controls */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
                 {(
@@ -565,6 +519,7 @@ export function PictureStudioDialog({
                     type="button"
                     disabled={busy}
                     onClick={() => {
+                      discardDrafts();
                       setKind(k);
                       setGenResult(null);
                     }}
@@ -594,37 +549,14 @@ export function PictureStudioDialog({
                     ))}
                   </select>
                 </label>
-                <div className="inline-flex rounded-md border border-border p-0.5">
-                  {GEN_SIZES.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setSize(s)}
-                      className={cn(
-                        "rounded-sm px-2 py-0.5 text-xs transition",
-                        size === s ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {s}
-                    </button>
-                  ))}
-                </div>
+                <SizeTierPicker value={size} disabled={busy} onChange={setSize} />
               </div>
             </div>
 
-            {/* Generated preview */}
             {genResult && (
               <div className="flex flex-col gap-2">
-                <div
-                  className="relative flex max-h-[340px] items-center justify-center overflow-hidden rounded-lg border border-border p-2"
-                  style={{ background: CHECKS }}
-                >
-                  <img
-                    src={pictureUrl(design.id, genResult.id)}
-                    alt="Generated preview"
-                    className="max-h-[320px] max-w-full rounded object-contain"
-                  />
+                <div className="relative flex max-h-[340px] items-center justify-center overflow-hidden rounded-lg border border-border p-2" style={{ background: CHECKS }}>
+                  <img src={pictureUrl(design.id, genResult.id)} alt="Generated preview" className="max-h-[320px] max-w-full rounded object-contain" />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                   <div className="flex items-center gap-3">
@@ -661,7 +593,10 @@ export function PictureStudioDialog({
                       size="sm"
                       variant="ghost"
                       className="h-7 text-xs"
-                      onClick={() => setGenResult(null)}
+                      onClick={() => {
+                        discardDrafts();
+                        setGenResult(null);
+                      }}
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       Start fresh
@@ -671,7 +606,6 @@ export function PictureStudioDialog({
               </div>
             )}
 
-            {/* Prompt textarea */}
             <textarea
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
@@ -696,66 +630,33 @@ export function PictureStudioDialog({
               className="w-full resize-none rounded-md border border-border bg-transparent p-2.5 text-sm outline-none focus:border-violet-500 disabled:opacity-50"
             />
 
-            {renderPaletteAndRefs()}
+            <PaletteAndRefs
+              designId={design.id}
+              brandPalette={brandPalette}
+              selectedHex={selectedHex}
+              onToggleHex={toggleHex}
+              onAddHex={addHex}
+              otherPictures={otherPictures}
+              references={references}
+              onToggleRef={toggleRef}
+              onClearRefs={() => setReferences([])}
+            />
           </div>
         )}
 
-        {/* EDIT MODE (with paint-to-edit mask canvas) */}
-        {mode === "edit" && targetPicture && (
+        {mode === "edit" && targetPicture && currentEditUrl && (
           <div className="flex flex-col gap-4">
-            {/* Mask painter toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              {!editResult ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={brushMode === "paint" ? "secondary" : "ghost"}
-                    className="h-7 text-xs"
-                    disabled={busy}
-                    onClick={() => setBrushMode("paint")}
-                  >
-                    <Brush className="h-3.5 w-3.5" />
-                    Paint mask
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={brushMode === "erase" ? "secondary" : "ghost"}
-                    className="h-7 text-xs"
-                    disabled={busy || !hasMask}
-                    onClick={() => setBrushMode("erase")}
-                  >
-                    <Eraser className="h-3.5 w-3.5" />
-                    Erase
-                  </Button>
-                  <label className="ml-1 flex items-center gap-1.5 text-muted-foreground">
-                    <span>Brush</span>
-                    <input
-                      type="range"
-                      min={8}
-                      max={120}
-                      value={brushSize}
-                      disabled={busy}
-                      onChange={(e) => setBrushSize(Number(e.target.value))}
-                      className="w-20 accent-violet-500"
-                    />
-                  </label>
-                  {hasMask && (
-                    <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" disabled={busy} onClick={clearMask}>
-                      Clear mask
-                    </Button>
-                  )}
-                </div>
-              ) : (
+            <MaskCanvas
+              ref={maskRef}
+              imageUrl={currentEditUrl}
+              paintable={!editResult}
+              disabled={busy}
+              hasMask={hasMask}
+              onHasMaskChange={setHasMask}
+              toolbarRight={<SizeTierPicker value={size} disabled={busy} onChange={setSize} />}
+              toolbarWhenLocked={
                 <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs"
-                    onClick={() => setShowOriginal((v) => !v)}
-                  >
+                  <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => setShowOriginal((v) => !v)}>
                     <Eye className="h-3.5 w-3.5" />
                     {showOriginal ? "Show edited" : "Compare original"}
                   </Button>
@@ -765,6 +666,7 @@ export function PictureStudioDialog({
                     variant="ghost"
                     className="h-7 text-xs"
                     onClick={() => {
+                      discardDrafts();
                       setEditResult(null);
                       setShowOriginal(false);
                     }}
@@ -773,78 +675,8 @@ export function PictureStudioDialog({
                     Start over
                   </Button>
                 </div>
-              )}
-
-              <div className="inline-flex rounded-md border border-border p-0.5">
-                {GEN_SIZES.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setSize(s)}
-                    className={cn(
-                      "rounded-sm px-2 py-0.5 text-xs transition",
-                      size === s ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Interactive preview + mask canvas */}
-            <div
-              className="flex max-h-[340px] items-center justify-center overflow-hidden rounded-lg border border-border p-2"
-              style={{ background: CHECKS }}
-            >
-              <div className="relative inline-block max-h-[320px] select-none">
-                {currentEditUrl && (
-                  <img
-                    src={currentEditUrl}
-                    alt="Picture to edit"
-                    draggable={false}
-                    onLoad={(e) => {
-                      const el = e.currentTarget;
-                      if (!editResult && el.naturalWidth && el.naturalHeight) {
-                        setImgDims({ w: el.naturalWidth, h: el.naturalHeight });
-                      }
-                    }}
-                    className="block max-h-[320px] max-w-full rounded object-contain"
-                  />
-                )}
-                {!editResult && imgDims && (
-                  <canvas
-                    ref={maskCanvasRef}
-                    width={imgDims.w}
-                    height={imgDims.h}
-                    aria-label="Edit mask canvas"
-                    onPointerDown={(e) => {
-                      if (busy) return;
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      paintAt(e, true);
-                    }}
-                    onPointerMove={(e) => {
-                      if (!busy && drawingRef.current.active) paintAt(e, false);
-                    }}
-                    onPointerUp={() => {
-                      drawingRef.current.active = false;
-                    }}
-                    onPointerCancel={() => {
-                      drawingRef.current.active = false;
-                    }}
-                    className="absolute inset-0 h-full w-full cursor-crosshair touch-none rounded"
-                  />
-                )}
-              </div>
-            </div>
-            {!editResult && (
-              <p className="text-[11px] text-muted-foreground">
-                {hasMask
-                  ? "Masked edit active: only the shaded area will change"
-                  : "Paint over a region to edit only that area, or leave unmarked to edit the whole picture"}
-              </p>
-            )}
+              }
+            />
 
             <textarea
               value={prompt}
@@ -873,22 +705,24 @@ export function PictureStudioDialog({
               <span>Keep transparent background</span>
             </label>
 
-            {renderPaletteAndRefs()}
+            <PaletteAndRefs
+              designId={design.id}
+              brandPalette={brandPalette}
+              selectedHex={selectedHex}
+              onToggleHex={toggleHex}
+              onAddHex={addHex}
+              otherPictures={otherPictures}
+              references={references}
+              onToggleRef={toggleRef}
+              onClearRefs={() => setReferences([])}
+            />
           </div>
         )}
 
-        {/* EXTRACT OBJECT MODE */}
         {mode === "extract" && targetPicture && (
           <div className="flex flex-col gap-4">
-            <div
-              className="flex max-h-[300px] items-center justify-center overflow-hidden rounded-lg border border-border p-2"
-              style={{ background: CHECKS }}
-            >
-              <img
-                src={pictureUrl(design.id, extractResultId ?? targetPicture)}
-                alt="Object extraction preview"
-                className="max-h-[280px] max-w-full rounded object-contain"
-              />
+            <div className="flex max-h-[300px] items-center justify-center overflow-hidden rounded-lg border border-border p-2" style={{ background: CHECKS }}>
+              <img src={pictureUrl(design.id, extractResultId ?? targetPicture)} alt="Object extraction preview" className="max-h-[280px] max-w-full rounded object-contain" />
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -918,18 +752,10 @@ export function PictureStudioDialog({
           </div>
         )}
 
-        {/* SPLIT INTO LAYERS MODE (Nano Banana 3 layer decomposition) */}
         {mode === "split" && targetPicture && (
           <div className="flex flex-col gap-4">
-            <div
-              className="flex max-h-[260px] items-center justify-center overflow-hidden rounded-lg border border-border p-2"
-              style={{ background: CHECKS }}
-            >
-              <img
-                src={pictureUrl(design.id, targetPicture)}
-                alt="Picture to split"
-                className="max-h-[240px] max-w-full rounded object-contain"
-              />
+            <div className="flex max-h-[260px] items-center justify-center overflow-hidden rounded-lg border border-border p-2" style={{ background: CHECKS }}>
+              <img src={pictureUrl(design.id, targetPicture)} alt="Picture to split" className="max-h-[240px] max-w-full rounded object-contain" />
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -951,27 +777,11 @@ export function PictureStudioDialog({
                 <Checkbox checked={extractText} disabled={busy} onCheckedChange={(v) => setExtractText(v === true)} />
                 <span>Extract editable text layers</span>
               </label>
-              <div className="inline-flex rounded-md border border-border p-0.5 text-xs">
-                {GEN_SIZES.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setSize(s)}
-                    className={cn(
-                      "rounded-sm px-2 py-0.5 transition",
-                      size === s ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
+              <SizeTierPicker value={size} disabled={busy} onChange={setSize} />
             </div>
           </div>
         )}
 
-        {/* Error banner */}
         {error && (
           <div role="alert" className="flex items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
             <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error.text}</span>
@@ -1001,12 +811,7 @@ export function PictureStudioDialog({
 
           {mode === "generate" && (
             <>
-              <Button
-                type="button"
-                variant={genResult ? "outline" : "default"}
-                disabled={busy || !prompt.trim()}
-                onClick={() => void runGenerate()}
-              >
+              <Button type="button" variant={genResult ? "outline" : "default"} disabled={busy || !prompt.trim()} onClick={() => void runGenerate()}>
                 <CtMark className="size-3.5" />
                 {busy ? "Working…" : genResult?.interactionId && kind !== "svg" ? "Refine" : "Generate"}
               </Button>
@@ -1015,6 +820,12 @@ export function PictureStudioDialog({
                   type="button"
                   disabled={busy}
                   onClick={() => {
+                    const keep = [
+                      genResult.id,
+                      ...(genResult.svg?.background ? [genResult.svg.background] : []),
+                      ...(genResult.svg?.pieces.map((p) => p.picture) ?? []),
+                    ];
+                    discardDrafts(keep);
                     onPlaceGenerated(genResult, kind === "cutout");
                     onClose();
                   }}
@@ -1027,12 +838,7 @@ export function PictureStudioDialog({
 
           {mode === "edit" && (
             <>
-              <Button
-                type="button"
-                variant={editResult ? "outline" : "default"}
-                disabled={busy || !prompt.trim()}
-                onClick={() => void runEdit()}
-              >
+              <Button type="button" variant={editResult ? "outline" : "default"} disabled={busy || !prompt.trim()} onClick={() => void runEdit()}>
                 <CtMark className="size-3.5" />
                 {busy ? "Working…" : editResult ? "Refine" : "Edit picture"}
               </Button>
@@ -1041,6 +847,7 @@ export function PictureStudioDialog({
                   type="button"
                   disabled={busy}
                   onClick={() => {
+                    discardDrafts([editResult.id]);
                     onApplyPicture(editResult.id);
                     onClose();
                   }}
@@ -1053,12 +860,7 @@ export function PictureStudioDialog({
 
           {mode === "extract" && (
             <>
-              <Button
-                type="button"
-                variant={extractResultId ? "outline" : "default"}
-                disabled={busy}
-                onClick={() => void runExtract()}
-              >
+              <Button type="button" variant={extractResultId ? "outline" : "default"} disabled={busy} onClick={() => void runExtract()}>
                 <Scissors className="h-3.5 w-3.5" />
                 {busy ? "Working…" : extractResultId ? "Retry" : "Extract object"}
               </Button>
@@ -1067,6 +869,7 @@ export function PictureStudioDialog({
                   type="button"
                   disabled={busy}
                   onClick={() => {
+                    discardDrafts([extractResultId]);
                     onApplyPicture(extractResultId);
                     onClose();
                   }}

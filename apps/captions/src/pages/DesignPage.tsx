@@ -131,6 +131,8 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   usePageNeeds(920);
   // Read (Settings → Team → Access): the design opens to look at; nothing in it changes, saves or shows a control to change it
   const locked = !canChange(useMe(), "design");
+  const lockedNow = useRef(locked);
+  lockedNow.current = locked;
   const [design, setDesign] = useState<Design | null>(null);
   /** The name in the top bar while it is being typed (null: not being typed, the design's own name shows). */
   const [naming, setNaming] = useState<string | null>(null);
@@ -384,6 +386,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   const failed = useRef(false);
   const send = useCallback(
     (pages: Page[]) => {
+      if (locked || lockedNow.current) return;
       unsaved.current = null;
       setSaved("saving");
       saving.current = saving.current.then(() => {
@@ -408,13 +411,14 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
         );
       });
     },
-    [putSave, told],
+    [locked, putSave, told],
   );
   // saved a moment after the last change
   const first = useRef(true);
   useEffect(() => {
     if (!design || !hist) return;
     if (first.current) return void (first.current = false);
+    if (locked) return;
     unsaved.current = hist.now.pages;
     setSaved("unsaved");
     const t = setTimeout(() => send(hist.now.pages), 700);
@@ -453,6 +457,10 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
         },
       );
     const flush = (closing: boolean) => {
+      if (locked || lockedNow.current) {
+        unsaved.current = null;
+        return;
+      }
       const pages = unsaved.current;
       unsaved.current = null;
       if (!pages) return;
@@ -469,7 +477,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
       window.removeEventListener("pagehide", closing);
       flush(false);
     };
-  }, [id, told, putSave]);
+  }, [id, locked, told, putSave]);
 
   // the pages as of the last drawing, for what finishes later (an upload)
   const latest = useRef(pages);
@@ -1119,6 +1127,12 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     });
   };
 
+  const removePictures = (ids: string[]) => {
+    if (!ids.length) return;
+    const drop = new Set(ids);
+    setDesign((d) => (d ? { ...d, pictures: d.pictures.filter((p) => !drop.has(p)) } : d));
+  };
+
   /** Apply a split answer onto picture layer `layerId` inside frame `onto`. */
   const applySplitResult = (onto: string, layerId: string, pic: { width: number; height: number }, a: SplitAnswer) => {
     addPictures([a.background, ...a.pieces.map((p) => p.picture)]);
@@ -1754,6 +1768,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
               pointed={pointed}
               dropper={dropper && !locked ? (hex) => (dropper.take(hex), setDropper(null)) : null}
               menu={menu}
+              locked={locked}
             />
           )}
 
@@ -1877,6 +1892,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
         colours={colours}
         onClose={() => setStudio(null)}
         onPictureAdded={addPictures}
+        onPicturesRemoved={removePictures}
         onPlaceGenerated={placeGenerated}
         onApplyPicture={applyLayerPicture}
         onApplySplit={(answer) => {

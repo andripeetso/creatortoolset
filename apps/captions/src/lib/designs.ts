@@ -65,6 +65,9 @@ export const editDesignPicture = (id: string, picture: string, body: PictureEdit
 /** Upscale an existing picture to 2K, 4K, or 8K. */
 export const upscaleDesignPicture = (id: string, picture: string, body: PictureUpscaleRequest, signal?: AbortSignal) =>
   send<PictureUpscaleAnswer>(`${base(id)}/pictures/${picture}/upscale`, "POST", body, signal);
+/** Remove an unused draft picture from the design (no-op on the server if any layer references it). */
+export const deleteDesignPicture = (id: string, picture: string) =>
+  send<{ removed: boolean }>(`${base(id)}/pictures/${picture}`, "DELETE");
 
 /**
  * A picture from this computer into the design's own folder, as it is (no shrinking, transparency kept); answers its

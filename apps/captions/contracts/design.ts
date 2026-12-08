@@ -726,6 +726,22 @@ export interface SplitAnswer {
 /** Supported aspect ratios for Gemini Nano Banana 3 (`gemini-nano-banana-3`). */
 export const NB3_ASPECT_RATIOS = ["1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9", "21:9", "4:1", "1:4", "8:1", "1:8"] as const;
 export type Nb3AspectRatio = (typeof NB3_ASPECT_RATIOS)[number];
+/** Nearest supported Nano Banana 3 aspect ratio for `w × h`. */
+export function nearestAspectRatio(w: number, h: number): Nb3AspectRatio {
+  if (!(w > 0 && h > 0)) return "1:1";
+  const target = Math.log(w / h);
+  let best: Nb3AspectRatio = "1:1";
+  let bestDist = Infinity;
+  for (const ar of NB3_ASPECT_RATIOS) {
+    const [rw, rh] = ar.split(":").map(Number);
+    const d = Math.abs(Math.log(rw! / rh!) - target);
+    if (d < bestDist) {
+      bestDist = d;
+      best = ar;
+    }
+  }
+  return best;
+}
 /** Output resolution tiers for Gemini Nano Banana 3. */
 export const NB3_SIZES = ["1K", "2K", "4K", "8K"] as const;
 export type Nb3Size = (typeof NB3_SIZES)[number];

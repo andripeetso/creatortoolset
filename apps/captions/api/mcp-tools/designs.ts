@@ -140,12 +140,13 @@ export const designTools: ToolModule = {
       if (a.picture && typeof a.picture === "object") {
         const picArg = a.picture as Args;
         if (picArg.generate && typeof picArg.generate === "object") {
-          const gen = await ctx.json<{ id: string; width?: number; height?: number; interactionId?: string; svg?: unknown }>(`${at}/pictures/generate`, "POST", picArg.generate);
+          const gen = await ctx.json<{ id: string; width?: number; height?: number; interactionId?: string; svg?: { background?: string; pieces: unknown[]; lines: unknown[]; drawing?: string; rawSvg?: string } }>(`${at}/pictures/generate`, "POST", picArg.generate);
           picture = gen.id;
+          const svgSummary = gen.svg ? { ...(gen.svg.background ? { background: gen.svg.background } : {}), pieces: gen.svg.pieces, lines: gen.svg.lines, ...(gen.svg.drawing ? { drawing: gen.svg.drawing } : {}) } : undefined;
           pictureExtra = {
             ...(gen.width && gen.height ? { picture_size: { w: gen.width, h: gen.height } } : {}),
             ...(gen.interactionId ? { interaction_id: gen.interactionId } : {}),
-            ...(gen.svg ? { svg: gen.svg } : {}),
+            ...(svgSummary ? { svg: svgSummary } : {}),
           };
         } else {
           picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", picArg)).id;
@@ -156,7 +157,7 @@ export const designTools: ToolModule = {
       if (picture && !a.frames && !a.changes && !copies && !a.styles) return { id: a.id, ...added };
       if (named && !a.frames && !a.changes && !copies && !a.styles) return about(ctx.origin, named, named.pages.filter((p) => !p.loose).length);
       // changes that transform a picture layer (cutout / edit / upscale) run first and rewrite into plain set changes
-      const changes = Array.isArray(a.changes) ? (a.changes as Args[]) : undefined;
+      const changes = Array.isArray(a.changes) ? (a.changes as Args[]).map((c) => (c && typeof c === "object" ? { ...c } : c)) : undefined;
       const picOps = (changes ?? []).filter((c) => c && (c.cutout === true || (c.cutout && typeof c.cutout === "object") || (c.edit && typeof c.edit === "object") || c.upscale));
       if (picOps.length) {
         const now = await ctx.json<Design>(at);
@@ -164,10 +165,15 @@ export const designTools: ToolModule = {
           const layer = findLayer(now.pages.find((p) => p.id === c.frame)?.layers ?? [], String(c.layer));
           if (layer?.type !== "image") throw new ToolError(`A picture operation is of a picture layer: ${String(c.frame)} has no picture layer ${String(c.layer)}.`);
           if (c.cutout) {
-            const payload = typeof c.cutout === "object" ? c.cutout : {};
+            const payload = typeof c.cutout === "object" ? (c.cutout as Args) : {};
+            const wantsGemini = payload.engine === "gemini" || (typeof payload.subject === "string" && !!payload.subject.trim());
             const cut = (
               await ctx.json<{ id: string }>(`${at}/pictures/${enc(layer.picture)}/cutout`, "POST", payload).catch((e: unknown) => {
-                throw new ToolError(`${e instanceof Error ? e.message : String(e)}. A picture's background is cut out by the Creator Toolset app on the user's own Mac, so that Mac has to be on with the app open. Nothing was changed.`);
+                const msg = e instanceof Error ? e.message : String(e);
+                if (!wantsGemini && /mac/i.test(msg)) {
+                  throw new ToolError(`${msg}. A picture's background is cut out by the Creator Toolset app on the user's own Mac, so that Mac has to be on with the app open. Nothing was changed.`);
+                }
+                throw new ToolError(`${msg}. Nothing was changed.`);
               })
             ).id;
             c.set = { ...(c.set as Args | undefined), picture: cut, uncut: layer.uncut ?? layer.picture };
@@ -179,7 +185,7 @@ export const designTools: ToolModule = {
           } else if (c.upscale) {
             const size = c.upscale === "2K" || c.upscale === "4K" || c.upscale === "8K" ? c.upscale : "4K";
             const up = await ctx.json<{ id: string }>(`${at}/pictures/${enc(layer.picture)}/upscale`, "POST", { size });
-            c.set = { ...(c.set as Args | undefined), picture: up.id };
+            c.set = { ...(c.set as Args | undefined), picture: up.id, uncut: layer.uncut ?? layer.picture };
             delete c.upscale;
           }
         }

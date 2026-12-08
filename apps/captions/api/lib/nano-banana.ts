@@ -1,8 +1,10 @@
-import { NB3_ASPECT_RATIOS, type Nb3AspectRatio, type Nb3GenSize, type Nb3Size, type Nb3UpscaleSize, type SplitBox, type SplitLayout, type SplitLine } from "../../contracts/design";
+import { nearestAspectRatio, type Nb3AspectRatio, type Nb3GenSize, type Nb3Size, type Nb3UpscaleSize, type SplitBox, type SplitLayout, type SplitLine } from "../../contracts/design";
 import { creditBack, creditOut } from "../credits";
 import { keyFor, type Actor } from "../my-keys";
 import { safeSvg } from "./design-check";
 import { recordService } from "./service-usage";
+
+export { nearestAspectRatio };
 
 /**
  * Gemini Nano Banana 3 (`gemini-nano-banana-3`) client for Designer:
@@ -130,23 +132,6 @@ export async function imageDimensions(b: Buffer): Promise<{ w: number; h: number
   }
 }
 
-/** Nearest supported Nano Banana 3 aspect ratio for `w × h`. */
-export function nearestAspectRatio(w: number, h: number): Nb3AspectRatio {
-  if (!(w > 0 && h > 0)) return "1:1";
-  const target = Math.log(w / h);
-  let best: Nb3AspectRatio = "1:1";
-  let bestDist = Infinity;
-  for (const ar of NB3_ASPECT_RATIOS) {
-    const [rw, rh] = ar.split(":").map(Number);
-    const d = Math.abs(Math.log(rw! / rh!) - target);
-    if (d < bestDist) {
-      bestDist = d;
-      best = ar;
-    }
-  }
-  return best;
-}
-
 const cleanHexList = (hexes?: readonly string[]): string[] =>
   (hexes ?? [])
     .map((h) => h.trim().toLowerCase())
@@ -261,6 +246,9 @@ async function callInteraction(
     if (step.type === "model_output") {
       for (const b of step.content ?? []) if (b.type === "text" && b.text) texts.push(b.text);
     }
+  }
+  if (!texts.length) {
+    for (const b of json.outputs ?? []) if (b.type === "text" && b.text) texts.push(b.text);
   }
   const u = json.usage ?? {};
   const inTok = u.total_input_tokens ?? u.input_tokens ?? 0;
@@ -471,8 +459,10 @@ export async function parseLayeredSvg(rawSvg: string): Promise<{
   const vbParts = vb ? vb.trim().split(/[\s,]+/).map(Number) : [];
   const vbX = vbParts.length === 4 && Number.isFinite(vbParts[0]) ? vbParts[0]! : 0;
   const vbY = vbParts.length === 4 && Number.isFinite(vbParts[1]) ? vbParts[1]! : 0;
-  const vbW = vbParts.length === 4 && vbParts[2]! > 0 ? vbParts[2]! : SVG_NUM(attrOf(rootMatch?.[1] ?? "", "width"), 1000);
-  const vbH = vbParts.length === 4 && vbParts[3]! > 0 ? vbParts[3]! : SVG_NUM(attrOf(rootMatch?.[1] ?? "", "height"), 1000);
+  const rawW = vbParts.length === 4 && vbParts[2]! > 0 ? vbParts[2]! : SVG_NUM(attrOf(rootMatch?.[1] ?? "", "width"), 1000);
+  const rawH = vbParts.length === 4 && vbParts[3]! > 0 ? vbParts[3]! : SVG_NUM(attrOf(rootMatch?.[1] ?? "", "height"), 1000);
+  const vbW = rawW > 0 ? rawW : 1000;
+  const vbH = rawH > 0 ? rawH : 1000;
 
   const lines: SplitLine[] = [];
   const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
@@ -543,12 +533,15 @@ export async function parseLayeredSvg(rawSvg: string): Promise<{
       w: Math.max(0.01, Math.min(1, iw / vbW)),
       h: Math.max(0.01, Math.min(1, ih / vbH)),
     };
-    const isFullBg = imgIdx === 0 && !background && box.w > 0.92 && box.h > 0.92 && dataMatch[1]!.toLowerCase() !== "png";
-    if (isFullBg) {
+    const isPng = dataMatch[1]!.toLowerCase() === "png";
+    const isFullCandidate = imgIdx === 0 && !background && box.w > 0.92 && box.h > 0.92;
+    if (isFullCandidate && !isPng) {
       background = rawBytes;
-    } else if (dataMatch[1]!.toLowerCase() === "png") {
+    } else if (isPng) {
       const trimmed = await trimAlphaPng(rawBytes).catch(() => null);
-      if (trimmed) {
+      if (isFullCandidate && (!trimmed || (trimmed.box.w * box.w > 0.92 && trimmed.box.h * box.h > 0.92))) {
+        background = rawBytes;
+      } else if (trimmed) {
         pieces.push({
           box: {
             x: box.x + trimmed.box.x * box.w,
@@ -799,7 +792,7 @@ async function planSplit(actor: Actor, enc: { data: string; mime: string }, extr
             {
               text:
                 "Inspect this image for layer decomposition. " +
-                "1) List 1 to 4 distinct foreground visual objects/subjects/graphics (excluding plain text if extractText is true) to isolate onto separate transparent layers, in back-to-front order. Use short clear names (e.g. 'vermilion torii gate', 'calico cat', 'coffee cup'). " +
+                `1) List 1 to 4 distinct foreground visual objects/subjects/graphics${extractText ? " (excluding plain text)" : ""} to isolate onto separate transparent layers, in back-to-front order. Use short clear names (e.g. 'vermilion torii gate', 'calico cat', 'coffee cup'). ` +
                 (extractText
                   ? "2) List every readable line of text overlaid on the image with its tight bounding box as fractions of image width/height (x, y, w, h in 0..1 from top-left), its primary hex colour (#rrggbb), and ink weight (0.30 for bold/heavy, 0.20 for regular)."
                   : "2) Return an empty lines array."),
