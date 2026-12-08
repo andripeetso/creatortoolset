@@ -17,7 +17,7 @@ describe("referencedPictures", () => {
   it("collects pictures from image layers, uncut backups, hidden/grouped layers, and image fills", () => {
     const pages: DesignPage[] = [
       page({
-        fills: [{ type: "image", picture: "bg-fill.jpg", fit: "cover" }],
+        fills: [{ type: "image", picture: "bg-fill.jpg", mode: "fill" }],
         layers: [
           { id: "l1", type: "image", picture: "cut.png", uncut: "orig.png", fit: "cover", x: 0, y: 0, w: 100, h: 100 },
           {
@@ -35,7 +35,7 @@ describe("referencedPictures", () => {
                 type: "shape",
                 kind: "rect",
                 fill: "#000000",
-                fills: [{ type: "image", picture: "shape-fill.png", fit: "cover", hidden: true }],
+                fills: [{ type: "image", picture: "shape-fill.png", mode: "fill", hidden: true }],
                 x: 0,
                 y: 0,
                 w: 50,

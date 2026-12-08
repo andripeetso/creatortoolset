@@ -686,7 +686,9 @@ export async function executeSandboxRecipe(opts: {
       compInputs.push("-c:v", "libvpx-vp9", "-i", l.workdirPath);
       const shiftedPad = `[ov${i}]`;
       const nextPad = `[comp${i}]`;
-      compFilters.push(`[${inIdx}:v]setpts=PTS-STARTPTS+(${l.atS.toFixed(4)}/TB)${shiftedPad}`);
+      const leadFrames = Math.round(l.atS * recipe.fps);
+      const leadPad = leadFrames > 0 ? `tpad=start=${leadFrames}:start_mode=add:color=black@0,` : "";
+      compFilters.push(`[${inIdx}:v]fps=${recipe.fps},format=rgba,${leadPad}setpts=PTS-STARTPTS${shiftedPad}`);
       compFilters.push(`${curPad}${shiftedPad}overlay=eof_action=pass:format=auto:enable='between(t,${l.atS.toFixed(4)},${(l.atS + l.durS).toFixed(4)})'${nextPad}`);
       curPad = nextPad;
     }
