@@ -82,9 +82,11 @@ export interface MacOpts {
     binaryPath?: string; };
   /** Each tool call as Claude makes it ("Searched the web: …", "Read my-posts/INDEX.md"). */
   onStep?: (label: string) => void;
-  /** A Workshop session's folder, kept on the Mac with its Claude session. resume = that session's id from the last turn
-   * (a "gone" failure when the Mac no longer has it: the caller runs the turn again without it). */
-  session?: { key: string; resume?: string };
+  /** A Workshop session's folder, kept on the Mac with its Claude session, or an assistant chat's session (any CLI the Mac
+   * keeps one for: keepsSessions). resume = that session's id from the last turn (a "gone" failure when the Mac no longer
+   * has it: the caller runs the turn again without it); fork = reopen it as a new session, the original left as it was;
+   * chat = an assistant chat's (its key is the chat), which every CLI keeps, not Claude's alone. */
+  session?: { key: string; resume?: string; fork?: boolean; chat?: boolean };
   /** The Claude session the answer ran in (only when `session` is given). */
   onSession?: (s: MacSession) => void;
   /**
@@ -640,12 +642,15 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     await next();
   });
 
-  /** A waiting request for this device, or 204 after 25 s. A relay that sends {blobs: true} keeps big files itself (packFor). */
+  /** A waiting request for this device, or 204 after 25 s. A relay that sends {blobs: true} keeps big files itself (packFor);
+   *  one that sends {sessions: true} keeps an assistant chat's session for every CLI it runs (keepsSessions). */
   app.post("/wait", async (c) => {
     if (leaving) return c.body(null, 204); // ask again: the next process answers
     const device = c.get("device");
     const b = await body(c);
     const keeps = b.blobs === true;
+    if (b.sessions === true) sessionMacs.add(device);
+    else sessionMacs.delete(device);
     // a poll that lists editor step kinds (contracts/devices.ts): when one waits that this device could claim now, the
     // poll is answered with the hint, after any AI request. A poll that lists none is never answered with it.
     const step = "editor" in b || "work" in b ? await editorWaits?.(device, b.editor, b.work) : null;
@@ -879,7 +884,7 @@ const pack = (r: Req) => ({
   ...(r.files ? { files: Object.fromEntries(Object.entries(r.files).map(([k, v]) => [wellFormed(k), wellFormed(v)])) } : {}),
   ...(r.provider ? { instance: r.provider.instance, driver: r.provider.driver, ...(r.provider.effort !== "recommended" ? { effort: r.provider.effort } : {}), ...(r.provider.home ? { home: r.provider.home } : {}), ...(r.provider.scope ? { scope: r.provider.scope } : {}), ...(r.provider.baseUrl ? { baseUrl: r.provider.baseUrl } : {}), ...(r.provider.envNames?.length ? { envNames: r.provider.envNames } : {}), ...(r.provider.launchArgs?.length ? { launchArgs: r.provider.launchArgs } : {}), ...(r.provider.acp ? { acp: r.provider.acp } : {}), ...(r.provider.binaryPath ? { binaryPath: r.provider.binaryPath } : {}) } : {}),
   ...(r.model || r.provider ? { model: askedModel(r) } : {}),
-  ...(r.session ? { session: r.session.key, ...(r.session.resume ? { resume: r.session.resume } : {}) } : {}),
+  ...(r.session ? { session: r.session.key, ...(r.session.chat ? { chat: true } : {}), ...(r.session.resume ? { resume: r.session.resume, ...(r.session.fork ? { fork: true } : {}) } : {}) } : {}),
   ...(r.mcp ? { mcp: r.mcp } : {}),
   ...(r.onAsk ? { asks: true, ...(r.permissionMode && r.permissionMode !== "manual" ? { permissionMode: r.permissionMode } : {}) } : {}),
   ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}),
@@ -906,6 +911,10 @@ export function usageOf(raw: unknown, asked: string): MacUsage | undefined {
     ...(n("context") ? { context: n("context") } : {}),
   };
 }
+
+/** The computers whose app keeps an assistant chat's session for every CLI (their last poll said so); an older app keeps Claude's only. */
+const sessionMacs = new Set<string>();
+export const keepsSessions = (device: string): boolean => sessionMacs.has(device);
 
 /** The Claude session a done post names (the Mac relay): its id, and whether it was new, resumed or lost. */
 function sessionOf(b: Record<string, unknown>): MacSession | undefined {

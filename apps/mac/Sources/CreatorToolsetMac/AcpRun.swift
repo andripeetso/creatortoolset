@@ -75,16 +75,21 @@ struct AcpAnswer {
     var usage: [String: Any] = [:]
     var model: String = ""
     var availableModels: [String] = []
+    /// the session the turn ran in, which the agent keeps for a chat's next turn
+    var session: String = ""
 }
 
 /// A failed ACP step: the message the caller shows.
 struct AcpError: Error {
     let message: String
     let timedOut: Bool
+    /// the session the turn was to reopen is not there (or the agent can't reopen one)
+    let gone: Bool
 
-    init(message: String, timedOut: Bool = false) {
+    init(message: String, timedOut: Bool = false, gone: Bool = false) {
         self.message = message
         self.timedOut = timedOut
+        self.gone = gone
     }
 }
 
@@ -362,6 +367,8 @@ final class AcpRun {
     private let mcp: AcpMcpServer?
     private let model: String
     private let effort: String
+    /// a chat's kept session to reopen ("" = a new one)
+    private let resume: String
     /// the text, seen tool-call ids, and watchdog activity of the prompt in progress, written by the reader thread
     private let box: TurnBox
     /// guards `sessionId`, `cancelled`, `closed`, `promptActive`, and `promptGeneration` across threads
@@ -378,7 +385,7 @@ final class AcpRun {
     var cancelGrace: TimeInterval = 3
 
     /// Starts the agent process. Throws if the program can't be started.
-    init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "",
+    init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "", resume: String = "",
          onText: @escaping (String) -> Void = { _ in }, onStep: @escaping (String) -> Void = { _ in },
          onPermission: @escaping (AcpPermissionRequest) -> AcpPermission = { _ in .deny }) throws {
         let box = TurnBox()
@@ -386,9 +393,12 @@ final class AcpRun {
         self.mcp = mcp
         self.model = model
         self.effort = effort
+        self.resume = resume
         cwd = command.cwd
         let cwdPath = command.cwd.path
         connection = try AcpConnection(command: command, onUpdate: { update in
+            // a loaded session's history, replayed before the load answers: what was said then, not this turn
+            if box.replaying { return }
             switch update["sessionUpdate"] as? String {
             case "agent_message_chunk":
                 box.touchActivity()
@@ -443,11 +453,29 @@ final class AcpRun {
                     "headers": [["name": "Authorization", "value": "Bearer " + mcp.token]],
                 ])
             }
-            let created = try connection.request("session/new", ["cwd": cwd.path, "mcpServers": mcpServers], timeout: 60)
-            guard let id = created["sessionId"] as? String else { throw AcpError(message: "the agent gave no session") }
-            session = id
+            let created: [String: Any]
+            if resume.isEmpty {
+                created = try connection.request("session/new", ["cwd": cwd.path, "mcpServers": mcpServers], timeout: 60)
+                guard let id = created["sessionId"] as? String else { throw AcpError(message: "the agent gave no session") }
+                session = id
+            } else {
+                // a chat's kept session: loaded (its history replayed, which is skipped) or resumed. One the agent can't
+                // reopen is gone, and the site runs the turn again from the whole chat
+                let caps = initResult["agentCapabilities"] as? [String: Any] ?? [:]
+                let method = caps["loadSession"] as? Bool == true ? "session/load"
+                    : (caps["sessionCapabilities"] as? [String: Any])?["resume"] != nil ? "session/resume" : ""
+                guard !method.isEmpty else { throw AcpError(message: "the agent can't reopen a session", gone: true) }
+                box.replaying = true
+                defer { box.replaying = false }
+                do {
+                    created = try connection.request(method, ["sessionId": resume, "cwd": cwd.path, "mcpServers": mcpServers], timeout: 120)
+                } catch let error as AcpError where !error.timedOut {
+                    throw AcpError(message: error.message, gone: true)
+                }
+                session = resume
+            }
             configureSession(session, created: created)
-            stateLock.withLock { sessionId = id }
+            stateLock.withLock { sessionId = session }
         }
         if stateLock.withLock({ cancelled }) {
             connection.close(force: true, reason: AcpError(message: "the agent run was cancelled"), wait: false)
@@ -500,7 +528,7 @@ final class AcpRun {
             throw failure
         }
         let usage = (result["usage"] as? [String: Any]).map(acpUsage) ?? [:]
-        return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels)
+        return AcpAnswer(text: box.value, stopReason: result["stopReason"] as? String ?? "", usage: usage, model: activeModel, availableModels: availableModels, session: session)
     }
 
     /// Applies requested model and thinking level from the agent's advertised configOptions (or legacy models list).
@@ -708,8 +736,14 @@ private final class TurnBox {
     private var sawTool = false
     private var inFlightTools: Set<String> = []
     private var waitingForPermission = 0
+    private var replay = false
 
     var value: String { lock.withLock { text } }
+    /// a session's history is being replayed (session/load): its updates are not this turn's
+    var replaying: Bool {
+        get { lock.withLock { replay } }
+        set { lock.withLock { replay = newValue } }
+    }
 
     func touchActivity() {
         lock.withLock { lastActivityAt = Date() }

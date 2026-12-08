@@ -454,7 +454,8 @@ final class RelayRunner {
     func waitBody(listing kinds: [String]?) -> [String: Any] {
         // `work`: the work package version this app's worker runs (contracts/work.ts WORK_V), so the server tells this Mac
         // when one of its steps waits, before the worker ever claimed (Worker.swift)
-        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion]
+        // `sessions`: this app keeps an assistant chat's session for every CLI it runs, not Claude's alone
+        var body: [String: Any] = ["blobs": true, "work": Worker.packageVersion, "sessions": true]
         if let kinds { body["editor"] = kinds }
         return body
     }
@@ -629,11 +630,13 @@ final class RelayRunner {
             let opts = try requestOptions(req, root: home)
             // a program, its arguments or a settings folder the server names: this Mac's own yes, asked once
             try consent.check(launchNeeds(req, opts))
-            if req.asks {   // the assistant works in a folder of its own on this Mac, one per server
+            // the assistant works in a folder of its own on this Mac, one per server; a chat's Claude session stays there
+            // (Claude keeps sessions per folder), also for a turn nobody answers questions in (a scheduled run)
+            if req.asks || (chatSession(req) && opts.driver == "claude") {
                 let folder = assistantFolder(host: [api.base.host, api.base.port.map(String.init)].compactMap { $0 }.joined(separator: "-"), home: home)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 req.workdir = URL(fileURLWithPath: realPath(folder.path))
-                req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent }
+                if req.asks { req.permissionMode = effectivePermissionMode(req) { consent.hasChatConsent } }
             }
             let cli = binary(opts.driver, home: home) ?? opts.driver
             let answer = try runAnswer(req, opts, cli: cli, work: work, send: { [self] text in

@@ -81,7 +81,7 @@ function setupView(v: SetupView) {
 }
 
 /** The tools only the assistant's job token may call (the dock, assistant.ts). */
-const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "offer_choices", "ask_folder", "report_bug"]);
+const ASSISTANT_TOOLS = new Set(["setup_status", "save_setup", "ask_secret", "navigate", "show_video", "offer_choices", "ask_folder", "report_bug", "chat_history"]);
 /** Assistant tools a Full key gets too: use_file takes a file its own AI sent with upload_file. */
 const KEY_TOO = new Set(["use_file"]);
 const isJob = (auth: Headers) => /^Bearer ctj_/.test(auth.get("authorization") ?? "");
@@ -418,6 +418,11 @@ const ASSISTANT_DEFS = [
     name: "ask_secret",
     description: "Ask the user for one API key. It opens a secure box in the chat; the key goes straight to the server, never to you. Pass only the key's name and why it's needed.",
     inputSchema: { type: "object", properties: { env: { type: "string", enum: MY_KEYS.map((k) => k.env) }, why: str }, required: ["env", "why"] },
+  },
+  {
+    name: "chat_history",
+    description: "This chat's earlier messages, oldest first, when your prompt says more came before than it shows. skip = how many of the newest to leave out (those your prompt has), count = how many before them (default 20, at most 50).",
+    inputSchema: { type: "object", properties: { skip: { type: "integer" }, count: { type: "integer" } } },
   },
   {
     name: "offer_choices",
@@ -1575,6 +1580,14 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       await askSecret(user.username, env.env, String(a.why ?? "").slice(0, 300), jobTurn(auth.get("authorization") ?? undefined) ?? undefined);
       return { status: "asked", note: "The user will type the key into a secure box in the chat. It does not come to you; carry on without it until it's saved." };
     },
+    chat_history: async (a) => {
+      const turn = jobTurn(auth.get("authorization") ?? undefined);
+      if (!turn) throw new ToolError("Only a chat's reply can read its chat.");
+      const all = chatBefore(user.username, turn);
+      const end = Math.max(0, all.length - Math.max(0, Math.floor(Number(a.skip) || 0)));
+      const start = Math.max(0, end - Math.min(50, Math.max(1, Math.floor(Number(a.count) || 20))));
+      return { total: all.length, from: start, messages: all.slice(start, end).map((m) => ({ role: m.role, text: m.text.slice(0, 4000) })) };
+    },
     offer_choices: async (a) => {
       const choices = (Array.isArray(a.choices) ? a.choices : []).map((x) => String(x).replace(/\s+/g, " ").trim().slice(0, 60)).filter(Boolean);
       if (choices.length < 2 || choices.length > 4) throw new ToolError("Give 2 to 4 short answers.");
@@ -1649,6 +1662,7 @@ const STEPS: Record<string, string> = {
   setup_status: "Checking what's set up",
   show_video: "Showing the video",
   offer_choices: "Offering answers",
+  chat_history: "Reading earlier messages",
   ask_folder: "Asking for a folder",
   report_bug: "Writing the report",
   use_file: "Sending your file",

@@ -78,6 +78,10 @@ struct RelayRequest {
     let home: String
     let session: String
     let resume: String
+    /// Reopen `resume` as a new session (a branched chat), leaving the original as it was.
+    let fork: Bool
+    /// An assistant chat's turn: its `session` is the chat's, kept by whichever CLI runs it (chatSession).
+    let chat: Bool
     /// The endpoint a plug-in instance sends its Claude requests to (ANTHROPIC_BASE_URL); "" = the CLI's own. Checked in requestOptions.
     let baseUrl: String
     /// The provider instance's id and the names of its environment variables. The values never come from the server:
@@ -115,6 +119,8 @@ struct RelayRequest {
         home = obj["home"] as? String ?? ""
         session = obj["session"] as? String ?? ""
         resume = obj["resume"] as? String ?? ""
+        fork = obj["fork"] as? Bool ?? false
+        chat = obj["chat"] as? Bool ?? false
         baseUrl = obj["baseUrl"] as? String ?? ""
         instance = obj["instance"] as? String ?? ""
         envNames = obj["envNames"] as? [String] ?? []
@@ -236,8 +242,9 @@ func requestOptions(_ req: RelayRequest, root: URL = FileManager.default.homeDir
     if req.driver == "musecode" && !home.isEmpty {
         throw RelayError(message: "Muse Code keeps its own folder (~/.config/muse): it takes no home")
     }
-    if !req.resume.isEmpty && !matches(req.resume, "^[A-Za-z0-9-]{1,80}\\z") {
-        throw RelayError(message: "not a Claude session id: \(req.resume)")
+    // a session id goes on a command line or in an ACP message: never one that would read as a flag
+    if !req.resume.isEmpty && !matches(req.resume, "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\\z") {
+        throw RelayError(message: "not a session id: \(req.resume)")
     }
     if !req.baseUrl.isEmpty && !matches(req.baseUrl, "^https?://[^\\s]{1,300}\\z") {
         throw RelayError(message: "not an endpoint address: \(req.baseUrl)")
@@ -345,7 +352,7 @@ func effectivePermissionMode(_ req: RelayRequest, chatAnswers: () -> Bool) -> St
     return chatAnswers() ? req.permissionMode : "manual"
 }
 
-func claudeArguments(model: String, effort: String, systemFile: String, tools: String, session: Bool, resume: String,
+func claudeArguments(model: String, effort: String, systemFile: String, tools: String, session: Bool, resume: String, fork: Bool = false,
                      mcpConfigFile: String = "", asks: Bool = false, permissionMode: String = "manual") -> [String] {
     var args = ["-p", "--model", model]
     if let e = explicitEffort(effort) { args += ["--effort", e] }
@@ -353,7 +360,7 @@ func claudeArguments(model: String, effort: String, systemFile: String, tools: S
              "--system-prompt-file", systemFile, "--tools", tools, "--strict-mcp-config",
              "--setting-sources", ""]
     if !session { args.append("--no-session-persistence") }   // a cold run leaves no transcript behind
-    if !resume.isEmpty { args += ["--resume", resume] }
+    if !resume.isEmpty { args += ["--resume", resume] + (fork ? ["--fork-session"] : []) }
     if !mcpConfigFile.isEmpty { args += ["--mcp-config", mcpConfigFile] }
     let web = webTools.split(separator: ",")
     let upFront = tools.split(separator: ",").filter { web.contains($0) }.joined(separator: ",")
@@ -670,8 +677,9 @@ let geminiTools = ["read_file": "Read", "grep_search": "Grep", "glob": "Glob", "
 /// This CLI has no effort flag.
 /// `policy`: the file of geminiPolicy's rules for this run (a CLI that takes one). `mcp`: the app's own MCP server is in this
 /// run (runMcpFiles), and only that server of all the person's is.
-func geminiArguments(model: String, policy: String = "", mcp: Bool = false) -> [String] {
+func geminiArguments(model: String, policy: String = "", mcp: Bool = false, resume: String = "") -> [String] {
     var args = ["-o", "stream-json", "--approval-mode", "plan", "--skip-trust"]
+    if !resume.isEmpty { args += ["--resume", resume] }
     if mcp { args += ["--allowed-mcp-server-names", "creator-toolset"] }
     if !policy.isEmpty { args += ["--policy", policy] }
     if !model.isEmpty { args += ["-m", model] }
@@ -783,8 +791,10 @@ func codexRunFolder() -> URL {
 /// sign-in is not in that file and is still used.
 /// `mcpURL`: the app's own MCP server for this run only (the assistant), its token read from `codexTokenEnv`. Its calls
 /// need no approval (exec has no one to ask).
-func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "") -> [String] {
-    var args = ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-C", cwd]
+func codexArguments(cwd: String, model: String, effort: String, pictures: [String] = [], mcpURL: String = "", resume: String = "") -> [String] {
+    // `exec resume` takes the same flags but -C: the process starts in `cwd` either way (runStream)
+    var args = resume.isEmpty ? ["exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-C", cwd]
+        : ["exec", "resume", "--json", "--skip-git-repo-check", "--ignore-user-config"]
     if let e = explicitEffort(effort) { args += ["-c", "model_reasoning_effort=" + e] }
     args += ["-c", "default_permissions=\"\(codexProfile)\"",
              "-c", "permissions.\(codexProfile).filesystem={\":minimal\"=\"read\",\":project_roots\"=\"read\"}",
@@ -797,7 +807,7 @@ func codexArguments(cwd: String, model: String, effort: String, pictures: [Strin
     if !model.isEmpty { args += ["-m", model] }
     // one `--image=<file>` each: the list form would take the "-" (the prompt from stdin) as a picture
     args += pictures.map { "--image=" + $0 }
-    return args + ["-"]
+    return args + (resume.isEmpty ? [] : [resume]) + ["-"]
 }
 
 /// The name of a Codex run's own permission profile (codexArguments).
@@ -923,7 +933,8 @@ func grokInline(_ user: String, files: [String: String], budget: Int = grokInlin
 /// refuse search_tool, how grok finds this server's tools) and edits, writes and shell (grok counts monitor as shell;
 /// writes, image tools and workflows as edits). With both, none of those calls ran on either version; this server's MCP
 /// calls and the web tools still ran.
-func grokArguments(cwd: String, model: String, effort: String, system: String, web: Bool, promptFile: String, mcp: Bool = false) -> [String] {
+func grokArguments(cwd: String, model: String, effort: String, system: String, web: Bool, promptFile: String, mcp: Bool = false,
+                   resume: String = "", fork: Bool = false) -> [String] {
     var args = ["--prompt-file", promptFile, "--verbatim",
                 "--output-format", "streaming-messages-json", "--include-partial-messages", "--no-memory", "--no-subagents",
                 "--cwd", cwd]
@@ -935,6 +946,7 @@ func grokArguments(cwd: String, model: String, effort: String, system: String, w
     for rule in ["Read(**)", "Edit", "Write", "Bash"] { args += ["--deny", rule] }
     if !web { args.append("--disable-web-search") }
     if mcp { args += ["--allow", "MCPTool(creator-toolset__*)"] }
+    if !resume.isEmpty { args += ["--resume", resume] + (fork ? ["--fork-session"] : []) }
     return args
 }
 
@@ -1024,6 +1036,8 @@ struct GeminiStream: RunStream {
     private var status = ""
     private var models: [String] = []
     private var usage: [String: Any] = [:]
+    /// the session the run is in (its init line), kept by the CLI for a chat's next turn
+    private(set) var session = ""
 
     init(cwd: String) { self.cwd = cwd }
 
@@ -1034,6 +1048,8 @@ struct GeminiStream: RunStream {
               let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return [] }
         var updates: [StreamUpdate] = []
         switch obj["type"] as? String {
+        case "init":
+            session = obj["session_id"] as? String ?? session
         case "message" where (obj["role"] as? String) == "assistant":
             let content = obj["content"] as? String ?? ""
             text = (obj["delta"] as? Bool) == true ? text + content : content
@@ -1096,6 +1112,8 @@ struct CodexStream: RunStream {
     private var done = false   // the last message is complete: a new message starts a new text
     private var error = ""
     private var total: [String: Any] = [:]
+    /// the thread the run is in (thread.started), kept by Codex for a chat's next turn
+    private(set) var session = ""
 
     var seen: [String: [String: Any]] { total.isEmpty ? [:] : ["codex": codexUsage(total)] }
 
@@ -1104,6 +1122,8 @@ struct CodexStream: RunStream {
               let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { return [] }
         if let type = obj["type"] as? String {
             switch type {
+            case "thread.started":
+                session = obj["thread_id"] as? String ?? session
             case "item.started", "item.updated", "item.completed":
                 let item = obj["item"] as? [String: Any] ?? [:]
                 guard item["type"] as? String == "agent_message", let said = nonEmpty(item["text"] as? String) else { return [] }

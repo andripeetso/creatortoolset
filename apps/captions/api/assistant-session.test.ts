@@ -10,26 +10,34 @@ afterAll(() => rmSync(DATA, { recursive: true, force: true }));
 vi.setConfig({ testTimeout: 30_000 });
 
 type View = import("../contracts/assistant").AssistantView;
-type Job = { id: string; user: string; session?: string; resume?: string };
+type Job = { id: string; user: string; session?: string; resume?: string; fork?: boolean; chat?: boolean; mcp?: { token: string } };
 const json = (body: unknown, extra: Record<string, string> = {}) => ({ method: "POST", headers: { "content-type": "application/json", ...extra }, body: JSON.stringify(body) });
 const usage = { input: 10, output: 5, cost_usd: 0.1 };
+const tick = (ms = 50) => new Promise((r) => setTimeout(r, ms));
 
-async function ana() {
+/** A person whose Mac runs one CLI; `sessions`: their Mac's app keeps a chat's session for every CLI (its poll says so). */
+async function person(name: string, driver = "claude", sessions = true) {
   const app = (await import("./boot")).default;
   const { createUser } = await import("./users");
   const { pairDevice } = await import("./lib/devices");
   const { saveSettings } = await import("./lib/providers");
   const { DEFAULT_SETTINGS } = await import("../contracts/providers");
-  createUser("ana", "password1");
-  const mac = pairDevice("ana", "ana's Mac");
-  await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: mac.device.id }] }, "ana");
-  const login = await app.request("/api/auth/login", json({ username: "ana", password: "password1" }));
+  createUser(name, "password1");
+  const mac = pairDevice(name, `${name}'s Mac`);
+  await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: driver, driver, name: driver, enabled: true, device: mac.device.id }], default: { instance: driver, model: "", effort: "recommended" } } as never, name);
+  const login = await app.request("/api/auth/login", json({ username: name, password: "password1" }));
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const device = { authorization: `Bearer ${mac.token}` };
-  const reply = async () => ((await (await app.request("/api/assistant", { headers: { cookie } })).json()) as View).messages.at(-1)!;
+  const view = async () => (await (await app.request("/api/assistant", { headers: { cookie } })).json()) as View;
+  const reply = async () => (await view()).messages.at(-1)!;
   return {
+    app,
+    view,
     send: (text: string) => app.request("/api/assistant/turn", json({ text }, { cookie })),
-    claim: async () => (await (await app.request("/api/devices/relay/wait", json({}, device))).json()) as Job,
+    sendTo: (chat: string, text: string) => app.request(`/api/assistant/chats/${chat}/turn`, json({ text }, { cookie })),
+    branch: async (chat: string, from: string) => (await (await app.request(`/api/assistant/chats/${chat}/branch`, json({ from }, { cookie }))).json()) as { id: string },
+    replyIn: async (chat: string) => ((await (await app.request(`/api/assistant/chats/${chat}`, { headers: { cookie } })).json()) as View).messages.at(-1)!,
+    claim: async () => (await (await app.request("/api/devices/relay/wait", json(sessions ? { sessions: true } : {}, device))).json()) as Job,
     relay: (id: string, what: string, body: unknown) => app.request(`/api/devices/relay/${id}/${what}`, json(body, device)),
     settled: async () => {
       for (let i = 0; i < 100 && (await reply()).status === "thinking"; i++) await new Promise((r) => setTimeout(r, 20));
@@ -40,10 +48,11 @@ async function ana() {
 
 describe("a chat's Claude session", () => {
   it("is reopened with only what is new, and started again from the whole chat when the Mac no longer has it", async () => {
-    const a = await ana();
+    const a = await person("ana");
     await a.send("First question about the reel");
     const first = await a.claim();
     expect(first.session).toBeTruthy();
+    expect(first.chat).toBe(true);
     expect(first.resume).toBeUndefined();
     await a.relay(first.id, "done", { text: "First answer", usage, session_id: "sess-1" });
     expect(await a.settled()).toMatchObject({ status: "done", text: "First answer" });
@@ -76,9 +85,69 @@ describe("a chat's Claude session", () => {
     await a.settled();
   });
 
+  it("is kept by every CLI whose Mac app keeps one; an older app's other CLIs run from the chat's text", async () => {
+    const cleo = await person("cleo", "codex");
+    // the Mac is polling (as it always is) when the message comes: its poll said it keeps sessions
+    const polled = cleo.claim();
+    await tick();
+    await cleo.send("Cut the reel");
+    const first = await polled;
+    expect(first).toMatchObject({ chat: true });
+    await cleo.relay(first.id, "done", { text: "Cut it", usage, session_id: "thread-1" });
+    await cleo.settled();
+    await cleo.send("Tighter");
+    expect(await cleo.claim()).toMatchObject({ resume: "thread-1" });
+
+    const olga = await person("olga", "codex", false);
+    await olga.send("Cut the reel");
+    const old = await olga.claim();
+    expect(old.session).toBeUndefined();
+    expect(old.chat).toBeUndefined();
+  });
+
+  it("a Gemini turn that fails before it says or does anything, on a session it reopened, runs again from the whole chat", async () => {
+    const gil = await person("gil", "gemini");
+    const polled = gil.claim();
+    await tick();
+    await gil.send("First about the reel");
+    const first = await polled;
+    await gil.relay(first.id, "done", { text: "Ok", usage, session_id: "g-1" });
+    await gil.settled();
+    await gil.send("Second");
+    const again = await gil.claim();
+    expect(again.resume).toBe("g-1");
+    await gil.relay(again.id, "fail", { error: "Gemini: Error resuming session" });
+    const fresh = await gil.claim();
+    expect(fresh.resume).toBeUndefined();
+    expect(fresh.user).toContain("First about the reel");
+    await gil.relay(fresh.id, "done", { text: "Done", usage, session_id: "g-2" });
+    expect(await gil.settled()).toMatchObject({ status: "done", text: "Done" });
+  });
+
+  it("a branched chat reopens its session as a new one, and its reply reads the chat's earlier messages", async () => {
+    const bo = await person("bo");
+    await bo.send("Plan the reel");
+    const first = await bo.claim();
+    await bo.relay(first.id, "done", { text: "Planned", usage, session_id: "s-main" });
+    const done = await bo.settled();
+    const chat = (await bo.view()).id!;
+    const branch = await bo.branch(chat, done.id);
+    await bo.sendTo(branch.id, "Another way");
+    const forked = await bo.claim();
+    expect(forked).toMatchObject({ resume: "s-main", fork: true });
+    expect(forked.user).not.toContain("Plan the reel");
+    // the reply's own tool reads what came before it in its chat
+    const read = await bo.app.request("/api/mcp", json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "chat_history", arguments: {} } }, { authorization: `Bearer ${forked.mcp!.token}` }));
+    expect(JSON.stringify(await read.json())).toContain("Plan the reel");
+    await bo.relay(forked.id, "done", { text: "Other plan", usage, session_id: "s-fork" });
+    for (let i = 0; i < 100 && (await bo.replyIn(branch.id)).status === "thinking"; i++) await tick(20);
+    await bo.sendTo(branch.id, "More");
+    expect(await bo.claim()).toMatchObject({ resume: "s-fork" });
+  });
+
   it("is not reopened on another provider or computer, nor while another reply in the chat is being written", async () => {
     const { reopen } = await import("./assistant");
-    const kept = { id: "s", instance: "claude", device: "mac1", seen: "r1" };
+    const kept = { id: "s", instance: "claude", driver: "claude", device: "mac1", seen: "r1" };
     const msgs = [
       { id: "u1", role: "user", text: "a", at: 1 },
       { id: "r1", role: "assistant", text: "b", at: 2, status: "done" },

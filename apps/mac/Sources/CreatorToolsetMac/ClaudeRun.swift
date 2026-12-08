@@ -126,7 +126,7 @@ private final class AcpSpeech {
 /// hears each tool call. The prompt has no system slot, so the instructions go in front of the request text, as for Gemini.
 /// When the request brings the app's own MCP server (the assistant) and the agent advertises HTTP MCP, it is passed in
 /// session/new and only calls to that `"creator-toolset"` server are approved; every other permission question is denied.
-/// No session is kept (state ""). The text so far also goes out every `aliveEvery` seconds while nothing new arrives: the site
+/// An assistant chat's turn keeps its session (chatSession) and reopens it (session/load or session/resume). The text so far also goes out every `aliveEvery` seconds while nothing new arrives: the site
 /// gives up after 60 s of silence, and an agent can read a file and think for minutes before it writes (measured: Antigravity
 /// on a 3-minute video, 62 s with nothing; longer on 10 minutes).
 func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @escaping (String) -> Bool,
@@ -142,10 +142,10 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmp) }
 
-    // always a fresh folder of the run's own in the temporary folder, never a Workshop session's kept one: these agents
-    // keep no session, the request's files are written each turn, and OpenCode reads up to the top of a git repository
-    // its folder sits in (measured; a home folder that is one would open the whole home)
-    let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: true)
+    // a fresh folder of the run's own in the temporary folder, or its chat's there (kept for its session): never a
+    // Workshop session's kept one. The request's files are written each turn, and OpenCode reads up to the top of a git
+    // repository its folder sits in (measured; a home folder that is one would open the whole home)
+    let (cwd, system) = try prepareFolder(req, work: work, tmp: tmp, fresh: !chatSession(req))
     let prompt = "<instructions>\n\(system)\n</instructions>\n\n" + requestText(req.user, folder: folder)
     let environment = driverEnv(base: ProcessInfo.processInfo.environment).merging(opts.env) { _, value in value }
         .merging(acpRules(driver: opts.driver, web: req.web)) { _, rule in rule }
@@ -158,6 +158,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
             mcp: mcp,
             model: opts.model,
             effort: opts.effort,
+            resume: chatSession(req) ? opts.resume : "",
             onText: { chunk in
                 speech.lock.lock()
                 speech.text += chunk
@@ -225,7 +226,7 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
         if wasStopped {
             throw ClaudeFailure(message: "the site stopped waiting", usage: stoppedRow([:]), stopped: true)
         }
-        throw ClaudeFailure(message: error.message, timedOut: error.timedOut)
+        throw ClaudeFailure(message: error.message, gone: error.gone, timedOut: error.timedOut)
     }
     if opts.driver == "antigravity" && !answer.availableModels.isEmpty {
         recordAntigravityModels(answer.availableModels)
@@ -239,7 +240,8 @@ func acpAnswer(_ req: RelayRequest, _ opts: RelayOptions, work: URL, send: @esca
     let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
     let row = genericUsageRow(["usage": answer.usage, "duration_ms": elapsedMs],
                               model: answer.model.isEmpty ? opts.model : answer.model)
-    return ClaudeAnswer(text: answer.text, usage: row, session: "", state: "")
+    let kept = sessionState(req, opts, id: answer.session)
+    return ClaudeAnswer(text: answer.text, usage: row, session: kept.session, state: kept.state)
 }
 
 /// the Mac relay answer() for Claude: one `claude -p` run for a request. `send(text)` returns false when the site no longer
@@ -270,7 +272,7 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     let tools = [req.asks ? macTools : folder ? readTools : nil, req.web ? webTools : nil].compactMap { $0 }.joined(separator: ",")
     let resume = req.session.isEmpty ? "" : opts.resume
     let args = claudeArguments(model: opts.model, effort: opts.effort, systemFile: systemFile.path,
-                               tools: tools, session: !req.session.isEmpty, resume: resume, mcpConfigFile: mcpFile,
+                               tools: tools, session: !req.session.isEmpty, resume: resume, fork: req.fork, mcpConfigFile: mcpFile,
                                asks: req.asks, permissionMode: req.permissionMode)
     let home = claudeConfigDir(home: opts.home)
     // asks/mcp: assistant turns stream text as it comes (including internal turns with attached images; only a Workshop folder waits for its JSON answer)
@@ -311,7 +313,7 @@ func claudeAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
 }
 
 /// the Mac relay answer() for Gemini: one `gemini` run in plan mode (its read tools only) in a fresh folder, or the
-/// Workshop session's; the last message is the answer. No resume: a Gemini turn keeps no session ("" state).
+/// Workshop session's; the last message is the answer. An assistant chat's turn keeps its session (chatSession) and reopens it.
 func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                   send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
                   watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
@@ -328,7 +330,7 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     // its rules live in a policy file: a Gemini CLI that takes none could leave plan mode and run a shell command, so it is not run
     guard let takesPolicy = geminiTakesPolicy(cli) else { throw ClaudeFailure(message: "Gemini didn't start in time. Try again.") }
     guard takesPolicy else { throw ClaudeFailure(message: geminiTooOld) }
-    let mcp = req.mcp.flatMap { cwd.path.hasPrefix(tmp.path) ? $0 : nil }
+    let mcp = req.mcp.flatMap { cwd.path.hasPrefix(tmp.path) || chatSession(req) ? $0 : nil }
     if let mcp {
         try runMcpFiles(driver: "gemini", url: mcp.url, cwd: cwd)
         env.merge(runMcpEnv(driver: "gemini", token: mcp.token)) { _, new in new }
@@ -336,7 +338,8 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     let file = tmp.appendingPathComponent("policy.toml")
     try geminiPolicy(mcp: mcp != nil).write(to: file, atomically: true, encoding: .utf8)
     let policy = file.path
-    let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil), cwd: cwd,
+    let resume = chatSession(req) ? opts.resume : ""
+    let outcome = try runStream(cli: cli, args: geminiArguments(model: opts.model, policy: policy, mcp: mcp != nil, resume: resume), cwd: cwd,
                                 env: env, prompt: prompt, folder: folder,
                                 send: send, step: step, tmp: tmp, stream: GeminiStream(cwd: cwd.path),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
@@ -346,13 +349,16 @@ func geminiAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: 
     let result = outcome.stream.result(err: outcome.err)
     let usage = genericUsageRow(result, model: opts.model)
     if result["is_error"] as? Bool == true {
-        throw ClaudeFailure(message: "Gemini: \(resultText(result))", usage: usage)
+        throw ClaudeFailure(message: "Gemini: \(resultText(result))", usage: usage,
+                            gone: !resume.isEmpty && sessionGone(resultText(result) + outcome.err))
     }
-    return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: "", state: "")
+    let kept = sessionState(req, opts, id: outcome.stream.session)
+    return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: kept.session, state: kept.state)
 }
 
 /// the Mac relay answer() for Codex: one `codex exec --json` run, read-only, in a fresh folder or the Workshop session's; the
-/// last message is the answer. Codex keeps no session here (state ""), and its home is CODEX_HOME.
+/// last message is the answer. An assistant chat's turn keeps its thread (chatSession) and reopens it with `exec resume`;
+/// its home is CODEX_HOME.
 func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                  send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
                  watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
@@ -379,7 +385,8 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     let mcp = req.mcp
     var env = driverEnv(base: ProcessInfo.processInfo.environment, home: opts.home)
     if let mcp { env[codexTokenEnv] = mcp.token }
-    let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "")
+    let resume = chatSession(req) ? opts.resume : ""
+    let args = codexArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, pictures: pictures, mcpURL: mcp?.url ?? "", resume: resume)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env, prompt: prompt, folder: folder,
                                 send: send, step: step, tmp: tmp, stream: CodexStream(),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
@@ -389,13 +396,16 @@ func codexAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: U
     let result = outcome.stream.result(err: outcome.err)
     let usage = genericUsageRow(result, model: opts.model)
     if result["is_error"] as? Bool == true {
-        throw ClaudeFailure(message: "Codex: \(resultText(result))", usage: usage)
+        throw ClaudeFailure(message: "Codex: \(resultText(result))", usage: usage,
+                            gone: !resume.isEmpty && sessionGone(resultText(result) + outcome.err))
     }
-    return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: "", state: "")
+    let kept = sessionState(req, opts, id: outcome.stream.session)
+    return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: kept.session, state: kept.state)
 }
 
-/// the Mac relay answer() for Grok: one `grok -p` run, its stream read as Claude's (the same JSON lines). Grok keeps no session
-/// (state ""). The prompt goes in a file in the run's temp folder; the system text is an override flag.
+/// the Mac relay answer() for Grok: one `grok -p` run, its stream read as Claude's (the same JSON lines). An assistant chat's
+/// turn keeps its session (chatSession) and reopens it. The prompt goes in a file in the run's temp folder; the system text
+/// is an override flag.
 func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: URL,
                 send: @escaping (String) -> Bool, step: @escaping (String) -> Void,
                 watchdog: RunWatchdog = RunWatchdog()) throws -> ClaudeAnswer {
@@ -406,8 +416,9 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tmp) }
 
-    // always the run's own fresh, empty folder: never a Workshop session's or the assistant's, whose files it could read
-    let cwd = tmp.appendingPathComponent("folder")
+    // the run's own fresh, empty folder, or its chat's (kept for its session): never a Workshop session's or the
+    // assistant's, whose files it could read
+    let cwd = chatSession(req) ? chatFolder(req.session) : tmp.appendingPathComponent("folder")
     try fm.createDirectory(at: cwd, withIntermediateDirectories: true)
     let system = req.files["sessions/INDEX.md"] != nil ? req.system + piecesNote : req.system
     let promptFile = tmp.appendingPathComponent("prompt.txt")
@@ -423,8 +434,9 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
         try runMcpFiles(driver: "grok", url: mcp.url, cwd: cwd)
         env.merge(runMcpEnv(driver: "grok", token: mcp.token)) { _, new in new }
     }
+    let resume = chatSession(req) ? opts.resume : ""
     let args = grokArguments(cwd: cwd.path, model: opts.model, effort: opts.effort, system: system, web: req.web,
-                             promptFile: promptFile.path, mcp: req.mcp != nil)
+                             promptFile: promptFile.path, mcp: req.mcp != nil, resume: resume, fork: req.fork)
     let outcome = try runStream(cli: cli, args: args, cwd: cwd, env: env,
                                 prompt: "", folder: false, send: send, step: step, tmp: tmp, stream: ClaudeStream(cwd: cwd.path),
                                 isSingleShot: isSingleShotRequest(req), watchdog: watchdog, label: driverLabel(opts.driver))
@@ -436,10 +448,12 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     }
     let usage = genericUsageRow(result, model: opts.model)
     if result["is_error"] as? Bool == true {
-        throw ClaudeFailure(message: "Grok: \(resultText(result))", usage: usage)
+        throw ClaudeFailure(message: "Grok: \(resultText(result))", usage: usage,
+                            gone: !resume.isEmpty && sessionGone(resultText(result) + outcome.err))
     }
     let text = (result["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? outcome.stream.text
-    return ClaudeAnswer(text: text, usage: usage, session: "", state: "")
+    let kept = sessionState(req, opts, id: result["session_id"] as? String ?? "")
+    return ClaudeAnswer(text: text, usage: usage, session: kept.session, state: kept.state)
 }
 
 /// the Mac relay answer() for Muse Code: one `muse serve` for one session and one turn, in a fresh folder or the Workshop
@@ -471,6 +485,29 @@ func museAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     return ClaudeAnswer(text: result["result"] as? String ?? "", usage: usage, session: "", state: "")
 }
 
+/// An assistant chat's turn that keeps its session (the site marks it, with the chat as the key): the CLI reopens it next turn.
+func chatSession(_ req: RelayRequest) -> Bool { req.chat && !req.session.isEmpty }
+
+/// The folder a chat's session runs in for the CLIs other than Claude (Claude's is the assistant folder): the same path
+/// every turn, since they keep sessions per folder; holding only what each turn brings; in the temporary folder, outside
+/// any repository an agent would read up to.
+func chatFolder(_ key: String) -> URL {
+    URL(fileURLWithPath: realPath(FileManager.default.temporaryDirectory.path))
+        .appendingPathComponent("creator-toolset-chats").appendingPathComponent(safeName(key))
+}
+
+/// What a session run answers with: the session it ran in (none = it keeps none), "resumed" when it reopened the one asked.
+func sessionState(_ req: RelayRequest, _ opts: RelayOptions, id: String) -> (session: String, state: String) {
+    !chatSession(req) || id.isEmpty ? ("", "") : (id, opts.resume.isEmpty ? "new" : "resumed")
+}
+
+/// Whether a run that reopened a session failed because the CLI no longer has it (Codex: "no rollout found", the others: a
+/// session not found): the site then runs the turn again from the whole chat.
+func sessionGone(_ said: String) -> Bool {
+    let s = said.lowercased()
+    return s.contains("no rollout found") || (s.contains("session") && (s.contains("not found") || s.contains("no such") || s.contains("does not exist") || s.contains("invalid session")))
+}
+
 /// the Mac relay answer()'s folder: a Workshop session keeps one folder (the same path every turn, under `work`); else a
 /// fresh one in `tmp`. With a folder, the request's files are written into it. Returns the folder and the system text.
 func prepareFolder(_ req: RelayRequest, work: URL, tmp: URL, emptyFolder: URL? = nil, fresh: Bool = false) throws -> (cwd: URL, system: String) {
@@ -482,6 +519,8 @@ func prepareFolder(_ req: RelayRequest, work: URL, tmp: URL, emptyFolder: URL? =
         cwd = tmp.appendingPathComponent("folder")
     } else if let workdir = req.workdir {
         cwd = workdir
+    } else if chatSession(req) {
+        cwd = chatFolder(req.session)
     } else if !req.session.isEmpty {
         let root = work.appendingPathComponent("workshop")
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
