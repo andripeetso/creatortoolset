@@ -134,9 +134,51 @@ export function webAdmissionProblem(admitted: WebPlugin[], candidate: WebPlugin,
   }
 }
 
-type Listed = { id: string; name: string; css: boolean; needs: string[] };
+type Listed = { id: string; name: string; css: boolean; needs: string[]; stamp?: string; version?: string };
 // true once the server answered with the list (signed in): a later sign-in then has nothing to catch up on
 let listed = false;
+
+const SLOW_STORAGE_KEY = "ct:folder-plugins:slow";
+const SLOW_ERROR = "they took too long to load";
+
+const stampOf = (p: Listed): string => p.stamp || p.version || JSON.stringify([p.name, p.css, p.needs]);
+
+function readSlowStamps(): Record<string, string> {
+  try {
+    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(SLOW_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) if (typeof v === "string") out[k] = v;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeSlowStamps(stamps: Record<string, string>): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (Object.keys(stamps).length === 0) localStorage.removeItem(SLOW_STORAGE_KEY);
+    else localStorage.setItem(SLOW_STORAGE_KEY, JSON.stringify(stamps));
+  } catch {
+    // private mode or storage disabled: still works without persistence
+  }
+}
+
+/** Forget a remembered slow plug-in (or all of them when `id` is omitted) so the next load tries it again. */
+export function clearSlowFolderPlugin(id?: string): void {
+  if (!id) {
+    writeSlowStamps({});
+    return;
+  }
+  const stamps = readSlowStamps();
+  if (id in stamps) {
+    delete stamps[id];
+    writeSlowStamps(stamps);
+  }
+}
 
 async function list(): Promise<Listed[] | null> {
   // only the Mac app's build has a host list (scripts/plugins.mjs, CT_PLUGIN_HOST=1), so only it can load a plug-in
@@ -153,10 +195,9 @@ async function list(): Promise<Listed[] | null> {
 /**
  * How long all the page halves together may hold up the first screen. A page file whose own top-level code never
  * finishes (an await that never settles) would otherwise leave the window blank for good, with a healthy server
- * behind it and nothing to say why. (An object, so a test can shorten it.)
+ * behind it and nothing to say why. A plug-in that times out is remembered per version/stamp so subsequent loads skip
+ * waiting on it until it changes or is retried/re-enabled. (An object, so a test can shorten it.)
  */
-// ponytail: every load of the window waits again for a plug-in that is too slow, until it is switched off or fixed;
-// remember it per version if that bites
 export const pageLimits = { loadMs: 10_000 };
 
 /** The file a plug-in's page half is imported from (its own function, so a test can stand in for the server). */
@@ -171,14 +212,31 @@ export async function loadFolderPlugins(): Promise<void> {
   const plugins = await list();
   if (!plugins) return;
   listed = true;
+  const slow = readSlowStamps();
+  const active = new Map(plugins.map((p) => [p.id, stampOf(p)]));
+  let dirty = false;
+  for (const id of Object.keys(slow)) {
+    if (active.get(id) !== slow[id]) {
+      delete slow[id];
+      dirty = true;
+    }
+  }
+  if (dirty) writeSlowStamps(slow);
   const table = new Map<string, unknown>();
   (globalThis as { __ctHost?: unknown }).__ctHost = { get: (id: string) => table.get(id) };
   const deadline = Date.now() + pageLimits.loadMs;
+  let budgetHit = false;
   for (const p of plugins) {
+    const stamp = active.get(p.id)!;
+    if (slow[p.id] === stamp) {
+      folderPluginFailures.set(p.id, SLOW_ERROR);
+      continue;
+    }
     let css: HTMLLinkElement | null = null;
     // set when the time is up: a file that finishes loading after that does not join the app behind its back
     let late = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const remaining = Math.max(0, deadline - Date.now());
     try {
       await Promise.race([
         (async () => {
@@ -201,13 +259,20 @@ export async function loadFolderPlugins(): Promise<void> {
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             late = true;
-            reject(new Error("they took too long to load"));
-          }, Math.max(0, deadline - Date.now()));
+            reject(new Error(SLOW_ERROR));
+          }, remaining);
         }),
       ]);
     } catch (e) {
       (css as HTMLLinkElement | null)?.remove();
       folderPluginFailures.set(p.id, message(e));
+      if (late) {
+        if (!budgetHit && remaining > 0) {
+          slow[p.id] = stamp;
+          writeSlowStamps(slow);
+        }
+        budgetHit = true;
+      }
       console.error(`[plugins] ${p.id}: its pages were left out`, e);
     } finally {
       clearTimeout(timer);

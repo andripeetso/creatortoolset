@@ -107,4 +107,59 @@ describe("NleLayout", () => {
     expect(shows("Inspector")).toBe(true);
     expect(isFull()).toBe(true);
   });
+
+  it("reports sideShown=true when the viewer row is wide enough for the side panel and false when too narrow", () => {
+    let sideShownSeen: boolean | null = null;
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    let width = 900;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => width });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 500 });
+    try {
+      act(() => {
+        root.render(
+          <NleLayout
+            chat={{ bar: <span>Draft 1</span> }}
+            side={<div aria-label="Takes" />}
+            frame={{ w: 1080, h: 1920 }}
+            media={<Panel title="Media Pool"><div /></Panel>}
+            viewer={<Panel title="Viewer"><div /></Panel>}
+            inspector={<Panel title="Inspector"><div /></Panel>}
+            timeline={(_full, sideShown) => {
+              sideShownSeen = sideShown;
+              return <Panel title="Timeline"><div /></Panel>;
+            }}
+          />,
+        );
+      });
+      expect(sideShownSeen).toBe(true);
+
+      // Narrow viewport omits the side panel and reports sideShown=false
+      width = 360;
+      act(() => root.unmount());
+      root = createRoot(host);
+      act(() => {
+        root.render(
+          <NleLayout
+            chat={{ bar: <span>Draft 1</span> }}
+            side={<div aria-label="Takes" />}
+            frame={{ w: 1080, h: 1920 }}
+            media={<Panel title="Media Pool"><div /></Panel>}
+            viewer={<Panel title="Viewer"><div /></Panel>}
+            inspector={<Panel title="Inspector"><div /></Panel>}
+            timeline={(_full, sideShown) => {
+              sideShownSeen = sideShown;
+              return <Panel title="Timeline"><div /></Panel>;
+            }}
+          />,
+        );
+      });
+      expect(sideShownSeen).toBe(false);
+    } finally {
+      if (origW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origW);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      if (origH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origH);
+      else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+  });
 });

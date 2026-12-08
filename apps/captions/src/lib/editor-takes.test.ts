@@ -78,13 +78,44 @@ describe("take picker", () => {
     expect(next.markers!.find((m) => m.name === "L2")!.frame).toBe(20);
   });
 
-  it("refuses a line whose voice isn't linked, or isn't flush with the picture, and a recording it can't find", () => {
+  it("ripples J-cuts and L-cuts per track while keeping downstream clips in lip-sync", () => {
+    // J-cut at end of L1: voice ends 5 frames before picture (len 45 vs 50), next line's voice leads in at frame 45
+    const jcut = draft();
+    jcut.tracks.A1!.items[0]!.len = 45;
+    jcut.tracks.A1!.items[1]!.rec = 45;
+    jcut.tracks.A1!.items[1]!.len = 35;
+    jcut.tracks.A1!.items[1]!.in = 395;
+    const nextJ = swapTake(jcut, "L1", lines, take(7, [[600, 670]]), undefined); // 70 frames (+20 over V1's 50)
+    expect(nextJ.tracks.V1!.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 70, 600], [70, 30, 400]]);
+    // L2's audio shifted by +20 (45 -> 65) and its 5-frame J-cut overhang into [0, 70) is trimmed flush to 70 (in 395 -> 400)
+    expect(nextJ.tracks.A1!.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 70, 600], [70, 30, 400]]);
+
+    // L-cut at end of L1: voice extends 10 frames past picture (0..60 vs V1 0..50), next line's voice starts at 60
+    const lcut = draft();
+    lcut.tracks.A1!.items[0]!.len = 60;
+    lcut.tracks.A1!.items[1]!.rec = 60;
+    lcut.tracks.A1!.items[1]!.len = 20;
+    lcut.tracks.A1!.items[1]!.in = 410;
+    const nextL = swapTake(lcut, "L1", lines, take(7, [[600, 630]]), undefined); // 30 frames (-20 vs V1's 50)
+    expect(nextL.tracks.V1!.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 30, 600], [30, 30, 400]]);
+    // L2's audio starts at 60 - 20 = 40 (exact lip-sync with L2's V1 at 30 + 10 frame offset preserved)
+    expect(nextL.tracks.A1!.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 30, 600], [40, 20, 410]]);
+
+    // Preceding L-cut overhanging into L2's start: swapping L2 trims L1's audio tail flush to L2's start (50)
+    const leadOver = draft();
+    leadOver.tracks.A1!.items[0]!.len = 60;
+    leadOver.tracks.A1!.items[1]!.rec = 60;
+    leadOver.tracks.A1!.items[1]!.len = 20;
+    leadOver.tracks.A1!.items[1]!.in = 410;
+    const nextL2 = swapTake(leadOver, "L2", lines, take(8, [[800, 840]]), undefined);
+    expect(nextL2.tracks.V1!.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 50, 200], [50, 40, 800]]);
+    expect(nextL2.tracks.A1!.items.map((i) => [i.rec, i.len, i.in])).toEqual([[0, 50, 200], [50, 40, 800]]);
+  });
+
+  it("refuses a line whose voice isn't linked, and a recording it can't find", () => {
     const unlinked = draft();
     delete unlinked.tracks.A1!.items[0]!.link;
     expect(() => swapTake(unlinked, "L1", lines, take(7, [[600, 640]]), undefined)).toThrow(/isn't linked/);
-    const jcut = draft();
-    jcut.tracks.A1!.items[0]!.len = 45;
-    expect(() => swapTake(jcut, "L1", lines, take(7, [[600, 640]]), undefined)).toThrow(/don't start together/);
     expect(() => swapTake(draft(), "L1", lines, take(9, [[100, 120]], "rec9"), undefined)).toThrow(/isn't in the edit's footage/);
   });
 });

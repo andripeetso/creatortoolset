@@ -24,6 +24,8 @@ export interface ProbeSummary {
   acodec: string;
   /** number of audio streams in the container (multi-track recordings have 2+) */
   audioStreams?: number;
+  /** number of audio channels in the first audio stream (1 = mono, 2 = stereo, etc.) */
+  channels?: number;
   /** video color transfer characteristic (e.g. "arib-std-b67" for HLG, "smpte2084" for PQ/HDR10, "bt709") */
   colorTransfer?: string;
   /** video color primaries (e.g. "bt2020", "bt709") */
@@ -134,6 +136,7 @@ export function parseProbe(json: { format?: Json; streams?: Json[]; stream_group
     pixFmt: String(v?.pix_fmt ?? ""),
     acodec: String(a?.codec_name ?? ""),
     ...(audios.length > 0 ? { audioStreams: audios.length } : {}),
+    ...(Number.isInteger(Number(a?.channels)) && Number(a?.channels) > 0 ? { channels: Number(a?.channels) } : {}),
     ...(colorTransfer ? { colorTransfer } : {}),
     ...(colorPrimaries ? { colorPrimaries } : {}),
     ...(colorSpace ? { colorSpace } : {}),

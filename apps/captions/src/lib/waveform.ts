@@ -139,15 +139,18 @@ export function levels(url: string, maxBytes?: number): Promise<Levels> {
   return cacheGet(url) ?? kept(url, read(url, maxBytes, new AbortController()));
 }
 
-/** Pre-computed waveform JSON ({ perSecond, peaks }) from the server: ~2-16 KB, instant, no full-file decode. */
+/** Pre-computed waveform JSON ({ perSecond, peaks } or { duration, peaks }) from the server: ~2-16 KB, instant, no full-file decode. */
 export function waveLevels(url: string): Promise<Levels> {
   return cacheGet(url) ?? kept(url, (async () => {
     const res = await fetch(url, { credentials: "include" });
     if (!res.ok) throw new Error(`${res.status}`);
-    const data = (await res.json()) as { perSecond?: number; peaks?: number[] };
-    const perSecond = Number(data?.perSecond);
-    if (!(perSecond > 0) || !Array.isArray(data?.peaks) || !data.peaks.length) throw new Error("empty wave");
-    const peak = Float32Array.from(data.peaks, (v) => (Number.isFinite(v) && v > 0 ? v : 0));
+    const data = (await res.json()) as { perSecond?: number; duration?: number; peaks?: number[] };
+    const rawRate = Number(data?.perSecond);
+    const dur = Number(data?.duration);
+    const peaks = Array.isArray(data?.peaks) ? data.peaks : [];
+    const perSecond = rawRate > 0 ? rawRate : dur > 0 && peaks.length ? peaks.length / dur : 0;
+    if (!(perSecond > 0) || !peaks.length) throw new Error("empty wave");
+    const peak = Float32Array.from(peaks, (v) => (Number.isFinite(v) && v > 0 ? v : 0));
     peakRates.set(peak, perSecond);
     const rms = Float32Array.from(peak, (v) => v * 0.7);
     return { peak, rms, perSecond };
@@ -156,6 +159,20 @@ export function waveLevels(url: string): Promise<Levels> {
 
 /** Pre-computed waveform peaks alone (~2-16 KB JSON from /peaks or /wave, never decodes the full media file). */
 export const wavePeaks = (url: string): Promise<Float32Array> => waveLevels(url).then((l) => l.peak);
+
+/**
+ * Resolves a lightweight server-computed waveform/peaks endpoint for a media URL when available:
+ * prefers an explicit `waveUrl`, otherwise derives `/wave` for library media `/play` URLs and `/peaks`
+ * for Review `/v/:n/play` or Caption Studio `/clips/:clipId/video` URLs. Returns null for local/blob/other URLs.
+ */
+export function serverWaveUrl(url: string | null | undefined, explicit?: string | null): string | null {
+  if (explicit) return explicit;
+  if (!url || url.startsWith("blob:") || url.startsWith("ctlocal:")) return null;
+  if (/\/api\/library\/media\/[^/]+\/play(\?|$)/.test(url)) return url.replace(/\/play(\?|$)/, "/wave$1");
+  if (/\/v\/\d+\/play(\?|$)/.test(url)) return url.replace(/\/play(\?|$)/, "/peaks$1");
+  if (/\/clips\/[^/]+\/video(\?|$)/.test(url)) return url.replace(/\/video(\?|$)/, "/peaks$1");
+  return null;
+}
 
 // A video file's levels are read only while nothing plays: one file at a time, at low priority, stopped when playback
 // starts and read again after. Shared with levels() by URL, so a proxy URL from urlOf is simply what gets read.

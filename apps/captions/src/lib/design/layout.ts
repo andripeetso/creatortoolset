@@ -1,7 +1,7 @@
 import type { AutoLayout, DesignPage, GroupLayer, Layer, TextLayer } from "../../../contracts/design";
 import { fitContents, placeLayers } from "./resize";
 import { setRuns, type Measure } from "./runs";
-import { boundsOf, editIn, everyLayer, findLayer, hug, isGroup, mapLayers, wrap, type Rect } from "./tree";
+import { boundsOf, editIn, everyLayer, findLayer, hug, into, isGroup, layerIn, mapLayers, outOf, wrap, type Rect } from "./tree";
 
 /**
  * Auto layout (contracts/design.ts AutoLayout, Box `sizing`, `min`, `max`, `absolute`) as pure maths, read by the
@@ -423,4 +423,19 @@ export function flowInsert(layers: readonly Layer[], boxId: string, ids: readonl
   const others = box.layers.filter((l) => !ids.includes(l.id));
   const { index } = dropSlot(box, ids, boundsOf(moving), m);
   return editIn(layers, boxId, () => [...others.slice(0, index), ...moving, ...others.slice(index)]);
+}
+
+/**
+ * Where the insertion line lies in the frame's pixels while layers `ids` of auto layout box `box` (`boxInFrame`: as it
+ * lies in the frame, through any rotation or flips) are dragged at `movedInFrame` (frame pixels). Null when their
+ * middle is outside the box, matching dropInto.
+ */
+export function flowSlotLine(box: Flowing, boxInFrame: Layer, ids: readonly string[], movedInFrame: readonly Layer[], m: Measure | null): { x1: number; y1: number; x2: number; y2: number } | null {
+  const held = boundsOf(movedInFrame);
+  const mid = into(boxInFrame, { x: held.x + held.w / 2, y: held.y + held.h / 2 });
+  if (mid.x < 0 || mid.x > boxInFrame.w || mid.y < 0 || mid.y > boxInFrame.h) return null;
+  const { line } = dropSlot(box, ids, boundsOf(movedInFrame.map((l) => layerIn(boxInFrame, l))), m);
+  const a = outOf(boxInFrame, { x: line.x1, y: line.y1 });
+  const b = outOf(boxInFrame, { x: line.x2, y: line.y2 });
+  return { x1: a.x, y1: a.y, x2: b.x, y2: b.y };
 }

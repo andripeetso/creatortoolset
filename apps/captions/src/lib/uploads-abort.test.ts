@@ -33,6 +33,38 @@ it("sends no further part once its signal is aborted, and rejects", async () => 
   expect(sent.length).toBeLessThanOrEqual(6);
 });
 
+it("aborts an in-flight XHR immediately when its signal aborts mid-part", async () => {
+  const ctl = new AbortController();
+  let abortCalls = 0;
+  vi.stubGlobal("window", globalThis);
+  vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+  vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ id: "f-mid", partSize: 10 }), { status: 200 }));
+  class AbortableXhr {
+    status = 0;
+    response = {};
+    upload: { onprogress?: unknown } = {};
+    onload?: () => void;
+    onerror?: () => void;
+    onabort?: () => void;
+    open() {}
+    setRequestHeader() {}
+    send() {
+      // Simulate abort arriving while this XHR is still in flight
+      queueMicrotask(() => ctl.abort(new DOMException("Cancelled", "AbortError")));
+    }
+    abort() {
+      abortCalls++;
+      this.onabort?.();
+    }
+  }
+  vi.stubGlobal("XMLHttpRequest", AbortableXhr);
+  const file = new Blob([new Uint8Array(10)]);
+  await expect(
+    chunkedUpload("/api/assistant/files", "/api/assistant/files", file, { name: "a.mp4" }, () => {}, undefined, ctl.signal),
+  ).rejects.toThrow("Cancelled");
+  expect(abortCalls).toBe(1);
+});
+
 it("macRangeSource splits slices larger than 8 MiB into <= 8 MiB Range fetches, preserves Content-Type, and respects concurrency", async () => {
   const { MAC_RANGE_CHUNK, macRangeSource } = await import("./uploads");
   const ranges: string[] = [];

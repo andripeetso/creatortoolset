@@ -173,11 +173,35 @@ export function formatDay(day: string, pattern: string): string {
 }
 
 /** A property's whole value: quoted only when YAML would read the plain text as something else. */
-const yamlValue = (v: string) => (/^[-?:,[\]{}#&*!|>'"%@`]|:\s|:$|\s#|\n/.test(v) ? JSON.stringify(v) : v);
+const YAML_SPECIAL = /^[-?:,[\]{}#&*!|>'"%@`]|:\s|:$|\s#|\n/;
+const YAML_FLOW_SPECIAL = /^[-?:,[\]{}#&*!|>'"%@`]|:\s|:$|\s#|[,\[\]{}]/;
+const yamlValue = (v: string) => (YAML_SPECIAL.test(v) ? JSON.stringify(v) : v);
+
+/** Which quote (`"`, `'`, or null) encloses `offset` within a YAML value fragment. */
+function quoteStateAt(text: string, offset: number): '"' | "'" | null {
+  let q: '"' | "'" | null = null;
+  for (let i = 0; i < offset; i++) {
+    const ch = text[i]!;
+    if (q === '"') {
+      if (ch === "\\") i++;
+      else if (ch === '"') q = null;
+    } else if (q === "'") {
+      if (ch === "'" && text[i + 1] === "'") i++;
+      else if (ch === "'") q = null;
+    } else if (ch === '"' || ch === "'") {
+      q = ch;
+    }
+  }
+  return q;
+}
+
+const escapeForQuote = (v: string, q: '"' | "'") =>
+  q === '"' ? v.replace(/\\/g, "\\\\").replace(/"/g, '\\"') : v.replace(/'/g, "''");
 
 /**
  * A frontmatter template filled in: `{{name}}` from `vars`; a name with no value stays as written, so a typo shows.
- * A value that is a property's whole value (`key: {{title}}`, `- {{title}}`) is quoted when it needs it.
+ * Whole values (`key: {{title}}`, `- {{title}}`) and values interpolated into longer unquoted lines are quoted when
+ * YAML would otherwise misread them; values already inside template quotes are escaped for that quote style.
  */
 export function fillFrontmatter(template: string, vars: Record<string, string>): string {
   const has = (k: string) => Object.prototype.hasOwnProperty.call(vars, k);
@@ -186,8 +210,45 @@ export function fillFrontmatter(template: string, vars: Record<string, string>):
     .map((line) => {
       const whole = /^(\s*(?:-\s+)?(?:[^:#]+:[ \t]+)?)\{\{(\w+)\}\}[ \t]*$/.exec(line);
       if (whole && has(whole[2]!)) return (whole[1]! + yamlValue(vars[whole[2]!]!.trim())).trimEnd();
-      // shortcut: a value inside a longer line goes in as written, so a title with a colon there needs the template's own quotes
-      return line.replace(/\{\{(\w+)\}\}/g, (all, k: string) => (has(k) ? oneLine(vars[k]!) : all));
+      const entry = /^(\s*(?:-\s+(?:[^:#]+:[ \t]+)?|[^:#]+:[ \t]+))(.*)$/.exec(line);
+      if (!entry) {
+        return line.replace(/\{\{(\w+)\}\}/g, (all, k: string, offset: number) => {
+          if (!has(k)) return all;
+          const v = oneLine(vars[k]!);
+          const q = quoteStateAt(line, offset);
+          return q ? escapeForQuote(v, q) : v;
+        });
+      }
+      const [, prefix, rest] = entry;
+      const trimmed = rest!.trim();
+      const alreadyQuoted =
+        (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2);
+      const isFlow = trimmed.startsWith("[") || (trimmed.startsWith("{") && !trimmed.startsWith("{{"));
+      if (alreadyQuoted || isFlow) {
+        const filled = rest!.replace(/\{\{(\w+)\}\}/g, (all, k: string, offset: number) => {
+          if (!has(k)) return all;
+          const v = oneLine(vars[k]!);
+          const q = quoteStateAt(rest!, offset);
+          if (q) return escapeForQuote(v, q);
+          return isFlow && YAML_FLOW_SPECIAL.test(v) ? JSON.stringify(v) : v;
+        });
+        return `${prefix!}${filled}`;
+      }
+      let unquotedInterpolated = false;
+      const filled = rest!.replace(/\{\{(\w+)\}\}/g, (all, k: string, offset: number) => {
+        if (!has(k)) return all;
+        const v = oneLine(vars[k]!);
+        const q = quoteStateAt(rest!, offset);
+        if (q) return escapeForQuote(v, q);
+        unquotedInterpolated = true;
+        return v;
+      });
+      const templateHadSpecial = YAML_SPECIAL.test(rest!.replace(/\{\{\w+\}\}/g, "x"));
+      if (unquotedInterpolated && !templateHadSpecial && YAML_SPECIAL.test(filled)) {
+        return `${prefix!}${JSON.stringify(filled)}`;
+      }
+      return `${prefix!}${filled}`;
     })
     .join("\n");
 }

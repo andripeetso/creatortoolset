@@ -99,17 +99,16 @@ const addRow = (p: Platform): PlatformRow[] => (p.login ? [{ platform: p.id, lab
 type RowsView = Pick<ConnectorsView, "logins" | "apify" | "accounts" | "instagram">;
 
 /**
- * Social accounts for one workspace: one row per platform, in the order of PLATFORMS, each with the workspace's one
- * account or its Add button. An account in no workspace shows in every workspace until one is added there. Instagram is
- * the person's own account: its sign-in, else the Analyzer account the workspace links (or the one marked Mine that no
- * workspace links).
+ * Social accounts for one workspace: each platform in the order of PLATFORMS, with all accounts linked to the workspace
+ * (or unassigned accounts when none are linked yet), or its Add button. Instagram falls back to the Analyzer account
+ * the workspace links (or the one marked Mine that no workspace links).
  */
 export function platformRows(view: RowsView, projectId?: string): PlatformRow[] {
   return PLATFORMS.flatMap((p): PlatformRow[] => {
     const on = view.accounts.filter((a) => a.platform === p.id);
-    // ponytail: a Meta sign-in can bring several Pages into one workspace; the row shows the first (All workspaces lists each)
-    const account = on.find((a) => !!projectId && a.projectId === projectId) ?? on.find((a) => !a.projectId);
-    if (account) return [accountRow(p, account)];
+    const inWorkspace = projectId ? on.filter((a) => a.projectId === projectId) : [];
+    const accounts = inWorkspace.length ? inWorkspace : on.filter((a) => !a.projectId);
+    if (accounts.length) return accounts.map((a) => accountRow(p, a));
     if (p.id === "instagram") {
       const own = view.instagram.find((x) => !!projectId && x.projectId === projectId) ?? view.instagram.find((x) => x.mine && !x.projectId);
       if (own) return [ownRow(p, own)];
@@ -316,13 +315,20 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
     onSelect,
   });
 
+  const seenPlatforms = new Set<SocialPlatform>();
+  const rowId = (platform: SocialPlatform): SearchRowId | undefined => {
+    if (seenPlatforms.has(platform)) return undefined;
+    seenPlatforms.add(platform);
+    return `platform-${platform}` as SearchRowId;
+  };
+
   const card = (
     <Card>
       {rows.map((r) =>
         r.own ? (
           <ListRow
             key={r.own.id}
-            id={`platform-${r.platform}` as SearchRowId}
+            id={rowId(r.platform)}
             icon={<PlatformLogo platform={r.platform} className="size-4" />}
             title={r.label}
             subtitle={r.summary}
@@ -343,6 +349,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         ) : r.account ? (
           <AccountRow
             key={r.account.key}
+            id={rowId(r.platform)}
             row={r}
             a={r.account}
             back={back}
@@ -353,7 +360,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
         ) : (
           <ListRow
             key={r.platform}
-            id={`platform-${r.platform}` as SearchRowId}
+            id={rowId(r.platform)}
             icon={<PlatformLogo platform={r.platform} className="size-4" />}
             title={r.label}
             subtitle={r.summary}
@@ -400,7 +407,7 @@ export function ConnectorsSection({ back = "/settings/connectors", compact, proj
 }
 
 /** A row with an account: its numbers, its workspace (All workspaces), a sign-in that ran out, and its … menu. */
-function AccountRow({ row, a, back, tag, items, signIn }: { row: PlatformRow; a: ConnectedAccount; back: string; tag: boolean; items: RowMenuItem[]; signIn: ReactNode }) {
+function AccountRow({ id, row, a, back, tag, items, signIn }: { id?: SearchRowId; row: PlatformRow; a: ConnectedAccount; back: string; tag: boolean; items: RowMenuItem[]; signIn: ReactNode }) {
   const login = loginOf(a.platform);
   const needsSignIn = a.loginStatus === "needs_reconnect";
   const publicOnly = a.via !== "login";
@@ -413,7 +420,7 @@ function AccountRow({ row, a, back, tag, items, signIn }: { row: PlatformRow; a:
   ) : undefined;
   return (
     <ListRow
-      id={`platform-${a.platform}` as SearchRowId}
+      id={id}
       icon={<PlatformLogo platform={a.platform} className="size-4" />}
       title={row.label}
       subtitle={row.summary}

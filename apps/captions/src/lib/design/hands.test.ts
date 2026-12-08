@@ -392,6 +392,22 @@ describe("cropping and stretching a picture", () => {
     expect(stretched(img, { ...img, w: 200, h: 200 }, pic).crop).toBeUndefined();
     expect(stretched(img, { ...img, w: 50 }, undefined).crop).toBeUndefined();
   });
+
+  it("preserves picture crop inside a resized group or multi-selection when loaded picture sizes are passed", () => {
+    const pics = new Map([["a.jpg", pic]]);
+    const group: Layer = { id: "g", type: "group", x: 0, y: 0, w: 100, h: 100, layers: [img] };
+    // resizing a group to a wider aspect ratio with pics preserves the child picture's shown crop
+    const wider = resizeBox(group, "e", 100, 0, { pics });
+    expect((wider.layers[0] as ImageLayer).crop).toEqual({ x: 0.25, y: 0, w: 0.5, h: 1 });
+    // without pics, crop is not set (same-shape / refit path)
+    expect((resizeBox(group, "e", 100, 0).layers[0] as ImageLayer).crop).toBeUndefined();
+
+    // multi-selection containing a standalone picture and a group holding a picture
+    const second: ImageLayer = { ...img, id: "p2", x: 100 };
+    const both = resizeAll([group, second], { x: 0, y: 0, w: 200, h: 100 }, { x: 0, y: 0, w: 100, h: 100 }, pics);
+    expect(((both[0] as Extract<Layer, { type: "group" }>).layers[0] as ImageLayer).crop).toEqual({ x: 0.25, y: 0, w: 0.5, h: 1 });
+    expect((both[1] as ImageLayer).crop).toEqual({ x: 0.25, y: 0, w: 0.5, h: 1 });
+  });
 });
 
 describe("carryLayer", () => {

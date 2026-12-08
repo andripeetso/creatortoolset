@@ -25,7 +25,7 @@ import { workshopUsesByPost } from "@/components/instagram/PostCard";
 import { canChange, canUse, useMe } from "@/lib/auth";
 import { itemActionsFor } from "@/lib/plugin";
 import { webPlugins } from "@/plugins.gen";
-import { accountPathFor, addAccount, analyzerHome, findPosts, getPost, ingestPosts, recipeFromPreset, isOwnPost, listAccounts, listPosts, mediaUrl, mineAccount, patchPostResearch, type FindHit, type FindResult, type InstagramAccount, type InstagramPost, type PostKind, type SavedFor } from "@/lib/instagram";
+import { accountPathFor, addAccount, analyzerHome, findPosts, getPost, ingestPosts, recipeFromPreset, isOwnPost, listAccounts, listPosts, mediaUrl, mineAccount, patchPostResearch, thumbUrl, type FindHit, type FindResult, type InstagramAccount, type InstagramPost, type PostKind, type SavedFor } from "@/lib/instagram";
 import {
   MAX_SESSION_SOURCES,
   WORKSHOP_HOME,
@@ -760,23 +760,11 @@ export default function WorkshopSessionPage() {
   // ---- sources
   const posts = session?.posts ?? [];
   const selectedIds = posts.map((p) => p.id);
-  // the session's own sources load in the background once it opens: one picture at a time so the page never waits; they're kept 30 days.
-  // ponytail: pictures only, videos still load when played
+  // the session's own sources warm in the background once it opens: images and video poster thumbnails first,
+  // then lightweight video metadata (preload="metadata", never full streams), one at a time so the page never waits.
   const sourceKey = selectedIds.join(",");
   useEffect(() => {
-    const urls = posts.flatMap((p) => p.slides.filter((x) => x.kind !== "video" && x.bytes > 0).map((x) => mediaUrl(p.id, x.index)));
-    let stop = false;
-    void (async () => {
-      for (const u of urls) {
-        if (stop) return;
-        await new Promise((done) => {
-          const im = new Image();
-          im.onload = im.onerror = done;
-          im.src = u;
-        });
-      }
-    })();
-    return () => void (stop = true);
+    return preloadSessionMedia(sessionPreloadItems(posts));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the list of sources, not each re-read of them
   }, [sourceKey]);
   // the session's source open in the preview: the AI is told which one, and which slide
@@ -1654,3 +1642,99 @@ function TeamRead({ id, fallback }: { id: string; fallback: ReactNode }) {
   }, [src]);
   return ok ? <WorkshopShareView token="" embedded src={src} /> : ok === false ? fallback : null;
 }
+
+export type SessionPreloadItem =
+  | { kind: "image"; url: string }
+  | { kind: "video"; poster: string; url: string };
+
+/** Slides to warm for a session's sources: image slides plus poster + metadata URLs for videos. */
+export function sessionPreloadItems(posts: Pick<InstagramPost, "id" | "slides">[]): SessionPreloadItem[] {
+  return posts.flatMap((p) =>
+    p.slides
+      .filter((x) => x.bytes > 0)
+      .map((x): SessionPreloadItem =>
+        x.kind === "video"
+          ? { kind: "video", poster: thumbUrl(p.id, x.index), url: mediaUrl(p.id, x.index) }
+          : { kind: "image", url: mediaUrl(p.id, x.index) },
+      ),
+  );
+}
+
+/**
+ * Warms session source media sequentially in the background:
+ * 1. Image slides and video poster thumbnails (cheap, makes source cards instant)
+ * 2. Video metadata only (`preload="metadata"`, never full streams) so duration and first-frame info are ready
+ * Returns a cancel callback that aborts any in-flight element cleanly.
+ */
+export function preloadSessionMedia(
+  items: SessionPreloadItem[],
+  opts?: { timeoutMs?: number },
+): () => void {
+  let stop = false;
+  let cancelCurrent: (() => void) | null = null;
+  const timeoutMs = opts?.timeoutMs ?? 8000;
+
+  const warmImage = (url: string) =>
+    new Promise<void>((resolve) => {
+      if (stop) return resolve();
+      const im = new Image();
+      const finish = () => {
+        im.onload = im.onerror = null;
+        if (cancelCurrent === abort) cancelCurrent = null;
+        resolve();
+      };
+      const abort = () => {
+        im.src = "";
+        finish();
+      };
+      cancelCurrent = abort;
+      im.onload = im.onerror = finish;
+      im.src = url;
+    });
+
+  const warmVideoMetadata = (url: string) =>
+    new Promise<void>((resolve) => {
+      if (stop || typeof document === "undefined") return resolve();
+      const v = document.createElement("video");
+      v.preload = "metadata";
+      v.muted = true;
+      v.playsInline = true;
+      let settled = false;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        v.removeEventListener("loadedmetadata", cleanup);
+        v.removeEventListener("error", cleanup);
+        if (cancelCurrent === cleanup) cancelCurrent = null;
+        v.removeAttribute("src");
+        v.load?.();
+        resolve();
+      };
+      const timer = window.setTimeout(cleanup, timeoutMs);
+      cancelCurrent = cleanup;
+      v.addEventListener("loadedmetadata", cleanup, { once: true });
+      v.addEventListener("error", cleanup, { once: true });
+      v.src = url;
+    });
+
+  const images = items.map((item) => (item.kind === "video" ? item.poster : item.url));
+  const videos = items.filter((item): item is Extract<SessionPreloadItem, { kind: "video" }> => item.kind === "video");
+
+  void (async () => {
+    for (const url of images) {
+      if (stop) return;
+      await warmImage(url);
+    }
+    for (const item of videos) {
+      if (stop) return;
+      await warmVideoMetadata(item.url);
+    }
+  })();
+
+  return () => {
+    stop = true;
+    cancelCurrent?.();
+  };
+}
+

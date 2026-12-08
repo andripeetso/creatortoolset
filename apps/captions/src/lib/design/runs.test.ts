@@ -141,6 +141,11 @@ describe("laying out a text with runs", () => {
     expect(set.lines.reduce((n, r) => n + r.height, 0)).toBeLessThanOrEqual(115.5);
     // spacing between the letters, not after the last: "Roll" at 10 a letter and 5 between
     expect(setRuns(text({ text: "Roll", spacing: 5, italic: true }), measure).lines[0]!.width).toBe(55);
+    // combining accents and ZWJ emoji stay single grapheme clusters; Arabic stays unspaced
+    const onePerCluster = (_font: string, s: string) => (s.length ? 10 : 0);
+    expect(setRuns(text({ text: "ae\u0301b", spacing: 5, italic: true }), onePerCluster).lines[0]!.width).toBe(40);
+    expect(setRuns(text({ text: "a👨‍👩‍👧‍👦b", spacing: 5, italic: true }), onePerCluster).lines[0]!.width).toBe(40);
+    expect(setRuns(text({ text: "مرحبا", spacing: 10, italic: true }), measure).lines[0]!.width).toBe(50);
   });
 
   it("keeps a styled text to a number of lines with no word alone on the last, as a plain text", () => {

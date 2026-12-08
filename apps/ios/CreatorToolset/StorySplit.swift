@@ -97,21 +97,8 @@ enum StorySplit {
         let flux: [Float] = db.indices.map { i in
             i < 2 || flat ? 0 : Float(min(20, max(0, Double(db[i]) - Double(db[i - 2]))))
         }
-        let period = pulse(flux)
-        var beats: [Double] = []
-        if let period {
-            var phase = 0, top = -1.0
-            for p in 0..<period {
-                var s = 0.0
-                for i in stride(from: p, to: flux.count, by: period) { s += Double(flux[i]) }
-                if s > top { top = s; phase = p }
-            }
-            for i in stride(from: phase, to: flux.count, by: period) {
-                var at = i
-                for k in max(0, i - 3)...min(flux.count - 1, i + 3) where flux[k] > flux[at] { at = k }
-                beats.append(Double(max(0, at - 2)) / rate) // the start of the rise
-            }
-        }
+        let tracked = trackBeats(flux)
+        let beats = tracked.beats
 
         let shots = shotCuts(sig.frames)
         var spots: [Spot] = []
@@ -141,7 +128,7 @@ enum StorySplit {
             spots: spots.filter { $0.t > 0.3 && $0.t < duration - 0.3 }.sorted { $0.t < $1.t },
             shots: shots.count,
             pauses: pauses.count,
-            bpm: period.map { Int((60 * rate / Double($0)).rounded()) }
+            bpm: tracked.bpm
         )
     }
 
@@ -164,22 +151,126 @@ enum StorySplit {
         return s.isEmpty ? 0 : s[s.count / 2]
     }
 
-    /// A steady pulse in the loudness onsets: its period in envelope steps, or nil.
-    private static func pulse(_ flux: [Float]) -> Int? {
-        let mean = flux.reduce(0.0) { $0 + Double($1) } / Double(max(1, flux.count))
-        let f = flux.map { Float(Double($0) - mean) }
-        let energy = f.reduce(0.0) { $0 + Double($1) * Double($1) }
-        if energy == 0 || f.count < 8 * hz { return nil }
-        var best = 0.0, period = 0
-        // ponytail: plain autocorrelation over 60–200 BPM, as on the website; a real beat tracker if cuts drift off the beat
-        f.withUnsafeBufferPointer { f in
-            for lag in 30...100 {
-                var r = 0.0
-                for i in 0..<(f.count - lag) { r += Double(f[i]) * Double(f[i + lag]) }
-                if r / energy > best { best = r / energy; period = lag }
+    /// Ellis-style dynamic-programming beat tracker over 60–200 BPM, mirroring story-split.ts `trackBeats`.
+    static func trackBeats(_ flux: [Float]) -> (bpm: Int?, beats: [Double]) {
+        let n = flux.count
+        let rate = Double(hz)
+        guard n >= 8 * hz else { return (nil, []) }
+        var smooth = [Double](repeating: 0, count: n)
+        var sum = 0.0
+        var maxFlux = 0.0
+        for i in 0..<n {
+            let v = Double(flux[i])
+            if v > maxFlux { maxFlux = v }
+            let s =
+                0.25 * (i >= 2 ? Double(flux[i - 2]) : 0) +
+                0.5 * (i >= 1 ? Double(flux[i - 1]) : 0) +
+                v +
+                0.5 * (i + 1 < n ? Double(flux[i + 1]) : 0) +
+                0.25 * (i + 2 < n ? Double(flux[i + 2]) : 0)
+            smooth[i] = s
+            sum += s
+        }
+        guard maxFlux > 0 else { return (nil, []) }
+        let mean = sum / Double(n)
+        var f = [Double](repeating: 0, count: n)
+        var energy = 0.0
+        for i in 0..<n {
+            let d = smooth[i] - mean
+            f[i] = d
+            energy += d * d
+        }
+        guard energy > 0 else { return (nil, []) }
+
+        func ac(_ lag: Int) -> Double {
+            var r = 0.0
+            f.withUnsafeBufferPointer { buf in
+                for i in 0..<(n - lag) { r += buf[i] * buf[i + lag] }
+            }
+            return r / energy
+        }
+
+        var bestScore = 0.0
+        var bestLag = 0
+        var bestAc = 0.0
+        for lag in 30...100 {
+            let raw = ac(lag)
+            let bpm = (60.0 * rate) / Double(lag)
+            let z = log2(bpm / 120.0) / 0.9
+            let prior = exp(-0.5 * z * z)
+            let score = raw * prior
+            if score > bestScore {
+                bestScore = score
+                bestLag = lag
+                bestAc = raw
             }
         }
-        return best >= 0.25 ? period : nil
+        guard bestAc >= 0.25, bestLag > 0 else { return (nil, []) }
+
+        var period = Double(bestLag)
+        if bestLag > 30 && bestLag < 100 {
+            let l = ac(bestLag - 1)
+            let m = bestAc
+            let r = ac(bestLag + 1)
+            let d = l - 2.0 * m + r
+            if d < 0 { period = Double(bestLag) + (0.5 * (l - r)) / d }
+        }
+
+        var oss = [Double](repeating: 0, count: n)
+        for i in 0..<n { oss[i] = Double(flux[i]) / maxFlux }
+
+        let alpha = 2.0
+        var cumScore = [Double](repeating: 0, count: n)
+        var backlink = [Int](repeating: -1, count: n)
+        let minStep = max(1, Int((0.5 * period).rounded()))
+        let maxStep = Int((2.0 * period).rounded())
+        let startWindow = Int((1.5 * period).rounded())
+
+        for t in 0..<n {
+            let lo = max(0, t - maxStep)
+            let hi = t - minStep
+            var bestVal = t < startWindow ? 0.0 : -Double.infinity
+            var bestP = -1
+            if lo <= hi {
+                for p in lo...hi {
+                    let ratio = log(Double(t - p) / period)
+                    let val = cumScore[p] - alpha * ratio * ratio
+                    if val > bestVal {
+                        bestVal = val
+                        bestP = p
+                    }
+                }
+            }
+            cumScore[t] = oss[t] + (bestP >= 0 ? bestVal : 0.0)
+            backlink[t] = bestP
+        }
+
+        let tailStart = max(0, n - startWindow)
+        var end = tailStart
+        if tailStart + 1 < n {
+            for t in (tailStart + 1)..<n {
+                if cumScore[t] > cumScore[end] || (cumScore[t] == cumScore[end] && oss[t] > oss[end]) {
+                    end = t
+                }
+            }
+        }
+        var idxs: [Int] = []
+        var cur = end
+        while cur >= 0 {
+            idxs.append(cur)
+            cur = backlink[cur]
+        }
+        idxs.reverse()
+
+        let beats = idxs.map { Double(max(0, $0 - 2)) / rate }
+        var ibis: [Double] = []
+        if idxs.count > 1 {
+            ibis.reserveCapacity(idxs.count - 1)
+            for i in 1..<idxs.count { ibis.append(Double(idxs[i] - idxs[i - 1])) }
+        }
+        let medStep = ibis.isEmpty ? period : median(ibis)
+        let bpm = medStep > 0 ? Int(((60.0 * rate) / medStep).rounded()) : Int(((60.0 * rate) / period).rounded())
+        return (bpm, beats)
     }
 
     /// A breath scores 0.5, a sentence end (1 s+) 1.

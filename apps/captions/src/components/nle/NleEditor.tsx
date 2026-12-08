@@ -1427,7 +1427,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
             <NleText key={textSrc} source={textSource} scale={renderScale(tl, textSrc!, Number(textSource.w), Number(textSource.h))} reread={reread}
               onDrawn={(s) => redrawn(textSrc!, s)} onOpen={() => { if (refused()) return; tln.play(false); setDesigning({ id: String(textSource.design), src: textSrc! }); }} />
           ) : null} />}
-        timeline={(full) => (
+        timeline={(full, sideShown) => (
           // a click in the timeline focuses Program (keeping Source open beside it in Dual Viewer mode)
           <div data-nle-dropzone className="flex min-h-0 min-w-0 flex-1" onPointerDownCapture={() => view === "source" && show(activeProgramView)}>
           <Timeline compact={!full} tl={shown} time={time} clock={tln.clock} selected={shown === tl ? sel : selected.filter((k) => find(shown, k))} tool={tool} snap={snap} linkedSelection={linkSel} marks={marks} onSeek={seek} onSelect={clickPick} gap={gap} onGap={setGap}
@@ -1465,8 +1465,7 @@ export function NleEditor({ initial, resetKey, urlOf: pageUrlOf, onSave, saving,
                 {sep}
                 <button type="button" aria-label="Undo" title={`Undo${tip("undo")}`} disabled={!hist.past.length && !tryOn} onClick={undo} className={cn(iconBtn(false), "disabled:opacity-30")}><Undo2 className="size-3.5" /></button>
                 <button type="button" aria-label="Redo" title={`Redo${tip("redo")}`} disabled={!hist.future.length && !tryOn} onClick={redo} className={cn(iconBtn(false), "disabled:opacity-30")}><Redo2 className="size-3.5" /></button>
-                {/* shortcut: a chat-mode viewer too narrow for the side panel still hides this bar (Enter/Esc work); have NleLayout say when it leaves the panel out if that bites */}
-                {tryOn && (!besideChat || !side || full) && (
+                {tryOn && !sideShown && (
                   <span role="status" className="ml-1 inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/15 py-0.5 pr-0.5 pl-2 text-sky-200">
                     Trying{tryOn.label ? `: ${tryOn.label}` : ""}
                     <button type="button" onClick={keepTry} className="h-5 rounded-[3px] bg-sky-500 px-1.5 font-medium text-black hover:bg-sky-400">Keep · Enter</button>

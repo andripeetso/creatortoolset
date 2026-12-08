@@ -82,4 +82,45 @@ describe("caption layout for the iPhone app", () => {
   it("refuses a malformed frame", async () => {
     expect((await post("/layout", { width: 0 })).status).toBe(400);
   });
+
+  it("fills gaps between cues when style.fillGaps is true on /layout, /layout with lines, and /auto", async () => {
+    // Two explicit lines with a 0.3s gap between 0.6 and 0.9; duration 2.0 extends the last cue to 2.0
+    const resLines = await post("/layout", {
+      style: { ...style, fillGaps: true },
+      lines: [["keep", "moving"], ["forward"]],
+      duration: 2.0,
+    });
+    expect(resLines.status).toBe(200);
+    const { cues: lineCues } = await json(resLines);
+    expect(lineCues).toHaveLength(2);
+    expect(lineCues[1]!.start - lineCues[0]!.end).toBeCloseTo(0.001, 4);
+    expect(lineCues[1]!.end).toBeCloseTo(2.0, 4);
+
+    // Plain /layout with fillGaps fills gaps across all produced cues
+    const resPlain = await post("/layout", { style: { ...style, fillGaps: true }, duration: 2.0 });
+    const { cues: plainCues } = await json(resPlain);
+    expect(plainCues.length).toBeGreaterThan(0);
+    for (let i = 1; i < plainCues.length; i++) {
+      expect(plainCues[i]!.start - plainCues[i - 1]!.end).toBeCloseTo(0.001, 4);
+    }
+    expect(plainCues.at(-1)!.end).toBeCloseTo(2.0, 4);
+
+    // /auto with fillGaps produces contiguous cues too
+    const resAuto = await post("/auto", { style: { ...style, fillGaps: true }, duration: 2.0 });
+    const { cues: autoCues } = await json(resAuto);
+    expect(autoCues.length).toBeGreaterThan(1);
+    for (let i = 1; i < autoCues.length; i++) {
+      expect(autoCues[i]!.start - autoCues[i - 1]!.end).toBeCloseTo(0.001, 4);
+    }
+    expect(autoCues.at(-1)!.end).toBeCloseTo(2.0, 4);
+
+    // Without fillGaps, the gap between 0.6 and 0.9 remains open
+    const resOpen = await post("/layout", {
+      style: { ...style, fillGaps: false },
+      lines: [["keep", "moving"], ["forward"]],
+      duration: 2.0,
+    });
+    const { cues: openCues } = await json(resOpen);
+    expect(openCues[0]!.end).toBeLessThan(openCues[1]!.start);
+  });
 });

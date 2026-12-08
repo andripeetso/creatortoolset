@@ -38,6 +38,8 @@ import { AI_NOTE, editDir, plainWhy, readDraft, readEdit, readStep, saveDraft, s
 export const VOICE_NOTE = "Voice: ";
 /** work/tasks/enhance.ts STEMS_TASK (a task module is imported only by work/task-kinds.ts). */
 const STEMS_TASK = "editor-stems";
+/** Unified loudness target (LUFS) applied equally to all voice parts and mix.m4a to match every other preview. */
+export const STEMS_TARGET_LUFS = -14;
 /** How long a picked voice is waited for before the cut goes on without it. */
 const VOICE_WAIT_MS = 6 * 3600_000;
 /** Padding (seconds) added before and after each used clip span before coalescing overlapping spans. */
@@ -506,10 +508,8 @@ export async function stemsPlan(edit: EditMeta, variant: string, tl: Timeline, g
   parts.push({ name: "rest.m4a", clips: rest.map((i) => clipOf(tl, i, name(local[i.src]!), undefined, undefined, { dynamicKeys: true })) });
   mix["rest.m4a"] = 1;
   const secs = cutEnd(tl) / tl.fps;
-  // shortcut: the mix stays at the Enhancer's -15 LUFS (with a limiter), not the -14 every other preview is levelled to, so
-  // Review's controls play exactly what the cut does; level both parts and mix together if the 1 LU step is noticed
   const set: StemSet = { groups: groups.map((src) => ({ key: stemKey(src), label: tl.sources[src]!.name, mix: shareOf(edit.voice, src) })), fx, voice, duration: secs };
-  return { edit: edit.id, variant, key: stemsKey(tl, edit.voice), secs, parts, mix, files, set };
+  return { edit: edit.id, variant, key: stemsKey(tl, edit.voice), secs, parts, mix, files, set, targetLufs: STEMS_TARGET_LUFS };
 }
 
 /** The stems task's files, on the server: the version's stems folder replaced whole, its manifest (stems.json) written last. */

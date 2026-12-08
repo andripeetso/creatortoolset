@@ -79,6 +79,7 @@ export function sourceOf(versionId: string, name: string, p: ProbeSummary, kind?
     w,
     h,
     ...(still || !mayHaveAudio(p) ? { sound: false } : {}),
+    ...(typeof p.channels === "number" && Number.isInteger(p.channels) && p.channels > 0 ? { channels: p.channels } : {}),
     ...(still ? { mediaKind: "image" as const } : {}),
   };
 }

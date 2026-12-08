@@ -260,9 +260,12 @@ export const saveScreenLook = (assetId: string, n: number, look: ScreenLook) =>
 export async function uploadReviewFile(
   file: File,
   onProgress: (pct: number) => void,
-  to: { assetId?: string; projectId?: string } = {},
+  to: { assetId?: string; projectId?: string; signal?: AbortSignal } = {},
   timeline?: File,
+  signal?: AbortSignal,
 ): Promise<ReviewAsset> {
+  const sig = signal ?? to.signal;
+  sig?.throwIfAborted();
   const target: Record<string, string> = to.assetId
     ? { assetId: to.assetId }
     : to.projectId
@@ -270,26 +273,45 @@ export async function uploadReviewFile(
       : {};
   const fields = { name: file.name, mime: file.type || "video/mp4", ...target };
   // the server picks the relay (api/uploads/relay): parts through this server, or straight to its bucket
-  const relay = await fetch("/api/uploads/relay").then((r) => json<UploadRelayView>(r));
+  const relay = await fetch("/api/uploads/relay", { signal: sig }).then((r) => json<UploadRelayView>(r));
   const plugged = relay.active !== "direct" && relay.active !== "chunked";
   const asset =
     relay.active === "direct"
-      ? await directUpload<ReviewAsset>(file, fields, onProgress)
-      : (plugged ? await tusRelayUpload<ReviewAsset>(file, fields, onProgress) : null) ??
-        (await chunkedUpload<ReviewAsset>("/api/uploads/relay", "/api/uploads/relay", file, fields, onProgress));
+      ? await directUpload<ReviewAsset>(file, fields, onProgress, sig)
+      : (plugged ? await tusRelayUpload<ReviewAsset>(file, fields, onProgress, sig) : null) ??
+        (await chunkedUpload<ReviewAsset>("/api/uploads/relay", "/api/uploads/relay", file, fields, onProgress, undefined, sig));
   if (!timeline) return asset;
+  sig?.throwIfAborted();
   const n = Math.max(...asset.versions.map((v) => v.n));
-  return attachTimeline(asset.id, n, timeline).catch(() => asset);
+  return attachTimeline(asset.id, n, timeline, sig).catch((e) => {
+    if (sig?.aborted) throw e;
+    return asset;
+  });
 }
 
 type TusSaved = { id: string; url: string; tus: UploadRelayTus };
 const isVideoFile = (f: File) =>
   f.type.startsWith("video/") || /\.(mov|mp4|m4v|mkv|webm|avi|mxf|mts)$/i.test(f.name);
-const tusPause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const tusPause = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 /** How much of this upload the relay has (TUS HEAD); null = gone, start over. */
-async function tusOffset(s: TusSaved): Promise<number | null> {
-  const res = await fetch(s.url, { method: "HEAD", headers: s.tus.headers }).catch(() => null);
+async function tusOffset(s: TusSaved, signal?: AbortSignal): Promise<number | null> {
+  const res = await fetch(s.url, { method: "HEAD", headers: s.tus.headers, signal }).catch((e) => {
+    if (signal?.aborted) throw e;
+    return null;
+  });
   return res?.ok ? Number(res.headers.get("Upload-Offset")) || 0 : null;
 }
 
@@ -300,8 +322,10 @@ async function tusRelayUpload<T>(
   file: File,
   fields: Record<string, string>,
   onProgress: (pct: number) => void,
+  signal?: AbortSignal,
 ): Promise<T | null> {
   if (!isVideoFile(file)) return null;
+  signal?.throwIfAborted();
   const key = `upload-relay:${file.name}:${file.size}:${file.lastModified}:${JSON.stringify(fields)}`;
   const forget = () => {
     try {
@@ -316,18 +340,23 @@ async function tusRelayUpload<T>(
   } catch {
     // nothing saved
   }
-  let offset = s ? await tusOffset(s) : null;
+  let offset = s ? await tusOffset(s, signal) : null;
   if (!s || offset === null) {
     const init = await fetch("/api/uploads/relay?relay=tus", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...fields, size: file.size }),
+      signal,
     }).then((r) => json<{ id: string; tus?: UploadRelayTus }>(r));
     if (!init.tus) throw new Error("The upload changed while it started. Upload the file again.");
     const made = await fetch(init.tus.createUrl, {
       method: "POST",
       headers: { ...init.tus.headers, "Upload-Length": String(file.size), "Upload-Metadata": init.tus.metadata },
-    }).catch(() => null);
+      signal,
+    }).catch((e) => {
+      if (signal?.aborted) throw e;
+      return null;
+    });
     const location = made?.status === 201 ? made.headers.get("Location") : null;
     if (!location) return null;
     s = { id: init.id, url: new URL(location, init.tus.createUrl).href, tus: init.tus };
@@ -342,6 +371,7 @@ async function tusRelayUpload<T>(
   const partSize = saved.tus.partSize;
   let failures = 0;
   while (offset < file.size) {
+    signal?.throwIfAborted();
     const at: number = offset;
     try {
       const xhr = await xhrSend(
@@ -350,16 +380,18 @@ async function tusRelayUpload<T>(
         { ...saved.tus.headers, "Upload-Offset": String(at), "Content-Type": "application/offset+octet-stream" },
         file.slice(at, Math.min(file.size, at + partSize)),
         (loaded) => onProgress(Math.min(99, Math.round(((at + loaded) / file.size) * 100))),
+        signal,
       );
       offset = Number(xhr.getResponseHeader("Upload-Offset")) || Math.min(file.size, at + partSize);
       failures = 0;
     } catch (e) {
+      if (signal?.aborted) throw e;
       failures++;
       // never reached the relay at all: this network can't, send it through this server
       if (at === 0 && failures >= 3) return null;
       if (failures >= 10) throw e;
-      await tusPause(Math.min(1000 * 2 ** failures, 30_000));
-      const now = await tusOffset(saved);
+      await tusPause(Math.min(1000 * 2 ** failures, 30_000), signal);
+      const now = await tusOffset(saved, signal);
       if (now === null) {
         forget();
         throw e;
@@ -369,7 +401,11 @@ async function tusRelayUpload<T>(
   }
   // the bytes are at the relay: from here on only finish, never start over
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(`/api/uploads/relay/${saved.id}/complete`, { method: "POST" }).catch(() => null);
+    signal?.throwIfAborted();
+    const res = await fetch(`/api/uploads/relay/${saved.id}/complete`, { method: "POST", signal }).catch((e) => {
+      if (signal?.aborted) throw e;
+      return null;
+    });
     if (res?.ok) {
       forget();
       onProgress(100);
@@ -379,7 +415,7 @@ async function tusRelayUpload<T>(
       const j = (await res?.json().catch(() => null)) as { error?: string } | null;
       throw new Error(j?.error || "Could not finish the upload");
     }
-    await tusPause(2000 * (attempt + 1)); // this server restarting
+    await tusPause(2000 * (attempt + 1), signal); // this server restarting
   }
 }
 
@@ -389,30 +425,39 @@ async function directUpload<T>(
   file: File,
   fields: Record<string, string>,
   onProgress: (pct: number) => void,
+  signal?: AbortSignal,
 ): Promise<T> {
+  signal?.throwIfAborted();
   const init = await fetch("/api/uploads/relay", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...fields, size: file.size }),
+    signal,
   }).then((r) => json<{ id: string; partSize: number; urls?: string[] }>(r));
   if (!init.urls) throw new Error("The upload changed while it started. Upload the file again.");
-  const parts = await putDirect(file, { partSize: init.partSize, urls: init.urls }, (sent) =>
-    onProgress(Math.min(99, Math.round((sent / file.size) * 100))),
+  const parts = await putDirect(
+    file,
+    { partSize: init.partSize, urls: init.urls },
+    (sent) => onProgress(Math.min(99, Math.round((sent / file.size) * 100))),
+    signal,
   );
+  signal?.throwIfAborted();
   const done = await fetch(`/api/uploads/relay/${init.id}/complete`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ parts }),
+    signal,
   }).then((r) => json<T>(r));
   onProgress(100);
   return done;
 }
 
 /** Its timeline from the editing app (OTIO, FCP 7 XML, FCPXML, EDL), shown under the player. */
-export const attachTimeline = (assetId: string, n: number, file: File) =>
+export const attachTimeline = (assetId: string, n: number, file: File, signal?: AbortSignal) =>
   call<ReviewAsset>(`/api/review/assets/${assetId}/v/${n}/timeline?name=${encodeURIComponent(file.name)}`, {
     method: "PUT",
     body: file,
+    signal,
   });
 
 export const patchReviewAsset = (

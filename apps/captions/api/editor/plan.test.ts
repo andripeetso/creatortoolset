@@ -738,4 +738,104 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     // Beat list includes beats all the way near the end of the 300s song (e.g. 299.5)
     expect(user).toContain("299.5");
   });
+
+  it("matches inflections and compound words accurately without 5-letter prefix false positives", async () => {
+    const { stemWord, wordsMatch } = await import("./plan");
+    expect(stemWord("healed")).toBe("heal");
+    expect(stemWord("running")).toBe("run");
+    expect(stemWord("buffs")).toBe("buff");
+    expect(stemWord("flipping")).toBe("flip");
+    expect(stemWord("tumblers")).toBe(stemWord("tumbling"));
+
+    // Inflections and compounds match
+    expect(wordsMatch("healed", "heal")).toBe(true);
+    expect(wordsMatch("running", "runs")).toBe(true);
+    expect(wordsMatch("buffs", "buff")).toBe(true);
+    expect(wordsMatch("sonnenuntergang", "untergang")).toBe(true);
+    expect(wordsMatch("kajakimatk", "matk")).toBe(true);
+
+    // Unrelated words sharing only a 5-letter prefix do NOT falsely match
+    expect(wordsMatch("blackboard", "blacksmith")).toBe(false);
+    expect(wordsMatch("waterfall", "watermelon")).toBe(false);
+    expect(wordsMatch("handstand", "handbag")).toBe(false);
+
+    // openerOf uses stem/compound matching to locate the right shot in non-English/compound descriptions
+    const idx = longIndex();
+    idx.sources[2]!.shots[10]!.desc = "a bright sonnenuntergang over the water";
+    expect(openerOf("start with the forest chase untergang", idx)).toMatchObject({
+      source: { id: "ver_3" },
+      shot: { a: 20 },
+    });
+  });
+
+  it("refits kept shot fx, ramp, and source speed bounds when an upstream edit shifts its slot duration", async () => {
+    const { refitKeptShot } = await import("./plan");
+    const kept = {
+      at: 2,
+      dur: 4,
+      src: { source: "ver_1", inS: 176 }, // only 4s of source left (dur=180)
+      speed: 1,
+      fx: [
+        { type: "punch" as const, at: 1, amount: 1.4 },
+        { type: "zoom" as const, at: 2, dur: 2, from: 1, to: 1.5 },
+        { type: "flash" as const, at: 0.5, dur: 0.4 },
+      ],
+      ramp: [
+        { t: 0, speed: 0.5 },
+        { t: 2, speed: 1.5 },
+        { t: 4, speed: 0.5 },
+      ],
+    };
+    // Slot shrinks from 4s -> 2s: timed fx & ramp scale proportionally (0.5x) and stay inside [0, 2]
+    const shrunk = refitKeptShot(kept, 1.5, 2, { dur: 180 });
+    expect(shrunk.at).toBe(1.5);
+    expect(shrunk.dur).toBe(2);
+    expect(shrunk.fx).toEqual([
+      { type: "punch", at: 0.5, amount: 1.4 },
+      { type: "zoom", at: 1, dur: 1, from: 1, to: 1.5 },
+      { type: "flash", at: 0.25, dur: 0.2 },
+    ]);
+    expect(shrunk.ramp?.map((k) => k.t)).toEqual([0, 1, 2]);
+    expect(sourceSpan(shrunk.dur, shrunk.speed, shrunk.ramp)).toBeLessThanOrEqual(4 + 1e-6);
+
+    // Slot expands from 4s -> 6s near EOF (only 4s left in source): speed/ramp scales down so sourceSpan <= 4s
+    const stretched = refitKeptShot({ ...kept, ramp: undefined, speed: 1.5 }, 2, 6, { dur: 180 });
+    expect(stretched.dur).toBe(6);
+    expect(sourceSpan(stretched.dur, stretched.speed, stretched.ramp)).toBeLessThanOrEqual(4 + 1e-3);
+
+    // End-to-end through repairPlan: kept shot (keep: 1 from last plan) whose slot shifts under beat-snapping refits fx & ramp
+    const keepShot = {
+      at: 0,
+      dur: 1.0,
+      src: { source: "ver_1", inS: 10 },
+      fx: [{ type: "zoom" as const, at: 0.5, dur: 0.5, from: 1, to: 1.4 }],
+      ramp: [{ t: 0, speed: 1 }, { t: 1.0, speed: 2 }],
+    };
+    const lastPlan = {
+      kind: "hard edit",
+      w: 1080,
+      h: 1920,
+      fps: 30,
+      lead: { type: "song" as const, source: "ver_song", startS: 0 },
+      shots: [keepShot],
+    };
+    // 160 BPM beats occur every 0.375 s; shot 1 (0.7 s) snaps to 0.75 s, so keep: 1 (dur 1.0 s -> 1.75 s) snaps to 1.875 s (dur = 1.125 s != 1.0 s)
+    const { plan } = repairPlan(
+      {
+        lead: "song",
+        shots: [
+          { src: "S2", in: 0, dur: 0.7 },
+          { keep: 1 },
+        ],
+      },
+      longCtx({ last: lastPlan }),
+    );
+    const second = plan.shots[1]!;
+    expect(second.dur).not.toBe(1.0);
+    // Ramp end time and fx end time scale exactly to the new beat-snapped duration
+    expect(second.ramp?.at(-1)?.t).toBeCloseTo(second.dur, 2);
+    const zoomFx = second.fx?.[0] as { at: number; dur: number };
+    expect(zoomFx.at).toBeCloseTo(second.dur * 0.5, 2);
+    expect(zoomFx.at + zoomFx.dur).toBeCloseTo(second.dur, 2);
+  });
 });

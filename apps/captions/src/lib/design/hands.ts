@@ -1,7 +1,7 @@
 import { DESIGN_GAP, DESIGN_LIMITS, type DesignPage, type DesignStyles, type ImageLayer, type Layer, type PathLayer } from "@contracts/design";
 import { effectsOf, reachOf } from "./effects";
 import { strokesOf } from "./paint";
-import { fitContents } from "./resize";
+import { fitContents, shownPart, stretched, type PictureSize, type PictureSizes } from "./resize";
 import { boundsOf, everyLayer, findLayer, freshLayerIds, inFrame, isGroup, layerOut, mapLayers, moveRow, nextOf, outOf, parentOf, reid, same, seenBox, stable } from "./tree";
 import { pathBounds } from "./path";
 import { syncInstances } from "./components";
@@ -63,7 +63,7 @@ export const intersects = (a: Rect, b: Rect): boolean => a.x <= b.x + b.w && b.x
  * opposite corner (or side) stays where it was on the page, through the layer's rotation; `center` keeps its middle
  * there instead, and `keep` keeps its shape. Never smaller than `min`.
  */
-export function resizeBox<T extends Turned>(l: T, handle: Handle, dx: number, dy: number, o: { keep?: boolean; center?: boolean; min?: number } = {}): T {
+export function resizeBox<T extends Turned>(l: T, handle: Handle, dx: number, dy: number, o: { keep?: boolean; center?: boolean; min?: number; pics?: PictureSizes } = {}): T {
   const a = ((l.rotate ?? 0) * Math.PI) / 180;
   const cos = Math.cos(a);
   const sin = Math.sin(a);
@@ -88,35 +88,16 @@ export function resizeBox<T extends Turned>(l: T, handle: Handle, dx: number, dy
   const at = (hw: number, hh: number) => ({ x: ax * hw * cos - ay * hh * sin, y: ax * hw * sin + ay * hh * cos });
   const was = at(l.w / 2, l.h / 2);
   const now = at(w / 2, h / 2);
-  return withContents(l, { ...l, x: whole(l.x + l.w / 2 + was.x - now.x - w / 2), y: whole(l.y + l.h / 2 + was.y - now.y - h / 2), w, h });
+  return withContents(l, { ...l, x: whole(l.x + l.w / 2 + was.x - now.x - w / 2), y: whole(l.y + l.h / 2 + was.y - now.y - h / 2), w, h }, o.pics);
 }
-type Part = NonNullable<ImageLayer["crop"]>;
-type Pic = { width: number; height: number };
+export { shownPart, stretched };
 const part4 = (n: number) => Math.round(n * 1e4) / 1e4;
-
-/** The part of its picture a picture layer shows, as fractions of it (its `crop`, or what its fit, zoom and focus show); null where the box shows more than the picture (a fitted one with room round it). */
-export function shownPart(l: ImageLayer, pic: Pic): Part | null {
-  if (l.crop) return l.crop;
-  const k = (l.fit === "cover" ? Math.max(l.w / pic.width, l.h / pic.height) : Math.min(l.w / pic.width, l.h / pic.height)) * (l.zoom ?? 1);
-  const dw = pic.width * k;
-  const dh = pic.height * k;
-  const c = { x: (-(l.w - dw) * (l.focus?.x ?? 0.5)) / dw, y: (-(l.h - dh) * (l.focus?.y ?? 0.5)) / dh, w: l.w / dw, h: l.h / dh };
-  const e = 1e-3;
-  return c.x < -e || c.y < -e || c.x + c.w > 1 + e || c.y + c.h > 1 + e ? null : { x: part4(Math.max(0, c.x)), y: part4(Math.max(0, c.y)), w: part4(Math.min(1, c.w)), h: part4(Math.min(1, c.h)) };
-}
-
-/** A picture layer resized from `was`: the part of the picture it showed is stretched to its new box, never cut again (a fitted one with room round it fits again). */
-export function stretched(was: ImageLayer, now: ImageLayer, pic: Pic | undefined): ImageLayer {
-  if (!pic?.width || !pic.height || now.crop || Math.abs(now.w / now.h - was.w / was.h) < 1e-3) return now;
-  const c = shownPart(was, pic);
-  return c ? { ...now, crop: c } : now;
-}
 
 /**
  * A picture layer cropped by one of its handles: its box changes as resizeBox's would, while the picture stays where it
  * is on the frame, never further out than the picture's own edges. Null where it shows more than its picture (shownPart).
  */
-export function cropBox(l: ImageLayer, handle: Handle, dx: number, dy: number, pic: Pic, o: { center?: boolean; min?: number } = {}): ImageLayer | null {
+export function cropBox(l: ImageLayer, handle: Handle, dx: number, dy: number, pic: PictureSize, o: { center?: boolean; min?: number } = {}): ImageLayer | null {
   const c = shownPart(l, pic);
   if (!c) return null;
   const a = ((l.rotate ?? 0) * Math.PI) / 180;
@@ -164,14 +145,14 @@ export function carryLayer(from: DesignPage, fromAt: Rect, id: string, to: Desig
   return { from: { ...from, layers: mapLayers(from.layers, (l) => (l.id === id ? null : l)) }, to: (by && moveRow(there, placed!.id, by, how)) || there, id: placed!.id };
 }
 
-/** A container's layers following its new size (resize.ts fitContents); anything else as it is. */
-const withContents = <T extends Turned>(was: T, now: T): T => ("type" in now && now.type === "group" ? (fitContents(was as unknown as Layer, now as unknown as Layer) as unknown as T) : now);
+/** A container's layers (or a resized picture, when `pics` is given) following its new size (resize.ts fitContents); anything else as it is. */
+const withContents = <T extends Turned>(was: T, now: T, pics?: PictureSizes): T => ("type" in now && (now.type === "group" || (now.type === "image" && pics)) ? (fitContents(was as unknown as Layer, now as unknown as Layer, "stay", pics) as unknown as T) : now);
 
 /** Several layers resized together: each keeps its place and share inside the box round them, as that box goes `from` → `to`. */
-export function resizeAll<T extends Turned>(layers: readonly T[], from: Rect, to: Rect): T[] {
+export function resizeAll<T extends Turned>(layers: readonly T[], from: Rect, to: Rect, pics?: PictureSizes): T[] {
   const kx = to.w / (from.w || 1);
   const ky = to.h / (from.h || 1);
-  return layers.map((l) => withContents(l, { ...l, x: Math.round(to.x + (l.x - from.x) * kx), y: Math.round(to.y + (l.y - from.y) * ky), w: Math.max(1, Math.round(l.w * kx)), h: Math.max(1, Math.round(l.h * ky)) }));
+  return layers.map((l) => withContents(l, { ...l, x: Math.round(to.x + (l.x - from.x) * kx), y: Math.round(to.y + (l.y - from.y) * ky), w: Math.max(1, Math.round(l.w * kx)), h: Math.max(1, Math.round(l.h * ky)) }, pics));
 }
 
 /**

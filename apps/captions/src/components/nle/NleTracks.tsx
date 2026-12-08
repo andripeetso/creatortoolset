@@ -14,7 +14,7 @@ import { setTransition, TRANS_NAMES, transSpan } from "@/lib/nle/trans";
 import { MARKER_HEX } from "./NleMarkerDialog";
 import { dragging } from "@/lib/nle/drag";
 import { cn } from "@/lib/utils";
-import { drawWave, idleLevels, levels, waveLevels, type Levels } from "@/lib/waveform";
+import { drawWave, idleLevels, levels, serverWaveUrl, waveLevels, type Levels } from "@/lib/waveform";
 import type { NleClock } from "@/lib/nle/audio";
 import { thumbAt } from "@/lib/nle/thumbs";
 import type { NleFile } from "./NlePlayer";
@@ -72,8 +72,7 @@ const keep = (k: string, v: unknown) => {
     // not kept for next time
   }
 };
-/** A sound clip cut from a video file shows its waveform when the file is at most this big (the file is read whole). */
-// shortcut: whole-file decode, capped; a server-made peaks file would lift the cap for long camera files
+/** Fallback cap for client-side whole-file video sound decode when no server-made peaks file is available. */
 const VIDEO_SOUND_BYTES = 300e6;
 /** Linked Selection (Resolve's chain button, ⇧⌘L): on unless turned off, kept for next time. */
 export function useLinkedSelection(): [boolean, () => void] {
@@ -795,24 +794,52 @@ export const NleTracks = memo(function NleTracks({
     return Math.max(0, f + snapDelta([f, f + len], 0, targets, (SNAP_PX / pps) * fps));
   };
   const ghostEls = [useRef<HTMLDivElement>(null), useRef<HTMLDivElement>(null)];
-  const hideGhost = () => ghostEls.forEach((g) => g.current && (g.current.style.display = "none"));
+  const newTrackEl = useRef<HTMLDivElement>(null);
+  const newTrackBadge = useRef<HTMLSpanElement>(null);
+  const hideGhost = () => {
+    ghostEls.forEach((g) => g.current && (g.current.style.display = "none"));
+    if (newTrackEl.current) newTrackEl.current.style.display = "none";
+  };
   const showGhost = (e: ReactDragEvent, track: string) => {
     const d = dragging.current;
     if (!d) return hideGhost();
     const len = Math.max(1, Math.round((d.seconds ?? GHOST_SECONDS) * fps));
     const plan = dropPlan(tl, track, dropFrame(e.clientX, len), len, d.sound, d.picture);
     const r = inner.current!.getBoundingClientRect();
+    let newLane: { track: string; top: number; height: number } | null = null;
     ghostEls.forEach((g, i) => {
       const el = g.current;
       const p = plan[i];
-      const lane = p && inner.current!.querySelector<HTMLElement>(`[data-lane="${p.track}"]`);
       if (!el) return;
-      // shortcut: a sound that would get a new track shows no box, the track isn't there yet
-      if (!p || !lane) return void (el.style.display = "none");
-      const lr = lane.getBoundingClientRect();
-      Object.assign(el.style, { display: "block", left: `${LABEL_W + (p.rec / fps) * pps}px`, top: `${lr.top - r.top + 1}px`, width: `${Math.max(2, (p.len / fps) * pps)}px`, height: `${lr.height - 2}px` });
+      if (!p) return void (el.style.display = "none");
+      const laneEl = inner.current!.querySelector<HTMLElement>(`[data-lane="${p.track}"]`);
+      let top: number;
+      let height: number;
+      if (laneEl) {
+        const lr = laneEl.getBoundingClientRect();
+        top = lr.top - r.top;
+        height = lr.height;
+      } else {
+        const existing = inner.current!.querySelectorAll<HTMLElement>("[data-lane]");
+        const last = existing[existing.length - 1];
+        top = last ? last.getBoundingClientRect().bottom - r.top : RULER_H;
+        height = laneH(p.track);
+        newLane = { track: p.track, top, height };
+      }
+      el.dataset.ghostTrack = p.track;
+      Object.assign(el.style, { display: "block", left: `${LABEL_W + (p.rec / fps) * pps}px`, top: `${top + 1}px`, width: `${Math.max(2, (p.len / fps) * pps)}px`, height: `${height - 2}px` });
       el.textContent = d.name;
     });
+    if (newTrackEl.current) {
+      if (newLane) {
+        const nl = newLane as { track: string; top: number; height: number };
+        newTrackEl.current.dataset.ghostTrack = nl.track;
+        Object.assign(newTrackEl.current.style, { display: "flex", top: `${nl.top}px`, height: `${nl.height}px` });
+        if (newTrackBadge.current) newTrackBadge.current.textContent = nl.track;
+      } else {
+        newTrackEl.current.style.display = "none";
+      }
+    }
   };
   useEffect(() => {
     const off = () => hideGhost();
@@ -1115,6 +1142,12 @@ export const NleTracks = memo(function NleTracks({
       <div className="flex flex-1"><div data-head className={headCol} style={{ width: LABEL_W }} onContextMenu={(e) => openTrackMenu(e, null)} /></div>
       <div ref={laneHead} className="pointer-events-none absolute top-0 bottom-0 left-0 z-[15] w-px bg-red-500" style={{ transform: `translateX(${ph}px)` }} />
       <div ref={boxEl} data-box className="pointer-events-none absolute z-[16] hidden border border-zinc-300/50 bg-zinc-300/15" />
+      <div ref={newTrackEl} data-ghost-lane className="pointer-events-none absolute inset-x-0 z-[14] hidden border-y border-dashed border-emerald-400/50 bg-emerald-500/5">
+        <div className="sticky left-0 flex shrink-0 items-center gap-1 border-r border-black/60 bg-[#1f1f23]/90 pr-1.5 pl-2.5 text-[11px] text-emerald-300" style={{ width: LABEL_W }}>
+          <span ref={newTrackBadge} className="font-semibold" />
+          {!compact && <span className="truncate text-[10px] text-emerald-300/75">+ new track</span>}
+        </div>
+      </div>
       {ghostEls.map((g, i) => (
         <div key={i} ref={g} data-ghost className="pointer-events-none absolute z-[16] hidden truncate rounded-[3px] border border-white/70 bg-white/20 px-1 text-[10px] leading-4 text-white" />
       ))}
@@ -1333,22 +1366,23 @@ const ClipLook = memo(function ClipLook({ path, from, to, video, url, thumb, wav
 }) {
   const [wave, setWave] = useState<Levels | null>(null);
   const [thumbErr, setThumbErr] = useState<string | null>(null);
-  const sound = !video && (!!url || !!waveUrl);
+  const peaksUrl = serverWaveUrl(url, waveUrl);
+  const sound = !video && (!!url || !!peaksUrl);
   useEffect(() => {
     if (!sound) return void setWave(null);
     let gone = false;
     const decode = () => {
       if (!url) return;
-      // a video file's sound too, unless it is too big to read whole, and only while nothing plays (waveform.ts idleLevels)
+      // fallback when no server-made peaks exist: whole-file decode, capped for video files and deferred while playing
       (SOUND_FILE.test(path) ? levels(url) : idleLevels(url, VIDEO_SOUND_BYTES)).then((d) => !gone && setWave(d), () => {});
     };
-    if (waveUrl) {
-      waveLevels(waveUrl).then((d) => !gone && setWave(d), () => !gone && decode());
+    if (peaksUrl) {
+      waveLevels(peaksUrl).then((d) => !gone && setWave(d), () => !gone && decode());
     } else {
       decode();
     }
     return () => void (gone = true);
-  }, [sound, url, waveUrl, path]);
+  }, [sound, url, peaksUrl, path]);
   const canvas = useRef<HTMLCanvasElement>(null);
   const isStill = still || /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp|tiff?)$/i.test(path);
   const pictures = video && !!url && !isStill;

@@ -413,3 +413,80 @@ describe("the render bar", () => {
   });
 });
 
+describe("server waveform peaks and provisional audio track drop ghost", () => {
+  it("loads server /wave peaks for a library sound clip without falling back to whole-file audio decode", async () => {
+    const fetched: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetched.push(url);
+        if (url.endsWith("/wave")) {
+          return new Response(JSON.stringify({ perSecond: 10, peaks: [0.2, 0.8, 0.5, 0.9] }), { status: 200 });
+        }
+        return new Response("media", { status: 200 });
+      }),
+    );
+    try {
+      const soundTl = withKeys({
+        timeline: { fps: 25 },
+        sources: { a: { path: "/m/camera.mov" } },
+        tracks: { V1: { items: [] }, A1: { items: [{ src: "a", rec: 0, len: 50, in: 0 }] } },
+      } as unknown as NleTimeline);
+      const { root } = await mount({
+        tl: soundTl,
+        fileOf: () => ({ url: "/api/library/media/ver_peak_test/play" }),
+      });
+      await vi.waitFor(() => expect(fetched).toContain("/api/library/media/ver_peak_test/wave"));
+      expect(fetched).not.toContain("/api/library/media/ver_peak_test/play");
+      act(() => root.unmount());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders a provisional audio track ghost lane and box when dragging a clip whose sound creates a new track, and hides both on dragleave", async () => {
+    const { dragging } = await import("@/lib/nle/drag");
+    const multiV = withKeys({
+      timeline: { fps: 25 },
+      sources: {},
+      tracks: { V2: { items: [] }, V1: { items: [] }, A1: { items: [] } },
+    } as unknown as NleTimeline);
+    const { host, root } = await mount({ tl: multiV, onDrop: vi.fn() });
+    dragging.current = { name: "Tiny Acrobats Take", seconds: 2, sound: true, picture: true };
+    try {
+      // Dragging a clip with sound over V2 when only A1 exists: dropPlan places picture on V2 and sound on new track A2
+      const v2 = host.querySelector('[data-lane="V2"]')!;
+      const dt = { types: ["application/x-nle-clip"], dropEffect: "none" };
+      await act(async () => {
+        const ev = new Event("dragover", { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, "dataTransfer", { value: dt });
+        Object.defineProperty(ev, "clientX", { value: 300 });
+        v2.dispatchEvent(ev);
+      });
+
+      const ghostLane = host.querySelector<HTMLElement>("[data-ghost-lane]")!;
+      expect(ghostLane.style.display).toBe("flex");
+      expect(ghostLane.dataset.ghostTrack).toBe("A2");
+      expect(ghostLane.textContent).toContain("A2");
+
+      const audioGhost = host.querySelector<HTMLElement>('[data-ghost][data-ghost-track="A2"]');
+      expect(audioGhost).not.toBeNull();
+      expect(audioGhost!.style.display).toBe("block");
+      expect(audioGhost!.textContent).toBe("Tiny Acrobats Take");
+
+      // Leaving the timeline hides both the provisional lane and ghost boxes
+      const canvas = v2.parentElement!.parentElement!;
+      await act(async () => {
+        const ev = new Event("dragleave", { bubbles: true });
+        Object.defineProperty(ev, "relatedTarget", { value: document.body });
+        canvas.dispatchEvent(ev);
+      });
+      expect(ghostLane.style.display).toBe("none");
+      expect(audioGhost!.style.display).toBe("none");
+      act(() => root.unmount());
+    } finally {
+      dragging.current = null;
+    }
+  });
+});
+

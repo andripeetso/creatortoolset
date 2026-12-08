@@ -5,9 +5,9 @@ import { drawPage, inLayer, keptOr, layerAt, textSize, type Loaded } from "@/lib
 import { dropInto, everyLayer, findLayer, inFrame, inScope, into, isGroup, moveInto, reid, scopeOf, seenBox, withScope } from "@/lib/design/tree";
 import { solidGround } from "@/lib/design/paint";
 import { isInstance, isMain } from "@/lib/design/components";
-import { boundsOf, boxPick, cropBox, stretched, dropTarget, frameOf, hovers, withoutTyped, shownArea, freshIds, groupOf, pageName, regroup, withGroups, resizeAll, resizeBox, snapMove, snapSpacing, zoomAt, type Gap, type Handle, type Rect, type View } from "@/lib/design/hands";
+import { boundsOf, boxPick, cropBox, dropTarget, frameOf, hovers, withoutTyped, shownArea, freshIds, groupOf, pageName, regroup, withGroups, resizeAll, resizeBox, snapMove, snapSpacing, zoomAt, type Gap, type Handle, type Rect, type View } from "@/lib/design/hands";
 import { placeLayers } from "@/lib/design/resize";
-import { dropSlot, fixedBy, flowInsert, flows } from "@/lib/design/layout";
+import { fixedBy, flowInsert, flowSlotLine, flows } from "@/lib/design/layout";
 import { measureWords } from "@/lib/design/draw";
 import { toast } from "sonner";
 import { dragHandle, fitPath, inPixels, pathHit, refit, svgPath, toBox, toFrame, toggleSmooth, type Anchor } from "@/lib/design/path";
@@ -643,20 +643,10 @@ export function Stage({
         inFlow = flows(flowing) && to === k && !out;
         const moved = moving.map((l, n) => ({ ...l, x: l.x + dx, y: l.y + dy, id: taken.has(l.id) || (copy && to === k) ? fresh[n]! : l.id, ...(inFlow ? { absolute: true as const } : {}) }));
         // the line shows where they go in the box as it is shown without them, while their middle is over it (let go
-        // outside it, they leave it: dropInto)
-        // shortcut: in the box's unturned pixels: an open turned box shows the line off its place; upgrade with into()
+        // outside it, they leave it: dropInto), transformed through the box's rotation and flips
         const flowRect = flows(flowing) ? inFrame(real[k]!.layers, flowing.id)! : null;
-        const held = boundsOf(moved);
-        const slotNow = flows(flowing) && flowRect ? dropSlot(flowing, ids, { ...held, x: held.x - flowRect.x, y: held.y - flowRect.y }, measureWords) : null;
-        const cx = held.x + held.w / 2 - (flowRect?.x ?? 0);
-        const cy = held.y + held.h / 2 - (flowRect?.y ?? 0);
-        // over the box as dropInto reads it (its size before the drag), so the line shows exactly when they would go in
-        if (slotNow && inFlow && cx >= 0 && cx <= flowRect!.w && cy >= 0 && cy <= flowRect!.h) {
-          const at = slotNow.line;
-          const ox = g.x + flowRect!.x;
-          const oy = g.y + flowRect!.y;
-          setSlot({ x1: at.x1 + ox, y1: at.y1 + oy, x2: at.x2 + ox, y2: at.y2 + oy });
-        } else setSlot(null);
+        const at = inFlow && flows(flowing) && flowRect ? flowSlotLine(flowing, flowRect, ids, moved, measureWords) : null;
+        setSlot(at ? { x1: at.x1 + g.x, y1: at.y1 + g.y, x2: at.x2 + g.x, y2: at.y2 + g.y } : null);
         // a copy, or a container landing in another frame: every layer inside it an id of its own there
         const placed = copy || to !== k ? reid(moved, moved.map((l) => l.id), [...(real[to] ?? host).layers, ...(copy ? [] : moving)]) : moved;
         // copies, and layers landing in another frame, are a group among themselves, not part of one that is there
@@ -806,8 +796,8 @@ export function Stage({
         // a side that hugged or filled is fixed at the size it is pulled to (layout.ts fixedBy)
         notes = [];
         // a picture made another shape is stretched, never cut again (its shape kept: as it was, whole pixels aside)
-        // shortcut: pictures inside a resized group or several picked are still refitted; upgrade by passing `loaded` into fitContents
-        const sized = (cropped ? [cropped] : one ? [one.type === "image" && !o.keep ? stretched(one, resizeBox(one, h, to.x - from.x, to.y - from.y, o), pic) : resizeBox(one, h, to.x - from.x, to.y - from.y, o)] : resizeAll(picked, b0, resizeBox(b0, h, to.x - from.x, to.y - from.y, o))).map((l) => fixedBy(picked.find((p) => p.id === l.id)!, l, (n) => notes.push(n)));
+        const pics = o.keep ? undefined : loaded;
+        const sized = (cropped ? [cropped] : one ? [resizeBox(one, h, to.x - from.x, to.y - from.y, { ...o, pics })] : resizeAll(picked, b0, resizeBox(b0, h, to.x - from.x, to.y - from.y, o), pics)).map((l) => fixedBy(picked.find((p) => p.id === l.id)!, l, (n) => notes.push(n)));
         last = withLayers(page, sized);
         onLive([last]);
       },
@@ -1167,7 +1157,16 @@ export function Stage({
           {guides?.x !== undefined && <div className="pointer-events-none absolute w-px bg-[#ff3b30]" style={{ left: view.x + guides.x * view.z, top: view.y + guides.span.y * view.z, height: guides.span.h * view.z }} />}
           {guides?.y !== undefined && <div className="pointer-events-none absolute h-px bg-[#ff3b30]" style={{ left: view.x + guides.span.x * view.z, top: view.y + guides.y * view.z, width: guides.span.w * view.z }} />}
           {/* where the dragged layers go in the auto layout's flow */}
-          {slot && <div data-flow-slot className="pointer-events-none absolute bg-[#0d99ff]" style={{ left: view.x + Math.min(slot.x1, slot.x2) * view.z - 1, top: view.y + Math.min(slot.y1, slot.y2) * view.z - 1, width: Math.max(2, Math.abs(slot.x2 - slot.x1) * view.z), height: Math.max(2, Math.abs(slot.y2 - slot.y1) * view.z) }} />}
+          {slot &&
+            (() => {
+              const x1 = view.x + slot.x1 * view.z;
+              const y1 = view.y + slot.y1 * view.z;
+              const dx = (slot.x2 - slot.x1) * view.z;
+              const dy = (slot.y2 - slot.y1) * view.z;
+              const len = Math.max(2, Math.hypot(dx, dy));
+              const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+              return <div data-flow-slot className="pointer-events-none absolute bg-[#0d99ff]" style={{ left: x1, top: y1 - 1, width: len, height: 2, transformOrigin: "0 50%", transform: deg ? `rotate(${deg}deg)` : undefined }} />;
+            })()}
           {guides?.gaps?.map((gap, n) => {
             // each even gap: a line across it, and how wide it is
             const a = gap.axis === "x" ? { left: view.x + gap.from * view.z, top: view.y + gap.at * view.z } : { left: view.x + gap.at * view.z, top: view.y + gap.from * view.z };

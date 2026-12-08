@@ -339,6 +339,40 @@ export function speakerPath(frames: { t: number; faces: { x: number; w: number; 
 }
 
 /**
+ * Exact linear-time O(N) greedy line simplification within `eps` vertical error: maintains the feasible slope
+ * wedge `[loSlope, hiSlope]` from the current anchor across all intermediate points, equivalent to checking
+ * every intermediate point against the chord from anchor to `j` in O(1) per frame.
+ */
+function simplifyLinear<T>(all: readonly T[], valueOf: (item: T) => number, eps = 0.5): T[] {
+  if (all.length <= 2) return [...all];
+  const out: T[] = [all[0]!];
+  let anchorIdx = 0;
+  let anchorVal = valueOf(all[0]!);
+  let loSlope = -Infinity;
+  let hiSlope = Infinity;
+  for (let i = 1; i < all.length; i++) {
+    if (i + 1 < all.length) {
+      const di = i - anchorIdx;
+      const vi = valueOf(all[i]!);
+      const lo = (vi - eps - anchorVal) / di;
+      const hi = (vi + eps - anchorVal) / di;
+      if (lo > loSlope) loSlope = lo;
+      if (hi < hiSlope) hiSlope = hi;
+      if (loSlope <= hiSlope + 1e-12) {
+        const slope = (valueOf(all[i + 1]!) - anchorVal) / (i + 1 - anchorIdx);
+        if (slope >= loSlope - 1e-12 && slope <= hiSlope + 1e-12) continue;
+      }
+    }
+    out.push(all[i]!);
+    anchorIdx = i;
+    anchorVal = valueOf(all[i]!);
+    loSlope = -Infinity;
+    hiSlope = Infinity;
+  }
+  return out;
+}
+
+/**
  * A reframed shot's window as the picture's offset (timeline px, + = right; the render's `pan`) at frames from its
  * first, for an editor that eases linearly from key to key (otio.ts, fcpxml.ts): its path sampled each frame, the keys
  * that a straight line between their neighbours already gives (within half a pixel) left out. A cut is two keys a
@@ -351,15 +385,7 @@ export function panKeys(item: Pick<Item, "path" | "len" | "zoom" | "speed">, src
   const all = Array.from({ length: Math.max(1, item.len) }, (_, f) => ({ f, pan: Math.round(room * (0.5 - pathAt(item.path!, (f / fps) * speed)) * 100) / 100 }));
   if (all.every((k) => k.pan === 0)) return [];
   if (all.every((k) => k.pan === all[0]!.pan)) return [all[0]!];
-  // ponytail: greedy line fit, O(frames²) at worst on one shot; fine for a shot of minutes
-  const out = [all[0]!];
-  for (let i = 1; i < all.length; i++) {
-    const a = out.at(-1)!;
-    const fits = (j: number) => all.slice(a.f + 1, j).every((k) => Math.abs(a.pan + ((all[j]!.pan - a.pan) * (k.f - a.f)) / (j - a.f) - k.pan) <= 0.5);
-    if (i + 1 < all.length && fits(i + 1)) continue;
-    out.push(all[i]!);
-  }
-  return out;
+  return simplifyLinear(all, (k) => k.pan, 0.5);
 }
 
 /**
@@ -392,14 +418,7 @@ export function tiltKeys(
   }));
   if (all.every((k) => k.tilt === 0)) return [];
   if (all.every((k) => k.tilt === all[0]!.tilt)) return [all[0]!];
-  const out = [all[0]!];
-  for (let i = 1; i < all.length; i++) {
-    const a = out.at(-1)!;
-    const fits = (j: number) => all.slice(a.f + 1, j).every((k) => Math.abs(a.tilt + ((all[j]!.tilt - a.tilt) * (k.f - a.f)) / (j - a.f) - k.tilt) <= 0.5);
-    if (i + 1 < all.length && fits(i + 1)) continue;
-    out.push(all[i]!);
-  }
-  return out;
+  return simplifyLinear(all, (k) => k.tilt, 0.5);
 }
 
 /**

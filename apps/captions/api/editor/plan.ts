@@ -257,12 +257,60 @@ export function lengthOf(brief: string, targetS: number): { max: number; min: nu
 const STOP = new Set(["the", "and", "with", "from", "that", "this", "then", "when", "where", "footage", "clip", "clips", "video", "part", "moment", "shot", "shots", "show", "shows", "edit", "first", "start", "open", "some", "there", "it", "its", "says", "say", "like"]);
 /** The brief's words worth matching against titles and descriptions. */
 const wordsOf = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => w.length >= 3 && !STOP.has(w));
-// ponytail: a word matches by its first five letters (healed ~ heal), no stemming; a language with long compounds misses
-const same = (a: string, b: string) => a === b || (a.length >= 4 && b.length >= 4 && a.slice(0, 5) === b.slice(0, 5)) || (a.length >= 4 && b.startsWith(a)) || (b.length >= 4 && a.startsWith(b));
+/** Lightweight suffix stemmer for common inflections (`healed` -> `heal`, `running` -> `run`, `dancing` -> `danc`). */
+export function stemWord(raw: string): string {
+  let w = raw.toLowerCase();
+  if (w.length <= 3) return w;
+  const rules: [RegExp, string, number, boolean][] = [
+    [/ies$/, "y", 4, false],
+    [/ied$/, "y", 4, false],
+    [/ing$/, "", 5, true],
+    [/ers?$/, "", 5, true],
+    [/est$/, "", 5, true],
+    [/ed$/, "", 4, true],
+    [/es$/, "", 4, false],
+    [/ly$/, "", 5, false],
+    [/s$/, "", 4, false],
+  ];
+  for (const [re, rep, minLen, dedup] of rules) {
+    if (w.length >= minLen && re.test(w)) {
+      w = w.replace(re, rep);
+      if (dedup && w.length >= 4 && /([b-df-hj-np-tv-z])\1$/.test(w)) w = w.slice(0, -1);
+      break;
+    }
+  }
+  if (w.length >= 4 && w.endsWith("e") && !/[aeiouy]e$/.test(w)) w = w.slice(0, -1);
+  return w;
+}
+
+/**
+ * Stem- and compound-aware word match: handles inflections (`healed` ~ `heal`, `running` ~ `run`) and
+ * compound word roots at prefix or suffix boundaries (`sonnenuntergang` ~ `untergang`, `kajakimatk` ~ `matk`)
+ * without naive 5-letter prefix false positives (`blackboard` != `blacksmith`).
+ */
+export function wordsMatch(a: string, b: string): boolean {
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  if (al === bl) return true;
+  const sa = stemWord(al);
+  const sb = stemWord(bl);
+  if (sa === sb) return true;
+  const compoundHit = (short: string, long: string) =>
+    short.length >= 4 && long.length >= short.length + 2 && (long.startsWith(short) || long.endsWith(short));
+  return (
+    compoundHit(sa, bl) ||
+    compoundHit(sb, al) ||
+    compoundHit(sa, sb) ||
+    compoundHit(sb, sa) ||
+    compoundHit(al, bl) ||
+    compoundHit(bl, al)
+  );
+}
+
 const hits = (words: string[], text?: string) => {
   if (!text) return 0;
   const t = wordsOf(text);
-  return words.filter((w) => t.some((x) => same(w, x))).length;
+  return words.filter((w) => t.some((x) => wordsMatch(w, x))).length;
 };
 
 const OPEN = /\b(?:start(?:s|ing)?|open(?:s|ing)?|begin(?:s|ning)?|kick(?:s|ing)? off|lead(?:s|ing)?)\s+(?:it\s+|the (?:edit|video)\s+)?(?:with|on|from)\s+([^.;!?\n]+)/i;
@@ -1052,6 +1100,54 @@ export function snapCuts(cuts: number[], end: number, beats: number[], opts?: Sn
  * known types inside their shots and within their ranges. What was changed is in the notes. A plan with nothing usable
  * is made again from the footage (fallbackShots), never refused.
  */
+/**
+ * Proportionally re-fits a kept shot's timed effects, speed ramp keyframes, generated duration, and source speed
+ * bounds when its timeline slot duration changes (e.g. because an upstream shot changed length).
+ */
+export function refitKeptShot(kept: PlanShot, at: number, dur: number, source?: IndexSource): PlanShot {
+  const nextAt = r3(at);
+  const nextDur = r3(dur);
+  if (!(kept.dur > 0) || Math.abs(nextDur - kept.dur) <= 1e-3) {
+    return { ...kept, at: nextAt, dur: nextDur };
+  }
+  const scale = nextDur / kept.dur;
+  const maxAt = Math.max(0, nextDur - 0.01);
+  const fx = kept.fx?.map((f): PlanEffect => {
+    if (f.type === "reverse") return f;
+    const scaledAt = f.at !== undefined ? r3(clamp(f.at * scale, 0, maxAt)) : undefined;
+    if ("dur" in f && f.dur !== undefined) {
+      const start = scaledAt ?? 0;
+      const maxDur = Math.max(0.01, nextDur - start);
+      const scaledDur = r3(clamp(f.dur * scale, 0.01, maxDur));
+      return { ...f, ...(scaledAt !== undefined ? { at: scaledAt } : {}), dur: scaledDur };
+    }
+    return { ...f, ...(scaledAt !== undefined ? { at: scaledAt } : {}) };
+  });
+  let ramp = kept.ramp
+    ?.map((p) => ({ t: r3(clamp(p.t * scale, 0, nextDur)), speed: p.speed }))
+    .filter((p, j, all) => j === 0 || p.t > all[j - 1]!.t);
+  if (ramp && ramp.length < 2) ramp = undefined;
+  let speed = kept.speed;
+  let src = kept.src;
+  if ("generate" in src) {
+    src = { generate: { ...src.generate, seconds: nextDur } };
+  } else if (source && !isStill(source) && source.dur > 0) {
+    const avail = Math.max(0.01, source.dur - src.inS - 0.001);
+    const span = sourceSpan(nextDur, speed ?? 1, ramp);
+    if (span > avail) {
+      const k2 = (avail / span) * 0.999;
+      if (ramp) ramp = ramp.map((p) => ({ ...p, speed: r3(p.speed * k2) }));
+      if (speed !== undefined || !ramp) speed = r3((speed ?? 1) * k2);
+    }
+  }
+  const out: PlanShot = { ...kept, at: nextAt, dur: nextDur, src };
+  if (fx !== undefined) out.fx = fx;
+  if (ramp !== undefined) out.ramp = ramp;
+  else delete out.ramp;
+  if (speed !== undefined) out.speed = speed;
+  return out;
+}
+
 export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { plan: EditPlan; notes: string[] } {
   const notes: string[] = [];
   const fps = c.size.fps;
@@ -1208,11 +1304,10 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     const a = frames[k]! / fps;
     const dur = r3(r3(frames[k + 1]! / fps) - r3(frames[k]! / fps));
     if (s.kept) {
-      // ponytail: a kept shot keeps its effects and speed as they were; a slot whose length moved (a shot before it
-      // changed length) is not re-fitted
       keptAt.add(out.length);
       lens.push(frames[k + 1]! - frames[k]!);
-      out.push({ ...s.kept, at: r3(a), dur: r3(dur) });
+      const keptSource = "source" in s.kept.src ? byId(s.kept.src.source) : undefined;
+      out.push(refitKeptShot(s.kept, a, dur, keptSource));
       continue;
     }
     let speed = s.speed ?? 1;

@@ -1456,6 +1456,57 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(fixed.timeline.tracks.A2?.items[0]?.gainDb).toBe(-40);
     expect(fixed.timeline.tracks.A1.items[0]?.gainDb).toBeLessThan(0);
   });
+
+  it("resumes fade_in and fade_out seamlessly mid-fade when a shot is split by a cutaway", async () => {
+    const { fadeFilter } = await import("./preview");
+    // Piece starting at frame k=15 of a 30-frame fade_in (50% through): shifts PTS by +0.5s around full 1.0s fade
+    const midInV = fadeFilter({ len: 60, fade_in: 30 }, 15, 45, 30, false);
+    expect(midInV).toEqual([
+      "setpts=PTS-STARTPTS+0.500000/TB",
+      "fade=t=in:st=0:d=1.000000",
+      "setpts=PTS-STARTPTS",
+    ]);
+    // Audio mid-fade-out: fade_out=30 on len=60 starts at clip frame 30 (1.0s); piece at k=45 (1.5s) is 50% through
+    const midOutA = fadeFilter({ len: 60, fade_out: 30 }, 45, 15, 30, true);
+    expect(midOutA).toEqual([
+      "asetpts=PTS-STARTPTS+1.500000/TB",
+      "afade=t=out:st=1.000000:d=1.000000",
+      "asetpts=PTS-STARTPTS",
+    ]);
+    // Piece starting at clip start (k=0) preserves direct frame-based fade without extra setpts
+    expect(fadeFilter({ len: 60, fade_in: 30 }, 0, 15, 30, false)).toEqual(["fade=t=in:s=0:n=30"]);
+
+    // End-to-end render: white V1 clip with 20-frame fade_in (0..19) split by a 10-frame V2 cutaway at frames 0..9.
+    // At frame 10 (50% into V1's fade_in), V1 must resume at ~50% brightness, NOT jump straight to full white!
+    const white = path.join(dir, "mid-fade-white.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=360x640:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", white]);
+    const t: Timeline = {
+      name: "Mid Fade Split",
+      fps: 30,
+      width: 360,
+      height: 640,
+      sources: {
+        ver_w: { versionId: "ver_w", name: "White", fps: 30, tc: 0, dur: 60, w: 360, h: 640 },
+        ver_b: { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [{ src: "ver_w", in: 0, len: 30, rec: 0, fade_in: 20 }];
+    t.tracks.V2.items = [{ src: "ver_b", in: 0, len: 10, rec: 0 }];
+    const out = path.join(dir, "mid-fade-split.mp4");
+    await renderPreview(t, { ver_w: white, ver_b: blue }, out);
+    const mean = (n: number) => {
+      const b = frame(out, n);
+      return b.reduce((x, y) => x + y, 0) / b.length;
+    };
+    const full = mean(25);
+    // Frame 10 is 10/20 = 50% fade_in (~125); frame 15 is 15/20 = 75% (~180); frame 25 is 100% (~235)
+    expect(mean(10)).toBeGreaterThan(105);
+    expect(mean(10)).toBeLessThan(150);
+    expect(mean(15)).toBeGreaterThan(mean(10) + 35);
+    expect(full).toBeGreaterThan(mean(15) + 35);
+  }, 60_000);
 });
 
 

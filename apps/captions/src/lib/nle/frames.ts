@@ -39,10 +39,53 @@ export function adaptiveFrameBudget(opts?: { deviceMemory?: number }): number {
 
 /** how far ahead of the last decoded frame a wanted frame may be before the decoder starts again at a keyframe */
 const REACH_S = 1;
-// shortcut: decoding runs on the page's own thread in slices of this many ms (a tick between), so a long edit with
-// three 1080p files beside a 4K one can still ask a little late; a worker when the late checks in a play stay above zero
+/** Main-thread fallback time-slice budget (ms) when off-main-thread worker decoding is unavailable or disabled. */
 const SLICE_MS = 4;
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/** A decoded frame accepted by the host GPU uploader: VideoFrame on the main thread or ImageBitmap from the worker. */
+export type DecodedFrame = VideoFrame | ImageBitmap;
+
+export type FrameWorkerIn =
+  | { type: "open"; url: string; maxSide: number }
+  | { type: "ask"; lo: number; hi: number; group: boolean }
+  | { type: "prefetch"; lo: number; hi: number }
+  | { type: "evict"; us: number }
+  | { type: "dispose" };
+
+export type FrameWorkerOut =
+  | { type: "ready"; fps: number; turn: number; kw: number; kh: number }
+  | { type: "frame"; us: number; bitmap: ImageBitmap }
+  | { type: "failed" }
+  | { type: "fallback" };
+
+/** Minimal Worker interface so callers/tests can inject a custom worker implementation. */
+export interface FrameWorkerLike {
+  onmessage: ((ev: { data: FrameWorkerOut }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  postMessage(msg: FrameWorkerIn): void;
+  terminate(): void;
+}
+
+export interface FrameSourceOptions {
+  /** Offload demux + WebCodecs decoding to a module Web Worker when supported (default: true). */
+  useWorker?: boolean;
+  /** Optional custom worker factory (primarily for tests). */
+  createWorker?: () => FrameWorkerLike | null;
+}
+
+/** True when this environment supports off-main-thread WebCodecs decoding with transferable ImageBitmaps. */
+export function canUseFrameWorker(): boolean {
+  return typeof Worker === "function" && typeof createImageBitmap === "function" && typeof VideoDecoder === "function";
+}
+
+function defaultCreateWorker(): FrameWorkerLike | null {
+  try {
+    return new Worker(new URL("./frames-worker.ts", import.meta.url), { type: "module" }) as unknown as FrameWorkerLike;
+  } catch {
+    return null;
+  }
+}
 
 /** Index of the last value ≤ `x` in a sorted array, −1 when there is none. */
 export function lastAtOrBefore(sorted: readonly number[], x: number): number {
@@ -86,7 +129,7 @@ export function pickEvictions(items: { bytes: number; dist: number }[], budget: 
 
 /** What a source needs from the viewer: how a decoded frame is kept on the card, the size to keep it at, and a redraw. */
 export type FrameHost = {
-  keep: (frame: VideoFrame, turn: number, w: number, h: number) => KeptPicture | null;
+  keep: (frame: DecodedFrame, turn: number, w: number, h: number) => KeptPicture | null;
   /** the longest side a kept frame is kept at, device px (the viewer draws it no bigger) */
   maxSide: () => number;
   /** a frame was kept: the viewer draws again */
@@ -124,16 +167,96 @@ export class FrameSource {
   private runStart = -Infinity;
   private eof = false;
   private running = false;
+  private worker: FrameWorkerLike | null = null;
+  private settleOpen: (() => void) | null = null;
 
   readonly url: string;
   private host: FrameHost;
+  private opts: FrameSourceOptions;
 
-  constructor(url: string, host: FrameHost) {
+  constructor(url: string, host: FrameHost, opts: FrameSourceOptions = {}) {
     this.url = url;
     this.host = host;
+    this.opts = opts;
+  }
+
+  /** True while this source is actively decoding on a background Web Worker. */
+  get usingWorker(): boolean {
+    return this.worker !== null;
   }
 
   async open(): Promise<void> {
+    const wantsWorker = this.opts.useWorker !== false && (!!this.opts.createWorker || canUseFrameWorker());
+    if (wantsWorker) {
+      const ok = await this.openWorker();
+      if (ok || this.closed || this.failed) return;
+    }
+    await this.openMainThread();
+  }
+
+  private openWorker(): Promise<boolean> {
+    let w: FrameWorkerLike | null = null;
+    try {
+      w = this.opts.createWorker ? this.opts.createWorker() : defaultCreateWorker();
+    } catch {
+      return Promise.resolve(false);
+    }
+    if (!w) return Promise.resolve(false);
+    this.worker = w;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.settleOpen = null;
+        resolve(ok);
+      };
+      this.settleOpen = () => done(false);
+      const fallback = () => {
+        this.stopWorker();
+        if (!settled) {
+          done(false);
+          return;
+        }
+        if (this.closed || this.failed) return;
+        this.ready = false;
+        void this.openMainThread().then(() => {
+          if (this.ready && !this.closed && !this.failed && (this.goal || this.side) && !this.running) void this.run();
+        });
+      };
+      w.onerror = () => fallback();
+      w.onmessage = (ev) => {
+        const msg = ev.data;
+        if (!msg || this.closed) {
+          if (msg?.type === "frame") msg.bitmap.close();
+          return;
+        }
+        if (msg.type === "ready") {
+          this.fps = msg.fps;
+          this.turn = msg.turn;
+          this.kw = msg.kw;
+          this.kh = msg.kh;
+          this.ready = true;
+          done(true);
+        } else if (msg.type === "frame") {
+          this.gotDecoded(msg.us, msg.bitmap);
+        } else if (msg.type === "failed") {
+          this.stopWorker();
+          this.fail();
+          done(true);
+        } else if (msg.type === "fallback") {
+          fallback();
+        }
+      };
+      try {
+        w.postMessage({ type: "open", url: this.url, maxSide: this.host.maxSide() });
+      } catch {
+        fallback();
+      }
+    });
+  }
+
+  private async openMainThread(): Promise<void> {
     try {
       if (typeof VideoDecoder === "undefined") throw new Error("no WebCodecs");
       const input = new Input({
@@ -194,10 +317,13 @@ export class FrameSource {
     pic.free();
     this.pics.delete(us);
     this.us.splice(this.us.indexOf(us), 1);
+    this.worker?.postMessage({ type: "evict", us });
   }
 
   dispose() {
     this.closed = true;
+    this.stopWorker();
+    this.settleOpen?.();
     this.clear();
     try {
       this.dec?.close();
@@ -210,6 +336,24 @@ export class FrameSource {
     this.ready = false;
   }
 
+  private stopWorker() {
+    const w = this.worker;
+    if (!w) return;
+    this.worker = null;
+    w.onmessage = null;
+    w.onerror = null;
+    try {
+      w.postMessage({ type: "dispose" });
+    } catch {
+      // ignore
+    }
+    try {
+      w.terminate();
+    } catch {
+      // ignore
+    }
+  }
+
   private want(lo: number, hi: number, group: boolean, side: boolean) {
     if (!this.ready || this.closed) return;
     const cur = side ? this.side : this.goal;
@@ -217,6 +361,10 @@ export class FrameSource {
     const g: Goal = { lo, hi, group, grouped: false, done: false };
     if (side) this.side = g;
     else this.goal = g;
+    if (this.worker) {
+      this.worker.postMessage(side ? { type: "prefetch", lo, hi } : { type: "ask", lo, hi, group });
+      return;
+    }
     if (!this.running) void this.run();
   }
 
@@ -242,9 +390,12 @@ export class FrameSource {
   }
 
   private got(f: VideoFrame) {
-    const us = f.timestamp;
-    const pic = this.closed ? null : this.host.keep(f, this.turn, this.kw, this.kh);
-    f.close();
+    this.gotDecoded(f.timestamp, f);
+  }
+
+  private gotDecoded(us: number, frame: DecodedFrame) {
+    const pic = this.closed ? null : this.host.keep(frame, this.turn, this.kw, this.kh);
+    frame.close();
     if (!pic) return;
     const old = this.pics.get(us);
     if (old) old.free();
@@ -374,11 +525,13 @@ export class FrameBank implements FrameHost {
   private user: FrameHost;
   private budget: number;
   private readonly minBudget: number;
+  private readonly opts: FrameSourceOptions;
 
-  constructor(user: FrameHost, budget = adaptiveFrameBudget()) {
+  constructor(user: FrameHost, budget = adaptiveFrameBudget(), opts: FrameSourceOptions = {}) {
     this.user = user;
     this.budget = budget;
     this.minBudget = Math.min(budget, FRAME_BUDGET_MIN);
+    this.opts = opts;
   }
 
   /** Active byte budget (may shrink dynamically on GPU/allocation pressure or context loss). */
@@ -414,14 +567,14 @@ export class FrameBank implements FrameHost {
   sourceOf(url: string): FrameSource | null {
     let s = this.sources.get(url);
     if (!s) {
-      s = new FrameSource(url, this);
+      s = new FrameSource(url, this, this.opts);
       this.sources.set(url, s);
       void s.open();
     }
     return s.ready ? s : null;
   }
 
-  keep(frame: VideoFrame, turn: number, w: number, h: number) {
+  keep(frame: DecodedFrame, turn: number, w: number, h: number) {
     const attempt = (): KeptPicture | null => {
       try {
         return this.user.keep(frame, turn, w, h);

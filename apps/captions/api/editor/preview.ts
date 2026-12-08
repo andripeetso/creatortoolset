@@ -106,10 +106,28 @@ export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: nu
   const fi = it.fade_in ?? 0;
   const fo = it.fade_out ?? 0;
   const aFlag = !sound && alpha ? ":alpha=1" : "";
-  // shortcut: a piece that starts inside a fade (a cutaway ended there) fades from its own start; split pieces at fades if that shows
-  if (fi > k) out.push(sound ? `afade=t=in:st=0:d=${((fi - k) / fps).toFixed(6)}` : `fade=t=in:s=0:n=${fi - k}${aFlag}`);
   const s = it.len - fo - k;
-  if (fo && s < frames) out.push(sound ? `afade=t=out:st=${(Math.max(0, s) / fps).toFixed(6)}:d=${((fo + Math.min(0, s)) / fps).toFixed(6)}` : `fade=t=out:s=${Math.max(0, s)}:n=${fo + Math.min(0, s)}${aFlag}`);
+  const midIn = fi > k && k > 0;
+  const midOut = fo > 0 && s < 0 && fo + s > 0;
+  if (midIn || midOut) {
+    // Shift PTS to clip-relative time so pieces starting mid-fade continue smoothly from their true progress instead of restarting at 0.
+    const shift = (k / fps).toFixed(6);
+    out.push(sound ? `asetpts=PTS-STARTPTS+${shift}/TB` : `setpts=PTS-STARTPTS+${shift}/TB`);
+    if (fi > k) {
+      out.push(sound ? `afade=t=in:st=0:d=${(fi / fps).toFixed(6)}` : `fade=t=in:st=0:d=${(fi / fps).toFixed(6)}${aFlag}`);
+    }
+    if (fo > 0 && s < frames && fo + s > 0) {
+      out.push(
+        sound
+          ? `afade=t=out:st=${((it.len - fo) / fps).toFixed(6)}:d=${(fo / fps).toFixed(6)}`
+          : `fade=t=out:st=${((it.len - fo) / fps).toFixed(6)}:d=${(fo / fps).toFixed(6)}${aFlag}`,
+      );
+    }
+    out.push(sound ? "asetpts=PTS-STARTPTS" : "setpts=PTS-STARTPTS");
+    return out;
+  }
+  if (fi > k) out.push(sound ? `afade=t=in:st=0:d=${((fi - k) / fps).toFixed(6)}` : `fade=t=in:s=0:n=${fi - k}${aFlag}`);
+  if (fo > 0 && s < frames && fo + s > 0) out.push(sound ? `afade=t=out:st=${(Math.max(0, s) / fps).toFixed(6)}:d=${((fo + Math.min(0, s)) / fps).toFixed(6)}` : `fade=t=out:s=${Math.max(0, s)}:n=${fo + Math.min(0, s)}${aFlag}`);
   return out;
 }
 

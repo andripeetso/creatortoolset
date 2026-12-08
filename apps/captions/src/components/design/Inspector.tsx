@@ -546,18 +546,6 @@ export function fieldsFor(onPreview: (fn: ((l: Layer) => Layer) | null) => void,
   return { num, slide, colour };
 }
 
-/** A + or − beside a section's name, for the one thing the section can add. */
-const addOrRemove = (has: boolean, what: string, add: () => void, remove: () => void) =>
-  has ? (
-    <Tap label={`Remove the ${what}`} onClick={remove}>
-      <Minus className="h-3.5 w-3.5" />
-    </Tap>
-  ) : (
-    <Tap label={`Add a ${what}`} onClick={add}>
-      <Plus className="h-3.5 w-3.5" />
-    </Tap>
-  );
-
 /**
  * The picked texts' own sections: fill (colour, gradient), outline, typography (font, size, align, case…), highlighter
  * and effects (shadows). The one text panel: the Inspector shows it for picked texts, and TextSection for one text
@@ -566,7 +554,6 @@ const addOrRemove = (has: boolean, what: string, add: () => void, remove: () => 
 function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: { picked: Layer[]; design: Design; colours: readonly string[]; onPatch: (fn: (l: Layer) => Layer, merge?: string) => void; onPreview: (fn: ((l: Layer) => Layer) | null) => void; onDropper?: (take: (hex: string) => void) => void }) {
   const { same, sameList } = common(picked);
   const { num, slide, colour } = fieldsFor(onPreview, onPatch, colours, onDropper);
-  const one = picked.length === 1 ? picked[0]! : null;
   /** The font every picked text is set in (null: they differ), and the person's own fonts beside the app's. */
   const fontNow = same((l) => (l.type === "text" ? l.font : undefined));
   const ownFonts = useOwnFonts();
@@ -734,41 +721,63 @@ function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: 
           );
         })()}
       </Section>
-      <Section
-        title="Highlight"
-        action={addOrRemove(
-          picked.some((l) => l.type === "text" && !!l.marks?.length),
-          "highlight",
-          () => onPatch((l) => (l.type === "text" ? { ...l, marks: [{ color: "#f2b63c" }] } : l)),
-          () => onPatch((l) => (l.type === "text" ? { ...l, marks: undefined } : l)),
-        )}
-      >
-        {/* ponytail: the panel edits a text's first stroke; an AI may give it up to six, and those are kept as they are */}
-        {one?.type === "text" && one.marks?.[0] && (
-          <>
-            <div className="flex">{colour("The highlighter's colour", one.marks[0].color, (c) => (l) => (l.type === "text" && l.marks?.length ? { ...l, marks: [{ ...l.marks[0]!, color: c }, ...l.marks.slice(1)] } : l))}</div>
-            <input
-              key={`${one.id}:${one.marks[0].words ?? ""}`}
-              aria-label="Highlighted words"
-              placeholder="Every line"
-              defaultValue={one.marks[0].words ?? ""}
-              maxLength={200}
-              onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())}
-              onBlur={(e) => {
-                const words = e.currentTarget.value.replace(/\s+/g, " ").trim();
-                if (words !== (one.marks?.[0]?.words ?? "")) onPatch((l) => (l.type === "text" && l.marks?.length ? { ...l, marks: [{ ...l.marks[0]!, words: words || undefined }, ...l.marks.slice(1)] } : l));
-              }}
-              className={cn(FIELD, "w-full text-[11px] outline-none placeholder:text-zinc-400")}
-            />
-            <Choice
-              label="Highlight position"
-              value={one.marks[0].low ? "low" : "full"}
-              options={[["full", "Behind the letters"], ["low", "Sitting low"]] as const}
-              onPick={(v) => onPatch((l) => (l.type === "text" && l.marks?.length ? { ...l, marks: [{ ...l.marks[0]!, low: v === "low" ? true : undefined }, ...l.marks.slice(1)] } : l))}
-            />
-          </>
-        )}
-      </Section>
+      {(() => {
+        const marks = sameList((l) => (l.type === "text" ? (l.marks ?? []) : []));
+        const keyBase = picked.map((l) => l.id).join(",");
+        const editMark = (idx: number, fn: (m: NonNullable<TextLayer["marks"]>[number]) => NonNullable<TextLayer["marks"]>[number]) => (l: Layer) =>
+          l.type === "text" && l.marks?.[idx] ? { ...l, marks: l.marks.map((x, i) => (i === idx ? fn(x) : x)) } : l;
+        const removeMark = (idx: number) =>
+          onPatch((l) => {
+            if (l.type !== "text" || !l.marks) return l;
+            const next = l.marks.filter((_, i) => i !== idx);
+            return { ...l, marks: next.length ? next : undefined };
+          });
+        return (
+          <Section
+            title="Highlight"
+            action={
+              <Tap
+                label="Add a highlight"
+                disabled={picked.every((l) => l.type !== "text" || (l.marks?.length ?? 0) >= DESIGN_LIMITS.marks)}
+                onClick={() => onPatch((l) => (l.type === "text" && (l.marks?.length ?? 0) < DESIGN_LIMITS.marks ? { ...l, marks: [...(l.marks ?? []), { color: "#f2b63c" }] } : l))}
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </Tap>
+            }
+          >
+            {marks === null && <p className={DIM}>Each layer has its own</p>}
+            {marks?.map((mark, idx) => (
+              <div key={idx} className={cn("flex flex-col gap-2", idx > 0 && "border-t border-black/10 pt-2 dark:border-white/10")}>
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex min-w-0 flex-1">{colour("The highlighter's colour", mark.color, (c) => editMark(idx, (m) => ({ ...m, color: c })))}</div>
+                  <Tap label="Remove the highlight" onClick={() => removeMark(idx)}>
+                    <Minus className="h-3.5 w-3.5" />
+                  </Tap>
+                </div>
+                <input
+                  key={`${keyBase}:${idx}:${mark.words ?? ""}`}
+                  aria-label="Highlighted words"
+                  placeholder="Every line"
+                  defaultValue={mark.words ?? ""}
+                  maxLength={200}
+                  onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())}
+                  onBlur={(e) => {
+                    const words = e.currentTarget.value.replace(/\s+/g, " ").trim();
+                    if (words !== (mark.words ?? "")) onPatch(editMark(idx, (m) => ({ ...m, words: words || undefined })));
+                  }}
+                  className={cn(FIELD, "w-full text-[11px] outline-none placeholder:text-zinc-400")}
+                />
+                <Choice
+                  label="Highlight position"
+                  value={mark.low ? "low" : "full"}
+                  options={[["full", "Behind the letters"], ["low", "Sitting low"]] as const}
+                  onPick={(v) => onPatch(editMark(idx, (m) => ({ ...m, low: v === "low" ? true : undefined })))}
+                />
+              </div>
+            ))}
+          </Section>
+        );
+      })()}
       <Effects picked={picked} onPatch={onPatch} num={num} slide={slide} colour={colour} />
     </>
   );

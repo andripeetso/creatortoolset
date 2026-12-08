@@ -33,16 +33,29 @@ export type ScreenEvents = {
  * all four corners are not black alike, a little way in (a display or an area recorded: nothing is dead there).
  */
 export function deadEdges(at: (x: number, y: number) => number, w: number, h: number): ScreenEvents["dead"] | null {
+  if (Math.min(w, h) < 20) return null;
   const dark = (x: number, y: number) => at(x, y) <= 16;
-  // a line at an edge: up to 3 black pixels deep halfway along it (deeper is the picture's own black)
-  const line = (x: number, y: number, dx: number, dy: number) => {
-    let n = 0;
-    while (n < 4 && dark(x + dx * n, y + dy * n)) n++;
-    return n < 4 ? n : 0;
+  const clampX = (x: number) => Math.max(0, Math.min(w - 1, x));
+  const clampY = (y: number) => Math.max(0, Math.min(h - 1, y));
+  // a line at an edge: up to 3 black pixels deep along the edge (sampled at 25%, 50%, 75% so content at one point doesn't fool it)
+  const edgeLine = (points: [number, number][], dx: number, dy: number) => {
+    let min = 4;
+    for (const [x, y] of points) {
+      let n = 0;
+      while (n < 4 && dark(x + dx * n, y + dy * n)) n++;
+      if (n === 0) return 0;
+      if (n < min) min = n;
+    }
+    return min < 4 ? min : 0;
   };
-  const mx = Math.floor(w / 2);
-  const my = Math.floor(h / 2);
-  const inset: [number, number, number, number] = [line(0, my, 1, 0), line(mx, 0, 0, 1), line(w - 1, my, -1, 0), line(mx, h - 1, 0, -1)];
+  const xs = [0.25, 0.5, 0.75].map((f) => Math.floor(w * f));
+  const ys = [0.25, 0.5, 0.75].map((f) => Math.floor(h * f));
+  const inset: [number, number, number, number] = [
+    edgeLine(ys.map((y) => [0, y]), 1, 0),
+    edgeLine(xs.map((x) => [x, 0]), 0, 1),
+    edgeLine(ys.map((y) => [w - 1, y]), -1, 0),
+    edgeLine(xs.map((x) => [x, h - 1]), 0, -1),
+  ];
   const [l, t, r, b] = inset;
   // how far each corner's black goes in along the diagonal
   const most = Math.ceil(Math.min(w, h) * 0.02);
@@ -51,11 +64,37 @@ export function deadEdges(at: (x: number, y: number) => number, w: number, h: nu
     while (d < most && dark(x + dx * d, y + dy * d)) d++;
     return d;
   };
-  const corners = [depth(l, t, 1, 1), depth(w - 1 - r, t, -1, 1), depth(l, h - 1 - b, 1, -1), depth(w - 1 - r, h - 1 - b, -1, -1)];
+  const cornerSpecs: [number, number, number, number][] = [
+    [l, t, 1, 1],
+    [w - 1 - r, t, -1, 1],
+    [l, h - 1 - b, 1, -1],
+    [w - 1 - r, h - 1 - b, -1, -1],
+  ];
+  const corners = cornerSpecs.map(([x, y, dx, dy]) => depth(x, y, dx, dy));
   const lo = Math.min(...corners);
   const hi = Math.max(...corners);
-  // ponytail: a display recorded with a pure black corner in all four could pass; the cap and the match make it rare
   if (lo < 2 || hi >= most || hi - lo > 2) return null;
+  // A circular corner of diagonal depth d extends ~3.4d along each adjacent edge, so both edge arms at distance d must still be dark
+  // (square d×d black corners or diagonal cutouts on a display are already bright there).
+  for (let i = 0; i < cornerSpecs.length; i++) {
+    const [cx, cy, dx, dy] = cornerSpecs[i]!;
+    const d = corners[i]!;
+    if (!dark(clampX(cx + dx * d), cy) || !dark(cx, clampY(cy + dy * d))) return null;
+  }
+  // Sample border points along all four edges just inside the 1 px window rim: letterbox/pillarbox bars or a dark wallpaper
+  // frame that runs along any whole edge is dark at every sample, whereas a real window has live content along each edge.
+  const borderFracs = [0.2, 0.35, 0.5, 0.65, 0.8];
+  const innerL = clampX(l + 1);
+  const innerT = clampY(t + 1);
+  const innerR = clampX(w - 2 - r);
+  const innerB = clampY(h - 2 - b);
+  const edges: [number, number][][] = [
+    borderFracs.map((f) => [innerL, Math.floor(h * f)]),
+    borderFracs.map((f) => [Math.floor(w * f), innerT]),
+    borderFracs.map((f) => [innerR, Math.floor(h * f)]),
+    borderFracs.map((f) => [Math.floor(w * f), innerB]),
+  ];
+  if (edges.some((pts) => pts.every(([x, y]) => dark(x, y)))) return null;
   // After the black comes one grey pixel, the curve's soft edge, and macOS draws a 1-pixel rim round the window that
   // darkens toward the corners: both are dead too (left in, they drew a thin dark line round each corner). A circle's
   // corner reaches 1 - 1/√2 of its radius in along the diagonal.

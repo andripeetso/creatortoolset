@@ -401,11 +401,24 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
     if (lane === "V1" || lane === "A1") return onEdit?.(changes);
     const others = items.filter((i) => i.key !== it.key && (editOf[i.key]?.track ?? i.track) === lane && !editOf[i.key]?.remove);
     const moved = settle(others.map((i) => ({ key: i.key, ...spanOf(i) })), it.key, spanOf(it), editedSpan(it, e), ripple ? "ripple" : "overwrite");
-    onEdit?.([...changes, ...moved.map(({ key, rec, end, gone }): [TimelineItem, Partial<ItemEdit>] => {
+    const taken = new Set([...items.map((i) => i.key), ...edits.map((x) => x.key)]);
+    onEdit?.([...changes, ...moved.map(({ key, rec, end, gone, split }): [TimelineItem, Partial<ItemEdit>] => {
       const o = others.find((i) => i.key === key)!;
       const oe = editOf[key];
       const s = spanOf(o);
       if (gone) return [o, o.copyOf ? { copyOf: undefined, move: undefined, head: undefined, tail: undefined, track: undefined, split: undefined } : { remove: true }];
+      if (split) {
+        const head = (oe?.head ?? 0) - (rec - s.rec);
+        const tail = (oe?.tail ?? 0) + (end - s.rec - s.len);
+        let baseRec = Math.max(0, Math.round(rec + head));
+        while (taken.has(`${lane}:${baseRec}`)) baseRec += 1;
+        const copyKey = `${lane}:${baseRec}`;
+        taken.add(copyKey);
+        const move = Math.round(rec + head) - baseRec;
+        const copyOf = o.copyOf ?? o.key;
+        return [{ ...o, key: copyKey, track: lane, rec: baseRec, copyOf },
+          { copyOf, ...(move ? { move } : {}), ...(head ? { head } : {}), ...(tail ? { tail } : {}) }];
+      }
       const [d0, d1] = [rec - s.rec, end - s.rec - s.len];
       return [o, d0 === d1 ? { move: (oe?.move ?? 0) + d0 } : { head: (oe?.head ?? 0) - d0, tail: (oe?.tail ?? 0) + d1 }];
     })]);

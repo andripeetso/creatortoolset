@@ -202,4 +202,23 @@ describe("rolls: a camera take with its separate mic and second camera", () => {
     expect(strong.rolls).toEqual({ cam: { angles: [{ id: "far", offset_s: 12 }] } });
     expect([...strong.under]).toEqual(["far"]);
   });
+
+  it("caches alternating FFT twiddle tables in a bounded LRU map without thrashing", async () => {
+    const { twiddles, TWIDDLE_CACHE_MAX } = await import("./sync");
+    expect(TWIDDLE_CACHE_MAX).toBe(8);
+    // Alternating two FFT sizes returns the exact cached object instances (no rebuilds)
+    const a1 = twiddles(256);
+    const b1 = twiddles(512);
+    expect(twiddles(256)).toBe(a1);
+    expect(twiddles(512)).toBe(b1);
+
+    // Explicit LRU eviction check: pin 1024, fill TWIDDLE_CACHE_MAX - 1 other sizes -> 1024 stays; touch others + insert 1 more -> 1024 evicts
+    const pinned = twiddles(1024);
+    const others = [16, 32, 64, 128, 256, 512, 2048];
+    for (const n of others) twiddles(n);
+    expect(twiddles(1024)).toBe(pinned);
+    for (const n of others) twiddles(n);
+    twiddles(4096);
+    expect(twiddles(1024)).not.toBe(pinned);
+  });
 });

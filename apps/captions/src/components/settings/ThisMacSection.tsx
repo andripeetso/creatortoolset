@@ -3,10 +3,17 @@ import { Switch } from "@/components/ui/switch";
 import { useAuth } from "@/lib/auth";
 import { putCached, readCached } from "@/lib/local-cache";
 import { postToApp } from "@/lib/mac-record";
+import { connected, onConnection, onTopic } from "@/lib/sync";
 import { Row, markSave } from "./ui";
 
 /** Inside the Mac app (it sets <html data-mac-this-mac>): Settings shows this Mac's switch and the servers. A browser never does. */
 export const hasThisMac = () => typeof document !== "undefined" && document.documentElement.dataset.macThisMac === "1";
+
+/** Whether the Mac app pushes `mac-this` events on every change (no fallback polling needed). */
+export const hasThisMacPush = () => typeof document !== "undefined" && document.documentElement.dataset.macThisPush === "1";
+
+/** Fallback poll interval (ms) when native push is unavailable. */
+export const THIS_MAC_FALLBACK_POLL_MS = 15_000;
 
 /**
  * What the app reports (apps/mac ThisMacBridge.swift `thisMacState`). `shortcut` (the recording shortcut's display, "" =
@@ -41,6 +48,8 @@ export type ThisMacState = {
   /** Reach from anywhere (apps/mac Connect.swift `Reach`): the switch's state; null: no connect service set. Missing in
    *  older Mac apps */
   reach?: "signed-out" | "off" | "unreachable" | "available" | "removed" | null;
+  /** the app pushes `mac-this` events on every change, so no fallback polling is needed */
+  push?: boolean;
   /** the app's last answer, kept on this device: it has not answered in this window yet */
   saved?: true;
 };
@@ -144,8 +153,9 @@ export function useMicMode(): { mic: "record" | "none" | "setup"; watch: () => v
 }
 
 /**
- * The app's state, polled while a Settings page that shows it is open: its last answer at once (`saved`), then each new
- * one. `on` = false (a browser, or a page that does not need it) reads nothing and sends nothing.
+ * The app's state while a Settings page or menu that shows it is open: its last answer at once (`saved`), then each
+ * pushed `mac-this` update and SSE `devices`/`setup` topic change. Falls back to slower polling only when the Mac app
+ * does not advertise push updates. `on` = false (a browser, or a closed panel) reads nothing and sends nothing.
  */
 export function useThisMac(on: boolean): ThisMacState | null {
   const user = useAuth((s) => s.me?.username ?? null);
@@ -157,21 +167,48 @@ export function useThisMac(on: boolean): ThisMacState | null {
   useEffect(() => {
     if (!on) return;
     let last = JSON.stringify(readCached<ThisMacState>(user, SAVED));
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopPoll = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const ask = () => tell("state");
     const handle = (e: Event) => {
       const next = (e as CustomEvent<ThisMacState>).detail;
       setState(next);
-      // the app answers every 3 s: kept only when it says something new
+      if (next?.push) stopPoll();
       const text = JSON.stringify(next);
       if (text !== last) putCached(user, SAVED, next);
       last = text;
     };
+    const onFocus = () => ask();
+    const onVisible = () => {
+      if (!document.hidden) ask();
+    };
     window.addEventListener("mac-this", handle);
-    tell("state");
-    // ponytail: polls while the page is open; the app could push on change if this ever matters
-    const timer = setInterval(() => tell("state"), 3000);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    const offDevices = onTopic("devices", ask, { own: true });
+    const offSetup = onTopic("setup", ask, { own: true });
+    const offConn = onConnection(() => {
+      if (connected()) ask();
+    });
+    ask();
+    if (!hasThisMacPush()) {
+      timer = setInterval(() => {
+        if (typeof document === "undefined" || !document.hidden) ask();
+      }, THIS_MAC_FALLBACK_POLL_MS);
+    }
     return () => {
       window.removeEventListener("mac-this", handle);
-      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+      offDevices();
+      offSetup();
+      offConn();
+      stopPoll();
     };
   }, [on, user]);
   return state;

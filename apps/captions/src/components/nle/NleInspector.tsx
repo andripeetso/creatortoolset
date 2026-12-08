@@ -12,7 +12,7 @@ import {
   setItems, setSpeed, setTimelineProcessing, slip, timecode, trim, withLinked, type Flip, type NleItem, type NleTimeline,
 } from "@/lib/nle/model";
 import { runAll, type NleRun } from "@/lib/nle/commands";
-import { onKey, soundsAtCut } from "@/lib/nle/inspector-commands";
+import { fileCurveOf, onKey, soundsAtCut } from "@/lib/nle/inspector-commands";
 import { keysIn, valueOn } from "@/lib/nle/keyframes";
 import type { Hist } from "@/lib/edit-history";
 import type { Autosave } from "@/lib/nle/autosave";
@@ -270,19 +270,40 @@ function VideoTab({ keys, ...e }: Edit & { keys: string[] }) {
     const f: Flip | undefined = n.h && n.v ? "hv" : n.h ? "h" : n.v ? "v" : undefined;
     onCommit(set({ flip: f }));
   };
+  const gate = useContext(NleGate);
+  const tracks = [...new Set(keys.flatMap((k) => find(tl, k)?.track ?? []))];
+  const panOff = gate.field(tracks, "pan");
+  const tiltOff = gate.field(tracks, "tilt");
+  const posProps: KeyProp[] = [
+    ...(!panOff ? ["pan" as const] : []),
+    ...(!tiltOff ? ["tilt" as const] : []),
+  ];
   const at = (p: KeyProp) => valueOn(tl, keys[0], p, e.playhead);
   const has = (...p: KeyProp[]) => keyed(tl, keys, p);
-  const pos = (v: [number, number]) => (has("pan", "tilt") ? keyAt(e, keys, { pan: v[0], tilt: v[1] }) : set({ pan: v[0] || undefined, tilt: v[1] || undefined }));
+  const pos = (v: [number, number]) => {
+    const active = posProps.length ? posProps : (["pan", "tilt"] as KeyProp[]);
+    if (has(...active)) {
+      const vals: Partial<Record<KeyProp, number>> = {};
+      if (!panOff) vals.pan = v[0];
+      if (!tiltOff) vals.tilt = v[1];
+      return keyAt(e, keys, vals);
+    }
+    const patch: Partial<NleItem> = {};
+    if (!panOff) patch.pan = v[0] || undefined;
+    if (!tiltOff) patch.tilt = v[1] || undefined;
+    return set(patch);
+  };
+  const posRow = (
+    <PairRow label="Position" tags={["X", "Y"]} value={[at("pan"), at("tilt")]} def={[0, 0]} step={1} digits={3}
+      disabled={[panOff, tiltOff]} onLive={(v) => e.onLive(v && pos(v))} onCommit={(v) => onCommit(pos(v), "Position")}
+      k={keyCtl(e, keys, posProps.length ? posProps : ["pan", "tilt"])} />
+  );
   return (
     <>
       <Section title="Transform" {...part(e, keys, "transform", ["zoom", "pan", "tilt", "rot", "flip"], bump)}>
         <NumberRow edit={e} label="Zoom" tags={["X", "Y"]} value={at("zoom")} def={1} step={0.01} min={0.05} max={10} digits={3}
           make={(v) => (has("zoom") ? keyAt(e, keys, { zoom: v }) : set({ zoom: v === 1 ? undefined : v }))} k={keyCtl(e, keys, ["zoom"])} />
-        {/* shortcut: Position greys with pan, though its Y (tilt) may render; split the row if that matters */}
-        <Gated e={e} keys={keys} field="pan">
-          <PairRow label="Position" tags={["X", "Y"]} value={[at("pan"), at("tilt")]} def={[0, 0]} step={1} digits={3}
-            onLive={(v) => e.onLive(v && pos(v))} onCommit={(v) => onCommit(pos(v), "Position")} k={keyCtl(e, keys, ["pan", "tilt"])} />
-        </Gated>
+        {panOff && tiltOff ? <fieldset disabled title={panOff} className="min-w-0 opacity-40">{posRow}</fieldset> : posRow}
         <Gated e={e} keys={keys} field="rot">
           <NumberRow edit={e} label="Rotation Angle" slider value={at("rot")} def={0} step={0.1} min={-360} max={360} digits={3}
             make={(v) => (has("rot") ? keyAt(e, keys, { rot: v }) : set({ rot: v || undefined }))} k={keyCtl(e, keys, ["rot"])} />
@@ -559,8 +580,8 @@ function scrubber(start: number, step: number, digits: number, clamp: (v: number
 }
 
 /** One number field (and its X / Y tag before it): dragged sideways to change it, clicked to type in it. */
-function NumField({ label, tag, value, step, min = -Infinity, max = Infinity, unit, digits = 2, narrow, onLive, onCommit }: NumOpts & {
-  label: string; tag?: string; value: number; narrow?: boolean; onLive: (v: number | null) => void; onCommit: (v: number) => void;
+function NumField({ label, tag, value, step, min = -Infinity, max = Infinity, unit, digits = 2, narrow, disabled, onLive, onCommit }: NumOpts & {
+  label: string; tag?: string; value: number; narrow?: boolean; disabled?: string | null; onLive: (v: number | null) => void; onCommit: (v: number) => void;
 }) {
   const [text, setText] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -572,12 +593,14 @@ function NumField({ label, tag, value, step, min = -Infinity, max = Infinity, un
     return Number.isFinite(v) && s.trim() !== "" ? clamp(v) : null;
   };
   const typing = text !== null;
+  const off = !!disabled;
   return (
     <>
-      {tag && <span className="shrink-0 text-zinc-400">{tag}</span>}
+      {tag && <span title={disabled ?? undefined} className={cn("shrink-0 text-zinc-400", off && "opacity-40")}>{tag}</span>}
       <div
+        title={disabled ?? undefined}
         onPointerDown={(e) => {
-          if (typing || e.button !== 0) return;
+          if (off || typing || e.button !== 0) return;
           e.preventDefault();
           scrubber(value, step, digits, clamp, onLive, (v) => {
             if (v === null) {
@@ -587,8 +610,8 @@ function NumField({ label, tag, value, step, min = -Infinity, max = Infinity, un
           })(e);
         }}
         className={cn("flex h-[22px] min-w-0 items-center gap-1 rounded-sm border border-black bg-[#0f0f11] px-1.5 focus-within:border-zinc-400",
-          narrow ? "w-[4.75rem] shrink-0" : "flex-1", !typing && "cursor-ew-resize hover:border-zinc-600")}>
-        <input ref={input} inputMode="decimal" aria-label={tag ? `${label} ${tag}` : label} value={text ?? shown}
+          narrow ? "w-[4.75rem] shrink-0" : "flex-1", off ? "cursor-not-allowed opacity-40" : !typing && "cursor-ew-resize hover:border-zinc-600")}>
+        <input ref={input} disabled={off} inputMode="decimal" aria-label={tag ? `${label} ${tag}` : label} value={text ?? shown}
           onFocus={(e) => {
             setText(shown);
             e.currentTarget.select();
@@ -690,9 +713,9 @@ function NumberRow({ edit, make, label, value, def, slider, tags, k, ...o }: Num
 }
 
 /** Two numbers on one row (Position X and Y, width and height). `def` omitted: no reset. */
-function PairRow({ label, tags, value, def, step, digits = 1, min, max, onLive, onCommit, k }: {
+function PairRow({ label, tags, value, def, step, digits = 1, min, max, disabled, onLive, onCommit, k }: {
   label: string; tags: [string, string]; value: [number, number]; def?: [number, number]; step: number; digits?: number; min?: number; max?: number;
-  onLive: (v: [number, number] | null) => void; onCommit: (v: [number, number]) => void; k?: KeyCtl;
+  disabled?: [string | null, string | null]; onLive: (v: [number, number] | null) => void; onCommit: (v: [number, number]) => void; k?: KeyCtl;
 }) {
   const [live, setLive] = useState<[number, number] | null>(null);
   const shown = live ?? value;
@@ -705,12 +728,17 @@ function PairRow({ label, tags, value, def, step, digits = 1, min, max, onLive, 
     if (v[0] !== value[0] || v[1] !== value[1]) onCommit(v);
   };
   const at = (i: number, v: number): [number, number] => (i ? [shown[0], v] : [v, shown[1]]);
+  const reset = def
+    ? ((!disabled?.[0] && value[0] !== def[0]) || (!disabled?.[1] && value[1] !== def[1])
+      ? () => done([disabled?.[0] ? value[0] : def[0], disabled?.[1] ? value[1] : def[1]])
+      : null)
+    : undefined;
   return (
-    <Row label={label} reset={def ? (value[0] === def[0] && value[1] === def[1] ? null : () => done(def)) : undefined}>
+    <Row label={label} reset={reset}>
       <div className="flex min-w-0 items-center gap-1.5">
         {[0, 1].map((i) => (
           <NumField key={i} label={label} tag={tags[i]} value={shown[i]} step={step} digits={digits} min={min} max={max}
-            onLive={(v) => go(v === null ? null : at(i, v))} onCommit={(v) => done(at(i, v))} />
+            disabled={disabled?.[i]} onLive={(v) => go(v === null ? null : at(i, v))} onCommit={(v) => done(at(i, v))} />
         ))}
         {k && <KeyButtons label={label} k={k} />}
       </div>
@@ -830,11 +858,12 @@ function CameraSection({ keys, ...e }: Edit & { keys: string[] }) {
   const src = e.tl.sources[find(e.tl, keys[0])?.item.src ?? ""];
   if (!src || src.kind === "design") return null;
   const cam = src.camera as EdjCamera | undefined;
+  const fileCurve = fileCurveOf(cam);
   const value = !cam?.on ? "none" : cam.lut ?? (cam.from === "file" ? "file" : cam.curve ?? "none");
   const name = (c: string) => PROFILES[c as Profile]?.label ?? c;
   const options: [string, string][] = [
     ["none", "None"],
-    ...(cam?.from === "file" && cam.curve ? [["file", `${name(cam.curve)} (from the file)`] as [string, string]] : []),
+    ...(fileCurve ? [["file", `${name(fileCurve)} (from the file)`] as [string, string]] : []),
     ...Object.entries(PROFILES).map(([id, p]): [string, string] => [id, p.label]),
     ...luts.map((l): [string, string] => [l.id, l.name]),
     ...(cam?.lut && !luts.some((l) => l.id === cam.lut) ? [[cam.lut, cam.lut] as [string, string]] : []),

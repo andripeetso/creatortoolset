@@ -5,10 +5,10 @@ import { castFills, eachStroke, fillWith, strokeWith } from "./paint-draw";
 import { onPath, tracePath } from "./path";
 import { addNoise, effectsOf, fullAlpha, innerShadow, progressiveBlur, reachOf, spreadAlpha, worksPixels } from "./effects";
 import { blurPixels, retouch, retouches } from "./retouch";
-import { balancedWidth, casedText, fitScale, pieceFont, setRuns, usesRuns, type RunLine } from "./runs";
+import { balancedWidth, casedText, fitScale, graphemes, graphemeSpans, hasJoiningOrRtl, pieceFont, setRuns, usesRuns, type RunLine } from "./runs";
 import { paintedBox } from "./hands";
 import { boundsOf, everyLayer, into, isGroup, masksOf } from "./tree";
-import { areaOf, combine, masked, newCanvas, type Area } from "./compose";
+import { areaOf, combine, masked, maskedEach, newCanvas, type Area } from "./compose";
 
 /**
  * Draws a design's page (contracts/design.ts) on a 2D canvas, in the design's own pixels. The editor's stage and the
@@ -126,8 +126,8 @@ export function shapePoints(shape: Exclude<DesignShape, "rect" | "ellipse">, w: 
  * the picture an AI is shown all break their lines at the same words.
  */
 export function textWidth(l: Pick<TextLayer, "spacing">, s: string, measure: (s: string) => number): number {
-  if (!l.spacing) return measure(s);
-  const letters = Array.from(s);
+  if (!l.spacing || hasJoiningOrRtl(s)) return measure(s);
+  const letters = graphemes(s);
   return letters.reduce((n, ch) => n + measure(ch), 0) + l.spacing * Math.max(0, letters.length - 1);
 }
 
@@ -269,28 +269,61 @@ export function markBoxes(
     const y = m.low ? foot - up.up * 0.72 : foot - up.up - over;
     out.push({ x: left(line, k) + width(line.slice(0, to), k, 0) - wide - pad, y, w: wide + 2 * pad, h: foot + (m.low ? sz * 0.14 : up.down + over) - y, color: m.color });
   };
-  // the lines end to end with one space between them: where a phrase is found there says which lines it is on
-  // ponytail: found by its small letters, place for place. A letter whose small form is longer (the Turkish İ) moves
-  // the stroke by a letter, and in capitals a phrase with ß (set as SS) is not found; match by Intl.Collator when
-  // someone highlights such words
+  // the lines end to end with one space between them: where a phrase is found there (at grapheme boundaries via
+  // Intl.Collator, so expansions like Turkish İ and German ß ↔ SS never drift or miss) says which lines it is on
   const starts: number[] = [];
   let all = "";
   for (const line of lines) {
     starts.push(all.length + (all ? 1 : 0));
-    all += (all ? " " : "") + line.toLowerCase();
+    all += (all ? " " : "") + line;
   }
   for (const m of marks ?? []) {
-    const words = m.words?.replace(/\s+/g, " ").trim().toLowerCase();
+    const words = m.words?.replace(/\s+/g, " ").trim();
     if (!words) {
       lines.forEach((line, k) => box(k, 0, line.length, m));
       continue;
     }
-    for (let at = all.indexOf(words); at >= 0; at = all.indexOf(words, at + words.length)) {
+    for (const [at, to] of findPhraseRanges(all, words)) {
       // the stroke takes in what closes its last word (a full stop, a comma, a closing quote): cut off before it, it looks torn
-      let end = at + words.length;
+      let end = to;
       while (end < all.length && /[.,!?:;…”")\]]/.test(all[end]!)) end++;
       lines.forEach((line, k) => box(k, Math.max(0, at - starts[k]!), Math.min(line.length, end - starts[k]!), m));
     }
+  }
+  return out;
+}
+
+const COLLATOR = new Intl.Collator("und", { sensitivity: "base" });
+
+/** Every non-overlapping UTF-16 range of `needle` inside `all`, matched at grapheme boundaries by primary collation weight. */
+function findPhraseRanges(all: string, needle: string): [number, number][] {
+  const gs = graphemeSpans(all);
+  const nLen = graphemes(needle).length;
+  if (!nLen || !gs.length) return [];
+  const maxSpan = Math.max(nLen * 3, nLen + 8);
+  const out: [number, number][] = [];
+  for (let i = 0; i < gs.length; ) {
+    const from = gs[i]!.start;
+    if (COLLATOR.compare(all.slice(from, gs[i]!.end), "") === 0 || COLLATOR.compare(all.slice(from, gs[i]!.end), needle) > 0) {
+      i++;
+      continue;
+    }
+    const limit = Math.min(gs.length, i + maxSpan);
+    if (COLLATOR.compare(all.slice(from, gs[limit - 1]!.end), needle) < 0) {
+      i++;
+      continue;
+    }
+    let lo = i + 1;
+    let hi = limit;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (COLLATOR.compare(all.slice(from, gs[mid - 1]!.end), needle) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    if (COLLATOR.compare(all.slice(from, gs[lo - 1]!.end), needle) === 0) {
+      out.push([from, gs[lo - 1]!.end]);
+      i = lo;
+    } else i++;
   }
   return out;
 }
@@ -331,21 +364,19 @@ function drawText(ctx: Ctx, given: TextLayer, cast: boolean, loaded: Loaded) {
   lines.forEach((line, k) => {
     // the letters sit in the middle of their line: the baseline is about 0.8 of the letter height under its top
     const y = top + k * lh + (lh - l.size) / 2 + l.size * 0.8;
-    if (!l.spacing) {
+    if (!l.spacing || hasJoiningOrRtl(line)) {
       ctx.textAlign = l.align;
       const x = l.align === "center" ? l.w / 2 : l.align === "right" ? l.w : 0;
       outline(() => ctx.strokeText(line, x, y));
       return fillWith(ctx, fills, l.w, l.h, loaded, () => ctx.fillText(line, x, y));
     }
-    // letter by letter from the line's left end: every outline first, so none lies over the letter before it
-    // ponytail: a "letter" is a code point, so with spacing set an accent written as its own mark, a joined emoji and
-    // right-to-left or joining scripts come apart; split by grapheme (Intl.Segmenter) when someone spaces such words
+    // grapheme by grapheme from the line's left end: every outline first, so none lies over the letter before it
     ctx.textAlign = "left";
     const wide = textWidth(l, line, measure);
     const left = l.align === "center" ? (l.w - wide) / 2 : l.align === "right" ? l.w - wide : 0;
     const each = (draw: (ch: string, x: number) => void) => {
       let x = left;
-      for (const ch of Array.from(line)) {
+      for (const ch of graphemes(line)) {
         draw(ch, x);
         x += measure(ch) + l.spacing!;
       }
@@ -417,8 +448,9 @@ function drawRuns(ctx: Ctx, l: TextLayer, cast: boolean, loaded: Loaded) {
   /** The first letters of a piece, as wide as they are drawn. */
   const partWidth = (p: RunLine["pieces"][number], part: string) => {
     const font = pieceFont(p, p.size);
-    const each = Array.from(part);
-    return (p.spacing ? each.reduce((n, ch) => n + measure(font, ch), 0) : measure(font, part)) + p.spacing * each.length;
+    if (!p.spacing || hasJoiningOrRtl(p.text)) return measure(font, part);
+    const each = graphemes(part);
+    return each.reduce((n, ch) => n + measure(font, ch), 0) + p.spacing * each.length;
   };
   if (l.marks?.length && !cast) {
     // how far the letters reach over and under the line, for the size they are set at: the most of any line, in proportion to each line's size
@@ -482,9 +514,9 @@ function drawRuns(ctx: Ctx, l: TextLayer, cast: boolean, loaded: Loaded) {
         };
         const at0 = x;
         const piece = () => {
-          if (!p.spacing) return put(p.text, at0);
+          if (!p.spacing || hasJoiningOrRtl(p.text)) return put(p.text, at0);
           let at = at0;
-          for (const ch of Array.from(p.text)) {
+          for (const ch of graphemes(p.text)) {
             put(ch, at);
             at += measure(pieceFont(p, p.size), ch) + p.spacing;
           }
@@ -507,7 +539,7 @@ function drawRuns(ctx: Ctx, l: TextLayer, cast: boolean, loaded: Loaded) {
     r.pieces.forEach((p, j) => {
       if (p.underline || p.strike) {
         const thick = Math.max(1, p.size * 0.06);
-        const w = p.width - (j === r.pieces.length - 1 ? p.spacing : 0);
+        const w = p.width - (j === r.pieces.length - 1 && p.spacing && !hasJoiningOrRtl(p.text) ? p.spacing : 0);
         const at = x;
         paint(p.color, () => {
           if (p.underline) ctx.fillRect(at, y + p.size * 0.1, w, thick);
@@ -622,6 +654,17 @@ function runs(layers: readonly Layer[], one: (k: Layer) => void, cut: (mask: Lay
   flush();
 }
 
+/** Whether any shown layer in `layers` blends with or blurs what lies beneath it (so drawing them on a blank offscreen sheet would miss the canvas backdrop). */
+function needsBackdrop(layers: readonly Layer[]): boolean {
+  for (const k of layers) {
+    if (!shown(k)) continue;
+    if (k.blend || fillsOf(k).some((f) => !f.hidden && !!f.blend) || strokesOf(k).some((s) => !s.hidden && !!s.blend)) return true;
+    if (effectsOf(k).some((e) => !e.hidden && e.type === "background-blur" && e.blur > 0)) return true;
+    if (isGroup(k) && !k.boolean && (k.opacity ?? 1) >= 1 && !effectsOf(k).some((e) => !e.hidden && e.type === "shadow") && needsBackdrop(k.layers)) return true;
+  }
+  return false;
+}
+
 /**
  * A container's layers (or a frame's), bottom first, but those not shown (hidden; a reference one in a saved picture).
  * A mask is not drawn: the layers above it, up to the next mask, are cut to it (a hidden one masks nothing).
@@ -630,12 +673,25 @@ function drawLayers(ctx: Ctx, layers: readonly Layer[], loaded: Loaded, frame: s
   const draw = (g: Ctx, k: Layer, a: Area) => drawLayer(g, k, loaded, frame, exact, a);
   runs(layers, (k) => draw(ctx, k, area), (m, run) => {
     const plain = (g: Ctx) => run.forEach((k) => draw(g, k, area));
-    // shortcut: the masked layers are drawn together on a sheet of their own, so a blend or a background blur among them mixes only with what is cut with them; lay them on the canvas one by one if that is ever missed
+    const paintMask = (h: Ctx, s: Area) => {
+      if (m.mask === "vector") return shapeOf(h, m, loaded, frame, exact);
+      const was = drawing.area;
+      drawing.area = { ...was, x: was.x - s.x, y: was.y - s.y };
+      try {
+        draw(h, { ...m, mask: undefined }, drawing.area);
+      } finally {
+        drawing.area = was;
+      }
+    };
+    if (needsBackdrop(run)) {
+      // lay each masked layer straight on ctx one by one so blends and background blurs mix with what lies beneath the mask
+      if (!maskedEach(ctx, paintedBox(m), m.mask!, paintMask, run.map((k) => (g) => draw(g, k, area)))) plain(ctx);
+      return;
+    }
     const cut = (g: Ctx) => {
       // the area being drawn in now: the frame's on the canvas, none in a piece (pieceOf: cut where it is laid)
       const base = drawing.area;
-      return masked(g, paintedBox(m), m.mask!, (h) => (m.mask === "vector" ? shapeOf(h, m, loaded, frame, exact) : draw(h, { ...m, mask: undefined }, base)), (h, s) => {
-        // a background blur in the masked layers reads what is under it on their own sheet
+      return masked(g, paintedBox(m), m.mask!, paintMask, (h, s) => {
         const was = drawing.area;
         drawing.area = { ...base, x: base.x - s.x, y: base.y - s.y };
         try {

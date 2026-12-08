@@ -4,7 +4,7 @@ import type { BlendInput, EnhanceInput, EnhanceMade } from "../../enhance";
 import { env } from "../../lib/env";
 import { readWav, SR, studioVoice, wav16 } from "../../lib/nvidia-voice";
 import { probe } from "../../library/media/probe";
-import { ffmpeg, ffmpegTo, withSignal } from "../../library/media/run";
+import { ffmpeg, ffmpegTo, runMediaTool, withSignal } from "../../library/media/run";
 import { taskKind } from "../tasks";
 
 /**
@@ -185,66 +185,106 @@ export interface StemsInput {
   files: Record<string, string>;
   /** the manifest Review gets (api/review.ts StemSet) */
   set: { groups: { key: string; label: string; mix: number }[]; fx: string[]; voice: string; duration: number };
+  /** optional unified loudness target (LUFS) applied equally to every part and mix.m4a (e.g. -14) */
+  targetLufs?: number;
 }
 
 const AAC = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-f", "mp4"];
+const PCM = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"];
 
 taskKind<StemsInput, null>(STEMS_TASK, {
   serve: (t, name) => (t.input as StemsInput).files[name],
   async run(input, ctx) {
     const at: Record<string, string> = {};
     for (const name of new Set(input.parts.flatMap((p) => p.clips.map((c) => c.file)))) at[name] = await ctx.file(name);
-    const [{ atempo }, { gainFilter }, { MASTER_LIMITER_FILTER }] = await Promise.all([
+    const [{ atempo }, { gainFilter }, { MASTER_LIMITER_FILTER, voiceBusGainDb }, { parseEbur128Output }] = await Promise.all([
       import("../../editor/plan-render"),
       import("../../editor/preview"),
       import("../../editor/audio-bus"),
+      import("../../editor/audio-qc"),
     ]);
     return withSignal(ctx.signal, async () => {
-      for (const p of input.parts) {
-        ctx.beat("Making the voice parts");
-        const chains = p.clips.map((c, k) => {
-          const spd = typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 && c.speed !== 1 ? c.speed : 1;
-          const tempo = spd !== 1 ? atempo(spd) : [];
-          const speedFilter = tempo.length ? `${tempo.join(",")},atrim=0:${c.dur.toFixed(6)},` : "";
-          const gainStage = c.gainKeys?.length
-            ? gainFilter(
-                {
-                  src: c.file,
-                  in: c.inFrame ?? 0,
-                  len: Math.max(1, Math.round(c.dur * (c.srcFps || 30))),
-                  rec: 0,
-                  ...(c.gainDb !== undefined ? { gainDb: c.gainDb } : {}),
-                  ...(c.normDb !== undefined ? { norm_db: c.normDb } : {}),
-                  keys: { gain_db: c.gainKeys.map(([f, v, e]) => [f, v, e ?? "ease"] as [number, number, "linear" | "ease" | "hold"]) },
-                },
-                c.inFrame ?? 0,
-                (c.srcFps || 30) * spd,
-                c.dur,
-              )
-            : c.gainDb
-              ? `volume=${c.gainDb}dB`
-              : "";
-          return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${gainStage ? `${gainStage},` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
-        });
-        await ffmpegTo(path.join(ctx.dir, p.name), [
-          "-f", "lavfi", "-t", input.secs.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",
-          ...p.clips.flatMap((c) => {
+      const rawPath = (name: string) => path.join(ctx.dir, `_raw_${name}.wav`);
+      const rawFiles: string[] = [];
+      try {
+        for (const p of input.parts) {
+          ctx.beat("Making the voice parts");
+          const chains = p.clips.map((c, k) => {
             const spd = typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 && c.speed !== 1 ? c.speed : 1;
-            return ["-ss", c.from.toFixed(6), "-t", (c.dur * spd).toFixed(6), "-i", at[c.file]!];
-          }),
-          ...(p.clips.length
-            ? ["-filter_complex", `${chains.join(";")}${chains.length ? ";" : ""}[0:a]${p.clips.map((_, k) => `[c${k}]`).join("")}amix=inputs=${p.clips.length + 1}:duration=first:normalize=0[a]`, "-map", "[a]"]
-            : ["-map", "0:a"]),
-          ...AAC,
+            const tempo = spd !== 1 ? atempo(spd) : [];
+            const speedFilter = tempo.length ? `${tempo.join(",")},atrim=0:${c.dur.toFixed(6)},` : "";
+            const gainStage = c.gainKeys?.length
+              ? gainFilter(
+                  {
+                    src: c.file,
+                    in: c.inFrame ?? 0,
+                    len: Math.max(1, Math.round(c.dur * (c.srcFps || 30))),
+                    rec: 0,
+                    ...(c.gainDb !== undefined ? { gainDb: c.gainDb } : {}),
+                    ...(c.normDb !== undefined ? { norm_db: c.normDb } : {}),
+                    keys: { gain_db: c.gainKeys.map(([f, v, e]) => [f, v, e ?? "ease"] as [number, number, "linear" | "ease" | "hold"]) },
+                  },
+                  c.inFrame ?? 0,
+                  (c.srcFps || 30) * spd,
+                  c.dur,
+                )
+              : c.gainDb
+                ? `volume=${c.gainDb}dB`
+                : "";
+            return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${gainStage ? `${gainStage},` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
+          });
+          const rawOut = rawPath(p.name);
+          rawFiles.push(rawOut);
+          await ffmpeg([
+            "-f", "lavfi", "-t", input.secs.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",
+            ...p.clips.flatMap((c) => {
+              const spd = typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 && c.speed !== 1 ? c.speed : 1;
+              return ["-ss", c.from.toFixed(6), "-t", (c.dur * spd).toFixed(6), "-i", at[c.file]!];
+            }),
+            ...(p.clips.length
+              ? ["-filter_complex", `${chains.join(";")}${chains.length ? ";" : ""}[0:a]${p.clips.map((_, k) => `[c${k}]`).join("")}amix=inputs=${p.clips.length + 1}:duration=first:normalize=0[a]`, "-map", "[a]"]
+              : ["-map", "0:a"]),
+            ...PCM,
+            rawOut,
+          ]);
+        }
+        const ins = Object.entries(input.mix);
+        const mixInputs = ins.flatMap(([name]) => ["-i", rawPath(name)]);
+        const mixSumFilter = `${ins.map(([, w], k) => `[${k}:a]volume=${w.toFixed(3)}[m${k}]`).join(";")};${ins.map((_, k) => `[m${k}]`).join("")}amix=inputs=${ins.length}:duration=longest:normalize=0[msum]`;
+        let levelGainDb = 0;
+        if (typeof input.targetLufs === "number" && Number.isFinite(input.targetLufs) && ins.length > 0) {
+          let stderr = "";
+          const res = await runMediaTool(
+            ["-nostdin", "-nostats", ...mixInputs, "-filter_complex", `${mixSumFilter};[msum]ebur128=peak=none[m]`, "-map", "[m]", "-vn", "-f", "null", "-"],
+            {
+              soon: true,
+              timeoutMs: 20_000,
+              signal: ctx.signal,
+              maxStderrBytes: 64_000,
+              onStderrChunk: (chunk) => {
+                stderr += chunk;
+                if (stderr.length > 64_000) stderr = stderr.slice(-32_000);
+              },
+            },
+          );
+          if (!res.aborted && !res.timedOut && res.code === 0) {
+            const report = parseEbur128Output(stderr || res.stderr);
+            levelGainDb = voiceBusGainDb(report.integratedLufs, input.targetLufs);
+          }
+        }
+        const levelFilter = Math.abs(levelGainDb) >= 0.05 ? `volume=${levelGainDb.toFixed(2)}dB,${MASTER_LIMITER_FILTER}` : MASTER_LIMITER_FILTER;
+        for (const p of input.parts) {
+          await ffmpegTo(path.join(ctx.dir, p.name), ["-i", rawPath(p.name), "-af", levelFilter, ...AAC]);
+        }
+        await ffmpegTo(path.join(ctx.dir, "mix.m4a"), [
+          ...mixInputs,
+          "-filter_complex", `${mixSumFilter};[msum]${levelFilter}[a]`,
+          "-map", "[a]", ...AAC,
         ]);
+        return { result: null, files: [...input.parts.map((p) => p.name), "mix.m4a"] };
+      } finally {
+        for (const f of rawFiles) await rm(f, { force: true }).catch(() => {});
       }
-      const ins = Object.entries(input.mix);
-      await ffmpegTo(path.join(ctx.dir, "mix.m4a"), [
-        ...ins.flatMap(([name]) => ["-i", path.join(ctx.dir, name)]),
-        "-filter_complex", `${ins.map(([, w], k) => `[${k}:a]volume=${w.toFixed(3)}[m${k}]`).join(";")};${ins.map((_, k) => `[m${k}]`).join("")}amix=inputs=${ins.length}:duration=longest:normalize=0,${MASTER_LIMITER_FILTER}[a]`,
-        "-map", "[a]", ...AAC,
-      ]);
-      return { result: null, files: [...input.parts.map((p) => p.name), "mix.m4a"] };
     });
   },
   apply: async (t, _r, files) => (await import("../../editor/voice-mix")).keepStems(t.input, files),

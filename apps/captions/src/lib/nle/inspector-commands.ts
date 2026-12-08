@@ -32,13 +32,17 @@ export const soundsAtCut = (tl: NleTimeline, k: string) => {
   return hit && isVideo(hit.track) ? withLinked(tl, [k]).filter((x) => { const h = find(tl, x)!; return !isVideo(h.track) && h.item.rec === hit.item.rec; }) : [];
 };
 
+/** The log curve originally declared by the file, even after a manual curve or LUT override. */
+export const fileCurveOf = (cam: EdjCamera | undefined): string | undefined =>
+  cam?.sourceCurve ?? (cam?.from === "file" ? cam.curve : undefined);
+
 /** The camera a pick gives a source (`pick`: none, file, a PROFILES id or a LUT's id); undefined: the pick does not fit. */
 export function cameraOf(was: EdjCamera | undefined, pick: string): EdjCamera | undefined {
+  const sourceCurve = fileCurveOf(was);
   if (pick === "none") return was && { ...was, on: false };
-  if (pick === "file") return was?.from === "file" && was.curve ? { curve: was.curve, from: "file", on: true } : undefined;
-  // shortcut: a curve or LUT picked by hand forgets what the file said (the EDJ has one curve a source); upgrade if he misses the row
-  if (pick in PROFILES) return { curve: pick, on: true };
-  if (/^lut_[\w-]+$/.test(pick)) return { lut: pick, on: true };
+  if (pick === "file") return sourceCurve ? { curve: sourceCurve, from: "file", on: true } : undefined;
+  if (pick in PROFILES) return { curve: pick, on: true, ...(sourceCurve ? { sourceCurve } : {}) };
+  if (/^lut_[\w-]+$/.test(pick)) return { lut: pick, on: true, ...(sourceCurve ? { sourceCurve } : {}) };
   return undefined;
 }
 

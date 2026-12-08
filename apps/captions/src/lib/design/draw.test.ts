@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { DesignPage, Layer } from "@contracts/design";
-import { markBoxes, cornersOf, drawingUrl, fontOf, inLayer, keptOr, layerAt, lineHeightOf, orphaned, setText, setTextOnce, shapePoints, shownText, sourceOf, textWidth, wrapLines } from "./draw";
+import { drawPage, markBoxes, cornersOf, drawingUrl, fontOf, inLayer, keptOr, layerAt, lineHeightOf, orphaned, setText, setTextOnce, shapePoints, shownText, sourceOf, textWidth, wrapLines } from "./draw";
 
 /** Every letter 10 wide: widths a test can count. */
 const measure = (s: string) => s.length * 10;
@@ -21,9 +21,52 @@ describe("drawing a design", () => {
     expect(textWidth({ spacing: 5 }, "", measure)).toBe(0);
     // an emoji is one letter
     expect(textWidth({ spacing: 5 }, "a👶", (s) => Array.from(s).length * 10)).toBe(25);
+    // combining accents and ZWJ emoji stay single grapheme clusters (2 gaps for 3 graphemes, not per code point)
+    const onePerCluster = (s: string) => (s.length ? 10 : 0);
+    expect(textWidth({ spacing: 5 }, "ae\u0301b", onePerCluster)).toBe(40);
+    expect(textWidth({ spacing: 5 }, "a👨‍👩‍👧‍👦b", onePerCluster)).toBe(40);
+    // Arabic and Hebrew stay intact rather than splitting joined/RTL letters
+    expect(textWidth({ spacing: 10 }, "مرحبا", measure)).toBe(measure("مرحبا"));
+    expect(textWidth({ spacing: 10 }, "שלום", measure)).toBe(measure("שלום"));
     const spaced = (s: string) => textWidth({ spacing: 10 }, s, measure);
     expect(wrapLines("Roll the mat", 120, measure)).toEqual(["Roll the mat"]);
     expect(wrapLines("Roll the mat", 120, spaced)).toEqual(["Roll", "the", "mat"]);
+  });
+
+  it("draws spaced text by intact grapheme clusters, keeps Arabic/Hebrew whole, and falls back if Intl.Segmenter is absent", () => {
+    const drawCalls = (text: string, spacing: number, runs?: { start: number; end: number; color: string }[]) => {
+      const drawn: string[] = [];
+      const ctx = {
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        scale() {},
+        transform() {},
+        getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+        fillRect() {},
+        measureText: (s: string) => ({ width: 10 * s.length, actualBoundingBoxAscent: 14, actualBoundingBoxDescent: 4 }),
+        fillText: (s: string) => { drawn.push(s); },
+        strokeText() {},
+      } as unknown as CanvasRenderingContext2D;
+      const layer: Layer = { id: "t", type: "text", text, font: "Inter", size: 20, color: "#111111", align: "left", x: 0, y: 0, w: 500, h: 100, spacing, ...(runs ? { runs } : {}) };
+      drawPage(ctx, { id: "p", background: "#ffffff", layers: [layer] }, 500, 100, new Map(), true);
+      return drawn;
+    };
+
+    expect(drawCalls("ae\u0301👨‍👩‍👧‍👦b", 5)).toEqual(["a", "e\u0301", "👨‍👩‍👧‍👦", "b"]);
+    expect(drawCalls("ae\u0301👨‍👩‍👧‍👦b", 5, [{ start: 0, end: 1, color: "#ff0000" }])).toEqual(["a", "e\u0301", "👨‍👩‍👧‍👦", "b"]);
+    expect(drawCalls("مرحبا", 5)).toEqual(["مرحبا"]);
+    expect(drawCalls("שלום", 5)).toEqual(["שלום"]);
+    expect(drawCalls("مرحبا", 5, [{ start: 0, end: 5, color: "#ff0000" }])).toEqual(["مرحبا"]);
+
+    const original = Intl.Segmenter;
+    vi.stubGlobal("Intl", { ...Intl, Segmenter: undefined });
+    try {
+      expect(textWidth({ spacing: 5 }, "a👶", (s) => Array.from(s).length * 10)).toBe(25);
+    } finally {
+      vi.stubGlobal("Intl", { ...Intl, Segmenter: original });
+    }
   });
 
   it("sets words in their box: at their own size, or shrunk to the largest size that fits, never under the smallest; balanced, in lines about as long as each other", () => {
@@ -227,6 +270,17 @@ describe("a text's highlighter strokes", () => {
   it("without words, a stroke behind every line, each as wide as its line and where the line is set", () => {
     const centred = (line: string) => (300 - width(line)) / 2;
     expect(boxes([{ color: "#f2b63c" }], lines, centred).map((b) => [b[0], b[2]])).toEqual([[37.2, 225.6], [52.2, 195.6], [97.2, 105.6]]);
+  });
+  it("highlights phrases without drifting when case folding changes string length (Turkish İ, German ß, combining accents)", () => {
+    // "İSTANBUL " is 9 UTF-16 code units; "hello" (5) starts at 90, not 100
+    expect(boxes([{ words: "hello", color: "#f2b63c" }], ["İSTANBUL hello"]).map((b) => [b[0], b[2]])).toEqual([[87.2, 55.6]]);
+    expect(boxes([{ words: "istanbul", color: "#f2b63c" }], ["İSTANBUL hello"]).map((b) => [b[0], b[2]])).toEqual([[-2.8, 85.6]]);
+    // "GROSSE " is 7, "STRASSE" is 7 -> matches "Straße" at exact slice 7..14
+    expect(boxes([{ words: "Straße", color: "#f2b63c" }], ["GROSSE STRASSE HERE"]).map((b) => [b[0], b[2]])).toEqual([[67.2, 75.6]]);
+    // "Große " is 6, "Straße" is 6 -> matches "STRASSE" at exact slice 6..12
+    expect(boxes([{ words: "STRASSE", color: "#f2b63c" }], ["Große Straße"]).map((b) => [b[0], b[2]])).toEqual([[57.2, 65.6]]);
+    // decomposed "cafe\u0301" (length 5) matches composed "café"
+    expect(boxes([{ words: "café", color: "#f2b63c" }], ["cafe\u0301 latte"]).map((b) => [b[0], b[2]])).toEqual([[-2.8, 55.6]]);
   });
 });
 

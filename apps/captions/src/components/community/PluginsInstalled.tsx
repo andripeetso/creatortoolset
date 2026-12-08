@@ -4,7 +4,7 @@ import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Advanced, Card, InUse, ListRow, RowMenu, Status, type RowMenuItem } from "@/components/settings/ui";
-import { folderPluginFailures, folderRowNote, offersNewVersion, type FolderPlugins } from "@/lib/folder-plugins";
+import { clearSlowFolderPlugin, folderPluginFailures, folderRowNote, offersNewVersion, type FolderPlugins } from "@/lib/folder-plugins";
 import type { PluginAdd, PluginInfo } from "@/lib/plugin";
 import { pluginsAuto, removePlugin, resumePlugins, setPluginsAuto, showPluginFolder, switchPluginOff, switchPluginOn, thisMacBridge, type PluginReply, type PluginsAuto } from "@/lib/thisMac";
 import { PluginHereSwitch } from "@/components/settings/PluginWorkspaces";
@@ -85,7 +85,7 @@ export function FolderPluginRows({ folder, plugins, reload }: { folder: FolderPl
           title="Plug-ins are off"
           // only when that is why: Switch All Off in This Mac pauses them too, and then nothing stopped
           status={auto?.crashed && <Status tone="attention">The app's server stopped five times with them on</Status>}
-          actions={mac && <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => run("resume", resumePlugins)}>Turn on</Button>}
+          actions={mac && <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => { clearSlowFolderPlugin(); void run("resume", resumePlugins); }}>Turn on</Button>}
         />
       )}
       {folder.rows.map((row) => {
@@ -116,7 +116,7 @@ export function FolderPluginRows({ folder, plugins, reload }: { folder: FolderPl
                 mac ? (
                   <>
                     {offersNewVersion(row, rowAuto) && (
-                      <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => run(key, () => switchPluginOn(row.folder))}>
+                      <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => { if (row.id) clearSlowFolderPlugin(row.id); void run(key, () => switchPluginOn(row.folder)); }}>
                         Use the new version
                       </Button>
                     )}
@@ -128,7 +128,10 @@ export function FolderPluginRows({ folder, plugins, reload }: { folder: FolderPl
                           aria-label={`${row.name} on`}
                           checked={row.on}
                           disabled={busy !== null || (!row.on && !row.folder)}
-                          onCheckedChange={(on) => void run(key, () => (on ? switchPluginOn(row.folder) : switchPluginOff(row.id!)))}
+                          onCheckedChange={(on) => {
+                            clearSlowFolderPlugin(row.id!);
+                            void run(key, () => (on ? switchPluginOn(row.folder) : switchPluginOff(row.id!)));
+                          }}
                         />
                       </div>
                     )}

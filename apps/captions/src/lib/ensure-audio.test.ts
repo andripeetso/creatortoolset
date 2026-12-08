@@ -13,10 +13,10 @@ function open(url: string, id = "a"): void {
   useStudio.setState({ activeClipId: id, videoUrl: url, fileName: "clip.mp4", pcm: null, peaks: null, duration: 1 });
 }
 
-function server(answer: () => Response = () => new Response("video")) {
-  const fetched = vi.fn(async (_url: string, init?: RequestInit) => {
+function server(answer: (url: string) => Response = (url) => (url.endsWith("/peaks") ? new Response("no", { status: 404 }) : new Response("video"))) {
+  const fetched = vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.signal?.aborted) throw new DOMException("stopped", "AbortError");
-    return answer();
+    return answer(url);
   });
   vi.stubGlobal("fetch", fetched);
   return fetched;
@@ -30,8 +30,43 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-describe("the timeline's sound picture, read from the clip's video", () => {
-  it("is read for a clip that has none", async () => {
+describe("the timeline's sound picture, read from server peaks or the clip's video", () => {
+  it("uses compact server /peaks JSON directly without downloading the full video proxy", async () => {
+    const fetched = server((url) =>
+      url.endsWith("/peaks")
+        ? new Response(JSON.stringify({ perSecond: 12, duration: 4.5, peaks: [0.1, 0.75, 0.3] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })
+        : new Response("video"),
+    );
+    useStudio.setState({ activeClipId: "a", videoUrl: "/api/projects/p/clips/a/video", fileName: "clip.mp4", pcm: null, peaks: null, duration: 0 });
+    await useStudio.getState().ensureAudio();
+    expect(fetched).toHaveBeenCalledTimes(1);
+    expect(fetched.mock.calls[0]![0]).toBe("/api/projects/p/clips/a/peaks");
+    expect(read).not.toHaveBeenCalled();
+    expect([...useStudio.getState().peaks!].map((v) => Math.round(v * 100) / 100)).toEqual([0.1, 0.75, 0.3]);
+    expect(useStudio.getState().duration).toBe(4.5);
+
+    // a repeat call is a no-op once peaks are loaded
+    await useStudio.getState().ensureAudio();
+    expect(fetched).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles server /peaks with an empty array (silent clip) without downloading the video", async () => {
+    const fetched = server((url) =>
+      url.endsWith("/peaks")
+        ? new Response(JSON.stringify({ perSecond: 0, duration: 0, peaks: [] }), { status: 200 })
+        : new Response("video"),
+    );
+    open("/api/projects/p/clips/a/video");
+    await useStudio.getState().ensureAudio();
+    expect(fetched).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(useStudio.getState().peaks?.length).toBe(0);
+  });
+
+  it("falls back to reading the clip's video when server /peaks is not available", async () => {
     server();
     read.mockResolvedValue(sound);
     open("/api/projects/p/clips/a/video");
@@ -49,7 +84,7 @@ describe("the timeline's sound picture, read from the clip's video", () => {
     await vi.waitFor(() => expect(read).toHaveBeenCalled());
     done(sound);
     await first;
-    expect(fetched).toHaveBeenCalledTimes(1);
+    expect(fetched.mock.calls.filter(([u]) => u.endsWith("/video"))).toHaveLength(1);
     expect(useStudio.getState().peaks?.length).toBe(2);
   });
 

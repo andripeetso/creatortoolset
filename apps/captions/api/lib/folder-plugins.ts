@@ -561,7 +561,18 @@ export function mountFolderPlugins(app: Hono<any, any, any>): void {
       return c.json({ error: message(e) }, 400);
     }
   });
-  app.get("/api/plugins/web", (c) => c.json({ plugins: [...webFiles.keys()].map((id) => ({ id, name: running.get(id)!.name, css: !!webFiles.get(id)!.css, needs: running.get(id)!.needs.web })) }));
+  app.get("/api/plugins/web", (c) => {
+    const on = parseOn(process.env.CT_PLUGINS_ON);
+    return c.json({
+      plugins: [...webFiles.keys()].map((id) => ({
+        id,
+        name: running.get(id)!.name,
+        css: !!webFiles.get(id)!.css,
+        needs: running.get(id)!.needs.web,
+        ...(on.get(id) ? { stamp: on.get(id) } : {}),
+      })),
+    });
+  });
   app.get("/api/plugins/web/:id/:file{web\\.(js|css)}", (c) => {
     const files = webFiles.get(c.req.param("id"));
     const body = c.req.param("file") === "web.js" ? files?.js : files?.css;

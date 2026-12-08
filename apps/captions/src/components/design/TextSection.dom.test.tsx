@@ -59,3 +59,62 @@ it("adds a highlighter stroke behind the words", () => {
   act(() => host!.querySelector<HTMLButtonElement>('[aria-label="Add a highlight"]')!.click());
   expect(onChange.mock.lastCall![0].marks).toEqual([{ color: "#f2b63c" }]);
 });
+
+it("views, edits, adds up to six, and removes individual highlighter strokes", () => {
+  const onChange = vi.fn();
+  const multi: TextLayer = {
+    ...layer,
+    marks: [
+      { color: "#f2b63c", words: "Big" },
+      { color: "#7cd4ff", words: "news", low: true },
+    ],
+  };
+  mount(multi, onChange);
+
+  // both strokes are shown and editable
+  const inputs = [...host!.querySelectorAll<HTMLInputElement>('input[aria-label="Highlighted words"]')];
+  expect(inputs.map((el) => el.value)).toEqual(["Big", "news"]);
+
+  // edit second stroke's words without touching the first
+  const setInput = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  act(() => {
+    inputs[1]!.focus();
+    setInput.call(inputs[1]!, "big news");
+    inputs[1]!.blur();
+  });
+  expect(onChange.mock.lastCall![0].marks).toEqual([
+    { color: "#f2b63c", words: "Big" },
+    { color: "#7cd4ff", words: "big news", low: true },
+  ]);
+
+  // edit second stroke's position back to full ("Behind the letters")
+  const groups = [...host!.querySelectorAll<HTMLElement>('[role="group"][aria-label="Highlight position"]')];
+  expect(groups).toHaveLength(2);
+  act(() => {
+    groups[1]!.querySelectorAll<HTMLButtonElement>("button")[0]!.click();
+  });
+  expect(onChange.mock.lastCall![0].marks).toEqual([
+    { color: "#f2b63c", words: "Big" },
+    { color: "#7cd4ff", words: "news", low: undefined },
+  ]);
+
+  // add a third stroke
+  act(() => host!.querySelector<HTMLButtonElement>('[aria-label="Add a highlight"]')!.click());
+  expect(onChange.mock.lastCall![0].marks).toHaveLength(3);
+
+  // remove the second stroke alone
+  const removes = [...host!.querySelectorAll<HTMLButtonElement>('[aria-label="Remove the highlight"]')];
+  expect(removes).toHaveLength(2);
+  act(() => removes[1]!.click());
+  expect(onChange.mock.lastCall![0].marks).toEqual([{ color: "#f2b63c", words: "Big" }]);
+
+  // removing the last stroke clears marks to undefined
+  act(() => root!.render(<TextSection layer={{ ...layer, marks: [{ color: "#f2b63c" }] }} design={design} onChange={onChange} />));
+  act(() => host!.querySelector<HTMLButtonElement>('[aria-label="Remove the highlight"]')!.click());
+  expect(onChange.mock.lastCall![0].marks).toBeUndefined();
+
+  // at six strokes, Add a highlight is disabled
+  const six = Array.from({ length: 6 }, (_, i) => ({ color: `#00000${i}` }));
+  act(() => root!.render(<TextSection layer={{ ...layer, marks: six }} design={design} onChange={onChange} />));
+  expect(host!.querySelector<HTMLButtonElement>('[aria-label="Add a highlight"]')!.disabled).toBe(true);
+});

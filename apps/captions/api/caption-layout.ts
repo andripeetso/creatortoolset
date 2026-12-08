@@ -8,7 +8,7 @@ import { MAX_SCRIPT_CHARS, scriptCheckOpts, scriptEdits } from "./lib/script-che
 import { bumpUsage } from "./users";
 import { alignDocumentTokens } from "../src/lib/align";
 import { layoutCaptions, layoutGroups, tooWideThoughts, withSplits } from "../src/lib/caption-layout";
-import { boxCaps, cadenceFitOf } from "../src/lib/captions";
+import { boxCaps, cadenceFitOf, fillCueGaps } from "../src/lib/captions";
 import { applyScriptEdits } from "../src/lib/script-check";
 import { DEFAULT_STYLE, STYLE_PRESETS, type CaptionStyle, type Cue, type Word } from "../src/lib/types";
 
@@ -31,6 +31,7 @@ interface Input {
   style: CaptionStyle;
   width: number;
   height: number;
+  duration: number;
 }
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -47,6 +48,7 @@ function readInput(body: Record<string, unknown> | null): Input | null {
   if (!style || typeof style !== "object" || Array.isArray(style)) return null;
   const st = { ...DEFAULT_STYLE, ...(style as Partial<CaptionStyle>), fitBox: true };
   if (![st.fontSizePct, st.boxW, st.boxH].every((v) => finite(v) && v > 0)) return null;
+  const duration = finite(body?.duration) && body.duration > 0 ? body.duration : 0;
 
   const words: Word[] = [];
   for (const w of raw as Record<string, unknown>[]) {
@@ -67,14 +69,15 @@ function readInput(body: Record<string, unknown> | null): Input | null {
   if (new Set(words.map((w) => w.id)).size !== words.length || words.some((w) => w.id <= 0)) {
     words.forEach((w, i) => (w.id = i + 1));
   }
-  return { words, style: st, width, height };
+  return { words, style: st, width, height, duration };
 }
 
 const counter = (from: number) => () => from++;
 const nextWordId = (words: Word[]) => counter(words.reduce((m, w) => Math.max(m, w.id), 0) + 1);
+const maybeFill = (cues: Cue[], inp: Input): Cue[] => (inp.style.fillGaps ? fillCueGaps(cues, inp.duration) : cues);
 
 const layout = (words: Word[], inp: Input): Cue[] =>
-  layoutCaptions(words, boxCaps(inp.style, inp.width, inp.height), counter(1));
+  maybeFill(layoutCaptions(words, boxCaps(inp.style, inp.width, inp.height), counter(1)), inp);
 
 /**
  * Lay out words for the box. With `lines` (the transcript as typed, one
@@ -100,7 +103,7 @@ captionLayoutApp.post("/layout", async (c) => {
   const old = inp.words;
   const span = { start: old[0]?.start ?? 0, end: old[old.length - 1]?.end ?? finiteOr(body?.duration, 0) };
   const groups = alignDocumentTokens(typed, old, span, nextWordId(old));
-  const cues = layoutGroups(groups, boxCaps(inp.style, inp.width, inp.height), counter(1));
+  const cues = maybeFill(layoutGroups(groups, boxCaps(inp.style, inp.width, inp.height), counter(1)), inp);
   return c.json({ cues });
 });
 

@@ -496,6 +496,15 @@ describe("screen recording", () => {
     expect(deadEdges(() => 0, w, h)).toBeNull();
     // one dark corner alone (a dark app in it) is not a window's
     expect(deadEdges((x, y) => (x < 10 && y < 10 ? 0 : 250), w, h)).toBeNull();
+    // four square black corners (not circular arcs) are rejected
+    expect(deadEdges((x, y) => ((x < 12 || x >= w - 12) && (y < 12 || y >= h - 12) ? 0 : 250), w, h)).toBeNull();
+    // letterbox (top/bottom black bars) and pillarbox (left/right black bars) are rejected
+    expect(deadEdges((_x, y) => (y < 40 || y >= h - 40 ? 0 : 250), w, h)).toBeNull();
+    expect(deadEdges((x, _y) => (x < 40 || x >= w - 40 ? 0 : 250), w, h)).toBeNull();
+    // dark-bordered wallpaper (thin dark border all around, bright center) is rejected
+    expect(deadEdges((x, y) => (x < 8 || x >= w - 8 || y < 8 || y >= h - 8 ? 10 : 250), w, h)).toBeNull();
+    // tiny frames are ignored
+    expect(deadEdges(() => 0, 12, 12)).toBeNull();
   });
 
   it("draws a window's dead corners see-through", () => {

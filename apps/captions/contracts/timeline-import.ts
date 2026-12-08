@@ -38,19 +38,26 @@ type Parsed = {
   markers: TimelineView["markers"];
 };
 
-/** `fps` = the video's, for an EDL (EDLs don't say theirs). */
-export const importTimeline = (fileName: string, text: string, fps?: number): TimelineView => read(fileName, text, fps).view;
+/**
+ * Optional start timecodes for EDL sources, keyed by file path, basename, clip name, or reel.
+ * Values may be a timecode string ("01:00:00:00" / "01:00:00;00") or start time in seconds.
+ */
+export type EdlSourceTimecodes = Record<string, string | number>;
+
+/** `fps` = the video's, for an EDL (EDLs don't say theirs). `sourceTimecodes` = optional per-file/reel start timecodes for EDLs. */
+export const importTimeline = (fileName: string, text: string, fps?: number, sourceTimecodes?: EdlSourceTimecodes): TimelineView =>
+  read(fileName, text, fps, sourceTimecodes).view;
 
 /** The source files of importTimeline's view: { [src]: absolute path } (managers only: paths are private). */
-export const timelineSources = (fileName: string, text: string, fps?: number): Record<string, string> =>
-  read(fileName, text, fps).sources;
+export const timelineSources = (fileName: string, text: string, fps?: number, sourceTimecodes?: EdlSourceTimecodes): Record<string, string> =>
+  read(fileName, text, fps, sourceTimecodes).sources;
 
-function read(fileName: string, text: string, fps?: number) {
+function read(fileName: string, text: string, fps?: number, sourceTimecodes?: EdlSourceTimecodes) {
   const head = text.slice(0, 4000);
   const parsed = /^\s*\{/.test(head) ? otio(text)
     : /<fcpxml[\s>]/.test(head) ? fcpxml(xml(text))
     : /<xmeml[\s>]/.test(head) ? fcp7(xml(text))
-    : /^\s*\d{1,6}\s+\S+\s+\S+\s+.*\d\d:\d\d:\d\d[:;.]\d\d/m.test(head) ? edl(text, fps)
+    : /^\s*\d{1,6}\s+\S+\s+\S+\s+.*\d\d:\d\d:\d\d[:;.]\d\d/m.test(head) ? edl(text, fps, sourceTimecodes)
     : null;
   if (!parsed) {
     throw new TimelineError(`${fileName} isn't a timeline: export OTIO, FCP 7 XML, FCPXML or EDL from your editor`);
@@ -468,8 +475,19 @@ export function tcFrames(s: string, fps: number): number {
   return frames - drop * (minutes - Math.floor(minutes / 10));
 }
 
-function edl(text: string, hint?: number): Parsed {
-  const events: { track: string; src: string; rin: string; rout: string; name: string; clipName?: boolean; path?: string }[] = [];
+function sourceStartSeconds(sourceTimecodes: EdlSourceTimecodes | undefined, fps: number, keys: (string | undefined)[]): number {
+  if (!sourceTimecodes) return 0;
+  for (const key of keys) {
+    if (!key) continue;
+    const raw = sourceTimecodes[key];
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
+    if (typeof raw === "string" && /^\d\d:\d\d:\d\d[:;.]\d\d$/.test(raw.trim())) return tcFrames(raw.trim(), fps) / fps;
+  }
+  return 0;
+}
+
+function edl(text: string, hint?: number, sourceTimecodes?: EdlSourceTimecodes): Parsed {
+  const events: { track: string; src: string; rin: string; rout: string; reel: string; name: string; clipName?: boolean; path?: string }[] = [];
   let title = "";
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
@@ -484,7 +502,7 @@ function edl(text: string, hint?: number): Parsed {
     const tok = line.split(/\s+/);
     const tcs = tok.filter((x) => /^\d\d:\d\d:\d\d[:;.]\d\d$/.test(x));
     if (/^\d{1,6}$/.test(tok[0]) && tcs.length === 4) {
-      events.push({ track: tok[2], src: tcs[0], rin: tcs[2], rout: tcs[3], name: tok[1] });
+      events.push({ track: tok[2], src: tcs[0], rin: tcs[2], rout: tcs[3], reel: tok[1], name: tok[1] });
     }
   }
   if (!events.length) throw new TimelineError("No events in this EDL");
@@ -503,11 +521,11 @@ function edl(text: string, hint?: number): Parsed {
     if (!lanes.has(id)) lanes.set(id, { kind: id[0] as "V" | "A", name: "", clips: [] });
     const rec = tcFrames(e.rin, fps) - zero;
     const path = e.path ?? (e.clipName ? named.get(e.name) : undefined);
-    // ponytail: an EDL doesn't say where its file's timecode starts: taken as 00:00:00:00 (a file that starts later
-    // plays silent from here, past its end); the file's first timecode from the file itself if that matters
+    const base = path ? path.split(/[\\/]/).pop() : undefined;
+    const startS = sourceStartSeconds(sourceTimecodes, fps, [path, base, e.name, e.reel]);
     lanes.get(id)!.clips.push({
       rec, len: tcFrames(e.rout, fps) - zero - rec, label: e.name, detail: `source ${e.src}`,
-      ...(path ? { path, ins: tcFrames(e.src, fps) / fps } : {}),
+      ...(path ? { path, ins: Math.max(0, tcFrames(e.src, fps) / fps - startS) } : {}),
     });
   }
   return {

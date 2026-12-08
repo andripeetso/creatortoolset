@@ -539,28 +539,63 @@ describe("the side panel beside the viewer (chat mode)", () => {
   });
 
   it("a try lives through the chat closing: the full editor shows it with Keep and Drop, a clip click says why; the panel gets its tag back", async () => {
-    const { p, s } = await sideOf();
-    act(() => s().preview(two, "Use take 3", { take: "t3" }));
-    act(() => useChatMode.setState({ shown: false }));
-    expect(clips(p.host)).toBe(2);
-    const bar = p.host.querySelector('[role="status"]')!;
-    expect(bar.textContent).toContain("Trying: Use take 3");
-    toasts.length = 0;
-    const clip = p.host.querySelector('[data-clip][aria-label^="V1"]')!;
-    for (const type of ["pointerdown", "pointerup"]) act(() => void clip.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: 50, clientY: 10, button: 0, buttons: 1 })));
-    expect(toasts).toContain("Enter keeps the take you're trying, Esc drops it");
-    act(() => useChatMode.setState({ shown: true }));
-    expect(s().trying).toBe(true);
-    expect(s().tried).toEqual({ take: "t3" });
-    expect(p.host.querySelector('[role="status"]')).toBeNull(); // the panel has its own Keep
-    const all = () => act(() => [...p.host.querySelectorAll("button")].find((b) => b.textContent === "All editing tools")!.click());
-    all(); // the panels open: the side panel goes, so the bar shows
-    expect(p.host.querySelector('[role="status"]')?.textContent).toContain("Keep · Enter");
-    all();
-    act(() => useChatMode.setState({ shown: false }));
-    act(() => [...p.host.querySelectorAll("button")].find((b) => b.textContent === "Keep · Enter")!.click());
-    expect(p.length()).toBe(150);
-    p.done();
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 1200 });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 500 });
+    try {
+      let sideApi: NleSide | null = null;
+      const { p } = await sideOf({ side: (x) => ((sideApi = x), <div data-side-panel />) });
+      const s = () => sideApi!;
+      act(() => s().preview(two, "Use take 3", { take: "t3" }));
+      act(() => useChatMode.setState({ shown: false }));
+      expect(clips(p.host)).toBe(2);
+      const bar = p.host.querySelector('[role="status"]')!;
+      expect(bar.textContent).toContain("Trying: Use take 3");
+      toasts.length = 0;
+      const clip = p.host.querySelector('[data-clip][aria-label^="V1"]')!;
+      for (const type of ["pointerdown", "pointerup"]) act(() => void clip.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: 50, clientY: 10, button: 0, buttons: 1 })));
+      expect(toasts).toContain("Enter keeps the take you're trying, Esc drops it");
+      act(() => useChatMode.setState({ shown: true }));
+      expect(s().trying).toBe(true);
+      expect(s().tried).toEqual({ take: "t3" });
+      expect(p.host.querySelector('[role="status"]')).toBeNull(); // the side panel fits beside the viewer and has its own Keep
+      const all = () => act(() => [...p.host.querySelectorAll("button")].find((b) => b.textContent === "All editing tools")!.click());
+      all(); // the panels open: the side panel goes, so the bar shows
+      expect(p.host.querySelector('[role="status"]')?.textContent).toContain("Keep · Enter");
+      all();
+      act(() => useChatMode.setState({ shown: false }));
+      act(() => [...p.host.querySelectorAll("button")].find((b) => b.textContent === "Keep · Enter")!.click());
+      expect(p.length()).toBe(150);
+      p.done();
+    } finally {
+      if (origW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origW);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      if (origH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origH);
+      else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+  });
+
+  it("keeps the Trying Keep/Drop bar visible when the viewport is too narrow to show the side panel", async () => {
+    const origW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 360 });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 500 });
+    try {
+      let sideApi: NleSide | null = null;
+      const { p } = await sideOf({ side: (x) => ((sideApi = x), <div data-side-panel />) });
+      act(() => sideApi!.preview(two, "Use take 3", { take: "t3" }));
+      const bar = p.host.querySelector('[role="status"]');
+      expect(bar).not.toBeNull();
+      expect(bar!.textContent).toContain("Keep · Enter");
+      expect(bar!.textContent).toContain("Drop · Esc");
+      p.done();
+    } finally {
+      if (origW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origW);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      if (origH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origH);
+      else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    }
   });
 
   it("seek moves the playhead and lets the pick go", async () => {
@@ -784,7 +819,20 @@ describe("a server whose renders take timeline version 1", () => {
     await key("a", { code: "KeyA", metaKey: true });
     const greyed = (label: string) => !!p.host.querySelector(`fieldset[disabled][title="Not in this server's renders yet"] [title="${label}"]`);
     expect(greyed("Rotation Angle")).toBe(true);
-    expect(greyed("Position")).toBe(true);
+    // Position X (pan) is disabled, while Position Y (tilt) stays interactive since V1_ONLY draws tilt
+    const posX = p.host.querySelector<HTMLInputElement>('input[aria-label="Position X"]')!;
+    const posY = p.host.querySelector<HTMLInputElement>('input[aria-label="Position Y"]')!;
+    expect(posX.disabled).toBe(true);
+    expect(posX.parentElement?.title).toBe("Not in this server's renders yet");
+    expect(posY.disabled).toBe(false);
+    await act(async () => {
+      posY.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(posY, "24");
+      posY.dispatchEvent(new Event("input", { bubbles: true }));
+      posY.blur();
+    });
+    expect(p.now().tracks.V1.items[0].tilt).toBe(24);
+    expect(p.now().tracks.V1.items[0].pan).toBeUndefined();
     expect(greyed("Opacity")).toBe(true);
     expect(greyed("Zoom")).toBe(false);
     expect(greyed("Fade in")).toBe(false);

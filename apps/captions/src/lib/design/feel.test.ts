@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dupStep, edgePan, edgeSpeed, evenGap, FIT_PAD, scrubBy, SNAP_PX, tidy, turnTo } from "./feel";
+import { dupStep, edgePan, edgeSpeed, evenGap, FIT_PAD, scrubBy, SNAP_PX, stepLayers, tidy, turnTo } from "./feel";
 import { fitView, snapMove } from "./hands";
 
 const sq = (x: number, y: number, w = 50, h = 50) => ({ x, y, w, h });
@@ -53,6 +53,25 @@ describe("how the canvas moves under the hand", () => {
     expect(dupStep([{ ...sq(0, 0), rotate: 0 }], [{ ...sq(150, 0), rotate: -15 }])).toEqual({ dx: 150, dy: 0, turn: -15 });
     expect(dupStep([sq(0, 0), sq(100, 0)], [{ ...sq(10, 5), rotate: 5 }, sq(110, 5)])).toEqual({ dx: 10, dy: 5, turn: 0 });
     expect(dupStep([], [])).toEqual({ dx: 0, dy: 0, turn: 0 });
+  });
+
+  it("rotates multiple duplicated layers around their shared bounding-box midpoint while keeping single-layer rotation unchanged", () => {
+    // single layer: rotates about its own center and shifts by (dx, dy)
+    expect(stepLayers([{ ...sq(10, 20), rotate: 15 }], { dx: 100, dy: -10, turn: 30 })).toEqual([{ x: 110, y: 10, w: 50, h: 50, rotate: 45 }]);
+
+    // two 50x50 squares at (0, 0) and (100, 0): shared bounding box is (0, 0, 150, 50), midpoint (75, 25)
+    // turned 90° clockwise: centers (25, 25) and (125, 25) orbit to (75, -25) and (75, 75), then shift (+10, +20)
+    const turned = stepLayers([sq(0, 0), sq(100, 0)], { dx: 10, dy: 20, turn: 90 });
+    expect(turned).toEqual([
+      { x: 60, y: -30, w: 50, h: 50, rotate: 90 },
+      { x: 60, y: 70, w: 50, h: 50, rotate: 90 },
+    ]);
+
+    // zero turn: pure translation without changing existing rotations
+    expect(stepLayers([{ ...sq(0, 0), rotate: 12 }, sq(100, 0)], { dx: 5, dy: 15, turn: 0 })).toEqual([
+      { x: 5, y: 15, w: 50, h: 50, rotate: 12 },
+      { x: 105, y: 15, w: 50, h: 50, rotate: undefined },
+    ]);
   });
 });
 

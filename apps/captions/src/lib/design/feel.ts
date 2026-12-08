@@ -47,6 +47,24 @@ export function dupStep(from: readonly (Rect & { rotate?: number })[], to: reado
   return { dx: dx / from.length, dy: dy / from.length, turn: turns.every((t) => t === turns[0]) ? turns[0]! : 0 };
 }
 
+/** Layers stepped by a duplicate's move and turn (dupStep): each turns by `turn`, and several turn about their shared bounding box's middle. */
+export function stepLayers<T extends Rect & { rotate?: number }>(layers: readonly T[], step: { dx: number; dy: number; turn: number }): T[] {
+  if (!layers.length) return [];
+  const b = step.turn && layers.length > 1 ? boundsOf(layers) : null;
+  const mx = b ? b.x + b.w / 2 : 0;
+  const my = b ? b.y + b.h / 2 : 0;
+  const a = (step.turn * Math.PI) / 180;
+  const cos = Math.cos(a);
+  const sin = Math.sin(a);
+  return layers.map((l) => {
+    const cx = l.x + l.w / 2;
+    const cy = l.y + l.h / 2;
+    const nx = b ? mx + (cx - mx) * cos - (cy - my) * sin : cx;
+    const ny = b ? my + (cx - mx) * sin + (cy - my) * cos : cy;
+    return { ...l, x: Math.round(nx - l.w / 2 + step.dx), y: Math.round(ny - l.h / 2 + step.dy), rotate: step.turn ? turnTo(l.rotate ?? 0, step.turn, false) || undefined : l.rotate };
+  });
+}
+
 /** The gap the layers already mostly use: the commonest (a tie: the smaller), else, when every gap differs, the mean rounded half up. */
 export function evenGap(gaps: readonly number[]): number {
   if (!gaps.length) return 0;

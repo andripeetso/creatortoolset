@@ -16,8 +16,19 @@ const PART_BYTES = 16 * 1024 * 1024;
 const PARALLEL_WORKERS = 6;
 const RETRIES = 10;
 
-const pause = (ms: number) =>
-  new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+const pause = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 /** One upload request with progress (our parts, Review's pieces to the video store).
  *  Aborts after 45 s without progress; resolves with the finished request. */
@@ -33,20 +44,25 @@ export function xhrSend(
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     const xhr = new XMLHttpRequest();
-    signal?.addEventListener("abort", () => xhr.abort(), { once: true });
+    const onAbort = () => xhr.abort?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = () => {
+      window.clearTimeout(stallTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
     xhr.open(method, url);
     xhr.responseType = "json";
     for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
     const STALL_MS = 45_000;
-    let stallTimer = window.setTimeout(() => xhr.abort(), STALL_MS);
+    let stallTimer = window.setTimeout(() => xhr.abort?.(), STALL_MS);
     xhr.upload.onprogress = (e) => {
       if (!e.lengthComputable) return;
       window.clearTimeout(stallTimer);
-      stallTimer = window.setTimeout(() => xhr.abort(), STALL_MS);
+      stallTimer = window.setTimeout(() => xhr.abort?.(), STALL_MS);
       onProgress(e.loaded);
     };
     xhr.onload = () => {
-      window.clearTimeout(stallTimer);
+      done();
       if (xhr.status >= 200 && xhr.status < 300) resolve(xhr);
       else {
         const resp = xhr.response as { error?: string } | null;
@@ -54,11 +70,11 @@ export function xhrSend(
       }
     };
     xhr.onerror = () => {
-      window.clearTimeout(stallTimer);
+      done();
       reject(new Error("Network error during part upload"));
     };
     xhr.onabort = () => {
-      window.clearTimeout(stallTimer);
+      done();
       reject(signal?.aborted ? signal.reason : new Error("Part upload stalled — retrying"));
     };
     xhr.send(body);
@@ -73,6 +89,7 @@ const postClipPart = (
   partSize: number,
   total: number,
   onProgress: (loaded: number) => void,
+  signal?: AbortSignal,
 ) =>
   xhrSend(
     "POST",
@@ -84,6 +101,7 @@ const postClipPart = (
     },
     chunk,
     onProgress,
+    signal,
   );
 
 /**
@@ -103,6 +121,7 @@ export async function putDirect(
   let cursor = 0;
   const worker = async () => {
     while (cursor < direct.urls.length) {
+      signal?.throwIfAborted();
       const n = ++cursor; // part numbers start at 1
       const start = (n - 1) * direct.partSize;
       const chunk = file.slice(start, Math.min(start + direct.partSize, file.size));
@@ -125,7 +144,7 @@ export async function putDirect(
           lastError = error;
           sent.delete(n);
           report();
-          if (attempt < RETRIES - 1) await pause(Math.min(1000 * 2 ** attempt, 30_000));
+          if (attempt < RETRIES - 1) await pause(Math.min(1000 * 2 ** attempt, 30_000), signal);
         }
       }
       if (lastError) throw lastError;
@@ -137,7 +156,7 @@ export async function putDirect(
 
 /** An earlier try at this exact upload the server still holds parts of
  *  (GET <base>/<id>/parts, where the route exists). */
-async function resumable(base: string, key: string): Promise<{ id: string; partSize: number; parts: number[] } | null> {
+async function resumable(base: string, key: string, signal?: AbortSignal): Promise<{ id: string; partSize: number; parts: number[] } | null> {
   let id: string | null = null;
   try {
     id = localStorage.getItem(key);
@@ -145,7 +164,10 @@ async function resumable(base: string, key: string): Promise<{ id: string; partS
     return null;
   }
   if (!id) return null;
-  const res = await fetch(`${base}/${id}/parts`).catch(() => null);
+  const res = await fetch(`${base}/${id}/parts`, { signal }).catch((e) => {
+    if (signal?.aborted) throw e;
+    return null;
+  });
   const j = res?.ok ? await res.json().catch(() => null) : null;
   if (!Array.isArray(j?.parts) || !j.partSize) return null;
   return { id, partSize: j.partSize as number, parts: j.parts as number[] };
@@ -245,19 +267,21 @@ export async function chunkedUpload<T>(
   onProgress: (pct: number) => void,
   /** The upload's id, as soon as the server has made it (before any part): a message can name the file then. */
   onStart?: (id: string) => void,
-  /** Abort: no further part is sent (one already on its way finishes); the upload rejects. */
+  /** Abort: cancels in-flight requests and sends no further part; the upload rejects. */
   signal?: AbortSignal,
   /** Parallel part workers (default 6; lower when streaming chunks over the Mac bridge). */
   concurrency = PARALLEL_WORKERS,
 ): Promise<T> {
+  signal?.throwIfAborted();
   const key = `upload:${initUrl}:${file.size}:${file instanceof File ? file.lastModified : ""}:${JSON.stringify(fields)}`;
-  const resumed = await resumable(base, key);
+  const resumed = await resumable(base, key, signal);
   const init: { id: string; partSize: number } =
     resumed ??
     (await fetch(initUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...fields, size: file.size }),
+      signal,
     }).then((r) => json<{ id: string; partSize: number }>(r)));
   remember(key, init.id);
   onStart?.(init.id);
@@ -294,6 +318,7 @@ export async function chunkedUpload<T>(
               progress.set(partNumber, loaded);
               updateProgress();
             },
+            signal,
           );
           progress.set(partNumber, chunk.size);
           updateProgress();
@@ -304,7 +329,7 @@ export async function chunkedUpload<T>(
           lastError = error;
           progress.delete(partNumber);
           updateProgress();
-          if (attempt < RETRIES - 1) await pause(Math.min(1000 * 2 ** attempt, 30_000));
+          if (attempt < RETRIES - 1) await pause(Math.min(1000 * 2 ** attempt, 30_000), signal);
         }
       }
       if (lastError) throw lastError;
@@ -313,9 +338,11 @@ export async function chunkedUpload<T>(
   await Promise.all(
     Array.from({ length: Math.min(Math.max(1, concurrency), pending.length) }, worker),
   );
+  signal?.throwIfAborted();
   onProgress(99);
   const done = await fetch(`${base}/${init.id}/complete`, {
     method: "POST",
+    signal,
   }).then((r) => json<T>(r));
   remember(key, null);
   onProgress(100);

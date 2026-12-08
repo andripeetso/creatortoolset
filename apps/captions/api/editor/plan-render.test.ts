@@ -607,5 +607,63 @@ describe("the sound effects on A3 are heard in the preview", () => {
     expect(injected).toContain("drawbox=c=0xffffff@0.85");
     expect(injected).not.toContain("geq=0");
   });
+
+  it("joins dissolve shots with real xfade + acrossfade instead of dip-to-black while preserving exact frame count", async () => {
+    const { dissolveJoinFilter, stretchFilter } = await import("./plan-render");
+    const t = timeline(false);
+    const itDissolve: Item = { src: "game", in: 0, len: 30, rec: 30, enter: "dissolve" };
+    // Standalone/opening dissolve keeps fade-in; crossfade-joined shot omits dip-to-black
+    expect(stretchFilter(t, itDissolve, { off: 0, frames: 30, speed: 1 }, 1)).toContain("fade=t=in:st=0:d=0.3");
+    expect(stretchFilter(t, itDissolve, { off: 0, frames: 30, speed: 1 }, 1, { crossfade: true })).not.toContain("fade=t=in");
+
+    const j = dissolveJoinFilter({ prevFrames: 15, nextFrames: 15, fps: 30, dissolveFrames: 6 })!;
+    expect(j.dissolveFrames).toBe(6);
+    expect(j.totalFrames).toBe(30);
+    expect(j.filter).toContain("tpad=stop_mode=clone:stop=6");
+    expect(j.filter).toContain("xfade=transition=fade:duration=0.200000:offset=0.500000");
+    expect(j.filter).toContain("acrossfade=d=0.200000:c1=qsin:c2=qsin");
+
+    // End-to-end render: white shot (15f) -> grey shot (15f) with enter: "dissolve"
+    // A true cross-dissolve blends smoothly between white (~235) and grey (~128) at the seam;
+    // a dip-to-black would plunge to black (~16) at frame 15!
+    const white = path.join(sdir, "xfade-white.mp4");
+    const grey = path.join(sdir, "xfade-grey.mp4");
+    ff("-f", "lavfi", "-i", "color=c=white:s=320x180:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", white);
+    ff("-f", "lavfi", "-i", "color=c=0x808080:s=320x180:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", grey);
+    const xtl: Timeline = {
+      name: "Tiny Acrobatics Dissolve",
+      fps: 30,
+      width: 320,
+      height: 180,
+      sources: {
+        white: { versionId: "white", name: "White", fps: 30, tc: 0, dur: 60, w: 320, h: 180 },
+        grey: { versionId: "grey", name: "Grey", fps: 30, tc: 0, dur: 60, w: 320, h: 180 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+      plan: { kind: "hard edit" },
+    };
+    xtl.tracks.V1.items = [
+      { src: "white", in: 0, len: 15, rec: 0 },
+      { src: "grey", in: 0, len: 15, rec: 15, enter: "dissolve" },
+    ];
+    const out = path.join(sdir, "xfade-real.mp4");
+    await renderPlanPreview(xtl, { white, grey }, out);
+    const nFrames = Number(
+      execFileSync(ffmpegCommand().replace(/ffmpeg$/, "ffprobe"), ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", out], { encoding: "utf8" }).trim(),
+    );
+    expect(nFrames).toBe(30);
+    const luma = (n: number) => {
+      const b = execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]);
+      return b.reduce((a, c) => a + c, 0) / b.length;
+    };
+    // Frame 10 is white (~235); frame 15..18 dissolves smoothly from white to grey (~128) — never dips to black (< 90)!
+    expect(luma(10)).toBeGreaterThan(220);
+    expect(luma(15)).toBeGreaterThan(150);
+    expect(luma(18)).toBeGreaterThan(120);
+    expect(luma(18)).toBeLessThan(luma(15));
+    expect(luma(26)).toBeGreaterThan(110);
+    expect(luma(26)).toBeLessThan(150);
+  }, 60_000);
 });
 

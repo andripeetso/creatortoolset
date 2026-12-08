@@ -142,4 +142,64 @@ describe("OTIO Transition.1 schema conformance", () => {
     const a1 = doc.tracks.children.find((t) => t.kind === "Audio")!;
     expect(a1.children.map((c) => c.OTIO_SCHEMA)).toEqual(["Clip.2"]);
   });
+
+  it("emits real source audio channel counts (mono, multi-channel) and defaults to stereo when omitted", async () => {
+    const { parseProbe } = await import("../library/media/probe");
+    const { sourceOf } = await import("./timeline");
+
+    const monoProbe = parseProbe({
+      format: { duration: "10.0", format_name: "mov" },
+      streams: [
+        { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, avg_frame_rate: "25/1" },
+        { codec_type: "audio", codec_name: "aac", channels: 1 },
+      ],
+    });
+    expect(monoProbe.channels).toBe(1);
+    const monoSrc = sourceOf("camMono", "Tiny Acrobatics Lav", monoProbe);
+    expect(monoSrc.channels).toBe(1);
+
+    const quadProbe = parseProbe({
+      format: { duration: "10.0", format_name: "wav" },
+      streams: [{ codec_type: "audio", codec_name: "pcm_s24le", channels: 4 }],
+    });
+    expect(quadProbe.channels).toBe(4);
+    expect(sourceOf("recQuad", "Tiny Acrobatics Recorder", quadProbe).channels).toBe(4);
+
+    // Mono audio track -> 1 channel clip and "Audio Type": "Mono"
+    const monoTl = makeTimeline(25, [{ src: "camA", in: 0, len: 50, rec: 0 }]);
+    monoTl.sources.camA!.channels = 1;
+    monoTl.tracks.A1.items.push({ src: "camA", in: 0, len: 50, rec: 0 });
+    const monoDoc = toOtio(monoTl, files) as OtioTimeline;
+    const monoTrack = monoDoc.tracks.children.find((t) => t.kind === "Audio")! as OtioTrack & { metadata: { Resolve_OTIO: Record<string, unknown> } };
+    expect(monoTrack.metadata.Resolve_OTIO["Audio Type"]).toBe("Mono");
+    const monoClip = monoTrack.children[0] as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
+    expect(monoClip.metadata.Resolve_OTIO.Channels).toEqual([{ "Source Track ID": 0, "Source Channel ID": 0 }]);
+
+    // 4-channel audio source -> 4 channel mappings and non-Mono ("Stereo") track fallback
+    const quadTl = makeTimeline(25, [{ src: "camA", in: 0, len: 50, rec: 0 }]);
+    quadTl.sources.camA!.channels = 4;
+    quadTl.tracks.A1.items.push({ src: "camA", in: 0, len: 50, rec: 0 });
+    const quadDoc = toOtio(quadTl, files) as OtioTimeline;
+    const quadTrack = quadDoc.tracks.children.find((t) => t.kind === "Audio")! as OtioTrack & { metadata: { Resolve_OTIO: Record<string, unknown> } };
+    expect(quadTrack.metadata.Resolve_OTIO["Audio Type"]).toBe("Stereo");
+    const quadClip = quadTrack.children[0] as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
+    expect(quadClip.metadata.Resolve_OTIO.Channels).toEqual([
+      { "Source Track ID": 0, "Source Channel ID": 0 },
+      { "Source Track ID": 0, "Source Channel ID": 1 },
+      { "Source Track ID": 0, "Source Channel ID": 2 },
+      { "Source Track ID": 0, "Source Channel ID": 3 },
+    ]);
+
+    // Omitted channels -> defaults to stereo [0, 1]
+    const defTl = makeTimeline(25, [{ src: "camA", in: 0, len: 50, rec: 0 }]);
+    defTl.tracks.A1.items.push({ src: "camA", in: 0, len: 50, rec: 0 });
+    const defDoc = toOtio(defTl, files) as OtioTimeline;
+    const defTrack = defDoc.tracks.children.find((t) => t.kind === "Audio")! as OtioTrack & { metadata: { Resolve_OTIO: Record<string, unknown> } };
+    expect(defTrack.metadata.Resolve_OTIO["Audio Type"]).toBe("Stereo");
+    const defClip = defTrack.children[0] as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
+    expect(defClip.metadata.Resolve_OTIO.Channels).toEqual([
+      { "Source Track ID": 0, "Source Channel ID": 0 },
+      { "Source Track ID": 0, "Source Channel ID": 1 },
+    ]);
+  });
 });

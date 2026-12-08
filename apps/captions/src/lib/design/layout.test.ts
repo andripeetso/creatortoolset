@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GroupLayer, Layer, ShapeLayer, TextLayer } from "../../../contracts/design";
-import { addAutoLayout, carrySettled, dropSlot, fixedBy, settledBoxes, forgetWords, flowInsert, flowSlot, guessWidth, layoutLayers, layoutPages, withSizing, withoutLayout, wordsSize } from "./layout";
+import { addAutoLayout, carrySettled, dropSlot, fixedBy, settledBoxes, forgetWords, flowInsert, flowSlot, flowSlotLine, guessWidth, layoutLayers, layoutPages, withSizing, withoutLayout, wordsSize } from "./layout";
 import { mergeFrames } from "./hands";
 import { fitContents } from "./resize";
 import { sizedCopy } from "./resize";
@@ -315,5 +315,23 @@ describe("auto layout", () => {
   it("guesses words wider for wide letters and capitals", () => {
     expect(guessWidth('700 100px "Inter"', "MW")).toBeGreaterThan(guessWidth('700 100px "Inter"', "il"));
     expect(wordsSize(text("t", "Hello"), guessWidth).w).toBeGreaterThan(40);
+  });
+
+  it("places a drop slot line accurately inside a rotated auto layout box using into/outOf", () => {
+    // 200x60 row box at (100, 100) turned 90° clockwise: its center is (200, 130), so in frame space
+    // it spans x in [170, 230] and y in [30, 230], with items flowing top-to-bottom along +y
+    const row = box([rect("a", 40, 40), rect("b", 40, 40), rect("c", 40, 40)], { dir: "row", gap: 20 }, { id: "g", x: 100, y: 100, w: 200, h: 60, rotate: 90 }) as GroupLayer & { box: true; layout: { dir: "row"; gap: number } };
+    // dragging "c" near the top of the rotated box (frame center (200, 50) -> local (20, 30), before "a")
+    const beforeFirst = flowSlotLine(row, row, ["c"], [rect("c", 40, 40, { x: 180, y: 30, rotate: 90 })], measure);
+    expect(beforeFirst).not.toBeNull();
+    // in local space the slot before "a" (at x=0) with gap=20 is vertical at x=-10, y=0..40;
+    // rotated 90° about (200, 130) that becomes horizontal at y = 130 + (-10 - 100) = 20, x = 230..190
+    expect(beforeFirst!.x1).toBeCloseTo(230, 3);
+    expect(beforeFirst!.y1).toBeCloseTo(20, 3);
+    expect(beforeFirst!.x2).toBeCloseTo(190, 3);
+    expect(beforeFirst!.y2).toBeCloseTo(20, 3);
+
+    // dragging outside the rotated box (even though inside its unturned rect: frame center (110, 130)) gives null
+    expect(flowSlotLine(row, row, ["c"], [rect("c", 40, 40, { x: 90, y: 110 })], measure)).toBeNull();
   });
 });

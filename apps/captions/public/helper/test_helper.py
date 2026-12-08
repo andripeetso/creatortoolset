@@ -323,5 +323,56 @@ class Lease(unittest.TestCase):
         folder.drop()
 
 
+class ParakeetChunking(unittest.TestCase):
+    def test_splits_at_silence_gap_instead_of_mid_speech(self):
+        sr = 1000  # lightweight rate for fast exact testing
+        # 25 s of steady speech energy (0.4), with a 0.8 s silence gap at 11.2 s..12.0 s (inside target=10s +- search=2.5s)
+        pcm = [0.4] * (25 * sr)
+        for i in range(int(11.2 * sr), int(12.0 * sr)):
+            pcm[i] = 0.0
+        slices = helper.split_pcm_at_silence(pcm, sample_rate=sr, target_s=10, search_s=2.5, win_ms=200, hop_ms=20)
+        self.assertGreaterEqual(len(slices), 2)
+        # Contiguous partition covering the entire PCM with no gaps or overlaps
+        self.assertEqual(slices[0][0], 0)
+        self.assertEqual(slices[-1][1], len(pcm))
+        for a, b in zip(slices, slices[1:]):
+            self.assertEqual(a[1], b[0])
+        # First cut lands inside the silence gap (near its midpoint 11.6 s), NOT at hard 10.0 s mid-speech
+        cut_s = slices[0][1] / sr
+        self.assertGreaterEqual(cut_s, 11.3)
+        self.assertLessEqual(cut_s, 11.9)
+
+    def test_runner_parakeet_passes_silence_aligned_offsets(self):
+        class FakeRes:
+            def __init__(self, tok, ts):
+                self.tokens = [tok]
+                self.timestamps = [ts]
+
+        class FakeModel:
+            def __init__(self):
+                self.lengths = []
+
+            def recognize(self, chunk, sample_rate=16000):
+                self.lengths.append(len(chunk))
+                return FakeRes(f" w{len(self.lengths)}", 0.5)
+
+        sr = 16000
+        # 140 s of speech with a 1 s silence pause at 114.0..115.0 s (so cut lands near 114.5 s instead of 120.0 s)
+        pcm = [0.3] * (140 * sr)
+        pcm[114 * sr:115 * sr] = [0.0] * sr
+        runner = helper.Runner()
+        fake = FakeModel()
+        runner.model = lambda mid, cuda: fake
+        out = runner._run("parakeet-tdt-0.6b-v3", pcm, ["en"], False)
+        self.assertEqual(out["language"], "en")
+        self.assertEqual(len(fake.lengths), 2)
+        self.assertEqual(sum(fake.lengths), len(pcm))
+        first_s = fake.lengths[0] / sr
+        self.assertGreaterEqual(first_s, 114.1)
+        self.assertLessEqual(first_s, 114.9)
+        self.assertEqual([w["text"] for w in out["words"]], ["w1", "w2"])
+        self.assertAlmostEqual(out["words"][1]["start"], first_s + 0.5, places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

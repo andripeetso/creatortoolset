@@ -505,6 +505,8 @@ export interface TimelineSource {
   h: number;
   /** false when the source has no audio stream (still image or silent video); absent/true when it may have sound */
   sound?: boolean;
+  /** number of audio channels in the source from probe metadata (defaults to 2 when absent) */
+  channels?: number;
   /** a clip that is the edit's own file and not footage from the library (a card): its path inside the edit's folder */
   file?: string;
   /** true when this source carries an alpha channel and composites over lower tracks even at zoom >= 1 */
@@ -594,8 +596,8 @@ export type TransType = (typeof TRANS_TYPES)[number];
 /** a transition on the LATER clip of a cut on its track, `len` timeline frames centred on the cut, starting at it or ending at it */
 export interface EdjTrans { type: TransType; len: number; at: "center" | "start" | "end" }
 
-/** a camera conversion, per source, before the grade: a log curve (the Colour step's profiles) or an added LUT; `from: "file"` = what the file says */
-export interface EdjCamera { curve?: string; lut?: string; from?: "file"; on: boolean }
+/** a camera conversion, per source, before the grade: a log curve (the Colour step's profiles) or an added LUT; `from: "file"` = what the file says; `sourceCurve` remembers what the file declared when a manual curve or LUT overrides it */
+export interface EdjCamera { curve?: string; lut?: string; from?: "file"; sourceCurve?: string; on: boolean }
 export interface EdjSource { path?: string; fps?: number; dur?: number; w?: number; h?: number; camera?: EdjCamera; [k: string]: unknown }
 /** a Design frame as a clip: `path` is a content-hashed PNG with alpha (a new render is a new path) */
 export interface EdjDesignSource { kind: "design"; design: string; frame: string; path: string; w: number; h: number; camera?: undefined; [k: string]: unknown }

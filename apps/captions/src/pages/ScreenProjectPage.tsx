@@ -310,10 +310,10 @@ export default function ScreenProjectPage() {
       label: "Upload to Review",
       title: "Makes the video with this look and uploads it to Review as a new video",
       run: async ({ blob, name, camera }, progress, signal) => {
-        const asset = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct));
+        const asset = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct), { signal });
         signal.throwIfAborted();
-        if (camera) await uploadReviewFile(new File([camera], `${rec?.name ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct));
-        signal.throwIfAborted();   // shortcut: Stop does not stop this upload itself (uploadReviewFile takes no signal), only the move to Review
+        if (camera) await uploadReviewFile(new File([camera], `${rec?.name ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct), { signal });
+        signal.throwIfAborted();
         if (window.location.pathname === `/record/${rec?.id}`) navigate(`/review/${asset.id}`);
         else toast.success("Uploaded to Review", { action: { label: "Open", onClick: () => navigate(`/review/${asset.id}`) } });
       },

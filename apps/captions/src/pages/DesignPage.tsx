@@ -18,7 +18,7 @@ import { Tip } from "@/components/design/Tip";
 import { drawingUrl, drawPage, measureWords, sourceOf, type Loaded } from "@/lib/design/draw";
 import { fillsOf, paintPictures, strokesOf } from "@/lib/design/paint";
 import { alignLayers, besideFrames, BOOLEAN_NAMES, boundsOf, carryLayer, rehome, distribute, fitView, frameOf, freshIds, hugLoose, intersects, layerName, pageName, regroup, zoomAt, ZOOM, type Align, type Rect } from "@/lib/design/hands";
-import { dupStep, FIT_PAD, PAN_STEP, tidy, turnTo } from "@/lib/design/feel";
+import { dupStep, FIT_PAD, PAN_STEP, stepLayers, tidy } from "@/lib/design/feel";
 import { resized } from "@/lib/design/resize";
 import { detached, plainOf, freshKey, instanceAround, isInstance, isMain, mainsOf, syncInstances } from "@/lib/design/components";
 import { ComponentSection } from "@/components/design/ComponentSection";
@@ -750,8 +750,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     const copies = d && d.k === k ? d.ids.map((id) => mine.find((l) => l.id === id)) : [];
     const s = d && copies.every(Boolean) && copies.length === mine.length ? dupStep(d.from, copies as Layer[]) : { dx: 0, dy: 0, turn: 0 };
     const from = [...mine];
-    // shortcut: each copy turns about its own middle; several turned about their shared middle would need their places turned too
-    const ids = put(k, mine.length, (ids) => mine.map((l, n) => ({ ...l, id: ids[n]!, x: Math.round(l.x + s.dx), y: Math.round(l.y + s.dy), rotate: s.turn ? turnTo(l.rotate ?? 0, s.turn, false) || undefined : l.rotate })), mine.at(-1)!.id);
+    const ids = put(k, mine.length, (ids) => stepLayers(mine, s).map((l, n) => ({ ...l, id: ids[n]! })), mine.at(-1)!.id);
     if (ids) dup.current = { k, from, ids };
   };
   const order = (front: boolean) => {

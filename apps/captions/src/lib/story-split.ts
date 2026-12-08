@@ -79,20 +79,112 @@ function shotCuts(frames: Signals["frames"]) {
   return out;
 }
 
-/** A steady pulse in the loudness onsets: its period in envelope steps, or null. */
-function pulse(flux: Float32Array): number | null {
-  const mean = flux.reduce((a, b) => a + b, 0) / (flux.length || 1);
-  const f = flux.map((x) => x - mean);
-  const energy = f.reduce((a, x) => a + x * x, 0);
-  if (!energy || f.length < 8 * HZ) return null;
-  let best = 0, period = 0;
-  // ponytail: plain autocorrelation over 60–200 BPM; a real beat tracker if cuts drift off the beat
-  for (let lag = 30; lag <= 100; lag++) {
-    let r = 0;
-    for (let i = 0; i + lag < f.length; i++) r += f[i] * f[i + lag];
-    if (r / energy > best) [best, period] = [r / energy, lag];
+/**
+ * Ellis-style dynamic-programming beat tracker over 60–200 BPM:
+ * estimates tempo via prior-weighted autocorrelation with sub-step parabolic refinement, then traces the
+ * globally optimal beat path through the normalized onset-strength envelope with a log-tempo penalty.
+ */
+export function trackBeats(flux: Float32Array): { bpm: number | null; beats: number[] } {
+  const n = flux.length;
+  if (n < 8 * HZ) return { bpm: null, beats: [] };
+  const smooth = new Float64Array(n);
+  let sum = 0;
+  let maxFlux = 0;
+  for (let i = 0; i < n; i++) {
+    const v = flux[i]!;
+    if (v > maxFlux) maxFlux = v;
+    const s =
+      0.25 * (flux[i - 2] ?? 0) +
+      0.5 * (flux[i - 1] ?? 0) +
+      v +
+      0.5 * (flux[i + 1] ?? 0) +
+      0.25 * (flux[i + 2] ?? 0);
+    smooth[i] = s;
+    sum += s;
   }
-  return best >= 0.25 ? period : null;
+  if (maxFlux <= 0) return { bpm: null, beats: [] };
+  const mean = sum / n;
+  const f = new Float64Array(n);
+  let energy = 0;
+  for (let i = 0; i < n; i++) {
+    const d = smooth[i]! - mean;
+    f[i] = d;
+    energy += d * d;
+  }
+  if (energy <= 0) return { bpm: null, beats: [] };
+
+  const ac = (lag: number) => {
+    let r = 0;
+    for (let i = 0; i + lag < n; i++) r += f[i]! * f[i + lag]!;
+    return r / energy;
+  };
+  let bestScore = 0;
+  let bestLag = 0;
+  let bestAc = 0;
+  for (let lag = 30; lag <= 100; lag++) {
+    const raw = ac(lag);
+    const bpm = (60 * HZ) / lag;
+    const prior = Math.exp(-0.5 * (Math.log2(bpm / 120) / 0.9) ** 2);
+    const score = raw * prior;
+    if (score > bestScore) {
+      bestScore = score;
+      bestLag = lag;
+      bestAc = raw;
+    }
+  }
+  if (bestAc < 0.25 || bestLag === 0) return { bpm: null, beats: [] };
+
+  let period = bestLag;
+  if (bestLag > 30 && bestLag < 100) {
+    const l = ac(bestLag - 1);
+    const m = bestAc;
+    const r = ac(bestLag + 1);
+    const d = l - 2 * m + r;
+    if (d < 0) period = bestLag + (0.5 * (l - r)) / d;
+  }
+
+  const oss = new Float64Array(n);
+  for (let i = 0; i < n; i++) oss[i] = flux[i]! / maxFlux;
+
+  const alpha = 2.0;
+  const cumScore = new Float64Array(n);
+  const backlink = new Int32Array(n).fill(-1);
+  const minStep = Math.max(1, Math.round(0.5 * period));
+  const maxStep = Math.round(2.0 * period);
+  const startWindow = Math.round(1.5 * period);
+
+  for (let t = 0; t < n; t++) {
+    const lo = Math.max(0, t - maxStep);
+    const hi = t - minStep;
+    let bestVal = t < startWindow ? 0 : -Infinity;
+    let bestP = -1;
+    for (let p = lo; p <= hi; p++) {
+      const ratio = Math.log((t - p) / period);
+      const val = cumScore[p]! - alpha * ratio * ratio;
+      if (val > bestVal) {
+        bestVal = val;
+        bestP = p;
+      }
+    }
+    cumScore[t] = oss[t]! + (bestP >= 0 ? bestVal : 0);
+    backlink[t] = bestP;
+  }
+
+  const tailStart = Math.max(0, n - startWindow);
+  let end = tailStart;
+  for (let t = tailStart + 1; t < n; t++) {
+    if (cumScore[t]! > cumScore[end]! || (cumScore[t] === cumScore[end] && oss[t]! > oss[end]!)) end = t;
+  }
+  const idxs: number[] = [];
+  for (let cur = end; cur >= 0; cur = backlink[cur]!) idxs.push(cur);
+  idxs.reverse();
+
+  const beats = idxs.map((at) => Math.max(0, at - 2) / HZ);
+  const ibis: number[] = [];
+  for (let i = 1; i < idxs.length; i++) ibis.push(idxs[i]! - idxs[i - 1]!);
+  const medStep = ibis.length ? median(ibis) : period;
+  const bpm = medStep > 0 ? Math.round((60 * HZ) / medStep) : Math.round((60 * HZ) / period);
+  return { bpm, beats };
 }
 
 export function analyse(sig: Signals): Analysis {
@@ -124,21 +216,7 @@ export function analyse(sig: Signals): Analysis {
   }
 
   const flux = db.map((v, i) => (i < 2 || flat ? 0 : Math.min(20, Math.max(0, v - db[i - 2]))));
-  const period = pulse(flux);
-  const beats: number[] = [];
-  if (period) {
-    let phase = 0, top = -1;
-    for (let p = 0; p < period; p++) {
-      let s = 0;
-      for (let i = p; i < flux.length; i += period) s += flux[i];
-      if (s > top) [top, phase] = [s, p];
-    }
-    for (let i = phase; i < flux.length; i += period) {
-      let at = i;
-      for (let k = Math.max(0, i - 3); k <= Math.min(flux.length - 1, i + 3); k++) if (flux[k] > flux[at]) at = k;
-      beats.push(Math.max(0, at - 2) / HZ); // the start of the rise
-    }
-  }
+  const { bpm, beats } = trackBeats(flux);
 
   const shots = shotCuts(sig.frames);
   const spots: Spot[] = [];
@@ -168,7 +246,7 @@ export function analyse(sig: Signals): Analysis {
     spots: spots.filter((s) => s.t > 0.3 && s.t < duration - 0.3).sort((a, b) => a.t - b.t),
     shots: shots.length,
     pauses: pauses.length,
-    bpm: period ? Math.round((60 * HZ) / period) : null,
+    bpm,
   };
 }
 

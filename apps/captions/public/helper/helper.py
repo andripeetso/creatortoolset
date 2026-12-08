@@ -19,6 +19,7 @@ import errno
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import queue
@@ -315,13 +316,94 @@ class Runner:
             segs, info = m.transcribe(pcm, word_timestamps=True, language=languages[0] if len(languages) == 1 else None)
             words = [{"text": w.word.strip(), "start": w.start, "end": w.end} for s in segs for w in (s.words or []) if w.word.strip()]
             return {"words": words, "language": info.language}
-        # Parakeet hears English only (the server sends it English only); in pieces, so a long recording fits in memory.
-        # ponytail: a word cut by a piece's edge comes back as two; cut at silences (onnx-asr's VAD) if that shows in transcripts
-        words, piece = [], 16000 * 120
-        for at in range(0, len(pcm), piece):
-            res = m.recognize(pcm[at:at + piece], sample_rate=16000)
-            words += parakeet_words(res, at / 16000)
+        # Parakeet hears English only (the server sends it English only); cut at silences so a long recording fits in memory without splitting words.
+        words = []
+        for start, end in split_pcm_at_silence(pcm, sample_rate=16000):
+            res = m.recognize(pcm[start:end], sample_rate=16000)
+            words += parakeet_words(res, start / 16000)
         return {"words": words, "language": "en"}
+
+
+def _window_rms(pcm, start, end, win, hop):
+    """RMS energy of `win`-sample windows centered at `start, start+hop, ..., end`."""
+    half = win // 2
+    lo = max(0, start - half)
+    hi = min(len(pcm), end - half + win)
+    seg = pcm[lo:hi]
+    nseg = len(seg)
+    if hasattr(seg, "dtype"):
+        import numpy as np
+        sq = np.asarray(seg, dtype=np.float64) ** 2
+        cs = np.concatenate(([0.0], np.cumsum(sq)))
+        offs = np.arange(start, end + 1, hop, dtype=np.int64)
+        l_idx = np.clip(offs - half - lo, 0, nseg)
+        r_idx = np.clip(l_idx + win, 0, nseg)
+        cnt = np.maximum(1, r_idx - l_idx)
+        return offs.tolist(), np.sqrt(np.maximum(0.0, (cs[r_idx] - cs[l_idx]) / cnt)).tolist()
+    cs = [0.0] * (nseg + 1)
+    acc = 0.0
+    for i, v in enumerate(seg):
+        fv = float(v)
+        acc += fv * fv
+        cs[i + 1] = acc
+    offs, rms = [], []
+    for c in range(start, end + 1, hop):
+        l_idx = max(0, min(nseg, c - half - lo))
+        r_idx = max(0, min(nseg, l_idx + win))
+        cnt = max(1, r_idx - l_idx)
+        offs.append(c)
+        rms.append(math.sqrt(max(0.0, (cs[r_idx] - cs[l_idx]) / cnt)))
+    return offs, rms
+
+
+def split_pcm_at_silence(pcm, sample_rate=16000, target_s=120, search_s=15, win_ms=200, hop_ms=20):
+    """Partition `pcm` into contiguous `(start, end)` sample slices, cutting inside quiet gaps near `target_s`."""
+    n = len(pcm)
+    if n == 0:
+        return []
+    target = max(1, int(round(target_s * sample_rate)))
+    search = max(0, int(round(search_s * sample_rate)))
+    win = max(1, int(round(win_ms * sample_rate / 1000)))
+    hop = max(1, int(round(hop_ms * sample_rate / 1000)))
+    slices = []
+    at = 0
+    while at < n:
+        if n - at <= target:
+            slices.append((at, n))
+            break
+        ideal = at + target
+        lo = max(at + max(win, target // 4), ideal - search)
+        hi = min(n - max(win, min(sample_rate, target // 4)), ideal + search)
+        if lo >= hi:
+            cut = ideal
+        else:
+            offs, rms = _window_rms(pcm, lo, hi, win, hop)
+            min_r, max_r = min(rms), max(rms)
+            if max_r - min_r <= 1e-6 * max(1.0, max_r):
+                cut = ideal
+            else:
+                thr = min_r + (max_r - min_r) * 0.05
+                # Pick the widest quiet valley (breaking ties toward `ideal`) and cut at its midpoint.
+                best = None  # (run_len, -dist_to_ideal, mid_sample)
+                i = 0
+                m = len(rms)
+                while i < m:
+                    if rms[i] <= thr:
+                        j = i
+                        while j + 1 < m and rms[j + 1] <= thr:
+                            j += 1
+                        mid = offs[(i + j) // 2]
+                        cand = (j - i + 1, -abs(mid - ideal), mid)
+                        if best is None or cand > best:
+                            best = cand
+                        i = j + 1
+                    else:
+                        i += 1
+                cut = best[2] if best is not None else ideal
+        cut = max(at + 1, min(n, cut))
+        slices.append((at, cut))
+        at = cut
+    return slices
 
 
 def parakeet_words(res, offset):

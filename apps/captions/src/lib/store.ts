@@ -8,6 +8,7 @@ import {
   type ProjectSaveState,
 } from "./persistence-status";
 import { extractAudio } from "./audio";
+import { serverWaveUrl } from "./waveform";
 import { alignDocumentTokens } from "./align";
 import { applyMasterToClip } from "./applyMaster";
 import {
@@ -1469,10 +1470,8 @@ export function captionThisVideo(file: File): boolean {
 
 export const useStudio = create<StudioState>((rawSet, get) => {
   // Fill gaps holds through every rebuild: any new set of captions is
-  // filled while the clip's style has it on. Hand-dragged edges go through
-  // rawSet (updateCueTimes) and stay where they were put.
-  // ponytail: the iPhone app's re-layout (api/caption-layout.ts) doesn't
-  // know the flag; fill there too if it ever re-lays out a filled clip.
+  // filled while the clip's style has it on (matching api/caption-layout.ts).
+  // Hand-dragged edges go through rawSet (updateCueTimes) and stay where they were put.
   const set = (
     partial: Partial<StudioState> | ((s: StudioState) => Partial<StudioState>),
   ) =>
@@ -2002,7 +2001,7 @@ export const useStudio = create<StudioState>((rawSet, get) => {
     const clipId = get().activeClipId;
     // A video still only on this computer is decoded when its transcription starts, not before. And a read already
     // under way for this clip is the one: a second call would stop it and download the whole video again.
-    if (get().pcm || !url || url.startsWith("blob:")) return;
+    if (get().pcm || get().peaks || !url || url.startsWith("blob:")) return;
     if (clipId && activeAudioPreparation?.clipId === clipId) return;
     const controller = new AbortController();
     if (clipId) {
@@ -2012,7 +2011,29 @@ export const useStudio = create<StudioState>((rawSet, get) => {
     // the clip is what the result belongs to: its address may change under the read (the editing copy arriving)
     const shown = () => get().activeClipId === clipId;
     try {
-      // ponytail: the whole editing copy is downloaded for its sound; a server-made waveform if long videos make this heavy
+      // Prefer compact server-made waveform peaks JSON (~2-16 KB) so long videos never need a full proxy download.
+      const peaksUrl = serverWaveUrl(url);
+      if (peaksUrl) {
+        try {
+          const pRes = await fetch(peaksUrl, { signal: controller.signal });
+          if (pRes.ok) {
+            const data = (await pRes.json()) as { peaks?: unknown; duration?: unknown };
+            if (Array.isArray(data?.peaks)) {
+              if (!shown()) return;
+              const peaks = Float32Array.from(data.peaks, (v) => {
+                const n = Number(v);
+                return Number.isFinite(n) && n > 0 ? n : 0;
+              });
+              const dur = Number(data.duration);
+              set({ peaks, duration: get().duration || (dur > 0 ? dur : 0) });
+              return;
+            }
+          }
+        } catch {
+          if (controller.signal.aborted) return;
+          // fall back to full video decode below
+        }
+      }
       const res = await fetch(url, { signal: controller.signal });
       // not on the server (yet): nothing is known about the clip's sound, and a new address for it is asked again
       if (!res.ok) return;

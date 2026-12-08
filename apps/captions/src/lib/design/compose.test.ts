@@ -474,4 +474,35 @@ describe("follow-ups 2: a picture in an effect's piece, clip only on a box", () 
     expect(paint("#ff0000")[0]).toBeGreaterThan(200);
     expect(paint("#0000ff")[2]).toBeGreaterThan(200);
   });
+
+  it("a masked layer with a blend mode blends with the backdrop under the mask, and stays clipped to the mask", () => {
+    const mask = { id: "m", type: "shape", shape: "rect", fill: "#000000", x: 10, y: 10, w: 30, h: 30, mask: "alpha" } as Layer;
+    const screen = { id: "g", type: "shape", shape: "rect", fill: "#00ff00", blend: "screen", x: 0, y: 0, w: W, h: H } as Layer;
+    const CYAN = [0, 255, 255, 255];
+    for (const exact of [true, false]) {
+      // over the page background
+      const overPage = draw([mask, screen], { background: "#0000ff" }, 1, exact);
+      expect(overPage.at(25, 25), `page inside exact=${exact}`).toEqual(CYAN);
+      expect(overPage.at(60, 25), `page outside exact=${exact}`).toEqual(BLUE);
+      // over a shape drawn before the mask
+      const under = { id: "u", type: "shape", shape: "rect", fill: "#0000ff", x: 0, y: 0, w: W, h: H } as Layer;
+      const overShape = draw([under, mask, screen], { background: "#ffffff" }, 1, exact);
+      expect(overShape.at(25, 25), `shape inside exact=${exact}`).toEqual(CYAN);
+      expect(overShape.at(60, 25), `shape outside exact=${exact}`).toEqual(BLUE);
+    }
+  });
+
+  it("a masked layer with background blur blurs the backdrop behind the mask, not an empty offscreen sheet", () => {
+    const dark = { id: "dark", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 40, h: H } as Layer;
+    const mask = { id: "m", type: "shape", shape: "rect", fill: "#000000", x: 20, y: 10, w: 30, h: 40, mask: "alpha" } as Layer;
+    const glass = { id: "glass", type: "shape", shape: "rect", fill: "#ffffff00", x: 0, y: 0, w: W, h: H, effects: [{ type: "background-blur", blur: 8 }] } as Layer;
+    for (const exact of [true, false]) {
+      const res = draw([dark, mask, glass], { background: "#ffffff" }, 1, exact);
+      // inside the mask, just right of the black/white edge: dark blurs into white
+      expect(res.at(42, 30)[0], `inside exact=${exact}`).toBeLessThan(230);
+      // outside the mask (below y=50), just right of the edge: untouched white
+      expect(res.at(42, 55), `outside exact=${exact}`).toEqual(WHITE);
+    }
+  });
 });
+

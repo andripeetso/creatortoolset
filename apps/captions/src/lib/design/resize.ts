@@ -1,4 +1,4 @@
-import type { DesignPage, Layer, Pin } from "../../../contracts/design";
+import type { DesignPage, ImageLayer, Layer, Pin } from "../../../contracts/design";
 import { withFills } from "./paint";
 import { retext } from "./runs";
 import { everyLayer, mapLayers } from "./tree";
@@ -15,8 +15,29 @@ interface Rect {
   h: number;
 }
 export type Placed = { x: number; y: number; w: number; h: number; pin?: Pin };
+export type PictureSize = { width: number; height: number };
+export type PictureSizes = ReadonlyMap<string, PictureSize>;
 
 const round = (n: number) => Math.round(n * 100) / 100;
+const part4 = (n: number) => Math.round(n * 1e4) / 1e4;
+
+/** The part of its picture a picture layer shows, as fractions of it (its `crop`, or what its fit, zoom and focus show); null where the box shows more than the picture (a fitted one with room round it). */
+export function shownPart(l: ImageLayer, pic: PictureSize): NonNullable<ImageLayer["crop"]> | null {
+  if (l.crop) return l.crop;
+  const k = (l.fit === "cover" ? Math.max(l.w / pic.width, l.h / pic.height) : Math.min(l.w / pic.width, l.h / pic.height)) * (l.zoom ?? 1);
+  const dw = pic.width * k;
+  const dh = pic.height * k;
+  const c = { x: (-(l.w - dw) * (l.focus?.x ?? 0.5)) / dw, y: (-(l.h - dh) * (l.focus?.y ?? 0.5)) / dh, w: l.w / dw, h: l.h / dh };
+  const e = 1e-3;
+  return c.x < -e || c.y < -e || c.x + c.w > 1 + e || c.y + c.h > 1 + e ? null : { x: part4(Math.max(0, c.x)), y: part4(Math.max(0, c.y)), w: part4(Math.min(1, c.w)), h: part4(Math.min(1, c.h)) };
+}
+
+/** A picture layer resized from `was`: the part of the picture it showed is stretched to its new box, never cut again (a fitted one with room round it fits again). */
+export function stretched(was: ImageLayer, now: ImageLayer, pic: PictureSize | undefined): ImageLayer {
+  if (!pic?.width || !pic.height || now.crop || Math.abs(now.w / now.h - was.w / was.h) < 1e-3) return now;
+  const c = shownPart(was, pic);
+  return c ? { ...now, crop: c } : now;
+}
 
 /** One side of a layer (`at`, `size`) in a frame `from` long that is now `to` long, as `mode` pins it. */
 export function pinAxis(mode: string | undefined, at: number, size: number, from: number, to: number): [number, number] {
@@ -75,7 +96,7 @@ function scaled<L extends Layer>(l: L, k: number): L {
  * frame's left edge moves the frame's corner under it; `"share"` (a copy in another size) places it by its share of
  * the frame, as shareAxis says.
  */
-export function placeLayers<L extends Placed>(layers: readonly L[], from: Rect, to: Rect, unpinned: "stay" | "share"): L[] {
+export function placeLayers<L extends Placed>(layers: readonly L[], from: Rect, to: Rect, unpinned: "stay" | "share", pics?: PictureSizes): L[] {
   const sx = from.w > 0 ? to.w / from.w : 1;
   const sy = from.h > 0 ? to.h / from.h : 1;
   const k = Math.min(sx, sy);
@@ -87,7 +108,7 @@ export function placeLayers<L extends Placed>(layers: readonly L[], from: Rect, 
     const free = (at: number, size: number, a: number, b: number, shift: number): [number, number] => (unpinned === "stay" ? [at - shift, size] : shareAxis(at, size, a, b, k));
     const [x, w] = pin.x ? pinAxis(pin.x, l.x, l.w, from.w, to.w) : free(l.x, l.w, from.w, to.w, dx);
     const [y, h] = pin.y ? pinAxis(pin.y, l.y, l.h, from.h, to.h) : free(l.y, l.h, from.h, to.h, dy);
-    const moved = fitContents(l, { ...l, x: round(x), y: round(y), w: round(w), h: round(h) }, unpinned);
+    const moved = fitContents(l, { ...l, x: round(x), y: round(y), w: round(w), h: round(h) }, unpinned, pics);
     // a copy scales what a layer draws with it when the layer was scaled whole (no side pinned or stretched across)
     const across = (at: number, size: number, of: number) => at <= 0 && at + size >= of;
     const whole = unpinned === "share" && !pin.x && !pin.y && !across(l.x, l.w, from.w) && !across(l.y, l.h, from.h);
@@ -98,25 +119,28 @@ export function placeLayers<L extends Placed>(layers: readonly L[], from: Rect, 
 /**
  * A container (contracts/design.ts GroupLayer) given a new size: its layers follow it. A box's layers follow its edges
  * by their pins (unpinned they stay where they are in it); a plain group's grow and shrink with it; in a copy of another
- * size (`share`) both are placed as a frame's are. Anything else, and a container of the same size, as it is.
+ * size (`share`) both are placed as a frame's are. When `pics` is given, any resized picture keeps the part it showed
+ * stretched to its new box instead of refitting. Anything else, and a layer of the same size, as it is.
  */
-export function fitContents<L extends Placed>(was: Placed, now: L, unpinned: "stay" | "share" = "stay"): L {
+export function fitContents<L extends Placed>(was: Placed, now: L, unpinned: "stay" | "share" = "stay", pics?: PictureSizes): L {
+  if (!("type" in now) || (was.w === now.w && was.h === now.h)) return now;
   const g = now as unknown as Layer;
-  if (!("type" in now) || g.type !== "group" || (was.w === now.w && was.h === now.h)) return now;
+  if (g.type === "image") return pics ? (stretched(was as unknown as ImageLayer, g, pics.get(g.picture)) as unknown as L) : now;
+  if (g.type !== "group") return now;
   const from = { w: was.w, h: was.h };
   const to = { w: now.w, h: now.h };
   // in an auto layout box only what lies out of its flow follows the pins; the layout places the rest (layout.ts)
   if (g.box && g.layout) {
     const k = Math.min(to.w / (from.w || 1), to.h / (from.h || 1));
-    return { ...now, layers: g.layers.map((l) => (l.absolute ? placeLayers([l], from, to, unpinned)[0]! : unpinned === "share" ? scaled({ ...l, w: round(l.w * k), h: round(l.h * k) }, k) : l)) };
+    return { ...now, layers: g.layers.map((l) => (l.absolute ? placeLayers([l], from, to, unpinned, pics)[0]! : unpinned === "share" ? scaled({ ...l, w: round(l.w * k), h: round(l.h * k) }, k) : l)) };
   }
   const inner =
     unpinned === "share" || g.box
-      ? placeLayers(g.layers, from, to, unpinned)
+      ? placeLayers(g.layers, from, to, unpinned, pics)
       : g.layers.map((l) => {
           const [x, w] = pinAxis("scale", l.x, l.w, from.w, to.w);
           const [y, h] = pinAxis("scale", l.y, l.h, from.h, to.h);
-          return fitContents(l, { ...l, x: round(x), y: round(y), w: round(w), h: round(h) });
+          return fitContents(l, { ...l, x: round(x), y: round(y), w: round(w), h: round(h) }, "stay", pics);
         });
   return { ...now, layers: inner };
 }

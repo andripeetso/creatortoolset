@@ -12,6 +12,8 @@ import {
   peakRate,
   peaks,
   scaleOf,
+  serverWaveUrl,
+  waveLevels,
   wavePath,
   wavePeaks,
 } from "./waveform";
@@ -235,6 +237,23 @@ describe("a video file's waveform", () => {
     await expect(levels("/cap/permanent-skip.mp4")).rejects.toThrow("too big");
     await expect(idleLevels("/cap/permanent-skip.mp4")).rejects.toThrow("too big");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives server waveform/peaks endpoints from media URLs and supports duration-based peaks JSON", async () => {
+    expect(serverWaveUrl("/api/library/media/v123/play", "/custom/wave")).toBe("/custom/wave");
+    expect(serverWaveUrl("/api/library/media/v123/play")).toBe("/api/library/media/v123/wave");
+    expect(serverWaveUrl("/api/library/media/v123/play?t=1")).toBe("/api/library/media/v123/wave?t=1");
+    expect(serverWaveUrl("/api/review/assets/a1/v/2/play?c=9")).toBe("/api/review/assets/a1/v/2/peaks?c=9");
+    expect(serverWaveUrl("/api/projects/p1/clips/c1/video?ready=1")).toBe("/api/projects/p1/clips/c1/peaks?ready=1");
+    expect(serverWaveUrl("blob:local")).toBeNull();
+    expect(serverWaveUrl("/raw/file.mp4")).toBeNull();
+    expect(serverWaveUrl(null)).toBeNull();
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ duration: 2, peaks: [0.2, 0.4, 0.8, 0.6] }), { status: 200 })));
+    const lvl = await waveLevels("/api/projects/p1/clips/c1/peaks");
+    expect(lvl.perSecond).toBe(2);
+    expect(lvl.peak.length).toBe(4);
+    expect(peakRate(lvl.peak)).toBe(2);
   });
 });
 

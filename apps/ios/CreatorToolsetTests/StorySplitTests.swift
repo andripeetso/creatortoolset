@@ -58,4 +58,35 @@ final class StorySplitTests: XCTestCase {
         XCTAssertLessThanOrEqual(lengths.max() ?? 0, 21)
         XCTAssertGreaterThanOrEqual(lengths.min() ?? 0, 19)
     }
+
+    func testTracksDriftingTempoAndBridgesQuietBar() {
+        let duration = 30
+        var db = [Float](repeating: -40, count: duration * hz)
+        var trueBeats: [Double] = []
+        var t = 0.25
+        var idx = 0
+        while t < Double(duration) - 0.3 {
+            trueBeats.append(t)
+            let isQuietBar = idx >= 24 && idx < 28
+            if !isQuietBar {
+                let at = Int((t * Double(hz)).rounded())
+                fill(&db, -10, at, at + 8)
+            }
+            let frac = t / Double(duration)
+            let period = 0.5 + 0.036 * frac // 120 -> 112 BPM
+            t += period
+            idx += 1
+        }
+        let frames = (0..<(duration * 30)).map { StorySplit.Frame(t: Double($0) / 30, diff: 0.004) }
+        let a = StorySplit.analyse(.init(duration: Double(duration), frames: frames, db: db))
+        XCTAssertGreaterThanOrEqual(a.bpm ?? 0, 112)
+        XCTAssertLessThanOrEqual(a.bpm ?? 999, 120)
+        let beatSpots = a.spots.filter { $0.why == .beat }.map(\.t)
+        let lateTrue = trueBeats.filter { $0 > 20 && $0 < Double(duration) - 0.5 }
+        XCTAssertGreaterThanOrEqual(lateTrue.count, 14)
+        let matched = lateTrue.filter { tb in beatSpots.contains { abs($0 - tb) <= 0.04 } }.count
+        XCTAssertGreaterThanOrEqual(Double(matched) / Double(lateTrue.count), 0.85)
+        let bridged = beatSpots.filter { $0 > 12.5 && $0 < 14.6 }
+        XCTAssertGreaterThanOrEqual(bridged.count, 3)
+    }
 }

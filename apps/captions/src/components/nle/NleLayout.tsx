@@ -141,7 +141,7 @@ function WindowButton({ on, icon, label, keys, onClick }: { on: boolean; icon: R
  * every tool shows (`full`: outside chat mode, or a side panel open), to draw a smaller one when not.
  */
 export function NleLayout({ media, viewer, inspector, timeline, panelKeys, center, chat, side, frame }: {
-  media: ReactNode | null; viewer: ReactNode; inspector: ReactNode; timeline: ReactNode | ((full: boolean) => ReactNode);
+  media: ReactNode | null; viewer: ReactNode; inspector: ReactNode; timeline: ReactNode | ((full: boolean, sideShown: boolean) => ReactNode);
   /** the middle of the window-button bar, where Resolve has the project's name: the timeline's save */
   center?: ReactNode;
   panelKeys?: MutableRefObject<((p: keyof Open, on?: boolean) => void) | null>;
@@ -182,12 +182,16 @@ export function NleLayout({ media, viewer, inspector, timeline, panelKeys, cente
   const [room, setRoom] = useState({ w: 0, h: 0 });
   useLayoutEffect(() => {
     const el = row.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => setRoom({ w: el.clientWidth, h: el.clientHeight }));
+    if (!el) return;
+    const measure = () => setRoom((prev) => (prev.w === el.clientWidth && prev.h === el.clientHeight ? prev : { w: el.clientWidth, h: el.clientHeight }));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
   const besideW = side && !full && frame ? viewerBeside(room, frame) : null;
+  const sideShown = besideW !== null;
   const allTools = () => setOpen(() => keepOpen({ media: !full, inspector: !full }));
   if (panelKeys) panelKeys.current = toggle;
   const box = useRef<HTMLDivElement>(null);
@@ -249,7 +253,7 @@ export function NleLayout({ media, viewer, inspector, timeline, panelKeys, cente
           </>
         )}
         <div data-narrow={besideW !== null && besideW < VIEWER_NARROW ? "" : undefined} className={cn("flex min-w-0", besideW === null ? "flex-1" : "shrink-0")} style={besideW === null ? undefined : { width: besideW }}>{viewer}</div>
-        {besideW !== null && <div className="ml-1 flex min-w-0 flex-1">{side}</div>}
+        {sideShown && <div className="ml-1 flex min-w-0 flex-1">{side}</div>}
         <div className={cn("flex", !open.inspector && "hidden")} onPointerDownCapture={begin}>
           <Splitter dir="x" label="Inspector width" onDrag={(d) => set({ inspector: from.current.inspector - d })} onDone={done} />
         </div>
@@ -258,7 +262,7 @@ export function NleLayout({ media, viewer, inspector, timeline, panelKeys, cente
       <div className="flex" onPointerDownCapture={begin}>
         <Splitter dir="y" label="Timeline height" onDrag={(d) => set({ top: from.current.top + d / height() })} onDone={done} />
       </div>
-      <div className="flex min-h-0 flex-1">{typeof timeline === "function" ? timeline(full) : timeline}</div>
+      <div className="flex min-h-0 flex-1">{typeof timeline === "function" ? timeline(full, sideShown) : timeline}</div>
       {chat?.foot}
     </div>
   );

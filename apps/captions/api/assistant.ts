@@ -905,10 +905,15 @@ onActionDone((username, done, goOn) => {
       // reply); never one the app sent (wake): the woken reply has had its one turn
       const asked = list.slice(0, i).reverse().find((x) => x.role === "user");
       const ask = asked && !asked.woke ? asked.text : "";
-      // shortcut: a card whose reply is still being written is only cleared, its ask is not carried on; carry it from `later` if that bites
-      if (!goOn || !ask || i !== list.length - 1 || m.status === "thinking") return;
+      if (!goOn || !ask || i !== list.length - 1) return;
       const context = chatContextOf(chat);
-      carryOn(conv, list, { text: goOn.say(ask) }, { url: goOn.url, admin: goOn.admin, ...(chat.ai ? { ai: chat.ai } : {}), ...(context ? { context } : {}) });
+      const go: Resume = { url: goOn.url, admin: goOn.admin, ...(chat.ai ? { ai: chat.ai } : {}), ...(context ? { context } : {}) };
+      if (m.status === "thinking") {
+        const later = getLater();
+        later.set(m.id, [...(later.get(m.id) ?? []), { idStart: `action:${m.id}`, carry: { text: goOn.say(ask), go } }]);
+        return;
+      }
+      carryOn(conv, list, { text: goOn.say(ask) }, go);
     });
   }
   if (!changed) return;
@@ -1005,7 +1010,7 @@ export function unattended(username: string, turn: string): boolean {
  * Lines waiting for a reply that is still being written in their chat, by that reply's id (said when it ends).
  * ponytail: in memory, so a line waiting for a reply that goes on after a restart is never said; the work's own card still shows its end. Kept in the conversation file if that is missed.
  */
-type LaterItem = { line?: AssistantMessage; idStart: string; resume?: string; wake?: boolean };
+type LaterItem = { line?: AssistantMessage; idStart: string; resume?: string; wake?: boolean; carry?: { text: string; go: Resume } };
 var _later: Map<string, LaterItem[]> | undefined;
 function getLater(): Map<string, LaterItem[]> {
   return (_later ??= new Map());
@@ -1360,21 +1365,25 @@ function sayLater(username: string, replyId: string): void {
   const conv = load(username);
   const chat = chatWith(conv, replyId);
   if (!chat) return;
-  const nextThinking = [...chat.messages].reverse().find((m) => m.status === "thinking");
+  const list = chat.messages;
+  const replyIdx = list.findIndex((x) => x.id === replyId);
+  const userAfter = replyIdx >= 0 && list.slice(replyIdx + 1).some((x) => x.role === "user");
+  const nextThinking = [...list].reverse().find((m) => m.status === "thinking");
   if (nextThinking) {
     // another reply is still thinking in this chat: hand off any items waiting on this reply and keep pendingResume/pendingWake until it finishes
-    if (items?.length) later.set(nextThinking.id, [...items, ...(later.get(nextThinking.id) ?? [])]);
+    const forward = userAfter ? items?.filter((l) => !l.carry) : items;
+    if (forward?.length) later.set(nextThinking.id, [...forward, ...(later.get(nextThinking.id) ?? [])]);
     return;
   }
   const pendingResume = chat.pendingResume;
   const pendingWake = chat.pendingWake;
   if (!items?.length && !pendingResume && !pendingWake) return;
-  const list = chat.messages;
   const now = Date.now();
   const lines = (items ?? []).flatMap((l) => (l.line ? [l.line] : []));
   if (lines.length) list.push(...lines.map((line, i) => ({ ...line, at: now + i })));
-  // the resumes or wake held back behind this reply start, as one turn, after its lines are in the chat; the caller saves and pumps
+  // the resumes, carries or wake held back behind this reply start, as one turn, after its lines are in the chat; the caller saves and pumps
   const itemResumes = (items ?? []).flatMap((l) => (l.resume ? [l.resume] : []));
+  const carries = userAfter ? [] : (items ?? []).flatMap((l) => (l.carry ? [l.carry] : []));
   const inMem = itemResumes.join("\n\n");
   const texts = pendingResume
     ? !inMem || pendingResume === inMem || pendingResume.endsWith(`\n\n${inMem}`)
@@ -1383,7 +1392,7 @@ function sayLater(username: string, replyId: string): void {
     : itemResumes;
   const shouldWake = Boolean(pendingWake) || Boolean(items?.some((l) => l.wake));
   if (texts.length) {
-    const joined = texts.join("\n\n");
+    const joined = [...texts, ...carries.map((c) => c.text)].join("\n\n");
     if (resumeChat(username, conv, list, joined)) {
       chat.pendingResume = undefined;
       chat.pendingWake = undefined;
@@ -1392,6 +1401,11 @@ function sayLater(username: string, replyId: string): void {
       chat.pendingResume = joined;
       if (shouldWake) chat.pendingWake = true;
     }
+  } else if (carries.length) {
+    const lastCarry = carries[carries.length - 1]!;
+    carryOn(conv, list, { text: carries.map((c) => c.text).join("\n\n") }, lastCarry.go);
+    chat.pendingWake = undefined;
+    void pump(username);
   } else if (shouldWake) {
     if (wake(username, conv, list)) {
       chat.pendingWake = undefined;

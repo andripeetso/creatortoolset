@@ -223,4 +223,45 @@ describe("index and descriptions", () => {
     const size = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", out]).toString().trim();
     expect(size).toBe(`${4 * 264},${2 * 152}`);
   });
+
+  it("paginates describeShots past MAX_SHEETS when allSheets is requested without discarding earlier shots", async () => {
+    const { MAX_ALL_SHEETS } = await import("./index");
+    expect(MAX_ALL_SHEETS).toBeGreaterThan(8);
+    // 200 undescribed shots = ceil(200/16) = 13 contact sheets = ceil(13/6) = 3 vision calls
+    const shots = Array.from({ length: 200 }, (_, i) => ({ a: (i * 7.5) / 200, b: ((i + 1) * 7.5) / 200, motion: 0.5 }));
+    const index = { sources: [{ id: "ver_long", title: "Tiny Acrobatics long take", dur: 7.5, fps: 25, w: 320, h: 180, speech: false, shots }] };
+    const before = calls.length;
+    const full = await describeShots(index, { actor: "mem-a", allSheets: true }, signal);
+    expect(calls.length - before).toBe(3);
+    expect(full.sources[0]!.shots.filter((x) => x.desc)).toHaveLength(200);
+    expect(full.sources[0]!.shots[0]!.desc).toBe("shot 1");
+    expect(full.sources[0]!.shots[199]!.desc).toBe("shot 8");
+    // Second allSheets call uses the cache and makes zero new calls
+    await describeShots(full, { actor: "mem-a", allSheets: true }, signal);
+    expect(calls.length - before).toBe(3);
+  }, 120_000);
+
+  it("detects onset peaks in a quiet intro before a loud chorus via local sliding-window normalization", async () => {
+    const { peaksOf } = await import("./index");
+    // Envelope rate is SR / HOP = 22050 / 256 (~86.13 Hz): 12s quiet intro (0.05) + 12s loud chorus (1.0) at 120 BPM
+    const envRate = 22050 / 256;
+    const total = Math.round(24 * envRate);
+    const flux = new Float32Array(total);
+    for (let t = 0.5; t < 23.8; t += 0.5) {
+      const i = Math.round(t * envRate);
+      const amp = t < 12 ? 0.05 : 1.0;
+      if (i < total) flux[i] = amp;
+      if (i + 1 < total) flux[i + 1] = amp * 0.4;
+    }
+    const peakTimes = peaksOf(flux).map((f) => f / envRate);
+    const introPeaks = peakTimes.filter((t) => t >= 0.4 && t <= 11.6);
+    const chorusPeaks = peakTimes.filter((t) => t >= 12.4 && t <= 23.6);
+    // Global threshold would miss every 0.05 intro click next to 1.0 chorus clicks;
+    // local sliding-window normalization preserves beats in both quiet intro and loud chorus.
+    expect(introPeaks.length).toBeGreaterThanOrEqual(18);
+    expect(chorusPeaks.length).toBeGreaterThanOrEqual(20);
+    for (const t of introPeaks) {
+      expect(Math.abs(t * 2 - Math.round(t * 2))).toBeLessThan(0.08);
+    }
+  });
 });

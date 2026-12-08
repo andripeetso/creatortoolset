@@ -59,4 +59,18 @@ describe("a clip under the hand", () => {
     // a start pulled out earlier moves nothing after it; the clip before is cut back
     expect(settle(lane, "c", { rec: 100, len: 50 }, { rec: 70, len: 80 }, "ripple")).toEqual([{ key: "b", rec: 60, end: 70 }]);
   });
+
+  it("splits a clip covered in the middle into both its leading and trailing pieces", () => {
+    const lane = [{ key: "a", rec: 0, len: 100 }, { key: "b", rec: 120, len: 20 }];
+    // b moved onto the middle of a (30..50): a keeps 0..30 and spawns trailing piece 50..100
+    expect(settle(lane, "b", { rec: 120, len: 20 }, { rec: 30, len: 20 }, "overwrite")).toEqual([
+      { key: "a", rec: 0, end: 30 },
+      { key: "a", rec: 50, end: 100, split: true },
+    ]);
+    // works in ripple mode too when a dragged clip covers the middle of an earlier clip
+    expect(settle(lane, "b", { rec: 120, len: 20 }, { rec: 25, len: 20 }, "ripple")).toEqual([
+      { key: "a", rec: 0, end: 25 },
+      { key: "a", rec: 45, end: 100, split: true },
+    ]);
+  });
 });

@@ -219,10 +219,60 @@ export function toCodes([r, g, b, a]: [number, number, number, number], gamma: n
   return [x, y, z, a];
 }
 
-/** WebKit's display step for BT.709 video on Apple's systems (gamma 1.961, then sRGB), as present() takes the frame;
- *  0 elsewhere (the codes shown as they are). */
-export const SHOWN_GAMMA =
-  typeof navigator !== "undefined" && /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent) ? 1.961 : 0;
+/** Apple WebKit's display gamma for BT.709 video into sRGB (measured within 0.5/255 of 2D canvas). */
+export const WEBKIT_VIDEO_GAMMA = 1.961;
+/** Chromium on macOS / ColorSync shows BT.709 video with the same 1-1-1 / 1.961 CoreVideo transfer into sRGB. */
+export const CHROMIUM_MAC_VIDEO_GAMMA = 1.961;
+/** Non-Apple browsers (Linux/Windows Chromium, Firefox) show video code values directly (0 = pass-through). */
+export const DEFAULT_VIDEO_GAMMA = 0;
+
+/**
+ * Display gamma used to map BT.709 video code values into sRGB to match the host browser's `<video>` / 2D canvas:
+ * - Apple WebKit (Safari, WKWebView): 1.961
+ * - Chromium/Edge on macOS (CoreVideo BT.709 1-1-1 transfer): 1.961
+ * - Other engines/platforms: 0 (pass-through)
+ */
+export function videoGammaFor(userAgent?: string): number {
+  const ua = userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
+  if (!ua) return DEFAULT_VIDEO_GAMMA;
+  const isChromium = /Chrome|Chromium|Edg\//.test(ua);
+  const isWebKit = /AppleWebKit/.test(ua) && !isChromium;
+  if (isWebKit) return WEBKIT_VIDEO_GAMMA;
+  if (isChromium && /Macintosh|Mac OS X/.test(ua)) return CHROMIUM_MAC_VIDEO_GAMMA;
+  return DEFAULT_VIDEO_GAMMA;
+}
+
+/**
+ * Estimates the browser's effective video-to-sRGB display gamma from a paired measurement:
+ * `code` is a normalized mid-tone video code value in (0, 1) and `canvasSrgb` is the normalized
+ * sRGB channel value produced by drawing that code through the host browser's 2D canvas.
+ * Returns 0 (pass-through) when `canvasSrgb` matches `code` within tolerance or inputs are out of range.
+ */
+export function probeVideoGamma(code: number, canvasSrgb: number): number {
+  if (!(code > 0 && code < 1) || !(canvasSrgb > 0 && canvasSrgb < 1)) return 0;
+  if (Math.abs(canvasSrgb - code) < 0.004) return 0;
+  const linear = canvasSrgb <= 0.04045 ? canvasSrgb / 12.92 : ((canvasSrgb + 0.055) / 1.055) ** 2.4;
+  if (!(linear > 0 && linear < 1)) return 0;
+  const gamma = Math.log(linear) / Math.log(code);
+  return Number.isFinite(gamma) && gamma > 0.5 && gamma < 4 ? Math.round(gamma * 1000) / 1000 : 0;
+}
+
+let videoGammaOverride: number | null = null;
+
+/** Sets (or clears with `null`) an explicit runtime-calibrated video transfer gamma override. */
+export function setVideoGammaOverride(gamma: number | null): void {
+  videoGammaOverride = gamma !== null && Number.isFinite(gamma) && gamma >= 0 ? gamma : null;
+}
+
+/** Resolves the effective display gamma: explicit option > runtime override > UA table (`videoGammaFor`). */
+export function resolveVideoGamma(override?: number, userAgent?: string): number {
+  if (typeof override === "number" && Number.isFinite(override) && override >= 0) return override;
+  if (videoGammaOverride !== null) return videoGammaOverride;
+  return videoGammaFor(userAgent);
+}
+
+/** Default display step for BT.709 video on the current browser (0 = pass-through). */
+export const SHOWN_GAMMA = videoGammaFor();
 
 /** What a 2D canvas filter string asks for that this stage draws: invert(1) and blur(Npx). */
 export function filterOf(f: string): { invert: boolean; blur: number } {
@@ -247,8 +297,8 @@ export type GlStage = {
   scopes(w: number, h: number): [ImageData, ImageData] | null;
   /** lets go of a source's texture (its element is gone) */
   forget(src: CanvasImageSource): void;
-  /** a decoded frame (a VideoFrame, not closed here) drawn upright into a texture of its own, `w`×`h`, turned `turn` degrees clockwise */
-  keep(frame: VideoFrame, turn: number, w: number, h: number): KeptPicture | null;
+  /** a decoded frame (a VideoFrame or ImageBitmap, not closed here) drawn upright into a texture of its own, `w`×`h`, turned `turn` degrees clockwise */
+  keep(frame: VideoFrame | ImageBitmap, turn: number, w: number, h: number): KeptPicture | null;
   dispose(): void;
 };
 type Rect = [number, number, number, number];
@@ -259,7 +309,7 @@ export type GlPainter = Painter & {
 };
 
 /** The stage, or null where WebGL 2 is not to be had. */
-export function glStage(): GlStage | null {
+export function glStage(opts?: { shownGamma?: number }): GlStage | null {
   const canvas = document.createElement("canvas");
   // the drawn frame is kept between draws, so a read later (Design on This Frame copies the viewer's canvas) gets the
   // picture, not a blank: the canvas is only the viewer's size, so keeping it costs about nothing
@@ -332,9 +382,7 @@ export function glStage(): GlStage | null {
     return t;
   };
   const onScreen: Target = { fb: null, tex: null, w: 1, h: 1 };
-  // shortcut: WebKit on Apple's systems shows BT.709 video with gamma 1.961 into sRGB (measured: within 0.5/255 on
-  // average of its 2D canvas); another browser is taken to show the codes as they are. Measure Chrome's if it matters.
-  const shownGamma = SHOWN_GAMMA;
+  const shownGamma = resolveVideoGamma(opts?.shownGamma);
   const use = (t: Target) => {
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
     gl.viewport(0, 0, t.w, t.h);
@@ -482,9 +530,9 @@ export function glStage(): GlStage | null {
   // a frame drawn through the same picture shader as a video is, turned and scaled into a texture of its own (RGBA8, first
   // row on top, as a video's): the frame's own texture is one reused upload
   let inTex: WebGLTexture | null = null;
-  const keep = (frame: VideoFrame, turn: number, w: number, h: number): KeptPicture | null => {
+  const keep = (frame: VideoFrame | ImageBitmap, turn: number, w: number, h: number): KeptPicture | null => {
     if (lost || tainted || w < 1 || h < 1) return null;
-    const [fw, fh] = [frame.displayWidth, frame.displayHeight];
+    const [fw, fh] = "displayWidth" in frame ? [frame.displayWidth, frame.displayHeight] : [frame.width, frame.height];
     inTex ??= gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, inTex);

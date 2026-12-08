@@ -477,4 +477,45 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     }
     expect(jobs).toHaveLength(11);
   });
+
+  it("defers onActionDone carry-on while the reply is still thinking and dispatches it once the reply finishes", async () => {
+    const { noteAction } = await import("./assistant");
+    const { actionDone } = await import("./lib/action-done");
+    const cookie = await cookieOf("rita");
+    const t = await sent(cookie, "Sort Tiny Acrobatics footage into the library");
+    const open = await viewOf(cookie);
+    const replyId = open.messages.at(-1)!.id;
+    const before = open.messages.length;
+
+    noteAction("rita", replyId, {
+      kind: "library",
+      title: "Pick a folder",
+      why: "Needs a library folder first",
+      actions: [{ id: "retry", label: "Try again" }],
+    });
+    expect((await messagesOf(cookie)).at(-1)!.action?.kind).toBe("library");
+
+    // Goal is reached while the reply is still thinking: card clears immediately, no double turn starts yet
+    actionDone("rita", (a) => a.kind === "library", {
+      say: (ask) => `Library is ready now. Carry on: ${ask}`,
+      url: "https://tiny.example",
+      admin: false,
+    });
+    const mid = await messagesOf(cookie);
+    expect(mid).toHaveLength(before);
+    expect(mid.at(-1)!.action).toBeUndefined();
+    expect(mid.at(-1)!.status).toBe("thinking");
+
+    // Once the in-flight reply finishes, the queued carry-on turn launches automatically
+    await finish(t.id, "Waiting for the library folder.");
+    const next = await claim();
+    expect(next.user).toContain("Library is ready now. Carry on: Sort Tiny Acrobatics footage into the library");
+    const after = await messagesOf(cookie);
+    expect(after.at(-2)).toMatchObject({
+      role: "user",
+      internal: true,
+      text: "Library is ready now. Carry on: Sort Tiny Acrobatics footage into the library",
+    });
+    await finish(next.id, "Sorted.");
+  });
 });

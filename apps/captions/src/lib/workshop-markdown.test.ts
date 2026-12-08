@@ -122,11 +122,29 @@ describe("custom frontmatter", () => {
     expect(formatDay("2026-03-05", "[Day] DD, ddd MMM")).toBe("Day 05, Thu Mar");
   });
 
-  it("fills a template, quoting a whole value only where YAML needs it, and leaves an unknown name as written", async () => {
+  it("fills a template, quoting a whole value or interpolated scalar where YAML needs it, and leaves an unknown name as written", async () => {
     const { fillFrontmatter } = await import("./workshop-markdown");
     const vars = { title: "Why: sleep matters", media: "🎞️ Reel", caption: "one\ntwo", hook: "", status: "✅ Published", tag: "#first" };
     expect(fillFrontmatter("title: {{title}}\ntags:\n  - {{media}}\n  - {{tag}}\nabout: on {{title}} here\ncap: {{caption}}\nhook: {{hook}}\nbad: {{nope}}\nselector.Status: {{status}}", vars)).toBe(
-      'title: "Why: sleep matters"\ntags:\n  - 🎞️ Reel\n  - "#first"\nabout: on Why: sleep matters here\ncap: "one\\ntwo"\nhook:\nbad: {{nope}}\nselector.Status: ✅ Published',
+      'title: "Why: sleep matters"\ntags:\n  - 🎞️ Reel\n  - "#first"\nabout: "on Why: sleep matters here"\ncap: "one\\ntwo"\nhook:\nbad: {{nope}}\nselector.Status: ✅ Published',
     );
+  });
+
+  it("quotes YAML-special interpolations inside longer lines, escapes inside already-quoted values, and handles flow collections", async () => {
+    const { fillFrontmatter } = await import("./workshop-markdown");
+    const vars = {
+      plain: "Tiny Acrobatics",
+      colon: "Part 1: intro",
+      hash: "topic #1",
+      quoted: 'Say "hi" & don\'t blink',
+      flow: "[a, b]",
+    };
+    expect(fillFrontmatter("note: By {{plain}} today", vars)).toBe("note: By Tiny Acrobatics today");
+    expect(fillFrontmatter("note: Episode {{colon}} live", vars)).toBe('note: "Episode Part 1: intro live"');
+    expect(fillFrontmatter("note: Watch {{hash}}", vars)).toBe('note: "Watch topic #1"');
+    expect(fillFrontmatter("note: {{flow}} tail", vars)).toBe('note: "[a, b] tail"');
+    expect(fillFrontmatter('double: "Title: {{quoted}}"', vars)).toBe('double: "Title: Say \\"hi\\" & don\'t blink"');
+    expect(fillFrontmatter("single: 'Title: {{quoted}}'", vars)).toBe("single: 'Title: Say \"hi\" & don''t blink'");
+    expect(fillFrontmatter("tags: [{{plain}}, {{colon}}, {{hash}}]", vars)).toBe('tags: [Tiny Acrobatics, "Part 1: intro", "topic #1"]');
   });
 });

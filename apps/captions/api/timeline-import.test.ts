@@ -311,4 +311,41 @@ describe("timeline import: source files", () => {
     expect(filePath("file:///bad%E0.mov")).toBeUndefined();
     expect(filePath("https://example.com/a.mov")).toBeUndefined();
   });
+
+  it("subtracts caller-supplied sourceTimecodes from EDL source-in (timecode string or seconds) and falls back to 00:00:00:00", () => {
+    const cameraEdl = `TITLE: Tiny Acrobatics Camera Roll
+FCM: NON-DROP FRAME
+
+001  CAM_A    V     C        09:07:40:22 09:07:42:22 01:00:00:00 01:00:02:00
+* FROM CLIP NAME: Tiny take.MP4
+* SOURCE FILE: ${TAKE}
+
+002  CAM_B    V     C        01:00:10:00 01:00:12:00 01:00:02:00 01:00:04:00
+* FROM CLIP NAME: b roll.mov
+* SOURCE FILE: ${ROLL}
+
+003  REEL3    V     C        02:00:05:00 02:00:06:00 01:00:04:00 01:00:05:00
+* SOURCE FILE: /Volumes/Tiny Drive/reel3.mov
+`;
+    // Without sourceTimecodes, assumes 00:00:00:00 start
+    const raw = importTimeline("Cam.edl", cameraEdl, 25);
+    expect(raw.tracks[0]!.items[0]!.ins).toBeCloseTo(tcFrames("09:07:40:22", 25) / 25, 4);
+
+    // With sourceTimecodes matched by full path (TC string), basename (seconds), and reel (TC string)
+    const offset = importTimeline("Cam.edl", cameraEdl, 25, {
+      [TAKE]: "09:07:38:22", // 2.0 s before 09:07:40:22
+      "b roll.mov": 3600, // 01:00:00:00 in seconds -> 10.0 s in
+      REEL3: "02:00:00:00", // 5.0 s in
+    });
+    expect(offset.tracks[0]!.items.map((x) => x.ins)).toEqual([2, 10, 5]);
+    expect(timelineSources("Cam.edl", cameraEdl, 25, { [TAKE]: "09:07:38:22" })).toEqual({
+      s1: TAKE,
+      s2: ROLL,
+      s3: "/Volumes/Tiny Drive/reel3.mov",
+    });
+
+    // Source TC after EDL in clamps cleanly to 0 rather than going negative
+    const clamped = importTimeline("Cam.edl", cameraEdl, 25, { [TAKE]: "10:00:00:00" });
+    expect(clamped.tracks[0]!.items[0]!.ins).toBe(0);
+  });
 });

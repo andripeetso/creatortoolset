@@ -146,6 +146,15 @@ describe("Inspector camera", () => {
     expect(p.now().sources.a.camera).toEqual({ curve: "slog3", from: "file", on: false });
     await click(byLabel("S-Log3 (from the file)"));
     expect(p.now().sources.a.camera).toEqual({ curve: "slog3", from: "file", on: true });
+    // Overriding with a manual curve or LUT keeps "(from the file)" available to revert to
+    await click(byLabel("F-Log2"));
+    expect(p.now().sources.a.camera).toEqual({ curve: "flog2", sourceCurve: "slog3", on: true });
+    expect(byLabel("S-Log3 (from the file)").getAttribute("aria-checked")).toBe("false");
+    await click(byLabel("Warm film"));
+    expect(p.now().sources.a.camera).toEqual({ lut: "lut_ab12", sourceCurve: "slog3", on: true });
+    await click(byLabel("S-Log3 (from the file)"));
+    expect(p.now().sources.a.camera).toEqual({ curve: "slog3", from: "file", on: true });
+    expect(byLabel("S-Log3 (from the file)").getAttribute("aria-checked")).toBe("true");
     p.done();
   });
 

@@ -123,20 +123,30 @@ async function streamChunks(
   });
 }
 
-// ponytail: one cached table, the last size only; a second size in a run rebuilds it
-let table: { n: number; cs: Float64Array; sn: Float64Array } | undefined;
-/** cos and sin of 2πk/n for k < n/2, from one table: a recurrence drifts over a 2^25-point transform. */
-function twiddles(n: number) {
-  if (table?.n !== n) {
-    const cs = new Float64Array(n >> 1);
-    const sn = new Float64Array(n >> 1);
-    for (let k = 0; k < n >> 1; k++) {
-      cs[k] = Math.cos((2 * Math.PI * k) / n);
-      sn[k] = Math.sin((2 * Math.PI * k) / n);
-    }
-    table = { n, cs, sn };
+export const TWIDDLE_CACHE_MAX = 8;
+const twiddleCache = new Map<number, { n: number; cs: Float64Array; sn: Float64Array }>();
+
+/** cos and sin of 2πk/n for k < n/2, from a bounded LRU cache: a recurrence drifts over a 2^25-point transform. */
+export function twiddles(n: number) {
+  const hit = twiddleCache.get(n);
+  if (hit) {
+    twiddleCache.delete(n);
+    twiddleCache.set(n, hit);
+    return hit;
   }
-  return table;
+  const cs = new Float64Array(n >> 1);
+  const sn = new Float64Array(n >> 1);
+  for (let k = 0; k < n >> 1; k++) {
+    cs[k] = Math.cos((2 * Math.PI * k) / n);
+    sn[k] = Math.sin((2 * Math.PI * k) / n);
+  }
+  const entry = { n, cs, sn };
+  twiddleCache.set(n, entry);
+  if (twiddleCache.size > TWIDDLE_CACHE_MAX) {
+    const oldest = twiddleCache.keys().next().value;
+    if (oldest !== undefined) twiddleCache.delete(oldest);
+  }
+  return entry;
 }
 
 /** In-place radix-2 FFT over (re, im), length a power of two; `inv` runs the inverse, scaled by 1/n. */

@@ -100,11 +100,9 @@ export function swapTake(tl: NleTimeline, line: string, lines: string[], to: Tak
   // every picture with its sound: an unlinked one would leave the old take's voice under the new take
   if (pics.some((o) => o.i.link === undefined || !voices.some((v) => v.i.link === o.i.link))) throw new Error(`${line}'s voice isn't linked to its picture`);
   const voice = voices.find((o) => o.i.link === pic.i.link)!;
-  const ends = (xs: typeof old) => [Math.min(...xs.map((o) => o.i.rec)), Math.max(...xs.map((o) => o.i.rec + o.i.len))];
-  const [a, b] = ends(pics) as [number, number];
+  const ends = (xs: typeof old) => [Math.min(...xs.map((o) => o.i.rec)), Math.max(...xs.map((o) => o.i.rec + o.i.len))] as [number, number];
+  const [a, b] = ends(pics);
   const [va, vb] = ends(voices);
-  // shortcut: a J or L cut (voice and picture not flush) is refused, not rippled per track; build it when someone asks
-  if (va !== a || vb !== b) throw new Error(`${line}'s voice and picture don't start together: trim them flush, then try again`);
 
   const sources = { ...tl.sources };
   if (!sources[to.src]) {
@@ -114,7 +112,9 @@ export function swapTake(tl: NleTimeline, line: string, lines: string[], to: Tak
   const sfps = Number(sources[to.src]!.fps) || fps;
   const parts = to.cut.map(([x, y]) => ({ x, len: Math.round(((y - x) * fps) / sfps) })).filter((p) => p.len > 0);
   if (!parts.length) throw new Error(`Take ${to.first}: nothing of it is left once cut`);
-  const d = parts.reduce((n, p) => n + p.len, 0) - (b - a);
+  const newLen = parts.reduce((n, p) => n + p.len, 0);
+  const d = newLen - (b - a);
+  const newEnd = a + newLen;
 
   const look = pic.i.src === to.src ? bare(pic.i) : reframed(bare(pic.i));
   const tag = Math.random().toString(36).slice(2, 8);
@@ -138,24 +138,55 @@ export function swapTake(tl: NleTimeline, line: string, lines: string[], to: Tak
   keepEnds(pics, newPics);
   keepEnds(voices, newVoices);
   const made: Record<string, NleItem[]> = { [pic.t]: newPics, [voice.t]: newVoices };
-  const c = b + Math.min(d, 0); // the new line's end
+  const c = b + Math.min(d, 0); // the new line's end (when shorter) or old end (when longer)
   // as long as its file lets it be, in timeline frames (no limit for a file of unknown length)
   const room = (i: NleItem) => {
     const s = tl.sources[i.src];
     return typeof s?.dur === "number" ? Math.floor((s.dur - i.in) / (((i.speed ?? 1) * (Number(s.fps) || fps)) / fps)) : Infinity;
   };
+  const srcRate = (i: NleItem) => ((i.speed ?? 1) * (Number(tl.sources[i.src]?.fps) || fps)) / fps;
   const tracks = Object.fromEntries(Object.entries(tl.tracks).map(([t, tr]) => {
     if (tr.locked) return [t, tr];
-    const items = tr.items.filter((i) => !mine(t, i)).map((i) => {
+    const [ta, tb] = t === voice.t ? [va, vb] : [a, b];
+    const items = tr.items.filter((i) => !mine(t, i)).flatMap((i): NleItem[] => {
       const e = i.rec + i.len;
-      if (i.rec >= b) return { ...i, rec: i.rec + d };
-      if (e <= a) return i;
+      if (i.rec >= tb) {
+        const nextRec = i.rec + d;
+        // On the voice track of a J-cut (vb < b), a following voice clip shifted by d can enter [a, newEnd):
+        // trim its head flush to newEnd and advance `in` so its downstream sync with V1 stays exact.
+        if (t === voice.t && nextRec < newEnd) {
+          const cut = newEnd - nextRec;
+          const nextLen = i.len - cut;
+          if (nextLen <= 0) return [];
+          return [{ ...i, rec: newEnd, len: nextLen, in: i.in + Math.round(cut * srcRate(i)) }];
+        }
+        return [{ ...i, rec: nextRec }];
+      }
+      if (e <= ta) {
+        // On the voice track of a preceding L-cut (va > a), trim any overhanging tail flush to `a`.
+        if (t === voice.t && e > a) {
+          const nextLen = a - i.rec;
+          return nextLen > 0 ? [{ ...i, len: nextLen }] : [];
+        }
+        return [i];
+      }
       // under the whole line (a bed from the first frame too): it grows or shrinks with it
-      if (i.rec <= a && e >= b) return { ...i, len: Math.max(1, Math.min(i.len + d, Math.max(i.len, room(i)))) };
-      if (i.rec < a) return d < 0 && e > c ? { ...i, len: Math.max(1, c - i.rec) } : i;
+      if (i.rec <= ta && e >= tb) return [{ ...i, len: Math.max(1, Math.min(i.len + d, Math.max(i.len, room(i)))) }];
+      if (i.rec < ta) {
+        const limit = t === voice.t ? Math.min(a, c) : c;
+        return e > limit && (d < 0 || t === voice.t) ? (limit - i.rec > 0 ? [{ ...i, len: limit - i.rec }] : []) : [i];
+      }
       // starts inside the line: over its end, or (shorter) in the frames taken off, it moves with what comes after
-      if (e > b || (d < 0 && i.rec >= c)) return { ...i, rec: Math.max(a, i.rec + d) };
-      return d < 0 && e > c ? { ...i, len: Math.max(1, c - i.rec) } : i;
+      if (e > tb || (d < 0 && i.rec >= c)) {
+        const nextRec = Math.max(a, i.rec + d);
+        if (t === voice.t && nextRec < newEnd) {
+          const cut = newEnd - nextRec;
+          const nextLen = i.len - cut;
+          return nextLen > 0 ? [{ ...i, rec: newEnd, len: nextLen, in: i.in + Math.round(cut * srcRate(i)) }] : [];
+        }
+        return [{ ...i, rec: nextRec }];
+      }
+      return d < 0 && e > c ? [{ ...i, len: Math.max(1, c - i.rec) }] : [i];
     });
     return [t, { ...tr, items: [...items, ...(made[t] ?? [])].sort((x, y) => x.rec - y.rec) }];
   }));

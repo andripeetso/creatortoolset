@@ -331,5 +331,32 @@ describe("the sound step: a voice made through the Audio Enhancer, in parts for 
     expect(enhClip.normDb).toBeUndefined();
     expect(enhClip.inFrame).toBe(15);
   });
+
+  it("levels stems and mix.m4a together to STEMS_TARGET_LUFS (-14 LUFS) so Review live mix matches final loudness", async () => {
+    const { STEMS_TARGET_LUFS } = await import("./voice-mix");
+    const { parseEbur128Output } = await import("./audio-qc");
+    expect(STEMS_TARGET_LUFS).toBe(-14);
+
+    const tl = cut();
+    const made = { rec: { nvidia: { original: "/s/orig.m4a", enhanced: "/s/nv.m4a" } } };
+    const plan = (await stemsPlan(edit({ fx: "nvidia" }), "v1", tl, ["rec"], made))!;
+    expect(plan.targetLufs).toBe(-14);
+
+    // Measure the rendered mix.m4a and active nvidia stem produced by soundStep:
+    // the raw fixture tone is ~ -24 dB, so leveling must bring both to ~ -14 LUFS and match each other
+    const e = edit({ fx: "nvidia" });
+    await soundStep(ctx(e));
+    const got = (await stemsFor(e, "v1", tl))!;
+    const key = stemKey("rec");
+    const measureLufs = (file: string) => {
+      const err = spawnSync(ffmpegCommand(), ["-hide_banner", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"], { encoding: "utf8" }).stderr;
+      return parseEbur128Output(err).integratedLufs;
+    };
+    const mixLufs = measureLufs(path.join(got.dir, "mix.m4a"));
+    const stemLufs = measureLufs(path.join(got.dir, `${key}.nvidia.m4a`));
+    expect(mixLufs).toBeGreaterThan(-16);
+    expect(mixLufs).toBeLessThan(-12);
+    expect(Math.abs(mixLufs - stemLufs)).toBeLessThan(0.5);
+  });
 });
 

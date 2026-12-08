@@ -649,6 +649,7 @@ export async function ingested(
   if (!existsSync(clipDir(into, input.clip))) return;
   if (files["proxy.mp4"]) await keep(files["proxy.mp4"], clipProxyPath(input.project, input.clip));
   if (files["thumb.jpg"]) await keep(files["thumb.jpg"], path.join(clipDir(into, input.clip), "thumb.jpg"));
+  if (files["peaks.json"]) await keep(files["peaks.json"], path.join(clipDir(into, input.clip), "peaks.json"));
   await withProjectWrite(into, async () => {
     // Re-read: an autosave can commit while the task runs, and media
     // metadata must never write an older editor revision back.
@@ -1973,6 +1974,44 @@ projectsApp.get("/:id/clips/:clipId/thumb", async (c) => {
       // a clip's thumbnail is generated once and never changes
       "Cache-Control": "private, max-age=31536000, immutable",
       "Content-Length": String(img.length),
+    },
+  });
+});
+
+/* compact waveform peaks JSON ({ perSecond, duration, peaks }) — generated on ingest,
+   lazily backfilled via the computer task for older projects so the browser never has to
+   download the full editing proxy just to draw the waveform. */
+projectsApp.get("/:id/clips/:clipId/peaks", async (c) => {
+  const id = c.req.param("id");
+  const clipId = c.req.param("clipId");
+  if (!okId(clipId)) return c.json({ error: "Not found" }, 404);
+  const meta = await ownedMeta(id, c.get("user"));
+  if (!meta || !meta.clips.some((x) => x.id === clipId)) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  const clip = meta.clips.find((entry) => entry.id === clipId)!;
+  const home = mediaHome(id, clip);
+  const peaksFile = path.join(clipDir(id, clipId), "peaks.json");
+  const sharedPeaks = path.join(clipDir(home, clipId), "peaks.json");
+  if (!existsSync(peaksFile) && home !== id && existsSync(sharedPeaks)) {
+    const body = await readFile(sharedPeaks);
+    return new Response(new Uint8Array(body), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "private, max-age=31536000, immutable",
+      },
+    });
+  }
+  if (!existsSync(peaksFile) && (existsSync(clipOriginalPath(home, clipId)) || existsSync(clipProxyPath(home, clipId)))) {
+    await lookAgain(id, home, clipId, meta.owner, meta.projectId).catch(() => undefined);
+  }
+  if (!existsSync(peaksFile)) return c.json({ error: "Not found" }, 404);
+  const body = await readFile(peaksFile);
+  return new Response(new Uint8Array(body), {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "private, max-age=31536000, immutable",
+      "Content-Length": String(body.length),
     },
   });
 });

@@ -169,19 +169,11 @@ function grow(ctx: Ctx, s: Area, src: Canvas, r: number) {
   return out;
 }
 
-/**
- * Layers (`run` draws them, given the sheet it draws on) cut to a mask (`mask` draws it: as it is, or solid for a
- * "vector" one), over `box` in ctx's units: where the mask may reach, since nothing shows past it. False when a canvas
- * could not be made (nothing was drawn).
- */
-export function masked(ctx: Ctx, box: Area, mode: DesignMask, mask: (g: Ctx) => void, run: (g: Ctx, sheet: Area) => void): boolean {
-  const s = sheetOf(ctx, box);
-  if (!s) return true;
-  const top = blank(ctx, s);
+/** Draws `mask` onto a blank sheet `s`, turning luminance into alpha when `mode === "luminance"`. */
+function maskSheet(ctx: Ctx, s: Area, mode: DesignMask, mask: (g: Ctx, sheet: Area) => void): { canvas: Canvas; g: Ctx } | null {
   const cut = blank(ctx, s, mode === "luminance");
-  if (!top || !cut) return false;
-  run(top.g, s);
-  mask(cut.g);
+  if (!cut) return null;
+  mask(cut.g, s);
   if (mode === "luminance") {
     // how light it is, as it is drawn (sRGB weights), times how solid
     const px = cut.g.getImageData(0, 0, s.w, s.h);
@@ -189,7 +181,59 @@ export function masked(ctx: Ctx, box: Area, mode: DesignMask, mask: (g: Ctx) => 
     for (let i = 0; i < d.length; i += 4) d[i + 3] = (d[i + 3]! * (0.2126 * d[i]! + 0.7152 * d[i + 1]! + 0.0722 * d[i + 2]!)) / 255;
     cut.g.putImageData(px, 0, 0);
   }
+  return cut;
+}
+
+/**
+ * Layers (`run` draws them, given the sheet it draws on) cut to a mask (`mask` draws it: as it is, or solid for a
+ * "vector" one), over `box` in ctx's units: where the mask may reach, since nothing shows past it. False when a canvas
+ * could not be made (nothing was drawn).
+ */
+export function masked(ctx: Ctx, box: Area, mode: DesignMask, mask: (g: Ctx, sheet: Area) => void, run: (g: Ctx, sheet: Area) => void): boolean {
+  const s = sheetOf(ctx, box);
+  if (!s) return true;
+  const top = blank(ctx, s);
+  const cut = top ? maskSheet(ctx, s, mode, mask) : null;
+  if (!top || !cut) return false;
+  run(top.g, s);
   lay(top.g, cut.canvas, "destination-in");
   put(ctx, s, top.canvas);
+  return true;
+}
+
+/**
+ * Like `masked`, but each layer in `items` is drawn straight onto `ctx` (clipped to the mask's box) and then cut to
+ * `mask` against the pixels that were under it, so blend modes and background blurs mix with what lies beneath on `ctx`
+ * as well as earlier masked layers. False when a canvas could not be made (nothing was drawn).
+ */
+export function maskedEach(ctx: Ctx, box: Area, mode: DesignMask, mask: (g: Ctx, sheet: Area) => void, items: readonly ((g: Ctx) => void)[]): boolean {
+  const s = sheetOf(ctx, box);
+  if (!s || !items.length) return true;
+  const before = blank(ctx, s);
+  const cut = before ? maskSheet(ctx, s, mode, mask) : null;
+  if (!before || !cut) return false;
+  const t = ctx.getTransform();
+  for (const draw of items) {
+    clear(before.g, s);
+    before.g.save();
+    before.g.setTransform(1, 0, 0, 1, 0, 0);
+    before.g.drawImage(ctx.canvas as CanvasImageSource, s.x, s.y, s.w, s.h, 0, 0, s.w, s.h);
+    before.g.restore();
+    lay(before.g, cut.canvas, "destination-out");
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.beginPath();
+    ctx.rect(s.x, s.y, s.w, s.h);
+    ctx.clip();
+    ctx.setTransform(t);
+    draw(ctx);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.drawImage(cut.canvas as CanvasImageSource, s.x, s.y);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(before.canvas as CanvasImageSource, s.x, s.y);
+    ctx.restore();
+  }
   return true;
 }

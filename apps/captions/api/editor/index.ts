@@ -498,8 +498,10 @@ export async function frameJunk(file: string, t: number, size: { w: number; h: n
 const LABEL = "Editor footage";
 /** Sheets in one call: a call reads up to SHEETS_PER_CALL × COLS × ROWS shots */
 const SHEETS_PER_CALL = 6;
-/** Sheets per source at most: a longer source has every k-th shot looked at, the rest left without words */
+/** Sheets per source in a standard pass; pass `allSheets: true` or `maxSheets` to paginate past this up to `MAX_ALL_SHEETS`. */
 const MAX_SHEETS = 8;
+/** Safe upper bound on sheets per source during an `allSheets` paginated pass (32 × 16 = 512 shots). */
+export const MAX_ALL_SHEETS = 32;
 
 
 /** One tile of a call: which shot of which source, and its number in the call (from 1). */
@@ -519,9 +521,14 @@ interface Sheet {
  * Fills each shot's `desc` (and the index's `story` when `ai.story`) from the person's own AI looking at contact
  * sheets: one frame per shot, COLS × ROWS to a sheet, up to SHEETS_PER_CALL sheets in one call across sources. A
  * one-shot source the library has described already takes the library's words with no call. What was said is kept
- * with the source's cached index, so a second edit of the same footage asks nothing.
+ * with the source's cached index, so a second edit of the same footage asks nothing. Pass `allSheets: true` (or a
+ * higher `maxSheets`, up to `MAX_ALL_SHEETS`) to paginate past `MAX_SHEETS` and fill remaining open shots.
  */
-export async function describeShots(index: FootageIndex, ai: { actor: string; story?: boolean; workspace?: string }, signal: AbortSignal): Promise<FootageIndex> {
+export async function describeShots(
+  index: FootageIndex,
+  ai: { actor: string; story?: boolean; workspace?: string; allSheets?: boolean; maxSheets?: number },
+  signal: AbortSignal,
+): Promise<FootageIndex> {
   const who = whoFor(ai.actor);
   const route = aiFor(who, "editor", LABEL);
   if (route.off) throw new NeedsKey(route.off);
@@ -533,24 +540,43 @@ export async function describeShots(index: FootageIndex, ai: { actor: string; st
   if (sources.filter((s) => s.w > 0 && s.shots.length).every((s) => s.timeline?.length)) ai = { ...ai, story: false };
   const sheets: Sheet[] = [];
   const under = lookedUnder(ai.workspace);
+  const wantAll = Boolean(ai.allSheets) || (typeof ai.maxSheets === "number" && ai.maxSheets > MAX_SHEETS);
+  const maxSheets = Math.max(
+    1,
+    Math.min(
+      MAX_ALL_SHEETS,
+      typeof ai.maxSheets === "number" && Number.isFinite(ai.maxSheets)
+        ? Math.floor(ai.maxSheets)
+        : wantAll
+          ? MAX_ALL_SHEETS
+          : MAX_SHEETS,
+    ),
+  );
+  const stamp = wantAll ? `${under}:all:${maxSheets}` : under;
+  const baseStampOf = (looked: string | true) => (looked === true ? lookedUnder() : looked.replace(/:all(?::\d+)?$/, ""));
   for (const [si, s] of sources.entries()) {
     // the library's shot descriptions are its words already
     if (logged(s)) continue;
     // looked at under another workspace context than now's (one from before stamps: under none): its words are asked
-    // for again; looked at under this one: not asked again, whatever was left without words
+    // for again; looked at under this one: not asked again unless paginating past MAX_SHEETS via allSheets/maxSheets
     const was = (await cached(s.id))?.looked;
-    if (was && (was === true ? lookedUnder() : was) !== under) for (const x of s.shots) delete x.desc;
-    else if (was) continue;
+    if (was && baseStampOf(was) !== under) {
+      for (const x of s.shots) delete x.desc;
+    } else if (was && (!wantAll || was === stamp)) {
+      continue;
+    }
     const open = s.shots.map((x, i) => (x.desc ? -1 : i)).filter((i) => i >= 0);
-    if (!open.length) continue;
+    if (!open.length) {
+      if (wantAll && was !== stamp) await keep(s, stamp);
+      continue;
+    }
     const known = libraryWords(s.id);
     if (s.shots.length === 1 && known) {
       s.shots[0]!.desc = known.slice(0, 200);
-      await keep(s, under);
+      await keep(s, stamp);
       continue;
     }
-    // ponytail: a source past MAX_SHEETS sheets has every k-th open shot looked at; the rest stay without words
-    const cap = MAX_SHEETS * COLS * ROWS;
+    const cap = maxSheets * COLS * ROWS;
     const picked = open.length <= cap ? open : Array.from({ length: cap }, (_, k) => open[Math.floor((k * open.length) / cap)]!);
     for (let i = 0; i < picked.length; i += COLS * ROWS) sheets.push({ src: si, tiles: picked.slice(i, i + COLS * ROWS).map((shot) => ({ src: si, shot, n: 0 })) });
   }
@@ -596,7 +622,7 @@ export async function describeShots(index: FootageIndex, ai: { actor: string; st
           if (words) sources[sh.src]!.shots[t.shot]!.desc = words;
         }
       // a source whose last sheet this was is looked at: what the AI left without words stays so
-      for (const si of new Set(batch.map((b) => b.src))) await keep(sources[si]!, sheets.slice(c + SHEETS_PER_CALL).some((x) => x.src === si) ? "" : under);
+      for (const si of new Set(batch.map((b) => b.src))) await keep(sources[si]!, sheets.slice(c + SHEETS_PER_CALL).some((x) => x.src === si) ? "" : stamp);
       if (value.story) story = value.story;
     }
     // every shot was described before: the story is one question in words alone. With the library's lines for every
@@ -768,28 +794,42 @@ function hitStrength(hard: Float32Array, t: number): number {
   return m;
 }
 
-/** Peaks of the envelope over its local mean: the onsets, as frames. */
-function peaksOf(env: Float32Array): number[] {
+/** Peaks of the envelope over its local moving mean and spread: the onsets, as frames. */
+export function peaksOf(env: Float32Array): number[] {
+  const len = env.length;
+  if (len < 3) return [];
   const w = Math.round(0.05 * ENV_RATE);
   const span = Math.round(1.5 * ENV_RATE);
-  const out: number[] = [];
-  let sum = 0;
-  let sq = 0;
-  let c = 0;
-  // ponytail: one mean and spread over the whole song; a moving one if quiet intros lose their onsets
-  for (const v of env) (sum += v), (sq += v * v), c++;
-  const mean = sum / Math.max(1, c);
-  const sd = Math.sqrt(Math.max(0, sq / Math.max(1, c) - mean * mean));
-  for (let i = 1; i < env.length - 1; i++) {
+  const statSpan = Math.round(4 * ENV_RATE);
+  const pref = new Float64Array(len + 1);
+  const prefSq = new Float64Array(len + 1);
+  for (let i = 0; i < len; i++) {
     const v = env[i]!;
+    pref[i + 1] = pref[i]! + v;
+    prefSq[i + 1] = prefSq[i]! + v * v;
+  }
+  const out: number[] = [];
+  for (let i = 1; i < len - 1; i++) {
+    const v = env[i]!;
+    if (v <= 1e-6) continue;
+    const sLo = Math.max(0, i - statSpan);
+    const sHi = Math.min(len, i + statSpan + 1);
+    const sN = sHi - sLo;
+    const mean = (pref[sHi]! - pref[sLo]!) / sN;
+    const sd = Math.sqrt(Math.max(0, (prefSq[sHi]! - prefSq[sLo]!) / sN - mean * mean));
     if (v < mean + 0.5 * sd) continue;
     let top = true;
-    for (let j = Math.max(0, i - w); j <= Math.min(env.length - 1, i + w); j++) if (env[j]! > v || (env[j] === v && j < i)) top = false;
+    for (let j = Math.max(0, i - w); j <= Math.min(len - 1, i + w); j++) {
+      if (env[j]! > v || (env[j] === v && j < i)) {
+        top = false;
+        break;
+      }
+    }
     if (!top) continue;
-    let local = 0;
-    let n = 0;
-    for (let j = Math.max(0, i - span); j <= Math.min(env.length - 1, i + span); j++) (local += env[j]!), n++;
-    if (v > (local / n) * 1.3) out.push(i);
+    const lLo = Math.max(0, i - span);
+    const lHi = Math.min(len, i + span + 1);
+    const localMean = (pref[lHi]! - pref[lLo]!) / (lHi - lLo);
+    if (v > localMean * 1.3) out.push(i);
   }
   return out;
 }

@@ -86,4 +86,42 @@ describe("story splitter", () => {
     expect(grid(lumaGrid(rgba, { offset: 0, stride: w * 4 }, "BGRX", w, h, true)!)).toEqual([0, 1, 1]);
     expect(lumaGrid(rgba, { offset: 0, stride: w * 4 }, "mystery", w, h, true)).toBeNull();
   });
+
+  it("tracks drifting tempo via dynamic programming and bridges a quiet bar", () => {
+    // 30 s song whose tempo drifts smoothly from 120 BPM (0.50 s/beat) to 112 BPM (0.536 s/beat),
+    // with one 4-beat quiet bar in the middle (beats 24..27 silent).
+    const duration = 30;
+    const db = new Float32Array(duration * HZ).fill(-40);
+    const trueBeats: number[] = [];
+    let t = 0.25;
+    let idx = 0;
+    while (t < duration - 0.3) {
+      trueBeats.push(t);
+      const isQuietBar = idx >= 24 && idx < 28;
+      if (!isQuietBar) {
+        const at = Math.round(t * HZ);
+        db.fill(-10, at, Math.min(db.length, at + 8));
+      }
+      const frac = t / duration;
+      const period = 0.5 + 0.036 * frac; // 120 -> 112 BPM
+      t += period;
+      idx++;
+    }
+    const frames = Array.from({ length: duration * 30 }, (_, i) => ({ t: i / 30, diff: 0.004 }));
+    const a = analyse({ duration, frames, db });
+    expect(a.bpm).toBeGreaterThanOrEqual(112);
+    expect(a.bpm).toBeLessThanOrEqual(120);
+    const beatSpots = a.spots.filter((s) => s.why === "beat").map((s) => s.t);
+    // Late beats (last 10 s, after cumulative > 0.5 s drift) must still lock within 40 ms of true beats!
+    const lateTrue = trueBeats.filter((x) => x > 20 && x < duration - 0.5);
+    expect(lateTrue.length).toBeGreaterThanOrEqual(14);
+    let matched = 0;
+    for (const tb of lateTrue) {
+      if (beatSpots.some((b) => Math.abs(b - tb) <= 0.04)) matched++;
+    }
+    expect(matched / lateTrue.length).toBeGreaterThanOrEqual(0.85);
+    // Quiet bar (around 12.5..14.6 s) still has beats bridged across it
+    const bridged = beatSpots.filter((b) => b > 12.5 && b < 14.6);
+    expect(bridged.length).toBeGreaterThanOrEqual(3);
+  });
 });

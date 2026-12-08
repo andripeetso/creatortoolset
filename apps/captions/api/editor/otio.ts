@@ -71,8 +71,8 @@ function clip(tl: Timeline, i: Item, src: TimelineSource, file: string, video: b
   const gainDb = i.gainDb ?? raw.gain_db;
   const gainKeys = raw.keys?.gain_db?.map(([frame, val]) => ({ f: Math.max(0, Math.round(((frame - i.in) * tl.fps) / (src.fps || tl.fps))), v: val })) ?? [];
   if (!video) {
-    // ponytail: two channels, as a stereo camera file; read the channel count from the probe when a mono file imports wrong
-    meta.Channels = [0, 1].map((c) => ({ "Source Channel ID": c, "Source Track ID": 0 }));
+    const channelCount = typeof src.channels === "number" && Number.isInteger(src.channels) && src.channels > 0 ? src.channels : 2;
+    meta.Channels = Array.from({ length: channelCount }, (_, c) => ({ "Source Channel ID": c, "Source Track ID": 0 }));
     if ((typeof gainDb === "number" && Number.isFinite(gainDb) && gainDb !== 0) || gainKeys.length > 0) {
       const base = gainKeys.length > 0 ? gainKeys[0]!.v : (gainDb ?? 0);
       effects.push(effect("Fairlight Clip Volume and Fades", 62, [param("volume", base, 0, -100, 30, gainKeys.length > 1 ? gainKeys : [])], "Volume"));
@@ -156,12 +156,13 @@ export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl)
       prevLen = i.len;
       at = i.rec + i.len;
     }
+    const audioType = !video && tr.items.length > 0 && tr.items.every((i) => tl.sources[i.src]?.channels === 1) ? "Mono" : "Stereo";
     return {
       OTIO_SCHEMA: "Track.1",
       name: tr.name,
       kind: video ? "Video" : "Audio",
       enabled: !(tr.hidden || tr.mute),
-      metadata: { Resolve_OTIO: video ? { Locked: false } : { Locked: false, "Audio Type": "Stereo", SoloOn: false } },
+      metadata: { Resolve_OTIO: video ? { Locked: false } : { Locked: false, "Audio Type": audioType, SoloOn: false } },
       source_range: null,
       effects: [],
       markers: [],

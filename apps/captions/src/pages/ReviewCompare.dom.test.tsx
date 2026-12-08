@@ -129,4 +129,84 @@ describe("ReviewCompare", () => {
     expect(addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(addsAfterMount);
     expect(removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(removesAfterMount);
   });
+
+  it("nudges follower playbackRate for moderate drift (40-400 ms) and hard-seeks only above 400 ms", async () => {
+    const { syncFollower } = await import("./ReviewCompare");
+    // Inside deadband (<= 40 ms): steady 1.0x, no seek
+    expect(syncFollower(5.0, 4.97)).toEqual({ rate: 1 });
+    expect(syncFollower(5.0, 5.03)).toEqual({ rate: 1 });
+    // Follower behind by 150 ms: gently speeds up within (1.0, 1.05]
+    const behind = syncFollower(5.0, 4.85);
+    expect(behind.seek).toBeUndefined();
+    expect(behind.rate).toBeGreaterThan(1);
+    expect(behind.rate).toBeLessThanOrEqual(1.05);
+    // Follower ahead by 150 ms: gently slows down within [0.95, 1.0)
+    const ahead = syncFollower(5.0, 5.15);
+    expect(ahead.seek).toBeUndefined();
+    expect(ahead.rate).toBeLessThan(1);
+    expect(ahead.rate).toBeGreaterThanOrEqual(0.95);
+    // Large drift (> 400 ms): hard seek + reset rate to 1.0, never seeking past a shorter follower's duration
+    expect(syncFollower(5.0, 4.4, 10.0)).toEqual({ rate: 1, seek: 5.0 });
+    expect(syncFollower(12.0, 4.0, 10.0)).toEqual({ rate: 1 });
+  });
+
+  it("applies playbackRate nudging in the rAF sync loop and resets playbackRate on pause", async () => {
+    let nextId = 1;
+    const active = new Map<number, FrameRequestCallback>();
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextId++;
+      active.set(id, cb);
+      return id;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      active.delete(id);
+    });
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <ReviewCompare versions={[v1, v2]} media={(n) => `/api/review/assets/a1/v/${n}/play`} n={2} start={0} onClose={() => {}} />
+        </MemoryRouter>,
+      );
+    });
+
+    const [a, b] = Array.from(host!.querySelectorAll("video"));
+    // Master is at 5.00 s, follower behind at 4.85 s (150 ms drift)
+    a!.currentTime = 5.0;
+    b!.currentTime = 4.85;
+    b!.playbackRate = 1;
+
+    await act(async () => {
+      a!.dispatchEvent(new Event("play"));
+    });
+    const tick1 = [...active.values()][0]!;
+    active.clear();
+    await act(async () => tick1(16));
+    // Follower was nudged via playbackRate, not hard-seeked
+    expect(b!.currentTime).toBeCloseTo(4.85, 2);
+    expect(b!.playbackRate).toBeGreaterThan(1);
+    expect(b!.playbackRate).toBeLessThanOrEqual(1.05);
+
+    // Once converged within 40 ms, rate returns to 1.0
+    b!.currentTime = 4.99;
+    const tick2 = [...active.values()][0]!;
+    active.clear();
+    await act(async () => tick2(32));
+    expect(b!.playbackRate).toBe(1);
+
+    // Large drift (> 400 ms) triggers a hard seek and resets rate to 1.0
+    b!.currentTime = 4.0;
+    const tick3 = [...active.values()][0]!;
+    active.clear();
+    await act(async () => tick3(48));
+    expect(b!.currentTime).toBeCloseTo(5.0, 2);
+    expect(b!.playbackRate).toBe(1);
+
+    // Pause resets playbackRate to 1.0
+    b!.playbackRate = 1.04;
+    await act(async () => {
+      a!.dispatchEvent(new Event("pause"));
+    });
+    expect(b!.playbackRate).toBe(1);
+  });
 });

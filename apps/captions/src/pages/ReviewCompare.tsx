@@ -13,6 +13,30 @@ const MODES: [Mode, string][] = [
   ["diff", "Difference"],
 ];
 
+const SYNC_DEADBAND_S = 0.04;
+const SYNC_HARD_SEEK_S = 0.4;
+const SYNC_MAX_NUDGE = 0.05;
+
+/**
+ * Keeps the follower video aligned with the master clock without stuttering:
+ * - within 40 ms: hold normal 1.0× speed
+ * - 40–400 ms: gently nudge playbackRate proportionally in [0.95, 1.05]
+ * - > 400 ms: hard-seek to masterTime and reset playbackRate to 1.0
+ */
+export function syncFollower(
+  masterTime: number,
+  followerTime: number,
+  followerDuration?: number,
+): { seek?: number; rate: number } {
+  if (followerDuration && masterTime > followerDuration) return { rate: 1 };
+  const delta = masterTime - followerTime;
+  const abs = Math.abs(delta);
+  if (abs <= SYNC_DEADBAND_S) return { rate: 1 };
+  if (abs > SYNC_HARD_SEEK_S) return { seek: masterTime, rate: 1 };
+  const nudge = Math.min(SYNC_MAX_NUDGE, (abs / SYNC_HARD_SEEK_S) * SYNC_MAX_NUDGE);
+  return { rate: 1 + Math.sign(delta) * nudge };
+}
+
 /**
  * Two versions of one video on one clock. The left player is the master;
  * the right one follows it. Wipe and Difference stack the right player on
@@ -60,6 +84,7 @@ export function ReviewCompare({
     if (!playing) {
       const x = a.current;
       const y = b.current;
+      if (y && y.playbackRate !== 1) y.playbackRate = 1;
       if (x && y && Math.abs(y.currentTime - x.currentTime) > 0.001 && (!y.duration || x.currentTime <= y.duration)) {
         y.currentTime = x.currentTime;
       }
@@ -76,17 +101,18 @@ export function ReviewCompare({
           setTime(x.currentTime);
         }
         if (y) {
-          // ponytail: seek-to-correct drifts > 80 ms while playing; rate nudging if it stutters
-          const drift = Math.abs(y.currentTime - x.currentTime);
-          if (drift > 0.08 && (!y.duration || x.currentTime <= y.duration)) {
-            y.currentTime = x.currentTime;
-          }
+          const adj = syncFollower(x.currentTime, y.currentTime, y.duration);
+          if (adj.seek !== undefined) y.currentTime = adj.seek;
+          if (y.playbackRate !== adj.rate) y.playbackRate = adj.rate;
         }
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      if (b.current && b.current.playbackRate !== 1) b.current.playbackRate = 1;
+    };
   }, [playing]);
 
   const toggle = () => {
@@ -103,7 +129,12 @@ export function ReviewCompare({
   };
   const seek = (t: number) => {
     const clamped = Math.max(0, Math.min(t, (duration || 0) - 0.001));
-    for (const el of [a.current, b.current]) if (el) el.currentTime = clamped;
+    for (const el of [a.current, b.current]) {
+      if (el) {
+        el.currentTime = clamped;
+        if (el.playbackRate !== 1) el.playbackRate = 1;
+      }
+    }
     setTime(clamped);
   };
   const step = (frames: number) => {

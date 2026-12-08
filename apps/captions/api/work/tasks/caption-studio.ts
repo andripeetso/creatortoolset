@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { waveformPeaks } from "../../../src/lib/waveform-peaks";
 import { DEVICE_AUDIO } from "../../lib/device-transcribe";
@@ -62,8 +62,9 @@ taskKind<IngestInput, Probe>("caption-ingest", {
         await ffmpeg(["-i", src, ...vf, ...audioArgs, "-movflags", "+faststart", "-f", "mp4", path.join(ctx.dir, "proxy.mp4")]);
         files.push("proxy.mp4");
       }
-      // a missing picture is made again on the next /thumb ask
+      // a missing picture or waveform is made again on the next /thumb or /peaks ask
       if (await makeThumb(src, path.join(ctx.dir, "thumb.jpg")).then(() => true, () => false)) files.push("thumb.jpg");
+      if (await makePeaks(src, path.join(ctx.dir, "peaks.json")).then((ok) => ok, () => false)) files.push("peaks.json");
     });
     // the editing copy is smaller than the original: only its frame rate stands in for the original's
     const dims = fromProxy ? { width: 0, height: 0 } : await probeDims(src);
@@ -194,5 +195,30 @@ async function makeThumb(src: string, out: string): Promise<void> {
     if (statSync(out).size === 0) throw new Error("empty thumb");
   } catch {
     await ffmpeg(args([]), true);
+  }
+}
+
+/** Compact waveform peaks JSON ({ perSecond, duration, peaks }) so browsers never have to download full proxies just for waveforms. */
+async function makePeaks(src: string, out: string): Promise<boolean> {
+  const raw = `${out}.f32`;
+  try {
+    await ffmpeg(["-i", src, ...DEVICE_AUDIO, raw]);
+    const b = await readFile(raw);
+    const n = b.byteLength >> 2;
+    const pcm = b.byteOffset % 4 ? new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + n * 4)) : new Float32Array(b.buffer, b.byteOffset, n);
+    const duration = pcm.length / RATE;
+    const peaks = duration > 0 ? Array.from(waveformPeaks(pcm, duration), (v) => Math.round(v * 1000) / 1000) : [];
+    const perSecond = duration > 0 && peaks.length ? Math.round((peaks.length / duration) * 1000) / 1000 : 0;
+    await writeFile(out, JSON.stringify({ perSecond, duration, peaks }));
+    return true;
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/does not contain any stream/.test(msg)) {
+      await writeFile(out, JSON.stringify({ perSecond: 0, duration: 0, peaks: [] }));
+      return true;
+    }
+    return false;
+  } finally {
+    await unlink(raw).catch(() => {});
   }
 }

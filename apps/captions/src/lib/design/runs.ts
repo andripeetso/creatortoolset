@@ -26,6 +26,43 @@ export const usesRuns = (l: Pick<TextLayer, "runs" | "italic" | "underline" | "s
 /** The fonts a text names: its own and its runs'. */
 export const textFonts = (l: Pick<TextLayer, "font" | "runs">): string[] => [...new Set([l.font, ...(l.runs ?? []).flatMap((r) => (r.font ? [r.font] : []))])];
 
+let segCtor: typeof Intl.Segmenter | undefined;
+let seg: Intl.Segmenter | null = null;
+function segmenter(): Intl.Segmenter | null {
+  const ctor = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function" ? Intl.Segmenter : undefined;
+  if (!ctor) return null;
+  if (ctor !== segCtor) {
+    segCtor = ctor;
+    seg = new ctor(undefined, { granularity: "grapheme" });
+  }
+  return seg;
+}
+
+/** Right-to-left or cursive-joining scripts that must be measured and drawn whole rather than split per grapheme for letter spacing. */
+const JOINING_OR_RTL = /[\u0590-\u08FF\u1800-\u18AF\uFB1D-\uFDFF\uFE70-\uFEFF\u200F\u202B\u202E\u2067]/;
+
+/** Grapheme clusters of `s` with their UTF-16 start and end offsets (falls back to code points if Intl.Segmenter is unavailable). */
+export function graphemeSpans(s: string): { segment: string; start: number; end: number }[] {
+  const g = segmenter();
+  if (g) return Array.from(g.segment(s), ({ segment, index }) => ({ segment, start: index, end: index + segment.length }));
+  const out: { segment: string; start: number; end: number }[] = [];
+  let i = 0;
+  for (const segment of Array.from(s)) {
+    out.push({ segment, start: i, end: i + segment.length });
+    i += segment.length;
+  }
+  return out;
+}
+
+/** User-perceived characters (grapheme clusters) of `s` (falls back to code points if Intl.Segmenter is unavailable). */
+export function graphemes(s: string): string[] {
+  const g = segmenter();
+  return g ? Array.from(g.segment(s), (x) => x.segment) : Array.from(s);
+}
+
+/** Whether `s` contains right-to-left or cursive-joining scripts that must not be split per letter when applying letter spacing. */
+export const hasJoiningOrRtl = (s: string): boolean => JOINING_OR_RTL.test(s);
+
 /** One style a letter: what each letter's runs set (null: nothing beyond the layer). */
 function spread(l: Pick<TextLayer, "text" | "runs">): (TextStyle | null)[] {
   const out: (TextStyle | null)[] = new Array(l.text.length).fill(null);
@@ -320,17 +357,18 @@ export function setRuns(l: TextLayer, measure: Measure): { size: number; scale: 
     i += ch.length;
   }
   endWord(null);
-  // widths at the layer's own size: with letters spaced apart each letter is measured by itself, as it is drawn
-  const glyphs = (p: Piece) => (p.spacing ? Array.from(p.text).reduce((n, ch) => n + wide(pieceFont(p, p.size), ch), 0) : wide(pieceFont(p, p.size), p.text));
+  // widths at the layer's own size: with letters spaced apart each grapheme is measured by itself (joining/RTL scripts stay whole)
+  const spaced = (p: Piece) => !!p.spacing && !hasJoiningOrRtl(p.text);
+  const glyphs = (p: Piece) => (spaced(p) ? graphemes(p.text).reduce((n, ch) => n + wide(pieceFont(p, p.size), ch), 0) : wide(pieceFont(p, p.size), p.text));
   for (const para of paras) for (const w of para) for (const p of [...w.pieces, ...(w.gap ? [w.gap] : [])]) p.width = glyphs(p);
-  const letters = (p: Piece) => Array.from(p.text).length;
+  const letters = (p: Piece) => (spaced(p) ? graphemes(p.text).length : 0);
   const widthOf = (p: Piece, k: number) => p.width * k + p.spacing * letters(p);
   const wordWidth = (w: Word, k: number) => w.pieces.reduce((n, p) => n + widthOf(p, k), 0);
-  // a line's width leaves out the spacing after its last letter
+  // a line's width leaves out the spacing after its last grapheme
   const lineWidth = (ws: Word[], k: number) => {
     if (!ws.length) return 0;
     const lastPiece = ws.at(-1)!.pieces.at(-1)!;
-    return ws.reduce((n, w, j) => n + wordWidth(w, k) + (j < ws.length - 1 && w.gap ? widthOf(w.gap, k) : 0), 0) - lastPiece.spacing;
+    return ws.reduce((n, w, j) => n + wordWidth(w, k) + (j < ws.length - 1 && w.gap ? widthOf(w.gap, k) : 0), 0) - (spaced(lastPiece) ? lastPiece.spacing : 0);
   };
   const wrap = (para: Word[], width: number, k: number): Word[][] => {
     const out: Word[][] = [];

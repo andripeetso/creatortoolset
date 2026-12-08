@@ -157,3 +157,94 @@ describe("a file the decoder can't serve", () => {
     bank.dispose();
   });
 });
+
+describe("off-main-thread Web Worker decode path and seamless fallback", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function fakeWorker() {
+    const sent: import("./frames").FrameWorkerIn[] = [];
+    let terminated = false;
+    const w: import("./frames").FrameWorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage: (msg) => sent.push(msg),
+      terminate: () => { terminated = true; },
+    };
+    return {
+      w,
+      sent,
+      isTerminated: () => terminated,
+      emit: (data: import("./frames").FrameWorkerOut) => w.onmessage?.({ data }),
+      error: (err: unknown) => w.onerror?.(err),
+    };
+  }
+
+  it("opens on a worker, transfers ImageBitmaps to host.keep, closes bitmaps, and forwards ask/prefetch/evict/dispose", async () => {
+    const fw = fakeWorker();
+    const freed: number[] = [];
+    const changed = vi.fn();
+    const keptCalls: Array<[unknown, number, number, number]> = [];
+    const host: import("./frames").FrameHost = {
+      keep: (frame, turn, w, h) => {
+        keptCalls.push([frame, turn, w, h]);
+        return { kept: true, tex: {} as WebGLTexture, w, h, free: () => void freed.push(w) };
+      },
+      maxSide: () => 960,
+      changed,
+    };
+
+    const src = new FrameSource("http://localhost/api/library/media/a/play", host, { createWorker: () => fw.w });
+    const opening = src.open();
+    expect(fw.sent).toEqual([{ type: "open", url: "http://localhost/api/library/media/a/play", maxSide: 960 }]);
+    fw.emit({ type: "ready", fps: 25, turn: 90, kw: 540, kh: 960 });
+    await opening;
+
+    expect(src.ready).toBe(true);
+    expect(src.failed).toBe(false);
+    expect(src.usingWorker).toBe(true);
+
+    src.ask(0, 1, true);
+    src.prefetch(2, 2.5);
+    expect(fw.sent.slice(1)).toEqual([
+      { type: "ask", lo: 0, hi: 1, group: true },
+      { type: "prefetch", lo: 2, hi: 2.5 },
+    ]);
+
+    const closeBitmap = vi.fn();
+    const bitmap = { width: 1920, height: 1080, close: closeBitmap } as unknown as ImageBitmap;
+    fw.emit({ type: "frame", us: 40_000, bitmap });
+    expect(keptCalls).toEqual([[bitmap, 90, 540, 960]]);
+    expect(closeBitmap).toHaveBeenCalledOnce();
+    expect(changed).toHaveBeenCalledOnce();
+    expect(src.at(0.04)?.exact).toBe(true);
+    expect(src.bytes).toBe(540 * 960 * 4);
+
+    src.evict(40_000);
+    expect(freed).toEqual([540]);
+    expect(fw.sent.at(-1)).toEqual({ type: "evict", us: 40_000 });
+
+    src.dispose();
+    expect(fw.sent.at(-1)).toEqual({ type: "dispose" });
+    expect(fw.isTerminated()).toBe(true);
+    expect(src.usingWorker).toBe(false);
+  });
+
+  it("falls back to main-thread open when the worker requests fallback or errors, and honors useWorker: false", async () => {
+    const fw = fakeWorker();
+    const host: import("./frames").FrameHost = { keep: () => null, maxSide: () => 960, changed: () => {} };
+    const src = new FrameSource("http://localhost/api/library/media/b/play", host, { createWorker: () => fw.w });
+    const opening = src.open();
+    fw.emit({ type: "fallback" });
+    await opening;
+    // Main-thread fallback runs (and marks failed in jsdom where VideoDecoder is absent)
+    expect(fw.isTerminated()).toBe(true);
+    expect(src.usingWorker).toBe(false);
+    expect(src.failed).toBe(true);
+
+    const createWorker = vi.fn(() => fw.w);
+    const noWorker = new FrameSource("http://localhost/api/library/media/c/play", host, { useWorker: false, createWorker });
+    await noWorker.open();
+    expect(createWorker).not.toHaveBeenCalled();
+    expect(noWorker.failed).toBe(true);
+  });
+});

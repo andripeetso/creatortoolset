@@ -301,4 +301,62 @@ describe("a reframed moment on the timeline", () => {
     expect(tKeys[0]!.tilt).toBeLessThan(0);
     expect(tKeys.at(-1)!.tilt).toBeGreaterThan(0);
   });
+
+  it("simplifies long panKeys and tiltKeys paths in O(N) time while holding <= 0.5 px accuracy", () => {
+    const wide = src(1920, 1080);
+    const zoom = fillZoom(wide, 1080, 1920);
+    const room = fitted(wide, 1080, 1920).w * zoom - 1080;
+    // 20-minute clip at 30 fps = 36,000 frames with smooth pans, holds, and hard cuts
+    const fps = 30;
+    const len = 36_000;
+    const path = [
+      { t: 0, x: 0.2 },
+      { t: 300, x: 0.2 },
+      { t: 310, x: 0.8 },
+      { t: 600, x: 0.8 },
+      { t: 600, x: 0.1 },
+      { t: 900, x: 0.1 },
+      { t: 920, x: 0.9 },
+      { t: 1200, x: 0.9 },
+    ];
+    const t0 = performance.now();
+    const keys = panKeys({ len, zoom, path }, wide, 1080, 1920, fps);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(150);
+    expect(keys.length).toBeLessThan(80);
+    // Verify <= 0.51 px accuracy across sampled frames (including inside smooth eases and across cuts)
+    for (let f = 0; f < len; f += 7) {
+      let lo = 0, hi = keys.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (keys[mid]!.f <= f) lo = mid;
+        else hi = mid - 1;
+      }
+      const a = keys[lo]!;
+      const b = keys[Math.min(lo + 1, keys.length - 1)]!;
+      const line = b.f === a.f ? a.pan : a.pan + ((b.pan - a.pan) * (f - a.f)) / (b.f - a.f);
+      const exact = room * (0.5 - pathAt(path, f / fps));
+      expect(Math.abs(line - exact)).toBeLessThanOrEqual(0.51);
+    }
+
+    // Same linear-time guarantee for tiltKeys on portrait-in-landscape
+    const tall = src(1080, 1920);
+    const tallZoom = fillZoom(tall, 1920, 1080);
+    const tStart = performance.now();
+    const tKeys = tiltKeys(
+      [
+        { t: 0, y: 0.2 },
+        { t: 600, y: 0.2 },
+        { t: 610, y: 0.8 },
+        { t: 1200, y: 0.8 },
+      ],
+      { len, zoom: tallZoom },
+      tall,
+      1920,
+      1080,
+      fps,
+    );
+    expect(performance.now() - tStart).toBeLessThan(150);
+    expect(tKeys.length).toBeLessThan(80);
+  });
 });
