@@ -247,7 +247,8 @@ export function editLiveStatus(
   if (now.state === "queued") {
     return {
       mode: "running",
-      headline: `${now.line ? "Waiting" : "Queued"} · ${focusLabel || STEP_NAME[now.kind] || now.kind}`,
+      // a step folded into another stage (a check of the cut under Preview) is named for itself
+      headline: `${now.line ? "Waiting" : "Queued"} · ${(stageKeyOf(now.kind) !== now.kind && STEP_NAME[now.kind]) || focusLabel || STEP_NAME[now.kind] || now.kind}`,
       shortCounter,
       focusIdx,
       subtitle: stepLine(now),

@@ -11,7 +11,7 @@ import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKi
 import { recordService } from "./lib/service-usage";
 import { capEffort, hasWorkspaceProviderFor, instanceIn, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields, workspaceSpendRefusal } from "./lib/providers";
 import { completeLocal } from "./lib/local-claude";
-import { hasTeam } from "./lib/env";
+import { hasTeam, isCloud } from "./lib/env";
 import { addSpend, budgetLeft, reserveBudget, workspaceOf, type BudgetReservation } from "./lib/workspaces";
 import { keyFor, myKeys, teamAiKey, workspaceKeyOf } from "./my-keys";
 import { fewestTokens, localModelOf, tooLongFor } from "./local-model";
@@ -1116,8 +1116,8 @@ export function parseAnswer<T>(id: ProviderId, text: string, parse: (text: strin
   try {
     return parse(text);
   } catch (e) {
-    // what came back, so an answer that never parses can be read in the log
-    console.warn(`[ai] the Mac's answer did not parse: ${JSON.stringify(text.slice(0, 400))}`);
+    // what came back, so an answer that never parses can be read in the log: never on Cloud, where it is someone's content
+    if (!isCloud()) console.warn(`[ai] the Mac's answer did not parse: ${JSON.stringify(text.slice(0, 400))}`);
     throw new MacClaudeError(e instanceof Error ? e.message : "The answer did not parse", "failed");
   }
 }

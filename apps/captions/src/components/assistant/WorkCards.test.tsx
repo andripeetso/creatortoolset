@@ -190,6 +190,12 @@ describe("WorkCards live edit status", () => {
       subtitle: "Only Mac Studio can read Footage",
     });
 
+    // a check of the cut sits in the Preview stage but is named for itself
+    expect(editLiveStatus({ animation: null, jobs: [job({ kind: "preview", state: "done" }), job({ id: 2, kind: "critique", state: "queued", line: "Trying again after: The AI’s answer could not be read" })] })).toMatchObject({
+      headline: "Waiting · Check the cut",
+      subtitle: "Trying again after: The AI’s answer could not be read",
+    });
+
     expect(editLiveStatus({
       animation: null,
       jobs: [
