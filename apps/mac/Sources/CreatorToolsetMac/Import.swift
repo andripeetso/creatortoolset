@@ -251,8 +251,6 @@ final class Imports: @unchecked Sendable {
         var copied: [[String: String]] = []
         var failed: [[String: String]] = []
         var stopped = false
-        // a Media folder whose share didn't wake fails the rest of its files at once (each check may wait wakeDeadline)
-        var holderFailed: [String: String] = [:]
         for item in resolved {
             let f = item.pair
             if with(id, { $0.cancelled }) == true { stopped = true; break }
@@ -269,8 +267,7 @@ final class Imports: @unchecked Sendable {
                 failed.append(["from": f.from, "error": away.map { "Allow \($0) on this Mac in Settings → Folders first." } ?? "Not a folder this app copies into."]); continue
             }
             let holder = (root as NSString).deletingLastPathComponent
-            if let err = holderFailed[holder] ?? Self.copyHolderError(holder, places: places) {
-                holderFailed[holder] = err
+            if let err = Self.copyHolderError(holder, places: places) {
                 failed.append(["from": f.from, "error": err]); continue
             }
             // a name another copy is still writing (its part file there) is taken: this copy gets " 2"
@@ -304,7 +301,7 @@ final class Imports: @unchecked Sendable {
         if let disk = MediaFiles.unmountedDisk(holder, disks: disks) {
             return "\(disk) isn't connected."
         }
-        guard places.reachable(holder, wake: Places.wakeDeadline) else {
+        guard places.reachable(holder, wake: true) else {
             let name = Places.disk(of: holder, in: disks)?.name ?? (holder as NSString).lastPathComponent
             return "\(name) isn't connected."
         }
@@ -494,7 +491,7 @@ final class Imports: @unchecked Sendable {
 
     /// The media files under `path` when it is a granted folder (or inside one): { files } or { error }.
     static func scan(_ path: String, granted: [String], max: Int = maxScan) -> [String: Any] {
-        guard Places.shared.reachable(path, wake: Places.wakeDeadline) else { return ["error": "That folder's disk isn't connected."] }
+        guard Places.shared.reachable(path, wake: true) else { return ["error": "That folder's disk isn't connected."] }
         var directory: ObjCBool = false
         guard inside(path, granted) != nil, FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else {
             return ["error": "This app may not read that folder. Drop it on the window first."]

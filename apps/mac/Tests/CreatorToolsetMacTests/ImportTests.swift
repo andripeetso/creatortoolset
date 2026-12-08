@@ -42,6 +42,19 @@ final class ImportTests: XCTestCase {
         XCTAssertTrue(places.reachable(at("FOOTAGE")))
     }
 
+    /// A share whose look hangs (a NAS gone but still mounted) is waited for once: the copies queued behind it fail at once.
+    func testAShareThatDidNotWakeIsNotWaitedForAgain() {
+        let hang = DispatchSemaphore(value: 0)
+        defer { hang.signal() }
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system"), PlaceDisk(path: "/Volumes/nas", key: "smb://nas/share", network: true)] },
+                            lookup: { _ in hang.wait(); return false })
+        places.wakeDeadline = 1
+        let start = Date()
+        XCTAssertFalse(places.reachable("/Volumes/nas/FOOTAGE", wake: true))
+        XCTAssertFalse(places.reachable("/Volumes/nas/FOOTAGE", wake: true))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1.8)
+    }
+
     func testAsksParsed() {
         XCTAssertEqual(importAsk(#"import:copy:{"id":"c1","files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#),
                        .copy(id: "c1", files: [ImportPair(from: "/a/b.mov", to: "/c/b.mov")], workspace: nil))

@@ -21,7 +21,7 @@ enum Locate {
         let size = { (p: String) in ((try? FileManager.default.attributesOfItem(atPath: p))?[.size] as? NSNumber)?.int64Value }
         let gone = files.filter { f in Places.shared.guarded(f.path, { size(f.path) }).map { $0 != f.bytes } ?? false }
         guard let folder else { return ["gone": gone.map(\.id), "files": [Any]()] }
-        guard Places.shared.reachable(folder, wake: Places.wakeDeadline) else { return ["error": "That folder's disk isn't connected."] }
+        guard Places.shared.reachable(folder, wake: true) else { return ["error": "That folder's disk isn't connected."] }
         guard Imports.inside(folder, allowed) != nil else { return ["error": "This app may not read that folder. Choose it again."] }
         let sizes = Set(gone.map(\.bytes))
         var found: [[String: Any]] = []

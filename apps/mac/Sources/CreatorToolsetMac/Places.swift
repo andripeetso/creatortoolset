@@ -259,6 +259,8 @@ final class Places: @unchecked Sendable {
     /// How long a guarded call waits: the quick look (the places check, Show in Finder), and serving's first read of a
     /// file to the player. The tests give their own.
     var quickDeadline: TimeInterval = 2
+    /// how long a share is given to wake for something the person asked for (`reachable(_:wake:)`)
+    var wakeDeadline: TimeInterval = 30
     var firstReadDeadline: TimeInterval = 10
 
     private let lock = NSLock()
@@ -266,6 +268,8 @@ final class Places: @unchecked Sendable {
     private var away = Set<String>()
     private var checkedAt: [String: Date] = [:]
     private var inflight: [String: DispatchGroup] = [:]
+    /// per share, when a wake (`reachable(_:wake:)`) last got no answer
+    private var wakeFailed: [String: Date] = [:]
     private var lastNotified = ""
     /// the check answers kept 10 s (by server, library and version), and what was told to the server this run
     private var kept: [String: (at: Date, check: [String: Any])] = [:]
@@ -380,16 +384,19 @@ final class Places: @unchecked Sendable {
     }
 
     /// Whether `path`'s disk may be read now: a local disk always; a network disk when it answers. `wake`: for something the
-    /// person asked for (a copy, a look in a folder), the share is asked again now and given that long: a NAS whose drives
-    /// napped answers late, and one slow look must not leave it "away" for what they do next.
-    func reachable(_ path: String, wake: TimeInterval? = nil) -> Bool {
+    /// person asked for (a copy, a look in a folder), the share is asked again now and given `wakeDeadline`: a NAS whose
+    /// drives napped answers late, and one slow look must not leave it "away" for what they do next.
+    func reachable(_ path: String, wake: Bool = false) -> Bool {
         guard let disk = Self.disk(of: path, in: diskList()), disk.network else { return true }
-        guard let wake else { return answers(disk.path) }
-        return answers(disk.path, fresh: true, deadline: wake)
+        guard wake else { return answers(disk.path) }
+        let mount = disk.path
+        // a share that just didn't wake (its look still hanging) isn't waited for again: the copies queued behind it fail at once
+        let gaveUp = lock.withLock { away.contains(mount) && wakeFailed[mount].map { Date().timeIntervalSince($0) < wakeDeadline } == true }
+        if gaveUp { return false }
+        let ok = answers(mount, fresh: true, deadline: wakeDeadline)
+        lock.withLock { wakeFailed[mount] = ok ? nil : Date() }
+        return ok
     }
-
-    /// How long a share is given to wake for something the person asked for (`reachable(_:wake:)`).
-    static let wakeDeadline: TimeInterval = 30
 
     /// Runs `body`, a file call on `path`. On a network disk: nil at once when the disk is away; else nil when the call
     /// takes longer than `deadline` (the quick look's by default), which marks the disk away (the call ends on its own;
