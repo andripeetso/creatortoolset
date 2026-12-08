@@ -554,6 +554,23 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     expect(video.playbackRate).toBe(8);
   });
 
+  it("a speed from 3 lasts until Space pauses; playing again is 1x", async () => {
+    const { video, playSpy } = await mountPlayer();
+    const press = async (key: string) => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      });
+    };
+    await press("3");
+    expect(video.playbackRate).toBe(1.5);
+    await press(" ");
+    expect(video.paused).toBe(true);
+    expect(video.playbackRate).toBe(1);
+    await press(" ");
+    expect(playSpy).toHaveBeenCalledTimes(2);
+    expect(video.playbackRate).toBe(1);
+  });
+
   it("defers playbackRate writes while seeking and coalesces rapid seeks until seeked", async () => {
     const { video } = await mountPlayer();
     let seeking = true;
