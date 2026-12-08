@@ -295,6 +295,49 @@ describe("a step is running only while it really runs", () => {
       else process.env.FFMPEG_CONCURRENCY = prevConc;
     }
   });
+
+  it("an on-device job at the head of its lane does not block another account's key-based job behind it", async () => {
+    const { saveMyKey } = await import("../my-keys");
+    const { createUser } = await import("../users");
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    let free!: () => void;
+    let held: Promise<void> | undefined;
+    try {
+      process.env.FFMPEG_CONCURRENCY = "1";
+      process.env.CT_LOCAL = "1";
+      delete process.env.DEEPGRAM_API_KEY;
+      createUser("keyed-acct", "secret-pw");
+      saveMyKey("keyed-acct", "DEEPGRAM_API_KEY", "dg-user-key");
+      held = ffmpegSlot(() => new Promise<void>((r) => (free = r)));
+      await clip("q1"); // local (on-device)
+      await clip("q2"); // local (on-device, head of lane while q1 runs)
+      // third job belongs to another account with its own key
+      d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('a_q3', 'lib_a', 'video', 'q3', 'q3', 'keyed-acct', 1)").run();
+      d.prepare(
+        `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at)
+         VALUES ('q3', 'a_q3', 1, 'k/q3', 1, 'q3', '{"duration":5,"vcodec":"h264","acodec":"aac"}', 'processing', 'keyed-acct', 1)`,
+      ).run();
+      const f = path.join(dir, "q3.bin");
+      writeFileSync(f, "not a video");
+      await blobs.put("k/q3", f);
+      enqueueJob(d, "lib_a", "q3", "transcribe", "keyed-acct");
+
+      const lane = LANES.find((l) => l.name === "transcripts")!.kinds;
+      const t1 = tick(Date.now(), lane); // claims q1 (on-device)
+      const t2 = tick(Date.now(), lane); // skips q2 (on-device) and claims q3 (keyed-acct)
+      const t3 = tick(Date.now(), lane); // only q2 left (on-device): returns false
+      expect(await Promise.race([t3, new Promise((r) => setTimeout(() => r("waiting"), 500))])).toBe(false);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(running()).toEqual(["q1", "q3"]);
+      free();
+      await Promise.all([t1, t2, t3, held]);
+    } finally {
+      free?.();
+      delete process.env.CT_LOCAL;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
+    }
+  });
 });
 
 describe("strips of frames", () => {

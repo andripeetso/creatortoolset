@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Context } from "hono";
 import type { BlobStore } from "../library/storage/types";
@@ -115,6 +115,19 @@ export async function pushPlayCopy(name: string, file: string, type: string): Pr
   pushLater(store, k.key, file, type, k.bytes);
 }
 
+/** Low-level staging operations; exposed so tests can simulate cross-device (EXDEV) links. */
+export const stageOps = { link, copyFile };
+
+/** Stages `file` at `tmp`: hard-links on the same disk, or copies into `DATA_DIR`'s staging folder on EXDEV. */
+async function stageFile(file: string, tmp: string): Promise<void> {
+  try {
+    await stageOps.link(file, tmp);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code !== "EXDEV") throw e;
+    await stageOps.copyFile(file, tmp);
+  }
+}
+
 function pushLater(store: BlobStore, key: string, file: string, type: string, bytes: number): void {
   if (pushing.has(key) || Date.now() - (failed.get(key) ?? 0) < pushLimits.retryMs) return;
   pushing.add(key);
@@ -124,9 +137,8 @@ function pushLater(store: BlobStore, key: string, file: string, type: string, by
       await tmpCleared; // the start's clearing never takes a link made after it
       if (!(await wants(key, Date.now()))) return; // rejected, gone or not a Final by now
       await mkdir(path.dirname(tmp), { recursive: true });
-      // put() takes the file it is given: a hard link, so the server's own file stays and no bytes are copied on disk
-      // shortcut: a file on another disk than DATA_DIR can't be linked, so it is never pushed; copy it to tmp if that matters
-      await link(file, tmp);
+      // put() takes the file it is given: hard-link on the same disk (zero bytes copied), or copy to tmp on EXDEV
+      await stageFile(file, tmp);
       const put = store.put(key, tmp, { contentType: type });
       await within(put, pushLimits.putMs).catch((e) => {
         // a push given up leaves nothing behind once it ends, unless a later push of the same key holds it by then

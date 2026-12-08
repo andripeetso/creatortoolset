@@ -354,3 +354,42 @@ describe("a clip hidden while it waits on Folders left out (report.ts)", () => {
     libraryDb().prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
   });
 });
+
+describe("tookLookAfter tracks recent claims without letting older looks hide newer ones", () => {
+  it("remembers a newer look claim even after an older look is taken next, drops failed claims, and expires stale claims", async () => {
+    const { sweepMacLookCache, tookLookAfter } = await import("./mac-look");
+    const { prepareFirst } = await import("./jobs");
+    const olderV = await seed("ast-m-ord-1");
+    const newerV = await seed("ast-m-ord-2");
+    const olderId = job(olderV).id;
+    const newerId = job(newerV).id;
+    expect(newerId).toBeGreaterThan(olderId);
+
+    const since = Date.now() - 10;
+    // Prioritize newerV first so the Mac claims newerId BEFORE olderId
+    prepareFirst(newerV);
+    try {
+      const gotNewer = await claim();
+      expect(gotNewer?.id).toBe(newerId);
+      await post(road(gotNewer!.id), { signal });
+      await post(road(gotNewer!.id), { sheet: sheet([0, 1]) });
+      await post(road(gotNewer!.id), { done: true, format: "3x16" });
+
+      const gotOlder = await claim();
+      expect(gotOlder?.id).toBe(olderId);
+      // Taking olderId after newerId must NOT hide that the device took newerId > olderId
+      expect(tookLookAfter(mac.device.id, olderId, since)).toBe(true);
+
+      // Failing olderId removes only olderId's claim; newerId stays recorded
+      expect(macLookJob.fail(mac.device.id, olderId, "disk offline")).toBe(true);
+      expect(tookLookAfter(mac.device.id, olderId, since)).toBe(true);
+      expect(tookLookAfter(mac.device.id, olderId - 1, since)).toBe(true);
+
+      // Sweeping past stale window clears old claims
+      sweepMacLookCache(Date.now() + 60 * 60_000);
+      expect(tookLookAfter(mac.device.id, olderId, since)).toBe(false);
+    } finally {
+      libraryDb().prepare("DELETE FROM jobs WHERE version_id IN (?, ?)").run(olderV, newerV);
+    }
+  });
+});

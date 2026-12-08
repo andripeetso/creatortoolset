@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -1087,8 +1087,7 @@ export async function ownPostComments(
   if (acc) {
     const creds = graphCredsFor(acc);
     if (fresh && item?.graphId && creds) {
-      // ponytail: Graph's first 50 comments, page with `paging.next` if posts outgrow that
-      const list = (await withGraphCreds(creds, () => fetchMineComments([item.graphId!]))).get(item.graphId);
+      const list = (await withGraphCreds(creds, () => fetchMineComments([item.graphId!], { limit: MAX_COMMENTS }))).get(item.graphId);
       if (list?.length) await saveGraphComments(acc.id, { [shortcode]: list });
     }
     graph = await readFile(accountGraphCommentsPath(acc.id), "utf-8").then((t) => JSON.parse(t) as Record<string, Comment[]>, () => ({}));
@@ -1487,10 +1486,80 @@ async function saveYoutubeTranscript(meta: PostMeta, info: PostInfo): Promise<bo
 
 /**
  * The languages a Workshop project asked a post's transcript in (transcribeForUser), read when its transcript is made;
- * a post with none is heard in its owner's Voice languages.
+ * a post with none is heard in its owner's Voice languages. Persisted atomically in `$IG_ROOT/ask-in.json` so a
+ * server restart before transcription finishes still uses the project's requested languages.
  */
-// ponytail: kept in memory; a restart before the transcript runs hears it in the owner's languages
+const MAX_ASK_IN = 2_000;
+const askInFile = () => path.join(IG_ROOT, "ask-in.json");
 const askIn = new Map<string, string[]>();
+let askInLoaded = false;
+
+function ensureAskInLoaded(): void {
+  if (askInLoaded) return;
+  askInLoaded = true;
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  try {
+    const raw = JSON.parse(readFileSync(askInFile(), "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    for (const [id, langs] of Object.entries(raw as Record<string, unknown>)) {
+      if (!Array.isArray(langs)) continue;
+      const clean = langs.filter((x): x is string => typeof x === "string" && x.length > 0);
+      if (clean.length) askIn.set(id, clean);
+    }
+  } catch {
+    /* first run or unreadable file */
+  }
+}
+
+function persistAskIn(): void {
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  while (askIn.size > MAX_ASK_IN) {
+    const oldest = askIn.keys().next().value;
+    if (oldest === undefined) break;
+    askIn.delete(oldest);
+  }
+  const file = askInFile();
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  const obj: Record<string, string[]> = {};
+  for (const [k, v] of askIn) obj[k] = v;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(obj));
+    renameSync(tmp, file);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function getPostTranscriptLanguages(id: string): string[] | undefined {
+  ensureAskInLoaded();
+  return askIn.get(id);
+}
+
+export function setPostTranscriptLanguages(id: string, languages: string[]): void {
+  ensureAskInLoaded();
+  const clean = languages.filter((x) => typeof x === "string" && x.length > 0);
+  if (!clean.length) return;
+  askIn.delete(id);
+  askIn.set(id, clean);
+  persistAskIn();
+}
+
+function clearPostTranscriptLanguages(id: string): void {
+  ensureAskInLoaded();
+  if (askIn.delete(id)) persistAskIn();
+}
+
+/** Tests: clear in-memory askIn cache and reload from disk (simulates a server restart). */
+export function reloadPostTranscriptLanguagesForTest(): void {
+  askIn.clear();
+  askInLoaded = false;
+  ensureAskInLoaded();
+}
 
 async function transcribeSlide(
   meta: PostMeta,
@@ -1508,7 +1577,7 @@ async function transcribeSlide(
     // cut by the post-media task (postMedia), on a computer or here
     if (!existsSync(wav)) throw new Error("The sound could not be read");
     const audio = await readFile(wav);
-    const result = await transcribeWav(audio, user, { languages: askIn.get(id), label: "Content Analyzer: post transcripts" });
+    const result = await transcribeWav(audio, user, { languages: getPostTranscriptLanguages(id), label: "Content Analyzer: post transcripts" });
     if ("error" in result) throw new Error(result.error);
     const words: TranscriptWord[] = result.words.map((w) => ({
       text: w.text,
@@ -2408,6 +2477,9 @@ async function processPost(id: string): Promise<void> {
             await persist(meta);
           });
           stopCrawl();
+          if (meta.slides.every((s) => s.kind !== "video" || s.transcript.status === "done" || s.transcript.status === "skipped")) {
+            clearPostTranscriptLanguages(meta.id);
+          }
         } else if (job === "vision") {
           const pending = meta.slides.filter((s) => s.vision.status === "pending" || (opts.force && s.file));
           if (opts.force) {
@@ -4018,7 +4090,7 @@ export async function transcribeForUser(ids: string[], user: SessionUser, waitMs
   const links = languages?.length ? await accountProjects(user.username) : new Map<string, string>();
   const own = languages?.length ? (await allAccounts()).filter((a) => a.owner === user.username && isMine(a, links)) : [];
   for (const meta of metas) {
-    if (languages?.length && own.some((a) => accountOwnsPost(a, meta))) askIn.set(meta.id, languages);
+    if (languages?.length && own.some((a) => accountOwnsPost(a, meta))) setPostTranscriptLanguages(meta.id, languages);
     meta.jobs = patchJob(meta.jobs, "transcript", { status: "pending" });
     queueOrFollowUp(meta, user, ["transcript"], {});
     await persist(meta);

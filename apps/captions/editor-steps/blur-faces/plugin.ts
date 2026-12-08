@@ -84,6 +84,7 @@ const isHeld = (user: string) => existsSync(heldFile(user));
 async function setHeld(user: string, held: boolean): Promise<void> {
   if (!held) {
     await rm(heldFile(user), { force: true });
+    if (jobs().paused?.[user]) setPaused(user, null);
     void wakeEditorPolls();
     return;
   }
@@ -252,14 +253,21 @@ export interface AutoJob {
 }
 const autoFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.json");
 // shortcut: the whole list in one file, rewritten (coalesced) on each change; a table when accounts cover tens of thousands of files
-type AutoList = { next: number; jobs: Record<string, AutoJob> };
+type AutoList = { next: number; jobs: Record<string, AutoJob>; paused?: Record<string, number> };
 let auto: AutoList | null = null;
 const jobs = (): AutoList => {
   if (!auto) {
     try {
-      const raw = JSON.parse(readFileSync(autoFile(), "utf8")) as { next: number; jobs: AutoJob[] | Record<string, AutoJob> };
+      const raw = JSON.parse(readFileSync(autoFile(), "utf8")) as { next: number; jobs: AutoJob[] | Record<string, AutoJob>; paused?: Record<string, number> };
+      const rawPaused = raw.paused && typeof raw.paused === "object" && !Array.isArray(raw.paused) ? raw.paused : undefined;
+      const now = Date.now();
+      const paused = rawPaused
+        ? Object.fromEntries(Object.entries(rawPaused).filter(([, until]) => typeof until === "number" && Number.isFinite(until) && until > now))
+        : undefined;
       // a list from before (an array, the old kind's): its files are found again by the start-up sweep
-      auto = Array.isArray(raw.jobs) ? { next: raw.next, jobs: {} } : (raw as AutoList);
+      auto = Array.isArray(raw.jobs)
+        ? { next: raw.next, jobs: {}, ...(paused && Object.keys(paused).length ? { paused } : {}) }
+        : { next: raw.next, jobs: raw.jobs ?? {}, ...(paused && Object.keys(paused).length ? { paused } : {}) };
     } catch {
       auto = { next: 1, jobs: {} };
     }
@@ -279,14 +287,26 @@ const saveJobs = () => {
     await writeJsonAtomic(autoFile(), snapshot);
   }).catch((e: unknown) => console.warn(`[blur-faces] could not save its list: ${(e as Error).message}`));
 };
-// shortcut: kept in memory, so a restart ends a pause early; stored when that wastes real usage
-const paused = new Map<string, number>();
-const pausedUntil = (owner: string, now = Date.now()) => ((paused.get(owner) ?? 0) > now ? paused.get(owner) : undefined);
-/** Tests: forget the list and the pauses kept in memory (and wait for the last save). */
+const pausedUntil = (owner: string, now = Date.now()) => {
+  const until = jobs().paused?.[owner] ?? 0;
+  return until > now ? until : undefined;
+};
+const setPaused = (owner: string, until: number | null) => {
+  const list = jobs();
+  const now = Date.now();
+  const next: Record<string, number> = {};
+  for (const [k, v] of Object.entries(list.paused ?? {})) {
+    if (k !== owner && v > now) next[k] = v;
+  }
+  if (until !== null && until > now) next[owner] = until;
+  if (Object.keys(next).length) list.paused = next;
+  else delete list.paused;
+  saveJobs();
+};
+/** Tests: forget the list and pauses cached in memory (and wait for the last save). */
 export const resetAuto = async () => {
   await saving;
   auto = null;
-  paused.clear();
 };
 
 /** The folder on computer `device` a copy of `libraryId`'s file goes in: the library's Imports there (as saveOnComputer's). */
@@ -531,7 +551,7 @@ export const autoJobs = {
       // at its usage limit: the file goes back with no try, and the account waits for the limit (or a while)
       if (r.limit) {
         back(j);
-        paused.set(j.owner, r.limit.until ?? Date.now() + AUTO_LIMITS.pauseMs);
+        setPaused(j.owner, r.limit.until ?? Date.now() + AUTO_LIMITS.pauseMs);
         return { error: r.error, status: 409, back: true };
       }
       // any other answer it can't give (a refusal, no list): a try for this file, so one file never stops the rest

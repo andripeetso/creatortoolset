@@ -50,4 +50,76 @@ describe.skipIf(rootReplaced)("POST /api/editor/sound (Normalize's measuring)", 
     expect(await soundOf("maker", ["ver_a"], Date.now() + LOUD_WAIT_MS + 1000)).toEqual({ ver_a: { error: NO_COMPUTER } });
     expect(await soundOf("maker", ["ver_a"])).toEqual({ ver_a: { line: WAITS_FOR_COMPUTER } });
   });
+
+  it("uses the workspace owner's storage folders and shared mounts when a teammate normalizes a shared clip", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { noteMachine, pairDevice, setDeviceWork, touchDevice } = await import("../lib/devices");
+    const { changeStorage } = await import("../devices-storage");
+    const { acceptInvite, createInvite, createWorkspace } = await import("../lib/workspaces");
+    const { taskFor } = await import("../work/tasks");
+    const { LOUDNESS_TASK } = await import("./analyze");
+
+    // Seed a brand project for `maker` and grant `other` access via team invite so `other` sees `lib_a`
+    const makerProjectId = "proj-maker";
+    const projectsDir = path.join(dir, "workshop", "projects");
+    mkdirSync(projectsDir, { recursive: true });
+    writeFileSync(path.join(projectsDir, `${makerProjectId}.json`), JSON.stringify({ id: makerProjectId, owner: "maker", name: "Tiny Acrobatics", createdAt: Date.now() }));
+    const team = createWorkspace("maker", "Maker Team");
+    const inv = createInvite(team, { username: "maker", role: "owner" }, { ai: "own", workspaces: [makerProjectId] });
+    acceptInvite(inv.token, "other");
+
+    // `maker` has a Mac with an SMB share `/Volumes/Footage` configured as a footage folder
+    const makerMac = pairDevice("maker", "Maker Mac").device;
+    noteMachine(makerMac.id, {
+      host: "maker-mac",
+      os: "darwin",
+      arch: "arm64",
+      cores: 8,
+      memGb: 16,
+      disks: [{ name: "Footage", path: "/Volumes/Footage", freeGb: 100, totalGb: 1000, network: true, fs: "smbfs", server: "nas.local", share: "tiny-footage" }],
+    });
+    await changeStorage("maker", (st) => {
+      st.folders.push({
+        id: "fld_maker_share",
+        role: "footage",
+        name: "Footage",
+        workspace: "maker",
+        origin: { host: makerMac.id, path: "/Volumes/Footage" },
+        reach: {},
+        createdAt: Date.now(),
+      });
+    });
+
+    // `other` has an online Mac with the loudness task that mounts the SAME SMB share at `/Volumes/TeamNAS`,
+    // without configuring any footage folders in `other`'s own storage file
+    const otherMac = pairDevice("other", "Teammate Mac").device;
+    noteMachine(otherMac.id, {
+      host: "teammate-mac",
+      os: "darwin",
+      arch: "arm64",
+      cores: 8,
+      memGb: 16,
+      disks: [{ name: "TeamNAS", path: "/Volumes/TeamNAS", freeGb: 100, totalGb: 1000, network: true, fs: "smbfs", server: "nas", share: "tiny-footage" }],
+    });
+    setDeviceWork(otherMac.id, { tasks: [LOUDNESS_TASK] });
+    touchDevice(otherMac.id);
+
+    // Seed a clip kept on `makerMac` under `/Volumes/Footage/day1/clip.mp4`
+    libraryDb().exec(`
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_shared', 'lib_a', 'video', 'Shared clip', 'maker', 0);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, mac_path, mac_device, bytes, sha256, state, created_by, created_at)
+        VALUES ('ver_shared', 'ast_shared', 1, 'mac:ver_shared', '/Volumes/Footage/day1/clip.mp4', '${makerMac.id}', 100, 'sha-shared', 'ready', 'maker', 0);
+    `);
+
+    const res = await soundOf("other", ["ver_shared"]);
+    expect(res.ver_shared?.error).toBeUndefined();
+    const task = taskFor(LOUDNESS_TASK, "ver_shared");
+    expect(task).toBeTruthy();
+    expect(task?.input).toEqual({
+      version: "ver_shared",
+      sourceKey: "mac:ver_shared",
+      device: otherMac.id,
+      paths: { src: "/Volumes/TeamNAS/day1/clip.mp4" },
+    });
+  });
 });

@@ -27,11 +27,29 @@ function codeOf(link: string): string {
 /** The current workspace's context files (Workshop → Knowledge, or the workspace's own settings): the list, or one's text by lines. */
 async function workspaceFiles(a: Args, ctx: ToolContext) {
   // the files as the workspace's AI is told of them: the owner's in a workspace given to this account, none it switched off
-  const list = await ctx.json<Args[]>("/api/workshop/context-files");
+  const params = new URLSearchParams();
+  const projectId =
+    typeof a.project === "string" && a.project
+      ? a.project
+      : typeof a.projectId === "string" && a.projectId
+        ? a.projectId
+        : typeof a.workspaceId === "string" && a.workspaceId
+          ? a.workspaceId
+          : "";
+  const sessionId =
+    typeof a.session === "string" && a.session
+      ? a.session
+      : typeof a.sessionId === "string" && a.sessionId
+        ? a.sessionId
+        : "";
+  if (projectId) params.set("projectId", projectId);
+  else if (sessionId) params.set("sessionId", sessionId);
+  const qs = params.size ? `?${params.toString()}` : "";
+  const list = await ctx.json<Args[]>(`/api/workshop/context-files${qs}`);
   if (!a.file) return { files: list.map((s) => pick(s, ["id", "name", "title", "kind", "about", "uses", "sections", "status"])) };
   const s = list.find((x) => x.id === a.file || x.name === a.file);
   if (!s) throw new ToolError("No such file in this workspace: workspace_files with no file lists them.");
-  const lines = (await (await ctx.api(`/api/workshop/context-files/${String(s.id)}/text`)).text()).split("\n");
+  const lines = (await (await ctx.api(`/api/workshop/context-files/${String(s.id)}/text${qs}`)).text()).split("\n");
   const from = Math.max(1, Math.floor(Number(a.from) || 1));
   // Note: 600 lines a call, a file's sections (in the list) say where to read next
   const to = Math.min(lines.length, Math.floor(Number(a.to) || from + 599), from + 599);
@@ -123,8 +141,8 @@ export const workshopTools: ToolModule = {
     },
     {
       name: "workspace_files",
-      description: "The current workspace's context files (brand docs, guides, research the user added for its AI): with no file, each one's id, title, what it is, what it answers and its parts by line; with file (id or name), its text, from/to lines (600 at most a call).",
-      inputSchema: { type: "object", properties: { file: str, from: { type: "integer" }, to: { type: "integer" } } },
+      description: "A workspace's context files (brand docs, guides, research the user added for its AI): defaults to the current workspace, or pass project (workspace id) or session (piece's session id) to read another authorized workspace without switching. With no file, each one's id, title, what it is, what it answers and its parts by line; with file (id or name), its text, from/to lines (600 at most a call).",
+      inputSchema: { type: "object", properties: { file: str, from: { type: "integer" }, to: { type: "integer" }, project: str, session: str } },
     },
     {
       name: "workshop_set_project",

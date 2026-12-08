@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import {
   MODULES,
   RETIRED_TOOL_ALIASES,
@@ -17,7 +19,7 @@ import { MY_KEYS } from "../contracts/service-keys";
 import { TOOLS as APP_TOOLS, TOOL_NAMES, readiness, type SetupView } from "../contracts/tools";
 import { CHECK, EDITORS, JOBS, MAKES, TALK, TIMELINE_MODES } from "../contracts/work-prefs";
 import { EDIT_STEPS } from "../contracts/editor";
-import { serverKind } from "./lib/env";
+import { env, serverKind } from "./lib/env";
 import { routeFor } from "./lib/providers";
 import { deviceName } from "./lib/devices";
 import { dockSkills } from "./lib/skills";
@@ -372,7 +374,15 @@ export const TOOLS = [
   {
     name: "upload_file",
     description: "Send a video or recording on your computer to this server when it runs elsewhere: path = the file there, size = its bytes. Run the answer's command, then use_file with its file id.",
-    inputSchema: { type: "object", properties: { path: str, size: { type: "integer" } }, required: ["path", "size"] },
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: str,
+        size: { type: "integer" },
+        platform: { type: "string", enum: ["posix", "win32"] },
+      },
+      required: ["path", "size"],
+    },
   },
   {
     name: "tools_enable",
@@ -1518,14 +1528,18 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       // the app's own chat sends a dropped file with use_file by its path (the Mac app sends it), never a shell command
       if (isJob(auth)) throw new ToolError("Not in this chat: use_file with the file's path (or media_import_folder for a folder) handles it on the user's computer.");
       const p = String(a.path ?? "");
-      if (!p.startsWith("/")) throw new ToolError("Give the file's full path on your computer, such as /Users/you/Movies/clip.mov.");
-      const name = p.split("/").pop()!;
+      if (!isAbsoluteUploadPath(p)) {
+        throw new ToolError("Give the file's full path on your computer, such as /Users/you/Movies/clip.mov or C:\\Users\\you\\Videos\\clip.mov.");
+      }
+      const name = p.split(/[\\/]/).filter(Boolean).pop();
+      if (!name) {
+        throw new ToolError("Give the file's full path on your computer, such as /Users/you/Movies/clip.mov or C:\\Users\\you\\Videos\\clip.mov.");
+      }
       const r = await json<{ id: string; partSize: number }>("/api/assistant/files", "POST", { name, mime: mimeOf(name), size: Number(a.size) });
-      const parts = Math.ceil(Number(a.size) / r.partSize);
-      const file = `'${p.replace(/'/g, "'\\''")}'`;
-      // ponytail: a POSIX shell (macOS, Linux); Windows needs its own command
-      const command = `for n in $(seq 1 ${parts}); do dd if=${file} bs=${r.partSize} skip=$((n-1)) count=1 2>/dev/null | curl -fsS -X PUT --data-binary @- ${origin}/api/upload/${uploadLink(user.username, r.id)}/$n >/dev/null || break; done`;
-      return { file: r.id, command, then: "When it ends, use_file with this file id. The link works for an hour." };
+      const parts = Math.max(1, Math.ceil(Number(a.size) / r.partSize));
+      const platform = a.platform === "win32" || a.platform === "posix" ? a.platform : undefined;
+      const { shell, command } = buildUploadCommand(p, parts, r.partSize, `${origin}/api/upload/${uploadLink(user.username, r.id)}`, platform);
+      return { file: r.id, shell, command, then: "When it ends, use_file with this file id. The link works for an hour." };
     },
     set_work_prefs: async (a) => {
       const body = pick(a, ["talk", "check", "makes", "timelineMode"]);
@@ -2022,16 +2036,101 @@ const TO_WRITER = "These words aren't the user's own, and this account's Worksho
 const TO_MATERIAL = "Call workshop_chat on the piece first: it gives you the user's workspace, their posts closest to it and how they rewrote earlier drafts, to write these words from.";
 const MATERIAL_ANSWER = "Write the piece's words yourself from this material, then save them with workshop_edit_piece. their_posts and their_rewrites are how the user sounds (what they changed in the AI's drafts is what they want); project holds the workspace's facts about the brand, and lists its context files: workspace_files reads one (file = the id in its brackets) when the piece needs what is in it.";
 
+const isWindowsUploadPath = (p: string): boolean => /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\[^\\]+/.test(p);
+const isAbsoluteUploadPath = (p: string): boolean => p.startsWith("/") || isWindowsUploadPath(p);
+
+/**
+ * Builds the chunked upload command for `upload_file`: POSIX shell (`dd` + `curl`) for macOS/Linux,
+ * or native PowerShell (`FileStream` + `Invoke-RestMethod`) for Windows paths or `platform === "win32"`.
+ */
+export function buildUploadCommand(
+  filePath: string,
+  parts: number,
+  partSize: number,
+  uploadUrlBase: string,
+  platform?: "posix" | "win32",
+): { shell: "sh" | "powershell"; command: string } {
+  const safeParts = Math.max(1, Math.floor(parts));
+  const safePartSize = Math.max(1, Math.floor(partSize));
+  const useWindows = platform === "win32" || (platform === undefined && isWindowsUploadPath(filePath));
+  if (useWindows) {
+    const psFile = `'${filePath.replace(/'/g, "''")}'`;
+    const psUrlBase = `'${uploadUrlBase.replace(/'/g, "''")}'`;
+    const command = `$ErrorActionPreference='Stop'; $fs=[System.IO.File]::OpenRead(${psFile}); try { $buf=New-Object byte[] ${safePartSize}; for ($n=1; $n -le ${safeParts}; $n++) { $read=$fs.Read($buf,0,$buf.Length); if ($read -le 0) { break }; $chunk=if ($read -eq $buf.Length) { $buf } else { $buf[0..($read-1)] }; Invoke-RestMethod -Method Put -Uri (${psUrlBase}+'/'+$n) -Body $chunk -ContentType 'application/octet-stream' | Out-Null } } finally { $fs.Dispose() }`;
+    return { shell: "powershell", command };
+  }
+  const file = `'${filePath.replace(/'/g, "'\\''")}'`;
+  const command = `for n in $(seq 1 ${safeParts}); do dd if=${file} bs=${safePartSize} skip=$((n-1)) count=1 2>/dev/null | curl -fsS -X PUT --data-binary @- ${uploadUrlBase}/$n >/dev/null || break; done`;
+  return { shell: "sh", command };
+}
+
 /** Pieces whose material was given to a caller, by user and piece: when (an AI that writes, writes from it). */
 const given = new Map<string, number>();
 const GIVEN_MS = 2 * 3_600_000;
-// ponytail: in memory, per process: after a restart the caller is asked to read the material again
+const MAX_GIVEN = 2_000;
+const materialReceiptsFile = () => path.join(env.dataDir, "mcp-material-receipts.json");
+let givenLoaded = false;
+
+function ensureGivenLoaded(now = Date.now()): void {
+  if (givenLoaded) return;
+  givenLoaded = true;
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  try {
+    const raw = JSON.parse(readFileSync(materialReceiptsFile(), "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    for (const [k, t] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof t === "number" && Number.isFinite(t) && now - t < GIVEN_MS) {
+        given.set(k, t);
+      }
+    }
+  } catch {
+    /* first run or unreadable file */
+  }
+}
+
+function saveGiven(now = Date.now()): void {
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  for (const [k, t] of given) if (now - t >= GIVEN_MS) given.delete(k);
+  if (given.size > MAX_GIVEN) {
+    const oldest = [...given.entries()].sort((a, b) => a[1] - b[1]);
+    for (const [k] of oldest.slice(0, given.size - MAX_GIVEN)) given.delete(k);
+  }
+  const file = materialReceiptsFile();
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  const payload = Object.fromEntries(given.entries());
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(payload));
+    renameSync(tmp, file);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Tests: clear in-memory material receipt cache so the next check reloads from disk (simulates a restart). */
+export function resetMaterialReceiptsCache(): void {
+  given.clear();
+  givenLoaded = false;
+}
+
 const materialGiven = (username: string, piece: string) => {
+  const now = Date.now();
+  ensureGivenLoaded(now);
   // drop what is past its window, so the map holds only live entries
-  for (const [k, t] of given) if (Date.now() - t >= GIVEN_MS) given.delete(k);
-  given.set(`${username}:${piece}`, Date.now());
+  for (const [k, t] of given) if (now - t >= GIVEN_MS) given.delete(k);
+  given.set(`${username}:${piece}`, now);
+  saveGiven(now);
 };
-const hadMaterial = (username: string, piece: string | undefined) => !!piece && Date.now() - (given.get(`${username}:${piece}`) ?? 0) < GIVEN_MS;
+const hadMaterial = (username: string, piece: string | undefined) => {
+  if (!piece) return false;
+  const now = Date.now();
+  ensureGivenLoaded(now);
+  return now - (given.get(`${username}:${piece}`) ?? 0) < GIVEN_MS;
+};
 
 /**
  * New words in a piece: null when they may be saved, else the answer that says what comes first. Words already in the

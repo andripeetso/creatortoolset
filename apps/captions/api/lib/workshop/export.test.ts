@@ -346,4 +346,57 @@ describe("per-account obsidian settings", () => {
     expect(cfg.format?.statuses.draft).toBe("💡 Idea");
     expect(cfg.format?.statuses.toPost).toBe("📤 Ready to post");
   });
+
+  it("supports per-kind frontmatter templates and preserves legacy per-kind details values on migration", () => {
+    setObsidianStatusLabels(null);
+    setObsidianFormat(null);
+    const base = defaultObsidianSettings();
+
+    // Modern settings with per-kind templates (carousel + ad customized, reel uses default template, youtube falls back)
+    const parsed = parseObsidianSettings({
+      ...base,
+      template: "change: {{date}}\nstatus: {{status}}\nmedia: {{media}}",
+      templates: {
+        carousel: "change: {{date}}\ndetails: CAROUSEL\nstatus: {{status}}\nmedia: {{media}}",
+        ad: "change: {{date}}\ncampaign: paid\nstatus: {{status}}\nmedia: {{media}}",
+        reel: "   ", // empty override is ignored and falls back to base template
+      },
+    });
+    expect(parsed.templates).toEqual({
+      carousel: "change: {{date}}\ndetails: CAROUSEL\nstatus: {{status}}\nmedia: {{media}}",
+      ad: "change: {{date}}\ncampaign: paid\nstatus: {{status}}\nmedia: {{media}}",
+    });
+    expect(() => parseObsidianSettings({ ...base, templates: { carousel: "---\nstatus: {{status}}" } })).toThrow();
+
+    const override = obsidianOverrideFrom(parsed)!;
+    const youtube = { id: "y1", kind: "youtube", title: "YouTube", blocks: [{ id: "b1", text: "YT.", author: "user", at: 0 }] };
+    const pieces = obsidianPieces({ title: "Campaign", status: "ready" }, [reel, carousel, ad, youtube] as never, "2026-11-30", undefined, override);
+    expect(pieces[0]!.frontmatter).toBe("---\nchange: 2026-11-30\nstatus: Ready\nmedia: reel\n---\n");
+    expect(pieces[1]!.frontmatter).toBe("---\nchange: 2026-11-30\ndetails: CAROUSEL\nstatus: Ready\nmedia: carousel\n---\n");
+    expect(pieces[2]!.frontmatter).toBe("---\nchange: 2026-11-30\ncampaign: paid\nstatus: Ready\nmedia: ad\n---\n");
+    expect(pieces[3]!.frontmatter).toBe("---\nchange: 2026-11-30\nstatus: Ready\nmedia: youtube\n---\n");
+
+    // Legacy property-name config with per-kind details values migrates without dropping non-reel details
+    const migrated = normalizeObsidianConfig({
+      enabled: true,
+      customFrontmatter: true,
+      format: {
+        dateProperty: "change",
+        detailsProperty: "details",
+        details: { reel: "", carousel: "CAROUSEL", ad: "AD-COPY" },
+        statusProperty: "status",
+        mediaProperty: "media",
+      },
+    });
+    expect(migrated.format?.template).toBe("change: {{date}}\ndetails:\nstatus: {{status}}\nmedia: {{media}}");
+    expect(migrated.format?.templates).toEqual({
+      carousel: "change: {{date}}\ndetails: CAROUSEL\nstatus: {{status}}\nmedia: {{media}}",
+      ad: "change: {{date}}\ndetails: AD-COPY\nstatus: {{status}}\nmedia: {{media}}",
+    });
+    const migratedOverride = obsidianOverrideFrom(migrated.format)!;
+    const migratedPieces = obsidianPieces({ title: "Legacy", status: "ready" }, [reel, carousel, ad] as never, "2026-11-30", undefined, migratedOverride);
+    expect(migratedPieces[0]!.frontmatter).toBe("---\nchange: 2026-11-30\ndetails:\nstatus: Ready\nmedia: reel\n---\n");
+    expect(migratedPieces[1]!.frontmatter).toBe("---\nchange: 2026-11-30\ndetails: CAROUSEL\nstatus: Ready\nmedia: carousel\n---\n");
+    expect(migratedPieces[2]!.frontmatter).toBe("---\nchange: 2026-11-30\ndetails: AD-COPY\nstatus: Ready\nmedia: ad\n---\n");
+  });
 });

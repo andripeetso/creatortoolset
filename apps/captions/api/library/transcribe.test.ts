@@ -193,4 +193,28 @@ describe("library transcripts with words", () => {
     for (let i = 44; i + 1 < buf.length; i += 2) peak = Math.max(peak, Math.abs(buf.readInt16LE(i)));
     expect(peak).toBeGreaterThan(5000);
   });
+
+  it("askVersionIn and heardForEditor survive a restart and reconcileTranscribeAsks prunes deleted versions", async () => {
+    const { askVersionIn, heardForEditor, reconcileTranscribeAsks, reloadTranscribeAsks } = await import("./transcribe");
+    askVersionIn.set("ver_1", { by: "local", languages: ["et", "en"] });
+    askVersionIn.set("ver_missing", { by: "local", languages: ["fi"] });
+    heardForEditor.add("ver_1");
+
+    // Simulate process restart by clearing in-memory state and hydrating from disk
+    reloadTranscribeAsks();
+    expect(askVersionIn.get("ver_1")).toEqual({ by: "local", languages: ["et", "en"] });
+    expect(askVersionIn.get("ver_missing")).toEqual({ by: "local", languages: ["fi"] });
+    expect(heardForEditor.has("ver_1")).toBe(true);
+
+    // Reconciliation removes asks whose asset_version no longer exists in DB
+    const removed = reconcileTranscribeAsks(db);
+    expect(removed).toBe(1);
+    reloadTranscribeAsks();
+    expect(askVersionIn.get("ver_1")).toEqual({ by: "local", languages: ["et", "en"] });
+    expect(askVersionIn.has("ver_missing")).toBe(false);
+    expect(heardForEditor.has("ver_1")).toBe(true);
+
+    askVersionIn.delete("ver_1");
+    heardForEditor.delete("ver_1");
+  });
 });

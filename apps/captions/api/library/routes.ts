@@ -9,6 +9,7 @@ import { env } from "../lib/env";
 import { appendBody, freeBytes, gbSetting, sha256File, shortOfReserve } from "../lib/uploads";
 import { wakeWorker } from "./wake";
 import { pinCache, pinResponseStream, unpinCache, withPinnedCache } from "./storage/cache";
+import { originalKeyWithExt } from "./storage/bunny";
 import { blurAtIntake, mayReceive, mayServe, REFUSED_COMPUTER_OFF, uploadFor, type Received, type ReceiveOrigin } from "./upload-gate";
 import { intakeOf, retryHeld, settleHeldIn, settleHeldOf } from "./held";
 import { readerOf } from "./reader";
@@ -321,7 +322,8 @@ export async function saveToLibrary(
       return { duplicateOf: dup };
     }
     const versionId = randomUUID();
-    const sourceKey = `libraries/${lib}/v/${versionId}/source`;
+    const baseSourceKey = `libraries/${lib}/v/${versionId}/source`;
+    const sourceKey = libraryStore(lib).kind === "bunny" ? originalKeyWithExt(baseSourceKey, filename) : baseSourceKey;
     await blobs.put(sourceKey, staged);
     const d = db();
     // checked again in the write: a save of the same bytes that landed while this one was copied is the copy
@@ -1101,7 +1103,8 @@ libraryApp.post("/uploads/:uploadId/finish", async (c) => {
       return c.json(await fileDuplicate(row.library_id, row.created_by, dup.id, dup.current, row.collection_id));
     }
     const versionId = randomUUID();
-    const sourceKey = `libraries/${row.library_id}/v/${versionId}/source`;
+    const baseSourceKey = `libraries/${row.library_id}/v/${versionId}/source`;
+    const sourceKey = libraryStore(row.library_id).kind === "bunny" ? originalKeyWithExt(baseSourceKey, row.filename) : baseSourceKey;
     await blobs.put(sourceKey, row.staging_path); // same disk: a rename, the file moves into the library
     const d = db();
     // the copy check again in the write (BEGIN IMMEDIATE takes the write lock now, across processes too): a finish of the same

@@ -135,4 +135,26 @@ describe("bunny BlobStore", () => {
     await blobs.put("libraries/lib_1/v/ver_1/proxy.mp4", src);
     expect(await blobs.locate("libraries/lib_1/v/ver_1/proxy.mp4", 900)).toEqual({ kind: "path", path: await blobs.localCopy("libraries/lib_1/v/ver_1/proxy.mp4") });
   });
+
+  it("originalKeyWithExt appends safe lowercase extensions so Bunny originals get signed pull-zone URLs", async () => {
+    const { originalKeyWithExt } = await import("./bunny");
+    expect(originalKeyWithExt("libraries/lib_1/v/ver_1/source", "Tiny_Clip.MP4")).toBe("libraries/lib_1/v/ver_1/source.mp4");
+    expect(originalKeyWithExt("libraries/lib_1/v/ver_1/source", "/Volumes/Card.v1/take.mov")).toBe("libraries/lib_1/v/ver_1/source.mov");
+    expect(originalKeyWithExt("libraries/lib_1/v/ver_1/source", "/Volumes/Card.v1/noext")).toBe("libraries/lib_1/v/ver_1/source");
+    expect(originalKeyWithExt("libraries/lib_1/v/ver_1/source", ".hidden")).toBe("libraries/lib_1/v/ver_1/source");
+    expect(originalKeyWithExt("libraries/lib_1/v/ver_1/source.mp4", "other.mov")).toBe("libraries/lib_1/v/ver_1/source.mp4");
+
+    files.clear();
+    const dir = fresh("signed-orig");
+    const blobs = bunnyBlobs({ ...place(), cdnHost: "tinyacrobatics.b-cdn.net", tokenKey: "tk-test" }, path.join(dir, "cache"), { cacheBytes: 0 });
+    const origKey = originalKeyWithExt("libraries/lib_1/v/ver_1/source", "Roll.MP4");
+    const src = path.join(dir, "orig.mp4");
+    writeFileSync(src, "video-bytes");
+    await blobs.put(origKey, src);
+    const located = await blobs.locate(origKey, 900);
+    expect(located.kind).toBe("url");
+    expect(new URL((located as { url: string }).url).pathname).toBe("/libraries/lib_1/v/ver_1/source.mp4");
+    // downloads still stream through server cache so Content-Disposition filename works
+    expect((await blobs.locate(origKey, 900, { download: "Roll.MP4" })).kind).toBe("path");
+  });
 });

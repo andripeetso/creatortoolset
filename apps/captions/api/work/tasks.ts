@@ -220,6 +220,16 @@ export function dropTask(kind: string, ref: string): void {
   db().prepare("DELETE FROM computer_tasks WHERE kind = ? AND ref = ?").run(kind, ref);
 }
 
+/** Drops still-queued tasks of `kind` whose ref starts with `prefix` (other than `keepRef`). */
+export function dropQueuedTasks(kind: string, prefix: string, keepRef?: string): number {
+  const like = `${prefix.replace(/[\\%_]/g, "\\$&")}%`;
+  const r =
+    keepRef === undefined
+      ? db().prepare("DELETE FROM computer_tasks WHERE kind = ? AND state = 'queued' AND ref LIKE ? ESCAPE '\\'").run(kind, like)
+      : db().prepare("DELETE FROM computer_tasks WHERE kind = ? AND state = 'queued' AND ref LIKE ? ESCAPE '\\' AND ref <> ?").run(kind, like, keepRef);
+  return r.changes;
+}
+
 function claimHere(id: number, now: number): TaskRow | undefined {
   return rowOf(
     db()

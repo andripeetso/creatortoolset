@@ -104,6 +104,54 @@ describe("connectors", () => {
     expect(readConnectors("ana").accounts.map((a) => a.key)).not.toContain("facebook:p6");
   });
 
+  it("a setup Meta login with multiple Pages asks which to connect instead of adding all of them, and accepts single or multi-key choices", async () => {
+    const start = await app.request("/api/connectors/login/meta?back=/settings/connectors");
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    vi.stubGlobal("fetch", async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes("/oauth/access_token")) return Response.json({ access_token: "long" });
+      if (u.includes("/me/accounts")) {
+        return Response.json({
+          data: [
+            { id: "p10", name: "Tiny Acrobatics North", access_token: "t10", instagram_business_account: { id: "ig10", username: "tinynorth" } },
+            { id: "p11", name: "Tiny Acrobatics South", access_token: "t11", instagram_business_account: { id: "ig11", username: "tinysouth" } },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    });
+
+    const done = await app.request(`/api/connectors/callback/meta?state=${state}&code=abc`);
+    expect(done.headers.get("location")).toBe("/settings/connectors?pick=1");
+    // Nothing saved yet until the user picks
+    expect(readConnectors("ana").accounts.map((a) => a.key)).not.toContain("facebook:p10");
+    expect(readConnectors("ana").accounts.map((a) => a.key)).not.toContain("facebook:p11");
+
+    const view = (await (await app.request("/api/connectors")).json()) as { choose?: { platform?: string; options: Array<{ platform: string; platformId: string }> } };
+    expect(view.choose?.platform).toBeUndefined();
+    expect(view.choose?.options.map((o) => `${o.platform}:${o.platformId}`)).toEqual(["facebook:p10", "instagram:ig10", "facebook:p11", "instagram:ig11"]);
+
+    // Rejects unknown keys and empty arrays
+    expect((await app.request("/api/connectors/choose", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keys: [] }) })).status).toBe(400);
+    expect((await app.request("/api/connectors/choose", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keys: ["facebook:nope"] }) })).status).toBe(404);
+
+    // Multi-key choice connects only the selected accounts and clears the pending picker
+    const picked = await app.request("/api/connectors/choose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keys: ["facebook:p10", "instagram:ig10"] }),
+    });
+    expect(picked.status).toBe(201);
+    const body = (await picked.json()) as { accounts: Array<{ key: string }> };
+    expect(body.accounts.map((a) => a.key)).toEqual(["facebook:p10", "instagram:ig10"]);
+    const keys = readConnectors("ana").accounts.map((a) => a.key);
+    expect(keys).toContain("facebook:p10");
+    expect(keys).toContain("instagram:ig10");
+    expect(keys).not.toContain("facebook:p11");
+    expect(keys).not.toContain("instagram:ig11");
+    expect(((await (await app.request("/api/connectors")).json()) as { choose?: unknown }).choose).toBeUndefined();
+  });
+
   it("a handle is read on the user's own Apify and its posts reach its project's Workshop folder", async () => {
     expect(apifyPost("tiktok", { id: "7", webVideoUrl: "https://t/7", createTimeISO: "2026-11-01T00:00:00Z", text: "crawl", playCount: 1200, diggCount: 80 })).toMatchObject({ views: 1200, likes: 80 });
     const r = await app.request("/api/connectors/handles", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ platform: "tiktok", handle: "https://www.tiktok.com/@TinyAcrobatics", projectId: "proj-1" }) });

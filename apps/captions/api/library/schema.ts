@@ -863,4 +863,15 @@ export const MIGRATIONS: string[] = [
   DELETE FROM collections WHERE kind = 'smart' AND query IS NOT NULL
     AND id <> (SELECT k.id FROM collections k WHERE k.library_id = collections.library_id AND k.kind = 'smart' AND k.query = collections.query ORDER BY k.created_at, k.id LIMIT 1);
   CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_smart_query ON collections(library_id, query) WHERE kind = 'smart' AND query IS NOT NULL;`,
+  // 42: remember one Caption Studio project per (version, account) on reopen, and allow assets to carry an explicit workspace_id
+  `
+  CREATE TABLE IF NOT EXISTS caption_projects (
+    version_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (version_id, username)
+  );
+  ALTER TABLE assets ADD COLUMN workspace_id TEXT;
+  `,
 ];

@@ -1010,8 +1010,8 @@ function sizesOf(v: unknown, notes: string[], at: string): { name: string; w: nu
 /**
  * An AI's copies (`sizes`: frames copied into other sizes; `fill`: one frame copied a row of data each, in sizes or its
  * own), made in one save. Each copy goes through the same check as any frame; it draws no slide of its own, so its
- * words are its own. `sizes` lays each size's copies in a row under every frame, each under its own frame; `fill` lays
- * a row's copies to the right of every frame, a size under the other, from the frame's own top.
+ * words are its own. `sizes` places each size's copies in the first non-overlapping band under their source frames;
+ * `fill` places each row's copies in the first non-overlapping free slot to the right of the source frame on its row.
  */
 async function copiesForAi(user: AuthVars["user"], d: Design, body: Raw, named: Record<string, string> = {}): Promise<DesignAnswer & { touched: string[]; wrote: { frame: string; isNew: boolean; layers: string[] }[] }> {
   // a frame named with "as" by the frames and changes of the same call
@@ -1024,9 +1024,12 @@ async function copiesForAi(user: AuthVars["user"], d: Design, body: Raw, named: 
   const now = (await read(d.owner, d.id)) ?? d;
   const there = now.pages.filter((p) => !p.loose);
   const label = (p: DesignPage) => p.name ?? `Frame ${frames.indexOf(p) + 1}`;
-  // shortcut: copies are laid below or right of every frame without looking for free room between frames; fine while designs are a few rows of frames
-  const bottom = Math.max(0, ...there.map((p) => (p.y ?? 0) + (p.h ?? d.height)));
-  let right = Math.max(0, ...there.map((p) => (p.x ?? 0) + (p.w ?? d.width)));
+  type Box = { x: number; y: number; w: number; h: number };
+  const placed: Box[] = there.map((p) => ({ x: p.x ?? 0, y: p.y ?? 0, w: p.w ?? d.width, h: p.h ?? d.height }));
+  const overlaps = (a: Box, b: Box, gapX: number, gapY: number) =>
+    a.x < b.x + b.w + gapX && b.x < a.x + a.w + gapX && a.y < b.y + b.h + gapY && b.y < a.y + a.h + gapY;
+  const fitsAll = (boxes: Box[], gapX: number, gapY: number) =>
+    boxes.every((box) => placed.every((occ) => !overlaps(box, occ, gapX, gapY)));
   const made: DesignPage[] = [];
   let room = DESIGN_LIMITS.pages - there.length;
   // copies under each other are twice as far apart as side by side: each frame's name sits above it
@@ -1050,16 +1053,21 @@ async function copiesForAi(user: AuthVars["user"], d: Design, body: Raw, named: 
   if (sizes) {
     const asked = Array.isArray(sizes.frames) ? sizes.frames.slice(0, DESIGN_LIMITS.pages).map(String) : null;
     const from = asked ? asked.flatMap((id, i) => frames.find((p) => p.id === ref(id)) ?? (notes.push(`sizes.frames[${i}]: there is no frame ${id}: this design's are ${frames.map((p) => p.id).join(", ")}`), [])) : frames;
-    let y = bottom + below;
+    const minY = from.length ? Math.max(...from.map((p) => (p.y ?? 0) + (p.h ?? d.height))) + below : below;
     for (const size of sizesOf(sizes.to, notes, "sizes.to")) {
       if (full) break;
+      const candidates = [...new Set([minY, ...placed.map((b) => b.y + b.h + below).filter((cy) => cy >= minY)])].sort((a, b) => a - b);
+      const y = candidates.find((cy) => fitsAll(from.map((p) => ({ x: p.x ?? 0, y: cy, w: size.w, h: size.h })), DESIGN_GAP, below)) ?? (Math.max(0, ...placed.map((b) => b.y + b.h)) + below);
+      const rowBoxes: Box[] = [];
       for (const p of from)
         if (!full) {
           const id = fresh();
           madeAt.set(id, `sizes.to ${size.name}`);
-          full = !add({ ...sizedCopy(p, size, id, `${label(p)} ${size.name}`.slice(0, DESIGN_LIMITS.layerName)), x: p.x, y });
+          const copy = { ...sizedCopy(p, size, id, `${label(p)} ${size.name}`.slice(0, DESIGN_LIMITS.layerName)), x: p.x, y };
+          full = !add(copy);
+          if (!full) rowBoxes.push({ x: copy.x ?? 0, y, w: size.w, h: size.h });
         }
-      y += size.h + below;
+      placed.push(...rowBoxes);
     }
     if (!from.length || !sizes.to) notes.push('sizes: "sizes" takes "to": the sizes, and "frames": the frames to copy (all without it)');
   }
@@ -1074,6 +1082,17 @@ async function copiesForAi(user: AuthVars["user"], d: Design, body: Raw, named: 
       const gap = typeof fill.gap === "number" && fill.gap >= 0 ? Math.min(fill.gap, 2000) : DESIGN_GAP;
       const asked = fill.sizes === undefined ? [{ name: "", w: p.w ?? d.width, h: p.h ?? d.height }] : sizesOf(fill.sizes, notes, "fill.sizes");
       const missing = new Set<string>();
+      const minX = (p.x ?? 0) + (p.w ?? d.width) + gap;
+      const startY = p.y ?? 0;
+      const stackAt = (cx: number): Box[] => {
+        const boxes: Box[] = [];
+        let sy = startY;
+        for (const size of asked) {
+          boxes.push({ x: cx, y: sy, w: size.w, h: size.h });
+          sy += size.h + 2 * gap;
+        }
+        return boxes;
+      };
       for (const [n, row] of rows.entries()) {
         if (full) break;
         // its mains are instances in the copies (the main stays where it is), and what the row fills in an instance is
@@ -1083,16 +1102,17 @@ async function copiesForAi(user: AuthVars["user"], d: Design, body: Raw, named: 
         const filled = syncInstances([...pages, given], [...pages, from]).at(-1)!;
         none.forEach((k) => missing.add(k));
         const name = filled.name && filled.name !== p.name ? filled.name : `${label(p)} ${n + 1}`;
-        const x = right + gap;
-        let y = p.y ?? 0;
+        const candidates = [...new Set([minX, ...placed.map((b) => b.x + b.w + gap).filter((cx) => cx >= minX)])].sort((a, b) => a - b);
+        const x = candidates.find((cx) => fitsAll(stackAt(cx), gap, below)) ?? (Math.max(0, ...placed.map((b) => b.x + b.w)) + gap);
+        let y = startY;
         for (const size of asked) {
           if (full) break;
           const id = fresh();
           madeAt.set(id, `fill.rows[${n}]`);
           full = !add({ ...sizedCopy(filled, size, id, `${name}${size.name ? ` ${size.name}` : ""}`.slice(0, DESIGN_LIMITS.layerName)), x, y });
+          if (!full) placed.push({ x, y, w: size.w, h: size.h });
           y += size.h + 2 * gap;
         }
-        right = x + Math.max(...asked.map((s) => s.w));
       }
       if (missing.size) notes.push(`fill.rows: ${label(p)} has no layer named ${[...missing].map((k) => `"${k}"`).join(", ")}: give the layers to fill a "name"`);
     }

@@ -5,6 +5,7 @@ import { learnSoon } from "./learn";
 import { workspaceOf } from "./describe";
 import { fileSmart } from "./smart";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { AuthVars } from "../auth";
 import type { AssetDetail, SearchHit, SearchQuery, StretchLines } from "../../contracts/library";
@@ -16,9 +17,9 @@ import type { SessionUser } from "../users";
 import { keyParts } from "./storage/types";
 import { deviceStatus } from "../lib/device-transcribe";
 import { libraryRole, mayWrite, versionSource } from "./access";
-import { libraryDb } from "./db";
+import { libraryDb, librarySetting } from "./db";
 import { refreshDescription } from "./describe";
-import { hitKey, meaningGettingReady, rrf, semanticHits } from "./embed";
+import { canEmbed, hitKey, meaningGettingReady, rrf, semanticHits } from "./embed";
 import { pictureHits } from "./pictures";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { CARD, FINISHED, ftsQuery, indexAsset, markHere, parseSearch, rollClause, toCard, type CardRow } from "./query";
@@ -352,7 +353,6 @@ searchApp.post("/:id/assets/:assetId/jobs", async (c) => {
 // `turn`: clockwise degrees to show the clip upright (0, 90, 180, 270; turn.ts), set on its current version.
 // `tags` is the whole list people see: a tag left out goes (the AI's too), a new one is theirs. `description` is the
 // human one, shown over the AI's; empty removes it and the AI's shows again.
-// ponytail: a changed description is not re-embedded until the next transcribe or describe; Retry embed does it now
 searchApp.patch("/:id/assets/:assetId", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
@@ -404,6 +404,9 @@ searchApp.patch("/:id/assets/:assetId", async (c) => {
   } catch (e) {
     d.exec("ROLLBACK");
     throw e;
+  }
+  if (description !== undefined && librarySetting(libraryId, "embed") && canEmbed(user.username)) {
+    enqueueJob(d, libraryId, a.current_version_id, "embed", user.username, true);
   }
   // the person's own tags given or taken off on a visual clip: the AI learns those tags again, in the background
   if (tags && (a.kind === "video" || a.kind === "image")) {
@@ -491,8 +494,19 @@ searchApp.post("/:id/versions/:versionId/stretches", async (c) => {
 
 const opening = new Map<string, Promise<string>>();
 
-// POST /api/library/:id/assets/:assetId/captions → { projectId }: a new Caption Studio project on the current version
-// ponytail: a new project on every open; remember one per (version, account) when people open the same clip often
+async function liveCaptionProject(projectId: string, username: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(projectId)) return false;
+  try {
+    const raw = await readFile(path.join(env.dataDir, "projects", projectId, "meta.json"), "utf-8");
+    const meta = JSON.parse(raw) as { owner?: string; deletedAt?: number };
+    return !meta.deletedAt && (!meta.owner || meta.owner === username);
+  } catch {
+    return false;
+  }
+}
+
+// POST /api/library/:id/assets/:assetId/captions → { projectId }: opens (or reuses) a Caption Studio project on the current version
+// Pass { fresh: true } (or ?fresh=1) to force creating a brand-new project instead of reusing the remembered one.
 searchApp.post("/:id/assets/:assetId/captions", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
@@ -500,33 +514,56 @@ searchApp.post("/:id/assets/:assetId/captions", async (c) => {
   if (!viewer) return notFound(c);
   const row = db()
     .prepare(
-      `SELECT a.title, a.kind, v.id AS version_id, v.probe FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+      `SELECT a.title, a.kind, a.workspace_id, v.id AS version_id, v.probe FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
        WHERE a.id = ? AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
     )
-    .get(c.req.param("assetId"), libraryId) as { title: string; kind: string; version_id: string; probe: string | null } | undefined;
+    .get(c.req.param("assetId"), libraryId) as { title: string; kind: string; workspace_id: string | null; version_id: string; probe: string | null } | undefined;
   if (!row) return notFound(c);
   if (!(await canSee(viewer, assetRef(libraryId, c.req.param("assetId"), row.version_id)))) return notFound(c);
   if (row.kind !== "video") return c.json({ error: "Caption Studio opens videos", code: "conflict" }, 409);
+  const qFresh = c.req.query("fresh");
+  const body = (await c.req.json().catch(() => null)) as { fresh?: unknown; new?: unknown } | null;
+  const fresh = qFresh === "1" || qFresh === "true" || body?.fresh === true || body?.new === true;
+  if (!fresh) {
+    const remembered = db()
+      .prepare("SELECT project_id FROM caption_projects WHERE version_id = ? AND username = ?")
+      .get(row.version_id, user.username) as { project_id: string } | undefined;
+    if (remembered) {
+      if (await liveCaptionProject(remembered.project_id, user.username)) {
+        return c.json({ projectId: remembered.project_id });
+      }
+      db().prepare("DELETE FROM caption_projects WHERE version_id = ? AND username = ?").run(row.version_id, user.username);
+    }
+  }
   const file = await versionSource(user.username, row.version_id);
   if (!file) return c.json({ error: "The file is not ready", code: "conflict" }, 409);
-  const key = `${row.version_id}/${user.username}`;
-  let job = opening.get(key);
-  if (!job) {
-    job = (async () => {
-      const [{ createProjectFromFile }, { currentWorkspaceId }] = await Promise.all([import("../projects"), import("../lib/workspace-scope")]);
-      const created = await createProjectFromFile({
-        owner: user.username,
-        name: row.title,
-        clipName: row.title,
-        file,
-        duration: Number((JSON.parse(row.probe ?? "{}") as { duration?: number }).duration) || 0,
-        libraryVersionId: row.version_id,
-        // ponytail: the window's workspace; inherit the clip's own once Media Library items carry one
-        workspace: await currentWorkspaceId(user),
-      });
-      return created.projectId;
-    })().finally(() => opening.delete(key));
-    opening.set(key, job);
+  const createOne = async () => {
+    const [{ createProjectFromFile }, { currentWorkspaceId }] = await Promise.all([import("../projects"), import("../lib/workspace-scope")]);
+    const created = await createProjectFromFile({
+      owner: user.username,
+      name: row.title,
+      clipName: row.title,
+      file,
+      duration: Number((JSON.parse(row.probe ?? "{}") as { duration?: number }).duration) || 0,
+      libraryVersionId: row.version_id,
+      workspace: row.workspace_id || (await currentWorkspaceId(user)),
+    });
+    db()
+      .prepare("INSERT OR REPLACE INTO caption_projects (version_id, username, project_id, created_at) VALUES (?, ?, ?, ?)")
+      .run(row.version_id, user.username, created.projectId, Date.now());
+    return created.projectId;
+  };
+  let job: Promise<string>;
+  if (fresh) {
+    job = createOne();
+  } else {
+    const key = `${row.version_id}/${user.username}`;
+    let existing = opening.get(key);
+    if (!existing) {
+      existing = createOne().finally(() => opening.delete(key));
+      opening.set(key, existing);
+    }
+    job = existing;
   }
   try {
     return c.json({ projectId: await job });

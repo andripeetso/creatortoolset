@@ -27,6 +27,8 @@ export interface ObsidianFormat {
  */
 export interface ObsidianSettings {
   template: string;
+  /** Optional per-kind frontmatter templates; kinds omitted fall back to `template`. */
+  templates?: Partial<Record<ObsidianKind, string>>;
   dateFormat: string;
   media: Record<ObsidianKind, string>;
   statuses: Record<SessionStatus, string>;
@@ -37,6 +39,8 @@ export interface ObsidianOverride {
   statuses: Map<string, string>;
   /** The account's frontmatter template; set, it replaces format.frontmatter. */
   template?: string;
+  /** Optional per-kind frontmatter templates; kinds omitted fall back to `template`. */
+  templates?: Partial<Record<ObsidianKind, string>>;
   dateFormat?: string;
 }
 
@@ -100,18 +104,36 @@ export function defaultObsidianSettings(): ObsidianSettings {
   };
 }
 
-/** A template saved before the template existed: its property names and extra value, in their old order. */
-function legacyTemplate(f: Record<string, unknown>): string | undefined {
+/** Builds a frontmatter template from legacy property names and one kind's extra detail value. */
+function legacyTemplateFor(f: Record<string, unknown>, detailValue: string): string | undefined {
   const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
   if (!("dateProperty" in f || "statusProperty" in f || "mediaProperty" in f || "detailsProperty" in f)) return undefined;
-  const details = (f.details && typeof f.details === "object" ? f.details : {}) as Record<string, unknown>;
   const lines: Array<[string, string]> = [];
   if (str(f.dateProperty)) lines.push([str(f.dateProperty), PLACEHOLDERS.day]);
-  // shortcut: one template for every kind, so a per-kind extra value keeps the reel's
-  if (str(f.detailsProperty)) lines.push([str(f.detailsProperty), str(details.reel)]);
+  if (str(f.detailsProperty)) lines.push([str(f.detailsProperty), detailValue]);
   if (str(f.statusProperty)) lines.push([str(f.statusProperty), PLACEHOLDERS.status]);
   if (str(f.mediaProperty)) lines.push([str(f.mediaProperty), PLACEHOLDERS.media]);
   return lines.length ? frontmatterBlock(lines).slice(4, -5) : undefined;
+}
+
+/** A template saved before templates existed: its property names and per-kind extra values, in their old order. */
+function legacyTemplates(f: Record<string, unknown>): { template: string; templates?: Partial<Record<ObsidianKind, string>> } | undefined {
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const details = (f.details && typeof f.details === "object" ? f.details : {}) as Record<string, unknown>;
+  const reelDetail = str(details.reel);
+  const template = legacyTemplateFor(f, reelDetail);
+  if (!template) return undefined;
+  const templates: Partial<Record<ObsidianKind, string>> = {};
+  if (str(f.detailsProperty)) {
+    for (const kind of OBSIDIAN_KINDS) {
+      if (kind === "reel" || !Object.hasOwn(details, kind)) continue;
+      const val = str(details[kind]);
+      if (val === reelDetail) continue;
+      const kindTpl = legacyTemplateFor(f, val);
+      if (kindTpl && kindTpl !== template) templates[kind] = kindTpl;
+    }
+  }
+  return { template, ...(Object.keys(templates).length ? { templates } : {}) };
 }
 
 function cleanVal(raw: unknown): string {
@@ -120,14 +142,28 @@ function cleanVal(raw: unknown): string {
   return s;
 }
 
+function cleanTemplate(raw: unknown): string {
+  const template = (typeof raw === "string" ? raw : "").replace(/\r\n?/g, "\n").replace(/^\n+|\s+$/g, "");
+  if (!template.trim()) throw new Error("Frontmatter is empty");
+  if (template.length > 4000) throw new Error("Frontmatter is too long");
+  if (/^---\s*$/m.test(template)) throw new Error("Leave out the --- lines");
+  return template;
+}
+
 /** Validates per-account Obsidian frontmatter settings from PUT /api/workshop/obsidian-format. */
 export function parseObsidianSettings(raw: unknown): ObsidianSettings {
   if (!raw || typeof raw !== "object") throw new Error("Obsidian format must be an object");
   const r = raw as Record<string, unknown>;
-  const template = (typeof r.template === "string" ? r.template : "").replace(/\r\n?/g, "\n").replace(/^\n+|\s+$/g, "");
-  if (!template.trim()) throw new Error("Frontmatter is empty");
-  if (template.length > 4000) throw new Error("Frontmatter is too long");
-  if (/^---\s*$/m.test(template)) throw new Error("Leave out the --- lines");
+  const template = cleanTemplate(r.template);
+  const templates: Partial<Record<ObsidianKind, string>> = {};
+  if (r.templates && typeof r.templates === "object") {
+    const rawTemplates = r.templates as Record<string, unknown>;
+    for (const kind of OBSIDIAN_KINDS) {
+      if (typeof rawTemplates[kind] === "string" && rawTemplates[kind].trim()) {
+        templates[kind] = cleanTemplate(rawTemplates[kind]);
+      }
+    }
+  }
   const rawMedia = (r.media && typeof r.media === "object" ? r.media : {}) as Record<string, unknown>;
   // a kind left empty (or one a page from before it existed never sent) keeps its default
   const media = defaultObsidianSettings().media;
@@ -139,7 +175,13 @@ export function parseObsidianSettings(raw: unknown): ObsidianSettings {
     if (!v) throw new Error("Fill in a value for every status");
     statuses[s] = v;
   }
-  return { template, dateFormat: cleanVal(r.dateFormat) || DAY_FORMAT, media, statuses };
+  return {
+    template,
+    ...(Object.keys(templates).length ? { templates } : {}),
+    dateFormat: cleanVal(r.dateFormat) || DAY_FORMAT,
+    media,
+    statuses,
+  };
 }
 
 /** Per-account Obsidian export switches and saved custom frontmatter. */
@@ -164,9 +206,20 @@ export function normalizeObsidianConfig(raw: unknown, hasCustomExports = false):
     for (const k of OBSIDIAN_KINDS) if (typeof f.media?.[k] === "string" && f.media[k].trim()) media[k] = f.media[k];
     const statuses = { ...base.statuses };
     for (const s of SESSION_STATUSES) if (typeof f.statuses?.[s] === "string" && f.statuses[s].trim()) statuses[s] = f.statuses[s];
-    const template = typeof f.template === "string" && f.template.trim() ? f.template : (legacyTemplate(f) ?? base.template);
+    const hasTemplate = typeof f.template === "string" && !!f.template.trim();
+    const legacy = hasTemplate ? undefined : legacyTemplates(f);
+    const template = hasTemplate ? f.template! : (legacy?.template ?? base.template);
+    const templates: Partial<Record<ObsidianKind, string>> = {};
+    if (f.templates && typeof f.templates === "object") {
+      for (const k of OBSIDIAN_KINDS) {
+        const t = f.templates[k];
+        if (typeof t === "string" && t.trim()) templates[k] = t;
+      }
+    } else if (legacy?.templates) {
+      Object.assign(templates, legacy.templates);
+    }
     const dateFormat = typeof f.dateFormat === "string" && f.dateFormat.trim() ? f.dateFormat : base.dateFormat;
-    format = { template, dateFormat, media, statuses };
+    format = { template, ...(Object.keys(templates).length ? { templates } : {}), dateFormat, media, statuses };
   }
   return {
     enabled: r.enabled === true,
@@ -182,6 +235,7 @@ export function obsidianOverrideFrom(settings: ObsidianSettings | null): Obsidia
     statuses: new Map(Object.entries(settings.statuses)),
     format: { media: settings.media, frontmatter: GENERIC_FORMAT.frontmatter },
     template: settings.template,
+    ...(settings.templates ? { templates: settings.templates } : {}),
     dateFormat: settings.dateFormat,
   };
 }
@@ -263,10 +317,11 @@ export function obsidianPieces(
     const blocks = doc.blocks.map((b) => ({ text: swap(b.text) }));
     const caption = doc.caption?.text.trim() ?? "";
     let head: string;
-    if (override?.template) {
-      const dateFormat = override.dateFormat ?? DAY_FORMAT;
+    const kindTemplate = override?.templates?.[kind] ?? override?.template;
+    if (kindTemplate) {
+      const dateFormat = override!.dateFormat ?? DAY_FORMAT;
       const plain = texts.map((t) => t.replace(PICTURE_TOKEN, "").trim()).filter(Boolean);
-      head = templateHead(override.template, {
+      head = templateHead(kindTemplate, {
         date: formatDay(day, dateFormat),
         created: formatDay(session.createdAt ? new Date(session.createdAt).toISOString().slice(0, 10) : day, dateFormat),
         status,

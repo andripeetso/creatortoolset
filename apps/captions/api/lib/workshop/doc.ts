@@ -182,31 +182,152 @@ export interface ApplyResult {
   skipped: Array<{ op: EditOp; reason: "missing" | "empty" | "full" | "locked" | "edited" }>;
 }
 
+interface LineHunk {
+  b0: number;
+  b1: number;
+  lines: string[];
+}
+
+/** Extracts minimal base→target line edit hunks via LCS over the trimmed changed middle. */
+function diffHunks(b: string[], x: string[]): LineHunk[] {
+  let head = 0;
+  while (head < b.length && head < x.length && b[head] === x[head]) head++;
+  let tail = 0;
+  while (tail < b.length - head && tail < x.length - head && b[b.length - 1 - tail] === x[x.length - 1 - tail]) tail++;
+  const bn = b.length - head - tail;
+  const xn = x.length - head - tail;
+  if (bn === 0 && xn === 0) return [];
+  if (bn === 0 || xn === 0 || bn * xn > 4_000_000) {
+    return [{ b0: head, b1: head + bn, lines: x.slice(head, head + xn) }];
+  }
+  const cols = xn + 1;
+  const dp = new Uint32Array((bn + 1) * cols);
+  for (let i = bn - 1; i >= 0; i--) {
+    const bi = b[head + i];
+    const row = i * cols;
+    const nextRow = (i + 1) * cols;
+    for (let j = xn - 1; j >= 0; j--) {
+      dp[row + j] = bi === x[head + j] ? dp[nextRow + j + 1]! + 1 : Math.max(dp[nextRow + j]!, dp[row + j + 1]!);
+    }
+  }
+  const hunks: LineHunk[] = [];
+  let i = 0;
+  let j = 0;
+  let bStart = -1;
+  let xStart = -1;
+  const flush = (bEnd: number, xEnd: number) => {
+    if (bStart >= 0 && (bEnd > bStart || xEnd > xStart)) {
+      hunks.push({ b0: head + bStart, b1: head + bEnd, lines: x.slice(head + xStart, head + xEnd) });
+    }
+    bStart = -1;
+    xStart = -1;
+  };
+  while (i < bn || j < xn) {
+    if (i < bn && j < xn && b[head + i] === x[head + j]) {
+      flush(i, j);
+      i++;
+      j++;
+    } else {
+      if (bStart < 0) {
+        bStart = i;
+        xStart = j;
+      }
+      if (i < bn && (j === xn || dp[(i + 1) * cols + j]! >= dp[i * cols + j + 1]!)) i++;
+      else j++;
+    }
+  }
+  flush(i, j);
+  return hunks;
+}
+
+function hunksConflict(a: LineHunk, c: LineHunk): boolean {
+  if (a.b0 === a.b1 && c.b0 === c.b1) return a.b0 === c.b0;
+  if (a.b0 === a.b1) return c.b0 < a.b0 && a.b0 < c.b1;
+  if (c.b0 === c.b1) return a.b0 < c.b0 && c.b0 < a.b1;
+  return a.b0 < c.b1 && c.b0 < a.b1;
+}
+
+function applyCluster(b: string[], r0: number, r1: number, hs: LineHunk[]): string[] {
+  const out: string[] = [];
+  let cur = r0;
+  for (const h of hs) {
+    for (let k = cur; k < h.b0; k++) out.push(b[k]!);
+    out.push(...h.lines);
+    cur = h.b1;
+  }
+  for (let k = cur; k < r1; k++) out.push(b[k]!);
+  return out;
+}
+
 /**
  * A page two hands changed at once (notes, a reel script), line by line: `theirs` and `mine` both started from `base`.
- * Changes to different lines both stay; where they meet, `mine` stays whole.
+ * Hunk-level 3-way merge (diff3 via LCS hunks): non-overlapping edits on both hands stay; where hunks overlap, `mine` wins.
  */
-// ponytail: one changed stretch each (first changed line to last). A full diff3 if two far-apart edits by one hand
-// must merge with the other's between them.
 export function mergePage(base: string, theirs: string, mine: string): string {
   if (mine === base) return theirs;
-  if (theirs === base) return mine;
+  if (theirs === base || theirs === mine) return mine;
   const b = base.split("\n");
-  const t = theirs.split("\n");
-  const m = mine.split("\n");
-  /** How many lines `x` shares with the base at its start and at its end: the stretch between is what changed. */
-  const same = (x: string[]) => {
-    let head = 0;
-    while (head < b.length && head < x.length && b[head] === x[head]) head++;
-    let tail = 0;
-    while (tail < b.length - head && tail < x.length - head && b[b.length - 1 - tail] === x[x.length - 1 - tail]) tail++;
-    return { head, tail };
-  };
-  const T = same(t);
-  const M = same(m);
-  if (b.length - T.tail <= M.head) return [...t.slice(0, t.length - T.tail), ...b.slice(b.length - T.tail, M.head), ...m.slice(M.head)].join("\n");
-  if (b.length - M.tail <= T.head) return [...m.slice(0, m.length - M.tail), ...b.slice(b.length - M.tail, T.head), ...t.slice(T.head)].join("\n");
-  return mine;
+  const T = diffHunks(b, theirs.split("\n"));
+  const M = diffHunks(b, mine.split("\n"));
+  const out: string[] = [];
+  let pos = 0;
+  let ti = 0;
+  let mi = 0;
+  while (ti < T.length || mi < M.length) {
+    if (mi >= M.length) {
+      const th = T[ti++]!;
+      for (let k = pos; k < th.b0; k++) out.push(b[k]!);
+      out.push(...th.lines);
+      pos = th.b1;
+    } else if (ti >= T.length) {
+      const mh = M[mi++]!;
+      for (let k = pos; k < mh.b0; k++) out.push(b[k]!);
+      out.push(...mh.lines);
+      pos = mh.b1;
+    } else {
+      const th = T[ti]!;
+      const mh = M[mi]!;
+      if (!hunksConflict(th, mh)) {
+        if (th.b1 <= mh.b0) {
+          for (let k = pos; k < th.b0; k++) out.push(b[k]!);
+          out.push(...th.lines);
+          pos = th.b1;
+          ti++;
+        } else {
+          for (let k = pos; k < mh.b0; k++) out.push(b[k]!);
+          out.push(...mh.lines);
+          pos = mh.b1;
+          mi++;
+        }
+      } else {
+        const mCluster: LineHunk[] = [mh];
+        ti++;
+        mi++;
+        const r0 = Math.min(th.b0, mh.b0);
+        let r1 = Math.max(th.b1, mh.b1);
+        for (;;) {
+          let grew = false;
+          while (ti < T.length && (T[ti]!.b0 < r1 || (T[ti]!.b0 === r1 && T[ti]!.b0 === T[ti]!.b1 && r0 === r1))) {
+            r1 = Math.max(r1, T[ti]!.b1);
+            ti++;
+            grew = true;
+          }
+          while (mi < M.length && (M[mi]!.b0 < r1 || (M[mi]!.b0 === r1 && M[mi]!.b0 === M[mi]!.b1 && r0 === r1))) {
+            r1 = Math.max(r1, M[mi]!.b1);
+            mCluster.push(M[mi]!);
+            mi++;
+            grew = true;
+          }
+          if (!grew) break;
+        }
+        for (let k = pos; k < r0; k++) out.push(b[k]!);
+        out.push(...applyCluster(b, r0, r1, mCluster));
+        pos = r1;
+      }
+    }
+  }
+  for (let k = pos; k < b.length; k++) out.push(b[k]!);
+  return out.join("\n");
 }
 
 /** Put `item` into `out` after the nearest item before `list[i]` that `out` still has (first when it has none). */

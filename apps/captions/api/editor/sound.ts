@@ -1,4 +1,7 @@
-import { isOnline, isThisMachine, listDevices } from "../lib/devices";
+import { devicesForActor, isOnline, isThisMachine, listDevices } from "../lib/devices";
+import { withMounts } from "../lib/storage";
+import { workspaceById } from "../lib/workspaces";
+import { accountOf } from "../library/access";
 import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
 import { dropTask, startTask, TASK_EXPIRED, taskFor, taskWaitLine } from "../work/tasks";
@@ -87,9 +90,20 @@ export async function soundOf(user: string, ids: string[], now = Date.now()): Pr
       got.error = "Not found";
       continue;
     }
-    // shortcut: the asker's own storage folders, not the workspace owner's; upgrade when a teammate normalizes footage only the owner's share reaches
-    const folders = foldersOf(user);
-    const on = listDevices((d) => d.owner === user && isOnline(d.id) && !!d.work?.tasks?.includes(LOUDNESS_TASK))
+    const wsOwner = accountOf(ws) ?? workspaceById(ws)?.members.find((m) => m.role === "owner")?.username ?? ws;
+    const devices = devicesForActor(user, ws, (d) => isOnline(d.id) && !!d.work?.tasks?.includes(LOUDNESS_TASK))
+      .sort((a, b) => Number(b.owner === user) - Number(a.owner === user));
+    const ownFolders = foldersOf(user);
+    const ownerFolders = wsOwner && wsOwner !== user ? foldersOf(wsOwner).filter((f) => !ownFolders.some((u) => u.id === f.id)) : [];
+    const rawFolders = ownerFolders.length ? [...ownFolders, ...ownerFolders] : ownFolders;
+    const folders = ownerFolders.length
+      ? withMounts(
+          rawFolders,
+          listDevices((d) => d.owner === user || d.owner === wsOwner || devices.some((x) => x.id === d.id))
+            .map((d) => ({ id: d.id, disks: d.report?.machine?.disks })),
+        )
+      : rawFolders;
+    const on = devices
       .map((d) => ({ d, at: fileFor(row, d.id, folders, isThisMachine) }))
       .flatMap((x) => (x.at && "path" in x.at ? [{ device: x.d.id, path: x.at.path }] : []))[0];
     // a queued one is placed again only when a computer with the file came since: one waiting for nobody keeps its clock

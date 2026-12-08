@@ -157,6 +157,50 @@ describe("Audio Enhancer passes and strength", () => {
     const full = await app.request(`/${s.id}/download?mix=1`, as("local"));
     expect(full.headers.get("content-disposition")).toMatch(/mix-enhanced\.m4a/);
   });
+
+  it("drops an older still-queued blend for the same clip when a new strength is picked offline", async () => {
+    const { BLEND_TASK } = await import("./enhance");
+    const { taskFor } = await import("./work/tasks");
+    process.env.NVIDIA_API_KEY = "not-used";
+    const a = await read(app.request("/?engine=nvidia&name=clip-a.wav", as("local", "POST", tone(1))));
+    const b = await read(app.request("/?engine=nvidia&name=clip-b.wav", as("local", "POST", tone(1))));
+    await done(a.id);
+    await done(b.id);
+    process.env.NVIDIA_API_KEY = "";
+
+    const { writeServerWork } = await import("./work/server-work");
+    const prevLocal = process.env.CT_LOCAL;
+    const prevServer = process.env.CT_SERVER;
+    delete process.env.CT_LOCAL;
+    process.env.CT_SERVER = "server";
+    writeServerWork({ on: false });
+    try {
+      // Queue blends while offline (server cannot decode and no worker is online)
+      const r1 = await app.request(`/${a.id}/download?ready=1&mix=0.4`, as("local"));
+      expect([r1.status, await r1.json()]).toEqual([202, expect.objectContaining({ ready: false })]);
+      const r2 = await app.request(`/${b.id}/download?ready=1&mix=0.5`, as("local"));
+      expect([r2.status, await r2.json()]).toEqual([202, expect.objectContaining({ ready: false })]);
+      expect(taskFor(BLEND_TASK, `${a.id}:40:m4a`)?.state).toBe("queued");
+      expect(taskFor(BLEND_TASK, `${b.id}:50:m4a`)?.state).toBe("queued");
+
+      // Picking a newer strength for clip A supersedes its queued 40% blend without touching clip B
+      expect((await app.request(`/${a.id}/download?ready=1&mix=0.7`, as("local"))).status).toBe(202);
+      expect(taskFor(BLEND_TASK, `${a.id}:40:m4a`)).toBeUndefined();
+      expect(taskFor(BLEND_TASK, `${a.id}:70:m4a`)?.state).toBe("queued");
+      expect(taskFor(BLEND_TASK, `${b.id}:50:m4a`)?.state).toBe("queued");
+
+      // Picking another strength supersedes 70% too, leaving only 85% queued
+      expect((await app.request(`/${a.id}/download?ready=1&mix=0.85`, as("local"))).status).toBe(202);
+      expect(taskFor(BLEND_TASK, `${a.id}:70:m4a`)).toBeUndefined();
+      expect(taskFor(BLEND_TASK, `${a.id}:85:m4a`)?.state).toBe("queued");
+    } finally {
+      writeServerWork({ on: true });
+      if (prevLocal === undefined) delete process.env.CT_LOCAL;
+      else process.env.CT_LOCAL = prevLocal;
+      if (prevServer === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = prevServer;
+    }
+  });
 });
 
 describe("Audio Enhancer workspaces", () => {

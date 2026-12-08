@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { libraryChanged } from "./access";
-import { blobs, fileBlur, fileProxy, keepsOnlyOriginals, libraryDb, makesProxyOf, versionUpload, type ProxyAnswer } from "./db";
+import { blobs, fileBlur, fileProxy, keepsOnlyOriginals, libraryDb, libraryStore, makesProxyOf, versionUpload, type ProxyAnswer } from "./db";
+import { originalKeyWithExt } from "./storage/bunny";
 import { hostsNone, hostsOriginals, hostsProxies, type Blur } from "../../contracts/library";
 import { wantsProxy } from "./media/proxy";
 import { uploadFor } from "./upload-gate";
@@ -62,7 +63,10 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
     if (name === "proxy" && noProxy) continue;
     if (name === "original") {
       if (!v.source_key.startsWith("mac:") && v.source_key !== `${base}/${NAMES.proxy}`) continue; // the server has its original already
-      const key = `${base}/source`;
+      const key =
+        libraryStore(v.library_id).kind === "bunny"
+          ? originalKeyWithExt(`${base}/source`, v.source_path ?? v.from_path ?? v.title)
+          : `${base}/source`;
       await blobs.put(key, file);
       db.prepare("UPDATE asset_versions SET source_key = ?, mac_path = NULL, mac_device = NULL WHERE id = ?").run(key, v.id);
       v.source_key = key;

@@ -191,4 +191,94 @@ describe("the add sheet's processing, indexed on its Mac", () => {
     if (!("versionId" in sent)) throw new Error("not indexed");
     expect(proxyOf(sent.versionId)).toBeUndefined();
   });
+
+  it("parses optional audio metadata and transcribes spoken audio while skipping songs, short SFX, silent videos, and legacy metadata-less audio", async () => {
+    const { indexOnMac, parseOnMac } = await import("./on-mac");
+    libraryDb()
+      .prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_audio_tx', 'owner-a', 'Audio', 'local', ?, 0)")
+      .run(JSON.stringify({ upload: "none", proxy: false, describe: false, transcribe: true }));
+
+    const parsed = parseOnMac({
+      name: "interview.wav",
+      path: "/Volumes/Tiny Drive/Voice/interview.wav",
+      size: 500_000,
+      quick: "a".repeat(64),
+      duration: 45,
+      audioCodec: "PCM_S16LE",
+      hasAudio: true,
+      mediaKind: "audio",
+      frames: [],
+    });
+    expect(typeof parsed).toBe("object");
+    if (typeof parsed === "string") throw new Error(parsed);
+    expect(parsed.audioCodec).toBe("pcm_s16le");
+    expect(parsed.hasAudio).toBe(true);
+    expect(parsed.mediaKind).toBe("audio");
+
+    const hasTx = (versionId: string) => !!libraryDb().prepare("SELECT 1 FROM jobs WHERE version_id = ? AND kind = 'transcribe'").get(versionId);
+    const probeOf = (versionId: string) => JSON.parse((libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = ?").get(versionId) as { probe: string }).probe) as { acodec: string };
+
+    // Spoken audio with audioCodec is transcribed and stores probe.acodec
+    const voice = await indexOnMac("lib_audio_tx", "owner-a", parsed);
+    if (!("versionId" in voice)) throw new Error("not indexed");
+    expect(probeOf(voice.versionId).acodec).toBe("pcm_s16le");
+    expect(hasTx(voice.versionId)).toBe(true);
+
+    // Song in a Music folder with audioCodec is classified as music and NOT transcribed
+    const song = await indexOnMac("lib_audio_tx", "owner-a", {
+      ...parsed,
+      name: "track-01.mp3",
+      path: "/Volumes/Tiny Drive/Music/track-01.mp3",
+      quick: "b".repeat(64),
+      audioCodec: "mp3",
+      duration: 180,
+    });
+    if (!("versionId" in song)) throw new Error("not indexed");
+    expect(hasTx(song.versionId)).toBe(false);
+
+    // Short sound effect with audioCodec is classified as effect and NOT transcribed
+    const sfx = await indexOnMac("lib_audio_tx", "owner-a", {
+      ...parsed,
+      name: "whoosh.wav",
+      path: "/Volumes/Tiny Drive/SFX/whoosh.wav",
+      quick: "c".repeat(64),
+      duration: 2,
+    });
+    if (!("versionId" in sfx)) throw new Error("not indexed");
+    expect(hasTx(sfx.versionId)).toBe(false);
+
+    // Legacy audio drop without audio metadata keeps backward-compatible behavior (no transcribe)
+    const legacyAudio = await indexOnMac("lib_audio_tx", "owner-a", {
+      name: "memo.wav",
+      path: "/Volumes/Tiny Drive/Voice/memo.wav",
+      size: 400_000,
+      quick: "d".repeat(64),
+      duration: 45,
+      frames: [],
+    });
+    if (!("versionId" in legacyAudio)) throw new Error("not indexed");
+    expect(hasTx(legacyAudio.versionId)).toBe(false);
+
+    // Explicitly silent video (hasAudio: false) is NOT transcribed, while legacy video (hasAudio omitted) IS transcribed
+    const silentVideo = await indexOnMac("lib_audio_tx", "owner-a", {
+      ...clip,
+      name: "timelapse.mp4",
+      path: "/Volumes/Tiny Drive/CARD/timelapse.mp4",
+      quick: "e".repeat(64),
+      hasAudio: false,
+      frames: [],
+    });
+    if (!("versionId" in silentVideo)) throw new Error("not indexed");
+    expect(hasTx(silentVideo.versionId)).toBe(false);
+
+    const legacyVideo = await indexOnMac("lib_audio_tx", "owner-a", {
+      ...clip,
+      name: "talking.mp4",
+      path: "/Volumes/Tiny Drive/CARD/talking.mp4",
+      quick: "f".repeat(64),
+      frames: [],
+    });
+    if (!("versionId" in legacyVideo)) throw new Error("not indexed");
+    expect(hasTx(legacyVideo.versionId)).toBe(true);
+  });
 });

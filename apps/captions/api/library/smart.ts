@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { aiFor, completeWithFallback } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
+import { env } from "../lib/env";
 import { emitEvent } from "../lib/events";
 import { ask, noul, yes } from "../lib/jev";
 import { parseJsonObject } from "../lib/instagram/vision";
@@ -283,7 +287,70 @@ export async function fileSmart(d: DatabaseSync, versionId: string, who: Who, wo
   return apply(d, lib!, await judge(who, workspace, [c], rules, examplesOf(d, rules)), rules);
 }
 
-// ponytail: in memory, so a restart mid-sort leaves the folder half sorted until its rule is saved again
+interface PendingSort {
+  libraryId: string;
+  folderId: string;
+  who: Who;
+  workspace: string;
+  doneIds: string[];
+}
+
+const sortStateFile = () => path.join(env.dataDir, "library", "smart-sorts.json");
+
+function readPendingSorts(): Record<string, PendingSort> {
+  if (process.env.VITEST && !process.env.DATA_DIR) return {};
+  try {
+    const raw = JSON.parse(readFileSync(sortStateFile(), "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, PendingSort> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!v || typeof v !== "object") continue;
+      const e = v as Partial<PendingSort>;
+      if (typeof e.libraryId !== "string" || typeof e.folderId !== "string" || !e.who || typeof e.who.username !== "string") continue;
+      out[k] = {
+        libraryId: e.libraryId,
+        folderId: e.folderId,
+        who: { username: e.who.username, role: e.who.role ?? "member" },
+        workspace: typeof e.workspace === "string" ? e.workspace : "",
+        doneIds: Array.isArray(e.doneIds) ? e.doneIds.filter((x): x is string => typeof x === "string") : [],
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePendingSorts(entries: Record<string, PendingSort>): void {
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  const file = sortStateFile();
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(entries));
+    renameSync(tmp, file);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function upsertPendingSort(entry: PendingSort): void {
+  const entries = readPendingSorts();
+  entries[entry.folderId] = entry;
+  writePendingSorts(entries);
+}
+
+function dropPendingSort(folderId: string): void {
+  const entries = readPendingSorts();
+  if (!(folderId in entries)) return;
+  delete entries[folderId];
+  writePendingSorts(entries);
+}
+
 const sorting = new Map<string, symbol>();
 /** Whether the folder is being sorted now. */
 export const isSorting = (folderId: string) => sorting.has(folderId);
@@ -291,12 +358,31 @@ export const isSorting = (folderId: string) => sorting.has(folderId);
 /**
  * The folder's rule was saved: every clip of the library is judged against it, in the background. The clips it filed
  * before and no longer fits leave it; with no rule (smart sorting switched off), all the clips it filed leave.
+ * Active sort progress is persisted so a server restart resumes interrupted folders cleanly.
  */
-export function sortFolder(libraryId: string, folderId: string, who: Who, context: string | Promise<string>): Promise<number> {
+export function sortFolder(
+  libraryId: string,
+  folderId: string,
+  who: Who,
+  context: string | Promise<string>,
+  resumedDoneIds?: readonly string[],
+): Promise<number> {
   const me = Symbol(folderId);
   sorting.set(folderId, me);
+  const done = new Set<string>(resumedDoneIds ?? []);
+  const actor: Who = { username: who.username, role: who.role };
+  upsertPendingSort({
+    libraryId,
+    folderId,
+    who: actor,
+    workspace: typeof context === "string" ? context : "",
+    doneIds: [...done],
+  });
+  let completed = false;
   return (async () => {
     const workspace = await context;
+    if (sorting.get(folderId) !== me) return 0;
+    upsertPendingSort({ libraryId, folderId, who: actor, workspace, doneIds: [...done] });
     const d = libraryDb();
     const rules = rulesOf(d, libraryId).filter((r) => r.id === folderId);
     if (!rules.length) {
@@ -304,24 +390,50 @@ export function sortFolder(libraryId: string, folderId: string, who: Who, contex
       const dropped = oldRoll ? (d.prepare("SELECT asset_id FROM collection_items WHERE collection_id = ? AND by_ai = 1").all(folderId) as { asset_id: string }[]).map((r) => r.asset_id) : [];
       d.prepare("DELETE FROM collection_items WHERE collection_id = ? AND by_ai = 1").run(folderId);
       if (oldRoll && dropped.length) unfileAssetsRoll(d, libraryId, dropped, oldRoll);
+      completed = true;
       return 0;
     }
-    const clips = clipsOf(d, libraryId);
+    const clips = clipsOf(d, libraryId).filter((c) => !done.has(c.id));
     const examples = examplesOf(d, rules);
     let filed = 0;
     // in steps, so the page fills as it goes
     for (let i = 0; i < clips.length; i += 30) {
-      const answers = await judge(who, workspace, clips.slice(i, i + 30), rules, examples);
+      const batch = clips.slice(i, i + 30);
+      const answers = await judge(who, workspace, batch, rules, examples);
       // the rule may have changed while this step ran: the newer save sorts again
       if (sorting.get(folderId) !== me) return filed;
       filed += apply(d, libraryId, answers, rules);
+      for (const c of batch) done.add(c.id);
+      upsertPendingSort({ libraryId, folderId, who: actor, workspace, doneIds: [...done] });
       emitEvent("library.changed", {});
     }
+    completed = true;
     return filed;
   })().finally(() => {
-    if (sorting.get(folderId) === me) sorting.delete(folderId);
+    if (sorting.get(folderId) === me) {
+      sorting.delete(folderId);
+      if (completed) dropPendingSort(folderId);
+    }
     emitEvent("library.changed", {}); // the card's "Sorting" goes
   });
+}
+
+/** Resumes any smart-folder sorts interrupted by a server restart. Returns how many folders were resumed. */
+export async function resumeSmartSorts(): Promise<number> {
+  const entries = readPendingSorts();
+  const d = libraryDb();
+  const tasks: Promise<number>[] = [];
+  for (const entry of Object.values(entries)) {
+    if (sorting.has(entry.folderId)) continue;
+    const exists = d.prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ?").get(entry.folderId, entry.libraryId);
+    if (!exists) {
+      dropPendingSort(entry.folderId);
+      continue;
+    }
+    tasks.push(sortFolder(entry.libraryId, entry.folderId, entry.who, entry.workspace, entry.doneIds));
+  }
+  await Promise.allSettled(tasks);
+  return tasks.length;
 }
 
 export interface WayFolder {

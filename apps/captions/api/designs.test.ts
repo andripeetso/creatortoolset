@@ -581,12 +581,12 @@ describe("designs: an AI that designs", () => {
     // the ground stretches over the cover, the badge keeps its corner, the words their size
     expect(copies[0]!.layers.map((l) => [l.x, l.y, l.w, l.h])).toEqual([[0, 0, 1080, 1920], [90, (550 * 1920) / 1350 - 150, 900, 300], [900, 1740, 120, 120]].map((r) => r.map((n) => Math.round(n * 100) / 100)));
 
-    // one frame a row of words, in its own size, to the right of every frame
+    // one frame a row of words, in its own size, placed in the first free room on its row
     const filled = await write(d.id, { fill: { frame: "p1", rows: [{ name: "02 Proof", Headline: "Second" }, { headline: "Third", Badge: { visible: false }, Price: "9" }] } });
     const rows = filled.body.design.pages.filter((p) => filled.body.touched.includes(p.id));
     expect(rows.map((p) => [p.name, p.x, p.y, p.w, (p.layers[1] as { text: string }).text, !!p.layers[2]!.hidden])).toEqual([
-      ["02 Proof", 2920, 0, 1080, "Second", false],
-      ["Frame 1 2", 4120, 0, 1080, "Third", true],
+      ["02 Proof", 2400, 0, 1080, "Second", false],
+      ["Frame 1 2", 3600, 0, 1080, "Third", true],
     ]);
     expect(filled.body.notes).toEqual(['fill.rows: Frame 1 has no layer named "Price": give the layers to fill a "name"']);
     // the design is full: the copies that fit are made, the rest named
@@ -594,6 +594,40 @@ describe("designs: an AI that designs", () => {
     expect(full.body.touched).toHaveLength(12);
     expect(full.body.notes.at(-1)).toContain("at most 20 frames");
     expect((await write(d.id, { fill: { frame: "nope", rows: [{}] } })).status).toBe(400);
+  });
+
+  it("places fill and size copies in free room between existing frames instead of always past the global edge", async () => {
+    const d = (await call<Design>("POST", "/api/designs", { format: "square", blank: true, name: "Gaps" })).body;
+    // p1 at (0, 0, 1080x1080), a far-right frame on the same row leaving a gap for one frame at x=1200,
+    // and a lower row at y=3600 leaving a vertical band free at y=1320 for a new size copy.
+    await call("PUT", `/api/designs/${d.id}`, {
+      pages: [
+        { ...d.pages[0]!, id: "p1", x: 0, y: 0, w: 1080, h: 1080, layers: [{ ...text, text: "First", name: "Headline" }] },
+        { ...d.pages[0]!, id: "p2", name: "Far right", x: 2400, y: 0, w: 1080, h: 1080, layers: [] },
+        { ...d.pages[0]!, id: "p3", name: "Far below", x: 0, y: 3600, w: 1080, h: 1080, layers: [] },
+      ],
+    });
+
+    // Two filled rows: first fits in the gap at x=1200 (between p1 and p2), second skips past p2 to x=3600
+    const filled = await write(d.id, { fill: { frame: "p1", rows: [{ name: "Gap Fill", Headline: "In gap" }, { name: "After Far", Headline: "After p2" }] } });
+    expect(filled.status).toBe(200);
+    const fillCopies = filled.body.design.pages.filter((p) => filled.body.touched.includes(p.id));
+    expect(fillCopies.map((p) => [p.name, p.x, p.y])).toEqual([
+      ["Gap Fill", 1200, 0],
+      ["After Far", 3600, 0],
+    ]);
+
+    // Size copy for p1 (1080x1350): fits in the free vertical band at y=1320 (between p1 at 0..1080 and p3 at 3600..4680)
+    const sized = await write(d.id, { sizes: { frames: ["p1"], to: ["portrait"] } });
+    expect(sized.status).toBe(200);
+    const sizeCopy = sized.body.design.pages.find((p) => p.id === sized.body.touched[0])!;
+    expect([sizeCopy.x, sizeCopy.y, sizeCopy.w, sizeCopy.h]).toEqual([0, 1320, 1080, 1350]);
+
+    // Second size copy (1080x1920) won't fit between sizeCopy (1320..2670) and p3 (3600..4680), so it lands below p3 at y=4920
+    const sized2 = await write(d.id, { sizes: { frames: ["p1"], to: ["cover"] } });
+    expect(sized2.status).toBe(200);
+    const sizeCopy2 = sized2.body.design.pages.find((p) => p.id === sized2.body.touched[0])!;
+    expect([sizeCopy2.x, sizeCopy2.y, sizeCopy2.w, sizeCopy2.h]).toEqual([0, 4920, 1080, 1920]);
   });
 
   it("replaces the frames it names, by id: a slide's words stay the slide's, the rest is as it was", async () => {

@@ -28,7 +28,7 @@ function NeedForm({ need }: { need: Need }) {
       <>
         <MyKeysSection only={need.anyOf.filter(isKey)} />
         {/* the free way (api/setup.ts haveFor): a speech model on one of the person's computers meets the row too */}
-        {need.alsoMetBy?.includes("deviceTranscripts") && (
+        {(need.alsoMetBy?.includes("deviceTranscripts") || need.alsoMetBy?.includes("editorDeviceTranscripts")) && (
           <p className="mt-2 text-xs text-muted-foreground">
             Free instead: a speech model on one of your computers, in{" "}
             <Link to="/settings/voice" className="underline">

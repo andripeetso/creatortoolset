@@ -341,3 +341,71 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
     expect((await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json())).toEqual({ requests: [] });
   });
 });
+
+describe("SQLite-backed NLE bridge queue", () => {
+  it("persists queued asks across restarts, claims each once, reconciles expired rows, and delivers cross-process replies", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { reconcileNleBridge, resetNleBridgeForTest } = await import("./nle-bridge");
+
+    // Seed the SQLite DB via an initial pending poll, then simulate another process enqueuing an active ask and an expired ask
+    expect((await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json())).toEqual({ requests: [] });
+    const dbPath = path.join(process.env.DATA_DIR!, "editor", "nle-bridge.db");
+    const peer = new DatabaseSync(dbPath);
+    try {
+      const now = Date.now();
+      const liveAsk = { id: "ask-live-1", edit: "edit-1", draft: "v1", kind: "state" };
+      const staleAsk = { id: "ask-stale-1", edit: "edit-1", draft: "v1", kind: "state" };
+      peer
+        .prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)")
+        .run(liveAsk.id, "nle-ana", CLIENT, JSON.stringify(liveAsk), now, now + 60_000);
+      peer
+        .prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)")
+        .run(staleAsk.id, "nle-ana", CLIENT, JSON.stringify(staleAsk), now - 60_000, now - 1_000);
+
+      // Simulate restart before claiming
+      resetNleBridgeForTest();
+      expect(reconcileNleBridge(now)).toBe(0); // openBridgeDb already pruned the expired row on startup
+
+      // GET /pending hands out only the live ask, and hands it out at most once
+      const first = (await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json()) as {
+        requests: Array<{ id: string }>;
+      };
+      expect(first.requests.map((r) => r.id)).toEqual(["ask-live-1"]);
+      const second = (await (await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })).json()) as {
+        requests: Array<{ id: string }>;
+      };
+      expect(second.requests).toEqual([]);
+
+      // Cross-process POST /reply (no local waiter in this process) writes the reply into SQLite for the waiting process
+      expect((await reply({ id: "ask-live-1", result: { length: 42 } })).status).toBe(204);
+      const row = peer.prepare("SELECT state, reply_json, reply_error FROM nle_asks WHERE id = ?").get("ask-live-1") as {
+        state: string;
+        reply_json: string | null;
+        reply_error: string | null;
+      };
+      expect(row).toEqual({ state: "replied", reply_json: JSON.stringify({ length: 42 }), reply_error: null });
+
+      // Cross-process waiter pickup: if a live POST /wait is running, a peer DB write resolves it
+      if (serverPlugins.length === 0) {
+        const make = async (name: string) => ((await (await app.request("/api/workshop/projects", json({ name }, { cookie }))).json()) as { id: string }).id;
+        const tiny = await make("Tiny Acrobatics CrossProc");
+        const made = (await (await app.request("/api/editor/empty", json({ name: "CrossProc", projectId: tiny }, { cookie }))).json()) as {
+          id: string;
+          draft: string;
+        };
+        const editor = await turnFrom(`/editor/${made.id}/${made.draft}`, tiny);
+        const waitPromise = call(editor, "nle_state");
+        const [claimed] = await pending();
+        // Simulate another worker process handling POST /reply by updating SQLite directly
+        peer
+          .prepare("UPDATE nle_asks SET state = 'replied', reply_json = ?, reply_error = NULL WHERE id = ?")
+          .run(JSON.stringify({ fps: 30, length: 99, playhead: 0, tracks: {} }), claimed.id);
+        const waitRes = JSON.parse((await waitPromise).text) as { status: string; result?: { length: number } };
+        expect(waitRes).toMatchObject({ status: "done", result: { length: 99 } });
+      }
+    } finally {
+      peer.close();
+      resetNleBridgeForTest();
+    }
+  });
+});

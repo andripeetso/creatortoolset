@@ -114,8 +114,8 @@ export function bunnyBlobs(
     localCopy,
     async locate(key, ttlSeconds, o) {
       // The pull zone serves a file with the type its name's extension says and can't be told a download name, so a
-      // key with no extension (a video's `source`) or a download is served from this server's copy instead.
-      // ponytail: originals stream through the server cache; store them under a key with the extension to sign them too
+      // legacy key with no extension (old `source` blobs) or a download is served from this server's copy instead;
+      // newly stored Bunny originals preserve their extension via `originalKeyWithExt` so they get direct signed URLs.
       const named = /\.[a-z0-9]{2,5}$/i.test(key);
       if (!place.cdnHost || !place.tokenKey || !named || o?.download) return { kind: "path", path: await localCopy(key) };
       // Bunny's advanced token: HMAC-SHA256 keyed by the token key over path + expires, base64url, prefixed HS256-.
@@ -125,6 +125,19 @@ export function bunnyBlobs(
       return { kind: "url", url: `https://${place.cdnHost}${urlPath}?token=HS256-${token}&expires=${expires}` };
     },
   };
+}
+
+/**
+ * Appends a safe lowercase file extension (2–5 alphanumerics) from `filename` to a storage key that has none,
+ * so Bunny's pull zone can infer Content-Type and serve signed URLs directly instead of streaming through the server cache.
+ */
+export function originalKeyWithExt(baseKey: string, filename?: string | null): string {
+  if (!filename || /\.[a-z0-9]{2,5}$/i.test(baseKey)) return baseKey;
+  const base = filename.slice(Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\")) + 1);
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return baseKey;
+  const ext = base.slice(dot).toLowerCase();
+  return /^\.[a-z0-9]{2,5}$/.test(ext) ? `${baseKey}${ext}` : baseKey;
 }
 
 /** What Bunny's account API says when it refuses: its own message, or the status. */

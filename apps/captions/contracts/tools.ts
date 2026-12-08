@@ -98,6 +98,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
   apify: "Apify reads public posts for you. Apify bills you for each read, to your own account.",
   mcp: "Lets your own Claude Code or Codex use Creator Toolset. Set it up in Settings → Headless access.",
   deviceTranscripts: "This computer turns speech into text by itself, for free. A Deepgram or OpenAI key makes it faster.",
+  editorDeviceTranscripts: "A computer with Parakeet turns speech into text by itself, for free. A Deepgram or OpenAI key makes it faster.",
   DEEPGRAM_API_KEY: "Deepgram turns speech into text, so captions and notes can be made. Deepgram bills you, to your own account.",
   ELEVENLABS_API_KEY: "Cleans up voice audio. ElevenLabs or NVIDIA bills you, to your own account.",
   NVIDIA_API_KEY: "Cleans up voice audio. ElevenLabs or NVIDIA bills you, to your own account.",
@@ -114,9 +115,10 @@ export const NEED_SENTENCE: Record<Have, string> = {
  * Claude/Codex, or an API key), their own AI (a provider: the Workshop has no API-key path), a Media Library,
  * an Instagram login, their Apify key, their own AI connected through the MCP (their Full key used since it was made),
  * transcripts made on this computer without a key (the server is on its owner's computer: api/lib/device-transcribe.ts),
+ * editor transcripts made on a non-Mac computer with Parakeet (api/lib/speech.ts),
  * and each key keyFor (api/my-keys.ts) finds for them.
  */
-export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | MyKeyEnv | NeedWay["have"];
+export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "editorDeviceTranscripts" | MyKeyEnv | NeedWay["have"];
 
 /**
  * A plug-in's other way to meet a tool's required row (ServerPlugin.needs, api/lib/plugin.ts): the row reads "An audio cleanup key
@@ -149,8 +151,8 @@ export interface Need {
 /**
  * Each tool's needs, from the code: the keyFor callers (api/transcribe.ts, enhance.ts, workshop.ts, instagram.ts,
  * library/transcribe.ts, library/embed.ts, ai-complete.ts), the Media Library's storage and the AI Editor's steps.
- * Review and Story Splitter need nothing. A transcripts row is also met by "deviceTranscripts": on the
- * person's own computer no key is needed.
+ * Review and Story Splitter need nothing. A transcripts row is also met by "deviceTranscripts" (or "editorDeviceTranscripts"
+ * for the AI Editor, which needs Parakeet on a non-Mac computer): no key is needed.
  */
 // One way of saying every row (owner, 2026-11-11: "no standard… each has its own personality"): `what` is the thing to
 // add, as Settings names it ("An Apify key", "An AI provider"); where more than one key does, the row says what the
@@ -185,7 +187,7 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   editor: [
     { what: "An AI provider", anyOf: ["ai"], form: "ai" },
     { what: "A Media Library", anyOf: ["library"], form: "library" },
-    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys" },
+    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["editorDeviceTranscripts"], form: "keys" },
   ],
   stories: [],
   // the app asks no AI anything here: the person's AI designs through the assistant's tools

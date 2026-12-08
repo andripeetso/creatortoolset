@@ -7,7 +7,7 @@ const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "workspace-context-"));
 process.env.DATA_DIR = dir;
-const { renderContext, workspaceContext, workspaceSources } = await import("./context");
+const { CONTEXT_MAX, contextBudgetFor, renderContext, workspaceContext, workspaceSources } = await import("./context");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -57,5 +57,40 @@ describe("a workspace's context, carried to every AI in it", () => {
     expect(wide).not.toContain("z".repeat(100));
     expect(wide).toMatch(/Not given whole here[^\n]*: big\.md \[big\]\. Read one with the workspace_files tool/);
     expect(wide.length).toBeLessThanOrEqual(40_000);
+  });
+
+  it("sizes the workspace context budget from the model when max is omitted, falling back to CONTEXT_MAX for unknown models", async () => {
+    expect(contextBudgetFor()).toBe(CONTEXT_MAX);
+    expect(contextBudgetFor("")).toBe(CONTEXT_MAX);
+    expect(contextBudgetFor("custom-unknown-model")).toBe(CONTEXT_MAX);
+    expect(contextBudgetFor("claude-sonnet-4-6")).toBe(100_000);
+    expect(contextBudgetFor("claude-opus-4-6[1m]")).toBe(500_000);
+    expect(contextBudgetFor("gemini-2.5-pro")).toBe(500_000);
+    expect(contextBudgetFor("gpt-4.1-mini")).toBe(500_000);
+    expect(contextBudgetFor("gpt-5")).toBe(200_000);
+    expect(contextBudgetFor("gpt-4o")).toBe(64_000);
+    expect(contextBudgetFor("llama-3.3-70b")).toBe(32_000);
+
+    // A 120k-char file is omitted under default/Claude 100k budget, but included whole for Gemini 500k budget
+    const p = { ...project, id: "p-budget", createdAt: 1, updatedAt: 1 };
+    const large = { id: "huge", name: "handbook.md", text: "H".repeat(120_000), addedAt: 1, about: "Full handbook" };
+    const forClaude = renderContext(p, [large], undefined, "claude-sonnet-4-6");
+    expect(forClaude).not.toContain("### handbook.md [huge]");
+    expect(forClaude).toContain("Not given whole here");
+
+    const forGemini = renderContext(p, [large], undefined, "gemini-2.5-pro");
+    expect(forGemini).toContain("### handbook.md [huge]\n" + "H".repeat(100));
+    expect(forGemini).not.toContain("Not given whole here");
+
+    // A 40k-char file fits in default 100k budget, but is omitted under a smaller local model (32k)
+    const medium = { id: "med", name: "guide.md", text: "G".repeat(40_000), addedAt: 1, about: "Medium guide" };
+    expect(renderContext(p, [medium], undefined, "llama-3.3-70b")).not.toContain("### guide.md [med]");
+    expect(renderContext(p, [medium])).toContain("### guide.md [med]");
+
+    // workspaceContext forwards the model parameter when max is omitted
+    put("projects", "p-model", project);
+    put("sources", "s_big", { owner: "ana", name: "manual.md", projectId: "p-model", status: "read", about: "Big manual" }, "M".repeat(120_000));
+    expect(await workspaceContext("p-model", undefined, "claude-sonnet-4-6")).not.toContain("### manual.md [s_big]");
+    expect(await workspaceContext("p-model", undefined, "gemini-2.5-pro")).toContain("### manual.md [s_big]");
   });
 });

@@ -531,4 +531,33 @@ describe("workspace_files", () => {
     expect(await ids()).toEqual([lands]);
     expect((await tool(key, "workspace_files", { file: old })).error).toBe("No such file in this workspace: workspace_files with no file lists them.");
   });
+
+  it("reads context files for another authorized workspace via project or session without changing the current workspace, and refuses unauthorized workspace ids", async () => {
+    const cookie = await cookieOf("ana");
+    const wsA = String((await page(cookie, "/api/workshop/projects", "POST", { name: "Tiny Acrobatics A" })).id);
+    const wsB = String((await page(cookie, "/api/workshop/projects", "POST", { name: "Tiny Acrobatics B" })).id);
+    await tool(key, "workshop_set_project", { project: wsA });
+    const fileA = String((await page(cookie, "/api/workshop/sources", "POST", { name: "a-notes.md", text: "Alpha notes.", projectId: wsA })).id);
+    const fileB = String((await page(cookie, "/api/workshop/sources", "POST", { name: "b-notes.md", text: "Beta line 1.\nBeta line 2.", projectId: wsB })).id);
+    const sessB = (await tool(key, "workshop_new_session", { title: "Session B", project: wsB })).value!;
+
+    // Current workspace stays wsA while reading wsB by project id
+    const byProject = (await tool(key, "workspace_files", { project: wsB })).value!.files as Row[];
+    expect(byProject.map((f) => f.id)).toEqual([fileB]);
+    const readB = (await tool(key, "workspace_files", { project: wsB, file: "b-notes.md", from: 2 })).value!;
+    expect(readB).toMatchObject({ id: fileB, lines: 2, from: 2, to: 2, text: "Beta line 2." });
+
+    // Reading by session id resolves the session's workspace (wsB)
+    const bySession = (await tool(key, "workspace_files", { session: sessB.id })).value!.files as Row[];
+    expect(bySession.map((f) => f.id)).toEqual([fileB]);
+
+    // Current workspace is still wsA
+    const stillCurrent = (await tool(key, "workspace_files")).value!.files as Row[];
+    expect(stillCurrent.map((f) => f.id)).toEqual([fileA]);
+
+    // Unauthorized/unknown workspace id returns empty list and cannot read files
+    const denied = (await tool(key, "workspace_files", { project: "00000000-0000-4000-8000-000000000099" })).value!.files as Row[];
+    expect(denied).toEqual([]);
+    expect((await tool(key, "workspace_files", { project: "00000000-0000-4000-8000-000000000099", file: fileA })).error).toContain("No such file");
+  });
 });

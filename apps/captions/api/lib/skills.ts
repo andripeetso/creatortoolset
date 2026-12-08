@@ -41,7 +41,13 @@ export const workspaceSkillsFile = (workspaceId: string) => path.join(env.dataDi
 const SWITCHES_KEPT = 200;
 
 /** A refusal in words for the person ("8 skills can be on in one project."). */
-export class SkillError extends Error {}
+export class SkillError extends Error {
+  status: 400 | 409;
+  constructor(message: string, status: 400 | 409 = 400) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const isSkill = (s: unknown): s is Skill => {
   const x = s as Skill | null;
@@ -310,6 +316,15 @@ export function setSharedOn(username: string, id: string, on: boolean, shared: S
   if (!skill) return Promise.resolve(null);
   if (pickedByStyle(skill.place)) return Promise.reject(new SkillError("An Editor script skill is picked on an editing style."));
   return change(username, (state) => {
+    const effectiveOn = (s: SharedSkill) => (Object.hasOwn(state.switched, s.id) ? state.switched[s.id]! : s.on);
+    if (on && !effectiveOn(skill)) {
+      const ownOn = state.skills.filter((s) => s.on && placeOf(s) === skill.place);
+      const perProject = new Map<string, number>();
+      for (const s of ownOn) for (const p of s.projectIds ?? []) perProject.set(p, (perProject.get(p) ?? 0) + 1);
+      const maxOwn = ownOn.filter((s) => !s.projectIds?.length).length + Math.max(0, ...perProject.values());
+      const sharedOn = shared.filter((s) => s.id !== id && s.place === skill.place && effectiveOn(s)).length;
+      if (maxOwn + sharedOn + 1 > SKILL_LIMITS.perTurn) throw new SkillError(TOO_MANY, 409);
+    }
     delete state.switched[id];
     state.switched[id] = on;
     return { ...skill, on };
@@ -373,7 +388,6 @@ const sharedEntry = (s: SharedSkill) => `[Skill "${s.name}" from ${s.source === 
  * the whole block at most `room` characters. Empty with none.
  */
 export async function slotSkills(username: string, slot: PackSkillSlot, projectId: string | null | undefined, packs: InstalledPack[], room: number, shared = true): Promise<string> {
-  // ponytail: a shared skill switched on past the cap is listed as on and cut here; refuse the switch if that confuses anyone
   if (room < 200) return "";
   const state = await readState(username);
   const wsSkills = isSafeWs(projectId) ? await readWorkspaceState(projectId) : [];

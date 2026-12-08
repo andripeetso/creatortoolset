@@ -249,6 +249,33 @@ describe("a person's own skills at the plain places", () => {
     expect(long.endsWith("…[shortened]")).toBe(true);
   });
 
+  it("refuses switching on a shared skill when that place already has 8 enabled skills, and allows it once one is turned off", async () => {
+    await clear();
+    // Ensure plugin skill starts off
+    await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false });
+    const created: Skill[] = [];
+    for (let i = 1; i <= 8; i++) {
+      created.push((await call<Skill>("/api/skills", "POST", { name: `Cap ${i}`, body: `CAP-${i}`, place: "captions.lines" })).body);
+    }
+    expect(created.every((s) => s.on)).toBe(true);
+
+    // 8 own skills are on: turning on the shared plugin skill must fail with 409 and leave it off
+    const over = await call<{ error?: string }>("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: true });
+    expect(over.status).toBe(409);
+    expect(over.body.error).toContain("8");
+    expect((await mine()).shared.find((s) => s.id === "plugin:tiny-studio:short-lines")?.on).toBe(false);
+
+    // Switching one own skill off frees a slot, so the shared skill can now be switched on
+    expect((await call(`/api/skills/${created[0]!.id}`, "PATCH", { on: false })).status).toBe(200);
+    const ok = await call<{ on?: boolean }>("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: true });
+    expect(ok.status).toBe(200);
+    expect(ok.body.on).toBe(true);
+    expect((await mine()).shared.find((s) => s.id === "plugin:tiny-studio:short-lines")?.on).toBe(true);
+
+    // Clean up shared plugin skill state for following tests
+    await call("/api/skills/shared/plugin%3Atiny-studio%3Ashort-lines", "PATCH", { on: false });
+  });
+
   it("a place whose job has no project takes no projects, and a skill goes only to a place there is", async () => {
     await clear();
     expect((await call("/api/skills", "POST", { name: "Lines", body: "x", place: "captions.lines", projectIds: ["p1"] })).body).toEqual({ error: "A skill for Caption Studio: where captions break into lines goes to every workspace." });

@@ -330,3 +330,89 @@ describe("tags and countries respect viewer policies", () => {
     }
   });
 });
+
+describe("PATCH asset description re-embeds when semantic search is enabled", () => {
+  it("enqueues an embed job when description is edited or cleared and respects library embed setting", async () => {
+    const { saveMyKey } = await import("../my-keys");
+    const d = libraryDb();
+    const v = await seed("ast-desc-embed", "Vault drill");
+    const patch = (body: unknown) =>
+      app.request("/api/library/lib_a/assets/ast-desc-embed", {
+        method: "PATCH",
+        headers: { "x-user": "local", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const embedJob = () => d.prepare("SELECT state, actor FROM jobs WHERE version_id = ? AND kind = 'embed'").get(v) as { state: string; actor: string } | undefined;
+
+    saveMyKey("local", "OPENAI_API_KEY", "sk-test-embed");
+    try {
+      // embed enabled: editing description queues embed job
+      d.prepare("UPDATE libraries SET settings = json_set(settings, '$.embed', json('true')) WHERE id = 'lib_a'").run();
+      d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'embed'").run(v);
+      expect((await patch({ description: "Coach spots a handstand hold on the beam" })).status).toBe(200);
+      expect(embedJob()).toEqual({ state: "queued", actor: "local" });
+
+      // mark done, then clearing description also re-queues embed
+      d.prepare("UPDATE jobs SET state = 'done' WHERE version_id = ? AND kind = 'embed'").run(v);
+      expect((await patch({ description: "" })).status).toBe(200);
+      expect(embedJob()).toEqual({ state: "queued", actor: "local" });
+
+      // embed disabled: editing description does not queue embed
+      d.prepare("UPDATE libraries SET settings = json_set(settings, '$.embed', json('false')) WHERE id = 'lib_a'").run();
+      d.prepare("DELETE FROM jobs WHERE version_id = ? AND kind = 'embed'").run(v);
+      expect((await patch({ description: "Updated while embed is off" })).status).toBe(200);
+      expect(embedJob()).toBeUndefined();
+    } finally {
+      d.prepare("UPDATE libraries SET settings = '{}' WHERE id = 'lib_a'").run();
+      saveMyKey("local", "OPENAI_API_KEY", null);
+    }
+  });
+});
+
+describe("Caption Studio open remembers project per (version, account) and inherits asset workspace_id", () => {
+  it("reuses the remembered project, supports fresh override, recreates when deleted/trashed, and inherits assets.workspace_id", async () => {
+    const d = libraryDb();
+    const mp4 = path.join(dir, "tiny-captions.mp4");
+    execFileSync(ffmpegCommand(), ["-y", "-f", "lavfi", "-i", "color=c=black:s=160x90:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4], { stdio: "ignore" });
+    const raw = readFileSync(mp4);
+    const v = "ver-ast-cap-reuse";
+    const key = `libraries/lib_a/v/${v}/source`;
+    const staged = path.join(dir, "staged-cap-reuse.mp4");
+    writeFileSync(staged, raw);
+    await blobs.put(key, staged);
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, workspace_id, created_by, created_at) VALUES ('ast-cap-reuse', 'lib_a', 'video', 'Beam pass', ?, 'ws_clip_owned', 'local', 1)").run(v);
+    d.prepare(
+      "INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at) VALUES (?, 'ast-cap-reuse', 1, ?, ?, 'sha-cap-reuse', '{\"duration\":0.2}', 'ready', 'local', 1)",
+    ).run(v, key, raw.length);
+
+    const open = (body?: unknown, query = "") =>
+      app.request(`/api/library/lib_a/assets/ast-cap-reuse/captions${query}`, {
+        method: "POST",
+        headers: { "x-user": "local", ...(body ? { "content-type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+
+    // First open creates a project inheriting assets.workspace_id
+    const first = (await (await open()).json()) as { projectId: string };
+    expect(first.projectId).toBeTruthy();
+    const meta1 = JSON.parse(readFileSync(path.join(dir, "projects", first.projectId, "meta.json"), "utf-8")) as { projectId?: string };
+    expect(meta1.projectId).toBe("ws_clip_owned");
+
+    // Second open reuses the exact same projectId
+    const second = (await (await open()).json()) as { projectId: string };
+    expect(second.projectId).toBe(first.projectId);
+
+    // Explicit { fresh: true } creates a new project and updates the remembered row
+    const fresh = (await (await open({ fresh: true })).json()) as { projectId: string };
+    expect(fresh.projectId).toBeTruthy();
+    expect(fresh.projectId).not.toBe(first.projectId);
+    expect(((await (await open()).json()) as { projectId: string }).projectId).toBe(fresh.projectId);
+
+    // If the remembered project is trashed (deletedAt set), opening recreates a fresh project
+    const metaPath = path.join(dir, "projects", fresh.projectId, "meta.json");
+    const trashedMeta = { ...JSON.parse(readFileSync(metaPath, "utf-8")), deletedAt: Date.now() };
+    writeFileSync(metaPath, JSON.stringify(trashedMeta));
+    const recreated = (await (await open()).json()) as { projectId: string };
+    expect(recreated.projectId).not.toBe(fresh.projectId);
+  });
+});

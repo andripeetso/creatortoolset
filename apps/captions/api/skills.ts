@@ -46,7 +46,8 @@ skillsApp.patch("/shared/:id", async (c) => {
     const skill = await setSharedOn(username, c.req.param("id"), b.on, await sharedOf(username));
     return skill ? c.json(skill) : c.json({ error: "Not found" }, 404);
   } catch (e) {
-    return c.json({ error: refusal(e) }, 400);
+    if (e instanceof SkillError) return c.json({ error: e.message }, e.status);
+    throw e;
   }
 });
 

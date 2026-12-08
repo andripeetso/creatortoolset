@@ -68,6 +68,12 @@ export interface OnMacIndex {
   /** a picture: whether its EXIF names a camera, and whether it has an alpha channel (shoots.ts isGraphic) */
   camera?: boolean;
   alpha?: boolean;
+  /** audio codec reported by the Mac (e.g. "aac", "pcm_s16le", "mp3"), when the file has an audio track */
+  audioCodec?: string;
+  /** whether the file has an audio stream, when reported by the Mac */
+  hasAudio?: boolean;
+  /** explicit media kind from the Mac probe, when extension alone is ambiguous */
+  mediaKind?: "video" | "audio" | "image";
 }
 
 const MB = 1024 * 1024;
@@ -92,6 +98,10 @@ export function parseOnMac(body: unknown): OnMacIndex | string {
   const frames = Array.isArray(b.frames) ? b.frames.slice(0, FRAMES) : [];
   if (frames.some((f) => !jpeg(f, MB))) return "A still is not a JPEG under 1 MB";
   const modified = modifiedOf(b.modified);
+  const rawAudioCodec = typeof b.audioCodec === "string" ? b.audioCodec : typeof b.acodec === "string" ? b.acodec : "";
+  const audioCodec = /^[a-z0-9_.-]{1,32}$/i.test(rawAudioCodec.trim()) ? rawAudioCodec.trim().toLowerCase() : undefined;
+  const hasAudio = typeof b.hasAudio === "boolean" ? b.hasAudio : undefined;
+  const mediaKind = b.mediaKind === "video" || b.mediaKind === "audio" || b.mediaKind === "image" ? b.mediaKind : undefined;
   return {
     ...parseFilmed(b),
     ...(modified ? { modified } : {}),
@@ -107,6 +117,9 @@ export function parseOnMac(body: unknown): OnMacIndex | string {
     ...(typeof b.sprite === "string" ? { sprite: b.sprite } : {}),
     frames: frames as string[],
     ...(typeof b.collectionId === "string" && b.collectionId ? { collectionId: b.collectionId } : {}),
+    ...(audioCodec ? { audioCodec } : {}),
+    ...(hasAudio !== undefined ? { hasAudio } : {}),
+    ...(mediaKind ? { mediaKind } : {}),
   };
 }
 
@@ -199,11 +212,13 @@ export async function indexOnMac(
   if (preDup) return finishDup(preDup);
   const at = mine && rootAt(x.path, mine.report?.machine?.disks);
   const versionId = randomUUID();
-  const kind = kindOf(x.name);
+  const fileKind = kindOf(x.name);
+  const kind = x.mediaKind ?? fileKind;
+  const acodec = x.hasAudio === false ? "" : (x.audioCodec ?? (x.hasAudio === true ? "mac" : ""));
   // when and where it was filmed, as the Mac read it (an older Mac sends none: read here below when the file is on this machine)
   const country = x.location ? await countryOf({ format: { tags: { location: x.location } } }) : "";
   const probe = {
-    duration: x.duration ?? 0, width: x.width ?? 0, height: x.height ?? 0, fps: 0, rotation: 0, format: "", vcodec: kind === "audio" ? "" : "mac", pixFmt: x.alpha ? "rgba" : "", acodec: "",
+    duration: x.duration ?? 0, width: x.width ?? 0, height: x.height ?? 0, fps: 0, rotation: 0, format: "", vcodec: kind === "audio" ? "" : "mac", pixFmt: x.alpha ? "rgba" : "", acodec,
     ...(x.capturedAt ? { capturedAt: x.capturedAt, ...(x.tz !== undefined ? { tz: x.tz } : {}) } : {}),
     ...(country ? { country } : {}),
     ...(x.camera !== undefined ? { camera: x.camera } : {}),
@@ -224,6 +239,7 @@ export async function indexOnMac(
             | undefined)
         : undefined;
       assetId = recordVersion(d, { libraryId, versionId, sourceKey: `mac:${versionId}`, filename: x.name, size: x.size, sha256: `mac:${x.quick}`, by, collectionId: x.collectionId, blur: x.blur ?? null, proxy: x.proxy ?? null, upload: x.upload ?? null, blurredOf: x.blurredOf ?? null, modifiedAt: x.modified ?? null, ...(blurred ? { assetId: blurred.asset_id } : {}) });
+      if (kind !== fileKind) d.prepare("UPDATE assets SET kind = ? WHERE id = ?").run(kind, assetId);
       if (blurred) d.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(blurred.id, assetId);
       if (x.sha256) d.prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ?").run(x.sha256, versionId);
       // the Mac probed it: no probe here (it would read a file this server does not have)
@@ -273,9 +289,12 @@ export async function indexOnMac(
   // marked Blur faces with no blurred render yet: Face Blur covers it on this Mac (editor-steps/blur-faces queueVersion)
   if (!x.blurredOf && fileBlur(versionId)?.blur === "yes") emitEvent("library.version.blur", { libraryId, versionId, owner: by });
   // its transcript is made on that Mac from the file where it is (worker.ts): never uploaded for it
-  // shortcut: videos only (the Mac sends no sound codec, so songs and sound effects can't be told apart); hear audio once it does
-  // Analysis effort: Off makes no transcript on import (UNIFIED-PRD §4.4)
-  if (kind === "video" && librarySetting(libraryId, "transcribe")) enqueueJob(d, libraryId, versionId, "transcribe", by);
+  // Analysis effort: Off makes no transcript on import (UNIFIED-PRD §4.4).
+  // Spoken audio is transcribed once the Mac sends audio metadata (skipping songs/SFX and legacy metadata-less audio drops).
+  const shouldTranscribeVideo = kind === "video" && x.hasAudio !== false;
+  const hasAudioMeta = !!acodec || x.hasAudio === true || x.mediaKind === "audio";
+  const shouldTranscribeAudio = kind === "audio" && hasAudioMeta && x.hasAudio !== false && sound === null;
+  if ((shouldTranscribeVideo || shouldTranscribeAudio) && librarySetting(libraryId, "transcribe")) enqueueJob(d, libraryId, versionId, "transcribe", by);
   // Generate proxies on and the server keeping no proxy of this file (Upload off, Originals alone): the
   // computer holding the file makes its proxy and keeps it (library-package keepProxy). Where Upload sends proxies its
   // send makes it.

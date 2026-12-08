@@ -352,4 +352,71 @@ describe("Finals & Workshop multi-version describe routes", () => {
     expect(finalDoc.captions?.v1?.text).toContain("Generated caption");
     expect(finalDoc.captions?.v2?.text).toContain("Generated caption");
   });
+
+  it("retries Finals auto-describe automatically when a busy session finishes its active turn", async () => {
+    const { describeLinkedVersions } = await import("./workshop");
+    const prevAuto = process.env.FINALS_AUTO_DESCRIBE;
+    process.env.FINALS_AUTO_DESCRIBE = "1";
+    try {
+      const s = seedSession("alice", "Busy Auto Describe");
+      await seedCorePiece({
+        owner: "alice",
+        pieceId: "pce_busy_retry",
+        label: "Busy Auto Describe",
+        workshopSession: s.sessionId,
+        workshopDoc: s.docId,
+        items: [{ id: "pci_busy_1", label: "v1" }],
+      });
+
+      let releaseBusyTurn!: () => void;
+      const busyGate = new Promise<void>((r) => {
+        releaseBusyTurn = r;
+      });
+      let enteredBusyTurn!: () => void;
+      const busyEntered = new Promise<void>((r) => {
+        enteredBusyTurn = r;
+      });
+      let calls = 0;
+      mockedStream.mockImplementation((async (_s: string, _u: string, _sig: AbortSignal | undefined, parse: (t: string) => unknown) => {
+        calls++;
+        if (calls === 1) {
+          enteredBusyTurn();
+          await busyGate;
+          return { result: parse(JSON.stringify({ reply: "User chat done", edits: [] })), provider: "Claude (Mac)" };
+        }
+        return {
+          result: parse(JSON.stringify({ reply: "Auto caption done", edits: [{ op: "set_caption", text: "Retried auto caption" }] })),
+          provider: "Claude (Mac)",
+        };
+      }) as never);
+
+      // Start an active chat turn on the session so it is busy
+      const chatRes = await call(alice, "POST", `/api/workshop/sessions/${s.sessionId}/chat`, {
+        docId: s.docId,
+        text: "Tighten the hook",
+      });
+      expect(chatRes.status).toBe(202);
+      await busyEntered;
+
+      // Finals auto-describe runs while the session is busy and records it as pending
+      await describeLinkedVersions(s.sessionId);
+      const midDoc = JSON.parse(readFileSync(s.docPath, "utf8")) as { captions?: Record<string, { text: string }> };
+      expect(midDoc.captions?.pci_busy_1).toBeUndefined();
+
+      // Finish the blocking turn: pending Finals auto-describe must retry automatically with no new library.changed event
+      releaseBusyTurn();
+      for (let i = 0; i < 80; i++) {
+        const doc = JSON.parse(readFileSync(s.docPath, "utf8")) as { captions?: Record<string, { text: string }> };
+        if (doc.captions?.pci_busy_1?.text) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const afterDoc = JSON.parse(readFileSync(s.docPath, "utf8")) as { captions?: Record<string, { text: string }> };
+      expect(afterDoc.captions?.pci_busy_1?.text).toBe("Retried auto caption");
+      const asked = libraryDb().prepare("SELECT describe_asked_at AS t FROM piece_items WHERE id = 'pci_busy_1'").get() as { t: number | null };
+      expect(asked.t).toBeGreaterThan(0);
+    } finally {
+      if (prevAuto === undefined) delete process.env.FINALS_AUTO_DESCRIBE;
+      else process.env.FINALS_AUTO_DESCRIBE = prevAuto;
+    }
+  });
 });

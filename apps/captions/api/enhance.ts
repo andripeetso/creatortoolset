@@ -18,7 +18,7 @@ import { type SessionUser, bumpUsage, canSee } from "./users";
 import { type Moves, move } from "./lib/transition";
 import { announceSoon } from "./lib/announce-soon";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
-import { dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
+import { dropQueuedTasks, dropTask, keep, startTask, taskFor, taskWaitLine } from "./work/tasks";
 import { serverWorks } from "./work/server-work";
 import { okId } from "./lib/ids";
 
@@ -824,9 +824,10 @@ function fresh(id: string, p: string): boolean {
 
 /** Starts the blend at `pct` (and its video in `ext`) on a computer, or here where the server may make it. */
 async function startBlend(meta: Meta, pct: number, ext?: "mp4" | "mkv") {
-  // shortcut: each strength picked while no computer is online waits as its own task; drop the older ones if that piles up
   const input: BlendInput = { id: meta.id, pct, ...(ext ? { ext } : {}), made: statSync(enhancedAudio(meta.id)).mtimeMs };
   const ref = `${meta.id}:${pct}:${ext ?? "m4a"}`;
+  // Supersede older still-queued strength picks for this clip so repeated offline clicks don't pile up stale work.
+  dropQueuedTasks(BLEND_TASK, `${meta.id}:`, ref);
   const got = await startTask<BlendInput, null>(BLEND_TASK, ref, meta.owner ?? "", meta.projectId ?? null, input);
   // the same blend being made here already (the strength was just picked): its end is this one's
   for (let n = 0; got.state === "queued" && taskFor(BLEND_TASK, ref)?.held_by === "server" && taskFor(BLEND_TASK, ref)?.state === "running" && n < 600; n++) {

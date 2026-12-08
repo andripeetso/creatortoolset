@@ -191,6 +191,34 @@ describe.skipIf(!hasFfmpeg)("Review and Finals play from their playback copy", (
     expect(existsSync(leftover)).toBe(false);
   });
 
+  it("falls back to copying into play-copies-tmp when hard-linking across devices returns EXDEV, and always cleans up the temp copy", async () => {
+    const { readdirSync } = await import("node:fs");
+    const { stageOps } = await import("./play-copies");
+    const exdev = Object.assign(new Error("cross-device link not permitted"), { code: "EXDEV" });
+    const linkSpy = vi.spyOn(stageOps, "link").mockRejectedValue(exdev);
+    const copySpy = vi.spyOn(stageOps, "copyFile");
+    try {
+      const id = await up("Tiny Acrobatics exdev.mp4");
+      expect(await pushed(`review/${id}/`)).toBe(true);
+      await copiesSettled();
+      expect(copySpy).toHaveBeenCalled();
+      expect(objects.get(copiesOf(`review/${id}/`)[0]!)).toBe(readFileSync(mp4).length);
+      expect(existsSync(path.join(dataDir, "review", id, "v1", "source"))).toBe(true);
+      expect(readdirSync(path.join(dataDir, "play-copies-tmp"))).toEqual([]);
+
+      // When Storage refuses the PUT after an EXDEV copy, the temp copy is still cleaned up
+      refuse = true;
+      const failedId = await up("Tiny Acrobatics exdev-fail.mp4");
+      await copiesSettled();
+      expect(copiesOf(`review/${failedId}/`)).toHaveLength(0);
+      expect(readdirSync(path.join(dataDir, "play-copies-tmp"))).toEqual([]);
+    } finally {
+      refuse = false;
+      linkSpy.mockRestore();
+      copySpy.mockRestore();
+    }
+  });
+
   it("streams at once for a while after Storage didn't answer, and pushes again a copy deleted by hand", async () => {
     const id = await up("Tiny Acrobatics hang.mp4");
     expect(await pushed(`review/${id}/`)).toBe(true);

@@ -641,5 +641,70 @@ describe("Creator Toolset as a remote MCP server", () => {
     // Neither assetId nor editId -> null
     expect(workFor("render_sandbox", {}, {})).toBeNull();
   });
+
+  it("upload_file accepts POSIX and Windows paths and emits a matching shell or PowerShell command", async () => {
+    const { buildUploadCommand } = await import("./mcp");
+
+    // Pure helper checks: POSIX quoting and Windows PowerShell single-quote escaping
+    const posix = buildUploadCommand("/Users/tiny/My's Video/clip.mov", 3, 1024, "https://tools.example.com/api/upload/tok");
+    expect(posix.shell).toBe("sh");
+    expect(posix.command).toContain("dd if='/Users/tiny/My'\\''s Video/clip.mov'");
+    expect(posix.command).toContain("seq 1 3");
+
+    const win = buildUploadCommand("C:\\Users\\Tiny\\My's Videos\\clip.mov", 2, 2048, "https://tools.example.com/api/upload/tok");
+    expect(win.shell).toBe("powershell");
+    expect(win.command).toContain("[System.IO.File]::OpenRead('C:\\Users\\Tiny\\My''s Videos\\clip.mov')");
+    expect(win.command).toContain("Invoke-RestMethod -Method Put");
+    expect(win.command).toContain("for ($n=1; $n -le 2; $n++)");
+
+    const unc = buildUploadCommand("\\\\nas\\footage\\clip.mp4", 1, 1024, "https://tools.example.com/api/upload/tok");
+    expect(unc.shell).toBe("powershell");
+
+    // End-to-end MCP tool call with Windows path, POSIX path, and rejected relative path
+    const site = fakeSite({
+      "POST /api/assistant/files": (b) => ({ id: `f_${b.name}`, partSize: 1024 }),
+    });
+    const winRes = await callWith(site, "upload_file", { path: "C:\\Users\\tiny\\Videos\\tiny_acro.mp4", size: 2500 });
+    expect(winRes.error).toBeUndefined();
+    expect(winRes.value.file).toBe("f_tiny_acro.mp4");
+    expect(winRes.value.shell).toBe("powershell");
+    expect(winRes.value.command).toContain("Invoke-RestMethod -Method Put");
+
+    const posixRes = await callWith(site, "upload_file", { path: "/Users/tiny/Movies/tiny_acro.mov", size: 500 });
+    expect(posixRes.error).toBeUndefined();
+    expect(posixRes.value.file).toBe("f_tiny_acro.mov");
+    expect(posixRes.value.shell).toBe("sh");
+    expect(posixRes.value.command).toContain("curl -fsS -X PUT");
+
+    const relRes = await callWith(site, "upload_file", { path: "relative/clip.mp4", size: 500 });
+    expect(relRes.error).toBe(true);
+  });
+
+  it("persists Workshop material receipts across simulated server restarts", async () => {
+    const { resetMaterialReceiptsCache } = await import("./mcp");
+    const s = (await tool("workshop_new_session", { title: "Restart Material Check", notes: "tiny notes" })).value as {
+      id: string;
+      pieces: Array<{ id: string }>;
+    };
+    const pieceId = s.pieces[0]!.id;
+
+    // Fetch material via workshop_chat
+    expect((await tool("workshop_chat", { session: s.id, piece: pieceId, message: "Write it" })).value).toMatchObject({
+      write_it_yourself: true,
+    });
+    expect(existsSync(path.join(process.env.DATA_DIR!, "mcp-material-receipts.json"))).toBe(true);
+
+    // Simulate server restart by clearing the in-memory receipt cache
+    resetMaterialReceiptsCache();
+
+    // Editing the piece with newly written words still succeeds without asking for workshop_chat again
+    const edited = await tool("workshop_edit_piece", {
+      session: s.id,
+      piece: pieceId,
+      blocks: [{ text: "Fresh words written after restart" }],
+    });
+    expect(edited.error).toBeUndefined();
+    expect(edited.value.blocks.map((b: { text: string }) => b.text)).toEqual(["Fresh words written after restart"]);
+  });
 });
 

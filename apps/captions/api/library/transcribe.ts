@@ -1,10 +1,12 @@
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
 import { SpeechFailure, providerReason, readVoicePrefs, speechFor } from "../lib/speech";
 import { promptOf, speechCorrector, termsOf } from "../lib/speech-words";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { env } from "../lib/env";
 import { recordService } from "../lib/service-usage";
 import { transcribeWavFile } from "../transcribe";
 import { DEVICE_AUDIO, transcribeOnDevice } from "../lib/device-transcribe";
@@ -375,13 +377,178 @@ const NO_CUT = "This server does no video work: the sound is cut on a computer t
 // editor/reach.ts, loaded once a transcript asks (a static import would close a loop: reach → work → library worker → here)
 let reach: typeof import("../editor/reach") | undefined;
 
+export type VersionAsk = { by: string; languages?: string[] };
+const MAX_HEARD_ENTRIES = 2_000;
+const askStateFile = () => path.join(env.dataDir, "library", "transcribe-asks.json");
+let stateLoaded = false;
+
+function hydrateTranscribeState(): void {
+  if (stateLoaded) return;
+  stateLoaded = true;
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  try {
+    const raw = JSON.parse(readFileSync(askStateFile(), "utf8")) as { asks?: Record<string, unknown>; heard?: unknown };
+    if (raw?.asks && typeof raw.asks === "object" && !Array.isArray(raw.asks)) {
+      for (const [k, v] of Object.entries(raw.asks)) {
+        if (!v || typeof v !== "object") continue;
+        const a = v as { by?: unknown; languages?: unknown };
+        if (typeof a.by !== "string") continue;
+        const langs = Array.isArray(a.languages) ? a.languages.filter((x): x is string => typeof x === "string") : undefined;
+        Map.prototype.set.call(askVersionIn, k, { by: a.by, ...(langs?.length ? { languages: langs } : {}) });
+      }
+    }
+    if (Array.isArray(raw?.heard)) {
+      for (const item of raw.heard.slice(-MAX_HEARD_ENTRIES)) {
+        if (typeof item === "string") Set.prototype.add.call(heardForEditor, item);
+      }
+    }
+  } catch {
+    /* first run or unreadable state file */
+  }
+}
+
+function persistTranscribeState(): void {
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  const file = askStateFile();
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  const asks: Record<string, VersionAsk> = {};
+  for (const [k, v] of Map.prototype.entries.call(askVersionIn) as IterableIterator<[string, VersionAsk]>) asks[k] = v;
+  const heard = [...(Set.prototype.values.call(heardForEditor) as IterableIterator<string>)].slice(-MAX_HEARD_ENTRIES);
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ asks, heard }));
+    renameSync(tmp, file);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+class PersistedAskMap extends Map<string, VersionAsk> {
+  override get(key: string): VersionAsk | undefined {
+    hydrateTranscribeState();
+    return super.get(key);
+  }
+  override has(key: string): boolean {
+    hydrateTranscribeState();
+    return super.has(key);
+  }
+  override get size(): number {
+    hydrateTranscribeState();
+    return super.size;
+  }
+  override set(key: string, value: VersionAsk): this {
+    hydrateTranscribeState();
+    super.set(key, value);
+    persistTranscribeState();
+    return this;
+  }
+  override delete(key: string): boolean {
+    hydrateTranscribeState();
+    const deleted = super.delete(key);
+    if (deleted) persistTranscribeState();
+    return deleted;
+  }
+  override clear(): void {
+    stateLoaded = true;
+    super.clear();
+    persistTranscribeState();
+  }
+  override entries(): MapIterator<[string, VersionAsk]> {
+    hydrateTranscribeState();
+    return super.entries();
+  }
+  override keys(): MapIterator<string> {
+    hydrateTranscribeState();
+    return super.keys();
+  }
+  override values(): MapIterator<VersionAsk> {
+    hydrateTranscribeState();
+    return super.values();
+  }
+  override forEach(cb: (value: VersionAsk, key: string, map: Map<string, VersionAsk>) => void, thisArg?: unknown): void {
+    hydrateTranscribeState();
+    super.forEach(cb, thisArg);
+  }
+  override [Symbol.iterator](): MapIterator<[string, VersionAsk]> {
+    hydrateTranscribeState();
+    return super[Symbol.iterator]();
+  }
+}
+
+class PersistedHeardSet extends Set<string> {
+  override has(value: string): boolean {
+    hydrateTranscribeState();
+    return super.has(value);
+  }
+  override get size(): number {
+    hydrateTranscribeState();
+    return super.size;
+  }
+  override add(value: string): this {
+    hydrateTranscribeState();
+    const had = super.has(value);
+    super.add(value);
+    if (super.size > MAX_HEARD_ENTRIES) {
+      const oldest = super.values().next().value;
+      if (oldest !== undefined) super.delete(oldest);
+    }
+    if (!had) persistTranscribeState();
+    return this;
+  }
+  override delete(value: string): boolean {
+    hydrateTranscribeState();
+    const deleted = super.delete(value);
+    if (deleted) persistTranscribeState();
+    return deleted;
+  }
+  override clear(): void {
+    stateLoaded = true;
+    super.clear();
+    persistTranscribeState();
+  }
+  override values(): SetIterator<string> {
+    hydrateTranscribeState();
+    return super.values();
+  }
+  override [Symbol.iterator](): SetIterator<string> {
+    hydrateTranscribeState();
+    return super[Symbol.iterator]();
+  }
+}
+
 /**
  * An AI Editor edit's ask for a version's transcript, set by analyze before it queues the transcript and cleared once
  * it is made: `by`, the account that started the edit; `languages`, the edit's or its workspace's (a version with none
- * is heard in its own library's workspace's: libraryLanguages).
+ * is heard in its own library's workspace's: libraryLanguages). Persisted to disk so restarts keep in-flight asks.
  */
-// ponytail: kept in memory; analyze sets it again each time it looks while it waits, so a restart only loses a run already started
-export const askVersionIn = new Map<string, { by: string; languages?: string[] }>();
+export const askVersionIn: Map<string, VersionAsk> = new PersistedAskMap();
+
+/** Drops persisted transcribe asks whose versions no longer exist (run once on worker startup). */
+export function reconcileTranscribeAsks(db: DatabaseSync): number {
+  hydrateTranscribeState();
+  let removed = 0;
+  const check = db.prepare("SELECT 1 FROM asset_versions WHERE id = ?");
+  for (const versionId of [...askVersionIn.keys()]) {
+    if (!check.get(versionId)) {
+      Map.prototype.delete.call(askVersionIn, versionId);
+      removed++;
+    }
+  }
+  if (removed) persistTranscribeState();
+  return removed;
+}
+
+/** Tests: clear in-memory cache and re-read transcribe asks/heard state from disk (simulates a restart). */
+export function reloadTranscribeAsks(): void {
+  Map.prototype.clear.call(askVersionIn);
+  Set.prototype.clear.call(heardForEditor);
+  stateLoaded = false;
+  hydrateTranscribeState();
+}
 
 /**
  * Where the AI Editor row (Settings → AI → Voice) sends an edit's transcript: only the row's own choice (Automatic, or
@@ -417,7 +584,7 @@ async function libraryLanguages(db: DatabaseSync, versionId: string, actor: stri
 }
 
 /** Versions an edit had heard on the AI Editor row's route ("<version>|<provider>:<model>"): heard again for it once at most (analyze.ts). */
-export const heardForEditor = new Set<string>();
+export const heardForEditor: Set<string> = new PersistedHeardSet();
 export const editorKey = (versionId: string, r: Route) => `${versionId}|${r.provider}:${r.provider === "computer" ? r.model : ""}`;
 
 /**
@@ -439,8 +606,7 @@ export async function transcribeVersion(db: DatabaseSync, versionId: string, src
   } catch (e) {
     if (editor?.provider !== "computer") throw e;
     console.warn(`[transcribe] ${versionId} for ${actor}'s edit not on their computers: ${e instanceof Error ? e.message : e}`);
-    // a clip that already has a transcript with words keeps it: the library's engine would only buy the same words
-    // again (a computer that is off asks again after every server restart: heardForEditor lives in memory)
+    // a clip that already has a transcript with words keeps it: the library's engine would only buy the same words again
     if (wordsOf(db, versionId)?.length) {
       heardForEditor.add(editorKey(versionId, editor));
       if (askVersionIn.get(versionId) === ask) askVersionIn.delete(versionId);

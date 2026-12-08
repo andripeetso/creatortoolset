@@ -47,6 +47,7 @@ import { announceSoon } from "./lib/announce-soon";
 import { capChapters, chapterCountRange, chunkTimedTranscript } from "./lib/timed-transcript";
 import { canSee, findUser, LOCAL_USER, type SessionUser } from "./users";
 import { okId } from "./lib/ids";
+import { writeJsonAtomic } from "./lib/write-json";
 import {
   cloudTranscribeBlock,
   transcribeWav,
@@ -735,15 +736,22 @@ function ownerSession(meta: Meta): SessionUser | null {
  * Mac or with its video work on, work/tasks.ts); noteFiled takes it from there. While no computer can take it the note
  * waits, its page saying so (publicMeta's note).
  */
-async function processClip(id: string, user: SessionUser): Promise<void> {
+async function processClip(id: string, user: SessionUser, opts?: { force?: boolean }): Promise<void> {
   const meta = active.get(id);
   if (!meta) return;
+  const savedWords = opts?.force ? [] : await loadWords(id);
+  const hasThumb = meta.mime.startsWith("audio/") || existsSync(thumbPath(id));
+  if (savedWords.length && hasThumb) {
+    const run = () => noteText(meta, user, false, savedWords);
+    void (meta.ai ? aiScope.run(meta.ai, run) : run());
+    return;
+  }
   meta.step = "thumbnail";
   meta.progress = 0.08;
   await jobPersist(meta);
   // no key: a server on its owner's computer transcribes by itself (lib/device-transcribe.ts); a lock stays a lock
   const onDevice = userMayCloudTranscribe(user) && !!cloudTranscribeBlock(user) && deviceTranscribes();
-  const sound = onDevice ? "device" : cloudTranscribeBlock(user) ? null : "wav";
+  const sound = savedWords.length ? null : onDevice ? "device" : cloudTranscribeBlock(user) ? null : "wav";
   try {
     await startTask<NoteInput, NoteMade>(NOTES_TASK, id, meta.owner ?? user.username, meta.projectId ?? null, { sound });
   } catch (e) {
@@ -777,14 +785,14 @@ export async function noteFailed(id: string, error: string): Promise<void> {
 }
 
 /** The words (the sound the task made, heard on the owner's key or by this computer's speech model) and the notes. */
-async function noteText(meta: Meta, user: SessionUser, heard: boolean): Promise<void> {
+async function noteText(meta: Meta, user: SessionUser, heard: boolean, existingWords?: Word[]): Promise<void> {
   const id = meta.id;
   const signal = stopSignal(id);
   let stopCrawl = () => {};
   try {
     const onDevice = userMayCloudTranscribe(user) && !!cloudTranscribeBlock(user) && deviceTranscribes();
-    let words: Word[] = [];
-    if (heard) {
+    let words: Word[] = existingWords?.length ? existingWords : [];
+    if (!words.length && heard) {
       meta.step = "transcribe";
       meta.progress = 0.38;
       await jobPersist(meta);
@@ -808,11 +816,13 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean): Promise<
       }
       signal.throwIfAborted();
       if (words.length) {
-        await writeFile(
+        await writeJsonAtomic(
           transcriptPath(id),
-          JSON.stringify({ words: plainWords(words) }),
+          { words: plainWords(words) },
         );
       }
+    } else if (!words.length) {
+      words = await loadWords(id);
     }
 
     if (words.length && anyAiConfigured(user)) {
@@ -906,7 +916,6 @@ const MAX_RESUMES = 3;
  * A note whose processing a server restart stopped (a build, an update) starts again in the background as its owner;
  * the video plays meanwhile. False: no owner to run it as, or it has been started again too often.
  */
-// ponytail: starts over from the thumbnail, so a long transcription is done again; keep the words heard so far if that hurts
 function resumeJob(meta: Meta): boolean {
   if ((meta.resumes ?? 0) >= MAX_RESUMES) return false;
   const user = ownerSession(meta);
@@ -940,13 +949,14 @@ export function resumeStoppedClips(): Promise<void> {
   })().catch((e) => console.warn("[clips] resume:", e)));
 }
 
-function enqueue(meta: Meta, user: SessionUser): void {
+function enqueue(meta: Meta, user: SessionUser, opts?: { force?: boolean }): void {
   active.set(meta.id, meta);
   meta.status = "processing";
-  meta.step = "thumbnail";
-  meta.progress = 0.04;
+  const hasSavedTranscript = !opts?.force && existsSync(transcriptPath(meta.id)) && (meta.mime.startsWith("audio/") || existsSync(thumbPath(meta.id)));
+  meta.step = hasSavedTranscript ? "title" : "thumbnail";
+  meta.progress = hasSavedTranscript ? Math.max(meta.progress, 0.78) : 0.04;
   meta.error = undefined;
-  void processClip(meta.id, user);
+  void processClip(meta.id, user, opts);
 }
 
 /** Stops a clip's work; a workspace being deleted stops its clips' too (lib/workspace-delete.ts). */
@@ -1160,8 +1170,9 @@ clipsApp.post("/:id/retry", async (c) => {
   if (meta.status === "processing" || active.has(meta.id)) {
     return c.json({ error: "Already processing" }, 409);
   }
+  const body = (await c.req.json().catch(() => null)) as { force?: unknown } | null;
   meta.resumes = undefined;
-  enqueue(meta, user);
+  enqueue(meta, user, { force: body?.force === true });
   await persist(meta);
   return c.json(publicMeta(meta));
 });

@@ -7,11 +7,14 @@
  * here for it. No computer online: the clips wait without vectors and search finds them by their words.
  */
 import { Hono, type Context } from "hono";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { Device } from "../../contracts/providers";
 import { WORK_MIN, WORK_V, type PictureInput, type PicturePackage, type PictureResult } from "../../contracts/work";
 import { PICTURE_DIM, PICTURE_MODEL } from "../lib/device-picture";
-import { serverKind } from "../lib/env";
+import { env, serverKind } from "../lib/env";
 import { offOf } from "../lib/balance";
 import { deviceForToken, touchDevice } from "../lib/devices";
 import { libraryChanged } from "../library/access";
@@ -30,23 +33,97 @@ const RETRY_MS = 60 * 60_000;
 const takesPictures = (d: Device): boolean => !!d.work?.pictures && d.work.v >= WORK_MIN && !offOf(d.owner).has(d.id);
 
 type Hold = { device: string; versionId: string; libraryId: string; assetId: string; owner: string; card: boolean; sheets: PicturePackage["sheets"]; shots: string; until: number };
-// ponytail: in memory (library jobs keep their holder on the jobs row); a restart hands the clips out again
+const leasesFile = () => path.join(env.dataDir, "work", "pictures-leases.json");
 const held = new Map<number, Hold>();
 const tried = new Map<string, number>();
 let nextId = 1;
+let loaded = false;
+
+function ensureLoaded(now = Date.now()): void {
+  if (loaded) return;
+  loaded = true;
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  try {
+    const raw = JSON.parse(readFileSync(leasesFile(), "utf8")) as {
+      nextId?: unknown;
+      held?: Record<string, Hold>;
+      tried?: Record<string, number>;
+    };
+    let maxId = 0;
+    if (raw?.held && typeof raw.held === "object" && !Array.isArray(raw.held)) {
+      for (const [k, h] of Object.entries(raw.held)) {
+        const id = Number(k);
+        if (!Number.isSafeInteger(id) || id <= 0 || !h || typeof h !== "object") continue;
+        if (id > maxId) maxId = id;
+        if (typeof h.until === "number" && h.until >= now && typeof h.device === "string" && typeof h.versionId === "string") {
+          held.set(id, h);
+        }
+      }
+    }
+    if (raw?.tried && typeof raw.tried === "object" && !Array.isArray(raw.tried)) {
+      for (const [ver, until] of Object.entries(raw.tried)) {
+        if (typeof until === "number" && until > now) tried.set(ver, until);
+      }
+    }
+    const savedNext = typeof raw?.nextId === "number" && Number.isSafeInteger(raw.nextId) && raw.nextId > 0 ? raw.nextId : 1;
+    nextId = Math.max(nextId, savedNext, maxId + 1);
+  } catch {
+    /* first run or unreadable file */
+  }
+}
+
+function saveLeases(now = Date.now()): void {
+  if (process.env.VITEST && !process.env.DATA_DIR) return;
+  const liveHeld: Record<string, Hold> = {};
+  for (const [id, h] of held) if (h.until >= now) liveHeld[String(id)] = h;
+  const liveTried: Record<string, number> = {};
+  for (const [ver, until] of tried) if (until > now) liveTried[ver] = until;
+  const file = leasesFile();
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ nextId, held: liveHeld, tried: liveTried }));
+    renameSync(tmp, file);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Tests: clear in-memory lease cache and reload from disk (simulates a server restart). */
+export function reloadPictureLeases(now = Date.now()): void {
+  held.clear();
+  tried.clear();
+  nextId = 1;
+  loaded = false;
+  ensureLoaded(now);
+}
 
 /** The clip `id` while `device` holds it; a hold that ran out is let go. */
-function holding(id: number, device: string): Hold | undefined {
+function holding(id: number, device: string, now = Date.now()): Hold | undefined {
+  ensureLoaded(now);
   const h = held.get(id);
   if (!h || h.device !== device) return undefined;
-  if (h.until < Date.now()) return void held.delete(id);
+  if (h.until < now) {
+    held.delete(id);
+    saveLeases(now);
+    return undefined;
+  }
   return h;
 }
-const busy = (device: string) => [...held.keys()].some((id) => holding(id, device));
+const busy = (device: string, now = Date.now()) => {
+  ensureLoaded(now);
+  return [...held.keys()].some((id) => holding(id, device, now));
+};
 
 /** Whether `device` holds a picture job now (pure read: never mutates `held`). */
-export const picturesHeldOn = (device: string, now = Date.now()): boolean =>
-  [...held.values()].some((h) => h.device === device && h.until >= now);
+export const picturesHeldOn = (device: string, now = Date.now()): boolean => {
+  ensureLoaded(now);
+  return [...held.values()].some((h) => h.device === device && h.until >= now);
+};
 
 type Todo = { version_id: string; asset_id: string; library_id: string; card: number; shots_in: number; sheets: number };
 
@@ -56,6 +133,7 @@ type Todo = { version_id: string; asset_id: string; library_id: string; card: nu
  * A file kept on a Mac goes only to that Mac. Leaves out the ones held or tried lately.
  */
 function todo(d: Device, now = Date.now()): Todo[] {
+  ensureLoaded(now);
   const shotsIn = `(EXISTS (SELECT 1 FROM derivatives x WHERE x.version_id = v.id AND x.kind = 'looksheets' AND x.storage_key IS NOT NULL)
     OR (v.source_key LIKE 'mac:%' AND EXISTS (SELECT 1 FROM jobs j WHERE j.version_id = v.id AND j.kind = 'look' AND j.state = 'done')))`;
   const rows = libraryDb()
@@ -85,16 +163,18 @@ export const picturesWait = (d: Device): boolean => serverKind() !== "mac" && ta
 
 /** The clip computer `d` makes vectors for now, or null: one at a time, only what its account may read. */
 export async function claimPictures(d: Device, now = Date.now()): Promise<PicturePackage | null> {
-  if (serverKind() === "mac" || !takesPictures(d) || busy(d.id)) return null;
+  if (serverKind() === "mac" || !takesPictures(d) || busy(d.id, now)) return null;
   for (const r of todo(d, now)) {
     if (!(await mayRead(d.owner, r.library_id, r.asset_id, r.version_id))) {
       tried.set(r.version_id, now + RETRY_MS);
+      saveLeases(now);
       continue;
     }
     const sheets: PicturePackage["sheets"] = !r.shots_in ? null : r.sheets ? "server" : "here";
     const stretches = aiStretches(r.version_id);
     const id = nextId++;
     held.set(id, { device: d.id, versionId: r.version_id, libraryId: r.library_id, assetId: r.asset_id, owner: d.owner, card: !!r.card, sheets, shots: JSON.stringify(stretches), until: now + LEASE_MS });
+    saveLeases(now);
     return { v: WORK_V, id, versionId: r.version_id, card: !!r.card, sheets, ...(sheets === "here" ? { stretches } : {}) };
   }
   return null;
@@ -107,6 +187,7 @@ async function seen(id: number, device: string): Promise<Hold | undefined> {
   if (await mayRead(h.owner, h.libraryId, h.assetId, h.versionId)) return h;
   held.delete(id);
   tried.set(h.versionId, Date.now() + RETRY_MS);
+  saveLeases();
   return undefined;
 }
 
@@ -125,6 +206,7 @@ export function applyPictures(id: number, device: string, r: PictureResult): boo
   const h = holding(id, device);
   if (!h || !Array.isArray(r?.rows)) return false;
   held.delete(id);
+  saveLeases();
   const db = libraryDb();
   const segs = new Set(stretchesOf(db, h.versionId).map((s) => s.seg));
   const rows = r.rows.slice(0, 100_000).flatMap((x) => {
@@ -155,7 +237,10 @@ picturesWorkApp.post("/:id/beat", (c) => {
   const d = caller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
   const h = holding(idOf(c), d.id);
-  if (h) h.until = Date.now() + LEASE_MS;
+  if (h) {
+    h.until = Date.now() + LEASE_MS;
+    saveLeases();
+  }
   return c.json({ ok: !!h });
 });
 
@@ -186,6 +271,7 @@ picturesWorkApp.post("/:id/fail", (c) => {
   if (h) {
     held.delete(idOf(c));
     tried.set(h.versionId, Date.now() + RETRY_MS);
+    saveLeases();
   }
   return c.json({ ok: !!h });
 });

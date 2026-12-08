@@ -452,30 +452,79 @@ export async function fetchMineInsights(
   return out;
 }
 
+const BASE_ORIGIN = new URL(BASE).origin;
+
+function nextCommentPageUrl(raw: unknown): URL | null {
+  if (!isRec(raw) || !isRec(raw.paging)) return null;
+  const next = str(raw.paging.next);
+  if (!next) return null;
+  try {
+    const parsed = new URL(next);
+    return parsed.origin === BASE_ORIGIN ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchMineComments(
   graphIds: string[],
-  opts: { signal?: AbortSignal; fetchImpl?: typeof fetch } = {},
+  opts: { signal?: AbortSignal; fetchImpl?: typeof fetch; limit?: number; maxPages?: number } = {},
 ): Promise<Map<string, Comment[]>> {
   const out = new Map<string, Comment[]>();
   const ids = [...new Set(graphIds.filter(Boolean))];
+  const limit = Math.max(1, Math.floor(opts.limit ?? 500));
+  const maxPages = Math.max(1, Math.floor(opts.maxPages ?? 10));
+  const pageSize = Math.min(50, limit);
   for (let i = 0; i < ids.length; i += 20) {
     const chunk = ids.slice(i, i + 20);
     try {
       const rows = await graphBatch(
         chunk.map((id) => ({
           method: "GET",
-          relative_url: `${id}/comments?fields=${encodeURIComponent(COMMENT_FIELDS)}&limit=50`,
+          relative_url: `${id}/comments?fields=${encodeURIComponent(COMMENT_FIELDS)}&limit=${pageSize}`,
         })),
         opts,
       );
-      chunk.forEach((id, index) => {
+      for (let index = 0; index < chunk.length; index++) {
+        const id = chunk[index]!;
         const row = rows[index];
-        const data = row && Array.isArray(row.data) ? row.data : [];
-        const comments = data
-          .map((c) => (isRec(c) ? commentFromGraph(c) : null))
-          .filter((c): c is Comment => !!c);
+        const comments: Comment[] = [];
+        const seenIds = new Set<string>();
+        const pushPage = (page: unknown): number => {
+          const data = isRec(page) && Array.isArray(page.data) ? page.data : [];
+          let added = 0;
+          for (const rawComment of data) {
+            if (comments.length >= limit) break;
+            const parsed = isRec(rawComment) ? commentFromGraph(rawComment) : null;
+            if (!parsed || seenIds.has(parsed.id)) continue;
+            seenIds.add(parsed.id);
+            comments.push(parsed);
+            added++;
+          }
+          return added;
+        };
+        pushPage(row);
+        let nextUrl = nextCommentPageUrl(row);
+        let pages = 1;
+        const seenUrls = new Set<string>();
+        while (nextUrl && comments.length < limit && pages < maxPages) {
+          const href = nextUrl.toString();
+          if (seenUrls.has(href)) break;
+          seenUrls.add(href);
+          let nextPage: unknown;
+          try {
+            nextPage = await readGraphResponse(await graphFetch(nextUrl, opts));
+          } catch {
+            // Preserve comments already fetched on earlier pages
+            break;
+          }
+          const added = pushPage(nextPage);
+          pages++;
+          if (added === 0) break;
+          nextUrl = nextCommentPageUrl(nextPage);
+        }
         if (comments.length) out.set(id, comments);
-      });
+      }
     } catch {
       /* catalog still useful without this chunk of threads */
     }

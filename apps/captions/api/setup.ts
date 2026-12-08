@@ -86,9 +86,10 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
     (k) => k.env,
   );
   if (anyAiConfigured(user)) have.push("ai");
-  // transcripts without a key: This Mac's own model, or a speech model on one of the person's computers (lib/speech.ts)
-  // shortcut: one Have for every use; the AI Editor takes only Parakeet on a computer that is not a Mac (computersFor), so its row can tick early
+  // transcripts without a key: This Mac's own model, or a speech model on one of the person's computers (lib/speech.ts);
+  // the AI Editor takes only Parakeet on a non-Mac computer (availableEngines(..., "editor")), so it tracks its own Have.
   if (availableEngines(user, "transcripts").includes("local")) have.push("deviceTranscripts");
+  if (availableEngines(user, "editor").includes("local")) have.push("editorDeviceTranscripts");
   // the Workshop's own check (workshop.ts workshopAi): its route, an admin's workspace AI included
   if (connectedOwn(u) || !aiFor(user, "workshop", "Workshop").off) have.push("ownAi");
   if ((await ownedProjects(u)).length) have.push("project");

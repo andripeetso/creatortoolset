@@ -67,12 +67,44 @@ const CACHE_STALE_MS = 30 * 60_000;
 const SENT_BYTES_MAX = 500_000_000;
 const sent = new Map<string, { sheets: LookSheet[]; bytes: number; at: number }>();
 let sentTotalBytes = 0;
-/** Each computer's latest look claim (look jobs carry no held_by): the wait status reads it (work/waits.ts). */
-const lastTaken = new Map<string, { id: number; at: number }>();
-// shortcut: only the latest claim is kept, so an older look taken after a newer one hides it; keep a list if that misleads
-export const tookLookAfter = (device: string, jobId: number, since: number): boolean => {
-  const t = lastTaken.get(device);
-  return !!t && t.at >= since && t.id > jobId;
+/** Max recent look claims kept per computer for `tookLookAfter` (work/waits.ts). */
+const TAKEN_MAX = 64;
+/** Each computer's recent look claims (`jobId -> claimedAt`, look jobs carry no held_by): the wait status reads it (work/waits.ts). */
+const takenLooks = new Map<string, Map<number, number>>();
+
+function recordTakenLook(device: string, jobId: number, now = Date.now()): void {
+  let claims = takenLooks.get(device);
+  if (!claims) {
+    claims = new Map();
+    takenLooks.set(device, claims);
+  }
+  for (const [id, at] of claims) {
+    if (now - at > CACHE_STALE_MS) claims.delete(id);
+  }
+  claims.delete(jobId);
+  claims.set(jobId, now);
+  while (claims.size > TAKEN_MAX) {
+    const oldest = claims.keys().next().value;
+    if (oldest === undefined) break;
+    claims.delete(oldest);
+  }
+}
+
+function dropTakenLook(device: string, jobId: number): void {
+  const claims = takenLooks.get(device);
+  if (!claims) return;
+  claims.delete(jobId);
+  if (claims.size === 0) takenLooks.delete(device);
+}
+
+export const tookLookAfter = (device: string, jobId: number, since: number, now = Date.now()): boolean => {
+  const claims = takenLooks.get(device);
+  if (!claims) return false;
+  for (const [id, at] of claims) {
+    if (now - at > CACHE_STALE_MS) continue;
+    if (at >= since && id > jobId) return true;
+  }
+  return false;
 };
 /** The copies for the timeline a Mac sent with its sheets, by version, until the look lane takes them (a file each). */
 const copies = new Map<string, { file: string; at: number }>();
@@ -101,6 +133,12 @@ export function sweepMacLookCache(now = Date.now()): void {
       dropCopy(entry.file);
       copies.delete(vid);
     }
+  }
+  for (const [dev, claims] of takenLooks) {
+    for (const [id, at] of claims) {
+      if (now - at > CACHE_STALE_MS) claims.delete(id);
+    }
+    if (claims.size === 0) takenLooks.delete(dev);
   }
 }
 
@@ -163,6 +201,7 @@ function holding(device: string, id: number) {
   if (!libraryDb().prepare("SELECT 1 FROM jobs WHERE id = ? AND state = 'running' AND lease_until >= ?").get(id, Date.now())) {
     dropCopy(h.copy);
     held.delete(id);
+    dropTakenLook(device, id);
     return undefined;
   }
   return h;
@@ -297,7 +336,7 @@ export const macLookJob: DeviceJobSlot = {
     // the timeline is watched from the original, as the shot descriptions are, Blur faces or not (blur-mirror.ts): the copy is
     // watched once and deleted (one a restart leaves: dropLeftCopies)
     const watch = wantsWatch(db, r.version_id, r.actor);
-    lastTaken.set(d.id, { id: r.id, at: Date.now() });
+    recordTakenLook(d.id, r.id, now);
     held.set(r.id, { device: d.id, versionId: r.version_id, libraryId: r.library_id, duration, level, sheets: [], bytes: 0, watch, claim });
     libraryChanged(r.library_id);
     const stretches = (db.prepare("SELECT a, b FROM stretches WHERE version_id = ? AND source = 'ai' ORDER BY seg").all(r.version_id) as { a: number; b: number }[]).map((s) => [s.a, s.b]);
@@ -339,6 +378,7 @@ export const macLookJob: DeviceJobSlot = {
         // for good: the file would send the same sheets again; Retry or Describe again on the clip asks once more
         dropCopy(h.copy);
         held.delete(id);
+        dropTakenLook(device, id);
         db.prepare("UPDATE jobs SET state = 'failed', lease_until = NULL, error = ? WHERE id = ? AND state = 'running' AND claim_id IS ?").run(TOO_BIG, id, h.claim);
         libraryChanged(h.libraryId);
         void wakeEditorPolls();
@@ -409,6 +449,7 @@ export const macLookJob: DeviceJobSlot = {
     if (!h) return false;
     dropCopy(h.copy);
     held.delete(id);
+    dropTakenLook(device, id);
     finishJob(libraryDb(), id, false, why.slice(0, 500), undefined, "jobs", h.claim);
     libraryChanged(h.libraryId);
     void wakeEditorPolls();

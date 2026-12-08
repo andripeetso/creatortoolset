@@ -22,8 +22,9 @@ import { looksLikeSong, mayHaveAudio, probe, type ProbeSummary } from "./media/p
 import { placeUnplaced } from "./media/probe";
 import { makeThumb } from "./media/thumb";
 import { makeWave } from "./media/wave";
-import { keySound, NeedsKey, transcribeVersion, versionRoute } from "./transcribe";
+import { askVersionIn, keySound, NeedsKey, reconcileTranscribeAsks, transcribeVersion, versionRoute } from "./transcribe";
 import { sortAfter, sortRoll, sortUnsorted } from "./roll";
+import { resumeSmartSorts } from "./smart";
 import { lookAllowed, lookFromSheets, lookVersion, MAC_WAITS, needLookRoute, NO_ACCESS, queueLook, sweepLook } from "./shots";
 import { dropLeftCopies, onTheirMac, takeMacSheets, takeWatchCopy } from "./mac-look";
 import { askedWatch, storeTimeline, sweepWatch, wantsWatch, watchAfter } from "./timeline";
@@ -188,19 +189,50 @@ export function releaseLimit(db: ReturnType<typeof libraryDb>, actor: string | n
 
 // this computer's transcripts and search entries run one at a time (lib/device-transcribe.ts, lib/device-embed.ts: the
 // one line every decoder runs in): the next is claimed when the one before ends, so a clip is "running" (its card and the
-// step line say Transcribing, Adding to search) only while it really is
-// ponytail: one such job first in its lane holds back a key's job behind it (another account's)
+// step line say Transcribing, Adding to search) only while it really is; while one runs, the lane looks past queued
+// on-device jobs so key-based jobs behind them (e.g. another account's) still run
 let onDevice = 0;
-const onThisComputer = (db: ReturnType<typeof libraryDb>, id: number) => {
-  const j = db.prepare("SELECT kind, actor, version_id FROM jobs WHERE id = ?").get(id) as { kind: string; actor: string | null; version_id: string };
+const isJobOnThisComputer = (kind: string, actor: string | null, versionId: string) => {
   try {
-    if (j.kind === "transcribe") return versionRoute(j.actor, j.version_id).provider === "device";
-    if (j.kind === "embed") return "device" in embedRoute(j.actor);
+    if (kind === "transcribe") return versionRoute(actor, versionId).provider === "device";
+    if (kind === "embed") return "device" in embedRoute(actor);
   } catch {
     // no route: it parks as needs_key when it runs
   }
   return false;
 };
+const onThisComputer = (db: ReturnType<typeof libraryDb>, id: number) => {
+  const j = db.prepare("SELECT kind, actor, version_id FROM jobs WHERE id = ?").get(id) as { kind: string; actor: string | null; version_id: string } | undefined;
+  return !!j && isJobOnThisComputer(j.kind, j.actor, j.version_id);
+};
+function busyDeviceJobs(db: ReturnType<typeof libraryDb>, now: number, kinds: readonly string[]): number[] {
+  if (onDevice <= 0) return [];
+  const check = kinds.filter((k) => k === "transcribe" || k === "embed");
+  if (!check.length) return [];
+  const rows = db
+    .prepare(`SELECT id, kind, actor, version_id FROM jobs WHERE state = 'queued' AND run_after <= ? AND kind IN (${marks(check)})`)
+    .all(now, ...check) as { id: number; kind: string; actor: string | null; version_id: string }[];
+  const embedCache = new Map<string, boolean>();
+  const transcribeCache = new Map<string, boolean>();
+  const skip: number[] = [];
+  for (const r of rows) {
+    const k = r.actor ?? "";
+    let dev: boolean;
+    if (r.kind === "embed") {
+      let c = embedCache.get(k);
+      if (c === undefined) embedCache.set(k, (c = isJobOnThisComputer(r.kind, r.actor, r.version_id)));
+      dev = c;
+    } else if (askVersionIn.has(r.version_id)) {
+      dev = isJobOnThisComputer(r.kind, r.actor, r.version_id);
+    } else {
+      let c = transcribeCache.get(k);
+      if (c === undefined) transcribeCache.set(k, (c = isJobOnThisComputer(r.kind, r.actor, r.version_id)));
+      dev = c;
+    }
+    if (dev) skip.push(r.id);
+  }
+  return skip;
+}
 
 /** The jobs this server runs, with the claim each was taken under (a late write under an older claim changes nothing). */
 const running = new Map<number, string | null>();
@@ -364,7 +396,9 @@ export async function tick(now = Date.now(), kinds: readonly string[] = LANES.fl
     budgetMonth = month;
     wakeBudgetStops(db);
   }
-  const id = nextJob(db, now, kinds, leftToComputers(db, now, kinds));
+  const skip = leftToComputers(db, now, kinds);
+  if (onDevice > 0) skip.push(...busyDeviceJobs(db, now, kinds));
+  const id = nextJob(db, now, kinds, skip);
   const device = id !== null && onThisComputer(db, id);
   if (device && onDevice > 0) return false;
   const job = id === null ? null : claimJob(db, LEASE_S, now, "jobs", kinds, id);
@@ -429,11 +463,13 @@ export function startLibraryWorker(): () => void {
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const loopWakers = new Set<() => void>();
   graceHeld(libraryDb(), LEASE_S); // before the first tick's requeueExpired: a restart costs a computer's job no try
+  reconcileTranscribeAsks(libraryDb());
   const stopCatchUp = startEmbedCatchUp();
   const stopPictures = startPictureCatchUp();
   // a minute in, when the process before this one is gone (a deploy's reload overlaps the two): the timeline copies it left
   setTimeout(() => void dropLeftCopies().catch((e: unknown) => console.error("[library] left copies:", e)), 60_000).unref();
   void sortUnsorted(); // clips from before A-roll and B-roll, from what they already have
+  void resumeSmartSorts().catch((e) => console.error("[library] smart sorts:", e));
   // clips from before the country was kept, from their location tag; then Smart folders by shoot (once: organize.ts refileShoots)
   // the dates first: a video whose date changed is filed by it
   void placeUnplaced().then(() => rereadUploadedDates()).then(() => refileAllShoots()).catch((e) => console.error("[library] shoots:", e));

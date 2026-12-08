@@ -150,4 +150,13 @@ describe("library schema", () => {
     ).toThrow(/UNIQUE/);
     db.close();
   });
+
+  it("creates caption_projects and adds assets.workspace_id", () => {
+    const db = openLibraryDb(path.join(dir, "caption-projects.db"));
+    const cols = (db.prepare("PRAGMA table_info(assets)").all() as { name: string }[]).map((c) => c.name);
+    expect(cols).toContain("workspace_id");
+    const cpCols = (db.prepare("PRAGMA table_info(caption_projects)").all() as { name: string }[]).map((c) => c.name);
+    expect(cpCols).toEqual(["version_id", "username", "project_id", "created_at"]);
+    db.close();
+  });
 });

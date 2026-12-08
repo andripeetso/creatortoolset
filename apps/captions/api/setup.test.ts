@@ -242,3 +242,55 @@ it("refuses to join a server through a tunnel, for a member, and a link that is 
     delete process.env.CT_SERVER;
   }
 });
+
+describe("haveFor distinguishes general deviceTranscripts from AI Editor Parakeet-only editorDeviceTranscripts", () => {
+  it("gives deviceTranscripts for a Mac speech worker without ticking AI Editor, and gives editorDeviceTranscripts for a non-Mac Parakeet computer", async () => {
+    const { noteMachine, pairDevice, revokeDevice, setDeviceKinds, setDeviceStt } = await import("./lib/devices");
+    const { TRANSCRIBE_KIND } = await import("../contracts/devices");
+    const { EDITOR_COMPUTER_MODEL } = await import("../contracts/voice");
+    const { haveFor } = await import("./setup");
+    const { readiness } = await import("../contracts/tools");
+    const u = { username: "speech_user", role: "user" as const, cloud: false, off: [] };
+
+    // A Mac computer with Parakeet still gives deviceTranscripts for general use, NOT editorDeviceTranscripts
+    const mac = pairDevice(u.username, "Studio Mac").device;
+    noteMachine(mac.id, { host: "studio-mac", os: "mac", arch: "arm64", cores: 8, memGb: 16 });
+    setDeviceKinds(mac.id, [TRANSCRIBE_KIND]);
+    setDeviceStt(mac.id, { want: [EDITOR_COMPUTER_MODEL], held: [EDITOR_COMPUTER_MODEL], getting: [], claimed: true });
+    try {
+      const macHave = await haveFor(u);
+      expect(macHave).toContain("deviceTranscripts");
+      expect(macHave).not.toContain("editorDeviceTranscripts");
+      expect(readiness("editor", ["ai", "library", ...macHave]).ready).toBe(false);
+    } finally {
+      await revokeDevice(mac.id);
+    }
+
+    // A Linux computer with Whisper (not Parakeet) gives deviceTranscripts, NOT editorDeviceTranscripts
+    const whisperBox = pairDevice(u.username, "Whisper Box").device;
+    noteMachine(whisperBox.id, { host: "whisper-box", os: "linux", arch: "x64", cores: 8, memGb: 32 });
+    setDeviceKinds(whisperBox.id, [TRANSCRIBE_KIND]);
+    setDeviceStt(whisperBox.id, { want: ["whisper-large-v3-turbo"], held: ["whisper-large-v3-turbo"], getting: [], claimed: true });
+    try {
+      const whisperHave = await haveFor(u);
+      expect(whisperHave).toContain("deviceTranscripts");
+      expect(whisperHave).not.toContain("editorDeviceTranscripts");
+    } finally {
+      await revokeDevice(whisperBox.id);
+    }
+
+    // A Linux computer with Parakeet gives BOTH deviceTranscripts and editorDeviceTranscripts
+    const parakeetBox = pairDevice(u.username, "Parakeet Box").device;
+    noteMachine(parakeetBox.id, { host: "parakeet-box", os: "linux", arch: "x64", cores: 8, memGb: 32 });
+    setDeviceKinds(parakeetBox.id, [TRANSCRIBE_KIND]);
+    setDeviceStt(parakeetBox.id, { want: [EDITOR_COMPUTER_MODEL], held: [EDITOR_COMPUTER_MODEL], getting: [], claimed: true });
+    try {
+      const parakeetHave = await haveFor(u);
+      expect(parakeetHave).toContain("deviceTranscripts");
+      expect(parakeetHave).toContain("editorDeviceTranscripts");
+      expect(readiness("editor", ["ai", "library", ...parakeetHave]).ready).toBe(true);
+    } finally {
+      await revokeDevice(parakeetBox.id);
+    }
+  });
+});

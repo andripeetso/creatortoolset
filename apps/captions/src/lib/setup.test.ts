@@ -314,10 +314,11 @@ describe("What do you want to do first?", () => {
   });
 
   it("a row is done with one of its own things, free when this computer covers it, else open", () => {
-    const key = TOOL_NEEDS.editor[2]!; // a transcription key, which a computer's own speech model also meets
+    const key = TOOL_NEEDS.editor[2]!; // a transcription key, which a non-Mac Parakeet computer also meets
     expect(rowState(key, [])).toBe("open");
-    expect(rowState(key, ["deviceTranscripts"])).toBe("free");
-    expect(rowState(key, ["deviceTranscripts", "DEEPGRAM_API_KEY"])).toBe("done");
+    expect(rowState(key, ["deviceTranscripts"])).toBe("open");
+    expect(rowState(key, ["editorDeviceTranscripts"])).toBe("free");
+    expect(rowState(key, ["editorDeviceTranscripts", "DEEPGRAM_API_KEY"])).toBe("done");
     expect(rowState(TOOL_NEEDS.instagram[1]!, ["instagram"])).toBe("done"); // the sign-in from the screen before
   });
 

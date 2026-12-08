@@ -296,6 +296,16 @@ describe("the Mac that has the file", () => {
     expect(a.pausedUntil).toBeGreaterThan(Date.now());
     expect(a.failed).toEqual([]);
     expect(answerOf(v)).toBe("yes");
+
+    // simulated restart: memory cache cleared, auto.json kept on disk
+    await resetAuto();
+    expect(autoJobs.claim(mac)).toBeNull();
+    expect((await auto()).pausedUntil).toBeGreaterThan(Date.now());
+
+    // explicit resume clears the persisted pause immediately
+    await call("PUT", "/auto", { on: true });
+    expect((await auto()).pausedUntil).toBeUndefined();
+    expect(autoJobs.claim(mac)).toBeTruthy();
   });
 
   it("an answer the AI can't give for one file (no list) is a try for that file, never a pause: three, and it fails", async () => {

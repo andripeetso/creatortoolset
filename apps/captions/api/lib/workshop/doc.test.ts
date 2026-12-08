@@ -236,6 +236,31 @@ describe("the author types while a turn writes", () => {
     expect(doc.blocks[0]?.text).toBe("A sharper hook\nMiddle\nMy end");
   });
 
+  it("merges multiple separated hunks from both hands and keeps mine only on conflicting hunks", () => {
+    const base = ["L1", "L2", "L3", "L4", "L5", "L6", "L7"].join("\n");
+    // Two far-apart edits by theirs with an edit by mine in between
+    const theirs = ["L1-theirs", "L2", "L3", "L4", "L5", "L6", "L7-theirs"].join("\n");
+    const mine = ["L1", "L2", "L3", "L4-mine", "L5", "L6", "L7"].join("\n");
+    expect(mergePage(base, theirs, mine)).toBe(["L1-theirs", "L2", "L3", "L4-mine", "L5", "L6", "L7-theirs"].join("\n"));
+
+    // Symmetric: two far-apart edits by mine with an edit by theirs in between
+    expect(mergePage(base, mine, theirs)).toBe(["L1-theirs", "L2", "L3", "L4-mine", "L5", "L6", "L7-theirs"].join("\n"));
+
+    // Mixed insertions and deletions at non-overlapping spots
+    const theirsMix = ["L0-inserted", "L1", "L2", "L3", "L4", "L5", "L7"].join("\n");
+    const mineMix = ["L1", "L2", "L3-edited", "L4", "L5", "L6", "L7", "L8-appended"].join("\n");
+    expect(mergePage(base, theirsMix, mineMix)).toBe(["L0-inserted", "L1", "L2", "L3-edited", "L4", "L5", "L7", "L8-appended"].join("\n"));
+
+    // Partial conflict: conflicting edit on L2 keeps mine, while distant non-conflicting edit on L7 from theirs still merges
+    const theirsPartial = ["L1", "L2-theirs", "L3", "L4", "L5", "L6", "L7-theirs"].join("\n");
+    const minePartial = ["L1", "L2-mine", "L3", "L4", "L5", "L6", "L7"].join("\n");
+    expect(mergePage(base, theirsPartial, minePartial)).toBe(["L1", "L2-mine", "L3", "L4", "L5", "L6", "L7-theirs"].join("\n"));
+
+    // Identical concurrent edit at the same spot does not duplicate
+    const same = ["L1", "L2-both", "L3", "L4", "L5", "L6", "L7"].join("\n");
+    expect(mergePage(base, same, same)).toBe(same);
+  });
+
   it("a save typed on an older copy keeps what the turn wrote meanwhile", () => {
     const doc = slides();
     const base = { blocks: list(doc), caption: "", pinned: "" };

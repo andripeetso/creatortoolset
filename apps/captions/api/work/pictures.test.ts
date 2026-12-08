@@ -207,4 +207,35 @@ describe("picture vectors made on the person's own computers", () => {
     db().prepare("UPDATE asset_versions SET source_key = 'mac:other', mac_device = 'dev_elsewhere' WHERE id = 'v-other'").run();
     expect((await claim())?.versionId).not.toBe("v-other");
   });
+
+  it("picture leases survive a server restart and recover once expired", async () => {
+    const { picturesHeldOn, reloadPictureLeases } = await import("./pictures");
+    // Expire any leftover uncompleted lease from the prior test
+    reloadPictureLeases(Date.now() + 6 * 60_000);
+    await clip("restart1", { colour: "blue" });
+    const first = (await claim())!;
+    expect(first).toBeDefined();
+    expect(picturesHeldOn(pc.device.id)).toBe(true);
+
+    // Simulate a server restart: in-memory map cleared and reloaded from pictures-leases.json
+    reloadPictureLeases();
+    expect(picturesHeldOn(pc.device.id)).toBe(true);
+    // Duplicate claim is still blocked because the lease survived restart
+    expect(await claim()).toBeUndefined();
+    // Completing the held job still succeeds after restart
+    expect(await runPictureJob(first, o)).toBe("done");
+    expect(picturesHeldOn(pc.device.id)).toBe(false);
+
+    // Claim another clip, then simulate restart after the 5-minute lease expires
+    await clip("restart2", { colour: "red" });
+    const second = (await claim())!;
+    expect(second).toBeDefined();
+    reloadPictureLeases(Date.now() + 6 * 60_000);
+    expect(picturesHeldOn(pc.device.id)).toBe(false);
+    // The expired lease was dropped so the clip can be claimed again
+    const reclaimed = (await claim())!;
+    expect(reclaimed.versionId).toBe(second.versionId);
+    expect(reclaimed.id).toBeGreaterThan(second.id);
+    expect(await runPictureJob(reclaimed, o)).toBe("done");
+  });
 });

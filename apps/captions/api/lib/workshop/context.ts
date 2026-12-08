@@ -72,12 +72,33 @@ export function filesIndex(files: Array<Pick<KnowledgeFile, "id" | "name" | "tit
 }
 
 /**
- * How much of the files' own text a call that works with the workspace as a whole carries (a chat turn, an edit's
- * plan, a draft): 100k characters, about 25k tokens, an eighth of a 200k-token window, so it fits every model the app
- * sends to with room for the rest. A call made for each clip or shot passes less (it rides every item).
+ * Default workspace context character budget when a model's context window is not specified: 100k characters (~25k
+ * tokens, one-eighth of a 200k-token window) so it fits standard models with room for the rest of the prompt.
  */
-// shortcut: one budget for every model, a per-model window when the app knows each AI's
 export const CONTEXT_MAX = 100_000;
+
+/**
+ * Per-model workspace context budgets (characters, ~1/8 of the model's context window at 4 chars/token).
+ * Matched by normalized prefix (longest/most specific rule first); unknown or omitted models fall back to `CONTEXT_MAX`.
+ */
+export const MODEL_CONTEXT_BUDGETS: ReadonlyArray<readonly [match: RegExp, chars: number]> = [
+  [/\[1m\]|[-_]1m\b/i, 500_000],
+  [/^gemini-/i, 500_000],
+  [/^gpt-4\.1/i, 500_000],
+  [/^gpt-[56]/i, 200_000],
+  [/^o[134](?:[-.]|$)/i, 100_000],
+  [/^gpt-4(?:o|-turbo)/i, 64_000],
+  [/^claude-/i, 100_000],
+  [/^(?:llama|qwen|mistral|gemma)/i, 32_000],
+];
+
+/** Resolves the workspace context character budget for `model`, falling back to `CONTEXT_MAX` when omitted or unknown. */
+export function contextBudgetFor(model?: string): number {
+  const m = model?.trim();
+  if (!m) return CONTEXT_MAX;
+  for (const [re, chars] of MODEL_CONTEXT_BUDGETS) if (re.test(m)) return chars;
+  return CONTEXT_MAX;
+}
 
 /** The files whose whole text fits in `room` characters, in their order: one too big is left out and a smaller one after it still goes in. */
 export function wholeFiles<T extends { text: string }>(files: T[], room: number): T[] {
@@ -94,15 +115,16 @@ export function wholeFiles<T extends { text: string }>(files: T[], room: number)
  * What an AI call is told of the workspace (the one rule, owner 2026-11-17: no context file is ever dropped without the
  * AI knowing it exists): its instructions (up to two thirds of `max`), then every context file by name and what it is,
  * always, then the whole text of the files that fit the rest of `max`; the ones that don't are named, with the tool
- * that reads them whole.
+ * that reads them whole. When `max` is omitted, the budget is resolved from `model` (defaulting to `CONTEXT_MAX`).
  */
-export function renderContext(p: Project, files: KnowledgeFile[], max: number): string {
+export function renderContext(p: Project, files: KnowledgeFile[], max?: number, model?: string): string {
+  const budget = max ?? contextBudgetFor(model);
   const MARK = "\n…[shortened]";
   const list = files.length ? `\n\nContext files added to the workspace:\n${filesIndex(files)}` : "";
   const full = renderInstructions(p);
-  const cap = Math.floor((max * 2) / 3);
+  const cap = Math.floor((budget * 2) / 3);
   const head = full.length <= cap ? full : `${full.slice(0, cap - MARK.length).trimEnd()}${MARK}`;
-  const loaded = wholeFiles(files, max - head.length - list.length);
+  const loaded = wholeFiles(files, budget - head.length - list.length);
   const texts = loaded.map((f) => `\n\n### ${f.title || f.name} [${f.id}]\n${f.text.trim()}`).join("");
   const left = files.filter((f) => f.text.trim() && !loaded.includes(f));
   const out = left.length
@@ -112,10 +134,10 @@ export function renderContext(p: Project, files: KnowledgeFile[], max: number): 
 }
 
 /** The workspace's context for a call (above); "" when there is no such workspace. */
-export async function workspaceContext(projectId: string | undefined, max: number): Promise<string> {
+export async function workspaceContext(projectId: string | undefined, max?: number, model?: string): Promise<string> {
   const p = await readWorkspace(projectId);
   if (!p) return "";
-  return renderContext(p, await workspaceKnowledge(p), max);
+  return renderContext(p, await workspaceKnowledge(p), max, model);
 }
 
 /**
@@ -135,13 +157,13 @@ export const stampOf = (context: string, salt = ""): string => createHash("sha25
 
 /**
  * Which context a stored text would be written under now: the stamp (stampOf) of exactly what
- * `workspaceContext(projectId, max)` gives. A library description or shot description keeps the stamp it was written
+ * `workspaceContext(projectId, max, model)` gives. A library description or shot description keeps the stamp it was written
  * with; when the workspace's instructions or files change what that call reads, the stamp differs and the text is
  * written again when an edit uses the file or the person opens the clip (tasks/flywheel/PLAN.md, 6.1). A change to a
  * file's text that the call does not carry (past `max`) leaves the stamp alone.
  */
-export async function contextStamp(projectId: string | undefined, max: number, salt = ""): Promise<string> {
-  return stampOf(await workspaceContext(projectId, max), salt);
+export async function contextStamp(projectId: string | undefined, max?: number, salt = "", model?: string): Promise<string> {
+  return stampOf(await workspaceContext(projectId, max, model), salt);
 }
 
 /** "1 h 41 min", "12 min", "40 s". */

@@ -161,8 +161,10 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
     const known = fresh.filter((a) => have.has(`${a.platform}:${a.platformId}`));
     const offered = fresh.filter((a) => !have.has(`${a.platform}:${a.platformId}`) && (!st.want || a.platform === st.want));
     if (st.want && !known.some((a) => a.platform === st.want) && !offered.length) throw new Error(`${PLATFORMS.find((p) => p.id === st.want)!.label} account not found in this sign-in`);
-    // shortcut: a sign-in not started from a row's Add (setup's Sign in) still adds every account it returns
-    const ask = !!st.want && offered.length > 1;
+    // Ask the user to pick whenever any platform returns more than one new account (including setup's Sign in without a platform row).
+    const perPlatform = new Map<SocialPlatform, number>();
+    for (const a of offered) perPlatform.set(a.platform, (perPlatform.get(a.platform) ?? 0) + 1);
+    const ask = [...perPlatform.values()].some((n) => n > 1);
     const saved = saveAccounts(user, ask ? known : [...known, ...offered]);
     if (ask) picks.set(user, { at: Date.now(), platform: st.want, options: offered });
     // told to the person's open windows now, since this way back is no write of theirs (no session, a GET)
@@ -175,11 +177,24 @@ connectorsCallbackApp.get("/callback/:kind", async (c) => {
   }
 });
 
-/** The account picked from a sign-in that returned several; DELETE drops the choice. */
+/** The account (or accounts, via `{ keys }`) picked from a sign-in that returned several; DELETE drops the choice. */
 connectorsApp.post("/choose", async (c) => {
   const user = c.get("user").username;
-  const body = (await c.req.json().catch(() => null)) as { key?: unknown } | null;
-  const a = pickOf(user)?.options.find((o) => `${o.platform}:${o.platformId}` === body?.key);
+  const body = (await c.req.json().catch(() => null)) as { key?: unknown; keys?: unknown } | null;
+  const pending = pickOf(user);
+  if (!pending) return c.json({ error: "Account not found" }, 404);
+  if (Array.isArray(body?.keys)) {
+    const wanted = new Set(body.keys.filter((k): k is string => typeof k === "string"));
+    if (!wanted.size) return c.json({ error: "Choose at least one account" }, 400);
+    const selected = pending.options.filter((o) => wanted.has(`${o.platform}:${o.platformId}`));
+    if (!selected.length) return c.json({ error: "Account not found" }, 404);
+    picks.delete(user);
+    const saved = saveAccounts(user, selected);
+    announce(user, "connectors");
+    for (const a of saved) void pullOne(user, a.key);
+    return c.json({ accounts: saved.map(publicAccount) }, 201);
+  }
+  const a = pending.options.find((o) => `${o.platform}:${o.platformId}` === body?.key);
   if (!a) return c.json({ error: "Account not found" }, 404);
   picks.delete(user);
   const [saved] = saveAccounts(user, [a]);

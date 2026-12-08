@@ -268,9 +268,8 @@ export const SOUND_ONLY_SQL = `(a.kind = 'audio' AND NOT EXISTS (SELECT 1 FROM a
  * Asset `a`'s blur answer (assets.blur, contracts Blur): a file nobody answered for (null) reads its library's Blur faces;
  * a sound with no picture is no (a song never gets a blurred render, and never waits for one).
  */
-// the file's own answer, else a folder it is in kept as filmed, else its library's Blur faces
-// shortcut: only the folder a clip is directly in, not the folders above it; follow parent_id if a nested folder needs it
-export const BLUR_SQL = `CASE WHEN ${SOUND_ONLY_SQL} THEN 'no' ELSE COALESCE(a.blur, (SELECT 'no' FROM collection_items fi JOIN collections fc ON fc.id = fi.collection_id WHERE fi.asset_id = a.id AND fc.blur = 'no' LIMIT 1), CASE WHEN (SELECT json_extract(settings, '$.blurFaces') FROM libraries WHERE id = a.library_id) IS 1 THEN 'yes' ELSE 'no' END) END`;
+// the file's own answer, else a folder it is in (or any ancestor folder) kept as filmed, else its library's Blur faces
+export const BLUR_SQL = `CASE WHEN ${SOUND_ONLY_SQL} THEN 'no' ELSE COALESCE(a.blur, (WITH RECURSIVE anc(id, parent_id, blur, path) AS (SELECT fc.id, fc.parent_id, fc.blur, ',' || fc.id || ',' FROM collection_items fi JOIN collections fc ON fc.id = fi.collection_id WHERE fi.asset_id = a.id UNION ALL SELECT p.id, p.parent_id, p.blur, anc.path || p.id || ',' FROM anc JOIN collections p ON p.id = anc.parent_id WHERE anc.parent_id IS NOT NULL AND instr(anc.path, ',' || p.id || ',') = 0) SELECT 'no' FROM anc WHERE blur = 'no' LIMIT 1), CASE WHEN (SELECT json_extract(settings, '$.blurFaces') FROM libraries WHERE id = a.library_id) IS 1 THEN 'yes' ELSE 'no' END) END`;
 /** A file's proxy answer from its add (assets.proxy): yes or no where the person chose; null follows the library's Generate proxies. */
 export type ProxyAnswer = "yes" | "no";
 export const proxyAsked = (v: unknown): ProxyAnswer | null => (v === "yes" || v === "no" ? v : null);

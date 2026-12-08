@@ -1942,6 +1942,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     chatting.delete(assistantId);
     stops.delete(assistantId);
     liveEnd(assistantId);
+    drainPendingFinalsDescribe(session.id);
     await writerEnded(session, user, ask.docId, failed).catch(() => {});
     const title = session.title || "Untitled";
     await notifyWorkshopOwner(session.owner, { kind: "workshop", by: "Content Workshop", name: title, text: `${outcome}: ${title}`, href: `/workshop/sessions/${session.id}`, ref: session.id, workspace: session.projectId }).catch(() => {});
@@ -2042,6 +2043,7 @@ async function runReview(session: SessionMeta, user: SessionUser, messageId: str
   } finally {
     chatting.delete(messageId);
     stops.delete(messageId);
+    drainPendingFinalsDescribe(session.id);
   }
 }
 
@@ -2069,6 +2071,7 @@ async function runResearch(session: SessionMeta, user: SessionUser, messageId: s
   } finally {
     chatting.delete(messageId);
     stops.delete(messageId);
+    drainPendingFinalsDescribe(session.id);
   }
 }
 
@@ -2109,6 +2112,7 @@ async function runAudit(session: SessionMeta, user: SessionUser, messageId: stri
   } finally {
     chatting.delete(messageId);
     stops.delete(messageId);
+    drainPendingFinalsDescribe(session.id);
   }
 }
 
@@ -2485,22 +2489,51 @@ workshopApp.get("/sources/:id/text", async (c) => {
 });
 
 /**
- * The context files of the workspace this call works in, as its AI is told of them (workspaceSources: its owner's, kept
- * to it or to every workspace, minus the ones it switched off): what the workspace_files tool lists and reads. In a
- * workspace given to this account they are the owner's, to read only. Which workspace that is comes from getWorkspace,
- * which reads the giving fresh, never from an id in the request. With no workspace: the account's own sources.
+ * The context files of a workspace, as its AI is told of them (workspaceSources: its owner's, kept to it or to every
+ * workspace, minus the ones it switched off): what the workspace_files tool lists and reads. Defaults to the caller's
+ * current workspace, or reads an explicit authorized `projectId` (validated against `getWorkspace(user)` so unauthorized
+ * workspace ids return an empty list). With no workspace: the account's own sources.
  */
-export async function contextFiles(user: SessionUser): Promise<KnowledgeSource[]> {
+export async function contextFiles(user: SessionUser, projectId?: string): Promise<KnowledgeSource[]> {
   const { currentProjectId, projects } = await getWorkspace(user);
+  if (projectId !== undefined) {
+    const target = projects.find((x) => x.id === projectId);
+    if (!target) return [];
+    return workspaceSources(target, target.owner === user.username ? await listSources(user) : undefined);
+  }
   const p = projects.find((x) => x.id === currentProjectId);
   if (!p) return listSources(user);
   return workspaceSources(p, p.owner === user.username ? await listSources(user) : undefined);
 }
 
-workshopApp.get("/context-files", async (c) => c.json(await contextFiles(c.get("user"))));
+async function contextProjectId(
+  c: { req: { query: (k: string) => string | undefined } },
+  user: SessionUser,
+): Promise<string | undefined | null> {
+  const rawProject = c.req.query("projectId") || c.req.query("workspaceId");
+  if (rawProject) return okId(rawProject) ? rawProject : null;
+  const rawSession = c.req.query("sessionId");
+  if (rawSession) {
+    if (!okId(rawSession)) return null;
+    const meta = await ownedSession(rawSession, user);
+    if (!meta) return null;
+    return meta.projectId;
+  }
+  return undefined;
+}
+
+workshopApp.get("/context-files", async (c) => {
+  const user = c.get("user");
+  const target = await contextProjectId(c, user);
+  if (target === null) return c.json([]);
+  return c.json(await contextFiles(user, target));
+});
 
 workshopApp.get("/context-files/:id/text", async (c) => {
-  const s = (await contextFiles(c.get("user"))).find((x) => x.id === c.req.param("id"));
+  const user = c.get("user");
+  const target = await contextProjectId(c, user);
+  if (target === null) return c.json({ error: "Not found" }, 404);
+  const s = (await contextFiles(user, target)).find((x) => x.id === c.req.param("id"));
   return s ? c.text(await readSourceText(s.id)) : c.json({ error: "Not found" }, 404);
 });
 
@@ -3956,23 +3989,58 @@ onEvent("finals.caption.changed", ({ sessionId, docId, itemId, owner, text }) =>
 
 // ---- Finals → Workshop: one AI post description per linked version. Off unless FINALS_AUTO_DESCRIBE=1 (the owner
 // approves a sample first); an asked-once ledger (piece_items.describe_asked_at) keeps each version to one turn.
+const finalsDescribePending = new Set<string>();
 let finalsDescribeTimer: NodeJS.Timeout | undefined;
 let finalsDescribeRun: Promise<void> = Promise.resolve();
+let finalsDescribeQueued = false;
+
+function queueFinalsDescribe(onlySessionId?: string): void {
+  if (onlySessionId) {
+    finalsDescribeRun = finalsDescribeRun
+      .then(() => describeLinkedVersions(onlySessionId))
+      .catch((e) => console.error("[workshop] finals describe", e));
+    return;
+  }
+  if (finalsDescribeQueued) return;
+  finalsDescribeQueued = true;
+  finalsDescribeRun = finalsDescribeRun
+    .then(() => {
+      finalsDescribeQueued = false;
+      return describeLinkedVersions();
+    })
+    .catch((e) => {
+      finalsDescribeQueued = false;
+      console.error("[workshop] finals describe", e);
+    });
+}
+
+/** Retries pending Finals auto-describe for `sessionId` once its active turn finishes (no waiting for another library change). */
+function drainPendingFinalsDescribe(sessionId: string): void {
+  if (!finalsDescribePending.delete(sessionId)) return;
+  if (process.env.FINALS_AUTO_DESCRIBE !== "1") return;
+  queueFinalsDescribe(sessionId);
+}
+
 // the library tells us a piece changed or was linked: in a moment, the versions without a description get one
 onEvent("library.changed", () => {
   if (process.env.FINALS_AUTO_DESCRIBE !== "1") return;
   clearTimeout(finalsDescribeTimer);
   finalsDescribeTimer = setTimeout(() => {
-    // ponytail: one run at a time, in order; a busy session is retried on the next library change
-    finalsDescribeRun = finalsDescribeRun.then(describeLinkedVersions).catch((e) => console.error("[workshop] finals describe", e));
+    queueFinalsDescribe();
   }, 2000);
   finalsDescribeTimer.unref?.();
 });
 
-async function describeLinkedVersions(): Promise<void> {
-  const links = libraryDb()
-    .prepare("SELECT DISTINCT workshop_session AS session, workshop_doc AS doc FROM pieces WHERE workshop_session IS NOT NULL AND trashed_at IS NULL")
-    .all() as { session: string; doc: string | null }[];
+export async function describeLinkedVersions(onlySessionId?: string): Promise<void> {
+  const links = (
+    onlySessionId
+      ? libraryDb()
+          .prepare("SELECT DISTINCT workshop_session AS session, workshop_doc AS doc FROM pieces WHERE workshop_session = ? AND trashed_at IS NULL")
+          .all(onlySessionId)
+      : libraryDb()
+          .prepare("SELECT DISTINCT workshop_session AS session, workshop_doc AS doc FROM pieces WHERE workshop_session IS NOT NULL AND trashed_at IS NULL")
+          .all()
+  ) as { session: string; doc: string | null }[];
   const seen = new Set<string>();
   for (const link of links) {
     const meta = await readSession(link.session);
@@ -3986,8 +4054,11 @@ async function describeLinkedVersions(): Promise<void> {
       const now = (await readDoc(meta.id, piece.id)) ?? piece;
       const asked = libraryDb().prepare("SELECT describe_asked_at AS t FROM piece_items WHERE id = ?").get(v.key) as { t: number | null } | undefined;
       if (now.captions?.[v.key]?.text || asked?.t) continue;
-      // the session is busy with another turn: stop here, the next library change tries again
-      if (!(await describeVersion(meta, owner, now, v, finalsLinkedTo(meta.id, piece.id, main?.id)))) break;
+      // the session is busy with another turn: remember it so finishing that turn retries automatically
+      if (!(await describeVersion(meta, owner, now, v, finalsLinkedTo(meta.id, piece.id, main?.id)))) {
+        finalsDescribePending.add(meta.id);
+        break;
+      }
       libraryDb().prepare("UPDATE piece_items SET describe_asked_at = ? WHERE id = ?").run(Date.now(), v.key);
     }
   }
@@ -4505,7 +4576,6 @@ workshopApp.post("/sessions/:id/docs/:docId/material", async (c) => {
   });
   const { voiceSamples, alreadyPosted } = own ? splitPosts(near, own.posts, 5) : { voiceSamples: [], alreadyPosted: [] };
   return c.json({
-    // ponytail: workspace_files reads the caller's current workspace; a piece in another one lists files it reads only after workshop_set_project
     project: project ? renderContext(project, project.knowledge ?? [], MATERIAL_WORKSPACE_MAX) : null,
     piece: renderDocument(doc),
     ...(notes ? { session_notes: notes } : {}),

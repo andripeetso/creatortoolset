@@ -11,7 +11,7 @@ import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, parts
 import { reserveUpload } from "./lib/upload-reserve";
 import { mayChange, mayUse, type SessionUser } from "./users";
 import { notesFromFile } from "./clips";
-import { probe } from "./library/media/probe";
+import { probe, type ProbeSummary } from "./library/media/probe";
 import { addVersion, notifyNewVersion, readMeta as readReview } from "./review";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { createProjectFromFile, linkOrCopy } from "./projects";
@@ -244,6 +244,39 @@ const MIME: Record<string, string> = {
 /** A video or recording's type by its name's extension (video/mp4 when unknown). */
 export const mimeOf = (name: string) => MIME[path.extname(name).slice(1).toLowerCase()] ?? "video/mp4";
 
+const IMAGE_FORMATS = new Set(["image2", "gif", "ico", "psd", "svg"]);
+
+/**
+ * Classifies a probed file as video or audio MIME from its streams, rejecting still images and non-media files.
+ * Keeps the extension's MIME when it already agrees with whether the file carries video vs audio-only streams.
+ */
+export function classifyMediaProbe(p: ProbeSummary, name = ""): string | null {
+  const fmts = p.format.toLowerCase().split(",").map((s) => s.trim()).filter(Boolean);
+  const isImageFmt = fmts.length > 0 && fmts.every((f) => IMAGE_FORMATS.has(f) || f.endsWith("_pipe"));
+  const hasVideo = !!p.vcodec && !p.cover && !isImageFmt && (p.duration > 0 || p.fps > 0);
+  const hasAudio = !!p.acodec;
+  if (!hasVideo && !hasAudio) return null;
+  const extMime = MIME[path.extname(name).slice(1).toLowerCase()];
+  if (hasVideo) {
+    if (extMime?.startsWith("video/")) return extMime;
+    if (fmts.includes("webm")) return "video/webm";
+    if (fmts.includes("matroska")) return "video/x-matroska";
+    if (fmts.includes("avi")) return "video/x-msvideo";
+    if (fmts.includes("mpegts")) return "video/mp2t";
+    if (fmts.includes("mpeg")) return "video/mpeg";
+    if (fmts.includes("flv")) return "video/x-flv";
+    return "video/mp4";
+  }
+  if (extMime?.startsWith("audio/")) return extMime;
+  if (fmts.includes("wav")) return "audio/wav";
+  if (fmts.includes("mp3")) return "audio/mpeg";
+  if (fmts.includes("ogg")) return "audio/ogg";
+  if (fmts.includes("flac")) return "audio/flac";
+  if (fmts.includes("aac") || fmts.includes("adts")) return "audio/aac";
+  if (fmts.includes("mp4") || fmts.includes("mov") || fmts.includes("m4a")) return "audio/mp4";
+  return "audio/mpeg";
+}
+
 /**
  * A file on this computer by its path, taken like a dropped one: only when the server runs on the user's own computer
  * and this account may read its disk (watchAllowed, as a watch folder), so the assistant can point at footage where it
@@ -260,11 +293,12 @@ export async function fileFromPath(user: string, p: string): Promise<AssistantFi
   const fromData = path.relative(data, real);
   if (fromData.split(path.sep)[0] !== ".." && !path.isAbsolute(fromData)) throw new Error(`${p} is in the app's own data: name a file of yours.`);
   const name = path.basename(p);
-  // ponytail: footage by its extension only; probe the streams if something else ever passes for a video
-  if (!isMedia("", name)) throw new Error(`${name} isn't a video or a recording.`);
+  const probed = await probe(real).catch(() => null);
+  const mime = probed ? classifyMediaProbe(probed, name) : null;
+  if (!mime) throw new Error(`${name} isn't a video or a recording.`);
   const id = randomUUID();
   await linkOrCopy(real, fileOf(user, id));
-  const meta: AssistantFile = { id, name, mime: mimeOf(name), size: st.size };
+  const meta: AssistantFile = { id, name, mime, size: st.size };
   await writeFile(path.join(dirOf(user, id), "meta.json"), JSON.stringify({ ...meta, at: Date.now() }), { mode: 0o600 });
   return meta;
 }

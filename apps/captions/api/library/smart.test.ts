@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -42,7 +42,7 @@ const { searchApp } = await import("./search");
 const { libraryApp } = await import("./routes");
 const { collectionApp } = await import("./collections");
 const { indexAsset } = await import("./query");
-const { clipText, fileSmart, isSorting, parseWays } = await import("./smart");
+const { clipText, fileSmart, isSorting, parseWays, resumeSmartSorts } = await import("./smart");
 const { fileUnfiled } = await import("./organize");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -176,5 +176,52 @@ describe("organize with rules: a sound or picture goes to the rule folder it fit
     // a rule folder is a manual folder too: the check is for a plain folder (no rule), such as Graphics
     const plain = libraryDb().prepare("SELECT 1 FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE i.asset_id = 'pic1' AND c.kind = 'manual' AND c.rule IS NULL").get();
     expect(plain).toBeUndefined();
+  });
+
+  it("resumeSmartSorts finishes an interrupted sort from its persisted checkpoint without re-judging done clips", async () => {
+    const { ask } = await import("../lib/jev");
+    const askMock = vi.mocked(ask);
+
+    // Create a smart folder directly in DB (simulating an interrupted sort after restart)
+    const fid = "col_resume_mobile";
+    libraryDb()
+      .prepare("INSERT INTO collections (id, library_id, name, kind, rule, created_by, created_at) VALUES (?, 'lib_s', 'Mobile', 'manual', 'Gameplay recorded on a phone', 'owner-s', 1)")
+      .run(fid);
+    seed("r_done", "A phone screen recording already judged.");
+    seed("r_todo", "A phone screen recording left unfinished.");
+
+    // Persist a checkpoint marking every existing clip except r_todo as already done
+    const allIds = (libraryDb().prepare("SELECT id FROM assets WHERE library_id = 'lib_s'").all() as { id: string }[]).map((r) => r.id);
+    const doneIds = allIds.filter((id) => id !== "r_todo");
+    const statePath = path.join(dir, "library", "smart-sorts.json");
+    mkdirSync(path.dirname(statePath), { recursive: true });
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        [fid]: {
+          libraryId: "lib_s",
+          folderId: fid,
+          who: { username: "owner-s", role: "member" },
+          workspace: "",
+          doneIds,
+        },
+      }),
+    );
+
+    askMock.mockClear();
+    const resumed = await resumeSmartSorts();
+    expect(resumed).toBe(1);
+    await sorted(fid);
+
+    // r_todo was judged and filed; r_done was skipped because it was in doneIds
+    expect(inFolder(fid)).toContain("r_todo*");
+    expect(inFolder(fid)).not.toContain("r_done*");
+    const judgedClips = askMock.mock.calls.map((c) => (c[1] as { clip: string }).clip);
+    expect(judgedClips.some((t) => t.includes("r_todo"))).toBe(true);
+    expect(judgedClips.some((t) => t.includes("r_done"))).toBe(false);
+
+    // Persisted sort state is cleared once completed
+    const after = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    expect(after[fid]).toBeUndefined();
   });
 });
