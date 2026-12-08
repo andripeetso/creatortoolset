@@ -37,6 +37,8 @@ import {
 const LABEL_W = 72;
 const NLE_LABEL_W = 112;
 const RIGHT = 8;
+const LANE_KEY = "timelineLaneHeight";
+const LANE_MAX = 120;
 const TRACK_COLOR: Record<string, string> = {
   V1: "bg-violet-600/70 border-violet-400/60",
   V2: "bg-sky-600/60 border-sky-300/50",
@@ -249,6 +251,21 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   // audio lanes can be made taller to read the waveform (the audio lanes only)
   const [heights, setHeights] = useState<Record<string, number>>({});
   const resize = useRef<{ lane: string; y0: number; h0: number } | null>(null);
+  // every lane's height, set by dragging the timeline's top edge (kept for the next visit)
+  const [laneH, setLaneH] = useState(() => {
+    try {
+      return Math.min(LANE_MAX, Math.max(28, Number(localStorage.getItem(LANE_KEY)) || 28));
+    } catch {
+      return 28;
+    }
+  });
+  const grow = useRef<{ y0: number; h0: number } | null>(null);
+  const keepLaneH = (h: number) => {
+    setLaneH(h);
+    try {
+      localStorage.setItem(LANE_KEY, String(h));
+    } catch { /* not kept: fine */ }
+  };
   // the timeline's own right-click menu
   const [menu, setMenu] = useState<{ x: number; y: number; f: number; lane?: string; it?: TimelineItem; onHole?: boolean } | null>(null);
   // the drag lives in a ref (pointer events can outrun renders) and in state (to draw it)
@@ -503,6 +520,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   const resetView = () => {
     zoomTo(1);
     setHeights({});
+    keepLaneH(28);
     if (scroller.current) scroller.current.scrollLeft = 0;
   };
 
@@ -827,13 +845,25 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
 
   return (
     <div className={`select-none rounded-lg border bg-zinc-950 text-[11px] [&_button]:outline-none ${edit ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-900"}`}>
-      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-900 px-2 py-1 text-zinc-500"
+      <div className="relative flex flex-wrap items-center gap-2 border-b border-zinc-900 px-2 py-1 text-zinc-500"
         // buttons here don't keep the focus (no ring left on them; Space and Delete stay the timeline's)
         onMouseDown={(e) => {
           if ((e.target as HTMLElement).tagName === "INPUT") return;
           e.preventDefault();
           release();
         }}>
+        <span title="Drag up to make the timeline taller, down to make it shorter"
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            grow.current = { y0: e.clientY, h0: laneH };
+          }}
+          onPointerMove={(e) => {
+            const g = grow.current;
+            // the top edge follows the pointer: the height it gains is shared by the lanes
+            if (g) keepLaneH(Math.round(Math.min(LANE_MAX, Math.max(28, g.h0 + (g.y0 - e.clientY) / Math.max(1, lanes.length)))));
+          }}
+          onPointerUp={() => (grow.current = null)}
+          className="absolute inset-x-0 -top-1 z-10 h-2 cursor-row-resize rounded-t-lg hover:bg-violet-500/50" />
         <span className="font-mono text-zinc-300">{clock(time)}.{String(Math.floor((time % 1) * fps)).padStart(2, "0")}</span>
         <span className="truncate">{view.name}</span>
         {edit && history && (
@@ -932,7 +962,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
               <span className="mx-1 h-3 w-px bg-zinc-800" />
             </>
           )}
-          <button aria-label="Reset the view" title="Reset the view: the whole version, audio layers back to their height" onClick={resetView} className={btn}>
+          <button aria-label="Reset the view" title="Reset the view: the whole version, layers back to their height" onClick={resetView} className={btn}>
             <RotateCcw className="h-3 w-3" />
           </button>
           <button aria-label="Zoom out (-)" disabled={zoom <= 1} onClick={() => zoomBy(1 / 1.5)} className={btn}>
@@ -1023,7 +1053,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
             </>
         )}>
           {lanes.map((t) => (
-            <div key={t.id} className="group/lane flex border-t border-zinc-900/80" style={{ height: heights[t.id] ?? 28 }}>
+            <div key={t.id} className="group/lane flex border-t border-zinc-900/80" style={{ height: heights[t.id] ?? laneH }}>
               <div className="sticky left-0 z-20 flex shrink-0 items-center gap-1 bg-zinc-950 px-1.5 text-zinc-500"
                 style={{ width: LW }} title={t.name}>
                 {t.id[0] === "A" && (
@@ -1031,11 +1061,11 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      resize.current = { lane: t.id, y0: e.clientY, h0: heights[t.id] ?? 28 };
+                      resize.current = { lane: t.id, y0: e.clientY, h0: heights[t.id] ?? laneH };
                     }}
                     onPointerMove={(e) => {
                       const r = resize.current;
-                      if (r) setHeights((h) => ({ ...h, [r.lane]: Math.round(Math.min(160, Math.max(28, r.h0 + e.clientY - r.y0))) }));
+                      if (r) setHeights((h) => ({ ...h, [r.lane]: Math.round(Math.min(Math.max(160, laneH), Math.max(28, r.h0 + e.clientY - r.y0))) }));
                     }}
                     onPointerUp={() => (resize.current = null)}
                     className="absolute inset-x-0 bottom-0 z-10 h-1.5 cursor-row-resize hover:bg-violet-500/50" />
@@ -1142,7 +1172,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                           toSec={wave.toSec}
                           leftPx={wave.leftPx}
                           widthPx={wave.widthPx}
-                          heightPx={heights[t.id] ?? 28}
+                          heightPx={heights[t.id] ?? laneH}
                           clipLeftPx={clipLeft}
                           visLeft={visLeft}
                           visRight={visRight}
