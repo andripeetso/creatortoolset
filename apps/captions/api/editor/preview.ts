@@ -402,21 +402,22 @@ const sdrOf = new WeakMap<object, string>();
 /** The filter turning this source's HDR picture into normal video, or "" (a draft mixing both carried one label and showed the other clips neon) */
 export const toSdr = (src?: object): string => (src && sdrOf.get(src)) || "";
 
-/** A copy of the timeline whose sources know which of their files are HDR, for toSdr. */
+/**
+ * A copy of the timeline whose sources know which of their files are HDR, for toSdr. Only clips in the cut are
+ * checked, four at a time. The mark lives on these source objects: never clone them after this (structuredClone
+ * would drop it and the draft would show HDR clips unconverted again).
+ */
 export async function withHdr(tl: Timeline, files: Record<string, string>): Promise<Timeline> {
-  const sources = Object.fromEntries(
-    await Promise.all(
-      Object.entries(tl.sources).map(async ([id, s]) => {
-        const copy = { ...s };
-        const file = files[id];
-        if (file && s.w && !s.alpha && !isStillSource(s)) {
-          const color = await detectVideoColor(file);
-          if (isHdrTransfer(color.colorTransfer)) sdrOf.set(copy, hdrTonemapFilter(color));
-        }
-        return [id, copy] as const;
-      }),
-    ),
-  );
+  const sources = Object.fromEntries(Object.entries(tl.sources).map(([id, s]) => [id, { ...s }]));
+  const used = new Set(Object.values(tl.tracks).flatMap((t) => t.items.flatMap((it) => [it.src, ...(it.split ?? []).map((p) => p.src)])));
+  const todo = [...used].filter((id) => files[id] && sources[id]?.w && !sources[id].alpha && !isStillSource(sources[id]));
+  const check = async (): Promise<void> => {
+    for (let id = todo.pop(); id; id = todo.pop()) {
+      const color = await detectVideoColor(files[id]!);
+      if (isHdrTransfer(color.colorTransfer)) sdrOf.set(sources[id]!, hdrTonemapFilter(color));
+    }
+  };
+  await Promise.all([check(), check(), check(), check()]);
   return { ...tl, sources };
 }
 

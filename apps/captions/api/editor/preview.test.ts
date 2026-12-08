@@ -182,6 +182,23 @@ describe("AI Editor preview", () => {
     const red = (n: number) => execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", `select=eq(n\\,${n}),crop=2:2`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])[0]!;
     // the same green in both files: passed through as it was, the HDR clip would read exactly as the normal one
     expect(red(15) - red(5)).toBeGreaterThan(20);
+
+    // a planned edit draws blurred, inset and split pictures outside shotFilter: each HDR picture there is converted too
+    const planned: Timeline = { ...t, name: "Mixed plan", plan: { kind: "hard edit" }, tracks: emptyTracks() };
+    planned.tracks.V1.items = [
+      { src: "ver_s", in: 0, len: 6, rec: 0 },
+      { src: "ver_h", in: 0, len: 6, rec: 6, frame: "blur", zoom: 0.5 },
+      { src: "ver_h", in: 6, len: 6, rec: 12, frame: "inset", zoom: 0.5 },
+      { src: "ver_s", in: 6, len: 6, rec: 18, split: [{ src: "ver_h", in: 12 }] },
+    ];
+    const plannedOut = path.join(dir, "mixed-hdr-plan.mp4");
+    await renderPreview(planned, { ver_h: hdr, ver_s: sdr }, plannedOut);
+    // red at the middle of the frame (y = 0.5) or of the split's lower half (y = 0.75)
+    const at = (n: number, y = 0.5) =>
+      execFileSync(ffmpegCommand(), ["-v", "error", "-i", plannedOut, "-vf", `select=eq(n\\,${n}),crop=2:2:iw/2:ih*${y}`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])[0]!;
+    const normal = at(3);
+    for (const [n, y] of [[9, 0.5], [15, 0.5], [21, 0.75]] as const) expect(normal - at(n, y), `frame ${n}`).toBeGreaterThan(20);
+    expect(Math.abs(normal - at(21, 0.25))).toBeLessThanOrEqual(6); // the split's normal half stays as it was
   }, 60_000);
 
   it("fades a shot from and to black as the editor's player does (to 9/255), and a gap on V1 stays black for its length", async () => {
