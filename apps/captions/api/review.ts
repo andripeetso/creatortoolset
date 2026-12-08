@@ -1,8 +1,8 @@
 import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createWriteStream, existsSync, readFileSync, statSync } from "node:fs";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
@@ -186,6 +186,8 @@ interface Version {
   /** A relay upload whose file is not in yet: the relay and its video, so a restart copies the file again. */
   relay?: { id: string; vid: string; bytes: number };
   proxy?: boolean;
+  /** The proxy's size: what /play sends (the Mac app's cache makes room for this, not the upload's size). */
+  playBytes?: number;
   /** Its scrub strip (sprite.jpg): `frames` frames of `w` × `h` side by side, frame i the i-th share of its length (as the library's). */
   sprite?: { w: number; h: number; frames: number };
   captions?: CaptionsLink;
@@ -803,44 +805,6 @@ interface Probe {
   vcodec: string;
   pixFmt: string;
   acodec: string;
-  bitRate?: number;
-  faststart?: boolean;
-}
-
-/** Checks top-level MP4/MOV box headers without reading payloads: false when `mdat` precedes `moov`. */
-export async function mp4Faststart(file: string): Promise<boolean | undefined> {
-  let fh;
-  try {
-    fh = await open(file, "r");
-    const st = await fh.stat();
-    const total = st.size;
-    const hdr = Buffer.alloc(16);
-    let pos = 0;
-    for (let boxes = 0; boxes < 64 && pos + 8 <= total; boxes++) {
-      const { bytesRead } = await fh.read(hdr, 0, Math.min(16, total - pos), pos);
-      if (bytesRead < 8) break;
-      let size = hdr.readUInt32BE(0);
-      const type = hdr.toString("latin1", 4, 8);
-      if (type === "moov") return true;
-      if (type === "mdat") return false;
-      if (size === 1) {
-        if (bytesRead < 16) break;
-        const big = hdr.readBigUInt64BE(8);
-        if (big < 16n || big > BigInt(total)) break;
-        size = Number(big);
-      } else if (size === 0) {
-        break;
-      } else if (size < 8) {
-        break;
-      }
-      pos += size;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  } finally {
-    await fh?.close().catch(() => {});
-  }
 }
 
 async function probe(file: string): Promise<Probe | null> {
@@ -848,7 +812,7 @@ async function probe(file: string): Promise<Probe | null> {
     const p = spawn("ffprobe", [
       "-v", "error",
       "-show_entries",
-      "format=duration,format_name,bit_rate:stream=codec_type,codec_name,pix_fmt,width,height,bit_rate,avg_frame_rate,r_frame_rate",
+      "format=duration,format_name:stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate",
       "-of", "json",
       file,
     ]);
@@ -871,9 +835,6 @@ async function probe(file: string): Promise<Probe | null> {
   if (parsed?.format === "matroska,webm") {
     const doc = await ebmlDocType(file);
     if (doc) parsed.format = doc;
-  } else if (parsed?.format.includes("mp4")) {
-    const fast = await mp4Faststart(file);
-    if (fast !== undefined) parsed.faststart = fast;
   }
   return parsed;
 }
@@ -885,12 +846,11 @@ const rate = (r: unknown) => {
 };
 
 export function parseProbe(json: {
-  format?: { duration?: string; format_name?: string; bit_rate?: string };
+  format?: { duration?: string; format_name?: string };
   streams?: Record<string, unknown>[];
 }): Probe {
   const v = json.streams?.find((s) => s.codec_type === "video");
   const a = json.streams?.find((s) => s.codec_type === "audio");
-  const bitRate = Number(json.format?.bit_rate) || Number(v?.bit_rate) || 0;
   return {
     duration: Number(json.format?.duration) || 0,
     fps: v ? rate(v.avg_frame_rate) || rate(v.r_frame_rate) : 0,
@@ -900,24 +860,20 @@ export function parseProbe(json: {
     vcodec: String(v?.codec_name ?? ""),
     pixFmt: String(v?.pix_fmt ?? ""),
     acodec: String(a?.codec_name ?? ""),
-    ...(bitRate > 0 ? { bitRate } : {}),
   };
 }
 
-/** Plays and scrubs cleanly in every current browser without a proxy: at most 1080p and about 12 Mbps, `moov` first. */
+/** Plays in every current browser without a proxy. */
 export function browserPlayable(p: Probe): boolean {
   const audioOk = !p.acodec || ["aac", "mp3", "opus", "vorbis"].includes(p.acodec);
   const pixOk = !p.vcodec || ["yuv420p", "yuvj420p"].includes(p.pixFmt);
-  // a heavier file streams and seeks slowly from a server: its short-keyframe proxy scrubs (processVersion)
-  const sizeOk = Math.max(p.width, p.height) <= 1920;
-  const rateOk = (p.bitRate ?? 0) <= 12_500_000;
   // never AV1: Safari and the Mac and iPhone apps play it only on a chip that decodes it (M3, A17 Pro and later), so
   // on any other the clip stood as Media Offline with no proxy ever made
-  const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec) && p.faststart !== false;
+  const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec);
   // WebM holds Opus or Vorbis alone: with any other sound it is a Matroska file (ffprobe names both "matroska,webm"),
   // which Safari and the Mac and iPhone apps don't play
   const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec) && ["", "opus", "vorbis"].includes(p.acodec);
-  return audioOk && pixOk && sizeOk && rateOk && (mp4 || webm);
+  return audioOk && pixOk && (mp4 || webm);
 }
 
 const children = new Map<string, ChildProcess>();
@@ -1003,7 +959,7 @@ export async function finishReviewTranscode(id: string, n: number, file?: string
       Object.assign(afterVer, {
         status: "ready",
         progress: 1,
-        proxy: existsSync(proxyPath(id, n)),
+        ...proxyOf(id, n),
         error: undefined,
       });
       after.updatedAt = Date.now();
@@ -1155,7 +1111,7 @@ async function processVersion(id: string, n: number): Promise<void> {
     await jobVersion(id, n, {
       status: "ready",
       progress: 1,
-      proxy: existsSync(proxyPath(id, n)),
+      ...proxyOf(id, n),
       error: undefined,
     });
     void pushCopy(id, n).catch((e) => console.error(`[review] playback copy ${id}/${n}:`, e));
@@ -1557,6 +1513,11 @@ async function syncLibrary(...ids: string[]): Promise<void> {
 }
 
 /** The file a version's /play sends: its proxy when browsers can't play the source. */
+/** Whether the version plays from its proxy, and that file's size. */
+const proxyOf = (id: string, n: number): Pick<Version, "proxy" | "playBytes"> => {
+  const s = statSync(proxyPath(id, n), { throwIfNoEntry: false });
+  return { proxy: !!s, playBytes: s?.size };
+};
 const playFile = (id: string, v: Version): [string, string] => (v.proxy ? [proxyPath(id, v.n), "video/mp4"] : [sourcePath(id, v.n), v.mime]);
 /** A version's playback copy's name: by its createdAt, which stays while `n` changes with order, stack and unstack. */
 const copyName = (id: string, v: Version) => `review/${id}/${v.createdAt}`;
@@ -1912,6 +1873,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
       ...(v.next ? { next: v.next } : {}),
       ...(manage && v.screen && !v.removed ? { screen: true } : {}),
       bytes: v.bytes,
+      ...(v.playBytes ? { playBytes: v.playBytes } : {}),
       removed: !!v.removed,
       createdAt: v.createdAt,
     })),

@@ -34,6 +34,8 @@ export interface ReviewVersion {
   name: string;
   /** The scrub strip at `v/<n>/sprite`: `frames` cells of w×h side by side across the video (newer versions only). */
   sprite?: { w: number; h: number; frames: number };
+  /** The size of the file /play sends when it is a proxy (`bytes` is the upload's). */
+  playBytes?: number;
   duration: number;
   fps: number;
   width: number;
@@ -264,7 +266,7 @@ export function cacheWaiting(list: ReviewAsset[]): void {
     .filter((x): x is { a: ReviewAsset; v: ReviewVersion } => !!x.v && !isLocalOnThisMac(x.v))
     .sort((x, y) => y.v.createdAt - x.v.createdAt)
     .slice(0, 12)
-    .map(({ a, v }) => ({ target: mediaUrl(`/api/review/assets/${a.id}`, v, "play"), bytes: v.bytes }));
+    .map(({ a, v }) => ({ target: mediaUrl(`/api/review/assets/${a.id}`, v, "play"), bytes: v.playBytes ?? v.bytes }));
   requestReviewPrefetch(items);
 }
 /** Stop: the video's versions being prepared end now; the uploaded files stay. */

@@ -150,7 +150,11 @@ final class LocalMediaServer: @unchecked Sendable {
                 }
             }
             if client < 0 {
-                if errno == EINTR { continue }
+                // a client that hung up before it was taken, or no file slot free for a moment: keep serving.
+                // The listener itself closed (stop()) ends the loop.
+                let err = errno
+                if err == EMFILE || err == ENFILE { usleep(50_000) }
+                if err == EINTR || err == ECONNABORTED || err == EMFILE || err == ENFILE { continue }
                 break
             }
             var yes: Int32 = 1

@@ -18,7 +18,7 @@ const h264 = (out: string) =>
   ]);
 const inode = (p: string) => statSync(p).ino;
 
-const { reviewApp, addVersion, browserPlayable, cleanDrawing, mp4Faststart, parseProbe, readMeta } = await import("./review");
+const { reviewApp, addVersion, browserPlayable, cleanDrawing, parseProbe, readMeta } = await import("./review");
 const { paintStrokes } = await import("./work/tasks/review");
 // frames and reference looks are computer tasks: here the server's video work is on, so the server makes them
 (await import("./work/server-work")).writeServerWork({ on: true });
@@ -269,31 +269,12 @@ describe("review", () => {
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "prores", "yuv422p10le", "pcm_s16le")).toBe(false);
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "hevc", "yuv420p", "aac")).toBe(false);
     expect(probe("mov,mp4,m4a,3gp,3g2,mj2", "h264", "yuv420p10le", "aac")).toBe(false);
-    // heavy H.264 (over 1080p, over ~12 Mbps, or its index at the end) scrubs from a short-keyframe proxy instead
-    const h264 = (extra: { width?: number; height?: number; bit_rate?: string }) => browserPlayable(parseProbe({
-      format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2", duration: "1", ...(extra.bit_rate ? { bit_rate: extra.bit_rate } : {}) },
-      streams: [{ codec_type: "video", codec_name: "h264", pix_fmt: "yuv420p", width: extra.width, height: extra.height }],
+    // a heavy H.264 file still plays as it is: on the Mac it plays from its cached copy
+    const h264 = (width: number, height: number) => browserPlayable(parseProbe({
+      format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2", duration: "1" },
+      streams: [{ codec_type: "video", codec_name: "h264", pix_fmt: "yuv420p", width, height }],
     }));
-    expect(h264({ width: 1080, height: 1920, bit_rate: "8000000" })).toBe(true);
-    expect(h264({ width: 3840, height: 2160 })).toBe(false);
-    expect(h264({ width: 1920, height: 1080, bit_rate: "40000000" })).toBe(false);
-    expect(browserPlayable({ ...parseProbe({ format: { format_name: "mov,mp4,m4a,3gp,3g2,mj2" }, streams: [{ codec_type: "video", codec_name: "h264", pix_fmt: "yuv420p" }] }), faststart: false })).toBe(false);
-  });
-
-  it("reads whether an MP4's index comes before its media", async () => {
-    const box = (type: string, body = 0) => {
-      const b = Buffer.alloc(8 + body);
-      b.writeUInt32BE(8 + body, 0);
-      b.write(type, 4, "latin1");
-      return b;
-    };
-    const file = path.join(dataDir, "boxes.mp4");
-    writeFileSync(file, Buffer.concat([box("ftyp", 8), box("free"), box("moov", 4), box("mdat", 16)]));
-    expect(await mp4Faststart(file)).toBe(true);
-    writeFileSync(file, Buffer.concat([box("ftyp", 8), box("mdat", 16), box("moov", 4)]));
-    expect(await mp4Faststart(file)).toBe(false);
-    writeFileSync(file, Buffer.concat([box("ftyp", 8), Buffer.from([0, 0, 0, 3])])); // a broken box size: unknown
-    expect(await mp4Faststart(file)).toBeUndefined();
+    expect(h264(3840, 2160)).toBe(true);
   });
 
   it("clamps drawings from reviewers", () => {
@@ -339,6 +320,7 @@ describe("review", () => {
       const play = await app.request(`/assets/${asset.id}/v/1/play`, { headers: { range: "bytes=0-" } });
       expect(play.status).toBe(206);
       expect(play.headers.get("content-type")).toBe("video/mp4"); // the proxy
+      expect(v.playBytes).toBe(Number(play.headers.get("content-range")!.split("/")[1])); // its size, for the Mac app's cache
 
       const token = (await read(app.request(`/assets/${asset.id}`, { ...json({ share: { enabled: true } }), method: "PATCH" }))).share.token;
       const s = `/s/${token}`;

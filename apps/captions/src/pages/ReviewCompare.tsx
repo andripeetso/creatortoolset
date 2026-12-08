@@ -76,7 +76,10 @@ export function ReviewCompare({
     const v = versions.find((x) => x.n === n) as (ReviewVersion & { localDeviceId?: string }) | undefined;
     return isLocalOnThisMac(v) && v?.local ? { path: v.local, bytes: v.bytes } : undefined;
   };
-  const bytesOf = (n: number) => versions.find((x) => x.n === n)?.bytes ?? 0;
+  const bytesOf = (n: number) => {
+    const v = versions.find((x) => x.n === n);
+    return v?.playBytes ?? v?.bytes ?? 0;
+  };
   // both sides queue for this Mac's cache (one download at a time) and switch to it when paused
   const playA = useReviewPlay(media(left), fileOf(left), { bytes: bytesOf(left), checkOnly: true, video: a });
   const playB = useReviewPlay(media(right), fileOf(right), { bytes: bytesOf(right), checkOnly: true, video: b });

@@ -103,8 +103,8 @@ final class ReviewCacheTests: XCTestCase {
         try Data(repeating: 1, count: 50).write(to: stalePart)
         try Data(repeating: 2, count: 50).write(to: activePart)
         try Data(repeating: 3, count: 50).write(to: freshPart)
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -1200)], ofItemAtPath: stalePart.path)
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -1200)], ofItemAtPath: activePart.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -(ReviewCache.stalePartAge + 60))], ofItemAtPath: stalePart.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -(ReviewCache.stalePartAge + 60))], ofItemAtPath: activePart.path)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -30)], ofItemAtPath: freshPart.path)
 
         XCTAssertTrue(ReviewCache.makeRoom(in: tmp, needed: 0, floor: 0, cap: 10_000, activeParts: [activePart], free: { _ in 10_000 }))
@@ -366,6 +366,8 @@ final class ReviewCacheTests: XCTestCase {
             accountFolder: tmp,
             origin: origin,
             items: [
+                // far bigger than the disk: skipped, and the ones after it still cache
+                ReviewCache.PrefetchItem(target: "/api/review/assets/a1/v/20/play?c=20", expectedBytes: Int64.max / 4),
                 ReviewCache.PrefetchItem(target: t1, expectedBytes: Int64(body1.count)),
                 ReviewCache.PrefetchItem(target: t2, expectedBytes: Int64(body2.count)),
             ],
@@ -384,6 +386,7 @@ final class ReviewCacheTests: XCTestCase {
 
         XCTAssertEqual(try Data(contentsOf: f1), body1)
         XCTAssertEqual(try Data(contentsOf: f2), body2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ReviewCache.file(in: tmp, target: "/api/review/assets/a1/v/20/play?c=20").path))
     }
 }
 

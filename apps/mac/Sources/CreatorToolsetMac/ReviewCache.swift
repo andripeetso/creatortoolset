@@ -13,8 +13,9 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let floorBytes: Int64 = 5_000_000_000
     /// Soft cap for `.reviews/` before evicting least-recently-used cached Review videos (15 GB).
     static let capBytes: Int64 = 15_000_000_000
-    /// Age after which an orphaned `.part` file from a crashed/interrupted download is swept by `makeRoom`.
-    static let stalePartAge: TimeInterval = 600
+    /// Age after which an unfinished `.part` file is swept by `makeRoom` instead of resumed. One per video at most, so an
+    /// hour lets a background download paused for a long review pick up where it stopped.
+    static let stalePartAge: TimeInterval = 3600
 
     struct PrefetchItem: Equatable, Sendable {
         let target: String
@@ -280,11 +281,8 @@ final class ReviewCache: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let estimate = max(Int64(0), (item.expectedBytes > 0 ? item.expectedBytes : 250_000_000) - resumeFrom)
             var keepParts = activeParts
             if resumeFrom > 0 { keepParts.insert(part) }
-            guard Self.makeRoom(in: dest.deletingLastPathComponent(), needed: estimate, activeParts: keepParts) else {
-                // Stop prefetching when disk space is below the floor.
-                lock.withLock { prefetchQueue.removeAll() }
-                return
-            }
+            // one that doesn't fit is skipped: the smaller ones after it may
+            guard Self.makeRoom(in: dest.deletingLastPathComponent(), needed: estimate, activeParts: keepParts) else { continue }
 
             var request = URLRequest(url: url)
             request.httpShouldHandleCookies = false

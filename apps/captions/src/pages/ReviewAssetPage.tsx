@@ -273,7 +273,7 @@ function Review({
       ? { path: localVersion.local, bytes: version.bytes }
       : undefined,
     {
-      bytes: version.bytes,
+      bytes: version.playBytes ?? version.bytes,
       enabled: version.status === "ready" && !version.removed,
       video,
       onBeforeUpgrade: () => {
