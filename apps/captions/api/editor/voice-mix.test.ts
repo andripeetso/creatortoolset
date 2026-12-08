@@ -309,4 +309,27 @@ describe("the sound step: a voice made through the Audio Enhancer, in parts for 
     ).toBeCloseTo(-10, 6);
     expect(meanKeyGainDb([[Number.NaN, Number.NaN, "hold"]], 0, 100)).toBe(0);
   });
+
+  it("preserves dynamic keys.gain_db on A1 voice stems instead of flattening to a static gainDb", async () => {
+    const tl = cut();
+    const item = tl.tracks.A1.items[0]! as typeof tl.tracks.A1.items[number] & {
+      norm_db?: number;
+      keys?: { gain_db?: [number, number, "linear" | "ease" | "hold"][] };
+    };
+    item.norm_db = 12;
+    item.keys = {
+      gain_db: [
+        [15, 0, "linear"],
+        [45, -6, "linear"],
+        [75, 0, "linear"],
+      ],
+    };
+    const made = { rec: { nvidia: { original: "/s/orig.m4a", enhanced: "/s/nv.m4a" } } };
+    const plan = (await stemsPlan(edit({ fx: "nvidia" }), "v1", tl, ["rec"], made))!;
+    const enhClip = plan.parts.find((p) => p.name.endsWith(".nvidia.m4a"))!.clips[0]!;
+    expect(enhClip.gainKeys).toEqual(item.keys.gain_db);
+    expect(enhClip.normDb).toBeUndefined();
+    expect(enhClip.inFrame).toBe(15);
+  });
 });
+

@@ -57,6 +57,8 @@ export interface ResolvedSandboxAudioCue {
   inS: number;
   durS: number;
   gainDb: number;
+  /** True when Pass-1 audio mastering already baked flat voice ducking into `gainDb` so Pass-2 materialization won't double-duck. */
+  preDucked?: boolean;
 }
 
 export interface SandboxRuntimeResult {
@@ -93,10 +95,10 @@ const ALLOWED_SANDBOX_FILTERS: ReadonlySet<string> = new Set([
 
 const FORBIDDEN_OPTION_KEYS: ReadonlySet<string> = new Set([
   "stats_file", "log_path", "model", "textfile", "fontfile", "psfile",
-  "file", "filename", "preset", "cmd", "commands",
+  "file", "filename", "cmd", "commands",
 ]);
 const FORBIDDEN_OPTION_KEY_RE =
-  /(?<![a-z0-9])(?:stats_file|log_path|model|textfile|fontfile|psfile|file|filename|preset|cmd|commands)\s*=/i;
+  /(?<![a-z0-9])(?:stats_file|log_path|model|textfile|fontfile|psfile|file|filename|cmd|commands)\s*=/i;
 const FORBIDDEN_PROTOCOL_RE = /(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):/i;
 const FS_PATH_VALUE_RE = /^['"]?(?:\/|[a-zA-Z]:[\\/])/;
 
@@ -426,6 +428,7 @@ async function renderSandboxAudioBus(opts: {
       inS,
       durS,
       gainDb: clampedGain,
+      ...(cue.kind === "music" && hasVoice ? { preDucked: true } : {}),
     });
   }
 

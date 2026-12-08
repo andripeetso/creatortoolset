@@ -209,6 +209,7 @@ export function buildSandboxSymbols(
       src: srcId,
       ...(inSec > 0 ? { inSec } : {}),
       gainDb: cue.gainDb,
+      ...(cue.preDucked ? { meta: { preDucked: true } } : {}),
     });
   }
 

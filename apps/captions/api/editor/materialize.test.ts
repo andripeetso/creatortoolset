@@ -1274,6 +1274,28 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     });
     expect(parity.ok).toBe(true);
   });
+
+  it("does not double-duck A2 music symbols marked preDucked in Pass 1", async () => {
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "render_sandbox",
+      masterPath: "previews/v1.mp4",
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      durationFrames: 90,
+      recipeRef: "drafts/v1.recipe.json",
+      createdAt: Date.now(),
+      symbols: [
+        { id: "scene:1", kind: "scene", track: "V1", label: "Host", startFrame: 0, durationFrames: 90, src: "src-v1" },
+        { id: "voice:1", kind: "voice", track: "A1", label: "Voice", startFrame: 0, durationFrames: 90, src: "src-v1", gainDb: 2.5 },
+        { id: "music:1", kind: "music", track: "A2", label: "Bed", startFrame: 0, durationFrames: 90, src: "src-music", gainDb: -26, meta: { preDucked: true } },
+      ],
+    };
+
+    const mat = await decomposeManifestToTimeline(manifest);
+    const musicItem = mat.timeline.tracks.A2.items[0]!;
+    expect(musicItem.gainDb).toBe(-26);
+    expect((musicItem as { keys?: { gain_db?: unknown } }).keys?.gain_db).toBeUndefined();
+  });
 });
-
-

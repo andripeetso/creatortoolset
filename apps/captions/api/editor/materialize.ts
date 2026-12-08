@@ -854,9 +854,10 @@ export async function decomposeManifestToTimeline(
         continue;
       }
 
-      // 4. Music Bed (A2) — ducking keyframes applied after A1 speech spans are finalized
+      // 4. Music Bed (A2) — ducking keyframes applied after A1 speech spans are finalized (unless already preDucked in Pass 1)
       if (sym.kind === "music") {
         const baseDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : BED_BASE_DB;
+        const preDucked = sym.meta?.preDucked === true;
         if (sym.src && !sym.requiresBake) {
           const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
           sources[source.versionId] = source;
@@ -872,7 +873,7 @@ export async function decomposeManifestToTimeline(
             manifestRef,
           };
           ensureTrack(tracks, "A2").items.push(item);
-          musicEntries.push({ item, srcFps: source.fps || fps });
+          if (!preDucked) musicEntries.push({ item, srcFps: source.fps || fps });
           nativeCount++;
         } else {
           const { srcKey, source, inFrames, durationFrames: bakedLen } = await bakeSymbol(sym, startFrame, durationFrames);
@@ -887,7 +888,7 @@ export async function decomposeManifestToTimeline(
             manifestRef,
           };
           ensureTrack(tracks, "A2").items.push(item);
-          musicEntries.push({ item, srcFps: source.fps || fps });
+          if (!preDucked) musicEntries.push({ item, srcFps: source.fps || fps });
           bakedCount++;
         }
         continue;

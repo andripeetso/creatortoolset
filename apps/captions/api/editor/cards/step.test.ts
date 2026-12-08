@@ -2522,5 +2522,28 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
     expect(readFileSync(cardScriptFile(id, "v1", "c2")!, "utf8")).toBe(scriptB);
     settle(id);
   }, 60_000);
-});
 
+  it("builds a Vision QA contact sheet locally when localFallback is enabled and no Mac is online", async () => {
+    const { lookSheet } = await import("./step");
+    const { cardFile } = await import("./state");
+    const { createCanvas } = await import("@napi-rs/canvas");
+    const editId = `offline_sheet_${Date.now()}`;
+    const c = createCanvas(640, 360);
+    const g = c.getContext("2d");
+    g.fillStyle = "#224488";
+    g.fillRect(0, 0, 640, 360);
+    const png = c.toBuffer("image/png");
+    for (const s of ["first", "middle", "last"] as const) {
+      const f = cardFile(editId, "v1", "c1", s)!;
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, png);
+    }
+    const sheet = await lookSheet("no_mac_user", editId, "v1", ["c1"], 1920, 1080, true);
+    expect(sheet.columns).toBe(false);
+    const jpg = Buffer.from(sheet.image.jpegBase64, "base64");
+    // Valid JPEG SOI marker (0xFF 0xD8)
+    expect(jpg[0]).toBe(0xff);
+    expect(jpg[1]).toBe(0xd8);
+    expect(jpg.length).toBeGreaterThan(200);
+  }, 30_000);
+});

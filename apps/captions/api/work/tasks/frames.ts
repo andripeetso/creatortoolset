@@ -155,7 +155,7 @@ taskKind<PictureInput, Record<string, never>>("picture", {
 });
 
 /** `src` as a JPEG at `out`, no longer than `side` and no bigger than `bytes`: the quality goes down, then the size. */
-async function fitInto(src: string, out: string, side: number, bytes: number): Promise<void> {
+export async function fitInto(src: string, out: string, side: number, bytes: number): Promise<void> {
   for (let s = side; s >= 64; s = Math.round(s * 0.7)) {
     for (const q of [3, 6, 10, 16, 24, 31]) {
       await ffmpeg(["-y", "-i", src, "-frames:v", "1", "-vf", `scale=w='min(${s},iw)':h='min(${s},ih)':force_original_aspect_ratio=decrease`, "-q:v", String(q), "-f", "mjpeg", out], true);

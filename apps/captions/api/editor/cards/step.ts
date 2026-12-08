@@ -16,6 +16,8 @@ import { libraryDb, playOf } from "../../library/db";
 import { whoFor } from "../../library/describe";
 import { enqueueJob } from "../../library/jobs";
 import { probe } from "../../library/media/probe";
+import { ffmpeg } from "../../library/media/run";
+import { fitInto } from "../../work/tasks/frames";
 import { Waiting } from "../analyze";
 import { findAnimation, fitJpeg, pictureFile, saveStylePreview, tilePictures } from "../animation-styles";
 import { registerDeviceKinds } from "../device-kinds";
@@ -350,7 +352,15 @@ function linesOf(editId: string, variant: string, tl: Timeline): (PlanLine & { i
 }
 
 /** One sheet of the cards' stills for the look call: a card in each column when the picture is tall, else in each row. */
-export async function lookSheet(actor: string, editId: string, variant: string, ids: string[], width: number, height: number): Promise<{ image: VisionImage; columns: boolean }> {
+export async function lookSheet(
+  actor: string,
+  editId: string,
+  variant: string,
+  ids: string[],
+  width: number,
+  height: number,
+  localFallback = false,
+): Promise<{ image: VisionImage; columns: boolean }> {
   const dir = path.join(cardsDir(editId, variant), "sheet");
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
@@ -360,15 +370,29 @@ export async function lookSheet(actor: string, editId: string, variant: string, 
     const order = columns ? STILLS.flatMap((s) => ids.map((id) => [id, s] as const)) : ids.flatMap((id) => STILLS.map((s) => [id, s] as const));
     for (const [n, [id, s]] of order.entries()) await symlink(cardFile(editId, variant, id, s)!, path.join(dir, `${String(n + 1).padStart(3, "0")}.png`));
     const h = Math.round((height * 540) / width / 2) * 2;
-    // a picture is processing: made on a computer of the actor's, else the step waits with the line (never made here)
+    const cols = columns ? ids.length : 3;
+    const rows = columns ? 3 : ids.length;
+    const sheetPng = path.join(dir, "sheet.png");
+    const sheetJpg = path.join(dir, "sheet.jpg");
+    // Prefer a paired Mac's `picture` task; when rendering cards server-side with no Mac online, tile/fit locally so Vision QA still runs.
+    let usedLocal = false;
     for (const made of [
-      () => tilePictures(actor, dir, path.join(dir, "sheet.png"), h, columns ? ids.length : 3, columns ? 3 : ids.length),
-      () => fitJpeg(actor, path.join(dir, "sheet.png"), path.join(dir, "sheet.jpg"), SHEET_MAX_SIDE, SHEET_MAX_BYTES),
+      () => tilePictures(actor, dir, sheetPng, h, cols, rows),
+      () => fitJpeg(actor, sheetPng, sheetJpg, SHEET_MAX_SIDE, SHEET_MAX_BYTES),
     ]) {
       const r = await made();
-      if (r !== true) throw r === "That picture could not be read" ? new Error(r) : new Waiting(60, r);
+      if (r !== true) {
+        if (r === "That picture could not be read") throw new Error(r);
+        if (!localFallback) throw new Waiting(60, r);
+        usedLocal = true;
+        break;
+      }
     }
-    return { image: { jpegBase64: (await readFile(path.join(dir, "sheet.jpg"))).toString("base64") }, columns };
+    if (usedLocal) {
+      await ffmpeg(["-y", "-framerate", "1", "-i", path.join(dir, "%03d.png"), "-vf", `scale=540:${h},tile=${cols}x${rows}`, "-frames:v", "1", sheetPng]);
+      await fitInto(sheetPng, sheetJpg, SHEET_MAX_SIDE, SHEET_MAX_BYTES);
+    }
+    return { image: { jpegBase64: (await readFile(sheetJpg)).toString("base64") }, columns };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -675,7 +699,7 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       let nextSharedScript = "";
       const changedIds = new Set<string>();
       for (const group of groups) {
-        const sheet = await lookSheet(actor, edit.id, variant, group.cards.map((c) => c.id), frame.width, frame.height).catch((e) => {
+        const sheet = await lookSheet(actor, edit.id, variant, group.cards.map((c) => c.id), frame.width, frame.height, !on).catch((e) => {
           if (e instanceof Waiting && on) throw e;
           return null;
         });

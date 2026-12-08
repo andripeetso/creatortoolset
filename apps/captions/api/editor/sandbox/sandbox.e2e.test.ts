@@ -571,6 +571,7 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
 
     for (const good of [
       "[0:v]curves=vintage[v]",
+      "[0:v]curves=preset=vintage[v]",
       "[0:v][1:v]overlay=x=\\(W-w\\)/2:y=\\(H-h\\)/2[v]",
       "[0:v]scale=360:640,drawtext=text='Hello':x=10:y=10[v]",
     ]) {

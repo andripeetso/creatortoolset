@@ -796,9 +796,26 @@ async function encodeStreamedPngCard(
     }
   }
 
-  await writeFile(path.join(outDir, `${cardId}.first.png`), f);
-  await writeFile(path.join(outDir, `${cardId}.middle.png`), m);
-  await writeFile(path.join(outDir, `${cardId}.last.png`), l);
+  const scaleStill = async (png: Buffer): Promise<Buffer> => {
+    if (!png.length) return png;
+    try {
+      const { createCanvas, loadImage } = await import("@napi-rs/canvas");
+      const img = await loadImage(png);
+      if (img.width <= 540) return png;
+      const tw = 540;
+      const th = Math.max(2, Math.round((img.height * tw) / img.width / 2) * 2);
+      const canvas = createCanvas(tw, th);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, tw, th);
+      return canvas.toBuffer("image/png");
+    } catch {
+      return png;
+    }
+  };
+
+  await writeFile(path.join(outDir, `${cardId}.first.png`), await scaleStill(f));
+  await writeFile(path.join(outDir, `${cardId}.middle.png`), await scaleStill(m));
+  await writeFile(path.join(outDir, `${cardId}.last.png`), await scaleStill(l));
 }
 
 /** Pure Node `@napi-rs/canvas` fallback frame painter when Chromium binary is unavailable on the server. */

@@ -491,7 +491,7 @@ export async function stemsPlan(edit: EditMeta, variant: string, tl: Timeline, g
       const ranges = chosen ? chosen.ranges : origEntry.ranges;
       const maxDurS = await durationOf(file, ranges);
       // Both `source.m4a` and `enhanced.m4a` from the Audio Enhancer are already normalized to -15 LUFS, so skip raw-mic `norm_db`.
-      parts.push({ name: `${key}.${f}.m4a`, clips: items.map((i) => clipOf(tl, i, name(file), ranges, maxDurS, { skipNormDb: true })) });
+      parts.push({ name: `${key}.${f}.m4a`, clips: items.map((i) => clipOf(tl, i, name(file), ranges, maxDurS, { skipNormDb: true, dynamicKeys: true })) });
     }
     mix[`${key}.original.m4a`] = 1 - shareOf(edit.voice, src);
     if (voice !== "off") mix[`${key}.${voice}.m4a`] = shareOf(edit.voice, src);
