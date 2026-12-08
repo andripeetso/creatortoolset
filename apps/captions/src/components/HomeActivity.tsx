@@ -16,6 +16,7 @@ import { undoable } from "@/lib/undo";
 import { useSessionSummaries, type SessionSummary } from "@/lib/workshop-summary";
 import { ownMacLine } from "@/lib/wording";
 import { hasThisMac, useThisMac } from "@/components/settings/ThisMacSection";
+import { stopScreenExport, useScreenExport, type ScreenExportJob } from "@/lib/screen-export-jobs";
 
 export interface TodoRow {
   key: string;
@@ -107,6 +108,9 @@ export function useActivityRows(me: Me | null) {
   return useCachedLoad<ActivityRow[]>(me ? "/api/activity" : null, loadActivity, { topic: WORK_TOPICS, own: true });
 }
 
+/** A row's action button: server POST, link, or a local action (stopping an in-window screen export). */
+export type LineChoice = ActivityChoice & { run?: () => void };
+
 /** One line of the list. `reason`: why running work waits (a plan's limit), said once, in place of a spinner. */
 export interface Line {
   key: string;
@@ -121,17 +125,23 @@ export interface Line {
   /** the Review video a row waits on: it can be cleared */
   asset?: string;
   /** what can be done about it (a key out of credit: Top up, …) */
-  choices?: ActivityChoice[];
+  choices?: LineChoice[];
 }
 
 /**
- * The list's two parts. Running: the server's working rows and Workshop replies being written. Waiting on you: videos to
- * review, edits that failed or need a key, Workshop replies you haven't read, then the server's ready rows. A row with
- * buttons is the menu bar's own (they start and stop things on the Mac): it is left out here. `bridge`: in the Mac app,
- * this Mac's own switch; a wait for computers that are all offline, this Mac among them, is then the person's to switch
- * on (wording.ts ownMacLine). Pure.
+ * The list's two parts. Running: the server's working rows, any in-window screen recording export, and Workshop replies
+ * being written. Waiting on you: videos to review, edits that failed or need a key, Workshop replies you haven't read,
+ * then the server's ready rows. A row with buttons is the menu bar's own (they start and stop things on the Mac): it is
+ * left out here. `bridge`: in the Mac app, this Mac's own switch; a wait for computers that are all offline, this Mac
+ * among them, is then the person's to switch on (wording.ts ownMacLine). Pure.
  */
-export function activityLines(server: ActivityRow[], sessions: SessionSummary[], todo: TodoRow[], bridge?: Parameters<typeof ownMacLine>[1]): { running: Line[]; waiting: Line[] } {
+export function activityLines(
+  server: ActivityRow[],
+  sessions: SessionSummary[],
+  todo: TodoRow[],
+  bridge?: Parameters<typeof ownMacLine>[1],
+  screenExport?: ScreenExportJob | null,
+): { running: Line[]; waiting: Line[] } {
   const rows = server
     .filter((r) => !r.actions?.length)
     .map((r) => {
@@ -151,8 +161,20 @@ export function activityLines(server: ActivityRow[], sessions: SessionSummary[],
     ...(r.choices?.length ? { choices: r.choices } : {}),
   });
   const session = (s: SessionSummary, detail: string, icon: Line["icon"]): Line => ({ key: `s:${s.id}`, to: `/workshop/sessions/${s.id}`, title: s.title, detail, icon });
+  const exportLine: Line[] = screenExport
+    ? [{
+        key: `screen-export:${screenExport.href}`,
+        to: screenExport.href,
+        title: screenExport.title,
+        detail: `${screenExport.step} ${screenExport.pct}%`,
+        icon: "running",
+        progress: screenExport.pct / 100,
+        choices: [{ label: "Stop", run: stopScreenExport }],
+      }]
+    : [];
   return {
     running: [
+      ...exportLine,
       ...rows.filter((r) => r.state === "working").map((r) => line(r, "running")),
       ...sessions.filter((s) => s.working).map((s) => session(s, "Content Workshop · writing a reply", "running")),
     ],
@@ -182,6 +204,7 @@ const TILE: [string, string, string][] = [
   ["/clips", "/clips", "processing"],
   ["/enhance", "/enhance", "enhancing"],
   ["/review", "/review", "preparing"],
+  ["/record", "/record", "exporting"],
   ["/documents", "/documents", "writing"],
   ["/workshop", "/workshop", "reading"],
 ];
@@ -192,7 +215,10 @@ const lineOf = (href: string) => TILE.find(([p]) => href === p || href.startsWit
  * ("until 5pm"); the other tools how many things run there and one word ("2 editing", "1 reading"), two kinds of work at
  * one tool "2 working"; the Workshop how many replies are being written. The hover lists what runs. Pure.
  */
-export function runningByTile(server: ActivityRow[], writing: number): Record<string, Chip> {
+export function runningByTile(server: ActivityRow[], writing: number, screenExport?: ScreenExportJob | null): Record<string, Chip> {
+  const all = screenExport
+    ? [...server, { id: `screen-export:${screenExport.href}`, title: screenExport.title, detail: `${screenExport.step} ${screenExport.pct}%`, state: "working" as const, href: screenExport.href, progress: screenExport.pct / 100 }]
+    : server;
   const out: Record<string, Chip> = {};
   const counts: Record<string, number> = {};
   const count = (tile: string, n: number, verb: string, title: string, moving: boolean) => {
@@ -205,7 +231,7 @@ export function runningByTile(server: ActivityRow[], writing: number): Record<st
     const [, tile, verb] = line;
     // a row with buttons is the menu bar's own (a worker's Start), left out here as in the list
     // library work held for a computer is said in the list, never on the tile: the tile stays as it was
-    const rows = server.filter((r) => r.state === "working" && !r.actions?.length && !r.mark && lineOf(r.href) === line);
+    const rows = all.filter((r) => r.state === "working" && !r.actions?.length && !r.mark && lineOf(r.href) === line);
     if (!rows.length) continue;
     const moving = rows.filter((r) => !r.reason);
     // the hover: what each thing is (the Media Library's one row says how far it is)
@@ -231,7 +257,8 @@ const until = (reason: string) => {
 export function useRunning(me: Me | null): Record<string, Chip> {
   const server = useActivityRows(me).data ?? [];
   const writing = (useSessionSummaries() ?? []).filter((s) => s.working).length;
-  return runningByTile(server, canUse(me, "workshop") ? writing : 0);
+  const screenExport = useScreenExport((s) => s.job);
+  return runningByTile(server, canUse(me, "workshop") ? writing : 0, screenExport);
 }
 
 /** Home's Activity list: an icon that turns while something runs and counts what waits on you, opening the two parts. */
@@ -256,13 +283,19 @@ function ActivityButton({ me }: { me: Me }) {
   const { edits, assets, refresh, clear } = useTodoLists(me);
   const server = useActivityRows(me);
   const sessions = useSessionSummaries() ?? [];
+  const screenExport = useScreenExport((s) => s.job);
   const [open, setOpen] = useState(false);
   // this Mac's switch, read while the list is open (its last answer is kept for the badge)
   const bridge = useThisMac(open && hasThisMac());
-  const { running, waiting } = activityLines(server.data ?? [], canUse(me, "workshop") ? sessions : [], todoRows(edits, assets, canChange(me, "editor")), bridge);
+  const { running, waiting } = activityLines(server.data ?? [], canUse(me, "workshop") ? sessions : [], todoRows(edits, assets, canChange(me, "editor")), bridge, screenExport);
   const moving = running.some((l) => !l.reason);
   const label = ["Activity", running.length && `${running.length} running`, waiting.length && `${waiting.length} waiting on you`].filter(Boolean).join(", ");
-  const actChoice = me.viewOnly ? undefined : (c: ActivityChoice) => void choose(c).then(() => { refresh(); void server.refresh().catch(() => {}); });
+  const actChoice = me.viewOnly
+    ? undefined
+    : (c: LineChoice) => {
+        if (c.run) return c.run();
+        void choose(c).then(() => { refresh(); void server.refresh().catch(() => {}); });
+      };
   return (
     <Popover
       onOpenChange={(on) => {
@@ -305,7 +338,7 @@ function ActivityButton({ me }: { me: Me }) {
  * `onClear`: the rows that wait on a Review video get a button that takes them off the list, and the part one for all of
  * them. The one for all asks once more in its own place ("Clear 11?"): it sits above the rows' buttons, where a miss lands.
  */
-function Part({ label, lines, onClear, onChoice }: { label: string; lines: Line[]; onClear?: (assets: string[]) => void; onChoice?: (c: ActivityChoice) => void }) {
+function Part({ label, lines, onClear, onChoice }: { label: string; lines: Line[]; onClear?: (assets: string[]) => void; onChoice?: (c: LineChoice) => void }) {
   const [sure, setSure] = useState(false);
   if (!lines.length) return null;
   const clearable = onClear ? lines.flatMap((l) => l.asset ?? []) : [];
@@ -363,7 +396,7 @@ function Part({ label, lines, onClear, onChoice }: { label: string; lines: Line[
 }
 
 /** A row's buttons, under it (a running row's Stop, a waiting row's way out): a service's page opens in the browser, an app page here, the others ask the server. */
-function Choices({ choices, onChoice }: { choices: ActivityChoice[]; onChoice: (c: ActivityChoice) => void }) {
+function Choices({ choices, onChoice }: { choices: LineChoice[]; onChoice: (c: LineChoice) => void }) {
   const look = "rounded-md border px-2 py-0.5 text-[11px] font-medium hover:bg-accent outline-none focus-visible:ring-1 focus-visible:ring-ring";
   return (
     <div className="flex flex-wrap gap-1.5 pb-2 pl-8 pr-3">

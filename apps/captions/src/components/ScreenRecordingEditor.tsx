@@ -25,6 +25,7 @@ import {
   type ScreenLook,
 } from "@/lib/screen-recording";
 import { exportBitrate, renderScreenVideo } from "@/lib/screen-export";
+import { clearScreenExportError, startScreenExport, stopScreenExport, useScreenExport } from "@/lib/screen-export-jobs";
 import { canSaveTransparent, tellRecorder, transparentVideoMade } from "@/lib/mac-record";
 import type { ScreenSource } from "@/lib/screen-source";
 import { Inspector, type InspectorTab } from "@/components/screen-editor/Inspector";
@@ -117,6 +118,7 @@ export function ScreenRecordingEditor({
   embedded = false,
   barSlot,
   cameraApart = false,
+  href,
 }: {
   source: ScreenSource;
   meta: { name: string; duration: number; width: number; height: number };
@@ -127,6 +129,8 @@ export function ScreenRecordingEditor({
   embedded?: boolean;
   barSlot?: HTMLElement | null;
   cameraApart?: boolean;
+  /** Route back to this recording (e.g. `/record/<id>`), used by Activity and to reconnect progress on return. */
+  href: string;
 }) {
   const [events, setEvents] = useState<ScreenEvents | null>(null);
   const [saved, setLook] = useState<ScreenLook | null>(null);
@@ -148,8 +152,10 @@ export function ScreenRecordingEditor({
   });
   const [exporting, setExporting] = useState(false);
   const asking = useRef(false);
-  const [making, setMaking] = useState<{ step: string; pct: number } | null>(null);
-  const abort = useRef<AbortController | null>(null);
+  const activeJob = useScreenExport((s) => s.job);
+  const exportError = useScreenExport((s) => s.error);
+  const making = activeJob?.href === href ? activeJob : null;
+  const otherExport = activeJob && activeJob.href !== href ? activeJob : null;
   // the source is read through a ref: its identity can change on every page render, its url cannot
   const sourceRef = useRef(source);
   sourceRef.current = source;
@@ -305,8 +311,6 @@ export function ScreenRecordingEditor({
     [player],
   );
 
-  useEffect(() => () => abort.current?.abort(), []);
-
   // The camera in the picture: drag it to move what it shows, scroll over it to go closer (the Camera tab's Framing).
   // A press that moves is no play/pause click.
   const dragged = useRef(false);
@@ -412,12 +416,13 @@ export function ScreenRecordingEditor({
 
   /** Makes the video and hands it to `a`; null: the see-through video (1080p), handed to the app as a download, which writes it. */
   const run = async (a: EditorAction | null) => {
-    if (!look || !events) return;
+    if (!look || !events || useScreenExport.getState().job) return;
     setExporting(false);
     player.pause();
     const name = `${base} (zoomed)`;
+    const src = sourceRef.current;
     // Separate file: the video without the camera, then the camera's whole picture alone at its own shape
-    const apart = !!a && cameraApart && settings.cameraFile && !!sourceRef.current.cameraUrl;
+    const apart = !!a && cameraApart && settings.cameraFile && !!src.cameraUrl;
     const camSize = apart ? player.cameraSize() : null;
     if (apart && !camSize) return setError("Could not read the camera's video");
     if (a?.before) {
@@ -426,59 +431,61 @@ export function ScreenRecordingEditor({
       const go = await a.before(name, apart).finally(() => (asking.current = false));
       if (!go) return;
     }
-    const ctl = new AbortController();
-    abort.current = ctl;
     const out = a ? exportSize(settings, look.shape, width, height) : outputSize(look.shape, width, height, 1080);
     const kept = trimOf(look, duration);
-    let handed = false;
-    try {
-      setError("");
-      setMaking({ step: "Exporting", pct: 0 });
-      const cam = look.camera ?? defaultCamera();
-      const render = (seen: ScreenLook, size: { width: number; height: number }, step: string) =>
-        renderScreenVideo({
-          url: sourceRef.current.url,
-          cameraUrl: sourceRef.current.cameraUrl ?? undefined,
-          file: sourceRef.current.file,
-          cameraFile: sourceRef.current.cameraFile,
-          events,
-          look: seen,
-          faces: follower,
-          cursors: cursorImages,
-          ...size,
-          trim: look.trim ? kept : undefined,
-          ...(a ? { fps: settings.fps, bitrate: exportBitrate(size.width, size.height, settings.fps, settings.quality, settings.mbps) } : {}),
-          alpha: !a,
-          signal: ctl.signal,
-          onProgress: (p) => setMaking({ step, pct: Math.round(p * 100) }),
-        });
-      const blob = await render(apart ? { ...look, camera: { ...cam, layout: "hidden" } } : look, out, "Exporting");
-      if (ctl.signal.aborted) return;
-      let camera: Blob | undefined;
-      if (camSize) {
-        // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
-        const size = outputSize("source", camSize.width, camSize.height, Math.min(settings.short, camSize.width, camSize.height));
-        camera = await render({ ...look, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
-        if (ctl.signal.aborted) return;
+    const cam = look.camera ?? defaultCamera();
+    const curLook = look;
+    const curEvents = events;
+    const curFaces = follower;
+    const curCursors = cursorImages;
+    const curSettings = settings;
+    const curDownload = download;
+    setError("");
+    clearScreenExportError(href);
+    const started = startScreenExport({ href, title: meta.name }, async (progress, signal) => {
+      let handed = false;
+      try {
+        const render = (seen: ScreenLook, size: { width: number; height: number }, step: string) =>
+          renderScreenVideo({
+            url: src.url,
+            cameraUrl: src.cameraUrl ?? undefined,
+            file: src.file,
+            cameraFile: src.cameraFile,
+            events: curEvents,
+            look: seen,
+            faces: curFaces,
+            cursors: curCursors,
+            ...size,
+            trim: curLook.trim ? kept : undefined,
+            ...(a ? { fps: curSettings.fps, bitrate: exportBitrate(size.width, size.height, curSettings.fps, curSettings.quality, curSettings.mbps) } : {}),
+            alpha: !a,
+            signal,
+            onProgress: (p) => progress(step, p * 100),
+          });
+        const blob = await render(apart ? { ...curLook, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
+        if (signal.aborted) return;
+        let camera: Blob | undefined;
+        if (camSize) {
+          // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
+          const size = outputSize("source", camSize.width, camSize.height, Math.min(curSettings.short, camSize.width, camSize.height));
+          camera = await render({ ...curLook, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
+          if (signal.aborted) return;
+        }
+        if (!a) {
+          // the app asks where the video goes and writes it; the button counts along until it is there (Stop ends it)
+          const made = transparentVideoMade((part) => progress("Writing", part * 100), signal);
+          progress("Writing", 0);
+          curDownload?.(blob, alphaFileName(`${base} (transparent)`, out.width, out.height));
+          return await made;
+        }
+        await a.run({ blob, name, camera }, (step, pct) => progress(step, pct), signal);
+        handed = true;
+      } finally {
+        // stopped or failed before its video went: the place the app asked for waits for no other download
+        if (a?.before && !handed) tellRecorder("save-drop");
       }
-      if (!a) {
-        // the app asks where the video goes and writes it; the button counts along until it is there (Stop ends it)
-        const made = transparentVideoMade((part) => setMaking({ step: "Writing", pct: Math.round(part * 100) }), ctl.signal);
-        setMaking({ step: "Writing", pct: 0 });
-        download?.(blob, alphaFileName(`${base} (transparent)`, out.width, out.height));
-        return await made;
-      }
-      await a.run({ blob, name, camera }, (step, pct) => {
-        if (!ctl.signal.aborted) setMaking({ step, pct: Math.round(pct) });
-      }, ctl.signal);
-      handed = true;
-    } catch (e) {
-      if (!ctl.signal.aborted) setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setMaking(null);
-      // stopped or failed before its video went: the place the app asked for waits for no other download
-      if (a?.before && !handed) tellRecorder("save-drop");
-    }
+    });
+    if (!started && a?.before) tellRecorder("save-drop");
   };
 
   // no background (only where the see-through video can be made): one way out, at 1080p
@@ -489,28 +496,34 @@ export function ScreenRecordingEditor({
   const floor = look ? Math.ceil(zoomFloor(look, shape, source.cameraUrl ? (look.camera ?? defaultCamera()) : null) * 10 - 1e-6) / 10 : 1;
   const initial = useMemo(() => (events ? defaultLook(events, duration) : null), [events, duration]);
   const h = history.current;
+  const shownError = error || (exportError?.href === href ? exportError.message : "");
 
   const buttons = (
     <>
-      {error && look && (
-        <span className="max-w-md truncate text-xs text-red-400" title={error}>
-          {error}
+      {shownError && look && (
+        <span className="max-w-md truncate text-xs text-red-400" title={shownError}>
+          {shownError}
         </span>
       )}
       {extra}
       {making ? (
-        // the video is made in this window: the count is only a label, Stop its own button (a click on the count stopped it)
         <>
-          <span className="flex items-center gap-1.5 text-sm text-zinc-300" title="Made in this window: leaving this page stops it">
+          <span className="flex items-center gap-1.5 text-sm text-zinc-300" title="Keeps exporting in the background if you leave this page">
             <Loader2 className="size-4 animate-spin" /> {making.step} {making.pct}%
           </span>
-          <Button size="sm" variant="outline" onClick={() => abort.current?.abort()}>
+          <Button size="sm" variant="outline" onClick={stopScreenExport}>
             Stop
           </Button>
         </>
       ) : (
         <>
-          <Button size="sm" disabled={!look} onClick={() => setExporting(true)} className="bg-violet-600 text-white hover:bg-violet-500">
+          <Button
+            size="sm"
+            disabled={!look || !!otherExport}
+            title={otherExport ? `Wait for “${otherExport.title}” to finish exporting` : undefined}
+            onClick={() => setExporting(true)}
+            className="bg-violet-600 text-white hover:bg-violet-500"
+          >
             <Upload /> Export
           </Button>
           {look && events && kept && (

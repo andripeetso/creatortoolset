@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { confirmDialog } from "./dialogs";
+import { stopScreenExport, useScreenExport } from "./screen-export-jobs";
 
 /** The Mac app's screen recorder (apps/mac Recorder.swift): offered only where the app can record (macOS 15+;
  *  it sets <html data-mac-record>). Record buttons open its toolbar; recordings are local projects on this Mac
@@ -116,6 +117,7 @@ export async function throwAwayRecording(r: { id: string; name: string }): Promi
   if (!(await confirmDialog({ title: `Throw “${r.name}” away?`, body: "It goes to the Trash.", ok: "Throw away", danger: true, deleting: true })))
     return false;
   tellRecorder(`trash:${r.id}`);
+  if (useScreenExport.getState().job?.href === `/record/${r.id}`) stopScreenExport();
   return true;
 }
 

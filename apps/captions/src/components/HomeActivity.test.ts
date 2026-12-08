@@ -122,6 +122,23 @@ describe("activityLines", () => {
       expect([running.map((l) => l.reason), waiting]).toEqual([["Linux box is offline"], []]);
     }
   });
+
+  it("lists an in-window screen recording export under Running with progress, link, and Stop", () => {
+    const job = { href: "/record/rec-1", title: "Screen recording", step: "Exporting", pct: 37 };
+    const { running, waiting } = activityLines([], [], [], undefined, job);
+    expect(waiting).toEqual([]);
+    expect(running).toHaveLength(1);
+    expect(running[0]).toMatchObject({
+      key: "screen-export:/record/rec-1",
+      to: "/record/rec-1",
+      title: "Screen recording",
+      detail: "Exporting 37%",
+      icon: "running",
+      progress: 0.37,
+    });
+    expect(running[0]!.choices?.map((c) => c.label)).toEqual(["Stop"]);
+    expect(typeof running[0]!.choices?.[0]!.run).toBe("function");
+  });
 });
 
 describe("runningByTile", () => {
@@ -176,5 +193,10 @@ describe("runningByTile", () => {
     const chips = runningByTile([row("l", "/library", { reason: limit })], 0);
     expect(chips).toEqual({ "/library": { text: "until 5pm", title: limit, moving: false } });
     expect(runningByTile([row("r", "/library", { state: "ready" })], 0)).toEqual({});
+  });
+
+  it("lights up the Screen Recorder tile while a local recording exports", () => {
+    const chips = runningByTile([], 0, { href: "/record/rec-1", title: "Demo take", step: "Exporting", pct: 20 });
+    expect(chips["/record"]).toEqual({ text: "1 exporting", title: "Demo take", moving: true });
   });
 });

@@ -1,7 +1,7 @@
 import { ImportIndicator } from "./ImportIndicator";
 import { Fragment, type ReactNode } from "react";
-import { Link, useLocation } from "react-router";
-import { Check, ChevronDown, ChevronRight, House } from "lucide-react";
+import { Link, useLocation, useNavigate } from "react-router";
+import { Check, ChevronDown, ChevronRight, House, Loader2 } from "lucide-react";
 import { HistoryArrows, HomeLink } from "@/components/HomeLink";
 import { ChatModeButton } from "@/components/assistant/ChatModeButton";
 import { ConnectionPill } from "@/components/ConnectionPill";
@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useMe } from "@/lib/auth";
 import { isPhoneHub, toolsetHomePath } from "@/lib/mobile";
+import { useScreenExport } from "@/lib/screen-export-jobs";
 import { toolLayout, useOpenTool } from "@/lib/tools";
 import { cn } from "@/lib/utils";
 
@@ -84,6 +85,7 @@ export function AppBar({
         {/* the pill sits on the account button's corner on a phone, so it never takes the bar's room (PlanLimitPill) */}
         {account && (
           <span className="relative flex items-center gap-1.5 sm:gap-2">
+            <ScreenExportIndicator />
             <ImportIndicator />
             <ConnectionPill />
             <PlanLimitPill />
@@ -95,6 +97,26 @@ export function AppBar({
     {/* the page fades out directly under the bar once it has scrolled (index.css); below anything else that sticks */}
     <div aria-hidden data-appbar-fade className="fixed inset-x-0 top-[var(--bar-h)] z-[5] hidden sm:block" />
     </>
+  );
+}
+
+/** A screen recording export going on while the person is on another tool page (Home shows it in Activity, its own page in the editor bar). */
+function ScreenExportIndicator() {
+  const job = useScreenExport((s) => s.job);
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  if (!job || pathname === "/" || pathname === job.href) return null;
+  return (
+    <button
+      type="button"
+      role="status"
+      onClick={() => navigate(job.href)}
+      className="hidden max-w-[18rem] items-center gap-1.5 truncate rounded-full border px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
+      title={`${job.title} — ${job.step} ${job.pct}%`}
+    >
+      <Loader2 className="size-3 shrink-0 animate-spin" />
+      <span className="truncate">{job.step} {job.pct}%</span>
+    </button>
   );
 }
 

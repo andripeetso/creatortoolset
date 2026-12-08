@@ -239,6 +239,9 @@ function Review({
   reload: () => Promise<void>;
 }) {
   const { asset, manage } = view;
+  const navigate = useNavigate();
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   const [comparing, setComparing] = useState(false);
   // a screen recording from the Mac app: its Zoom & pointer editor (components/ScreenRecordingEditor.tsx)
   const [screenEditor, setScreenEditor] = useState(false);
@@ -1026,6 +1029,7 @@ function Review({
           key={`${asset.id}:${version.n}`}
           source={reviewSource(asset.id, version, play.src)}
           meta={{ name: version.name, duration: version.duration, width: version.width, height: version.height }}
+          href={`/review/${asset.id}`}
           onClose={() => setScreenEditor(false)}
           actions={[
             {
@@ -1034,9 +1038,16 @@ function Review({
               title: "Renders it on this computer and adds it to this video as the next version",
               run: async ({ blob, name }, progress) => {
                 const made = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct), { assetId: asset.id });
-                setScreenEditor(false);
                 const top = made.versions.at(-1);
-                void reload().then(() => top && pickVersion(top.n));
+                if (mounted.current && window.location.pathname === `/review/${asset.id}`) {
+                  setScreenEditor(false);
+                  void reload().then(() => top && pickVersion(top.n));
+                } else {
+                  void reload();
+                  toast.success("New version uploaded to Review", {
+                    action: { label: "Open", onClick: () => navigate(`/review/${asset.id}${top ? `?v=${top.n}` : ""}`) },
+                  });
+                }
               },
             },
           ]}

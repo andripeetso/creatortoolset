@@ -1443,8 +1443,11 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
             if let window = webView.window { panel.beginSheetModal(for: window, completionHandler: chosen) } else { panel.begin(completionHandler: chosen) }
             return
         }
-        // the page's next video after the ask is that export (one at a time; WebKit may change the name it was asked with)
-        if let place = exportPlace, suggestedFilename.lowercased().hasSuffix(".mp4") {
+        // the page's next blob video after the ask is that export (one at a time; WebKit may change the name it was asked with;
+        // HTTP downloads from Review/Library on other pages must not steal this slot while the export renders in the background)
+        if let place = exportPlace,
+           (download.originalRequest?.url?.scheme ?? response.url?.scheme) == "blob",
+           suggestedFilename.lowercased().hasSuffix(".mp4") {
             exportPlace = nil
             try? FileManager.default.removeItem(at: place.url)   // the panel asked before replacing it
             plainDownloads[download] = place.url

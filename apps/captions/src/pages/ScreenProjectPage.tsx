@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Navigate, useNavigate, useParams } from "react-router";
+import { toast } from "sonner";
 import { ChevronDown, Clapperboard, FolderOpen, Layers, Loader2, Send, Trash2 } from "lucide-react";
 import { AppBar } from "@/components/AppBar";
 import { Button } from "@/components/ui/button";
@@ -127,7 +128,9 @@ export default function ScreenProjectPage() {
       done += p.blob.size;
     }
     signal?.throwIfAborted();   // Stop while it was filed: the person stays here
-    navigate(`/editor?new=1&name=${encodeURIComponent(rec?.name ?? "")}`, { state: { pick } });
+    const editorUrl = `/editor?new=1&name=${encodeURIComponent(rec?.name ?? "")}`;
+    if (window.location.pathname === `/record/${rec?.id}`) navigate(editorUrl, { state: { pick } });
+    else toast.success("Ready for the AI Editor", { action: { label: "Open", onClick: () => navigate(editorUrl, { state: { pick } }) } });
   };
   /** The menu's Send to Editor: the recording as it was made, the screen (with the voice) and the camera as two clips. */
   const sendToEditor = async () => {
@@ -209,7 +212,8 @@ export default function ScreenProjectPage() {
         signal.throwIfAborted();
         if (camera) await uploadReviewFile(new File([camera], `${rec?.name ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct));
         signal.throwIfAborted();   // shortcut: Stop does not stop this upload itself (uploadReviewFile takes no signal), only the move to Review
-        navigate(`/review/${asset.id}`);
+        if (window.location.pathname === `/record/${rec?.id}`) navigate(`/review/${asset.id}`);
+        else toast.success("Uploaded to Review", { action: { label: "Open", onClick: () => navigate(`/review/${asset.id}`) } });
       },
     },
   ];
@@ -234,6 +238,7 @@ export default function ScreenProjectPage() {
           actions={actions}
           download={download}
           cameraApart
+          href={`/record/${rec.id}`}
           extra={
             <>
             <Button
