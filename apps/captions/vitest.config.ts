@@ -110,6 +110,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // a Mac running the suite is usually also running the apps people use: leave it half its cores (Linux and CI keep all)
+    maxWorkers: process.platform === "darwin" ? "50%" : undefined,
     globalSetup: "./vitest.tmp.ts",
     setupFiles: ["./vitest.server-work.ts"],
     // No free-disk reserve in tests: the test machine's temp disk may be a small one that other runs fill (a /tmp in
