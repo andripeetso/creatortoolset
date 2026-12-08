@@ -196,7 +196,7 @@ describe("mayReceive: original bytes only where somebody chose to send them", ()
     // Mac app remote send: true + finals: true under footage upload none creates Finals and files the new asset there
     d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_mac_fin', 'tinyacrobatics', 'MF', 'local', '{"upload":"none"}', 0)`).run();
     const { device } = pairDevice("tinyacrobatics", "Finals Mac");
-    setDeviceWork(device.id, { v: 2, caps: ["library"], proof: true });
+    setDeviceWork(device.id, { v: 2, steps: [], library: true, proof: true });
     const macSend = await app.request("/api/library/lib_mac_fin/uploads", {
       method: "POST",
       headers: { "content-type": "application/json" },
