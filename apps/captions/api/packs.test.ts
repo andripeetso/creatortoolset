@@ -352,10 +352,11 @@ describe("which projects a pack reaches", () => {
 describe("Storytelling frameworks as a default", () => {
   it("links the frameworks the person already has by name, copies none, and brings no deleted one back", async () => {
     const { createUser } = await import("./users");
-    const { ensureDefaults, listInstalled } = await import("./lib/packs");
+    const { ensureDefaults, indexFrameworkWrite, listInstalled } = await import("./lib/packs");
     createUser("seeded", "secret-pass");
     const mine = { id: "aaaaaaaa-0000-4000-8000-000000000001", owner: "seeded", name: "SCQA", role: "argument", summary: "x", steps: ["a"], whenToUse: "y", createdAt: 1, updatedAt: 1 };
     writeFileSync(path.join(fwDir, `${mine.id}.json`), JSON.stringify(mine));
+    await indexFrameworkWrite(mine.id, mine.owner);
     const before = frameworks().length;
     await ensureDefaults("seeded", ["storytelling-basics"]);
     const st = (await listInstalled("seeded")).find((p) => p.id === "storytelling-basics")!;
@@ -474,12 +475,12 @@ describe("a run with files or tools", () => {
     expect(isTrustedFramework({ ...base, from: { pack: "unknown-pack", version: "1.0.0" } }, shipped as never)).toBe(false);
   });
 
-  it("ownFrameworks uses SQLite framework-owner-index.db with backfill, write-through, and external file reconciliation", async () => {
-    const { mkdirSync, rmSync } = await import("node:fs");
-    const { closeFrameworkOwnerIndex, ownFrameworks } = await import("./lib/packs");
+  it("ownFrameworks uses SQLite framework-owner-index.db with one-time backfill, write-through, and read-only steady state", async () => {
+    const { mkdirSync, rmSync, statSync } = await import("node:fs");
+    const { closeFrameworkOwnerIndex, indexFrameworkDelete, indexFrameworkWrite, ownFrameworks } = await import("./lib/packs");
 
     mkdirSync(fwDir, { recursive: true });
-    // Write pre-existing frameworks for two owners directly on disk (simulating workshop.ts writes)
+    // Write pre-existing frameworks for two owners directly on disk (simulating pre-index state)
     const fwAlice = {
       id: "fw-idx-alice-1",
       owner: "idx-alice",
@@ -505,15 +506,16 @@ describe("a run with files or tools", () => {
     writeFileSync(path.join(fwDir, `${fwAlice.id}.json`), JSON.stringify(fwAlice));
     writeFileSync(path.join(fwDir, `${fwBob.id}.json`), JSON.stringify(fwBob));
 
-    // Cold-start backfill from disk populates framework-owner-index.db
+    // Cold-start backfill from disk populates framework-owner-index.db once
+    const dbPath = path.join(dataDir, "packs", "framework-owner-index.db");
     closeFrameworkOwnerIndex();
-    rmSync(path.join(dataDir, "packs", "framework-owner-index.db"), { force: true });
-    rmSync(path.join(dataDir, "packs", "framework-owner-index.db-wal"), { force: true });
-    rmSync(path.join(dataDir, "packs", "framework-owner-index.db-shm"), { force: true });
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
 
     const aliceList = await ownFrameworks("idx-alice");
     expect(aliceList.map((f) => f.id)).toEqual([fwAlice.id]);
-    expect(existsSync(path.join(dataDir, "packs", "framework-owner-index.db"))).toBe(true);
+    expect(existsSync(dbPath)).toBe(true);
 
     // Write-through via installPack & removePack stays in sync with ownFrameworks
     const p = checkPack(pack("1.0.0", { id: "idx-pack", frameworks: [
@@ -524,15 +526,26 @@ describe("a run with files or tools", () => {
     await removePack("idx-alice", "idx-pack");
     expect((await ownFrameworks("idx-alice")).map((f) => f.name)).toEqual(["Alice Arc"]);
 
-    // External add, edit, and delete are reconciled incrementally
+    // Steady-state reads never scan the directory or write to framework-owner-index.db
+    const unindexed = { ...fwAlice, id: "fw-idx-unindexed", name: "Unindexed" };
+    writeFileSync(path.join(fwDir, `${unindexed.id}.json`), JSON.stringify(unindexed));
+    const mtimeBefore = statSync(dbPath).mtimeMs;
+    expect((await ownFrameworks("idx-alice")).map((f) => f.id)).toEqual([fwAlice.id]);
+    expect(statSync(dbPath).mtimeMs).toBe(mtimeBefore);
+    rmSync(path.join(fwDir, `${unindexed.id}.json`), { force: true });
+
+    // Write-through via indexFrameworkWrite & indexFrameworkDelete (used by workshop.ts) stays in sync
     const fwAlice2 = { ...fwAlice, id: "fw-idx-alice-2", name: "Alice Second" };
     writeFileSync(path.join(fwDir, `${fwAlice2.id}.json`), JSON.stringify(fwAlice2));
+    await indexFrameworkWrite(fwAlice2.id, fwAlice2.owner);
     expect((await ownFrameworks("idx-alice")).map((f) => f.id).sort()).toEqual(["fw-idx-alice-1", "fw-idx-alice-2"]);
 
     writeFileSync(path.join(fwDir, `${fwAlice2.id}.json`), JSON.stringify({ ...fwAlice2, name: "Alice Renamed", updatedAt: 20 }));
+    await indexFrameworkWrite(fwAlice2.id, fwAlice2.owner);
     expect((await ownFrameworks("idx-alice")).find((f) => f.id === fwAlice2.id)?.name).toBe("Alice Renamed");
 
     rmSync(path.join(fwDir, `${fwAlice2.id}.json`), { force: true });
+    indexFrameworkDelete(fwAlice2.id);
     expect((await ownFrameworks("idx-alice")).map((f) => f.id)).toEqual([fwAlice.id]);
     expect((await ownFrameworks("idx-bob")).map((f) => f.id)).toEqual([fwBob.id]);
   });

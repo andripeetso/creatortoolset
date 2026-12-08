@@ -488,15 +488,19 @@ describe("work that ends lets the chat go on by itself (resume)", () => {
     const before = open.messages.length;
 
     noteAction("rita", replyId, {
-      kind: "library",
+      kind: "projects",
+      workspace: "ws-tiny",
+      workspaceName: "Tiny Acrobatics",
+      device: null,
+      path: "/Tiny Acrobatics/Project files",
       title: "Pick a folder",
-      why: "Needs a library folder first",
+      line: "Needs a library folder first",
       actions: [{ id: "retry", label: "Try again" }],
     });
-    expect((await messagesOf(cookie)).at(-1)!.action?.kind).toBe("library");
+    expect((await messagesOf(cookie)).at(-1)!.action?.kind).toBe("projects");
 
     // Goal is reached while the reply is still thinking: card clears immediately, no double turn starts yet
-    actionDone("rita", (a) => a.kind === "library", {
+    actionDone("rita", (a) => a.kind === "projects", {
       say: (ask) => `Library is ready now. Carry on: ${ask}`,
       url: "https://tiny.example",
       admin: false,

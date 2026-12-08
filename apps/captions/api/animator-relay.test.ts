@@ -17,6 +17,7 @@ const {
   animatorCliJob,
   clearInterruptedAnimatorRelay,
   interruptedAnimatorRelays,
+  reconcileAnimatorRelay,
   reloadAnimatorRelayForTest,
   runAnimatorBuild,
 } = await import("./animator-relay");
@@ -79,8 +80,17 @@ describe("animator relay persistence across restarts", () => {
     persisted.pending[String(id2)]!.outClipPath = orphanPart;
     writeFileSync(stateFile, JSON.stringify(persisted));
 
-    // 3. Simulate a server restart under a new boot ID
-    reloadAnimatorRelayForTest();
+    // 3. Simulate a server restart under a new boot ID WITHOUT running startup reconciliation yet
+    reloadAnimatorRelayForTest(false);
+    // Read-only polling/inspection must not mutate disk or delete orphaned files
+    expect(animatorCliJob.waits("tiny", mac.device.id)).toBe(false);
+    expect(interruptedAnimatorRelays("tiny", "anim-2")).toEqual([]);
+    expect(existsSync(inputFile2)).toBe(true);
+    expect(existsSync(orphanPart)).toBe(true);
+
+    // Explicit startup reconciliation cleans up orphans once and is idempotent on repeat calls
+    expect(reconcileAnimatorRelay()).toBe(1);
+    expect(reconcileAnimatorRelay()).toBe(0);
 
     // Orphaned relay temp files were cleaned up and the task is recorded as interrupted
     expect(existsSync(inputFile2)).toBe(false);

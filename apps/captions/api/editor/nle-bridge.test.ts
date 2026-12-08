@@ -408,4 +408,67 @@ describe("SQLite-backed NLE bridge queue", () => {
       resetNleBridgeForTest();
     }
   });
+
+  it("enforces workspace-level viewer/read-only permissions on GET /page and POST /wait (kind: run)", async () => {
+    const { addMember, createWorkspace, updateMember } = await import("../lib/workspaces");
+    const tinyWs = ((await (
+      await app.request("/api/workshop/projects", json({ name: "Tiny Acrobatics Viewer" }, { cookie }))
+    ).json()) as { id: string }).id;
+    const ws = createWorkspace("nle-ana", "Tiny Acrobatics Team");
+    createUser("nle-viewer", "password1");
+    addMember(ws, "nle-viewer");
+    // Workspace-scoped viewer role (account-level user.read is empty, so account has editor access)
+    updateMember(ws, "nle-viewer", "owner", {
+      rbacRole: "viewer",
+      workspaces: [tinyWs],
+      workspaceRoles: { [tinyWs]: { role: "viewer" } },
+    });
+    const viewerMac = pairDevice("nle-viewer", "Viewer Mac");
+    await saveSettings(
+      { ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: viewerMac.device.id }] },
+      "nle-viewer",
+    );
+
+    const viewerCookie = (
+      await app.request("/api/auth/login", json({ username: "nle-viewer", password: "password1" }))
+    ).headers
+      .get("set-cookie")!
+      .split(";")[0]!;
+
+    const { id: chatId } = (await (
+      await app.request("/api/assistant/chats", { method: "POST", headers: { cookie: viewerCookie } })
+    ).json()) as { id: string };
+    const sent = await app.request(
+      `/api/assistant/chats/${chatId}/turn`,
+      json(
+        { text: "Check timeline", context: { path: "/editor/edit-1/v1", title: "Editor", client: CLIENT }, workspace: tinyWs },
+        { cookie: viewerCookie },
+      ),
+    );
+    expect(sent.status).toBe(202);
+    const chat = (await (await app.request(`/api/assistant/chats/${chatId}`, { headers: { cookie: viewerCookie } })).json()) as {
+      messages: Array<{ id: string }>;
+    };
+    const replyId = chat.messages.at(-1)!.id;
+    const viewerToken = `Bearer ${mintJobToken("nle-viewer", replyId)}`;
+    try {
+      const pageRes = await app.request("/api/editor/nle/page", {
+        headers: { cookie: viewerCookie, authorization: viewerToken, "x-ct-workspace": tinyWs },
+      });
+      expect(pageRes.status).toBe(200);
+      expect(await pageRes.json()).toMatchObject({ canEdit: false });
+
+      const runRes = await app.request(
+        "/api/editor/nle/wait",
+        json(
+          { kind: "run", commands: [{ id: "start" }] },
+          { cookie: viewerCookie, authorization: viewerToken, "x-ct-workspace": tinyWs },
+        ),
+      );
+      expect(runRes.status).toBe(403);
+      expect((await runRes.json()) as { error: string }).toMatchObject({ error: expect.stringContaining("read-only") });
+    } finally {
+      await app.request("/api/assistant/stop", json({ reply: replyId }, { cookie: viewerCookie }));
+    }
+  });
 });

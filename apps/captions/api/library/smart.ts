@@ -371,13 +371,6 @@ export function sortFolder(
   sorting.set(folderId, me);
   const done = new Set<string>(resumedDoneIds ?? []);
   const actor: Who = { username: who.username, role: who.role };
-  upsertPendingSort({
-    libraryId,
-    folderId,
-    who: actor,
-    workspace: typeof context === "string" ? context : "",
-    doneIds: [...done],
-  });
   let completed = false;
   return (async () => {
     const workspace = await context;

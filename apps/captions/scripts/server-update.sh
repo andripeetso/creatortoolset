@@ -65,8 +65,10 @@ if ! idle; then
 fi
 note "updating to $(git rev-parse --short "$new")"
 status "$behind" false
+git config creatortoolset.running "$running"
 if ! { git merge -q --ff-only "$new" && docker compose build; }; then
   note "the build failed"
+  git reset -q --hard "$running"
   git config creatortoolset.failed "$new"
   done_
   status "$behind" true
@@ -86,6 +88,7 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 if ! data "b=\"\$DATA_DIR/backups/$stamp\"; mkdir -p \"\$b\" && for f in server-work.json storage offline; do [ ! -e \"\$DATA_DIR/\$f\" ] || cp -R \"\$DATA_DIR/\$f\" \"\$b/\"; done" ||
   ! app node -e "const d=process.env.DATA_DIR,f=d+'/library/library.db';if(require('fs').existsSync(f))new (require('node:sqlite').DatabaseSync)(f).exec(\"VACUUM INTO '\"+d+'/backups/$stamp/library.db'+\"'\")"; then
   note "the backup before the update failed"
+  git reset -q --hard "$running"
   git config creatortoolset.failed "$new"
   done_
   status "$behind" true

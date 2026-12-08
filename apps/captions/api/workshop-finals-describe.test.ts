@@ -407,7 +407,8 @@ describe("Finals & Workshop multi-version describe routes", () => {
       releaseBusyTurn();
       for (let i = 0; i < 80; i++) {
         const doc = JSON.parse(readFileSync(s.docPath, "utf8")) as { captions?: Record<string, { text: string }> };
-        if (doc.captions?.pci_busy_1?.text) break;
+        const askedNow = libraryDb().prepare("SELECT describe_asked_at AS t FROM piece_items WHERE id = 'pci_busy_1'").get() as { t: number | null };
+        if (doc.captions?.pci_busy_1?.text && askedNow?.t) break;
         await new Promise((r) => setTimeout(r, 20));
       }
       const afterDoc = JSON.parse(readFileSync(s.docPath, "utf8")) as { captions?: Record<string, { text: string }> };

@@ -1,10 +1,11 @@
 import type { Context } from "hono";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { requestBodyStream } from "./incoming";
+import { reserveUpload } from "./upload-reserve";
 
 /**
  * Resumable chunked uploads (Video Notes, Review): the browser POSTs 16 MB
@@ -58,6 +59,33 @@ export async function readUploadState<T extends UploadState = UploadState>(
   }
 }
 
+async function scanPendingDir(dir: string, depth: number): Promise<number> {
+  const state = await readUploadState(dir);
+  if (state) {
+    const entries = await readdir(dir).catch(() => [] as string[]);
+    let written = 0;
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const st = await stat(path.join(dir, name)).catch(() => null);
+      if (st?.isFile()) written += st.size;
+    }
+    return Math.max(0, state.total - written);
+  }
+  if (depth <= 0) return 0;
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  let total = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    total += await scanPendingDir(path.join(dir, entry.name), depth - 1);
+  }
+  return total;
+}
+
+/** Remaining bytes promised by in-progress multi-part uploads under `uploadsRoot` (`state.json` total minus already-written parts). */
+export async function pendingUploadBytes(uploadsRoot: string): Promise<number> {
+  return scanPendingDir(uploadsRoot, 3);
+}
+
 /** Parts already stored whole: a browser resuming an upload skips them. */
 export async function receivedParts(dir: string, state: UploadState): Promise<number[]> {
   const count = partCount(state.total, state.partSize);
@@ -97,6 +125,7 @@ export async function receivePart(
   dir: string,
   user: { username: string; role: string },
   fromState = false,
+  diskKey = dir,
 ): Promise<Response> {
   const partNumber = Number(c.req.param("partNumber"));
   if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
@@ -121,6 +150,11 @@ export async function receivePart(
   if (partNumber > partCount(state.total, state.partSize)) {
     return c.json({ error: "Invalid part" }, 400);
   }
+  const key = diskKey || dir;
+  const reserve = reserveUpload({ diskKey: key, bytes: contentLength, freeBytes: await freeBytes(key) });
+  if (!reserve.ok) {
+    return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
+  }
   const finalPath = path.join(dir, String(partNumber));
   const tmpPath = `${finalPath}.tmp-${process.pid}-${randomUUID()}`;
   try {
@@ -135,6 +169,8 @@ export async function receivePart(
   } catch (e) {
     await rm(tmpPath, { force: true }).catch(() => {});
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
+  } finally {
+    reserve.release();
   }
 }
 
@@ -143,6 +179,7 @@ export async function assembleParts(
   dir: string,
   dest: string,
   state: UploadState,
+  diskKey = path.dirname(dest),
 ): Promise<void> {
   const count = partCount(state.total, state.partSize);
   for (let n = 1; n <= count; n++) {
@@ -155,6 +192,12 @@ export async function assembleParts(
   if (count === 1) {
     await rename(path.join(dir, "1"), dest);
   } else {
+    const key = diskKey || path.dirname(dest);
+    const free = await freeBytes(key).catch(() => freeBytes(dir));
+    const reserve = reserveUpload({ diskKey: key, bytes: state.total, freeBytes: free });
+    if (!reserve.ok) {
+      throw Object.assign(new Error("Not enough free disk space for this upload"), { status: 507 as const });
+    }
     const tmp = `${dest}.assemble-${process.pid}-${randomUUID()}`;
     const out = createWriteStream(tmp, { highWaterMark: 1024 * 1024 });
     try {
@@ -175,6 +218,8 @@ export async function assembleParts(
     } catch (e) {
       await rm(tmp, { force: true }).catch(() => {});
       throw e;
+    } finally {
+      reserve.release();
     }
   }
   await rm(dir, { recursive: true, force: true }).catch(() => {});

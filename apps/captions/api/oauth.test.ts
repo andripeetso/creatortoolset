@@ -233,6 +233,25 @@ it("a sign-in's key lasts 90 days, then the AI app is challenged to sign in agai
   expect(late.headers.get("www-authenticate")).toBeTruthy();
 });
 
+it("truncates long redirect hosts to 60 chars and deduplicates long AI key names on reconnect", async () => {
+  const longHost = `${"a".repeat(55)}.example.com`;
+  expect(longHost.length).toBeGreaterThan(60);
+  const reg = (await (
+    await register({ client_name: "Claude", redirect_uris: [`https://${longHost}/oauth/callback`] })
+  ).json()) as { client_name: string };
+  expect(reg.client_name).toBe(longHost.slice(0, 60));
+  expect(reg.client_name.length).toBe(60);
+
+  const owner = findUser("oauthowner")!;
+  const longName = `Tiny Acrobatics ${"x".repeat(70)}`;
+  const k1 = newAiKey(owner, longName, true).key;
+  const k2 = newAiKey(owner, longName, true).key;
+  const matching = owner.aiKeys!.filter((k) => k.oauth && k.name === longName.trim().slice(0, 60));
+  expect(matching).toHaveLength(1);
+  expect((await mcp(`Bearer ${k1}`)).status).toBe(401);
+  expect((await mcp(`Bearer ${k2}`)).status).toBe(200);
+});
+
 describe("OAuth refresh tokens", () => {
   const refresh = (body: Record<string, string>, headers: Record<string, string> = {}) =>
     app.request("/api/oauth/token", {

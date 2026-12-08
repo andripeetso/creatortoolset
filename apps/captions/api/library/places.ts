@@ -250,17 +250,15 @@ const BACKFILL_BATCH = 500;
 
 /**
  * Deterministic stamp of the disk report used to resolve roots for `(device, owner)`: changes whenever the
- * device's report timestamp or reported disks change (or an uploader's network disks change when `device` is null),
- * so unresolved versions are skipped until a newer report arrives and automatically retried when one does.
+ * device's reported disks change (or an uploader's network disks change when `device` is null),
+ * so unresolved versions are skipped across identical heartbeats and automatically retried when disks change.
  */
 function reportStateFor(device: string | null, owner: string): { stamp: string; disks: Disk[] } {
   if (device) {
     const dev = deviceOf(device);
-    const at = dev?.report?.at ?? 0;
     const disks = dev?.report?.machine?.disks ?? [];
     const sig = JSON.stringify({
       device,
-      at,
       disks: disks.map((k) => [k.path, k.uuid ?? "", k.fs ?? "", k.server ?? "", k.share ?? "", !!k.away, !!k.network]),
     });
     return { stamp: `d:${createHash("sha256").update(sig).digest("hex").slice(0, 16)}`, disks };
@@ -270,7 +268,6 @@ function reportStateFor(device: string | null, owner: string): { stamp: string; 
   const sig = JSON.stringify(
     devs.map((x) => [
       x.id,
-      x.report?.at ?? 0,
       (x.report?.machine?.disks ?? [])
         .filter((k) => k.network)
         .map((k) => [k.path, k.uuid ?? "", k.fs ?? "", k.server ?? "", k.share ?? "", !!k.away]),

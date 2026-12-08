@@ -91,7 +91,7 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
   const exportsFolder = folders.find((f) => f.role === "library");
   const projects = exportsFolder && folders.find((f) => f.role === "projects" && f.origin.host === exportsFolder.origin.host);
   const shared = projects && exportsFolder && parent(projects) === parent(exportsFolder) ? parent(projects) : undefined;
-  const base = shared && sources.some((f) => f.origin.host === exportsFolder.origin.host && parent(f) === shared) ? shared : undefined;
+  const base = shared && exportsFolder && sources.some((f) => f.origin.host === exportsFolder.origin.host && parent(f) === shared) ? shared : undefined;
   // auto-unroll when any folder needs attention (not found, needs OK, drive away) so Re-point / Remove are immediately visible
   const hasProblem = folders.some((f) => !!f.error || (!!f.folderState && f.folderState !== "ok"));
   const open = unrolled ?? hasProblem;

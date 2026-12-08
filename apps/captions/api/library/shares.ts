@@ -174,7 +174,9 @@ async function shareContainsVersion(s: ShareDb, versionId: string): Promise<bool
     }
   }
   if (!row) return false;
-  return canSee(viewerOf(s.created_by, s.library_id), assetRef(s.library_id, row.asset_id, versionId));
+  const viewer = viewerOf(s.created_by, s.library_id);
+  if (!viewer) return false;
+  return canSee(viewer, assetRef(s.library_id, row.asset_id, versionId));
 }
 
 /** A card as a link's visitor sees it: media URLs on the share route, the original only with scope download. */

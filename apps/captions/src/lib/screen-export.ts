@@ -367,9 +367,15 @@ export async function renderScreenVideo(opts: {
     if (!conversion.isValid || !conversion.utilizedTracks.some((t) => t.isVideoTrack())) {
       throw new Error(`This browser can't make the video (${conversion.discardedTracks.map((d) => d.reason).join(", ") || "no H.264 encoder"})`);
     }
-    opts.signal?.addEventListener("abort", () => void conversion.cancel());
-    conversion.onProgress = opts.onProgress;
-    await conversion.execute();
+    if (opts.signal?.aborted) throw new Error("The export was cancelled");
+    const onAbort = () => void conversion.cancel();
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      conversion.onProgress = opts.onProgress;
+      await conversion.execute();
+    } finally {
+      opts.signal?.removeEventListener("abort", onAbort);
+    }
     if (opts.signal?.aborted) throw new Error("The export was cancelled");
     const blob = await exportTarget.result();
     completed = true;

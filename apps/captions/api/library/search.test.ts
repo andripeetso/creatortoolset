@@ -416,3 +416,17 @@ describe("Caption Studio open remembers project per (version, account) and inher
     expect(recreated.projectId).not.toBe(fresh.projectId);
   });
 });
+
+describe("read routes never mutate assets.has_review", () => {
+  it("GET /assets/:assetId and GET /search do not write to assets.has_review on read", async () => {
+    const d = libraryDb();
+    await seed("ast-readonly-rev", "Readonly check clip");
+    d.prepare("UPDATE assets SET has_review = NULL WHERE id = 'ast-readonly-rev'").run();
+
+    expect((await get("local", "/api/library/lib_a/assets/ast-readonly-rev")).status).toBe(200);
+    expect((await get("local", "/api/library/lib_a/search?q=Readonly")).status).toBe(200);
+
+    const row = d.prepare("SELECT has_review FROM assets WHERE id = 'ast-readonly-rev'").get() as { has_review: number | null };
+    expect(row.has_review).toBeNull();
+  });
+});

@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
 import { env } from "./lib/env";
-import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, partsStatus, readUploadState, receivedParts, receivePart, startUpload } from "./lib/uploads";
+import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, partsStatus, pendingUploadBytes, readUploadState, receivedParts, receivePart, startUpload } from "./lib/uploads";
 import { reserveUpload } from "./lib/upload-reserve";
 import { mayChange, mayUse, type SessionUser } from "./users";
 import { notesFromFile } from "./clips";
@@ -42,7 +42,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Footage only: a video or a recording's sound. */
 export const isMedia = (mime: string, name: string) => /^(video|audio)\//.test(mime) || /\.(mp4|mov|m4v|webm|mkv|avi|mp3|m4a|wav|aac|ogg)$/i.test(name);
 
-const rootOf = (user: string) => path.join(env.dataDir, "assistant", "files", user);
+const uploadsRoot = () => path.join(env.dataDir, "assistant", "files");
+const rootOf = (user: string) => path.join(uploadsRoot(), user);
 const dirOf = (user: string, id: string) => path.join(rootOf(user), id);
 /** Where a dropped file is kept (a plug-in hands it on, e.g. to a Mac that fetches it). */
 export const fileOf = (user: string, id: string) => path.join(dirOf(user, id), "file");
@@ -77,7 +78,7 @@ export async function sweep(user: string): Promise<void> {
 
 /** Every account's sweep (boot.ts runs it at start and every hour). */
 export async function sweepAll(): Promise<void> {
-  const root = path.join(env.dataDir, "assistant", "files");
+  const root = uploadsRoot();
   for (const user of await readdir(root).catch(() => [] as string[])) await sweep(user);
 }
 
@@ -89,6 +90,13 @@ export async function removeFile(user: string, id: string): Promise<boolean> {
   return true;
 }
 
+let initGate: Promise<unknown> = Promise.resolve();
+function withInitLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = initGate.then(fn, fn);
+  initGate = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 assistantFilesApp.post("/", async (c) => {
   const user = c.get("user");
   const b = (await c.req.json().catch(() => null)) as { name?: unknown; mime?: unknown; size?: unknown } | null;
@@ -97,18 +105,21 @@ assistantFilesApp.post("/", async (c) => {
   const mime = (typeof b?.mime === "string" ? b.mime : "").slice(0, 80);
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) return c.json({ error: "Invalid size" }, 400);
   if (!isMedia(mime, name)) return c.json({ error: `${name} isn't a video or a recording` }, 400);
-  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: await freeBytes(env.dataDir) });
-  if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
-  try {
+  return withInitLock(async () => {
     await sweep(user.username);
-    const id = randomUUID();
-    // the type it is kept and later served under: a footage type, else the name's (never what an upload claims, e.g. text/html)
-    const type = /^(video|audio)\/[\w.+-]+$/.test(mime) ? mime : mimeOf(name);
-    await startUpload(path.join(dirOf(user.username, id), "parts"), { total: size, partSize: PART_SIZE, name, mime: type, owner: user.username });
-    return c.json({ id, partSize: PART_SIZE });
-  } finally {
-    reserve.release();
-  }
+    const [free, pending] = await Promise.all([freeBytes(env.dataDir), pendingUploadBytes(uploadsRoot())]);
+    const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: Math.max(0, free - pending) });
+    if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
+    try {
+      const id = randomUUID();
+      // the type it is kept and later served under: a footage type, else the name's (never what an upload claims, e.g. text/html)
+      const type = /^(video|audio)\/[\w.+-]+$/.test(mime) ? mime : mimeOf(name);
+      await startUpload(path.join(dirOf(user.username, id), "parts"), { total: size, partSize: PART_SIZE, name, mime: type, owner: user.username });
+      return c.json({ id, partSize: PART_SIZE });
+    } finally {
+      reserve.release();
+    }
+  });
 });
 
 /** The X on a file: its upload stops being kept, parts or the finished file (own account only). */
@@ -124,7 +135,7 @@ assistantFilesApp.post("/:id/parts/:partNumber", async (c) => {
   const id = c.req.param("id");
   if (!UUID.test(id)) return c.json({ error: "Invalid part" }, 400);
   const user = c.get("user").username;
-  const r = await receivePart(c, path.join(dirOf(user, id), "parts"), c.get("user"));
+  const r = await receivePart(c, path.join(dirOf(user, id), "parts"), c.get("user"), false, env.dataDir);
   // the last part joins the file: a phone locked before it can say /complete still gets its video in
   if (r.status === 200 && (await allPartsIn(user, id))) void finishUpload(user, id);
   return r;
@@ -137,8 +148,8 @@ assistantFilesApp.post("/:id/parts/:partNumber", async (c) => {
 /** Told once a dropped file is whole: assistant.ts marks the messages that carry it, a plug-in starts what waited for it. */
 export const onFileIn: Array<(user: string, file: AssistantFile) => void> = [];
 
-const finishing = new Map<string, Promise<AssistantFile | { error: string; status: 400 | 409 }>>();
-export function finishUpload(user: string, id: string): Promise<AssistantFile | { error: string; status: 400 | 409 }> {
+const finishing = new Map<string, Promise<AssistantFile | { error: string; status: 400 | 409 | 507 }>>();
+export function finishUpload(user: string, id: string): Promise<AssistantFile | { error: string; status: 400 | 409 | 507 }> {
   const key = `${user}/${id}`;
   const running = finishing.get(key);
   if (running) return running;
@@ -149,9 +160,10 @@ export function finishUpload(user: string, id: string): Promise<AssistantFile | 
     const state = parts ? await readUploadState(parts) : null;
     if (!state || state.owner !== user) return { error: "No upload in progress", status: 409 as const };
     try {
-      await assembleParts(parts, fileOf(user, id), state);
+      await assembleParts(parts, fileOf(user, id), state, env.dataDir);
     } catch (e) {
-      return { error: e instanceof Error ? e.message : String(e), status: 400 as const };
+      const status = (e as { status?: number })?.status === 507 ? (507 as const) : (400 as const);
+      return { error: e instanceof Error ? e.message : String(e), status };
     }
     const meta: AssistantFile = { id, name: state.name, mime: state.mime, size: state.total };
     await writeFile(path.join(dirOf(user, id), "meta.json"), JSON.stringify({ ...meta, at: Date.now() }), { mode: 0o600 });
@@ -224,7 +236,7 @@ export const uploadLinkApp = new Hono();
 uploadLinkApp.put("/:token/:partNumber", async (c) => {
   const link = await linkTarget(c.req.param("token"));
   if (!link) return c.json({ error: "This upload link has expired: ask for a new one" }, 404);
-  const r = await receivePart(c, path.join(dirOf(link.user, link.id), "parts"), { username: link.user, role: "user" }, true);
+  const r = await receivePart(c, path.join(dirOf(link.user, link.id), "parts"), { username: link.user, role: "user" }, true, env.dataDir);
   if (r.status !== 200) return r;
   if (await allPartsIn(link.user, link.id)) await finishUpload(link.user, link.id);
   return r;

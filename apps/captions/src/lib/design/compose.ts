@@ -213,27 +213,28 @@ export function maskedEach(ctx: Ctx, box: Area, mode: DesignMask, mask: (g: Ctx,
   const cut = before ? maskSheet(ctx, s, mode, mask) : null;
   if (!before || !cut) return false;
   const t = ctx.getTransform();
+  before.g.save();
+  before.g.setTransform(1, 0, 0, 1, 0, 0);
+  before.g.drawImage(ctx.canvas as CanvasImageSource, s.x, s.y, s.w, s.h, 0, 0, s.w, s.h);
+  before.g.restore();
+  lay(before.g, cut.canvas, "destination-out");
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.beginPath();
+  ctx.rect(s.x, s.y, s.w, s.h);
+  ctx.clip();
   for (const draw of items) {
-    clear(before.g, s);
-    before.g.save();
-    before.g.setTransform(1, 0, 0, 1, 0, 0);
-    before.g.drawImage(ctx.canvas as CanvasImageSource, s.x, s.y, s.w, s.h, 0, 0, s.w, s.h);
-    before.g.restore();
-    lay(before.g, cut.canvas, "destination-out");
     ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.beginPath();
-    ctx.rect(s.x, s.y, s.w, s.h);
-    ctx.clip();
     ctx.setTransform(t);
     draw(ctx);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = "destination-in";
-    ctx.drawImage(cut.canvas as CanvasImageSource, s.x, s.y);
-    ctx.globalCompositeOperation = "lighter";
-    ctx.drawImage(before.canvas as CanvasImageSource, s.x, s.y);
     ctx.restore();
   }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "destination-in";
+  ctx.drawImage(cut.canvas as CanvasImageSource, s.x, s.y);
+  ctx.globalCompositeOperation = "lighter";
+  ctx.drawImage(before.canvas as CanvasImageSource, s.x, s.y);
+  ctx.restore();
   return true;
 }

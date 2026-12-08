@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from "vitest";
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "library-trash-"));
 process.env.DATA_DIR = dir;
 const { libraryDb } = await import("./db");
-const { deleteVersions, emptyTrash, purgeTrashedPieces, sweepUnreferencedBlobs, trashHeld } = await import("./trash");
+const { deleteVersions, emptyTrash, purgeTrashedPieces, trashHeld } = await import("./trash");
 const { energyFile, loudFile } = await import("../editor/analyze");
 const { eyelineFile } = await import("../editor/eyeline");
 
@@ -168,58 +168,6 @@ describe("library trash", () => {
     expect(existsSync(blobFile("libraries/lib_cache/v/v_c10/source"))).toBe(true);
     // Empty v/v_c1/ folder is pruned once its blobs are gone
     expect(existsSync(path.join(dir, "library", "blobs", "libraries", "lib_cache", "v", "v_c1"))).toBe(false);
-  });
-
-  it("sweepUnreferencedBlobs finds and removes unreferenced blobs and empty v/<id>/ folders without touching referenced or in-flight files", async () => {
-    const d = libraryDb();
-    d.prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_sw', 'ws', 'Sweep', 'local', 0)").run();
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_live', 'lib_sw', 'video', 'Live', 'v_live', 'owner', 0)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_live', 'ast_live', 1, 'libraries/lib_sw/v/v_live/source', 1, 'h', 'ready', 'owner', 0)").run();
-    d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('v_live', 'thumb', 'libraries/lib_sw/v/v_live/thumb.jpg', 1)").run();
-
-    // Version with a running job is protected even if its blob isn't recorded yet
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_run', 'lib_sw', 'video', 'Run', 'v_run', 'owner', 0)").run();
-    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_run', 'ast_run', 1, 'mac:v_run', 1, 'h', 'ready', 'owner', 0)").run();
-    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_sw', 'v_run', 'proxy', 'running')").run();
-
-    const liveSrc = "libraries/lib_sw/v/v_live/source";
-    const liveThumb = "libraries/lib_sw/v/v_live/thumb.jpg";
-    const liveOrphan = "libraries/lib_sw/v/v_live/stale.jpg";
-    const orphanSrc = "libraries/lib_sw/v/v_orphan/source";
-    const runningFile = "libraries/lib_sw/v/v_run/proxy.mp4";
-    const emptyDir = path.join(dir, "library", "blobs", "libraries", "lib_sw", "v", "v_empty");
-
-    for (const k of [liveSrc, liveThumb, liveOrphan, orphanSrc, runningFile]) {
-      mkdirSync(path.dirname(blobFile(k)), { recursive: true });
-      writeFileSync(blobFile(k), "x");
-    }
-    mkdirSync(emptyDir, { recursive: true });
-
-    const dry = await sweepUnreferencedBlobs({ dryRun: true });
-    expect(dry.dryRun).toBe(true);
-    expect(dry.keys).toContain(liveOrphan);
-    expect(dry.keys).toContain(orphanSrc);
-    expect(dry.keys).not.toContain(liveSrc);
-    expect(dry.keys).not.toContain(liveThumb);
-    expect(dry.keys).not.toContain(runningFile);
-    expect(dry.dirs).toContain("libraries/lib_sw/v/v_orphan");
-    expect(dry.dirs).toContain("libraries/lib_sw/v/v_empty");
-    // Dry run left everything on disk
-    expect(existsSync(blobFile(orphanSrc))).toBe(true);
-    expect(existsSync(emptyDir)).toBe(true);
-
-    const swept = await sweepUnreferencedBlobs();
-    expect(swept.dryRun).toBe(false);
-    expect(swept.keys).toContain(liveOrphan);
-    expect(swept.keys).toContain(orphanSrc);
-    expect(existsSync(blobFile(liveOrphan))).toBe(false);
-    expect(existsSync(blobFile(orphanSrc))).toBe(false);
-    expect(existsSync(path.join(dir, "library", "blobs", "libraries", "lib_sw", "v", "v_orphan"))).toBe(false);
-    expect(existsSync(emptyDir)).toBe(false);
-    // Referenced blobs and running-job blobs stay intact
-    expect(existsSync(blobFile(liveSrc))).toBe(true);
-    expect(existsSync(blobFile(liveThumb))).toBe(true);
-    expect(existsSync(blobFile(runningFile))).toBe(true);
   });
 });
 

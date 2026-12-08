@@ -354,7 +354,7 @@ impl filmcraft_media::MediaSource for TimedSource {
     }
     /// The inner source's unturned frame, timed like [`Self::video_frame`].
     fn video_frame_unturned(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<(Arc<filmcraft_frame::VideoFrame>, filmcraft_media::DisplayTransform)> {
-        timed_source(|| self.0.video_frame_unturned(req))
+        timed_source_of(Some(self.1), || self.0.video_frame_unturned(req))
     }
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
         self.0.audio(start, frames, sample_rate)

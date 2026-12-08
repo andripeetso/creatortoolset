@@ -408,13 +408,6 @@ function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
       }
     }
     db.prepare("INSERT INTO blur_auto_meta (key, value) VALUES ('next', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(nextN));
-    const backup = autoBackupFile();
-    renameSync(legacyPath, backup);
-    try {
-      chmodSync(backup, 0o600);
-    } catch {
-      /* ignore on filesystems without POSIX permissions */
-    }
     db.exec("COMMIT");
   } catch (err) {
     try {
@@ -423,6 +416,13 @@ function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
       /* ignore */
     }
     throw err;
+  }
+  const backup = autoBackupFile();
+  renameSync(legacyPath, backup);
+  try {
+    chmodSync(backup, 0o600);
+  } catch {
+    /* ignore on filesystems without POSIX permissions */
   }
 }
 
@@ -450,6 +450,7 @@ function autoDb(): DatabaseSync {
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec(AUTO_DB_SCHEMA);
     migrateLegacyAutoJsonIfPresent(db);
+    releaseStale(Date.now(), db);
     autoDbHandle = db;
     autoDbPath = target;
   }
@@ -518,6 +519,17 @@ const updateAutoJob = (j: AutoJob): void => {
        WHERE version_id = ?`,
     )
     .run(j.state, j.device ?? null, j.since, j.tries, j.error ?? null, j.sha256 ?? null, j.awayUntil ?? null, j.versionId);
+};
+
+const updateHeldAutoJob = (j: AutoJob, expectedDevice: string): boolean => {
+  const res = autoDb()
+    .prepare(
+      `UPDATE blur_auto_jobs
+       SET state = ?, device = ?, since = ?, tries = ?, error = ?, sha256 = ?, away_until = ?
+       WHERE version_id = ? AND state = 'running' AND device = ?`,
+    )
+    .run(j.state, j.device ?? null, j.since, j.tries, j.error ?? null, j.sha256 ?? null, j.awayUntil ?? null, j.versionId, expectedDevice);
+  return Number(res.changes) > 0;
 };
 
 const pausedUntil = (owner: string, now = Date.now()) => {
@@ -627,8 +639,7 @@ export function outOf(s: Pick<Settings, "location" | "folder">, queued: string, 
 }
 
 /** A file whose Mac went quiet, or held it too long, goes back in the queue; after AUTO_LIMITS.tries it fails. */
-function releaseStale(now = Date.now()): void {
-  const db = autoDb();
+function releaseStale(now = Date.now(), db = autoDb()): void {
   const running = (db.prepare("SELECT * FROM blur_auto_jobs WHERE state = 'running' ORDER BY n ASC").all() as unknown as AutoJobRow[]).map(rowToJob);
   const stale = running.filter((j) => !(isOnline(j.device ?? "") && now - j.since < AUTO_LIMITS.holdMs));
   if (!stale.length) return;
@@ -664,16 +675,25 @@ const held = (device: string, n: number): AutoJob | undefined => {
 const done = (j: AutoJob) => {
   autoDb().prepare("DELETE FROM blur_auto_jobs WHERE version_id = ?").run(j.versionId);
 };
-const failed = (j: AutoJob, error: string) => {
+const doneHeld = (versionId: string, expectedDevice: string): boolean => {
+  const res = autoDb().prepare("DELETE FROM blur_auto_jobs WHERE version_id = ? AND state = 'running' AND device = ?").run(versionId, expectedDevice);
+  return Number(res.changes) > 0;
+};
+const failedHeld = (j: AutoJob, expectedDevice: string, error: string): boolean => {
   Object.assign(j, { state: "failed", error });
   delete j.device;
-  updateAutoJob(j);
+  return updateHeldAutoJob(j, expectedDevice);
 };
 /** Back in the queue with no try counted. */
 const back = (j: AutoJob, extra: Partial<AutoJob> = {}) => {
   Object.assign(j, { state: "queued", since: Date.now(), ...extra });
   delete j.device;
   updateAutoJob(j);
+};
+const backHeld = (j: AutoJob, expectedDevice: string, extra: Partial<AutoJob> = {}): boolean => {
+  Object.assign(j, { state: "queued", since: Date.now(), ...extra });
+  delete j.device;
+  return updateHeldAutoJob(j, expectedDevice);
 };
 const versionGone = (versionId: string) =>
   !libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL").get(versionId);
@@ -698,10 +718,13 @@ async function keepAsFilmed(versionId: string): Promise<void> {
   emitEvent("library.changed", {});
 }
 /** The original's full SHA-256 its Mac read: kept on the job, and on the version when it has none (the copy links on it). */
-function noteSha(j: AutoJob, sha: unknown): boolean {
+function noteSha(j: AutoJob, sha: unknown, expectedDevice: string): boolean {
   if (typeof sha !== "string" || !HEX64.test(sha)) return false;
+  const res = autoDb()
+    .prepare("UPDATE blur_auto_jobs SET sha256 = ? WHERE version_id = ? AND state = 'running' AND device = ?")
+    .run(sha, j.versionId, expectedDevice);
+  if (Number(res.changes) === 0) return false;
   j.sha256 = sha;
-  autoDb().prepare("UPDATE blur_auto_jobs SET sha256 = ? WHERE version_id = ?").run(sha, j.versionId);
   libraryDb().prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ? AND full_sha256 IS NULL").run(sha, j.versionId);
   return true;
 }
@@ -718,12 +741,21 @@ export async function autoCan(owner: string, workspace?: string): Promise<{ can:
 export const autoJobs = {
   kind: AUTO_KIND,
   waits: (owner: string, device: string) => {
-    releaseStale();
     if (!ready(owner)) return false;
     const now = Date.now();
-    return !!autoDb()
-      .prepare("SELECT 1 FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) LIMIT 1")
-      .get(owner, device, now);
+    const db = autoDb();
+    if (
+      db
+        .prepare("SELECT 1 FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) LIMIT 1")
+        .get(owner, device, now)
+    ) {
+      return true;
+    }
+    // Read-only check: a stale running job that claim() would re-queue (without exhausting tries) still wakes the Mac.
+    const running = (
+      db.prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? AND state = 'running' AND mac = ?").all(owner, device) as unknown as AutoJobRow[]
+    ).map(rowToJob);
+    return running.some((j) => !(isOnline(j.device ?? "") && now - j.since < AUTO_LIMITS.holdMs) && j.tries + 1 < AUTO_LIMITS.tries);
   },
   // a file its Mac is blurring, or will take now: not one on a Mac that is offline, paused or without an AI provider
   // (a running job's Mac gone to sleep is not counted either: nothing releases it until a computer asks for work)
@@ -795,13 +827,14 @@ export const autoJobs = {
     if (!j) return { error: "Not found", status: 404 };
     const b = (body ?? {}) as { back?: unknown; nothing?: unknown; faces?: unknown; sha256?: unknown; made?: unknown };
     if (typeof b.back === "string") {
-      back(j, { awayUntil: Date.now() + AUTO_LIMITS.awayMs });
+      if (!backHeld(j, device, { awayUntil: Date.now() + AUTO_LIMITS.awayMs })) return { error: "Not found", status: 404 };
       return { reply: { ok: true } };
     }
     if (typeof b.nothing === "string") {
-      noteSha(j, b.sha256);
+      noteSha(j, b.sha256, device);
+      if (!held(device, n)) return { error: "Not found", status: 404 };
       await keepAsFilmed(j.versionId);
-      done(j);
+      if (!doneHeld(j.versionId, device)) return { error: "Not found", status: 404 };
       return { reply: { ok: true } };
     }
     if (b.made !== undefined) {
@@ -815,32 +848,34 @@ export const autoJobs = {
       // start-up sweep never queues the original again and piles up copies
       if (!("versionId" in r) || (trusted && fileBlur(j.versionId)?.blurredVersionId !== r.versionId)) {
         const why = "The blurred copy was added to the Media Library as a clip of its own.";
-        failed(j, why);
+        if (!failedHeld(j, device, why)) return { error: "Not found", status: 404 };
         return { error: why, status: 409 };
       }
-      done(j);
+      if (!doneHeld(j.versionId, device)) return { error: "Not found", status: 404 };
       return { reply: { ok: true } };
     }
-    if (!noteSha(j, b.sha256)) return { error: "Send the original's sha256 (64 hex characters).", status: 400 };
+    if (typeof b.sha256 !== "string" || !HEX64.test(b.sha256)) return { error: "Send the original's sha256 (64 hex characters).", status: 400 };
+    if (!noteSha(j, b.sha256, device)) return { error: "Not found", status: 404 };
     const p = checkPick({ who: settingsOf(j.owner, j.workspace).who, faces: b.faces });
     if (typeof p === "string") return { error: p, status: 400 };
     const r = await pickFaces(j.owner, p.who, p.faces);
     if ("error" in r) {
       // at its usage limit: the file goes back with no try, and the account waits for the limit (or a while)
       if (r.limit) {
-        back(j);
+        if (!backHeld(j, device)) return { error: "Not found", status: 404 };
         setPaused(j.owner, r.limit.until ?? Date.now() + AUTO_LIMITS.pauseMs);
         return { error: r.error, status: 409, back: true };
       }
       // any other answer it can't give (a refusal, no list): a try for this file, so one file never stops the rest
       j.tries++;
-      if (j.tries >= AUTO_LIMITS.tries) failed(j, r.error);
-      else back(j);
+      const updated = j.tries >= AUTO_LIMITS.tries ? failedHeld(j, device, r.error) : backHeld(j, device);
+      if (!updated) return { error: "Not found", status: 404 };
       return { error: r.error, status: 409, back: true };
     }
     if (!r.blur.length) {
+      if (!held(device, n)) return { error: "Not found", status: 404 };
       await keepAsFilmed(j.versionId);
-      done(j);
+      if (!doneHeld(j.versionId, device)) return { error: "Not found", status: 404 };
     }
     return { reply: r };
   },
@@ -848,8 +883,7 @@ export const autoJobs = {
   fail: (device: string, n: number, why: string) => {
     const j = held(device, n);
     if (!j) return false;
-    failed(j, why);
-    return true;
+    return failedHeld(j, device, why);
   },
 };
 

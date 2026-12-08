@@ -599,4 +599,47 @@ describe("counts respect viewer policies", () => {
     // once the restrictive policy is gone, fast-path counts match the baseline again
     expect(await data(call("owner-a", "GET", "/api/library/lib_a/counts"))).toEqual(baseline);
   });
+
+  it("excludes clips hidden by a library plug-in policy from GET /:id/collections counts, covers, and sounds", async () => {
+    const d = libraryDb();
+    seed("col_pol_vis", "Visible clip", "owner-a");
+    seed("col_pol_hid", "Hidden clip", "owner-a");
+    d.prepare("UPDATE assets SET roll = 'a' WHERE id IN ('col_pol_vis', 'col_pol_hid')").run();
+    d.prepare("INSERT OR IGNORE INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('col_pol_vis-v1', 'thumb', 't1', 10), ('col_pol_hid-v1', 'thumb', 't2', 10)").run();
+    const manual = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Policy Folder" }));
+    await data(call("owner-a", "POST", `/api/library/lib_a/collections/${manual.id}/items`, { assetIds: ["col_pol_vis", "col_pol_hid"] }));
+
+    const beforeList = (await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as Array<{
+      id: string;
+      name: string;
+      kind: string;
+      count: number;
+      covers?: string[];
+    }>;
+    const beforeManual = beforeList.find((c) => c.id === manual.id)!;
+    const beforeSmart = beforeList.find((c) => c.kind === "smart" && c.name === "A-roll")!;
+    expect(beforeManual.count).toBe(2);
+    expect(beforeManual.covers).toContain("/api/library/media/col_pol_hid-v1/thumb");
+
+    registerLibrarySlot("test-collections-policy", {
+      policies: [{ sourceId: "library", canSee: (_v, a) => a.assetId !== "col_pol_hid" }],
+    });
+    try {
+      const afterList = (await data(call("owner-a", "GET", "/api/library/lib_a/collections"))).collections as Array<{
+        id: string;
+        name: string;
+        kind: string;
+        count: number;
+        covers?: string[];
+      }>;
+      const afterManual = afterList.find((c) => c.id === manual.id)!;
+      const afterSmart = afterList.find((c) => c.id === beforeSmart.id)!;
+      expect(afterManual.count).toBe(1);
+      expect(afterManual.covers).toEqual(["/api/library/media/col_pol_vis-v1/thumb"]);
+      expect(afterSmart.count).toBe(beforeSmart.count - 1);
+      expect(afterSmart.covers ?? []).not.toContain("/api/library/media/col_pol_hid-v1/thumb");
+    } finally {
+      resetLibrarySlots();
+    }
+  });
 });

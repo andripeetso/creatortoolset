@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readdir, rm, rmdir } from "node:fs/promises";
+import { rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
 import { blobs, backfillHasReview, libraryDb, setHasReview, syncHasReview } from "./db";
@@ -154,70 +154,6 @@ async function cleanupVersionFiles(versions: string[], keys: string[]): Promise<
   await (await import("./held")).dropHeld(versions); // a file held for its blur goes with its clip
   await (await import("../editor/analyze")).dropVersionAnalysis(versions).catch((e) => console.error("[library] editor analysis purge:", e));
   await sweepPlayCopies(versions.map((v) => `library/${v}/`)).catch((e) => console.error("[library] playback copies:", e));
-}
-
-export interface SweepBlobsResult {
-  /** Unreferenced local blob keys (found in dry-run, or deleted otherwise). */
-  keys: string[];
-  /** Empty version/piece folders under local blobs (found in dry-run, or deleted otherwise). */
-  dirs: string[];
-  dryRun: boolean;
-}
-
-/**
- * Explicit, non-age-based sweep of local blob files and empty `v/<id>/` (or `pieces/<id>/`) folders under
- * `$DATA_DIR/library/blobs/libraries` that are not referenced by any library database row.
- * Versions with a running job or held for blur are skipped so in-flight writes are never touched.
- */
-export async function sweepUnreferencedBlobs(opts: { dryRun?: boolean } = {}): Promise<SweepBlobsResult> {
-  const dryRun = !!opts.dryRun;
-  const d = libraryDb();
-  const referenced = new Set<string>();
-  for (const r of d.prepare("SELECT source_key AS k FROM asset_versions WHERE source_key NOT LIKE 'mac:%'").all() as { k: string }[]) referenced.add(r.k);
-  for (const r of d.prepare("SELECT storage_key AS k FROM derivatives WHERE storage_key IS NOT NULL").all() as { k: string }[]) referenced.add(r.k);
-  for (const r of d.prepare("SELECT storage_key AS k FROM copy_sends WHERE storage_key IS NOT NULL").all() as { k: string }[]) referenced.add(r.k);
-  for (const r of d.prepare("SELECT cover_key AS k FROM pieces WHERE cover_key IS NOT NULL").all() as { k: string }[]) referenced.add(r.k);
-
-  const protectedVersions = new Set<string>();
-  for (const r of d.prepare("SELECT id FROM asset_versions WHERE held = 1").all() as { id: string }[]) protectedVersions.add(r.id);
-  for (const r of d.prepare("SELECT DISTINCT version_id AS id FROM jobs WHERE state = 'running'").all() as { id: string }[]) protectedVersions.add(r.id);
-
-  const libsDir = path.join(blobsRoot(), "libraries");
-  const keys: string[] = [];
-  const dirs: string[] = [];
-
-  for (const lib of await readdir(libsDir, { withFileTypes: true }).catch(() => [])) {
-    if (!lib.isDirectory()) continue;
-    for (const bucket of ["v", "pieces"] as const) {
-      const bucketDir = path.join(libsDir, lib.name, bucket);
-      for (const entry of await readdir(bucketDir, { withFileTypes: true }).catch(() => [])) {
-        if (!entry.isDirectory()) continue;
-        if (bucket === "v" && protectedVersions.has(entry.name)) continue;
-        const folder = path.join(bucketDir, entry.name);
-        const relDir = `libraries/${lib.name}/${bucket}/${entry.name}`;
-        const children = await readdir(folder, { withFileTypes: true }).catch(() => []);
-        let remaining = 0;
-        for (const child of children) {
-          if (child.name.startsWith(".") || (!child.isFile() && !child.isSymbolicLink())) {
-            remaining++;
-            continue;
-          }
-          const key = `${relDir}/${child.name}`;
-          if (referenced.has(key)) {
-            remaining++;
-            continue;
-          }
-          keys.push(key);
-          if (!dryRun) await rm(path.join(folder, child.name), { force: true }).catch(() => {});
-        }
-        if (remaining === 0) {
-          dirs.push(relDir);
-          if (!dryRun) await rmdir(folder).catch(() => {});
-        }
-      }
-    }
-  }
-  return { keys, dirs, dryRun };
 }
 
 /**

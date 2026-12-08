@@ -10,6 +10,7 @@ import {
   frameSourceOn,
   lastAtOrBefore,
   pickEvictions,
+  type DecodedFrame,
 } from "./frames";
 import type { KeptPicture } from "./gl-stage";
 
@@ -71,7 +72,7 @@ describe("the byte budget", () => {
       free: () => void freed.push(id),
     });
     const host = {
-      keep: vi.fn((_f: VideoFrame, _t: number, w: number, h: number) => {
+      keep: vi.fn((_f: DecodedFrame, _t: number, w: number, h: number) => {
         if (failFirst) {
           failFirst = false;
           return null;

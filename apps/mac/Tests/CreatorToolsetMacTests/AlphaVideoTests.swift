@@ -255,5 +255,20 @@ final class AlphaVideoTests: XCTestCase {
         let fallback = alphaVideoBytes(width: 128, height: 64, frames: 30, measuredFrameBytes: nil)
         XCTAssertEqual(fallback, Int64(Double(128 * 64) * 30 * 5.3 / 8))
     }
+
+    func testAlphaVideoBytesHandlesNonFiniteAndOverflowInputs() {
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: .nan), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: .nan, measuredFrameBytes: 4096), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: .infinity), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: -.infinity), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: 0), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: -10), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 0, height: 1080, frames: 30), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: -1, frames: 30), 0)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: 1e30), Int64.max)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: 1e300), Int64.max)
+        XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: 1e30, measuredFrameBytes: 1_000_000), Int64.max)
+        XCTAssertEqual(alphaVideoBytes(width: Int.max, height: Int.max, frames: 1), Int64.max)
+    }
 }
 

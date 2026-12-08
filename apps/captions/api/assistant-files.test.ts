@@ -79,3 +79,76 @@ describe.skipIf(!hasFfmpeg)("fileFromPath", () => {
     await expect(fileFromPath("local", pngFile)).rejects.toThrow("still.png isn't a video or a recording.");
   });
 });
+
+describe("disk reserve enforcement on assistant file uploads", () => {
+  it("serializes concurrent upload inits, accounts for pending multi-part bytes, and returns 507 on receivePart when space is short", async () => {
+    const app = (await import("./boot")).default;
+    const { freeBytes, PART_SIZE, pendingUploadBytes } = await import("./lib/uploads");
+
+    const freeNow = await freeBytes(dataDir);
+    const totalSize = PART_SIZE + 1024;
+    expect(freeNow).toBeGreaterThan(totalSize * 2);
+
+    // Pick a reserve floor so ~1.5x totalSize of headroom remains above reserve
+    const headroom = Math.floor(totalSize * 1.5);
+    const reserveGb = Math.max(0, (freeNow - headroom) / 1024 ** 3);
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    process.env.LIBRARY_DISK_RESERVE_GB = reserveGb.toFixed(6);
+    try {
+      const start = (name: string, size: number) =>
+        app.request("/api/assistant/files", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name, mime: "video/mp4", size }),
+        });
+
+      // Two concurrent upload inits cannot both fit inside ~1.5x headroom
+      const [r1, r2] = await Promise.all([start("take-a.mp4", totalSize), start("take-b.mp4", totalSize)]);
+      const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 507]);
+
+      const okRes = r1.status === 200 ? r1 : r2;
+      const failRes = r1.status === 507 ? r1 : r2;
+      expect(await failRes.json()).toMatchObject({ code: "disk_reserve" });
+      const { id, partSize } = (await okRes.json()) as { id: string; partSize: number };
+      expect(partSize).toBe(PART_SIZE);
+
+      const uploadsRoot = path.join(dataDir, "assistant", "files");
+      expect(await pendingUploadBytes(uploadsRoot)).toBe(totalSize);
+
+      // Uploading part 2 (the 1 KiB tail part) reduces remaining pending bytes by 1 KiB
+      const partOk = await app.request(`/api/assistant/files/${id}/parts/2`, {
+        method: "POST",
+        headers: {
+          "upload-length": String(totalSize),
+          "upload-part-size": String(partSize),
+          "content-length": "1024",
+        },
+        body: new Uint8Array(1024),
+      });
+      expect(partOk.status).toBe(200);
+      expect(await pendingUploadBytes(uploadsRoot)).toBe(totalSize - 1024);
+
+      // If reserve tightens past available disk space, receivePart refuses with 507 before writing
+      process.env.LIBRARY_DISK_RESERVE_GB = String(Math.ceil(freeNow / 1024 ** 3) + 100);
+      const partDenied = await app.request(`/api/assistant/files/${id}/parts/2`, {
+        method: "POST",
+        headers: {
+          "upload-length": String(totalSize),
+          "upload-part-size": String(partSize),
+          "content-length": "1024",
+        },
+        body: new Uint8Array(1024),
+      });
+      expect(partDenied.status).toBe(507);
+      expect(await partDenied.json()).toMatchObject({ code: "disk_reserve" });
+
+      // Cleanup upload
+      expect((await app.request(`/api/assistant/files/${id}`, { method: "DELETE" })).status).toBe(200);
+      expect(await pendingUploadBytes(uploadsRoot)).toBe(0);
+    } finally {
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+});

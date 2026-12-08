@@ -48,6 +48,7 @@ import { skillsApp } from "./skills";
 import { projectsApp } from "./projects";
 import { designsApp } from "./designs";
 import { animatorApp, animatorWritesAtRisk } from "./animator";
+import { reconcileAnimatorRelay } from "./animator-relay";
 import { storiesApp } from "./stories";
 import { accountProfileApp } from "./account-profile";
 import { reportCrash, startTelemetry, telemetryApp } from "./lib/telemetry";
@@ -716,6 +717,8 @@ if (process.env.NODE_ENV !== "test" && !workerFor) {
   startTelemetry();
   // assistant messages that waited for their videos when the server stopped
   resumeFromDisk();
+  // animator relays left behind by the previous process: mark interrupted once at boot and remove stale temp inputs
+  reconcileAnimatorRelay();
   // a render whose send to Finals the restart cut off goes again, a minute on: in a deploy's reload the process
   // before this one may still be sending it, and two sends at once could both miss the other's file
   setTimeout(() => void resumeFinalsSends().catch((e) => console.warn("[exports] Finals after the restart:", e)), 60_000).unref();

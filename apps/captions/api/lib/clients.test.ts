@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -331,41 +331,13 @@ describe("two servers on one database (the no-downtime swap)", () => {
     }
   });
 
-  it("stale-lock takeover is atomic and concurrent worker writes to SQLite preserve all grants without lost updates", async () => {
+  it("concurrent worker writes to SQLite preserve all grants without lost updates", async () => {
     const { Worker } = await import("node:worker_threads");
     const { pathToFileURL } = await import("node:url");
     const { DatabaseSync } = await import("node:sqlite");
-    const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-stale-"));
+    const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-concurrent-"));
     try {
-      const lock = path.join(scratch, "clients.json.lock");
-      const reap = `${lock}.reap`;
-      const old = (Date.now() - c.LOCK_STALE_MS - 1000) / 1000;
-
-      // Fresh lock is never cleared
-      writeFileSync(lock, "");
-      expect(c.clearStaleLock(lock)).toBe(false);
-      expect(existsSync(lock)).toBe(true);
-
-      // While another waiter holds `.reap`, a concurrent waiter leaves the lock untouched
-      utimesSync(lock, old, old);
-      writeFileSync(reap, "");
-      expect(c.clearStaleLock(lock)).toBe(false);
-      expect(existsSync(lock)).toBe(true);
-
-      // A stale `.reap` left by a dead waiter is cleaned up so a later attempt can clear the stale lock
-      utimesSync(reap, old, old);
-      expect(c.clearStaleLock(lock)).toBe(false);
-      expect(existsSync(reap)).toBe(false);
-      expect(c.clearStaleLock(lock)).toBe(true);
-      expect(existsSync(lock)).toBe(false);
-      expect(existsSync(reap)).toBe(false);
-
-      // Concurrent worker threads racing on the exact same stale lock & SQLite DB:
-      // 1) Exactly one worker clears the stale lock via clearStaleLock
-      writeFileSync(lock, "");
-      utimesSync(lock, old, old);
       const clientsUrl = pathToFileURL(path.resolve(import.meta.dirname, "clients.ts")).href;
-      const barrier = new Int32Array(new SharedArrayBuffer(4));
       const count = 4;
       const workerCode = `
         import { parentPort, workerData } from "node:worker_threads";
@@ -376,13 +348,9 @@ describe("two servers on one database (the no-downtime swap)", () => {
         const view = new Int32Array(workerData.barrier);
         Atomics.add(view, 0, 1);
         while (Atomics.load(view, 0) < workerData.count) { /* spin to synchronize start */ }
-        if (workerData.mode === "clear") {
-          parentPort.postMessage(mod.clearStaleLock(workerData.lock));
-        } else {
-          const g = mod.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"], label: workerData.label });
-          mod.resetClientsForTest();
-          parentPort.postMessage(g.link.id);
-        }
+        const g = mod.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"], label: workerData.label });
+        mod.resetClientsForTest();
+        parentPort.postMessage(g.link.id);
       `;
       const { createRequire } = await import("node:module");
       const tsxApiUrl = pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm/api")).href;
@@ -399,20 +367,10 @@ describe("two servers on one database (the no-downtime swap)", () => {
           });
         });
 
-      const clearedResults = (await Promise.all(
-        Array.from({ length: count }, () =>
-          runWorker({ dir: scratch, clientsUrl, barrier: barrier.buffer, count, lock, mode: "clear" }),
-        ),
-      )) as boolean[];
-      expect(clearedResults.filter(Boolean)).toHaveLength(1);
-      expect(existsSync(lock)).toBe(false);
-      expect(existsSync(reap)).toBe(false);
-
-      // 2) Concurrent createGrant calls across worker threads preserve all writes in SQLite without lost updates
-      const barrier2 = new Int32Array(new SharedArrayBuffer(4));
+      const barrier = new Int32Array(new SharedArrayBuffer(4));
       const grantIds = (await Promise.all(
         Array.from({ length: count }, (_, i) =>
-          runWorker({ dir: scratch, clientsUrl, barrier: barrier2.buffer, count, lock, mode: "grant", label: `w-${i}` }),
+          runWorker({ dir: scratch, clientsUrl, barrier: barrier.buffer, count, label: `w-${i}` }),
         ),
       )) as string[];
       const inspect = new DatabaseSync(path.join(scratch, "clients.db"));
@@ -423,6 +381,101 @@ describe("two servers on one database (the no-downtime swap)", () => {
         inspect.close();
       }
     } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates legacy clients.json rows with omitted optional fields and does not resurrect spent grants or revoked sessions on restart", async () => {
+    const { createHash, randomBytes } = await import("node:crypto");
+    const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-migrate-"));
+    const prevDir = process.env.DATA_DIR;
+    try {
+      const now = Date.now();
+      const rawGrantCred = "23456789ABCD";
+      const grantHash = createHash("sha256").update(rawGrantCred).digest("hex");
+      const rawSessionToken = `cts_${randomBytes(32).toString("base64url")}`;
+      const sessionHash = createHash("sha256").update(rawSessionToken).digest("hex");
+
+      // Legacy JSON with omitted lastConnectedAt/revokedAt/jkt/scopes/client on session, plus malformed entries
+      const legacyPath = path.join(scratch, "clients.json");
+      writeFileSync(
+        legacyPath,
+        JSON.stringify({
+          v: 1,
+          grants: [
+            {
+              id: "g_legacy",
+              kind: "pairing",
+              hash: grantHash,
+              subject: "admin",
+              scopes: ["read"],
+              createdAt: now - 1000,
+              expiresAt: now + 60_000,
+            },
+            { id: "g_bad", kind: "pairing" }, // malformed, skipped safely
+          ],
+          sessions: [
+            {
+              id: "s_legacy",
+              hash: sessionHash,
+              subject: "admin",
+              method: "bearer-access-token",
+              issuedAt: now - 5000,
+              expiresAt: now + 60_000,
+              // lastConnectedAt, revokedAt, jkt, scopes, client all omitted
+            },
+            { id: "s_bad" }, // malformed, skipped safely
+          ],
+        }),
+      );
+
+      process.env.DATA_DIR = scratch;
+      vi.resetModules();
+      const m = await import("./clients");
+      try {
+        // First read triggers one-time migration
+        const resolved = m.resolveToken(rawSessionToken, now);
+        expect(resolved).toMatchObject({ ok: true, row: { id: "s_legacy", subject: "admin" } });
+        const redeemed = m.redeemGrant(rawGrantCred, { now });
+        expect(redeemed).toMatchObject({ ok: true, grant: { id: "g_legacy", subject: "admin" } });
+        expect(m.revokeSession("s_legacy", all)).toBe(true);
+
+        // Even if legacy clients.json remains on disk (e.g. rename failed or restored), restart never resurrects them
+        writeFileSync(
+          legacyPath,
+          JSON.stringify({
+            v: 1,
+            grants: [
+              {
+                id: "g_legacy",
+                kind: "pairing",
+                hash: grantHash,
+                subject: "admin",
+                scopes: ["read"],
+                createdAt: now - 1000,
+                expiresAt: now + 60_000,
+              },
+            ],
+            sessions: [
+              {
+                id: "s_legacy",
+                hash: sessionHash,
+                subject: "admin",
+                method: "bearer-access-token",
+                issuedAt: now - 5000,
+                expiresAt: now + 60_000,
+              },
+            ],
+          }),
+        );
+        m.resetClientsForTest();
+        expect(m.redeemGrant(rawGrantCred, { now: now + 1000 })).toEqual({ ok: false, error: "invalid_grant" });
+        expect(m.resolveToken(rawSessionToken, now + 1000)).toEqual({ ok: false, code: "SESSION_REVOKED" });
+      } finally {
+        m.resetClientsForTest();
+      }
+    } finally {
+      process.env.DATA_DIR = prevDir;
       rmSync(scratch, { recursive: true, force: true });
     }
   });

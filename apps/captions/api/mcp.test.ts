@@ -657,10 +657,14 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(win.command).toContain("Invoke-RestMethod -Method Put");
     expect(win.command).toContain("for ($n=1; $n -le 2; $n++)");
 
+    const winCurly = buildUploadCommand("C:\\Users\\Tiny\\Tiny\u2019s \u2018Reel\u2018\\clip.mov", 1, 1024, "https://tools.example.com/api/upload/tok");
+    expect(winCurly.shell).toBe("powershell");
+    expect(winCurly.command).toContain("[System.IO.File]::OpenRead('C:\\Users\\Tiny\\Tiny\u2019\u2019s \u2018\u2018Reel\u2018\u2018\\clip.mov')");
+
     const unc = buildUploadCommand("\\\\nas\\footage\\clip.mp4", 1, 1024, "https://tools.example.com/api/upload/tok");
     expect(unc.shell).toBe("powershell");
 
-    // End-to-end MCP tool call with Windows path, POSIX path, and rejected relative path
+    // End-to-end MCP tool call with Windows path, POSIX path, and rejected relative/control-char paths
     const site = fakeSite({
       "POST /api/assistant/files": (b) => ({ id: `f_${b.name}`, partSize: 1024 }),
     });
@@ -678,6 +682,11 @@ describe("Creator Toolset as a remote MCP server", () => {
 
     const relRes = await callWith(site, "upload_file", { path: "relative/clip.mp4", size: 500 });
     expect(relRes.error).toBe(true);
+
+    for (const badPath of ["/Users/tiny/a\nb.mov", "C:\\Users\\tiny\\a\rb.mov", "/Users/tiny/a\0b.mov"]) {
+      const badRes = await callWith(site, "upload_file", { path: badPath, size: 500 });
+      expect(badRes.error).toBe(true);
+    }
   });
 
   it("persists Workshop material receipts across simulated server restarts", async () => {

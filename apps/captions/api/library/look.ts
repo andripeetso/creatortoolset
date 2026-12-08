@@ -8,7 +8,7 @@ import type { InferenceSession } from "onnxruntime-node";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { cutModel, cutsFromModel, modelWindows, TH, TW } from "./cuts";
 import { parseJsonObject } from "../lib/instagram/vision";
-import { ffmpegSlot, ffmpegTo } from "./media/run";
+import { ffmpegSlot, ffmpegTo, runMediaTool } from "./media/run";
 
 /**
  * Reading footage's picture so an AI can be shown it without watching it: every frame read small and grey
@@ -879,46 +879,53 @@ function buildSelectExpr(sortedTargets: readonly number[]): string {
   return sumBalanced(terms);
 }
 
+const SEQUENTIAL_DECODE_TIMEOUT_MS = 10 * 60_000;
+const SHOWINFO_PTS_RE = /\bpts_time:(-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)\b/i;
+
+/** Extracts `pts_time` (including scientific notation and negative PTS) from an ffmpeg `showinfo` log line. */
+export function parseShowinfoPtsLine(line: string): number | null {
+  if (!line.includes("showinfo")) return null;
+  const m = SHOWINFO_PTS_RE.exec(line);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** Extracts selected frames in a single sequential ffmpeg pass and parses each output frame's PTS from `showinfo`. */
-function decodeSelectedSequential(src: string, filterScript: string, outPattern: string): Promise<number[]> {
-  return ffmpegSlot(
-    () =>
-      new Promise<number[]>((resolve, reject) => {
-        const p = spawn(ffmpegCommand(), [
-          "-hide_banner", "-loglevel", "info", "-y",
-          "-threads", "2",
-          "-i", src,
-          "-an", "-sn", "-dn",
-          "-vsync", "vfr",
-          "-filter_script:v", filterScript,
-          outPattern,
-        ]);
-        const pts: number[] = [];
-        let tail = "";
-        let buf = "";
-        const scan = (chunk: string) => {
-          buf += chunk;
-          const lines = buf.split(/\r?\n/);
-          buf = lines.pop() ?? "";
-          for (const line of lines) {
-            const m = /\bpts_time:([0-9]+(?:\.[0-9]+)?)\b/.exec(line);
-            if (m && line.includes("showinfo")) pts.push(Number(m[1]));
-          }
-        };
-        p.stderr.on("data", (d: Buffer) => {
-          const s = d.toString();
-          tail = (tail + s).slice(-4000);
-          scan(s);
-        });
-        p.on("error", reject);
-        p.on("close", (code) => {
-          if (buf) scan("\n");
-          if (code === 0) resolve(pts);
-          else reject(new Error(tail.trim() || `ffmpeg exited ${code}`));
-        });
-      }),
-    false,
+async function decodeSelectedSequential(src: string, filterScript: string, outPattern: string): Promise<number[]> {
+  const pts: number[] = [];
+  let buf = "";
+  const scan = (chunk: string) => {
+    buf += chunk;
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      const t = parseShowinfoPtsLine(line);
+      if (t !== null) pts.push(t);
+    }
+  };
+  const res = await runMediaTool(
+    [
+      "-hide_banner", "-loglevel", "info", "-nostdin", "-y",
+      "-threads", "2",
+      "-i", src,
+      "-an", "-sn", "-dn",
+      "-vsync", "vfr",
+      "-filter_script:v", filterScript,
+      outPattern,
+    ],
+    {
+      soon: false,
+      timeoutMs: SEQUENTIAL_DECODE_TIMEOUT_MS,
+      maxStderrBytes: 4000,
+      onStderrChunk: scan,
+    },
   );
+  if (buf) scan("\n");
+  if (res.aborted) throw new Error("ffmpeg sequential decode aborted");
+  if (res.timedOut) throw new Error(`ffmpeg sequential decode timed out after ${SEQUENTIAL_DECODE_TIMEOUT_MS}ms`);
+  if (res.code !== 0) throw new Error(res.stderr.trim() || `ffmpeg exited ${res.code}`);
+  return pts;
 }
 
 function closestExtractedFrame(extracted: readonly { file: string; pts: number }[], target: number): string {

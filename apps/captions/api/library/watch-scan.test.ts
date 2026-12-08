@@ -87,6 +87,15 @@ describe("POST /:id/watch/scan", () => {
     expect(res.stats.get(f3)?.size).toBe(10);
     expect(res.stats.get(fMissing)).toBeNull();
     for (const p of unpluggedPaths) expect(res.stats.get(p)).toBeNull();
+
+    // Unicode NFD vs NFC normalization: a DB path in NFC must still match a macOS NFD directory entry
+    const nfdDir = path.join(dir, "batch-unicode");
+    mkdirSync(nfdDir, { recursive: true });
+    const nfdPath = path.join(nfdDir, "Cafe\u0301.mp4");
+    const nfcPath = path.join(nfdDir, "Caf\u00e9.mp4");
+    writeFileSync(nfdPath, "tiny-cafe");
+    const uni = await batchStatByFolder([nfcPath]);
+    expect(uni.stats.get(nfcPath)?.size).toBe(9);
   });
 
   it("ingests distinct files concurrently per library while preserving atomic dedup and per-file serialization", async () => {

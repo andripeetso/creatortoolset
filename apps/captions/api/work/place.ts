@@ -62,12 +62,12 @@ export interface PlacementMemo {
   serverWorks(ws: string | null, actor: string | null): boolean;
   serverWeight(actor: string | null): number;
   serverPreferred(ws: string | null, actor: string | null): boolean;
-  downloadsAllow(actor: string): (libraryId: string) => boolean;
+  downloadsAllow(actor: string): (libraryId: string | undefined) => boolean;
   files(job: Pick<JobRow, "kind" | "version_id">): FileRow[];
   folders(actor: string, device: Device): StorageFolder[];
   onlinePool(actor: string, wsIds: string[]): Device[];
   edit(editId: string): ReturnType<typeof readEdit>;
-  postStep(editId: string): ReturnType<typeof readStep>;
+  postStep(editId: string): ReturnType<typeof readStep<"post">>;
   rank(d: Device, job: Pick<JobRow, "kind" | "version_id" | "actor">, rows: FileRow[], folders: StorageFolder[]): number;
   serverMayTake(job: JobRow): boolean;
   /** Counters for diagnostics and unit tests verifying deduplication within a tick. */
@@ -93,12 +93,12 @@ export function createPlacementMemo(): PlacementMemo {
   const worksMap = new Map<string, boolean>();
   const weightMap = new Map<string, number>();
   const prefMap = new Map<string, boolean>();
-  const allowMap = new Map<string, (libraryId: string) => boolean>();
+  const allowMap = new Map<string, (libraryId: string | undefined) => boolean>();
   const filesMap = new Map<string, FileRow[]>();
   const foldersMap = new Map<string, StorageFolder[]>();
   const poolMap = new Map<string, Device[]>();
   const editMap = new Map<string, ReturnType<typeof readEdit>>();
-  const postStepMap = new Map<string, ReturnType<typeof readStep>>();
+  const postStepMap = new Map<string, ReturnType<typeof readStep<"post">>>();
   const rankMap = new Map<string, number>();
   const mayTakeMap = new Map<string, boolean>();
 

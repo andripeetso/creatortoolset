@@ -49,14 +49,21 @@ export function createPieceSaveQueue(): PieceSaveQueue {
   };
 
   const whenIdle = async (docId?: string): Promise<boolean> => {
+    let ok = true;
     if (docId !== undefined) {
-      const tail = tails.get(docId);
-      return tail ? tail : true;
+      while (tails.has(docId)) {
+        const tail = tails.get(docId)!;
+        const res = await tail.catch(() => false);
+        if (!res) ok = false;
+      }
+      return ok;
     }
-    const active = [...tails.values()];
-    if (!active.length) return true;
-    const results = await Promise.all(active);
-    return results.every(Boolean);
+    while (tails.size > 0) {
+      const active = [...tails.values()];
+      const results = await Promise.all(active.map((p) => p.catch(() => false)));
+      if (!results.every(Boolean)) ok = false;
+    }
+    return ok;
   };
 
   return { enqueue, pendingCount, totalPending, whenIdle };

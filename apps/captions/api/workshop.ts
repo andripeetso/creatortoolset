@@ -91,7 +91,7 @@ import { renderDraft } from "./lib/workshop/render";
 import { applyEdits, captionTakes, docToMarkdown, isHookId, keep, markEditsSeen, newDocument, onBase, onVersion, restoreCaption, revert, setVersionKept, snapshot, undoTurn, userEdit } from "./lib/workshop/doc";
 import { captionExamplesFor } from "./lib/workshop/caption-examples";
 import { askedForCaption, askedOnlyForCaption, editsForNewDocument, isAccountFetchSource, gateCompanionEdits, parseTurn, type TurnPlan } from "./lib/workshop/chat-plans";
-import { packInstructions, runsWithoutTools } from "./lib/packs";
+import { indexFrameworkDelete, indexFrameworkWrite, packInstructions, runsWithoutTools } from "./lib/packs";
 import { skillFiles, skillLines, skillsFor } from "./lib/skills";
 import { buildTurnPrompt, renderDocument, unansweredBefore, wantsComments } from "./lib/workshop/chat-prompt";
 import { PERSONAS_SYSTEM, buildReviewPrompt, joinReads, parsePersonaDraft, renderAudienceComments, renderAudienceNumbers, reviewModel, type ReviewPost } from "./lib/workshop/review";
@@ -600,6 +600,7 @@ async function retireSeeds(username: string): Promise<void> {
   for (const fw of await ownedSeeded(username)) {
     if (fw.seedKey && RETIRED_SEED_KEYS.includes(fw.seedKey) && fw.updatedAt === fw.createdAt) {
       await rm(frameworkPath(fw.id), { force: true });
+      indexFrameworkDelete(fw.id);
     }
   }
 }
@@ -617,7 +618,10 @@ async function ensureSeeds(username: string): Promise<void> {
   if (seeded.some((k) => RETIRED_SEED_KEYS.includes(k))) await retireSeeds(username);
   const owned = await ownedSeeded(username);
   const extras = extraFrameworkCopyIds(owned);
-  for (const id of extras) await rm(frameworkPath(id), { force: true });
+  for (const id of extras) {
+    await rm(frameworkPath(id), { force: true });
+    indexFrameworkDelete(id);
+  }
   const have = new Set([...seeded, ...owned.filter((f) => f.seedKey && !extras.includes(f.id)).map((f) => f.seedKey!)]);
   const toAdd = missingSeeds(have);
   if (!toAdd.length && !extras.length && seen.seeded) return;
@@ -625,6 +629,7 @@ async function ensureSeeds(username: string): Promise<void> {
   for (const [i, seed] of toAdd.entries()) {
     const fw: Framework = { id: randomUUID(), owner: username, ...seed, createdAt: now - i, updatedAt: now - i };
     await writeJsonAtomic(frameworkPath(fw.id), fw);
+    await indexFrameworkWrite(fw.id, fw.owner);
   }
   await writeUserMarker(username, {
     ...seen,
@@ -2747,6 +2752,7 @@ workshopApp.post("/frameworks", async (c) => {
     const now = Date.now();
     const fw: Framework = { id: randomUUID(), owner: user.username, ...fields, ...(only ? { only } : {}), createdAt: now, updatedAt: now };
     await writeJsonAtomic(frameworkPath(fw.id), fw);
+    await indexFrameworkWrite(fw.id, fw.owner);
     return c.json(fw, 201);
   } catch (e) {
     return c.json({ error: errorMessage(e) }, 400);
@@ -2761,6 +2767,7 @@ workshopApp.patch("/frameworks/:id", async (c) => {
     const body = await c.req.json().catch(() => null);
     const { next, shown } = await changeScoped(fw, body, user, (base) => parseFrameworkInput(body, base));
     await writeJsonAtomic(frameworkPath(next.id), next);
+    await indexFrameworkWrite(next.id, next.owner);
     return c.json(shown);
   } catch (e) {
     return c.json({ error: errorMessage(e) }, 400);
@@ -2771,6 +2778,7 @@ workshopApp.delete("/frameworks/:id", async (c) => {
   const fw = await readFramework(c.req.param("id"), c.get("user"));
   if (!fw) return c.json({ error: "Not found" }, 404);
   await rm(frameworkPath(fw.id), { force: true });
+  indexFrameworkDelete(fw.id);
   return c.json({ ok: true });
 });
 
@@ -2782,6 +2790,7 @@ workshopApp.delete("/frameworks/:id/here", async (c) => {
   if (!fw || !here || !fw.versions?.[here]) return c.json({ error: "Not found" }, 404);
   const next = { ...sharedAgainIn(fw, here), updatedAt: Date.now() };
   await writeJsonAtomic(frameworkPath(next.id), next);
+  await indexFrameworkWrite(next.id, next.owner);
   return c.json(asIn(next, here));
 });
 
@@ -4080,11 +4089,14 @@ export async function describeLinkedVersions(onlySessionId?: string): Promise<vo
       const asked = libraryDb().prepare("SELECT describe_asked_at AS t FROM piece_items WHERE id = ?").get(v.key) as { t: number | null } | undefined;
       if (now.captions?.[v.key]?.text || asked?.t) continue;
       // the session is busy with another turn: remember it so finishing that turn retries automatically
-      if (!(await describeVersion(meta, owner, now, v, finalsLinkedTo(meta.id, piece.id, main?.id)))) {
+      if (
+        !(await describeVersion(meta, owner, now, v, finalsLinkedTo(meta.id, piece.id, main?.id), false, () => {
+          libraryDb().prepare("UPDATE piece_items SET describe_asked_at = ? WHERE id = ?").run(Date.now(), v.key);
+        }))
+      ) {
         finalsDescribePending.add(meta.id);
         break;
       }
-      libraryDb().prepare("UPDATE piece_items SET describe_asked_at = ? WHERE id = ?").run(Date.now(), v.key);
     }
   }
 }
@@ -4099,6 +4111,7 @@ export async function describeVersion(
   v: { key: string; label: string },
   all: Array<{ key: string; label: string; facts: string }>,
   rewrite = false,
+  onStarted?: () => void,
 ): Promise<boolean> {
   const verb = rewrite ? "Rewrite" : "Write";
   const text = [`${verb} the post description for version ${v.label}.`, "", "Versions:", ...all.map((x) => `- ${x.label}${x.facts ? `: ${x.facts}` : ""}`)].join("\n");
@@ -4106,6 +4119,7 @@ export async function describeVersion(
   const ask: ChatMessage = { id: randomUUID(), role: "user", text, at: now, docId: piece.id, captionFor: v.key, auto: true, status: "done" };
   const reply: ChatMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, docId: piece.id, status: "thinking" };
   if (!(await startTurn(meta.id, [ask, reply]))) return false;
+  onStarted?.();
   await inJob([meta.owner], () => runTurn(meta, sessionOf(owner), ask, reply.id), meta.id);
   return true;
 }

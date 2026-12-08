@@ -3,14 +3,16 @@ import type { ConnectedAccount, ConnectorsView } from "@/lib/connectors";
 import { everyRow, platformRows } from "./ConnectorsSection";
 
 const account = (overrides: Partial<ConnectedAccount> & Pick<ConnectedAccount, "key" | "platform" | "handle">): ConnectedAccount => ({
-  source: "login",
+  platformId: overrides.key.split(":")[1] ?? overrides.key,
+  via: "login",
+  connectedAt: 1,
   stats: { followers: 1200 },
   ...overrides,
 });
 
 const emptyView = (accounts: ConnectedAccount[], instagram: ConnectorsView["instagram"] = []): Pick<ConnectorsView, "logins" | "apify" | "accounts" | "instagram"> => ({
   logins: { google: true, meta: true, tiktok: true },
-  apify: false,
+  apify: { configured: false, valid: null },
   accounts,
   instagram,
 });

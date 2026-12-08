@@ -354,9 +354,11 @@ describe("the sound step: a voice made through the Audio Enhancer, in parts for 
     };
     const mixLufs = measureLufs(path.join(got.dir, "mix.m4a"));
     const stemLufs = measureLufs(path.join(got.dir, `${key}.nvidia.m4a`));
-    expect(mixLufs).toBeGreaterThan(-16);
-    expect(mixLufs).toBeLessThan(-12);
-    expect(Math.abs(mixLufs - stemLufs)).toBeLessThan(0.5);
+    expect(mixLufs).not.toBeNull();
+    expect(stemLufs).not.toBeNull();
+    expect(mixLufs!).toBeGreaterThan(-16);
+    expect(mixLufs!).toBeLessThan(-12);
+    expect(Math.abs(mixLufs! - stemLufs!)).toBeLessThan(0.5);
   });
 });
 

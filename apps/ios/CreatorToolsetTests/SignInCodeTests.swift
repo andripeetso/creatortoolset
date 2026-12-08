@@ -49,7 +49,7 @@ final class SignInCodeTests: XCTestCase {
         XCTAssertThrowsError(try refusal(401, #"{"error":"Ask for a link","code":"CODE_NEEDED"}"#)) {
             XCTAssertEqual($0 as? APIError, .server(401, "Ask for a link"))
         }
-        XCTAssertThrowsError(try refusal(502, "<html>Bad gateway</html>")) { XCTAssertEqual($0 as? APIError, .server(502, "The server answered 502")) }
+        XCTAssertThrowsError(try refusal(502, "<html>Bad gateway</html>")) { XCTAssertEqual($0 as? APIError, .server(502, "Could not reach the server")) }
     }
 
     /// A sign-in route's 401 is decided by `SignIn.refusal`, never by `API.data`'s signed-out branch: the computer in use

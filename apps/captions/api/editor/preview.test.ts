@@ -1464,7 +1464,7 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(midInV).toEqual([
       "setpts=PTS-STARTPTS+0.500000/TB",
       "fade=t=in:st=0:d=1.000000",
-      "setpts=PTS-STARTPTS",
+      "setpts=PTS-STARTPTS,fps=30/1",
     ]);
     // Audio mid-fade-out: fade_out=30 on len=60 starts at clip frame 30 (1.0s); piece at k=45 (1.5s) is 50% through
     const midOutA = fadeFilter({ len: 60, fade_out: 30 }, 45, 15, 30, true);
@@ -1475,6 +1475,17 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     ]);
     // Piece starting at clip start (k=0) preserves direct frame-based fade without extra setpts
     expect(fadeFilter({ len: 60, fade_in: 30 }, 0, 15, 30, false)).toEqual(["fade=t=in:s=0:n=30"]);
+    // Head-padded piece (k < 0): fade_in starts at -k frames / -k/fps seconds, fade_out shifts right by -k, and fade_in=0 emits nothing
+    expect(fadeFilter({ len: 60, fade_in: 15, fade_out: 15 }, -10, 70, 30, false)).toEqual([
+      "fade=t=in:s=10:n=15",
+      "fade=t=out:s=55:n=15",
+    ]);
+    expect(fadeFilter({ len: 60, fade_in: 15, fade_out: 15 }, -10, 70, 30, true)).toEqual([
+      "afade=t=in:st=0.333333:d=0.500000",
+      "afade=t=out:st=1.833333:d=0.500000",
+    ]);
+    expect(fadeFilter({ len: 60, fade_in: 0, fade_out: 15 }, -10, 70, 30, false)).toEqual(["fade=t=out:s=55:n=15"]);
+    expect(fadeFilter({ len: 60, fade_in: 15 }, -20, 15, 30, false)).toEqual([]);
 
     // End-to-end render: white V1 clip with 20-frame fade_in (0..19) split by a 10-frame V2 cutaway at frames 0..9.
     // At frame 10 (50% into V1's fade_in), V1 must resume at ~50% brightness, NOT jump straight to full white!

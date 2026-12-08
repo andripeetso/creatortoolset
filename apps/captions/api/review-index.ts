@@ -310,10 +310,6 @@ export async function rebuildReviewIndexIfEmpty(
   db: DatabaseSync = reviewIndexDb(),
 ): Promise<number> {
   if (isReviewIndexBootstrapped(db)) return 0;
-  if (getReviewIndexCount(db) > 0) {
-    markReviewIndexBootstrapped(db);
-    return 0;
-  }
 
   const existing = inflightRebuilds.get(db);
   if (existing) return existing;

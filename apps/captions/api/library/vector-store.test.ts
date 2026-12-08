@@ -4,7 +4,6 @@ import { openLibraryDb } from "./db";
 import {
   invalidateVectors,
   setVectorBackend,
-  tryLoadSqliteVec,
   vectorStore,
   type VectorBackend,
 } from "./vector-store";
@@ -221,9 +220,8 @@ describe("vector-store", () => {
     db.close();
   });
 
-  it("supports custom VectorBackend injection and degrades gracefully when sqlite-vec is absent", () => {
+  it("supports custom VectorBackend injection", () => {
     const db = setupDb();
-    expect(typeof tryLoadSqliteVec(db)).toBe("boolean");
 
     const calls: string[] = [];
     const custom: VectorBackend = {

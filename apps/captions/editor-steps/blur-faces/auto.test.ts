@@ -378,7 +378,10 @@ describe("the Mac that has the file", () => {
       macs.online = new Set(["mac-1"]);
       expect(autoJobs.claim(mac)).not.toBeNull();
       macs.online = new Set();
-      autoJobs.waits("ana", "mac-1");
+      // waits() stays read-only: it reports whether a stale job is reclaimable without mutating SQLite
+      expect(autoJobs.waits("ana", "mac-1")).toBe(i + 1 < AUTO_LIMITS.tries);
+      // claim() performs the stale release write
+      expect(autoJobs.claim({ id: "mac-2", owner: "ana" })).toBeNull();
     }
     expect(autoJobs.waits("ana", "mac-1")).toBe(false);
     expect((await auto()).failed.at(-1)?.error).toMatch(/three times/);
@@ -723,6 +726,38 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
     expect(autoJobs.waits("ana", "mac-1")).toBe(true);
     const reclaimed = autoJobs.claim(mac);
     expect(reclaimed?.id).toBe(claimed!.id);
+  });
+
+  it("rejects stale answer() with 404 without deleting or overwriting a job whose lease was lost while awaiting AI", async () => {
+    await settings({});
+    const v = await added("mp4");
+    await queueVersion(event(v));
+    const claimed = autoJobs.claim(mac)!;
+
+    let releaseAi!: () => void;
+    const aiGate = new Promise<void>((r) => (releaseAi = r));
+    let enteredAi!: () => void;
+    const aiEntered = new Promise<void>((r) => (enteredAi = r));
+    ai.answer = async () => {
+      enteredAi();
+      await aiGate;
+      return '{"blur": []}';
+    };
+
+    const pendingAnswer = autoJobs.answer("mac-1", claimed.id, FACES);
+    await aiEntered;
+
+    // Mac-1 goes offline and claim() releases the stale running lease back to queued
+    macs.online = new Set();
+    expect(autoJobs.claim({ id: "mac-2", owner: "ana" })).toBeNull();
+    // Mac-1 returns; job is still queued (not deleted)
+    macs.online = new Set(["mac-1"]);
+
+    releaseAi();
+    expect(await pendingAnswer).toMatchObject({ status: 404 });
+    expect(answerOf(v)).toBe("yes");
+    // The queued job survived untouched and can be freshly claimed
+    expect(autoJobs.claim(mac)?.id).toBe(claimed.id);
   });
 });
 

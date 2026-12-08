@@ -224,4 +224,35 @@ final class ClaudeRequestTests: XCTestCase {
         XCTAssertFalse(toolsArg.contains("Write"))
         XCTAssertFalse(argv.contains("bypassPermissions"))
     }
+
+    func testMuseStreamIgnoresSupersededItemReadError() {
+        var stream = MuseStream(prompt: "hi", model: "", effort: "", cwd: "/tmp")
+        let sid = stream.session
+
+        // First agent message completes truncated, issuing item/read with rpcId 4.
+        let m1Completed = stream.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(sid)","item":{"kind":"agentMessage","itemId":"m1","text":"first...","truncated":true}}}"#)
+        XCTAssertTrue(m1Completed.contains { if case .write = $0 { return true }; return false })
+
+        // A newer agent message supersedes m1 (clearing pendingPage).
+        _ = stream.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(sid)","item":{"kind":"agentMessage","itemId":"m2","text":"final answer","truncated":false}}}"#)
+        XCTAssertEqual(stream.text, "final answer")
+
+        // A late error response for superseded rpcId 4 must be ignored rather than aborting the run.
+        let lateError = stream.feed(#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"method not found"}}"#)
+        XCTAssertTrue(lateError.isEmpty)
+        XCTAssertEqual(stream.error, "")
+
+        // Turn completes normally.
+        let completed = stream.feed(#"{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"\#(sid)","terminal":"completed"}}"#)
+        XCTAssertTrue(completed.contains { if case .result = $0 { return true }; return false })
+        let res = stream.result(err: "")
+        XCTAssertEqual(res["is_error"] as? Bool, false)
+        XCTAssertEqual(res["result"] as? String, "final answer")
+
+        // Control RPC errors (id < 4, e.g. turn/start id 3) still fail the run.
+        var failing = MuseStream(prompt: "hi", model: "", effort: "", cwd: "/tmp")
+        let turnErr = failing.feed(#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"turn rejected"}}"#)
+        XCTAssertTrue(turnErr.contains { if case .result = $0 { return true }; return false })
+        XCTAssertEqual(failing.error, "turn rejected")
+    }
 }

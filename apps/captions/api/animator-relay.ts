@@ -153,11 +153,15 @@ function saveRelayState(): void {
   }
 }
 
-function ensureRelayLoaded(now = Date.now()): void {
-  if (stateLoaded) return;
+/**
+ * Reconciles persisted animator relay state once at startup: hydrates `lastId` and interrupted history,
+ * cleans up orphaned temp files from any previous server process, and records those tasks as interrupted.
+ */
+export function reconcileAnimatorRelay(now = Date.now()): number {
+  if (stateLoaded) return 0;
   stateLoaded = true;
-  if (process.env.VITEST && !process.env.DATA_DIR) return;
-  let dirty = false;
+  if (process.env.VITEST && !process.env.DATA_DIR) return 0;
+  let reconciled = 0;
   try {
     const raw = JSON.parse(readFileSync(relayStateFile(), "utf8")) as {
       lastId?: unknown;
@@ -214,7 +218,7 @@ function ensureRelayLoaded(now = Date.now()): void {
             createdAt: typeof v.createdAt === "number" ? v.createdAt : now,
             interruptedAt: now,
           });
-          dirty = true;
+          reconciled++;
         }
       }
     }
@@ -223,12 +227,12 @@ function ensureRelayLoaded(now = Date.now()): void {
   } catch {
     /* first run or unreadable state file */
   }
-  if (dirty) saveRelayState();
+  if (reconciled > 0) saveRelayState();
+  return reconciled;
 }
 
-/** Interrupted remote animator tasks from an earlier server restart, newest first. */
+/** Interrupted remote animator tasks from an earlier server restart, newest first (read-only). */
 export function interruptedAnimatorRelays(owner: string, animId?: string): InterruptedAnimatorRelay[] {
-  ensureRelayLoaded();
   return [...interrupted.values()]
     .filter((entry) => entry.owner === owner && (animId === undefined || entry.animId === animId))
     .sort((a, b) => b.interruptedAt - a.interruptedAt);
@@ -236,7 +240,7 @@ export function interruptedAnimatorRelays(owner: string, animId?: string): Inter
 
 /** Dismisses recorded interrupted animator relay entries for an owner (optionally scoped to one animation). */
 export function clearInterruptedAnimatorRelay(owner: string, animId?: string): number {
-  ensureRelayLoaded();
+  reconcileAnimatorRelay();
   let removed = 0;
   for (const [id, entry] of [...interrupted.entries()]) {
     if (entry.owner === owner && (animId === undefined || entry.animId === animId)) {
@@ -249,7 +253,7 @@ export function clearInterruptedAnimatorRelay(owner: string, animId?: string): n
 }
 
 /** Tests: simulate a process restart by dropping in-memory state and re-hydrating from disk under a new boot id. */
-export function reloadAnimatorRelayForTest(): void {
+export function reloadAnimatorRelayForTest(reconcile = true): void {
   for (const ask of asks.values()) ask.stopTimer();
   asks.clear();
   persistedPending.clear();
@@ -257,12 +261,11 @@ export function reloadAnimatorRelayForTest(): void {
   lastId = 0;
   bootId = randomUUID();
   stateLoaded = false;
-  ensureRelayLoaded();
+  if (reconcile) reconcileAnimatorRelay();
 }
 
 /** Cancel any in-flight Mac relay asks for an animation (e.g. on delete or stop). */
 export function cancelAnimatorRelay(owner: string, animId: string): void {
-  ensureRelayLoaded();
   for (const ask of [...asks.values()]) {
     if (ask.owner === owner && ask.animId === animId) {
       ask.end(new Error("Animation task was cancelled."));
@@ -373,7 +376,7 @@ async function callRemote(
         : "Layered animation engine is not available. Connect a Mac running Creator Toolset or use standard Animator.",
     );
   }
-  ensureRelayLoaded();
+  reconcileAnimatorRelay();
   await mkdir(itemDir, { recursive: true });
   const id = ++lastId;
   const inputFile = assertInsideDir(itemDir, path.join(itemDir, `.relay-in-${id}.json`));
@@ -437,12 +440,8 @@ const INTERRUPTED_MSG = "Server restarted while this animation task was running;
 /** DeviceJobSlot registered in `api/devices.ts` for `ANIMATOR_CLI_KIND`. */
 export const animatorCliJob: DeviceJobSlot = {
   kind: ANIMATOR_CLI_KIND,
-  waits: (owner, device) => {
-    ensureRelayLoaded();
-    return [...asks.values()].some((a) => !a.held && a.device === device && a.owner === owner);
-  },
+  waits: (owner, device) => [...asks.values()].some((a) => !a.held && a.device === device && a.owner === owner),
   claim: (d): DeviceJob | null => {
-    ensureRelayLoaded();
     const a = [...asks.values()].find((x) => !x.held && x.device === d.id && x.owner === d.owner);
     if (!a) return null;
     a.held = true;
@@ -455,13 +454,11 @@ export const animatorCliJob: DeviceJobSlot = {
     };
   },
   input: async (device, id) => {
-    ensureRelayLoaded();
     const a = asks.get(id);
     if (!a || a.device !== device || !existsSync(a.inputFile)) return null;
     return { file: a.inputFile, type: "application/json" };
   },
   file: async (device, id, tempFile) => {
-    ensureRelayLoaded();
     const a = asks.get(id);
     if (!a || a.device !== device) {
       if (interrupted.get(id)?.device === device) return { error: INTERRUPTED_MSG, status: 409 };
@@ -490,7 +487,6 @@ export const animatorCliJob: DeviceJobSlot = {
     return { reply: { ok: true, bytes: st.size } };
   },
   answer: async (device, id, body) => {
-    ensureRelayLoaded();
     const a = asks.get(id);
     if (!a || a.device !== device) {
       if (interrupted.get(id)?.device === device) return { error: INTERRUPTED_MSG, status: 409 };
@@ -506,7 +502,6 @@ export const animatorCliJob: DeviceJobSlot = {
     return { reply: { ok: true } };
   },
   fail: (device, id, why) => {
-    ensureRelayLoaded();
     const a = asks.get(id);
     if (!a || a.device !== device) {
       if (interrupted.get(id)?.device === device) return true;

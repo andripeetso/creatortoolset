@@ -786,8 +786,19 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
         { t: 4, speed: 0.5 },
       ],
     };
+    const refitSource: IndexSource = {
+      id: "ver_1",
+      title: "Tiny Acrobatics run",
+      dur: 180,
+      fps: 30,
+      w: 1920,
+      h: 1080,
+      speech: false,
+      sound: true,
+      shots: [{ a: 0, b: 180, motion: 0.5 }],
+    };
     // Slot shrinks from 4s -> 2s: timed fx & ramp scale proportionally (0.5x) and stay inside [0, 2]
-    const shrunk = refitKeptShot(kept, 1.5, 2, { dur: 180 });
+    const shrunk = refitKeptShot(kept, 1.5, 2, refitSource);
     expect(shrunk.at).toBe(1.5);
     expect(shrunk.dur).toBe(2);
     expect(shrunk.fx).toEqual([
@@ -799,9 +810,19 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     expect(sourceSpan(shrunk.dur, shrunk.speed, shrunk.ramp)).toBeLessThanOrEqual(4 + 1e-6);
 
     // Slot expands from 4s -> 6s near EOF (only 4s left in source): speed/ramp scales down so sourceSpan <= 4s
-    const stretched = refitKeptShot({ ...kept, ramp: undefined, speed: 1.5 }, 2, 6, { dur: 180 });
+    const stretched = refitKeptShot({ ...kept, ramp: undefined, speed: 1.5 }, 2, 6, refitSource);
     expect(stretched.dur).toBe(6);
     expect(sourceSpan(stretched.dur, stretched.speed, stretched.ramp)).toBeLessThanOrEqual(4 + 1e-3);
+
+    // Extreme stretch near EOF where r3(speed * k2) would round to 0: speed and ramp clamp at >= 0.05 (never 0)
+    const extreme = refitKeptShot(
+      { ...kept, src: { source: "ver_1", inS: 179.99 }, dur: 1, speed: 0.2, ramp: [{ t: 0, speed: 0.1 }, { t: 1, speed: 0.2 }] },
+      0,
+      200,
+      refitSource,
+    );
+    expect(extreme.speed).toBeGreaterThanOrEqual(0.05);
+    expect(extreme.ramp?.every((p) => p.speed >= 0.05)).toBe(true);
 
     // End-to-end through repairPlan: kept shot (keep: 1 from last plan) whose slot shifts under beat-snapping refits fx & ramp
     const keepShot = {

@@ -1217,9 +1217,14 @@ class Folder:
                     continue
                 if fresh or attempt > 0:
                     raise RuntimeError("Another computer is writing to this folder now") from None
+                stale = f"{claim}.stale.{self.device}.{os.getpid()}"
                 try:
-                    os.unlink(claim)
+                    os.rename(claim, stale)
                 except FileNotFoundError:
+                    continue
+                try:
+                    os.unlink(stale)
+                except OSError:
                     pass
         raise RuntimeError("Another computer is writing to this folder now")
 

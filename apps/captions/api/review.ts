@@ -27,6 +27,7 @@ import {
   MAX_UPLOAD_BYTES,
   PART_SIZE,
   freeBytes,
+  pendingUploadBytes,
   readUploadState,
   receivedParts,
   receivePart,
@@ -45,7 +46,7 @@ import { memberIn, memberRbacRole, workspacePermissionsOf, workspacesOf, type Wo
 import { canMove, type Moves } from "./lib/transition";
 import { addToFinals, belowHd, finalsItemName, libraryOf as libraryFor } from "./library/finals";
 import { addRole, ensureLibrary, homeOf } from "./library/access";
-import { blobs, libraryDb, serverBucket, serverStore } from "./library/db";
+import { blobs, libraryDb, serverBucket, serverStore, setHasReview } from "./library/db";
 import { enqueueJob } from "./library/jobs";
 import { ebmlDocType, probe as probeSummary } from "./library/media/probe";
 import { indexAsset } from "./library/query";
@@ -69,6 +70,11 @@ async function writeJson(file: string, data: unknown): Promise<void> {
       upsertReviewIndex(data as Parameters<typeof upsertReviewIndex>[0]);
     } catch {
       /* index is an acceleration layer; disk JSON remains authoritative */
+    }
+    try {
+      setHasReview(String((data as { id: string }).id), true);
+    } catch {
+      /* library db may not contain this asset yet */
     }
   }
 }
@@ -915,6 +921,13 @@ export async function finishReviewTranscode(id: string, n: number, file?: string
   }
   const { keep } = await tasks();
   await keep(file, proxyPath(id, n));
+  const after = await readMeta(id);
+  const afterVer = after?.versions.find((v) => v.n === n);
+  if (stopped.has(key) || !afterVer || afterVer.status !== "processing") {
+    await rm(proxyPath(id, n), { force: true }).catch(() => {});
+    stopped.delete(key);
+    return;
+  }
   await jobVersion(id, n, {
     status: "ready",
     progress: 1,
@@ -1124,15 +1137,16 @@ const stopped = new Set<string>();
 /** Stops the video's versions being processed: a queued one is skipped, a running one's ffmpeg killed, and any offloaded task dropped. */
 async function stopProcessing(id: string): Promise<void> {
   const meta = await readMeta(id);
+  const { dropTask, taskFor } = await tasks();
   for (const v of meta?.versions ?? []) {
     const key = `${id}/${v.n}`;
     if (v.status !== "processing") continue;
     // also one still being copied in, not queued yet: its run starts when the copy lands and ends at once
     stopped.add(key);
     children.get(key)?.kill("SIGKILL");
-    if (offloaded.delete(key)) {
-      const { dropTask } = await tasks();
-      dropTask(TRANSCODE, key);
+    const wasOffloaded = offloaded.delete(key) || !!taskFor(TRANSCODE, key);
+    dropTask(TRANSCODE, key);
+    if (wasOffloaded && !queued.has(key) && !children.has(key)) {
       stopped.delete(key);
     }
     await jobVersion(id, v.n, { status: "error", error: STOPPED });
@@ -1238,15 +1252,24 @@ async function resumeRelay(id: string, n: number, relay: NonNullable<Version["re
   );
 }
 
-/** A restart mid-transcode leaves versions "processing": pick them up again. */
+/** A restart mid-transcode leaves versions "processing": pick them up again without duplicating queued worker tasks. */
 async function resumePending(): Promise<void> {
   const ids = await readdir(ROOT).catch(() => [] as string[]);
+  const { taskFor } = await tasks();
   for (const id of ids) {
     const meta = await readMeta(id);
     for (const v of meta?.versions ?? []) {
       if (v.status === "processing") {
         if (v.relay) void resumeRelay(id, v.n, v.relay);
-        else enqueue(id, v.n);
+        else {
+          const key = `${id}/${v.n}`;
+          const existing = taskFor(TRANSCODE, key);
+          if (existing && (existing.state === "queued" || existing.state === "running")) {
+            offloaded.add(key);
+          } else {
+            enqueue(id, v.n);
+          }
+        }
       }
     }
   }
@@ -1357,9 +1380,9 @@ async function mirror(id: string): Promise<void> {
   try {
     d.prepare(
       // a Review video is finished work (query.ts FINISHED): not footage, so the library's own pages leave it out
-      `INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll, blur)
-       VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none', ?)
-       ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL, blur = excluded.blur`,
+      `INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll, blur, has_review)
+       VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none', ?, 1)
+       ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL, blur = excluded.blur, has_review = 1`,
     ).run(id, libraryId, m.name, m.owner, m.createdAt, live ? null : (m.deletedAt ?? Date.now()), blur);
     // out of the way first: a version's number changes with order, stack and unstack, and (asset, n) is unique
     d.prepare("UPDATE asset_versions SET n = -rowid WHERE asset_id = ?").run(id);
@@ -1816,7 +1839,8 @@ async function initAndReserve(c: Context<{ Variables: AuthVars }>): Promise<Resp
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
     return c.json({ error: "Invalid size" }, 400);
   }
-  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: await freeBytes(env.dataDir) });
+  const [avail, pending] = await Promise.all([freeBytes(env.dataDir), pendingUploadBytes(path.join(ROOT, "uploads"))]);
+  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: Math.max(0, avail - pending) });
   if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   let handedOff = false;
   try {
@@ -2634,11 +2658,17 @@ reviewApp.delete("/assets/:id", async (c) => {
 /** Into the trash as it is; its share link stops working until it's restored. */
 export async function trashAsset(id: string): Promise<boolean> {
   for (const [key, child] of children) if (key.startsWith(`${id}/`)) child.kill("SIGKILL");
+  const { dropTask } = await tasks();
   let owner = "";
   let moved = false;
   await withLock(id, async () => {
     const meta = await readMeta(id);
     if (!meta) return;
+    for (const v of meta.versions) {
+      const key = `${id}/${v.n}`;
+      offloaded.delete(key);
+      dropTask(TRANSCODE, key);
+    }
     owner = meta.owner;
     if (meta.share) await rm(linkPath(meta.share.token), { force: true });
     await mkdir(path.join(ROOT, "trash"), { recursive: true });
@@ -2680,6 +2710,7 @@ async function removeTrashedAsset(id: string): Promise<void> {
   await withLock(id, async () => {
     await rm(trashDir(id), { recursive: true, force: true });
     try { deleteReviewIndex(id); } catch { /* ignore */ }
+    try { setHasReview(id, false); } catch { /* ignore */ }
   });
 }
 
@@ -2838,10 +2869,17 @@ export async function purgeExpiredReview(expired: Expired): Promise<void> {
 /** A video out of the trash, deleted for good: its work stops, its share link and files go, and the library drops it. */
 async function purgeVideo(m: Meta): Promise<void> {
   for (const [key, child] of children) if (key.startsWith(`${m.id}/`)) child.kill("SIGKILL");
+  const { dropTask } = await tasks();
+  for (const v of m.versions) {
+    const key = `${m.id}/${v.n}`;
+    offloaded.delete(key);
+    dropTask(TRANSCODE, key);
+  }
   await withLock(m.id, async () => {
     if (m.share) await rm(linkPath(m.share.token), { force: true });
     await rm(assetDir(m.id), { recursive: true, force: true });
     try { deleteReviewIndex(m.id); } catch { /* ignore */ }
+    try { setHasReview(m.id, false); } catch { /* ignore */ }
   });
   await syncLibrary(m.id);
 }
@@ -2959,6 +2997,7 @@ reviewApp.post("/assets/:id/stack", async (c) => {
     if (from.share) await rm(linkPath(from.share.token), { force: true });
     await rm(assetDir(fromId), { recursive: true, force: true });
     try { deleteReviewIndex(fromId); } catch { /* ignore */ }
+    try { setHasReview(fromId, false); } catch { /* ignore */ }
     return to;
   });
   if (result === 404) return c.json({ error: "Not found" }, 404);

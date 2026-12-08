@@ -29,12 +29,9 @@ const makeJob = (id: number, editId: string, kind: string, actor = "tinyacrobati
   run_after: 0,
   lease_until: null,
   error: null,
-  created_at: 1,
   started_at: null,
-  finished_at: null,
+  done_at: null,
   actor,
-  device: null,
-  edit_id: editId,
 });
 
 describe("work/place per-tick placement memoization", () => {

@@ -172,7 +172,7 @@ describe("OTIO Transition.1 schema conformance", () => {
     const monoDoc = toOtio(monoTl, files) as OtioTimeline;
     const monoTrack = monoDoc.tracks.children.find((t) => t.kind === "Audio")! as OtioTrack & { metadata: { Resolve_OTIO: Record<string, unknown> } };
     expect(monoTrack.metadata.Resolve_OTIO["Audio Type"]).toBe("Mono");
-    const monoClip = monoTrack.children[0] as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
+    const monoClip = monoTrack.children[0] as unknown as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
     expect(monoClip.metadata.Resolve_OTIO.Channels).toEqual([{ "Source Track ID": 0, "Source Channel ID": 0 }]);
 
     // 4-channel audio source -> 4 channel mappings and non-Mono ("Stereo") track fallback
@@ -182,7 +182,7 @@ describe("OTIO Transition.1 schema conformance", () => {
     const quadDoc = toOtio(quadTl, files) as OtioTimeline;
     const quadTrack = quadDoc.tracks.children.find((t) => t.kind === "Audio")! as OtioTrack & { metadata: { Resolve_OTIO: Record<string, unknown> } };
     expect(quadTrack.metadata.Resolve_OTIO["Audio Type"]).toBe("Stereo");
-    const quadClip = quadTrack.children[0] as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
+    const quadClip = quadTrack.children[0] as unknown as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
     expect(quadClip.metadata.Resolve_OTIO.Channels).toEqual([
       { "Source Track ID": 0, "Source Channel ID": 0 },
       { "Source Track ID": 0, "Source Channel ID": 1 },
@@ -196,7 +196,7 @@ describe("OTIO Transition.1 schema conformance", () => {
     const defDoc = toOtio(defTl, files) as OtioTimeline;
     const defTrack = defDoc.tracks.children.find((t) => t.kind === "Audio")! as OtioTrack & { metadata: { Resolve_OTIO: Record<string, unknown> } };
     expect(defTrack.metadata.Resolve_OTIO["Audio Type"]).toBe("Stereo");
-    const defClip = defTrack.children[0] as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
+    const defClip = defTrack.children[0] as unknown as { metadata: { Resolve_OTIO: { Channels: unknown[] } } };
     expect(defClip.metadata.Resolve_OTIO.Channels).toEqual([
       { "Source Track ID": 0, "Source Channel ID": 0 },
       { "Source Track ID": 0, "Source Channel ID": 1 },

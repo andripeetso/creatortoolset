@@ -24,7 +24,7 @@ import {
   type ScreenEvents,
   type ScreenLook,
 } from "@/lib/screen-recording";
-import { exportBitrate, renderScreenVideo } from "@/lib/screen-export";
+import { exportBitrate, releaseExportBlob, renderScreenVideo } from "@/lib/screen-export";
 import { clearScreenExportError, startScreenExport, stopScreenExport, useScreenExport } from "@/lib/screen-export-jobs";
 import { canSaveTransparent, tellRecorder, transparentVideoMade } from "@/lib/mac-record";
 import type { ScreenSource } from "@/lib/screen-source";
@@ -444,6 +444,8 @@ export function ScreenRecordingEditor({
     clearScreenExportError(href);
     const started = startScreenExport({ href, title: meta.name }, async (progress, signal) => {
       let handed = false;
+      let blob: Blob | undefined;
+      let camera: Blob | undefined;
       try {
         const render = (seen: ScreenLook, size: { width: number; height: number }, step: string) =>
           renderScreenVideo({
@@ -462,9 +464,8 @@ export function ScreenRecordingEditor({
             signal,
             onProgress: (p) => progress(step, p * 100),
           });
-        const blob = await render(apart ? { ...curLook, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
+        blob = await render(apart ? { ...curLook, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
         if (signal.aborted) return;
-        let camera: Blob | undefined;
         if (camSize) {
           // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
           const size = outputSize("source", camSize.width, camSize.height, Math.min(curSettings.short, camSize.width, camSize.height));
@@ -483,6 +484,17 @@ export function ScreenRecordingEditor({
       } finally {
         // stopped or failed before its video went: the place the app asked for waits for no other download
         if (a?.before && !handed) tellRecorder("save-drop");
+        const release = () => {
+          if (blob) void releaseExportBlob(blob);
+          if (camera) void releaseExportBlob(camera);
+        };
+        if (handed) {
+          // Actions like Export trigger an async <a download> whose object URL stays alive 60s before revocation;
+          // defer OPFS removal to match so the browser finishes reading the file before its temp entry is unlinked.
+          window.setTimeout(release, 60_000);
+        } else {
+          release();
+        }
       }
     });
     if (!started && a?.before) tellRecorder("save-drop");

@@ -146,8 +146,10 @@ export interface BatchStatResult {
   skippedByDir: number;
 }
 
-const normEntryName = (name: string): string =>
-  process.platform === "darwin" || process.platform === "win32" ? name.toLowerCase() : name;
+const normEntryName = (name: string): string => {
+  const nfc = name.normalize("NFC");
+  return process.platform === "darwin" || process.platform === "win32" ? nfc.toLowerCase() : nfc;
+};
 
 /**
  * Stats file paths grouped by parent folder:

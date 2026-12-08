@@ -1136,8 +1136,8 @@ export function refitKeptShot(kept: PlanShot, at: number, dur: number, source?: 
     const span = sourceSpan(nextDur, speed ?? 1, ramp);
     if (span > avail) {
       const k2 = (avail / span) * 0.999;
-      if (ramp) ramp = ramp.map((p) => ({ ...p, speed: r3(p.speed * k2) }));
-      if (speed !== undefined || !ramp) speed = r3((speed ?? 1) * k2);
+      if (ramp) ramp = ramp.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * k2)) }));
+      if (speed !== undefined || !ramp) speed = Math.max(0.05, r3((speed ?? 1) * k2));
     }
   }
   const out: PlanShot = { ...kept, at: nextAt, dur: nextDur, src };

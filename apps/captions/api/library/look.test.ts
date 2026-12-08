@@ -286,4 +286,12 @@ describe("lookPrompt", () => {
     expect(darkShot!.junk).toBe("dark");
     expect(darkShot!.tags).toBeUndefined();
   });
+
+  it("parses showinfo pts_time values including scientific notation and negative timestamps", async () => {
+    const { parseShowinfoPtsLine } = await import("./look");
+    expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   0 pts:      1 pts_time:1e-05 duration:100")).toBeCloseTo(1e-5, 10);
+    expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   1 pts:   -100 pts_time:-0.033333 duration:100")).toBeCloseTo(-0.033333, 6);
+    expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   2 pts:  90000 pts_time:3.5E+01 pos:1234")).toBe(35);
+    expect(parseShowinfoPtsLine("no timestamp on this line")).toBeNull();
+  });
 });

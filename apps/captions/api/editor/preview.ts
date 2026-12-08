@@ -100,7 +100,7 @@ export function rendersOf(_tl: Timeline): Renders {
 
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 
-/** A clip's fade as an ffmpeg filter over one piece of it: the piece starts `k` frames into the clip and is `frames` long. */
+/** A clip's fade as an ffmpeg filter over one piece of it: the piece starts `k` frames into the clip (negative when head-padded) and is `frames` long. */
 export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: number, frames: number, fps: number, sound = false, alpha = false): string[] {
   const out: string[] = [];
   const fi = it.fade_in ?? 0;
@@ -108,7 +108,7 @@ export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: nu
   const aFlag = !sound && alpha ? ":alpha=1" : "";
   const s = it.len - fo - k;
   const midIn = fi > k && k > 0;
-  const midOut = fo > 0 && s < 0 && fo + s > 0;
+  const midOut = fo > 0 && k > 0 && s < 0 && fo + s > 0;
   if (midIn || midOut) {
     // Shift PTS to clip-relative time so pieces starting mid-fade continue smoothly from their true progress instead of restarting at 0.
     const shift = (k / fps).toFixed(6);
@@ -123,10 +123,25 @@ export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: nu
           : `fade=t=out:st=${((it.len - fo) / fps).toFixed(6)}:d=${(fo / fps).toFixed(6)}${aFlag}`,
       );
     }
-    out.push(sound ? "asetpts=PTS-STARTPTS" : "setpts=PTS-STARTPTS");
+    if (sound) {
+      out.push("asetpts=PTS-STARTPTS");
+    } else {
+      const [num, den] = frameDuration(fps);
+      // fps after setpts: ffmpeg 7.1+ CFR mode drops frames when setpts strips frame duration
+      out.push(`setpts=PTS-STARTPTS,fps=${den}/${num}`);
+    }
     return out;
   }
-  if (fi > k) out.push(sound ? `afade=t=in:st=0:d=${((fi - k) / fps).toFixed(6)}` : `fade=t=in:s=0:n=${fi - k}${aFlag}`);
+  if (fi > 0 && k <= 0) {
+    const inStart = k < 0 ? -k : 0;
+    if (inStart < frames) {
+      out.push(
+        sound
+          ? `afade=t=in:st=${inStart ? (inStart / fps).toFixed(6) : "0"}:d=${(fi / fps).toFixed(6)}`
+          : `fade=t=in:s=${inStart}:n=${fi}${aFlag}`,
+      );
+    }
+  }
   if (fo > 0 && s < frames && fo + s > 0) out.push(sound ? `afade=t=out:st=${(Math.max(0, s) / fps).toFixed(6)}:d=${((fo + Math.min(0, s)) / fps).toFixed(6)}` : `fade=t=out:s=${Math.max(0, s)}:n=${fo + Math.min(0, s)}${aFlag}`);
   return out;
 }
@@ -1097,7 +1112,7 @@ export async function renderPreview(
             fade_in: p.transFromPrev ? 0 : v.fade_in,
             fade_out: p.tailPad > 0 ? 0 : v.fade_out,
           };
-          const vFades = fadeFilter(fadeItem, Math.max(0, effAt - v.rec), effFrames, tl.fps);
+          const vFades = fadeFilter(fadeItem, effAt - v.rec, effFrames, tl.fps);
           if (hasDynamicSpatialKeys(v)) {
             chains.push(
               ...buildVisualChain(`${vInIdx}:v`, baseTarget, tl, v, {
@@ -1135,7 +1150,7 @@ export async function renderPreview(
           ? [
               ...(aSpeed !== 1 ? atempo(aSpeed) : []),
               ...(aGain ? [aGain] : []),
-              ...fadeFilter(aFadeItem!, Math.max(0, effAt - a.rec), effFrames, tl.fps, true),
+              ...fadeFilter(aFadeItem!, effAt - a.rec, effFrames, tl.fps, true),
             ]
           : [];
         const aDur = secs(effFrames);
@@ -1157,7 +1172,7 @@ export async function renderPreview(
               : overSpeed !== 1
                 ? `setpts=(PTS-STARTPTS)/${overSpeed}`
                 : "setpts=PTS-STARTPTS";
-            const overFades = fadeFilter(over, Math.max(0, effAt - over.rec), effFrames, tl.fps, false, true);
+            const overFades = fadeFilter(over, effAt - over.rec, effFrames, tl.fps, false, true);
             const oLabel = `o_${pi}_${oi}`;
             if (hasDynamicSpatialKeys(over)) {
               chains.push(

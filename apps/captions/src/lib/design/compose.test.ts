@@ -504,5 +504,25 @@ describe("follow-ups 2: a picture in an effect's piece, clip only on a box", () 
       expect(res.at(42, 55), `outside exact=${exact}`).toEqual(WHITE);
     }
   });
+
+  it("overlapping layers under a 0.5-alpha mask do not darken background by (1-m)^2 or bleed lower opaque layers through upper ones", () => {
+    // Include a blend mode on the first layer so drawPage routes through maskedEach
+    const mask = { id: "m", type: "shape", shape: "rect", fill: "#00000080", x: 10, y: 10, w: 40, h: 40, mask: "alpha" } as Layer;
+    const lower = { id: "low", type: "shape", shape: "rect", fill: "#ff0000", blend: "screen", x: 0, y: 0, w: W, h: H } as Layer;
+    const upper = { id: "up", type: "shape", shape: "rect", fill: "#00ff00", x: 0, y: 0, w: W, h: H } as Layer;
+    for (const exact of [true, false]) {
+      const res = draw([mask, lower, upper], { background: "#0000ff" }, 1, exact);
+      const [r, g, b, a] = res.at(25, 25);
+      // Expected: 0.5 * green + 0.5 * blue => [0, ~128, ~128, 255].
+      // Buggy per-layer masking yielded [~64, ~128, ~64, 255] (red bleed + (1-m)^2 blue darkening).
+      expect(r, `red bleed exact=${exact}`).toBeLessThanOrEqual(4);
+      expect(g, `green exact=${exact}`).toBeGreaterThanOrEqual(120);
+      expect(g, `green exact=${exact}`).toBeLessThanOrEqual(136);
+      expect(b, `blue exact=${exact}`).toBeGreaterThanOrEqual(120);
+      expect(b, `blue exact=${exact}`).toBeLessThanOrEqual(136);
+      expect(a, `alpha exact=${exact}`).toBe(255);
+      expect(res.at(60, 25), `outside exact=${exact}`).toEqual(BLUE);
+    }
+  });
 });
 

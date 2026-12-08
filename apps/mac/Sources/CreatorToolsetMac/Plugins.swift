@@ -11,6 +11,7 @@
 import AppKit
 import CoreServices
 import CreatorToolsetShared
+import Darwin
 import Foundation
 import Security
 
@@ -269,12 +270,26 @@ func pluginFolderStamp(_ folder: URL) -> String? {
 /// of re-statting every file on every look. Falls back automatically to `pluginFolderStamp` on startup, when FSEvents
 /// is unavailable or stopped, or when the kernel reports dropped/root-changed events.
 final class PluginFolderWatcher: @unchecked Sendable {
+    private final class StreamBox {
+        weak var watcher: PluginFolderWatcher?
+        let rootPath: String
+        init(_ watcher: PluginFolderWatcher, rootPath: String) {
+            self.watcher = watcher
+            self.rootPath = rootPath
+        }
+    }
+
+    private static let queueKey = DispatchSpecificKey<Void>()
+
     let root: URL
-    private let rootPath: String
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "creatortoolset.plugins.fsevents", qos: .utility)
     private var stream: FSEventStreamRef?
     private var running = false
+    /// Monotonic counter bumped on start/stop/invalidation so a `stamp(for:)` scan never writes a stale entry.
+    private var generation: UInt64 = 0
+    /// Monotonic counter bumped on `stop()` so a concurrent `start()` tears down its stream instead of installing it.
+    private var stopGeneration: UInt64 = 0
     /// Top-level folder name -> cached stamp (`.some(nil)` means the folder was verified absent).
     private var cached: [String: String?] = [:]
     private var scans = 0
@@ -284,32 +299,61 @@ final class PluginFolderWatcher: @unchecked Sendable {
 
     init(root: URL) {
         self.root = root
-        let resolved = root.resolvingSymlinksInPath().standardizedFileURL.path
-        self.rootPath = resolved.hasSuffix("/") ? resolved : resolved + "/"
+        queue.setSpecific(key: Self.queueKey, value: ())
     }
 
     deinit { stop() }
 
+    private static func canonicalPath(_ path: String) -> String {
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func teardown(_ s: FSEventStreamRef) {
+        FSEventStreamStop(s)
+        FSEventStreamInvalidate(s)
+        if DispatchQueue.getSpecific(key: Self.queueKey) == nil {
+            queue.sync {}
+        }
+        FSEventStreamRelease(s)
+    }
+
     @discardableResult
     func start() -> Bool {
-        lock.lock()
-        if running { lock.unlock(); return true }
-        lock.unlock()
+        let startStopGen: UInt64? = lock.withLock {
+            if running { return nil }
+            return stopGeneration
+        }
+        guard let startStopGen else { return true }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else { return false }
 
+        let resolved = Self.canonicalPath(root.path)
+        let rootPrefix = resolved.hasSuffix("/") ? resolved : resolved + "/"
+        let box = StreamBox(self, rootPath: rootPrefix)
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passUnretained(box).toOpaque(),
+            retain: { ptr in
+                guard let ptr else { return nil }
+                _ = Unmanaged<StreamBox>.fromOpaque(ptr).retain()
+                return ptr
+            },
+            release: { ptr in
+                guard let ptr else { return }
+                Unmanaged<StreamBox>.fromOpaque(ptr).release()
+            },
             copyDescription: nil
         )
         let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
-        let paths = [root.resolvingSymlinksInPath().standardizedFileURL.path] as CFArray
+        let paths = [resolved] as CFArray
         let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, eventFlags, _ in
             guard let info else { return }
-            let watcher = Unmanaged<PluginFolderWatcher>.fromOpaque(info).takeUnretainedValue()
+            let box = Unmanaged<StreamBox>.fromOpaque(info).takeUnretainedValue()
+            guard let watcher = box.watcher else { return }
             let cfPaths = unsafeBitCast(eventPaths, to: NSArray.self)
             var changed: [String] = []
             changed.reserveCapacity(numEvents)
@@ -329,21 +373,31 @@ final class PluginFolderWatcher: @unchecked Sendable {
                 }
                 if let p = cfPaths[i] as? String { changed.append(p) }
             }
-            watcher.handleEvents(paths: changed, mustRescanAll: mustRescanAll)
+            watcher.handleEvents(paths: changed, mustRescanAll: mustRescanAll, rootPath: box.rootPath)
         }
-        guard let created = FSEventStreamCreate(kCFAllocatorDefault, callback, &context, paths, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else {
-            return false
+        let created: FSEventStreamRef? = withExtendedLifetime(box) {
+            FSEventStreamCreate(kCFAllocatorDefault, callback, &context, paths, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags)
         }
+        guard let created else { return false }
         FSEventStreamSetDispatchQueue(created, queue)
         guard FSEventStreamStart(created) else {
             FSEventStreamInvalidate(created)
             FSEventStreamRelease(created)
             return false
         }
-        lock.withLock {
-            stream = created
-            running = true
-            cached.removeAll()   // startup verification: force one initial stat per folder
+        let installed: (didInstall: Bool, isRunning: Bool) = lock.withLock {
+            if !running, stream == nil, stopGeneration == startStopGen {
+                stream = created
+                running = true
+                generation &+= 1
+                cached.removeAll()   // startup verification: force one initial stat per folder
+                return (true, true)
+            }
+            return (false, running)
+        }
+        if !installed.didInstall {
+            teardown(created)
+            return installed.isRunning
         }
         return true
     }
@@ -351,51 +405,65 @@ final class PluginFolderWatcher: @unchecked Sendable {
     func stop() {
         let toStop: FSEventStreamRef? = lock.withLock {
             running = false
+            stopGeneration &+= 1
+            generation &+= 1
             cached.removeAll()
             let s = stream
             stream = nil
             return s
         }
         guard let toStop else { return }
-        FSEventStreamStop(toStop)
-        FSEventStreamInvalidate(toStop)
-        FSEventStreamRelease(toStop)
+        teardown(toStop)
     }
 
     func invalidate(folder: String) {
-        lock.withLock { cached.removeValue(forKey: folder) }
+        lock.withLock {
+            generation &+= 1
+            cached.removeValue(forKey: folder)
+        }
     }
 
     func invalidateAll() {
-        lock.withLock { cached.removeAll() }
+        lock.withLock {
+            generation &+= 1
+            cached.removeAll()
+        }
     }
 
     /// Returns the folder's cached stamp when FSEvents is active and observed no change inside it;
     /// otherwise performs a stat scan via `pluginFolderStamp` and caches the result.
     func stamp(for folderName: String) -> String? {
-        if let hit = lock.withLock({ running ? cached[folderName] : nil }) {
+        let lookup: (hit: String??, gen: UInt64) = lock.withLock {
+            if running, let entry = cached[folderName] {
+                return (entry, generation)
+            }
+            return (nil, generation)
+        }
+        if let hit = lookup.hit {
             return hit
         }
         let fresh = pluginFolderStamp(root.appendingPathComponent(folderName))
         lock.withLock {
             scans += 1
-            if running { cached[folderName] = fresh }
+            if running, generation == lookup.gen {
+                cached[folderName] = fresh
+            }
         }
         return fresh
     }
 
-    private func handleEvents(paths: [String], mustRescanAll: Bool) {
+    private func handleEvents(paths: [String], mustRescanAll: Bool, rootPath: String) {
         if mustRescanAll {
             invalidateAll()
             return
         }
         var dirty: Set<String> = []
         for raw in paths {
-            guard raw.hasPrefix(rootPath) else {
-                // Root directory itself changed
-                if raw + "/" == rootPath { invalidateAll(); return }
-                continue
+            if raw == rootPath || raw + "/" == rootPath {
+                invalidateAll()
+                return
             }
+            guard raw.hasPrefix(rootPath) else { continue }
             let rel = String(raw.dropFirst(rootPath.count))
             let parts = rel.split(separator: "/").map(String.init)
             guard let top = parts.first, !top.isEmpty, !top.hasPrefix(".") else { continue }
@@ -405,6 +473,7 @@ final class PluginFolderWatcher: @unchecked Sendable {
         }
         guard !dirty.isEmpty else { return }
         lock.withLock {
+            generation &+= 1
             for folder in dirty { cached.removeValue(forKey: folder) }
         }
     }

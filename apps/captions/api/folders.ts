@@ -124,64 +124,25 @@ function replaceUserSharesInIndex(
   }
 }
 
-function removeUserFromShareIndex(tool: FolderTool, username: string): void {
-  const db = shareIndexDb();
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?").run(tool, username);
-    db.prepare("DELETE FROM folder_index_files WHERE tool = ? AND username = ?").run(tool, username);
-    db.exec("COMMIT");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      /* ignore */
-    }
-    throw err;
-  }
-}
-
-async function scanToolFolderFiles(tool: FolderTool, onlyChanged: boolean): Promise<void> {
+async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
   const db = shareIndexDb();
   const dir = path.join(env.dataDir, "folders", tool);
   const files = await readdir(dir).catch(() => [] as string[]);
-  const onDisk = new Set<string>();
+  const updated: { username: string; data: ToolFolders; mtimeMs: number; size: number }[] = [];
   for (const file of files) {
     const username = file.endsWith(".json") ? file.slice(0, -5) : "";
-    if (USER.test(username)) onDisk.add(username);
-  }
-
-  const tracked = new Map<string, { mtimeMs: number; size: number }>();
-  if (onlyChanged) {
-    const rows = db
-      .prepare("SELECT username, mtime_ms, size FROM folder_index_files WHERE tool = ?")
-      .all(tool) as { username: string; mtime_ms: number; size: number }[];
-    for (const r of rows) tracked.set(r.username, { mtimeMs: r.mtime_ms, size: r.size });
-  }
-
-  const deletedUsers: string[] = [];
-  for (const username of tracked.keys()) {
-    if (!onDisk.has(username)) deletedUsers.push(username);
-  }
-
-  const updated: { username: string; data: ToolFolders; mtimeMs: number; size: number }[] = [];
-  for (const username of onDisk) {
+    if (!USER.test(username)) continue;
     const st = await stat(fileOf(tool, username)).catch(() => null);
     if (!st || !st.isFile()) continue;
-    const prev = tracked.get(username);
-    if (onlyChanged && prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) continue;
     // one person's unreadable file must not hide everyone else's shared folders
     const data = await read(tool, username).catch(() => null);
     if (!data) continue;
     updated.push({ username, data, mtimeMs: st.mtimeMs, size: st.size });
   }
 
-  if (onlyChanged && deletedUsers.length === 0 && updated.length === 0) return;
-
   db.exec("BEGIN IMMEDIATE");
   try {
     const delShares = db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?");
-    const delFile = db.prepare("DELETE FROM folder_index_files WHERE tool = ? AND username = ?");
     const insShare = db.prepare(`
       INSERT INTO folder_shares (tool, token, username, folder_id)
       VALUES (?, ?, ?, ?)
@@ -192,10 +153,6 @@ async function scanToolFolderFiles(tool: FolderTool, onlyChanged: boolean): Prom
       VALUES (?, ?, ?, ?)
       ON CONFLICT(tool, username) DO UPDATE SET mtime_ms = excluded.mtime_ms, size = excluded.size
     `);
-    for (const username of deletedUsers) {
-      delShares.run(tool, username);
-      delFile.run(tool, username);
-    }
     for (const item of updated) {
       delShares.run(tool, item.username);
       for (const f of item.data.folders) {
@@ -205,11 +162,9 @@ async function scanToolFolderFiles(tool: FolderTool, onlyChanged: boolean): Prom
       }
       insFile.run(tool, item.username, item.mtimeMs, item.size);
     }
-    if (!onlyChanged) {
-      db.prepare(
-        "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
-      ).run(`bootstrapped:${tool}`);
-    }
+    db.prepare(
+      "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+    ).run(`bootstrapped:${tool}`);
     db.exec("COMMIT");
   } catch (err) {
     try {
@@ -226,7 +181,7 @@ async function ensureToolShareIndexBackfilled(tool: FolderTool): Promise<void> {
     .prepare("SELECT value FROM folder_index_meta WHERE key = ?")
     .get(`bootstrapped:${tool}`) as { value: string } | undefined;
   if (flag?.value === "1") return;
-  await scanToolFolderFiles(tool, false);
+  await backfillToolShareIndex(tool);
 }
 
 // only a missing file is an empty list: any other read error, or a file that is not JSON, throws, so change() never saves
@@ -423,18 +378,10 @@ async function verifyIndexedShare(
   username: string,
   token: string,
 ): Promise<{ username: string; data: ToolFolders; folder: ToolFolder } | null> {
-  const st = await stat(fileOf(tool, username)).catch(() => null);
-  if (!st || !st.isFile()) {
-    removeUserFromShareIndex(tool, username);
-    return null;
-  }
   const data = await read(tool, username).catch(() => null);
   if (!data) return null;
   const folder = data.folders.find((f) => f.share === token);
-  if (folder) return { username, data, folder };
-  // File changed externally and no longer carries this share token: refresh this user's index rows.
-  replaceUserSharesInIndex(tool, username, data, { mtimeMs: st.mtimeMs, size: st.size });
-  return null;
+  return folder ? { username, data, folder } : null;
 }
 
 /** The folder a link's token shares, and whose it is. null: no such link (or it was turned off). */
@@ -443,17 +390,11 @@ export async function sharedFolder(tool: FolderTool, token: string): Promise<{ u
   try {
     await ensureToolShareIndexBackfilled(tool);
     const db = shareIndexDb();
-    const lookup = db.prepare("SELECT username FROM folder_shares WHERE tool = ? AND token = ?");
-    const hit = lookup.get(tool, token) as { username: string } | undefined;
-    if (hit) {
-      const verified = await verifyIndexedShare(tool, hit.username, token);
-      if (verified) return verified;
-    }
-    // Miss or stale hit: reconcile only newly added / modified / deleted files without reading unchanged users.
-    await scanToolFolderFiles(tool, true);
-    const retry = lookup.get(tool, token) as { username: string } | undefined;
-    if (!retry) return null;
-    return await verifyIndexedShare(tool, retry.username, token);
+    const hit = db.prepare("SELECT username FROM folder_shares WHERE tool = ? AND token = ?").get(tool, token) as
+      | { username: string }
+      | undefined;
+    if (!hit) return null;
+    return await verifyIndexedShare(tool, hit.username, token);
   } catch {
     return await scanSharedFolderFromDisk(tool, token);
   }

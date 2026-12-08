@@ -150,6 +150,7 @@ const EVENTS_MAX = 1000;
 const EVENTS_MS = 5 * 60_000;
 const BATCH = 200;
 let events: TelemetryEvent[] = [];
+let inFlight: TelemetryEvent[] = [];
 let loadedPending = false;
 
 function isTelemetryEvent(v: unknown): v is TelemetryEvent {
@@ -161,13 +162,14 @@ function isTelemetryEvent(v: unknown): v is TelemetryEvent {
 function savePendingEvents(): void {
   try {
     const file = eventsFile();
-    if (events.length === 0) {
+    const pending = [...inFlight, ...events].slice(0, EVENTS_MAX);
+    if (pending.length === 0) {
       rmSync(file, { force: true });
       return;
     }
     mkdirSync(env.dataDir, { recursive: true });
     const tmp = `${file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(events));
+    writeFileSync(tmp, JSON.stringify(pending));
     renameSync(tmp, file);
   } catch {
     // disk full or unavailable: events remain in memory for this run
@@ -239,16 +241,27 @@ function mergeUsed(from: typeof used): void {
 }
 
 export async function sendEvents(): Promise<void> {
-  if (!telemetryOn() || events.length === 0) return;
-  const took = events;
+  if (!telemetryOn() || events.length === 0 || inFlight.length > 0) return;
+  inFlight = events;
   events = [];
-  for (let i = 0; i < took.length; i += BATCH) {
-    if ((await post(`${pingUrl()}/events`, { ...base(), events: took.slice(i, i + BATCH) })) !== "retry") continue;
-    events = [...took.slice(i), ...events].slice(0, EVENTS_MAX); // not delivered: they go with the next batch
-    savePendingEvents();
-    return;
+  try {
+    while (inFlight.length > 0) {
+      const batch = inFlight.slice(0, BATCH);
+      if ((await post(`${pingUrl()}/events`, { ...base(), events: batch })) === "retry") {
+        events = [...inFlight, ...events].slice(0, EVENTS_MAX); // not delivered: they go with the next batch
+        inFlight = [];
+        savePendingEvents();
+        return;
+      }
+      inFlight = inFlight.slice(batch.length);
+      savePendingEvents();
+    }
+  } finally {
+    if (inFlight.length > 0) {
+      events = [...inFlight, ...events].slice(0, EVENTS_MAX);
+      inFlight = [];
+    }
   }
-  savePendingEvents();
 }
 
 /* ---- crashes ---- */
@@ -345,6 +358,7 @@ telemetryApp.put("/", async (c) => {
     mkdirSync(env.dataDir, { recursive: true });
     writeFileSync(offFile(), "");
     events = [];
+    inFlight = [];
     rmSync(eventsFile(), { force: true });
   }
   return c.json({ available: true, on: telemetryOn() });

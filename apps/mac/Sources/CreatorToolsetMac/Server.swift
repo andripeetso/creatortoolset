@@ -44,22 +44,39 @@ struct FolderStats: Equatable {
     var bytes: Int64 = 0
 }
 
+private func canonicalDirectoryPath(_ url: URL) -> String {
+    if let resolved = realpath(url.path, nil) {
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+    return url.resolvingSymlinksInPath().standardized.path
+}
+
+private func relativePath(of file: URL, under rootPrefix: String) -> String? {
+    let path = file.standardized.path
+    if path.hasPrefix(rootPrefix) {
+        return String(path.dropFirst(rootPrefix.count))
+    }
+    if rootPrefix.hasPrefix("/private/"), ("/private" + path).hasPrefix(rootPrefix) {
+        return String(("/private" + path).dropFirst(rootPrefix.count))
+    }
+    if path.hasPrefix("/private/"), String(path.dropFirst("/private".count)).hasPrefix(rootPrefix) {
+        return String(path.dropFirst("/private".count + rootPrefix.count))
+    }
+    return nil
+}
+
 func folderStats(_ url: URL, skipping: Set<String> = []) -> FolderStats {
     var stats = FolderStats()
-    let root = url.resolvingSymlinksInPath().standardized
-    let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+    let rootPath = canonicalDirectoryPath(url)
+    let root = URL(fileURLWithPath: rootPath)
+    let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
     let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
     guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { return stats }
     for case let file as URL in walk {
-        if !skipping.isEmpty {
-            let path = file.standardized.path
-            if path.hasPrefix(prefix) {
-                let rel = String(path.dropFirst(prefix.count))
-                if skipping.contains(rel) {
-                    walk.skipDescendants()
-                    continue
-                }
-            }
+        if !skipping.isEmpty, let rel = relativePath(of: file, under: prefix), skipping.contains(rel) {
+            walk.skipDescendants()
+            continue
         }
         // Finder's .DS_Store may sit in the empty folder a move goes to: never counted
         guard file.lastPathComponent != ".DS_Store", let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
@@ -255,6 +272,7 @@ final class LocalServer: ObservableObject {
     private var stopGroup: DispatchGroup?
     /// The start in progress (awaiting exit or clearPort): prevents overlapping start() calls from racing on clearPort().
     private var startingTask: Task<Void, Never>?
+    private var startingToken: UInt64 = 0
     /// Pending delayed restart after a crash: cancelled on explicit stop() or start().
     private var restartTask: Task<Void, Never>?
     private var crashes: [Date] = []
@@ -326,10 +344,12 @@ final class LocalServer: ObservableObject {
         if let group = stopGroup {
             guard startingTask == nil else { return }
             stopping = false
+            startingToken &+= 1
+            let token = startingToken
             startingTask = Task {
                 await finishStop(group)
-                self.startingTask = nil
-                guard !Task.isCancelled, !self.stopping else { return }
+                if self.startingToken == token { self.startingTask = nil }
+                guard !Task.isCancelled, !self.stopping, self.startingToken == token else { return }
                 self.start()
             }
             return
@@ -342,15 +362,19 @@ final class LocalServer: ObservableObject {
             return
         }
         state = .starting
+        startingToken &+= 1
+        let token = startingToken
         startingTask = Task {
-            defer { self.startingTask = nil }
+            defer {
+                if self.startingToken == token { self.startingTask = nil }
+            }
             if let problem = await clearPort() {
-                guard !Task.isCancelled, !stopping else { return }   // stopped during the check: off, not failed
+                guard !Task.isCancelled, !stopping, self.startingToken == token else { return }   // stopped during the check: off, not failed
                 ServerLog.note(problem)
                 state = .failed(problem)
                 return
             }
-            guard !Task.isCancelled, !stopping else { return }
+            guard !Task.isCancelled, !stopping, self.startingToken == token else { return }
             launch(folder)
         }
     }
@@ -379,6 +403,7 @@ final class LocalServer: ObservableObject {
         stopping = true
         restartTask?.cancel()
         restartTask = nil
+        startingToken &+= 1
         startingTask?.cancel()
         startingTask = nil
         if let stopGroup { return stopGroup }

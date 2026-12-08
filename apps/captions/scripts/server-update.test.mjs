@@ -220,3 +220,34 @@ it("keeps at most 5 backups by count and trims oldest beyond BACKUP_MAX_BYTES wh
   expect(afterTinyCap).toHaveLength(1);
   expect(existsSync(path.join(backupRoot, afterTinyCap[0], "server-work.json"))).toBe(true);
 });
+
+it("persists creatortoolset.running before merging and resets HEAD on first-run build or backup failure", () => {
+  // Simulate a fresh install that has never completed an update (creatortoolset.running unset)
+  const prev = git(site, "rev-parse", "HEAD");
+  git(site, "config", "--unset", "creatortoolset.running");
+
+  // 1. First-run build failure: HEAD resets to prev, running is persisted as prev, behind stays 1
+  const badBuild = change("j-first-run-build-fail");
+  writeFileSync(path.join(root, "build-fails"), "");
+  writeFileSync(request, "ada");
+  expect(run().status).toBe(1);
+  rmSync(path.join(root, "build-fails"));
+  expect(git(site, "rev-parse", "HEAD")).toBe(prev);
+  expect(git(site, "config", "--get", "creatortoolset.running")).toBe(prev);
+  expect(git(site, "config", "--get", "creatortoolset.failed")).toBe(badBuild);
+  expect(status()).toMatchObject({ behind: 1, failed: true, waiting: false });
+
+  // 2. First-run backup failure: unset running again, break backup dir with a regular file so mkdir fails
+  git(site, "config", "--unset", "creatortoolset.running");
+  const badBackup = change("k-first-run-backup-fail");
+  const backupRoot = path.join(data, "backups");
+  rmSync(backupRoot, { recursive: true, force: true });
+  writeFileSync(backupRoot, "not-a-directory");
+  writeFileSync(request, "ada");
+  expect(run().status).toBe(1);
+  rmSync(backupRoot, { force: true });
+  expect(git(site, "rev-parse", "HEAD")).toBe(prev);
+  expect(git(site, "config", "--get", "creatortoolset.running")).toBe(prev);
+  expect(git(site, "config", "--get", "creatortoolset.failed")).toBe(badBackup);
+  expect(status()).toMatchObject({ behind: 2, failed: true, waiting: false });
+});

@@ -39,6 +39,8 @@ final class UploadEngine: ObservableObject {
     private var targets: [String: UploadItem.Route] = [:]
     /// In-flight background ticket signing tasks, keyed by upload id, so reconcile/newStep cannot overlap on slice files.
     private var signing: [UUID: Task<Void, Never>] = [:]
+    private var signingTokens: [UUID: UInt64] = [:]
+    private var nextSigningToken: UInt64 = 0
 
     /// High rolling cap on the sidecar removed-uploads file so history never grows unboundedly while retaining far
     /// beyond any multi-message batch.
@@ -117,7 +119,7 @@ final class UploadEngine: ObservableObject {
     private(set) var removed: [String] = []
 
     func remove(_ id: UUID) {
-        signing.removeValue(forKey: id)?.cancel()
+        cancelSigning(id)
         if store.item(id)?.isFinished == false { recordRemoved(id.uuidString) }
         Task {
             await transfers.cancel(itemId: id)
@@ -205,7 +207,7 @@ final class UploadEngine: ObservableObject {
     /// Clips sent again from their copies on the phone, as new uploads (a New edit's Try again).
     func restart(_ ids: [UUID]) async {
         for id in ids {
-            signing.removeValue(forKey: id)?.cancel()
+            cancelSigning(id)
             await transfers.cancel(itemId: id)
             store.move(id, to: .picked) {
                 $0.uploadId = nil
@@ -645,25 +647,53 @@ final class UploadEngine: ObservableObject {
         }
     }
 
+    private func cancelSigning(_ id: UUID) {
+        signingTokens.removeValue(forKey: id)
+        signing.removeValue(forKey: id)?.cancel()
+    }
+
+    private func removeUnusedSlice(for step: TransferStep, token: UInt64) {
+        if signingTokens[step.itemId] == token || (signingTokens[step.itemId] == nil && transfers.onTheWay[step.itemId] == nil) {
+            try? FileManager.default.removeItem(at: AppFiles.slice(step))
+        }
+    }
+
     /// The request as the background transfer service may send it later: a DPoP session's carries a write ticket for
     /// its upload's path in place of the proof (`MediaTicket`), which iOS may send after the proof's minutes are up.
     /// No ticket (no connection): the step waits and is tried again. A session in its last minute is renewed first.
     private func signed(_ request: URLRequest, _ api: API, uploadId: String, step: TransferStep, then: @escaping (URLRequest) -> Void) {
         guard api.needsTicket else { return then(request) }
+        nextSigningToken &+= 1
+        let token = nextSigningToken
+        signing.removeValue(forKey: step.itemId)?.cancel()
+        signingTokens[step.itemId] = token
         signing[step.itemId] = Task { @MainActor [weak self] in
-            defer { self?.signing[step.itemId] = nil }
+            defer {
+                if let self, self.signingTokens[step.itemId] == token {
+                    self.signingTokens.removeValue(forKey: step.itemId)
+                    self.signing.removeValue(forKey: step.itemId)
+                }
+            }
             do {
                 let api = await Connections.shared.renewedIfEnding(api)
                 let ready = try await api.background(request, prefix: "/api/library/uploads/\(uploadId)")
-                guard !Task.isCancelled, self != nil else {
+                guard let self else {
                     try? FileManager.default.removeItem(at: AppFiles.slice(step))
+                    return
+                }
+                guard !Task.isCancelled, self.signingTokens[step.itemId] == token else {
+                    self.removeUnusedSlice(for: step, token: token)
                     return
                 }
                 then(ready)
             } catch {
-                try? FileManager.default.removeItem(at: AppFiles.slice(step))
-                guard !Task.isCancelled else { return }
-                self?.perform(.retryLater("No connection to the server"), step.itemId)
+                guard let self else {
+                    try? FileManager.default.removeItem(at: AppFiles.slice(step))
+                    return
+                }
+                self.removeUnusedSlice(for: step, token: token)
+                guard !Task.isCancelled, self.signingTokens[step.itemId] == token else { return }
+                self.perform(.retryLater("No connection to the server"), step.itemId)
             }
         }
     }

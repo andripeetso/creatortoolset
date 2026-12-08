@@ -401,7 +401,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
     if (lane === "V1" || lane === "A1") return onEdit?.(changes);
     const others = items.filter((i) => i.key !== it.key && (editOf[i.key]?.track ?? i.track) === lane && !editOf[i.key]?.remove);
     const moved = settle(others.map((i) => ({ key: i.key, ...spanOf(i) })), it.key, spanOf(it), editedSpan(it, e), ripple ? "ripple" : "overwrite");
-    const taken = new Set([...items.map((i) => i.key), ...edits.map((x) => x.key)]);
+    const taken = new Set([...items.map((i) => i.key), ...(edits ?? []).map((x) => x.key)]);
     onEdit?.([...changes, ...moved.map(({ key, rec, end, gone, split }): [TimelineItem, Partial<ItemEdit>] => {
       const o = others.find((i) => i.key === key)!;
       const oe = editOf[key];

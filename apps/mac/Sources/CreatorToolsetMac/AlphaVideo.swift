@@ -123,10 +123,16 @@ func probeAlphaFrameBytes(width: Int, height: Int, frame: CVPixelBuffer? = nil) 
 /// Estimated bytes the finished ProRes 4444 video needs. Uses a measured encoder frame size (with 15% headroom for
 /// frame-to-frame complexity changes) when available, falling back to ProRes 4444's nominal 5.3 bpp rate.
 func alphaVideoBytes(width: Int, height: Int, frames: Double, measuredFrameBytes: Int? = nil) -> Int64 {
+    guard frames.isFinite, frames > 0, width > 0, height > 0 else { return 0 }
+    let raw: Double
     if let measured = measuredFrameBytes, measured > 0 {
-        return Int64(Double(measured) * 1.15 * frames)
+        raw = Double(measured) * 1.15 * frames
+    } else {
+        raw = Double(width) * Double(height) * frames * proRes4444NominalBitsPerPixel / 8
     }
-    return Int64(Double(width * height) * frames * proRes4444NominalBitsPerPixel / 8)
+    guard raw.isFinite, raw > 0 else { return raw.isNaN || raw <= 0 ? 0 : Int64.max }
+    if raw >= Double(Int64.max) { return Int64.max }
+    return Int64(raw)
 }
 
 /// One frame from one packed picture, both BGRA: the colours from the first half, the alpha from the other half's

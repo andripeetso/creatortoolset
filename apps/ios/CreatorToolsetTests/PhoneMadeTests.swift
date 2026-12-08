@@ -158,10 +158,82 @@ final class PhoneMadeTests: XCTestCase {
         XCTAssertEqual(min(probe.width, probe.height), 720)
         XCTAssertEqual(max(probe.width, probe.height), 1706)
     }
+
+    func testUltrawideMono48kHzProxyTranscodesCleanly() async throws {
+        let wide = scratch("ultrawide-mono48k.mov")
+        let out = scratch("ultrawide-mono48k-720p.mp4")
+        defer {
+            try? FileManager.default.removeItem(at: wide)
+            try? FileManager.default.removeItem(at: out)
+        }
+        try await writeNoise(to: wide, width: 2560, height: 1080, frames: 15, bitrate: 10_000_000, monoAudio48kHz: true)
+
+        // Verify source clip genuinely has a mono 48 kHz audio track before transcoding.
+        let sourceAudio = try await AVURLAsset(url: wide).loadTracks(withMediaType: .audio).first
+        let sourceAudioTrack = try XCTUnwrap(sourceAudio)
+        let sourceFormats = try await sourceAudioTrack.load(.formatDescriptions)
+        let sourceAsbd = try XCTUnwrap(sourceFormats.first.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee })
+        XCTAssertEqual(sourceAsbd.mChannelsPerFrame, 1)
+        XCTAssertEqual(sourceAsbd.mSampleRate, 48_000, accuracy: 1)
+
+        try await PhoneMade.proxy(wide, to: out)
+
+        let probeRead = await PhoneMade.probe(out)
+        let probe = try XCTUnwrap(probeRead)
+        XCTAssertEqual(probe.vcodec, "h264")
+        XCTAssertEqual(probe.acodec, "aac")
+        XCTAssertEqual(min(probe.width, probe.height), 720)
+        XCTAssertEqual(max(probe.width, probe.height), 1706)
+
+        let outAudio = try await AVURLAsset(url: out).loadTracks(withMediaType: .audio).first
+        let outAudioTrack = try XCTUnwrap(outAudio)
+        let outFormats = try await outAudioTrack.load(.formatDescriptions)
+        let outAsbd = try XCTUnwrap(outFormats.first.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee })
+        XCTAssertEqual(outAsbd.mChannelsPerFrame, 2)
+        XCTAssertEqual(outAsbd.mSampleRate, 44_100, accuracy: 1)
+    }
+
+    func testCustomProxyCancellationTerminatesPromptly() async throws {
+        let wide = scratch("cancel-ultrawide.mov")
+        let out = scratch("cancel-ultrawide-720p.mp4")
+        defer {
+            try? FileManager.default.removeItem(at: wide)
+            try? FileManager.default.removeItem(at: out)
+        }
+        try await writeNoise(to: wide, width: 2560, height: 1080, frames: 24, bitrate: 10_000_000, monoAudio48kHz: true)
+
+        for delayMs in [0, 10, 30] {
+            try? FileManager.default.removeItem(at: out)
+            let started = Date()
+            let task = Task {
+                try await PhoneMade.proxy(wide, to: out)
+            }
+            if delayMs > 0 {
+                try await Task.sleep(for: .milliseconds(delayMs))
+            }
+            task.cancel()
+            do {
+                try await task.value
+                if delayMs == 0 {
+                    XCTFail("Expected CancellationError when cancelled immediately")
+                }
+            } catch is CancellationError {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: out.path), "cancelled export should remove partial output file")
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(started), 10, "cancelled export should terminate promptly without hanging")
+        }
+    }
 }
 
 /// Synthetic H.264 noise clip: defaults to a second of 1080x1920 at 40 Mbit/s (heavier than its 720p copy).
-private func writeNoise(to url: URL, width: Int = 1080, height: Int = 1920, frames: Int = 30, bitrate: Int = 40_000_000) async throws {
+private func writeNoise(
+    to url: URL,
+    width: Int = 1080,
+    height: Int = 1920,
+    frames: Int = 30,
+    bitrate: Int = 40_000_000,
+    monoAudio48kHz: Bool = false
+) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
     let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
         AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -171,25 +243,150 @@ private func writeNoise(to url: URL, width: Int = 1080, height: Int = 1920, fram
         kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
     ])
     writer.add(input)
-    writer.startWriting()
+
+    let audioInput: AVAssetWriterInput?
+    let audioFormatDesc: CMAudioFormatDescription?
+    if monoAudio48kHz {
+        var monoLayout = AudioChannelLayout()
+        monoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Mono
+        let monoLayoutData = Data(bytes: &monoLayout, count: MemoryLayout<AudioChannelLayout>.size)
+        let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: 1,
+            AVSampleRateKey: 48_000,
+            AVEncoderBitRateKey: 64_000,
+            AVChannelLayoutKey: monoLayoutData,
+        ])
+        audio.expectsMediaDataInRealTime = false
+        writer.add(audio)
+        audioInput = audio
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var desc: CMAudioFormatDescription?
+        let status = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: MemoryLayout<AudioChannelLayout>.size,
+            layout: &monoLayout,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &desc
+        )
+        XCTAssertEqual(status, noErr)
+        audioFormatDesc = desc
+    } else {
+        audioInput = nil
+        audioFormatDesc = nil
+    }
+
+    XCTAssertTrue(writer.startWriting(), writer.error?.localizedDescription ?? "startWriting failed")
     writer.startSession(atSourceTime: .zero)
     var seed: UInt64 = 1
-    for frame in 0..<frames {
-        while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
-        var buffer: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
-        let pixels = try XCTUnwrap(buffer)
-        CVPixelBufferLockBaseAddress(pixels, [])
-        let words = CVPixelBufferGetBytesPerRow(pixels) * height / 8
-        let base = CVPixelBufferGetBaseAddress(pixels)!.bindMemory(to: UInt64.self, capacity: words)
-        for i in 0..<words {
-            seed = seed &* 6364136223846793005 &+ 1442695040888963407
-            base[i] = seed
+    let audioSamplesPerFrame = 48_000 / 30 // 1600 samples per 30fps video frame
+    var videoFrame = 0
+    var audioFrame = 0
+    var videoMarkedFinished = false
+    var audioMarkedFinished = audioInput == nil
+    let targetAudioFrames = audioInput == nil ? 0 : frames
+    var stalledSince: Date?
+    while !videoMarkedFinished || !audioMarkedFinished {
+        guard writer.status == .writing else {
+            XCTFail("AVAssetWriter stopped unexpectedly (status=\(writer.status.rawValue)): \(writer.error?.localizedDescription ?? "unknown")")
+            break
         }
-        CVPixelBufferUnlockBaseAddress(pixels, [])
-        adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30))
+        var progressed = false
+        if !videoMarkedFinished, input.isReadyForMoreMediaData {
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            let words = CVPixelBufferGetBytesPerRow(pixels) * height / 8
+            let base = CVPixelBufferGetBaseAddress(pixels)!.bindMemory(to: UInt64.self, capacity: words)
+            for i in 0..<words {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                base[i] = seed
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(videoFrame), timescale: 30)))
+            videoFrame += 1
+            if videoFrame == frames {
+                input.markAsFinished()
+                videoMarkedFinished = true
+            }
+            progressed = true
+        }
+        if let audioInput, let audioFormatDesc, !audioMarkedFinished,
+           (audioFrame <= videoFrame || videoMarkedFinished),
+           audioInput.isReadyForMoreMediaData {
+            let audioOffset = audioFrame * audioSamplesPerFrame
+            let byteCount = audioSamplesPerFrame * MemoryLayout<Int16>.size
+            var pcm = [Int16](repeating: 0, count: audioSamplesPerFrame)
+            for i in 0..<audioSamplesPerFrame {
+                let t = Double(audioOffset + i) / 48_000.0
+                pcm[i] = Int16(sin(2.0 * .pi * 440.0 * t) * 8_000.0)
+            }
+            var blockBuffer: CMBlockBuffer?
+            let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &blockBuffer
+            )
+            XCTAssertEqual(blockStatus, kCMBlockBufferNoErr)
+            let block = try XCTUnwrap(blockBuffer)
+            let replaceStatus = pcm.withUnsafeBytes { raw in
+                CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+            }
+            XCTAssertEqual(replaceStatus, kCMBlockBufferNoErr)
+            var sampleBuffer: CMSampleBuffer?
+            let sampleStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: block,
+                formatDescription: audioFormatDesc,
+                sampleCount: audioSamplesPerFrame,
+                presentationTimeStamp: CMTime(value: CMTimeValue(audioOffset), timescale: 48_000),
+                packetDescriptions: nil,
+                sampleBufferOut: &sampleBuffer
+            )
+            XCTAssertEqual(sampleStatus, noErr)
+            let sample = try XCTUnwrap(sampleBuffer)
+            XCTAssertTrue(audioInput.append(sample))
+            audioFrame += 1
+            if audioFrame == targetAudioFrames {
+                audioInput.markAsFinished()
+                audioMarkedFinished = true
+            }
+            progressed = true
+        }
+        if progressed {
+            stalledSince = nil
+        } else {
+            let now = Date()
+            if let since = stalledSince, now.timeIntervalSince(since) > 20 {
+                XCTFail("writeNoise stalled: video=\(videoFrame)/\(frames) ready=\(input.isReadyForMoreMediaData), audio=\(audioFrame)/\(targetAudioFrames) ready=\(audioInput?.isReadyForMoreMediaData ?? false), status=\(writer.status.rawValue), error=\(writer.error?.localizedDescription ?? "none")")
+                break
+            }
+            if stalledSince == nil { stalledSince = now }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
-    input.markAsFinished()
+    if !videoMarkedFinished { input.markAsFinished() }
+    if !audioMarkedFinished { audioInput?.markAsFinished() }
     await writer.finishWriting()
     XCTAssertEqual(writer.status, .completed, writer.error?.localizedDescription ?? "")
 }

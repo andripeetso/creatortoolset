@@ -172,7 +172,7 @@ export function createAccountChromePool(maxConcurrency?: number): AccountChromeP
 
   return {
     run,
-    isActive: (account: string) => activeAccounts.has(account),
+    isActive: (account: string) => accountChains.has(account) || activeAccounts.has(account),
     get activeCount() {
       return inFlight;
     },

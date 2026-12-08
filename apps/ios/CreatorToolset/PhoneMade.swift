@@ -239,12 +239,24 @@ enum PhoneMade {
         guard writer.canAdd(videoInput) else { throw NoCopy() }
         writer.add(videoInput)
 
-        var audioPairs: [(output: AVAssetReaderTrackOutput, input: AVAssetWriterInput)] = []
+        var stereoLayout = AudioChannelLayout()
+        stereoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+        let stereoLayoutData = Data(bytes: &stereoLayout, count: MemoryLayout<AudioChannelLayout>.size)
+        let audioReaderSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 44_100,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+            AVChannelLayoutKey: stereoLayoutData,
+        ]
+
+        var audioPairs: [FeedPair] = []
         let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
         for track in audioTracks {
-            let audioOutput = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-            ])
+            let audioOutput = AVAssetReaderTrackOutput(track: track, outputSettings: audioReaderSettings)
             audioOutput.alwaysCopiesSampleData = false
             let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -256,61 +268,170 @@ enum PhoneMade {
             if reader.canAdd(audioOutput), writer.canAdd(audioInput) {
                 reader.add(audioOutput)
                 writer.add(audioInput)
-                audioPairs.append((audioOutput, audioInput))
+                audioPairs.append(FeedPair(output: audioOutput, input: audioInput))
             }
         }
 
-        guard reader.startReading(), writer.startWriting() else {
-            throw reader.error ?? writer.error ?? NoCopy()
-        }
-        writer.startSession(atSourceTime: .zero)
+        let allPairs = [FeedPair(output: videoOutput, input: videoInput)] + audioPairs
+        let feeding = ProxyFeeding(trackCount: allPairs.count)
+        let context = FeedContext(reader: reader, writer: writer)
+        var queues: [DispatchQueue] = []
 
-        let allPairs: [(output: AVAssetReaderOutput, input: AVAssetWriterInput)] = [(videoOutput, videoInput)] + audioPairs.map { ($0.output, $0.input) }
-        try await withTaskCancellationHandler {
-            await withTaskGroup(of: Void.self) { group in
-                for (index, pair) in allPairs.enumerated() {
-                    group.addTask {
-                        let queue = DispatchQueue(label: "PhoneMade.proxy.\(index)", qos: .userInitiated)
-                        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                            var finished = false
-                            pair.input.requestMediaDataWhenReady(on: queue) {
-                                while !finished, pair.input.isReadyForMoreMediaData {
-                                    if Task.isCancelled {
-                                        pair.input.markAsFinished()
-                                        finished = true
-                                        continuation.resume()
-                                        return
-                                    }
-                                    if let sample = pair.output.copyNextSampleBuffer() {
-                                        if !pair.input.append(sample) {
-                                            pair.input.markAsFinished()
-                                            finished = true
-                                            continuation.resume()
-                                            return
-                                        }
-                                    } else {
-                                        pair.input.markAsFinished()
-                                        finished = true
-                                        continuation.resume()
-                                        return
-                                    }
+        do {
+            try Task.checkCancellation()
+            guard reader.startReading() else {
+                throw reader.error ?? NoCopy()
+            }
+            guard writer.startWriting() else {
+                throw writer.error ?? NoCopy()
+            }
+            writer.startSession(atSourceTime: .zero)
+
+            for (index, pair) in allPairs.enumerated() {
+                let queue = DispatchQueue(label: "PhoneMade.proxy.\(index)", qos: .userInitiated)
+                queues.append(queue)
+                pair.input.requestMediaDataWhenReady(on: queue) {
+                    if feeding.isTrackFinished(index) || feeding.isStopped {
+                        feeding.finishTrack(index)
+                        return
+                    }
+                    while pair.input.isReadyForMoreMediaData {
+                        if feeding.isStopped {
+                            feeding.finishTrack(index)
+                            return
+                        }
+                        guard let sample = pair.output.copyNextSampleBuffer() else {
+                            if feeding.isStopped {
+                                feeding.finishTrack(index)
+                            } else if context.reader.status == .failed {
+                                feeding.finishTrack(index, error: context.reader.error ?? NoCopy())
+                            } else {
+                                if context.writer.status == .writing {
+                                    pair.input.markAsFinished()
                                 }
+                                feeding.finishTrack(index)
                             }
+                            return
+                        }
+                        if feeding.isStopped {
+                            feeding.finishTrack(index)
+                            return
+                        }
+                        if !pair.input.append(sample) {
+                            feeding.finishTrack(index, error: context.writer.error ?? NoCopy())
+                            return
                         }
                     }
                 }
             }
+
+            await withTaskCancellationHandler {
+                await feeding.wait()
+            } onCancel: {
+                feeding.stop(CancellationError())
+            }
+
+            if let error = feeding.failure {
+                throw error
+            }
             if Task.isCancelled {
-                reader.cancelReading()
-                writer.cancelWriting()
                 throw CancellationError()
             }
+            if reader.status == .failed {
+                throw reader.error ?? NoCopy()
+            }
             await writer.finishWriting()
-            if reader.status == .failed { throw reader.error ?? NoCopy() }
-            if writer.status != .completed { throw writer.error ?? NoCopy() }
-        } onCancel: {
-            reader.cancelReading()
-            writer.cancelWriting()
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if writer.status != .completed {
+                throw writer.error ?? NoCopy()
+            }
+        } catch {
+            feeding.stop(error)
+            for queue in queues {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    queue.async { continuation.resume() }
+                }
+            }
+            if reader.status == .reading {
+                reader.cancelReading()
+            }
+            if writer.status == .writing {
+                writer.cancelWriting()
+            }
+            try? FileManager.default.removeItem(at: to)
+            throw error
+        }
+    }
+
+    private struct FeedPair: @unchecked Sendable {
+        let output: AVAssetReaderOutput
+        let input: AVAssetWriterInput
+    }
+
+    private struct FeedContext: @unchecked Sendable {
+        let reader: AVAssetReader
+        let writer: AVAssetWriter
+    }
+
+    /// Coordinates track feeding across serial queues so cancellation wakes the waiter immediately without touching
+    /// `AVAssetReader` or `AVAssetWriter` from `onCancel`.
+    private final class ProxyFeeding: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining: Int
+        private var finishedTracks: [Bool]
+        private var error: Error?
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        init(trackCount: Int) {
+            self.remaining = trackCount
+            self.finishedTracks = Array(repeating: false, count: trackCount)
+        }
+
+        var failure: Error? { lock.withLock { error } }
+        var isStopped: Bool { lock.withLock { error != nil } }
+
+        func isTrackFinished(_ index: Int) -> Bool {
+            lock.withLock { finishedTracks[index] }
+        }
+
+        func stop(_ failed: Error) {
+            let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+                if error == nil { error = failed }
+                let pending = waiter
+                waiter = nil
+                return pending
+            }
+            continuation?.resume()
+        }
+
+        func finishTrack(_ index: Int, error failed: Error? = nil) {
+            let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+                if let failed, error == nil { error = failed }
+                if !finishedTracks[index] {
+                    finishedTracks[index] = true
+                    remaining -= 1
+                }
+                guard remaining == 0 || error != nil else { return nil }
+                let pending = waiter
+                waiter = nil
+                return pending
+            }
+            continuation?.resume()
+        }
+
+        func wait() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = lock.withLock {
+                    if remaining == 0 || error != nil { return true }
+                    waiter = continuation
+                    return false
+                }
+                if shouldResumeImmediately {
+                    continuation.resume()
+                }
+            }
         }
     }
 

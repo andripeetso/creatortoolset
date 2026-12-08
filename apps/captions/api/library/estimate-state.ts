@@ -255,38 +255,6 @@ export function learnedAverage(metric: LearnedMetric | undefined, minRuns: numbe
   return null;
 }
 
-export function syncLearnedMean(
-  bucket: Record<string, LearnedMetric>,
-  key: string,
-  mean: number,
-  count: number,
-): void {
-  if (!Number.isFinite(mean) || mean < 0 || !Number.isFinite(count) || count <= 0) return;
-  const existing = bucket[key];
-  if (existing && existing.mean === mean && existing.count === count) return;
-  bucket[key] = {
-    samples: existing?.samples ?? [],
-    mean,
-    count,
-    updatedAt: Date.now(),
-  };
-  persistEstimateState();
-}
-
-export function syncLearnedLookPace(mean: number, count: number): void {
-  if (!Number.isFinite(mean) || mean < 0 || !Number.isFinite(count) || count <= 0) return;
-  const { persisted: st } = ensureEstimateState();
-  const existing = st.learned.lookPace;
-  if (existing && existing.mean === mean && existing.count === count) return;
-  st.learned.lookPace = {
-    samples: existing?.samples ?? [],
-    mean,
-    count,
-    updatedAt: Date.now(),
-  };
-  persistEstimateState();
-}
-
 export function pushLearnedSample(
   metric: LearnedMetric | undefined,
   value: number,

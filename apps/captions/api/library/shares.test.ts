@@ -321,6 +321,10 @@ describe("piece shares and the policies on writes", () => {
     } finally {
       resetLibrarySlots();
     }
+
+    // 7. Share creator no longer has library access -> fail closed (404, never crash or leak)
+    libraryDb().prepare("UPDATE shares SET created_by = 'deleted-user' WHERE target_id = ?").run(manualCol.id);
+    expect((await call("", "GET", `/api/library/s/${manualShare.token}/media/${vIn}/play`)).status).toBe(404);
   });
 });
 

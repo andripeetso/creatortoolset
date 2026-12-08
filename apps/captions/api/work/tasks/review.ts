@@ -234,6 +234,9 @@ export interface TranscodeInput {
   fps: number;
 }
 
+const TRANSCODE_IDLE_TIMEOUT_MS = 5 * 60_000;
+const TRANSCODE_HARD_TIMEOUT_MS = 2 * 60 * 60_000;
+
 function transcodeProxy(
   src: string,
   out: string,
@@ -252,7 +255,7 @@ function transcodeProxy(
           return;
         }
         const p = spawn(ffmpegCommand(), [
-          "-hide_banner", "-loglevel", "error", "-y",
+          "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
           "-i", src,
           "-map", "0:v:0?", "-map", "0:a:0?",
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
@@ -265,23 +268,68 @@ function transcodeProxy(
         ]);
         let err = "";
         let settled = false;
-        const finish = (fn: () => void) => {
-          if (settled) return;
-          settled = true;
-          signal?.removeEventListener("abort", onAbort);
-          fn();
+        let idleTimer: ReturnType<typeof setTimeout> | null = null;
+        let hardTimer: ReturnType<typeof setTimeout> | null = null;
+        let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const clearTimers = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          if (hardTimer) clearTimeout(hardTimer);
+          if (killTimer) clearTimeout(killTimer);
+          idleTimer = hardTimer = killTimer = null;
         };
-        const onAbort = () => {
+
+        const killChild = (reason: Error) => {
           try {
-            p.kill("SIGKILL");
+            p.kill("SIGTERM");
+            killTimer = setTimeout(() => {
+              if (p.exitCode === null && p.signalCode === null) {
+                try {
+                  p.kill("SIGKILL");
+                } catch {
+                  /* already exited */
+                }
+              }
+            }, 1500);
+            killTimer.unref?.();
           } catch {
             /* already exited */
           }
-          finish(() => reject(new Error("Aborted")));
+          finish(() => reject(reason));
         };
+
+        const resetIdle = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(
+            () => killChild(new Error(`ffmpeg transcode stalled for ${TRANSCODE_IDLE_TIMEOUT_MS}ms`)),
+            TRANSCODE_IDLE_TIMEOUT_MS,
+          );
+          idleTimer.unref?.();
+        };
+
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimers();
+          signal?.removeEventListener("abort", onAbort);
+          fn();
+        };
+        const onAbort = () => killChild(new Error("Aborted"));
+
+        resetIdle();
+        hardTimer = setTimeout(
+          () => killChild(new Error(`ffmpeg transcode timed out after ${TRANSCODE_HARD_TIMEOUT_MS}ms`)),
+          TRANSCODE_HARD_TIMEOUT_MS,
+        );
+        hardTimer.unref?.();
+
         signal?.addEventListener("abort", onAbort, { once: true });
-        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-4000)));
+        p.stderr.on("data", (d) => {
+          resetIdle();
+          err = (err + d.toString()).slice(-4000);
+        });
         p.stdout.on("data", (d) => {
+          resetIdle();
           const m = /out_time_us=(\d+)/.exec(d.toString());
           if (m && duration && onProgress) onProgress(Math.min(1, Number(m[1]) / 1e6 / duration));
         });

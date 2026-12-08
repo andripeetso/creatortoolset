@@ -566,12 +566,14 @@ describe("Wave 4 estimate accuracy fixes", () => {
     }
   });
 
-  it("retains DB-measured pace across restarts even if DB job history is pruned", async () => {
+  it("reads DB-measured pace without writing to disk and falls back to recorded samples after restart", async () => {
+    const { existsSync } = await import("node:fs");
+    const statePath = path.join(dir, "library", "estimate-state.json");
     clearEstimateState();
     d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
     d.prepare("DELETE FROM transcripts").run();
     try {
-      // Insert 3 done deepgram transcribe jobs at 9 s each, let estimate() learn & persist them
+      // Insert 3 done deepgram transcribe jobs at 9 s each; estimate() is read-only and must not write estimate-state.json
       for (const v of ["wv1", "wv2", "wv3"]) {
         d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at) VALUES ('lib_w4', ?, 'transcribe', 'done', 'local', 0, 9000)").run(v);
         d.prepare("INSERT INTO transcripts (version_id, provider, language, text, segments, created_at) VALUES (?, 'deepgram', 'en', '', '[]', 1)").run(v);
@@ -579,8 +581,11 @@ describe("Wave 4 estimate accuracy fixes", () => {
       const before = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
       expect(before.steps.find((s) => s.step === "transcript")).toMatchObject({ route: "deepgram", measured: true });
       expect(before.steps.find((s) => s.step === "transcript")!.seconds).toBeCloseTo(9, 4);
+      expect(existsSync(statePath)).toBe(false);
 
-      // Prune DB job rows and simulate restart
+      // Explicitly recorded samples persist across DB pruning and server restart
+      const dgKey = paceMetricKey("transcribe", { table: "transcripts", provider: "deepgram" });
+      for (let i = 0; i < 3; i++) recordEstimateSample({ type: "pace", key: dgKey, seconds: 9 });
       d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
       d.prepare("DELETE FROM transcripts").run();
       reloadEstimateState();
@@ -591,6 +596,49 @@ describe("Wave 4 estimate accuracy fixes", () => {
     } finally {
       d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
       d.prepare("DELETE FROM transcripts").run();
+      clearEstimateState();
+    }
+  });
+
+  it("does not write to disk on repeated idle progress reads and preserves the 60s runEnded grace window", async () => {
+    const { existsSync, readFileSync, statSync } = await import("node:fs");
+    const statePath = path.join(dir, "library", "estimate-state.json");
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    try {
+      // Idle progress before any run must not create estimate-state.json
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      expect(existsSync(statePath)).toBe(false);
+
+      // Active run -> completes -> records runEnded once
+      enqueueJob(d, "lib_w4", "wv1", "thumb", "local");
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 1, clips: 1 });
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'thumb'").run(Date.now());
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      expect(existsSync(statePath)).toBe(true);
+
+      const savedBefore = readFileSync(statePath, "utf8");
+      const mtimeBefore = statSync(statePath).mtimeMs;
+      const endedBefore = (JSON.parse(savedBefore) as { runs: Record<string, { ended?: number }> }).runs.lib_w4?.ended;
+      expect(typeof endedBefore).toBe("number");
+
+      // Wait briefly and poll idle progress repeatedly: file and runEnded timestamp must not change
+      await new Promise((r) => setTimeout(r, 25));
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      expect(readFileSync(statePath, "utf8")).toBe(savedBefore);
+      expect(statSync(statePath).mtimeMs).toBe(mtimeBefore);
+
+      // A new clip starting after idle polls still includes jobs completed within the 60s window since endedBefore
+      const afterEnd = endedBefore! + 5;
+      enqueueJob(d, "lib_w4", "wv2", "probe", "local");
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv2' AND kind = 'probe'").run(afterEnd);
+      enqueueJob(d, "lib_w4", "wv2", "thumb", "local");
+      const next = await progress("lib_w4", "local");
+      expect(next.share).toBeCloseTo(0.5, 5);
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
       clearEstimateState();
     }
   });

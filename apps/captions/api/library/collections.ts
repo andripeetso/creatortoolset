@@ -137,7 +137,20 @@ interface CollectionItemSummary {
 // Batched into two queries total + in-memory subtree traversal (no per-folder recursive CTE N+1).
 collectionApp.get("/:id/collections", async (c) => {
   const libraryId = c.req.param("id");
-  if (!(await readerOf(c.get("user").username, libraryId))) return notFound(c);
+  const viewer = await readerOf(c.get("user").username, libraryId);
+  if (!viewer) return notFound(c);
+  const needsPolicy = !((viewer.role === "owner" || viewer.given === true) && !libraryGatedByPlugin());
+  const seenCache = new Map<string, boolean>();
+  const maySeeItem = async (assetId: string, versionId: string | null): Promise<boolean> => {
+    if (!needsPolicy) return true;
+    const key = `${assetId}\0${versionId ?? ""}`;
+    const cached = seenCache.get(key);
+    if (cached !== undefined) return cached;
+    const ok = await canSee(viewer, assetRef(libraryId, assetId, versionId ?? ""));
+    seenCache.set(key, ok);
+    return ok;
+  };
+
   const rows = db()
     .prepare("SELECT * FROM collections WHERE library_id = ? ORDER BY position IS NULL, position, created_at, id")
     .all(libraryId) as unknown as Row[];
@@ -179,6 +192,7 @@ collectionApp.get("/:id/collections", async (c) => {
       )
       .all(libraryId) as unknown as CollectionItemSummary[];
     for (const item of allItems) {
+      if (!(await maySeeItem(item.asset_id, item.current_version_id))) continue;
       const list = itemsByCol.get(item.collection_id) ?? [];
       list.push(item);
       itemsByCol.set(item.collection_id, list);
@@ -188,65 +202,98 @@ collectionApp.get("/:id/collections", async (c) => {
   // the A-roll and B-roll folders list their roll: their count and pictures are the roll's and their folders'
   const hasSmartRoll = rows.some((r) => r.kind === "smart" && rollOf(r.query));
   const rollSql = hasSmartRoll ? inRoll() : "";
-  const rollCount = hasSmartRoll
+  const rollCount = hasSmartRoll && !needsPolicy
     ? db().prepare(`SELECT COUNT(*) AS n FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`)
     : null;
-  const rollPictures = hasSmartRoll
+  const rollPictures = hasSmartRoll && !needsPolicy
     ? db().prepare(
         `SELECT a.current_version_id AS v FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
            AND EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = a.current_version_id AND d.kind = 'thumb')
          ORDER BY a.created_at DESC, a.id LIMIT 4`,
       )
     : null;
+  const rollCandidates = hasSmartRoll && needsPolicy
+    ? db().prepare(
+        `SELECT a.id AS asset_id, a.current_version_id,
+                EXISTS (SELECT 1 FROM derivatives d WHERE d.version_id = a.current_version_id AND d.kind = 'thumb') AS has_thumb
+         FROM assets a WHERE a.library_id = ? AND ${rollSql} AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}
+         ORDER BY a.created_at DESC, a.id`,
+      )
+    : null;
   const thumbs = (vs: { v: string }[]) => vs.map((p) => `/api/library/media/${p.v}/thumb`);
 
-  return c.json({
-    collections: rows.map((r) => {
-      if (r.kind === "manual") {
-        const subIds = descendantsOf(r.id);
-        const assetIds = new Set<string>();
-        const directThumbs: CollectionItemSummary[] = [];
-        const subThumbs: CollectionItemSummary[] = [];
-        for (const cid of subIds) {
-          for (const item of itemsByCol.get(cid) ?? []) {
-            if (item.is_finished) continue;
-            assetIds.add(item.asset_id);
-            if (item.has_thumb && item.current_version_id) {
-              if (cid === r.id) directThumbs.push(item);
-              else subThumbs.push(item);
-            }
+  const collections: Collection[] = [];
+  for (const r of rows) {
+    if (r.kind === "manual") {
+      const subIds = descendantsOf(r.id);
+      const assetIds = new Set<string>();
+      const directThumbs: CollectionItemSummary[] = [];
+      const subThumbs: CollectionItemSummary[] = [];
+      for (const cid of subIds) {
+        for (const item of itemsByCol.get(cid) ?? []) {
+          if (item.is_finished) continue;
+          assetIds.add(item.asset_id);
+          if (item.has_thumb && item.current_version_id) {
+            if (cid === r.id) directThumbs.push(item);
+            else subThumbs.push(item);
           }
         }
-        subThumbs.sort((a, b) => a.position - b.position || (a.asset_id < b.asset_id ? -1 : a.asset_id > b.asset_id ? 1 : 0));
-        const seenVers = new Set<string>();
-        const coverIds: { v: string }[] = [];
-        for (const item of [...directThumbs, ...subThumbs]) {
-          const vid = item.current_version_id;
-          if (vid && !seenVers.has(vid)) {
-            seenVers.add(vid);
-            coverIds.push({ v: vid });
-            if (coverIds.length >= 4) break;
-          }
-        }
-        const covers = thumbs(coverIds);
-        const sounds = covers.length
-          ? undefined
-          : (itemsByCol.get(r.id) ?? [])
-              .filter((x) => x.kind === "audio")
-              .slice(0, 3)
-              .map((x) => x.title);
-        return toCollection(r, assetIds.size, covers, sounds);
       }
-      const roll = rollOf(r.query);
-      if (!roll) return toCollection(r);
-      const other = roll === "a" ? "b" : "a";
-      return toCollection(
-        r,
-        (rollCount!.get(libraryId, roll, libraryId, other, libraryId, roll) as { n: number }).n,
-        thumbs(rollPictures!.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
+      subThumbs.sort((a, b) => a.position - b.position || (a.asset_id < b.asset_id ? -1 : a.asset_id > b.asset_id ? 1 : 0));
+      const seenVers = new Set<string>();
+      const coverIds: { v: string }[] = [];
+      for (const item of [...directThumbs, ...subThumbs]) {
+        const vid = item.current_version_id;
+        if (vid && !seenVers.has(vid)) {
+          seenVers.add(vid);
+          coverIds.push({ v: vid });
+          if (coverIds.length >= 4) break;
+        }
+      }
+      const covers = thumbs(coverIds);
+      const sounds = covers.length
+        ? undefined
+        : (itemsByCol.get(r.id) ?? [])
+            .filter((x) => x.kind === "audio")
+            .slice(0, 3)
+            .map((x) => x.title);
+      collections.push(toCollection(r, assetIds.size, covers, sounds));
+      continue;
+    }
+    const roll = rollOf(r.query);
+    if (!roll) {
+      collections.push(toCollection(r));
+      continue;
+    }
+    const other = roll === "a" ? "b" : "a";
+    if (!needsPolicy) {
+      collections.push(
+        toCollection(
+          r,
+          (rollCount!.get(libraryId, roll, libraryId, other, libraryId, roll) as { n: number }).n,
+          thumbs(rollPictures!.all(libraryId, roll, libraryId, other, libraryId, roll) as { v: string }[]),
+        ),
       );
-    }),
-  });
+      continue;
+    }
+    const cands = rollCandidates!.all(libraryId, roll, libraryId, other, libraryId, roll) as {
+      asset_id: string;
+      current_version_id: string | null;
+      has_thumb: number;
+    }[];
+    let count = 0;
+    const coverIds: { v: string }[] = [];
+    for (const cand of cands) {
+      if (!(await maySeeItem(cand.asset_id, cand.current_version_id))) continue;
+      count++;
+      if (cand.has_thumb && cand.current_version_id && coverIds.length < 4) {
+        coverIds.push({ v: cand.current_version_id });
+      }
+    }
+    collections.push(toCollection(r, count, thumbs(coverIds)));
+  }
+
+  return c.json({ collections });
 });
 
 // is `cid` the same as `parent` or somewhere above it? (a folder can't move inside itself)

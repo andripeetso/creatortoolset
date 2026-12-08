@@ -1251,6 +1251,9 @@ struct MuseStream: RunStream {
             if let page = pendingPage, page.rpcId == id {
                 return handlePageResponse(obj, page: page)
             }
+            if id >= 4 {
+                return []   // late or superseded item/read response
+            }
             if let err = obj["error"] as? [String: Any] {
                 error = err["message"] as? String ?? "error \(id)"
                 return [.result]

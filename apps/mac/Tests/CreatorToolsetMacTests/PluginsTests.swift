@@ -1,3 +1,4 @@
+import CoreServices
 import XCTest
 @testable import CreatorToolsetMac
 
@@ -220,7 +221,15 @@ final class PluginsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         try Data("v1".utf8).write(to: alpha.appendingPathComponent("plugin.json"))
+        let beforeLastSetupWrite = FSEventsGetCurrentEventId()
         try Data("b1".utf8).write(to: beta.appendingPathComponent("plugin.json"))
+        // Let macOS fseventsd ingest the fixture setup writes before opening a SinceNow stream,
+        // otherwise fseventsd can replay setup events for root/beta right after start().
+        let settleDeadline = Date().addingTimeInterval(2.0)
+        while FSEventsGetCurrentEventId() == beforeLastSetupWrite && Date() < settleDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        Thread.sleep(forTimeInterval: 0.1)
 
         let watcher = PluginFolderWatcher(root: root)
         XCTAssertTrue(watcher.start())
@@ -258,6 +267,36 @@ final class PluginsTests: XCTestCase {
         XCTAssertFalse(watcher.isRunning)
         _ = watcher.stamp(for: "beta")
         XCTAssertEqual(watcher.scanCount, scansAfterAlpha + 1)
+    }
+
+    func testPluginFolderWatcherConcurrentStartStopAndDeinitIsSafe() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("plugins-race-\(UUID().uuidString)", isDirectory: true)
+        let alpha = root.appendingPathComponent("alpha", isDirectory: true)
+        try FileManager.default.createDirectory(at: alpha, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for round in 0..<5 {
+            let watcher = PluginFolderWatcher(root: root)
+            let group = DispatchGroup()
+            for i in 0..<6 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    if i.isMultiple(of: 2) {
+                        _ = watcher.start()
+                        _ = watcher.stamp(for: "alpha")
+                    } else {
+                        watcher.stop()
+                    }
+                }
+            }
+            try Data("round-\(round)".utf8).write(to: alpha.appendingPathComponent("plugin.json"))
+            group.wait()
+            // Drop watcher without an explicit final stop() on odd rounds to exercise deinit cleanup.
+            if round.isMultiple(of: 2) {
+                watcher.stop()
+            }
+        }
     }
 }
 

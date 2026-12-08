@@ -24,8 +24,6 @@ import {
   persistEstimateState,
   pushLearnedSample,
   reloadEstimateState,
-  syncLearnedLookPace,
-  syncLearnedMean,
   type SlotRunState,
   type TranscriptionPricingProvider,
 } from "./estimate-state";
@@ -198,13 +196,8 @@ function paceOf(db: DatabaseSync, kind: string, by?: { table: "transcripts" | "d
     )
     .get(kind, ...(by ? [by.provider] : [])) as { s: number | null; n: number };
   const key = paceMetricKey(kind, by, serial);
-  const { persisted } = ensureEstimateState();
-  if (r.n >= MIN_RUNS && r.s !== null) {
-    const seconds = r.s / 1000;
-    syncLearnedMean(persisted.learned.pace, key, seconds, r.n);
-    return seconds;
-  }
-  return learnedAverage(persisted.learned.pace[key], MIN_RUNS);
+  if (r.n >= MIN_RUNS && r.s !== null) return r.s / 1000;
+  return learnedAverage(ensureEstimateState().persisted.learned.pace[key], MIN_RUNS);
 }
 
 /** The library's footage so far: seconds per byte, seconds per clip, and how many clips needed a playable copy. */
@@ -264,13 +257,8 @@ async function describeCost(api: boolean, of = DESCRIBE_LABEL): Promise<number |
     calls += hour[label]?.calls ?? 0;
     usd += hour[label]?.costUsd ?? 0;
   }
-  const { persisted } = ensureEstimateState();
-  if (calls >= MIN_RUNS) {
-    const mean = usd / calls;
-    syncLearnedMean(persisted.learned.cost, label, mean, calls);
-    return mean;
-  }
-  return learnedAverage(persisted.learned.cost[label], MIN_RUNS);
+  if (calls >= MIN_RUNS) return usd / calls;
+  return learnedAverage(ensureEstimateState().persisted.learned.cost[label], MIN_RUNS);
 }
 
 const filesGuess = (kind: string, clipSeconds: number) => (kind === "proxy" ? Math.max(5, clipSeconds * PROXY_PACE) : (GUESS_S[kind] ?? 2));
@@ -400,11 +388,7 @@ function lookPace(db: DatabaseSync): number | null {
        WHERE j.kind = 'look' AND j.state = 'done' AND j.started_at IS NOT NULL AND j.done_at >= j.started_at AND len > 0 AND v.blurred_of IS NULL ORDER BY j.done_at DESC LIMIT 200)`,
     )
     .get() as { s: number | null; len: number | null; n: number };
-  if (r.n >= MIN_RUNS && r.s !== null && r.len) {
-    const pace = r.s / 1000 / r.len;
-    syncLearnedLookPace(pace, r.n);
-    return pace;
-  }
+  if (r.n >= MIN_RUNS && r.s !== null && r.len) return r.s / 1000 / r.len;
   return learnedAverage(ensureEstimateState().persisted.learned.lookPace, MIN_RUNS);
 }
 
@@ -801,11 +785,14 @@ export async function progress(libraryId: string, username: string): Promise<Pro
     if (heldN) waiting.unshift({ step, count: heldN, missing: `${held[0]!.error} They continue then.`, limit: true });
   }
   if (!left) {
+    const hadRun = live.runs.has(libraryId) || live.madeRuns.has(libraryId);
     live.runs.delete(libraryId);
     live.madeRuns.delete(libraryId);
     live.runSince.delete(libraryId);
-    live.runEnded.set(libraryId, Date.now());
-    persistEstimateState();
+    if (hadRun) {
+      live.runEnded.set(libraryId, Date.now());
+      persistEstimateState();
+    }
     return { done: 0, left: 0, clips: 0, share: 0, seconds: 0, waiting, stages: [] };
   }
   const open = db

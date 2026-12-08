@@ -128,7 +128,7 @@ oauthApp.post("/api/oauth/register", async (c) => {
   const brokerUrl = connectState()?.brokerUrl?.replace(/\/+$/, "");
   const isLinkedBroker = !!brokerUrl && (uris as string[]).every((u) => u === `${brokerUrl}/oauth/computer/callback`);
   const asked = typeof b?.client_name === "string" ? b.client_name.trim().slice(0, 60) : "";
-  const name = known ?? (asked && (isLinkedBroker || !RESERVED_NAMES.has(asked.toLowerCase())) ? asked : hosts[0]!);
+  const name = known ?? (asked && (isLinkedBroker || !RESERVED_NAMES.has(asked.toLowerCase())) ? asked : hosts[0]!.slice(0, 60));
   const id = sign("client", { n: name, r: uris, m } satisfies Client);
   return c.json(
     {

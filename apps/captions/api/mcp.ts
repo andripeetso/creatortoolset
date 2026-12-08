@@ -1528,6 +1528,9 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       // the app's own chat sends a dropped file with use_file by its path (the Mac app sends it), never a shell command
       if (isJob(auth)) throw new ToolError("Not in this chat: use_file with the file's path (or media_import_folder for a folder) handles it on the user's computer.");
       const p = String(a.path ?? "");
+      if (/[\r\n\0]/.test(p)) {
+        throw new ToolError("File paths cannot contain newlines or null characters.");
+      }
       if (!isAbsoluteUploadPath(p)) {
         throw new ToolError("Give the file's full path on your computer, such as /Users/you/Movies/clip.mov or C:\\Users\\you\\Videos\\clip.mov.");
       }
@@ -2054,8 +2057,9 @@ export function buildUploadCommand(
   const safePartSize = Math.max(1, Math.floor(partSize));
   const useWindows = platform === "win32" || (platform === undefined && isWindowsUploadPath(filePath));
   if (useWindows) {
-    const psFile = `'${filePath.replace(/'/g, "''")}'`;
-    const psUrlBase = `'${uploadUrlBase.replace(/'/g, "''")}'`;
+    const psQuote = (s: string) => `'${s.replace(/['\u2018\u2019\u201a\u201b]/g, (m) => m + m)}'`;
+    const psFile = psQuote(filePath);
+    const psUrlBase = psQuote(uploadUrlBase);
     const command = `$ErrorActionPreference='Stop'; $fs=[System.IO.File]::OpenRead(${psFile}); try { $buf=New-Object byte[] ${safePartSize}; for ($n=1; $n -le ${safeParts}; $n++) { $read=$fs.Read($buf,0,$buf.Length); if ($read -le 0) { break }; $chunk=if ($read -eq $buf.Length) { $buf } else { $buf[0..($read-1)] }; Invoke-RestMethod -Method Put -Uri (${psUrlBase}+'/'+$n) -Body $chunk -ContentType 'application/octet-stream' | Out-Null } } finally { $fs.Dispose() }`;
     return { shell: "powershell", command };
   }

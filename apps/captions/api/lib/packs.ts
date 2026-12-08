@@ -123,6 +123,10 @@ const FRAMEWORK_INDEX_SCHEMA = `
     size     INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_framework_owners_owner ON framework_owners(owner);
+  CREATE TABLE IF NOT EXISTS framework_index_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `;
 
 let fwIndexDbHandle: DatabaseSync | null = null;
@@ -162,7 +166,7 @@ export function closeFrameworkOwnerIndex(): void {
   }
 }
 
-async function indexFrameworkWrite(id: string, owner: string): Promise<void> {
+export async function indexFrameworkWrite(id: string, owner: string): Promise<void> {
   try {
     const st = await stat(frameworkFile(id)).catch(() => null);
     if (!st || !st.isFile()) return;
@@ -178,12 +182,57 @@ async function indexFrameworkWrite(id: string, owner: string): Promise<void> {
   }
 }
 
-function indexFrameworkDelete(id: string): void {
+export function indexFrameworkDelete(id: string): void {
   try {
     fwIndexDb().prepare("DELETE FROM framework_owners WHERE id = ?").run(id);
   } catch {
     /* index is an acceleration layer; disk JSON remains authoritative */
   }
+}
+
+async function backfillFrameworkOwnerIndex(): Promise<void> {
+  const db = fwIndexDb();
+  const dir = path.dirname(frameworkFile("x"));
+  const names = await readdir(dir).catch(() => [] as string[]);
+  const rows: { id: string; owner: string; mtimeMs: number; size: number }[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const id = name.slice(0, -5);
+    const file = path.join(dir, name);
+    const st = await stat(file).catch(() => null);
+    if (!st || !st.isFile()) continue;
+    const fw = await readJson<Framework>(file);
+    if (!fw || typeof fw.owner !== "string") continue;
+    rows.push({ id, owner: fw.owner, mtimeMs: st.mtimeMs, size: st.size });
+  }
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const ins = db.prepare(`
+      INSERT INTO framework_owners (id, owner, mtime_ms, size)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, mtime_ms = excluded.mtime_ms, size = excluded.size
+    `);
+    for (const row of rows) ins.run(row.id, row.owner, row.mtimeMs, row.size);
+    db.prepare(
+      "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+    ).run();
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+async function ensureFrameworkIndexBackfilled(): Promise<void> {
+  const flag = fwIndexDb()
+    .prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'")
+    .get() as { value: string } | undefined;
+  if (flag?.value === "1") return;
+  await backfillFrameworkOwnerIndex();
 }
 
 async function scanOwnFrameworksFromDisk(username: string): Promise<Framework[]> {
@@ -195,75 +244,18 @@ async function scanOwnFrameworksFromDisk(username: string): Promise<Framework[]>
 
 /**
  * Loads all Workshop frameworks owned by `username` using the SQLite owner index.
- * Unchanged framework files belonging to other users are never opened or parsed; newly added or modified
- * files (e.g. written by `workshop.ts` or external tools) are reconciled incrementally by `(mtime_ms, size)`.
+ * After one-time bootstrap, reads never scan the directory or mutate SQLite: writers (`workshop.ts`, `packs.ts`)
+ * keep `framework_owners` current via `indexFrameworkWrite` / `indexFrameworkDelete`.
  */
 export async function ownFrameworks(username: string): Promise<Framework[]> {
   const dir = path.dirname(frameworkFile("x"));
-  const names = await readdir(dir).catch(() => [] as string[]);
-  const diskIds = new Set(names.filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)));
-  if (diskIds.size === 0) {
-    try {
-      fwIndexDb().exec("DELETE FROM framework_owners");
-    } catch {
-      /* ignore */
-    }
-    return [];
-  }
-
   try {
+    await ensureFrameworkIndexBackfilled();
     const db = fwIndexDb();
-    const trackedRows = db
-      .prepare("SELECT id, owner, mtime_ms, size FROM framework_owners")
-      .all() as { id: string; owner: string; mtime_ms: number; size: number }[];
-    const tracked = new Map(trackedRows.map((r) => [r.id, r]));
-
-    const deletedIds: string[] = [];
-    for (const id of tracked.keys()) {
-      if (!diskIds.has(id)) deletedIds.push(id);
-    }
-
-    const toUpsert: { id: string; owner: string; mtimeMs: number; size: number }[] = [];
-    const freshlyRead = new Map<string, Framework>();
-    for (const id of diskIds) {
-      const file = path.join(dir, `${id}.json`);
-      const st = await stat(file).catch(() => null);
-      if (!st || !st.isFile()) continue;
-      const prev = tracked.get(id);
-      if (prev && prev.mtime_ms === st.mtimeMs && prev.size === st.size) continue;
-      const fw = await readJson<Framework>(file);
-      if (!fw || typeof fw.owner !== "string") continue;
-      toUpsert.push({ id, owner: fw.owner, mtimeMs: st.mtimeMs, size: st.size });
-      if (fw.owner === username) freshlyRead.set(id, fw);
-    }
-
-    if (deletedIds.length > 0 || toUpsert.length > 0) {
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        const del = db.prepare("DELETE FROM framework_owners WHERE id = ?");
-        const ins = db.prepare(`
-          INSERT INTO framework_owners (id, owner, mtime_ms, size)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, mtime_ms = excluded.mtime_ms, size = excluded.size
-        `);
-        for (const id of deletedIds) del.run(id);
-        for (const row of toUpsert) ins.run(row.id, row.owner, row.mtimeMs, row.size);
-        db.exec("COMMIT");
-      } catch (err) {
-        try {
-          db.exec("ROLLBACK");
-        } catch {
-          /* ignore */
-        }
-        throw err;
-      }
-    }
-
     const ownedIds = (db.prepare("SELECT id FROM framework_owners WHERE owner = ?").all(username) as { id: string }[]).map((r) => r.id);
     const out: Framework[] = [];
     for (const id of ownedIds) {
-      const cached = freshlyRead.get(id);
-      const fw = cached ?? (await readJson<Framework>(path.join(dir, `${id}.json`)));
+      const fw = await readJson<Framework>(path.join(dir, `${id}.json`));
       if (fw?.owner === username) out.push(fw);
     }
     return out;

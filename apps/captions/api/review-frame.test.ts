@@ -18,17 +18,22 @@ mkdirSync(path.join(root, "data"));
 process.env.DATA_DIR = path.join(root, "data");
 process.env.APP_SECRET = "review-frame-test-secret";
 vi.mock("./plugins.gen", () => ({ serverPlugins: [] }));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 
 const server = (await import("./boot")).default;
-const { pairDevice, setDeviceWork } = await import("./lib/devices");
+const { devicesSaved, pairDevice, setDeviceWork } = await import("./lib/devices");
 const { CLAIM_POLL } = await import("./work/routes");
 const { client } = await import("./work/computer");
 const { writeServerWork } = await import("./work/server-work");
 const { runTaskJob } = await import("./work/tasks");
 const { reviewApp, reviewJobsDone } = await import("./review");
 CLAIM_POLL.holdMs = 0;
+
+afterAll(async () => {
+  await reviewJobsDone();
+  await devicesSaved();
+  rmSync(root, { recursive: true, force: true });
+});
 
 const app = new Hono<{ Variables: AuthVars }>();
 app.use("*", async (c, next) => {

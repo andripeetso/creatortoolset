@@ -392,6 +392,15 @@ describe("backfillRoots per-report tracking and gone keyset pagination", () => {
     };
     expect(afterSecond).toEqual(afterFirst);
 
+    // A heartbeat report with a fresh `at` timestamp but identical disks/homes keeps the exact same stamp (no re-scan churn)
+    saveReport(unrootedMac, { at: 150, drivers: [], homes: [], machine: { cpus: 8, memGb: 16, disks: [travel] } });
+    await backfillRoots();
+    const afterHeartbeat = d.prepare("SELECT root, root_tried_report FROM asset_versions WHERE id = 'unrooted'").get() as {
+      root: string | null;
+      root_tried_report: string | null;
+    };
+    expect(afterHeartbeat).toEqual(afterFirst);
+
     // When a new disk report mounts TinySSD, the stamp changes and backfillRoots resolves and clears root_tried_report
     saveReport(unrootedMac, {
       at: 200,

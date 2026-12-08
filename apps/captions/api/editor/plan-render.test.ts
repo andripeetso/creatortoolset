@@ -12,7 +12,7 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-plan-render-"));
 process.env.DATA_DIR = dir;
 
-const { atempo, renderPlanPreview, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
+const { atempo, dissolveJoinFilter, renderPlanPreview, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
 const { renderPreview, rendersOf } = await import("./preview");
 const { emptyTracks } = await import("./timeline");
 const { handCheck, NOT_RENDERED } = await import("../../src/lib/nle/check");
@@ -665,5 +665,25 @@ describe("the sound effects on A3 are heard in the preview", () => {
     expect(luma(26)).toBeGreaterThan(110);
     expect(luma(26)).toBeLessThan(150);
   }, 60_000);
+
+  it("guards stretchFilter against zero speed and returns null from dissolveJoinFilter when dissolveFrames < 1", () => {
+    const tl: Timeline = {
+      name: "Guard Test",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: { a: { versionId: "a", name: "A", fps: 30, tc: 0, dur: 90, w: 1080, h: 1920 } },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    const item: Item = { src: "a", in: 0, len: 30, rec: 0 };
+    const f = stretchFilter(tl, item, { off: 0, frames: 30, speed: 0 }, 0);
+    expect(f).toContain("setpts=(PTS-STARTPTS)/0.05");
+    expect(f).not.toContain("/0,");
+
+    expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: 0 })).toBeNull();
+    expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: -3 })).toBeNull();
+    expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: 1 })?.dissolveFrames).toBe(1);
+  });
 });
 

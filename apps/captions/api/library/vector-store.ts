@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 
 function cosine(a: Float32Array, b: Float32Array): number {
@@ -16,13 +15,10 @@ function cosine(a: Float32Array, b: Float32Array): number {
 /**
  * Vector search store for library picture vectors (`pictures`) and semantic embedding vectors (`embeddings`).
  *
- * Uses a clean `VectorBackend` abstraction:
- * - Attempts optional dynamic loading of `sqlite-vec` when available on a `DatabaseSync` supporting `loadExtension`,
- *   without requiring any native dependency at install time.
- * - Falls back to `IndexedVectorBackend`, which caches per-(db, space, library, model) partitions in memory using a
- *   metadata-only SQLite sync (dual-read / incremental backfill: BLOBs are read only for added or changed versions)
- *   and prunes candidates via Int8 max-abs quantized unit vectors with an exact Cauchy-Schwarz error bound before
- *   evaluating exact Float32 `cosine()` on surviving candidates — guaranteeing 100% exact-recall parity with brute force.
+ * Uses `IndexedVectorBackend`, which caches per-(db, space, library, model) partitions in memory using a
+ * metadata-only SQLite sync (dual-read / incremental backfill: BLOBs are read only for added or changed versions)
+ * and prunes candidates via Int8 max-abs quantized unit vectors with an exact Cauchy-Schwarz error bound before
+ * evaluating exact Float32 `cosine()` on surviving candidates — guaranteeing 100% exact-recall parity with brute force.
  */
 
 export type VectorSpace = "pictures" | "embeddings";
@@ -445,53 +441,11 @@ export class IndexedVectorBackend implements VectorBackend {
   }
 }
 
-interface SqliteVecExtension {
-  load(db: DatabaseSync): void;
-}
-
-const sqliteVecLoaded = new WeakMap<DatabaseSync, boolean>();
-let sqliteVecModule: SqliteVecExtension | null | undefined;
-
-/**
- * Attempts to dynamically load the optional `sqlite-vec` extension into `db`.
- * Returns `false` cleanly when `sqlite-vec` is not installed or `db.loadExtension` is unavailable.
- */
-export function tryLoadSqliteVec(db: DatabaseSync): boolean {
-  const cached = sqliteVecLoaded.get(db);
-  if (cached !== undefined) return cached;
-  if (typeof (db as DatabaseSync & { loadExtension?: unknown }).loadExtension !== "function") {
-    sqliteVecLoaded.set(db, false);
-    return false;
-  }
-  if (sqliteVecModule === undefined) {
-    try {
-      const req = createRequire(import.meta.url);
-      const mod = req("sqlite-vec") as Partial<SqliteVecExtension>;
-      sqliteVecModule = typeof mod?.load === "function" ? (mod as SqliteVecExtension) : null;
-    } catch {
-      sqliteVecModule = null;
-    }
-  }
-  if (!sqliteVecModule) {
-    sqliteVecLoaded.set(db, false);
-    return false;
-  }
-  try {
-    sqliteVecModule.load(db);
-    sqliteVecLoaded.set(db, true);
-    return true;
-  } catch {
-    sqliteVecLoaded.set(db, false);
-    return false;
-  }
-}
-
 const defaultBackend = new IndexedVectorBackend();
 let activeBackend: VectorBackend = defaultBackend;
 
-/** Returns the active `VectorBackend` for `db` (allows optional sqlite-vec integration or test overrides). */
-export function vectorStore(db?: DatabaseSync): VectorBackend {
-  if (db) tryLoadSqliteVec(db);
+/** Returns the active `VectorBackend` (allows test overrides or custom backends). */
+export function vectorStore(_db?: DatabaseSync): VectorBackend {
   return activeBackend;
 }
 

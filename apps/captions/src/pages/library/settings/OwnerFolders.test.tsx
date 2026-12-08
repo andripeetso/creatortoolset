@@ -66,7 +66,7 @@ const lib: LibrarySummary = {
   name: "Moo Classic",
   settings: { defaultFolders: true },
   counts: { total: 0, ready: 0, processing: 0, missing: 0 },
-} as LibrarySummary;
+} as unknown as LibrarySummary;
 
 const folder = (id: string, role: StorageFolder["role"], path: string, extra: Partial<StorageFolder> = {}): StorageFolder => ({
   id,

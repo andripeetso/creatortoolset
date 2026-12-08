@@ -135,4 +135,46 @@ describe("createPieceSaveQueue", () => {
     expect(await idle).toBe(true);
     expect(idleResolved).toBe(true);
   });
+
+  it("whenIdle keeps waiting for saves enqueued while awaiting earlier saves", async () => {
+    const queue = createPieceSaveQueue();
+    const g1 = deferred<boolean>();
+    const g2 = deferred<boolean>();
+    const g3 = deferred<boolean>();
+
+    queue.enqueue("doc-1", () => g1.promise);
+    let idleAllDone = false;
+    const idleAll = queue.whenIdle().then((ok) => {
+      idleAllDone = true;
+      return ok;
+    });
+
+    // Enqueue a save on another piece while g1 is still in flight
+    queue.enqueue("doc-2", () => g2.promise);
+    g1.resolve(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(idleAllDone).toBe(false);
+
+    // Enqueue another save on doc-1 while g2 is still in flight
+    let idleDoc1Done = false;
+    queue.enqueue("doc-1", () => g3.promise);
+    const idleDoc1 = queue.whenIdle("doc-1").then((ok) => {
+      idleDoc1Done = true;
+      return ok;
+    });
+
+    g2.resolve(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(idleAllDone).toBe(false);
+    expect(idleDoc1Done).toBe(false);
+
+    g3.resolve(true);
+    expect(await idleDoc1).toBe(true);
+    expect(await idleAll).toBe(true);
+    expect(idleDoc1Done).toBe(true);
+    expect(idleAllDone).toBe(true);
+    expect(queue.totalPending()).toBe(0);
+  });
 });

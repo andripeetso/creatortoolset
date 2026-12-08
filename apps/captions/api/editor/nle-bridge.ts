@@ -8,6 +8,8 @@ import { pageOfTurn, workspaceOfTurn } from "../assistant";
 import { env } from "../lib/env";
 import { pluginTimelinePages } from "../lib/plugin";
 import { announce } from "../lib/sync";
+import { currentWorkspaceId } from "../lib/workspace-scope";
+import { workspacePermissionsOf } from "../lib/workspaces";
 import { mayChange } from "../users";
 
 // The chat's editor commands (mcp-tools/nle.ts) run on the page, never here: the timeline being edited is the one open in
@@ -228,10 +230,12 @@ nleBridgeApp.get("/page", async (c) => {
   if (!p) return c.json({ error: NOT_THERE }, 409);
   const user = c.get("user");
   const workspace = await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")));
+  const wsId = workspace ?? (await currentWorkspaceId(user));
+  const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
   return c.json({
     edit: p.edit,
     draft: p.draft,
-    canEdit: mayChange(user, "editor"),
+    canEdit: mayChange(user, "editor", wsPerms),
     ...(workspace ? { workspace } : {}),
   });
 });
@@ -250,7 +254,11 @@ nleBridgeApp.post("/wait", async (c) => {
   if (b.kind !== "state" && b.kind !== "look" && b.kind !== "run") return c.json({ error: "kind is state, look or run" }, 400);
   if (b.kind === "run") {
     const user = c.get("user");
-    if (!mayChange(user, "editor")) {
+    const wsId =
+      (await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")))) ??
+      (await currentWorkspaceId(user));
+    const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
+    if (!mayChange(user, "editor", wsPerms)) {
       return c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403);
     }
     if (!Array.isArray(b.commands) || !b.commands.length || b.commands.length > 50) return c.json({ error: "Give 1 to 50 commands." }, 400);

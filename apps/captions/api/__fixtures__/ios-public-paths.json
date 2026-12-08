@@ -29,6 +29,7 @@
   { "id": "assistant.approval", "method": "POST", "path": "/api/assistant/approvals/:id", "probe": "route" },
   { "id": "assistant.confirm", "method": "POST", "path": "/api/assistant/confirms/:id", "probe": "route" },
   { "id": "assistant.navigated", "method": "POST", "path": "/api/assistant/navigated", "probe": "route" },
+  { "id": "assistant.rebind", "method": "POST", "path": "/api/assistant/rebind", "probe": "route" },
   { "id": "assistant.image", "method": "GET", "path": "/api/assistant/images/:id", "probe": "route" },
   { "id": "assistant.files-start", "method": "POST", "path": "/api/assistant/files", "probe": "route" },
   { "id": "assistant.files-parts", "method": "GET", "path": "/api/assistant/files/:id/parts", "probe": "route" },

@@ -238,6 +238,40 @@ describe("usage and crash reports", () => {
     expect(t.loadPendingEvents()).toBe(0);
     expect(existsSync(spool)).toBe(false);
   });
+
+  it("keeps both in-flight and newly tracked events in events-pending.json while sendEvents() is in flight", async () => {
+    process.env.CT_CHANNEL = "release";
+    await t.sendEvents();
+    sent.length = 0;
+
+    const spool = path.join(process.env.DATA_DIR!, "events-pending.json");
+    t.track("page", { page: "editor" }, 40_000);
+
+    let finishSend!: () => void;
+    const sendGate = new Promise<Response>((resolve) => {
+      finishSend = () => resolve(new Response(null, { status: 204 }));
+    });
+    fakeFetch.mockImplementationOnce(() => sendGate);
+
+    const sending = t.sendEvents();
+    // Another event arrives while the first batch is still in flight
+    t.track("page", { page: "workshop" }, 41_000);
+
+    // Spool on disk MUST retain both the in-flight event and the new event in case the process crashes mid-request
+    expect(JSON.parse(readFileSync(spool, "utf8"))).toEqual([
+      { name: "page", at: 40_000, props: { page: "editor" } },
+      { name: "page", at: 41_000, props: { page: "workshop" } },
+    ]);
+
+    finishSend();
+    await sending;
+
+    // After the first batch succeeds, only the newer event remains in the spool until flushed
+    expect(JSON.parse(readFileSync(spool, "utf8"))).toEqual([{ name: "page", at: 41_000, props: { page: "workshop" } }]);
+
+    await t.sendEvents();
+    expect(existsSync(spool)).toBe(false);
+  });
 });
 
 describe("scrub", () => {

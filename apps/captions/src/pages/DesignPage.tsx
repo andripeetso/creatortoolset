@@ -1080,6 +1080,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   };
 
   const cutOut = async () => {
+    if (locked) return;
     const l = mine.length === 1 ? mine[0]! : null;
     if (!design || !base || l?.type !== "image" || cutting) return;
     const onto = base.id;

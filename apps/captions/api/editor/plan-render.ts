@@ -92,9 +92,10 @@ function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: 
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const [num, den] = frameDuration(tl.fps);
-  const speed = `setpts=(PTS-STARTPTS)/${n4(s.speed)}`;
+  const safeSpeed = Number.isFinite(s.speed) ? Math.max(0.05, s.speed) : 1;
+  const speed = `setpts=(PTS-STARTPTS)/${n4(safeSpeed)}`;
   // backwards: the stretch's own source seconds, read and reversed
-  const head = item.fx?.some((f) => f.type === "reverse") ? [`trim=duration=${n4((s.frames / tl.fps) * s.speed + 1 / src.fps)}`, "reverse", speed] : [speed];
+  const head = item.fx?.some((f) => f.type === "reverse") ? [`trim=duration=${n4((s.frames / tl.fps) * safeSpeed + 1 / src.fps)}`, "reverse", speed] : [speed];
   const end = ["setsar=1", `fps=${den}/${num}`, ...(cdlFilter(o.grade) ? [cdlFilter(o.grade)] : []), "format=yuv420p"];
   const tidy = `setsar=1,fps=${den}/${num},format=yuv420p`;
   const premul = (x?: { alpha?: boolean }) => (x?.alpha ? "format=rgba,premultiply=inplace=1," : "");
@@ -257,6 +258,7 @@ export function dissolveJoinFilter(opts: {
 }): { filter: string; dissolveFrames: number; totalFrames: number } | null {
   const { prevFrames, nextFrames, fps } = opts;
   if (prevFrames < 1 || nextFrames < 2 || !Number.isFinite(fps) || fps <= 0) return null;
+  if (opts.dissolveFrames !== undefined && !(opts.dissolveFrames >= 1)) return null;
   const want = opts.dissolveFrames ?? Math.round(0.3 * fps);
   const dFrames = Math.max(1, Math.min(want, prevFrames, nextFrames - 1));
   const [num, den] = frameDuration(fps);

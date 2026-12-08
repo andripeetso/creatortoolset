@@ -1330,7 +1330,21 @@ const HEAD_NAMES = { none: "None", arrow: "Arrow", triangle: "Triangle", circle:
  * another place (pointer events, not the browser's drag and drop), its own fields, an eye that hides it and a minus
  * that takes it off. Lists that differ between the picked layers show as mixed until + gives them all one.
  */
-function ListRows<T extends PaintLook>({ what, items, onSet, row }: { what: string; items: T[] | null; onSet: (items: T[], merge?: string) => void; row: (item: T, set: (item: T, merge?: string) => void) => ReactNode }) {
+function ListRows<T extends PaintLook>({
+  what,
+  items,
+  onSet,
+  onRemove,
+  onMove,
+  row,
+}: {
+  what: string;
+  items: T[] | null;
+  onSet: (items: T[], merge?: string) => void;
+  onRemove?: (index: number) => void;
+  onMove?: (from: number, to: number) => void;
+  row: (item: T, set: (item: T, merge?: string) => void, index: number) => ReactNode;
+}) {
   const [drag, setDrag] = useState<{ from: number; dy: number; step: number } | null>(null);
   if (items === null) return <p className={DIM}>Mixed {what}s: + gives every picked layer one</p>;
   // shown top first: row n is the list's item at len - 1 - n
@@ -1351,7 +1365,12 @@ function ListRows<T extends PaintLook>({ what, items, onSet, row }: { what: stri
       window.removeEventListener("pointercancel", up);
       setDrag(null);
       const to = Math.max(0, Math.min(items.length - 1, n + Math.round(dy / step)));
-      if (to !== n) onSet(moved(items, at(n), at(to)));
+      if (to !== n) {
+        const fromIdx = at(n);
+        const toIdx = at(to);
+        onMove?.(fromIdx, toIdx);
+        onSet(moved(items, fromIdx, toIdx));
+      }
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -1363,6 +1382,7 @@ function ListRows<T extends PaintLook>({ what, items, onSet, row }: { what: stri
       {shown.map((item, n) => {
         // the rows between where it was and where it goes make room for it
         const shift = drag && to !== null && n !== drag.from ? (drag.from < n && n <= to ? -drag.step : to <= n && n < drag.from ? drag.step : 0) : 0;
+        const idx = at(n);
         return (
           <div key={n} data-row className={cn("flex flex-col gap-2", drag?.from === n && "relative z-10")} style={{ transform: `translateY(${drag?.from === n ? drag.dy : shift}px)` }}>
             {/* the grip, eye and minus beside its first line, however many lines its settings take */}
@@ -1370,11 +1390,17 @@ function ListRows<T extends PaintLook>({ what, items, onSet, row }: { what: stri
               <button type="button" aria-label={`Drag the ${what} to another place`} onPointerDown={(e) => grab(e, n)} className={cn("flex h-6 w-3 shrink-0 cursor-grab touch-none items-center justify-center", DIM)}>
                 <GripVertical className="h-3 w-3" />
               </button>
-              {row(item, (next, merge) => onSet(items.map((x, k) => (k === at(n) ? next : x)), merge))}
-              <Tap label={item.hidden ? `Show the ${what}` : `Hide the ${what}`} onClick={() => onSet(items.map((x, k) => (k === at(n) ? { ...x, hidden: x.hidden ? undefined : true } : x)))}>
+              {row(item, (next, merge) => onSet(items.map((x, k) => (k === idx ? next : x)), merge), idx)}
+              <Tap label={item.hidden ? `Show the ${what}` : `Hide the ${what}`} onClick={() => onSet(items.map((x, k) => (k === idx ? { ...x, hidden: x.hidden ? undefined : true } : x)))}>
                 {item.hidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
               </Tap>
-              <Tap label={`Remove the ${what}`} onClick={() => onSet(items.filter((_, k) => k !== at(n)))}>
+              <Tap
+                label={`Remove the ${what}`}
+                onClick={() => {
+                  onRemove?.(idx);
+                  onSet(items.filter((_, k) => k !== idx));
+                }}
+              >
                 <Minus className="h-3.5 w-3.5" />
               </Tap>
             </div>
@@ -1726,8 +1752,11 @@ export function Effects({ picked, onPatch, num, slide, colour }: {
 }
 
 /** A strokes section: + adds a line on top, each row its colour, its width and its settings (side, dashes, ends, corners, a width a side, heads). */
-function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, text, box, open, inside }: { strokes: Stroke[] | null; colours: readonly string[]; onSet: (strokes: Stroke[], merge?: string) => void; onLive: (strokes: Stroke[] | null) => void; onDropper?: (take: (hex: string) => void) => void; max: number; text?: boolean; box?: boolean; open?: boolean; inside?: boolean }) {
-  const [more, setMore] = useState<Stroke | null>(null);
+export function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, text, box, open, inside }: { strokes: Stroke[] | null; colours: readonly string[]; onSet: (strokes: Stroke[], merge?: string) => void; onLive: (strokes: Stroke[] | null) => void; onDropper?: (take: (hex: string) => void) => void; max: number; text?: boolean; box?: boolean; open?: boolean; inside?: boolean }) {
+  const [more, setMore] = useState<number | null>(null);
+  useEffect(() => {
+    if (more !== null && (!strokes || more >= strokes.length)) setMore(null);
+  }, [more, strokes]);
   return (
     <Section
       title="Stroke"
@@ -1741,7 +1770,17 @@ function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, text, box
         what="stroke"
         items={strokes}
         onSet={onSet}
-        row={(s, set) => (
+        onRemove={(idx) => setMore((cur) => (cur === null ? null : cur === idx ? null : cur > idx ? cur - 1 : cur))}
+        onMove={(from, to) =>
+          setMore((cur) => {
+            if (cur === null) return null;
+            if (cur === from) return to;
+            if (from < cur && cur <= to) return cur - 1;
+            if (to <= cur && cur < from) return cur + 1;
+            return cur;
+          })
+        }
+        row={(s, set, idx) => (
           <div className="flex min-w-0 flex-1 flex-col gap-2">
             {/* its colour on a line of its own: beside the width and the settings there is no room left for the hex code */}
             <div className="flex">
@@ -1749,26 +1788,15 @@ function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, text, box
             </div>
             <div className="flex items-center gap-1">
               <div className="min-w-0 flex-1">
-                <Num label="≡" title="Stroke width" value={s.width} min={0} max={max} onLive={(n) => onLive(n === null || !strokes ? null : strokes.map((x) => (x === s ? { ...x, width: n } : x)))} onCommit={(width) => set({ ...s, width })} />
+                <Num label="≡" title="Stroke width" value={s.width} min={0} max={max} onLive={(n) => onLive(n === null || !strokes ? null : strokes.map((x, k) => (k === idx ? { ...x, width: n } : x)))} onCommit={(width) => set({ ...s, width })} />
               </div>
               {!text && (
-                <Tap label="Stroke settings" on={more === s} onClick={() => setMore(more === s ? null : s)}>
+                <Tap label="Stroke settings" on={more === idx} onClick={() => setMore(more === idx ? null : idx)}>
                   <SlidersHorizontal className="h-3.5 w-3.5" />
                 </Tap>
               )}
             </div>
-            {more === s && (
-              <StrokeMore
-                s={s}
-                box={box}
-                open={open}
-                max={max}
-                set={(next) => {
-                  setMore(next);
-                  set(next);
-                }}
-              />
-            )}
+            {more === idx && <StrokeMore s={s} box={box} open={open} max={max} set={set} />}
           </div>
         )}
       />

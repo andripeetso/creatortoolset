@@ -1,6 +1,6 @@
 import type { ServerKind } from "../../contracts/work";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { env } from "./env";
@@ -327,10 +327,10 @@ const SCHEMA_SQL = `
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const iso = (ms: number) => new Date(ms).toISOString();
 const dbFile = () => path.join(env.dataDir, "clients.db");
-const legacyJsonFile = () => path.join(env.dataDir, "clients.json");
 
 let cachedDb: DatabaseSync | null = null;
 let cachedPath: string | null = null;
+const migratedPaths = new Set<string>();
 const touched = new Map<string, number>(); // session id -> lastConnectedAt not written yet (flushTouches)
 
 function rowToGrant(r: DbGrantRow): GrantRow {
@@ -386,8 +386,38 @@ function rowToSession(r: DbSessionRow): SessionRow {
   };
 }
 
+function isValidGrantRow(g: Partial<GrantRow> | null | undefined): g is GrantRow {
+  return (
+    !!g &&
+    typeof g.id === "string" &&
+    typeof g.hash === "string" &&
+    typeof g.kind === "string" &&
+    typeof g.subject === "string" &&
+    typeof g.createdAt === "number" &&
+    Number.isFinite(g.createdAt) &&
+    typeof g.expiresAt === "number" &&
+    Number.isFinite(g.expiresAt)
+  );
+}
+
+function isValidSessionRow(r: Partial<SessionRow> | null | undefined): r is SessionRow {
+  return (
+    !!r &&
+    typeof r.id === "string" &&
+    typeof r.hash === "string" &&
+    typeof r.subject === "string" &&
+    typeof r.method === "string" &&
+    typeof r.issuedAt === "number" &&
+    Number.isFinite(r.issuedAt) &&
+    typeof r.expiresAt === "number" &&
+    Number.isFinite(r.expiresAt)
+  );
+}
+
 function insertGrantRow(db: DatabaseSync, g: GrantRow, orIgnore = false): void {
+  if (!isValidGrantRow(g)) return;
   const verb = orIgnore ? "INSERT OR IGNORE" : "INSERT";
+  const scopes = Array.isArray(g.scopes) ? g.scopes : [];
   db.prepare(
     `${verb} INTO grants (id, hash, kind, subject, label, scopes, jkt, device_type, created_at, expires_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -396,17 +426,25 @@ function insertGrantRow(db: DatabaseSync, g: GrantRow, orIgnore = false): void {
     g.hash,
     g.kind,
     g.subject,
-    g.label ?? null,
-    JSON.stringify(g.scopes),
-    g.jkt ?? null,
-    g.deviceType ?? null,
+    typeof g.label === "string" ? g.label : null,
+    JSON.stringify(scopes),
+    typeof g.jkt === "string" ? g.jkt : null,
+    typeof g.deviceType === "string" ? g.deviceType : null,
     g.createdAt,
     g.expiresAt,
   );
 }
 
 function insertSessionRow(db: DatabaseSync, r: SessionRow, orIgnore = false): void {
+  if (!isValidSessionRow(r)) return;
   const verb = orIgnore ? "INSERT OR IGNORE" : "INSERT";
+  const scopes = Array.isArray(r.scopes) ? r.scopes : [];
+  const client = r.client && typeof r.client === "object" ? r.client : { deviceType: "unknown" };
+  const lastConnectedAt =
+    typeof r.lastConnectedAt === "number" && Number.isFinite(r.lastConnectedAt) ? r.lastConnectedAt : null;
+  const revokedAt =
+    typeof r.revokedAt === "number" && Number.isFinite(r.revokedAt) ? r.revokedAt : null;
+  const jkt = typeof r.jkt === "string" ? r.jkt : null;
   db.prepare(
     `${verb} INTO sessions (id, hash, subject, scopes, method, jkt, client_json, issued_at, expires_at, last_connected_at, revoked_at, own)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -414,19 +452,24 @@ function insertSessionRow(db: DatabaseSync, r: SessionRow, orIgnore = false): vo
     r.id,
     r.hash,
     r.subject,
-    JSON.stringify(r.scopes),
+    JSON.stringify(scopes),
     r.method,
-    r.jkt ?? null,
-    JSON.stringify(r.client),
+    jkt,
+    JSON.stringify(client),
     r.issuedAt,
     r.expiresAt,
-    r.lastConnectedAt,
-    r.revokedAt,
+    lastConnectedAt,
+    revokedAt,
     r.own ? 1 : 0,
   );
 }
 
 function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
+  if (migratedPaths.has(jsonPath)) return;
+  if (db.prepare("SELECT value FROM clients_meta WHERE key = 'migrated_json_at'").get()) {
+    migratedPaths.add(jsonPath);
+    return;
+  }
   if (!existsSync(jsonPath)) return;
   let parsed: LegacyStore;
   try {
@@ -439,15 +482,17 @@ function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
   const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (!existsSync(jsonPath)) {
+    const alreadyMigrated = db.prepare("SELECT value FROM clients_meta WHERE key = 'migrated_json_at'").get();
+    if (alreadyMigrated || !existsSync(jsonPath)) {
       db.exec("ROLLBACK");
+      if (alreadyMigrated) migratedPaths.add(jsonPath);
       return;
     }
     for (const g of grants) {
-      if (g && typeof g.id === "string" && typeof g.hash === "string") insertGrantRow(db, g, true);
+      if (isValidGrantRow(g)) insertGrantRow(db, g, true);
     }
     for (const r of sessions) {
-      if (r && typeof r.id === "string" && typeof r.hash === "string") insertSessionRow(db, r, true);
+      if (isValidSessionRow(r)) insertSessionRow(db, r, true);
     }
     db.prepare(
       "INSERT INTO clients_meta (key, value) VALUES ('migrated_json_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -461,6 +506,7 @@ function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
     }
     throw err;
   }
+  migratedPaths.add(jsonPath);
   const bakPath = `${jsonPath}.bak`;
   try {
     renameSync(jsonPath, bakPath);
@@ -498,13 +544,14 @@ function getDb(): DatabaseSync {
     closeDb();
     cachedDb = openClientsDb(target);
     cachedPath = target;
-  } else if (existsSync(legacyJsonFile())) {
-    migrateLegacyJsonIfPresent(cachedDb, legacyJsonFile());
   }
   return cachedDb;
 }
 
 function closeDb(): void {
+  if (cachedPath) {
+    migratedPaths.delete(path.join(path.dirname(cachedPath), "clients.json"));
+  }
   if (cachedDb) {
     try {
       cachedDb.close();
@@ -551,62 +598,10 @@ function inImmediateTx<T>(db: DatabaseSync, fn: () => { out: T; commit: boolean 
   }
 }
 
-export const LOCK_STALE_MS = 10_000;
-
-/** How long a change waits for another server's lock, kept exported for callers/tests. */
-export const LOCK_WAIT_MS = 250;
-
-/**
- * Atomically clears `lock` only when it is still stale: an O_EXCL reaper file serializes stale
- * inspection across waiters, re-checking `ino` and `mtimeMs` guarantees a late waiter never clears
- * a fresh lock created meanwhile, and renaming to a unique per-waiter path claims the stale file
- * before unlinking it.
- */
-export function clearStaleLock(lock: string, staleMs = LOCK_STALE_MS): boolean {
-  let initial: ReturnType<typeof statSync>;
-  try {
-    initial = statSync(lock);
-  } catch {
-    return false;
-  }
-  if (Date.now() - initial.mtimeMs <= staleMs) return false;
-
-  const reap = `${lock}.reap`;
-  let reapFd: number;
-  try {
-    reapFd = openSync(reap, "wx", 0o600);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    try {
-      if (Date.now() - statSync(reap).mtimeMs > staleMs) {
-        const dead = `${reap}.${process.pid}.${randomUUID()}`;
-        renameSync(reap, dead);
-        rmSync(dead, { force: true });
-      }
-    } catch { /* gone already */ }
-    return false;
-  }
-  const reapIno = fstatSync(reapFd).ino;
-  closeSync(reapFd);
-  try {
-    const current = statSync(lock);
-    if (current.ino !== initial.ino || Date.now() - current.mtimeMs <= staleMs) return false;
-    const claimed = `${lock}.stale.${process.pid}.${randomUUID()}`;
-    renameSync(lock, claimed);
-    rmSync(claimed, { force: true });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    try {
-      if (statSync(reap).ino === reapIno) rmSync(reap, { force: true });
-    } catch { /* gone already */ }
-  }
-}
-
 /** Forget the store in memory and close the SQLite handle (tests that swap DATA_DIR). */
 export const resetClientsForTest = () => {
   closeDb();
+  migratedPaths.clear();
   touched.clear();
   lines.clear();
   listeners.clear();

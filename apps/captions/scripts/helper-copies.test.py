@@ -225,6 +225,34 @@ class Copies(unittest.TestCase):
         f.drop()
         self.assertTrue(os.path.exists(lock))
 
+    def test_stale_claim_atomic_rename(self):
+        self.job("check", init="1")
+        claim = f"{self.path(helper.LOCK)}.claim"
+        # Fresh .claim blocks a concurrent opener
+        with open(claim, "w") as fp:
+            fp.write("")
+        with self.assertRaisesRegex(RuntimeError, "Another computer"):
+            helper.Folder(self.root, ME).open()
+        # Stale .claim is atomically renamed to a unique temp path and unlinked without leaving leftovers
+        old = time.time() - helper.LOCK_STALE_S - 60
+        os.utime(claim, (old, old))
+        renamed = []
+        real_rename = os.rename
+
+        def spy_rename(src, dst):
+            renamed.append((src, dst))
+            return real_rename(src, dst)
+
+        os.rename = spy_rename
+        try:
+            f = helper.Folder(self.root, ME)
+            f.open()
+            f.drop()
+        finally:
+            os.rename = real_rename
+        self.assertTrue(any(src == claim and ".stale." in dst for src, dst in renamed))
+        self.assertEqual([x for x in os.listdir(self.root) if ".claim" in x], [])
+
     def test_beat_stops_a_job_taken_over(self):
         self.job("check", init="1")
         body = b"x" * (3 * helper.CHUNK)

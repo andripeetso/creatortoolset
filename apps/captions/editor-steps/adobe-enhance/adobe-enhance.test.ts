@@ -178,7 +178,9 @@ describe("Adobe Enhance Speech", () => {
     expect(events).toEqual(["alice:1:start", "bob:1:start"]);
     expect(pool.isActive("alice")).toBe(true);
     expect(pool.isActive("bob")).toBe(true);
-    expect(pool.isActive("carol")).toBe(false);
+    // Queued carol is already tracked as active so signOut cannot delete her profile before she acquires a slot.
+    expect(pool.isActive("carol")).toBe(true);
+    expect(pool.isActive("dave")).toBe(false);
     expect(pool.activeCount).toBe(2);
 
     // Releasing bob frees a slot for carol while alice:2 stays serialized behind alice:1.
@@ -195,21 +197,39 @@ describe("Adobe Enhance Speech", () => {
     await Promise.all([a2, c1]);
     expect(peak).toBe(2);
     expect(pool.activeCount).toBe(0);
+    expect(pool.isActive("carol")).toBe(false);
     expect(events.indexOf("alice:1:end")).toBeLessThan(events.indexOf("alice:2:start"));
 
     // Errors on one account do not wedge subsequent runs on that account.
     await expect(pool.run("alice", async () => { throw new Error("boom"); })).rejects.toThrow("boom");
     expect(await pool.run("alice", async () => "ok")).toBe("ok");
 
-    // Per-account signOut blocks only the account holding Chrome, not an idle account.
-    const hold = defer();
-    const activeRun = chromePool.run("admin", async () => {
-      await hold.promise;
+    // Per-account signOut blocks both running and queued accounts without touching their profiles, while idle accounts succeed.
+    const hold1 = defer();
+    const hold2 = defer();
+    const holdQueued = defer();
+    const queuedDir = path.join(dataDir, "plugins", "adobe-enhance", "queued-user");
+    mkdirSync(path.join(queuedDir, "chrome-profile"), { recursive: true });
+    writeFileSync(path.join(queuedDir, "signed-in"), "now");
+    const run1 = chromePool.run("admin", async () => {
+      await hold1.promise;
+    });
+    const run2 = chromePool.run("other-active", async () => {
+      await hold2.promise;
+    });
+    const runQueued = chromePool.run("queued-user", async () => {
+      await holdQueued.promise;
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(signOut("admin")).toBe("Adobe is open in Chrome now. Try again when it is done.");
+    expect(signOut("queued-user")).toBe("Adobe is open in Chrome now. Try again when it is done.");
+    expect(existsSync(path.join(queuedDir, "chrome-profile"))).toBe(true);
     expect(signOut("member")).toBeNull();
-    hold.resolve();
-    await activeRun;
+    hold1.resolve();
+    hold2.resolve();
+    holdQueued.resolve();
+    await Promise.all([run1, run2, runQueued]);
+    expect(signOut("queued-user")).toBeNull();
+    expect(existsSync(path.join(queuedDir, "chrome-profile"))).toBe(false);
   });
 });

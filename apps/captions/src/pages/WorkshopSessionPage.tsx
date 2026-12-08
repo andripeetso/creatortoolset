@@ -261,8 +261,18 @@ export default function WorkshopSessionPage() {
         : null,
     [notMine, messages, docs],
   );
+  const activeSessionId = useRef(sessionId);
+  activeSessionId.current = sessionId;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const blockTimer = useRef<number | null>(null);
-  const pendingBlocks = useRef<{ docId: string; blocks: BlockEdit[]; caption: string; pinned: string; hooks?: BlockEdit[] } | null>(null);
+  const retryTimer = useRef<number | null>(null);
+  const pendingBlocks = useRef<{ sessionId: string; docId: string; blocks: BlockEdit[]; caption: string; pinned: string; hooks?: BlockEdit[] } | null>(null);
 
   // ---- the library on the right
   const [query, setQuery] = useState("");
@@ -440,12 +450,21 @@ export default function WorkshopSessionPage() {
     if (!sessionId) return Promise.resolve(true);
     const p = pendingBlocks.current;
     if (!p) return saveQueue.current.whenIdle();
+    if (p.sessionId !== sessionId) {
+      pendingBlocks.current = null;
+      return saveQueue.current.whenIdle();
+    }
     pendingBlocks.current = null;
     if (blockTimer.current) {
       window.clearTimeout(blockTimer.current);
       blockTimer.current = null;
     }
+    if (retryTimer.current) {
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = null;
+    }
     setDocSaving(true);
+    const targetSession = p.sessionId;
     return saveQueue.current
       .enqueue(p.docId, () => {
         const shown = held.current.get(p.docId);
@@ -457,7 +476,7 @@ export default function WorkshopSessionPage() {
             pinned: shown.pinned?.text ?? "",
             ...(shown.kind === "reel" ? { hooks: (shown.hooks ?? []).map((h) => ({ id: h.id, text: h.text })) } : {}),
           });
-        return patchDocument(sessionId, p.docId, {
+        return patchDocument(targetSession, p.docId, {
           blocks: p.blocks,
           caption: p.caption,
           pinned: p.pinned,
@@ -465,6 +484,7 @@ export default function WorkshopSessionPage() {
           ...(base ? { base } : {}),
         })
           .then((doc) => {
+            if (!mounted.current || activeSessionId.current !== targetSession) return true;
             // the saved copy takes the server's; the piece on screen lets go of its own once no newer edit is waiting
             const hasMore = pendingBlocks.current?.docId === doc.id || saveQueue.current.pendingCount(doc.id) > 1;
             if (!hasMore) {
@@ -477,25 +497,33 @@ export default function WorkshopSessionPage() {
             return true;
           })
           .catch((e) => {
+            if (!mounted.current || activeSessionId.current !== targetSession) return false;
             setError(e instanceof Error ? e.message : String(e));
             const hasMore = pendingBlocks.current?.docId === p.docId || saveQueue.current.pendingCount(p.docId) > 1;
             if (!hasMore && !pendingBlocks.current) {
               pendingBlocks.current = p;
-              if (attempt < 3) window.setTimeout(() => void flushBlocks(attempt + 1), 5000);
+              if (attempt < 3) {
+                if (retryTimer.current) window.clearTimeout(retryTimer.current);
+                retryTimer.current = window.setTimeout(() => {
+                  retryTimer.current = null;
+                  if (!mounted.current || activeSessionId.current !== targetSession) return;
+                  void flushBlocks(attempt + 1);
+                }, 5000);
+              }
             }
             return false;
           });
       })
       .finally(() => {
-        if (saveQueue.current.totalPending() === 0) setDocSaving(false);
+        if (mounted.current && saveQueue.current.totalPending() === 0) setDocSaving(false);
       });
   }, [sessionId, setDocs]);
 
   const onBlocks = (docId: string, blocks: BlockEdit[], companions: { caption: string; pinned: string; hooks?: BlockEdit[] }) => {
-    if (pendingBlocks.current && pendingBlocks.current.docId !== docId) void flushBlocks();
+    if (pendingBlocks.current && (pendingBlocks.current.sessionId !== sessionId || pendingBlocks.current.docId !== docId)) void flushBlocks();
     const shown = docs.find((d) => d.id === docId);
     if (shown && !held.current.has(docId)) held.current.set(docId, shown);
-    pendingBlocks.current = { docId, blocks, ...companions };
+    pendingBlocks.current = { sessionId, docId, blocks, ...companions };
     if (blockTimer.current) window.clearTimeout(blockTimer.current);
     blockTimer.current = window.setTimeout(() => void flushBlocks(), 700);
   };
@@ -513,20 +541,62 @@ export default function WorkshopSessionPage() {
     window.addEventListener("beforeunload", onLeave);
     return () => {
       window.removeEventListener("beforeunload", onLeave);
-      if (blockTimer.current) window.clearTimeout(blockTimer.current);
+      if (blockTimer.current) {
+        window.clearTimeout(blockTimer.current);
+        blockTimer.current = null;
+      }
+      if (retryTimer.current) {
+        window.clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
       void flushBlocks();
     };
   }, [flushBlocks]);
 
+  useEffect(() => {
+    return () => {
+      if (retryTimer.current) {
+        window.clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
+      if (pendingBlocks.current?.sessionId === sessionId) pendingBlocks.current = null;
+      held.current.clear();
+      based.current.clear();
+    };
+  }, [sessionId]);
+
   // ---- documents
   const activeDoc = docs.find((d) => d.id === activeDocId) ?? null;
   const navigate = useNavigate();
+  const canCreateDesign = canChange(me, "design");
+  const canViewDesign = canUse(me, "design");
+  const [existingDesign, setExistingDesign] = useState<{ docId: string; id: string } | null>(null);
+  useEffect(() => {
+    if (!sessionId || !activeDoc || activeDoc.kind !== "carousel" || !canViewDesign || canCreateDesign) {
+      setExistingDesign(null);
+      return;
+    }
+    let live = true;
+    listDesigns({ session: sessionId, doc: activeDoc.id }).then(
+      (have) => live && setExistingDesign(have[0] ? { docId: activeDoc.id, id: have[0].id } : null),
+      () => live && setExistingDesign(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [sessionId, activeDoc?.id, activeDoc?.kind, canViewDesign, canCreateDesign]);
+  const existingDesignId = activeDoc && existingDesign?.docId === activeDoc.id ? existingDesign.id : null;
   /** The carousel's design: the one this piece has, or a new one (a page a slide, portrait) to start from. */
   const openDesign = async () => {
     if (!activeDoc) return;
     try {
       const have = await listDesigns({ session: sessionId, doc: activeDoc.id });
-      navigate(`/design/${(have[0] ?? (await createDesign({ format: "portrait", session: sessionId, doc: activeDoc.id }))).id}`);
+      if (have[0]) {
+        navigate(`/design/${have[0].id}`);
+        return;
+      }
+      if (!canCreateDesign) return;
+      navigate(`/design/${(await createDesign({ format: "portrait", session: sessionId, doc: activeDoc.id })).id}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -1331,7 +1401,7 @@ export default function WorkshopSessionPage() {
                             preview={docPreview}
                             onPreview={() => setDocPreview((p) => !p)}
                             onVisualize={() => setVisualize(true)}
-                            onDesign={canUse(me, "design") ? () => void openDesign() : undefined}
+                            onDesign={canCreateDesign ? () => void openDesign() : existingDesignId ? () => navigate(`/design/${existingDesignId}`) : undefined}
                             notMine={notMine}
                             onNotMine={toggleNotMine}
                             changes={showChanges}

@@ -253,33 +253,6 @@ export function addWorkspaceSkill(workspaceId: string, raw: { name?: unknown; wh
   });
 }
 
-/** Update a workspace-level custom skill. Null when not found. */
-export function updateWorkspaceSkill(workspaceId: string, id: string, raw: { name?: unknown; when?: unknown; body?: unknown; on?: unknown }): Promise<Skill | null> {
-  return changeWorkspace(workspaceId, (skills) => {
-    const skill = skills.find((s) => s.id === id);
-    if (!skill) return null;
-    const place = placeOf(skill);
-    const wasOn = skill.on;
-    if (raw.name !== undefined || raw.when !== undefined || raw.body !== undefined) {
-      Object.assign(skill, draftOf({ name: raw.name ?? skill.name, when: raw.when ?? skill.when, body: raw.body ?? skill.body }, place));
-      if (skills.some((s) => s !== skill && placeOf(s) === place && sameName(s.name, skill.name))) throw new SkillError(`This workspace already has a skill named "${skill.name}".`);
-    }
-    if (typeof raw.on === "boolean") skill.on = raw.on;
-    if (skill.on && !wasOn && tooManyOn(skills, place)) throw new SkillError(TOO_MANY);
-    skill.updatedAt = Date.now();
-    return skill;
-  });
-}
-
-/** Remove a workspace-level custom skill. False when not found. */
-export function removeWorkspaceSkill(workspaceId: string, id: string): Promise<boolean> {
-  return changeWorkspace(workspaceId, (skills) => {
-    const at = skills.findIndex((s) => s.id === id);
-    if (at >= 0) skills.splice(at, 1);
-    return at >= 0;
-  });
-}
-
 /* ---- skills from Community packs and plug-ins ---- */
 
 const packSkillId = (packId: string, name: string) => `pack:${packId}:${skillNameKey(name)}`;
