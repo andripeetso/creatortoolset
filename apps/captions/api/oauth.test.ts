@@ -60,6 +60,47 @@ describe("OAuth for the MCP server", () => {
     expect(meta).toMatchObject({ authorization_endpoint: "http://localhost/oauth/authorize", token_endpoint: "http://localhost/api/oauth/token", code_challenge_methods_supported: ["S256"] });
   });
 
+  it("sanitizes multi-hop and untrusted X-Forwarded-Proto headers in OAuth metadata and challenges", async () => {
+    const prevPublicOrigin = process.env.PUBLIC_ORIGIN;
+    delete process.env.PUBLIC_ORIGIN;
+    try {
+      const multiAuth = (await (
+        await app.request("/.well-known/oauth-authorization-server", { headers: { "x-forwarded-proto": " HTTPS , http " } })
+      ).json()) as Record<string, unknown>;
+      expect(multiAuth).toMatchObject({
+        issuer: "https://localhost",
+        authorization_endpoint: "https://localhost/oauth/authorize",
+        token_endpoint: "https://localhost/api/oauth/token",
+      });
+
+      const multiRes = (await (
+        await app.request("/.well-known/oauth-protected-resource/api/mcp", { headers: { "x-forwarded-proto": " HTTPS , http " } })
+      ).json()) as { resource: string; authorization_servers: string[] };
+      expect(multiRes).toMatchObject({ resource: "https://localhost/api/mcp", authorization_servers: ["https://localhost"] });
+
+      for (const bad of ["javascript", "https;id", "https://evil.example#", "ftp, https"]) {
+        const meta = (await (
+          await app.request("/.well-known/oauth-authorization-server", { headers: { "x-forwarded-proto": bad } })
+        ).json()) as { issuer: string; authorization_endpoint: string };
+        expect(meta.issuer).toBe("http://localhost");
+        expect(meta.authorization_endpoint).toBe("http://localhost/oauth/authorize");
+
+        const challenge = await app.request("/api/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-proto": bad },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        });
+        expect(challenge.status).toBe(401);
+        expect(challenge.headers.get("www-authenticate")).toBe(
+          'Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/api/mcp"',
+        );
+      }
+    } finally {
+      if (prevPublicOrigin === undefined) delete process.env.PUBLIC_ORIGIN;
+      else process.env.PUBLIC_ORIGIN = prevPublicOrigin;
+    }
+  });
+
   it("signs in, asks, and hands back a named Full key that opens /api/mcp", async () => {
     const reg = (await (await register()).json()) as { client_id: string; token_endpoint_auth_method: string };
     expect(reg.token_endpoint_auth_method).toBe("none");

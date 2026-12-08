@@ -4,16 +4,26 @@ import type { DesignPage, GroupLayer, Layer } from "@contracts/design";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { detached, isInstance, isMain, mainsOf, propsOf, variantsOf, variantWith, type Instance, type Main } from "@/lib/design/components";
-import { Choice, DIM, FIELD, PickOne, Section, Tap } from "./Inspector";
+import { Choice, DIM, FIELD, PickOne, Section, Tap, useLocked } from "./Inspector";
 
 /** Words typed into a field, kept when it is left or Enter is pressed. */
 function WordsField({ label, value, onCommit, placeholder }: { label: string; value: string; onCommit: (v: string) => void; placeholder?: string }) {
+  const locked = useLocked();
   const [v, setV] = useState(value);
   useEffect(() => setV(value), [value]);
   return (
     <label className={FIELD}>
       <span className={`w-14 shrink-0 truncate text-xs ${DIM}`}>{label}</span>
-      <input aria-label={label} value={v} placeholder={placeholder} onChange={(e) => setV(e.target.value)} onBlur={() => v !== value && onCommit(v)} onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()} className="min-w-0 flex-1 bg-transparent text-xs outline-none" />
+      <input
+        aria-label={label}
+        readOnly={locked}
+        value={v}
+        placeholder={placeholder}
+        onChange={(e) => !locked && setV(e.target.value)}
+        onBlur={() => !locked && v !== value && onCommit(v)}
+        onKeyDown={(e) => !locked && e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
+        className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+      />
     </label>
   );
 }
@@ -61,6 +71,7 @@ export function ComponentSection({ pages, picked, path, onLayer, onMake, onPlace
 }
 
 function InstanceSection({ inst, inside, pages, onLayer, onGoToMain }: { inst: Instance; inside: boolean; pages: readonly DesignPage[]; onLayer: (id: string, fn: (l: Layer) => Layer) => void; onGoToMain: (key: string) => void }) {
+  const locked = useLocked();
   const mains = mainsOf(pages);
   const main = mains.get(inst.instance.of)?.main;
   const set = (fn: (i: Instance) => Instance) => onLayer(inst.id, (l) => (isInstance(l) ? fn(l) : l));
@@ -72,7 +83,7 @@ function InstanceSection({ inst, inside, pages, onLayer, onGoToMain }: { inst: I
       title="Instance"
       action={
         main && (
-          <Tap label="Go to main component" onClick={() => onGoToMain(inst.instance.of)}>
+          <Tap label="Go to main component" interactive onClick={() => onGoToMain(inst.instance.of)}>
             <SquareArrowOutUpRight className="h-3.5 w-3.5" />
           </Tap>
         )
@@ -104,7 +115,7 @@ function InstanceSection({ inst, inside, pages, onLayer, onGoToMain }: { inst: I
           if (p.kind === "visible")
             return (
               <label key={p.name} className="flex items-center gap-2 text-xs">
-                <Checkbox checked={v === true} onCheckedChange={(on) => prop(p.name, on === true)} />
+                <Checkbox disabled={locked} checked={v === true} onCheckedChange={(on) => !locked && prop(p.name, on === true)} />
                 {p.name}
               </label>
             );
@@ -118,10 +129,10 @@ function InstanceSection({ inst, inside, pages, onLayer, onGoToMain }: { inst: I
           );
         })}
       <div className="flex gap-2">
-        <Button size="sm" variant="secondary" className="h-6 flex-1 text-xs" disabled={!changed} onClick={() => set((i) => ({ ...i, instance: { of: i.instance.of } }))}>
+        <Button size="sm" variant="secondary" className="h-6 flex-1 text-xs" disabled={locked || !changed} onClick={() => !locked && set((i) => ({ ...i, instance: { of: i.instance.of } }))}>
           Reset
         </Button>
-        <Button size="sm" variant="secondary" className="h-6 flex-1 text-xs" onClick={() => onLayer(inst.id, (l) => (isInstance(l) ? detached(l) : l))}>
+        <Button size="sm" variant="secondary" className="h-6 flex-1 text-xs" disabled={locked} onClick={() => !locked && onLayer(inst.id, (l) => (isInstance(l) ? detached(l) : l))}>
           Detach
         </Button>
       </div>

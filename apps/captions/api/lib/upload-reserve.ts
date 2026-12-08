@@ -96,9 +96,34 @@ export function reserveUpload(req: ReserveUploadRequest): ReserveUploadResult {
   return { ok: true, release };
 }
 
+const initLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes upload initialization (free-space + pending-bytes scan + state.json creation)
+ * per resolved disk path so concurrent uploads across endpoints cannot read stale pending totals.
+ */
+export async function withUploadInitLock<T>(diskKey: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(diskKey);
+  const prev = initLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const next = prev.then(() => gate);
+  initLocks.set(key, next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (initLocks.get(key) === next) initLocks.delete(key);
+  }
+}
+
 /** Clears all in-flight reservations (tests only). */
 export function resetUploadReservesForTest(): void {
   diskBytes.clear();
   scopeCounts.clear();
   scopeBytes.clear();
+  initLocks.clear();
 }

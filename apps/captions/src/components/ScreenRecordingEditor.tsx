@@ -491,7 +491,7 @@ export function ScreenRecordingEditor({
           if (blob) void releaseExportBlob(blob);
           if (camera) void releaseExportBlob(camera);
         };
-        if (handed || runStarted) {
+        if (runStarted) {
           // Actions like Export trigger an async <a download> whose object URL stays alive 60s before revocation;
           // defer OPFS removal to match so the browser finishes reading the file before its temp entry is unlinked,
           // even if a multi-file action later throws or aborts mid-run.

@@ -60,31 +60,53 @@ export async function readUploadState<T extends UploadState = UploadState>(
   }
 }
 
-async function scanPendingDir(dir: string, depth: number): Promise<number> {
+const SKIP_PENDING_DIRS = new Set(["frames", "thumbs", "refs", "trash", "links", "notifications"]);
+
+async function pendingBytesInStateDir(dir: string): Promise<number | null> {
   const state = await readUploadState(dir);
-  if (state) {
-    const entries = await readdir(dir).catch(() => [] as string[]);
-    let written = 0;
-    for (const name of entries) {
-      if (!/^\d+$/.test(name)) continue;
-      const st = await stat(path.join(dir, name)).catch(() => null);
-      if (st?.isFile()) written += st.size;
-    }
-    return Math.max(0, state.total - written);
+  if (!state) return null;
+  const entries = await readdir(dir).catch(() => [] as string[]);
+  let written = 0;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const st = await stat(path.join(dir, name)).catch(() => null);
+    if (st?.isFile()) written += st.size;
   }
-  if (depth <= 0) return 0;
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  let total = 0;
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    total += await scanPendingDir(path.join(dir, entry.name), depth - 1);
-  }
-  return total;
+  return Math.max(0, state.total - written);
 }
 
 /** Remaining bytes promised by in-progress multi-part uploads under `uploadsRoot` (`state.json` total minus already-written parts). */
 export async function pendingUploadBytes(uploadsRoot: string): Promise<number> {
-  return scanPendingDir(uploadsRoot, 3);
+  const direct = await pendingBytesInStateDir(uploadsRoot);
+  if (direct !== null) return direct;
+  const children = await readdir(uploadsRoot, { withFileTypes: true }).catch(() => []);
+  let total = 0;
+  for (const child of children) {
+    if (!child.isDirectory() || SKIP_PENDING_DIRS.has(child.name)) continue;
+    const childDir = path.join(uploadsRoot, child.name);
+    const childEntries = await readdir(childDir, { withFileTypes: true }).catch(() => []);
+    if (childEntries.some((e) => !e.isDirectory() && e.name === "state.json")) {
+      total += (await pendingBytesInStateDir(childDir)) ?? 0;
+      continue;
+    }
+    if (childEntries.some((e) => e.isDirectory() && e.name === "upload.parts")) {
+      total += (await pendingBytesInStateDir(path.join(childDir, "upload.parts"))) ?? 0;
+      continue;
+    }
+    if (childEntries.some((e) => e.isDirectory() && e.name === "parts")) {
+      total += (await pendingBytesInStateDir(path.join(childDir, "parts"))) ?? 0;
+      continue;
+    }
+    if (childEntries.some((e) => !e.isDirectory() && (e.name === "meta.json" || e.name === "recording"))) {
+      continue;
+    }
+    // <user>/<id>/parts/state.json (e.g. assistant/files)
+    for (const grand of childEntries) {
+      if (!grand.isDirectory() || SKIP_PENDING_DIRS.has(grand.name)) continue;
+      total += (await pendingBytesInStateDir(path.join(childDir, grand.name, "parts"))) ?? 0;
+    }
+  }
+  return total;
 }
 
 /** Parts already stored whole: a browser resuming an upload skips them. */

@@ -7,14 +7,17 @@ import { Readable } from "node:stream";
 import { sessionOf, type AuthVars } from "./auth";
 import {
   assembleParts,
+  freeBytes,
   MAX_UPLOAD_BYTES,
   PART_SIZE,
   partsStatus,
+  pendingUploadBytes,
   readUploadState,
   receivePart,
   startUpload,
   writeBody,
 } from "./lib/uploads";
+import { reserveUpload, withUploadInitLock } from "./lib/upload-reserve";
 import {
   AiProviderError,
   aiScope,
@@ -1048,23 +1051,34 @@ clipsApp.post("/init", async (c) => {
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
     return c.json({ error: "Invalid size" }, 400);
   }
-  const id = randomUUID();
-  try {
-    await startUpload(partsDir(id), {
-      total: size,
-      partSize: PART_SIZE,
-      name: (typeof body?.name === "string" ? body.name : "Untitled recording").slice(
-        0,
-        120,
-      ),
-      mime: (typeof body?.mime === "string" ? body.mime : "video/webm").slice(0, 80),
-      owner: c.get("user").username,
-    });
-    return c.json({ id, partSize: PART_SIZE });
-  } catch (e) {
-    await rm(sesDir(id), { recursive: true, force: true }).catch(() => {});
-    return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
-  }
+  return withUploadInitLock(env.dataDir, async () => {
+    const roots = [CLIPS_DIR, path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "assistant", "files")];
+    const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
+    const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
+    const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: Math.max(0, free - pending) });
+    if (!reserve.ok) {
+      return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
+    }
+    const id = randomUUID();
+    try {
+      await startUpload(partsDir(id), {
+        total: size,
+        partSize: PART_SIZE,
+        name: (typeof body?.name === "string" ? body.name : "Untitled recording").slice(
+          0,
+          120,
+        ),
+        mime: (typeof body?.mime === "string" ? body.mime : "video/webm").slice(0, 80),
+        owner: c.get("user").username,
+      });
+      return c.json({ id, partSize: PART_SIZE });
+    } catch (e) {
+      await rm(sesDir(id), { recursive: true, force: true }).catch(() => {});
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+    } finally {
+      reserve.release();
+    }
+  });
 });
 
 clipsApp.get("/:id/parts", async (c) => {
@@ -1111,6 +1125,18 @@ clipsApp.post("/:id/complete", async (c) => {
 clipsApp.post("/", async (c) => {
   const name = (c.req.query("name") || "Untitled recording").slice(0, 120);
   const mime = (c.req.query("mime") || "video/webm").slice(0, 80);
+  const rawLen = c.req.header("content-length");
+  const parsedLen = rawLen !== undefined ? Number(rawLen) : 0;
+  if (rawLen !== undefined && (!Number.isSafeInteger(parsedLen) || parsedLen < 0 || parsedLen > MAX_UPLOAD_BYTES)) {
+    return c.json({ error: "Invalid size" }, 400);
+  }
+  const roots = [CLIPS_DIR, path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "assistant", "files")];
+  const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
+  const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
+  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: parsedLen, freeBytes: Math.max(0, free - pending) });
+  if (!reserve.ok) {
+    return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
+  }
   const id = randomUUID();
   const dir = sesDir(id);
   try {
@@ -1122,6 +1148,8 @@ clipsApp.post("/", async (c) => {
     active.delete(id);
     await rm(dir, { recursive: true, force: true }).catch(() => {});
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+  } finally {
+    reserve.release();
   }
 });
 

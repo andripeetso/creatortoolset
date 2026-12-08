@@ -213,6 +213,10 @@ export function runMediaTool(
     onStderrChunk?: (chunk: string) => void;
   },
 ): Promise<MediaToolResult> {
+  const signal = opts?.signal ?? jobSignalStore.getStore();
+  if (signal?.aborted) {
+    return Promise.resolve({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true });
+  }
   const soon = opts?.soon ?? true;
   const timeoutMs = opts?.timeoutMs;
   const maxStderrBytes = opts?.maxStderrBytes ?? 4000;
@@ -220,17 +224,24 @@ export function runMediaTool(
   return ffmpegSlot(
     () =>
       new Promise<MediaToolResult>((resolve, reject) => {
-        if (opts?.signal?.aborted) {
+        if (signal?.aborted) {
           resolve({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true });
           return;
         }
         let p: ChildProcessWithoutNullStreams;
         try {
-          p = spawnKillable(ffmpegCommand(), args);
+          p = spawn(ffmpegCommand(), args);
         } catch (err) {
           reject(err);
           return;
         }
+        alive.add(p);
+        const untrack = () => {
+          alive.delete(p);
+        };
+        p.once("close", untrack);
+        p.once("error", untrack);
+
         const out: Buffer[] = [];
         let stderr = "";
         let settled = false;
@@ -259,7 +270,7 @@ export function runMediaTool(
         const cleanup = () => {
           if (timer) clearTimeout(timer);
           if (killTimer) clearTimeout(killTimer);
-          opts?.signal?.removeEventListener("abort", onAbort);
+          signal?.removeEventListener("abort", onAbort);
         };
 
         const finish = (res: MediaToolResult) => {
@@ -283,7 +294,7 @@ export function runMediaTool(
             : null;
         timer?.unref?.();
 
-        opts?.signal?.addEventListener("abort", onAbort, { once: true });
+        signal?.addEventListener("abort", onAbort, { once: true });
 
         if (opts?.captureStdout) {
           p.stdout.on("data", (d: Buffer) => out.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));

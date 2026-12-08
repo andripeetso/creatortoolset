@@ -210,4 +210,35 @@ describe("folders in the tools with none of their own", () => {
     expect(found?.username).toBe("ana");
     expect(found?.folder.id).toBe(folder.id);
   });
+
+  it("skips share-index writes for non-shareable tools and tolerates SQLite errors after JSON save", async () => {
+    const { rmSync } = await import("node:fs");
+    const { vi } = await import("vitest");
+    const { closeFolderShareIndex } = await import("./folders");
+
+    const dbPath = path.join(process.env.DATA_DIR!, "folders", "share-index.db");
+    closeFolderShareIndex();
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+
+    // Non-shareable tool ("guides") must not create or touch share-index.db
+    const guidesRes = await send(ana, "POST", "/api/folders/guides", { name: "Guide Folder" });
+    expect(guidesRes.status).toBe(201);
+    expect(existsSync(dbPath)).toBe(false);
+
+    // Block share-index.db path with a directory so SQLite fails to open: folder JSON save must still succeed (201)
+    mkdirSync(path.join(dbPath, "blocker"), { recursive: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const notesRes = await send(ana, "POST", "/api/folders/notes", { name: "Saved Despite Index Error" });
+      expect(notesRes.status).toBe(201);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("failed to update share index"));
+      expect((await list(ana, "notes")).folders.map((f) => f.name)).toContain("Saved Despite Index Error");
+    } finally {
+      warn.mockRestore();
+      closeFolderShareIndex();
+      rmSync(dbPath, { recursive: true, force: true });
+    }
+  });
 });

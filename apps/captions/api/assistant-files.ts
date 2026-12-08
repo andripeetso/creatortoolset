@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
 import { env } from "./lib/env";
 import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, partsStatus, pendingUploadBytes, readUploadState, receivedParts, receivePart, startUpload } from "./lib/uploads";
-import { reserveUpload } from "./lib/upload-reserve";
+import { reserveUpload, withUploadInitLock } from "./lib/upload-reserve";
 import { mayChange, mayUse, type SessionUser } from "./users";
 import { notesFromFile } from "./clips";
 import { probe, type ProbeSummary } from "./library/media/probe";
@@ -90,13 +90,6 @@ export async function removeFile(user: string, id: string): Promise<boolean> {
   return true;
 }
 
-let initGate: Promise<unknown> = Promise.resolve();
-function withInitLock<T>(fn: () => Promise<T>): Promise<T> {
-  const next = initGate.then(fn, fn);
-  initGate = next.then(() => undefined, () => undefined);
-  return next;
-}
-
 assistantFilesApp.post("/", async (c) => {
   const user = c.get("user");
   const b = (await c.req.json().catch(() => null)) as { name?: unknown; mime?: unknown; size?: unknown } | null;
@@ -105,7 +98,7 @@ assistantFilesApp.post("/", async (c) => {
   const mime = (typeof b?.mime === "string" ? b.mime : "").slice(0, 80);
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) return c.json({ error: "Invalid size" }, 400);
   if (!isMedia(mime, name)) return c.json({ error: `${name} isn't a video or a recording` }, 400);
-  return withInitLock(async () => {
+  return withUploadInitLock(env.dataDir, async () => {
     await sweep(user.username);
     const roots = [uploadsRoot(), path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "clips")];
     const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);

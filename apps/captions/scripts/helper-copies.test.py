@@ -229,24 +229,26 @@ class Copies(unittest.TestCase):
     def test_claim_flock_prevents_live_claim_eviction_and_supports_fallback(self):
         self.job("check", init="1")
         claim = f"{self.path(helper.LOCK)}.claim"
-        # A live flock holder blocks concurrent Folder.open() even if .claim mtime is older than LOCK_STALE_S
-        fd = os.open(claim, os.O_RDWR | os.O_CREAT, 0o600)
+        flock_claim = f"{self.path(helper.LOCK)}.claim.flock"
+        # A live flock holder blocks concurrent Folder.open() even if .claim.flock mtime is older than LOCK_STALE_S
+        fd = os.open(flock_claim, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             old = time.time() - helper.LOCK_STALE_S - 60
-            os.utime(claim, (old, old))
+            os.utime(flock_claim, (old, old))
             with self.assertRaisesRegex(RuntimeError, "Another computer"):
                 helper.Folder(self.root, ME).open()
-            # Live holder's .claim was never renamed or unlinked
-            self.assertTrue(os.path.exists(claim))
+            # Live holder's .claim.flock was never renamed or unlinked
+            self.assertTrue(os.path.exists(flock_claim))
+            self.assertFalse(os.path.exists(claim))
             self.assertEqual([x for x in os.listdir(self.root) if ".stale." in x], [])
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-        # Once unlocked (e.g. holder finished or crashed), Folder.open() succeeds immediately even with fresh .claim on disk
+        # Once unlocked (e.g. holder finished or crashed), Folder.open() succeeds immediately even with fresh .claim.flock on disk
         now = time.time()
-        os.utime(claim, (now, now))
+        os.utime(flock_claim, (now, now))
         f1 = helper.Folder(self.root, ME)
         f1.open()
         f1.drop()
@@ -254,12 +256,17 @@ class Copies(unittest.TestCase):
         f2 = helper.Folder(self.root, ME)
         f2.open()
         f2.drop()
+        # Leaving .claim.flock on disk never creates or blocks O_EXCL .claim peers
+        self.assertTrue(os.path.exists(flock_claim))
+        self.assertFalse(os.path.exists(claim))
 
-        # Fallback path when fcntl is unavailable: fresh .claim blocks, stale .claim is reclaimed cleanly
-        os.unlink(claim)
+        # Fallback path when fcntl is unavailable: unaffected by existing .claim.flock; fresh .claim blocks, stale .claim is reclaimed cleanly
         saved_fcntl = helper.fcntl
         helper.fcntl = None
         try:
+            f_peer = helper.Folder(self.root, ME)
+            f_peer.open()
+            f_peer.drop()
             with open(claim, "w") as fp:
                 fp.write("")
             with self.assertRaisesRegex(RuntimeError, "Another computer"):
@@ -269,9 +276,96 @@ class Copies(unittest.TestCase):
             f3 = helper.Folder(self.root, ME)
             f3.open()
             f3.drop()
-            self.assertEqual([x for x in os.listdir(self.root) if ".claim" in x], [])
+            self.assertFalse(os.path.exists(claim))
+            self.assertEqual([x for x in os.listdir(self.root) if ".stale." in x], [])
         finally:
             helper.fcntl = saved_fcntl
+
+    def test_claim_flock_error_cleanup_and_unsupported_fallback(self):
+        self.job("check", init="1")
+        claim = f"{self.path(helper.LOCK)}.claim"
+        flock_claim = f"{self.path(helper.LOCK)}.claim.flock"
+
+        # 1. ESTALE / EIO after acquiring flock must close the FD and release LOCK_EX (no leak)
+        for err_no in (errno.ESTALE, errno.EIO):
+            opened = []
+            real_open = os.open
+            real_stat = os.stat
+
+            def spy_open(path, flags, mode=0o777, *args, **kwargs):
+                fd = real_open(path, flags, mode, *args, **kwargs)
+                if path == flock_claim:
+                    opened.append(fd)
+                return fd
+
+            def fail_stat(path, *args, **kwargs):
+                if path == flock_claim:
+                    raise OSError(err_no, "simulated share error")
+                return real_stat(path, *args, **kwargs)
+
+            os.open = spy_open
+            os.stat = fail_stat
+            try:
+                with self.assertRaises(OSError) as cm:
+                    helper.Folder(self.root, ME).open()
+                self.assertEqual(cm.exception.errno, err_no)
+            finally:
+                os.open = real_open
+                os.stat = real_stat
+
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(OSError) as fd_err:
+                os.fstat(opened[0])
+            self.assertEqual(fd_err.exception.errno, errno.EBADF)
+            # Lock was released, so a subsequent Folder.open() succeeds immediately
+            f_ok = helper.Folder(self.root, ME)
+            f_ok.open()
+            f_ok.drop()
+
+        # 2. EOPNOTSUPP on flock closes FD and falls back cleanly to O_CREAT | O_EXCL on .claim
+        opened = []
+        real_open = os.open
+        real_flock = helper.fcntl.flock
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            if path == flock_claim:
+                opened.append(fd)
+            return fd
+
+        class FakeFcntl:
+            LOCK_EX = fcntl.LOCK_EX
+            LOCK_NB = fcntl.LOCK_NB
+            LOCK_UN = fcntl.LOCK_UN
+
+            @staticmethod
+            def flock(fd, op):
+                raise OSError(errno.EOPNOTSUPP, "flock unsupported on share")
+
+        saved_fcntl = helper.fcntl
+        os.open = spy_open
+        helper.fcntl = FakeFcntl
+        try:
+            # Succeeds via O_EXCL fallback and removes .claim on release
+            f_fb = helper.Folder(self.root, ME)
+            f_fb.open()
+            f_fb.drop()
+            self.assertFalse(os.path.exists(claim))
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(OSError) as fd_err:
+                os.fstat(opened[0])
+            self.assertEqual(fd_err.exception.errno, errno.EBADF)
+
+            # Respects a fresh O_EXCL .claim when falling back
+            with open(claim, "w") as fp:
+                fp.write("")
+            with self.assertRaisesRegex(RuntimeError, "Another computer"):
+                helper.Folder(self.root, ME).open()
+            os.unlink(claim)
+        finally:
+            os.open = real_open
+            helper.fcntl = saved_fcntl
+            _ = real_flock
 
     def test_beat_stops_a_job_taken_over(self):
         self.job("check", init="1")

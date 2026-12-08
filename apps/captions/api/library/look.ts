@@ -165,21 +165,30 @@ export const isScreenUi = ({ luma, detail, panels, tint = 0 }: { luma: number; d
  * SHARP_W across for blur; where this computer's graphics card runs the cut model (cuts.ts), each frame TW×TH for it too.
  */
 export async function readPicture(src: string, fps: number, signal?: AbortSignal, span?: { a: number; b: number }): Promise<PictureRead> {
+  const sig = signal ?? jobSignal();
+  sig?.throwIfAborted();
   const rate = fps > 0 ? Math.min(fps, MAX_READ_FPS) : 25;
   const L = Math.max(1, Math.round(LAG_S * rate));
   const size = FW * FH;
   const model = await cutModel();
   try {
-    return await readFrames(src, rate, L, size, model, signal, span);
+    return await readFrames(src, rate, L, size, model, sig, span);
   } finally {
     await model?.release();
   }
 }
 
 function readFrames(src: string, rate: number, L: number, size: number, model: InferenceSession | null, signal?: AbortSignal, span?: { a: number; b: number }): Promise<PictureRead> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+  }
   return ffmpegSlot(
     () =>
       new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+          return;
+        }
         const sharp = `scale='if(gte(iw,ih),${SHARP_W},-2)':'if(gte(iw,ih),-2,${SHARP_W})':flags=area,format=gray`;
         const toModel = model ? `;[d]scale=${TW}:${TH},format=rgb24[o4]` : "";
         const p = spawn(

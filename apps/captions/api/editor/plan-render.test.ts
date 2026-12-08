@@ -751,5 +751,59 @@ describe("the sound effects on A3 are heard in the preview", () => {
     expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: -3 })).toBeNull();
     expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: 1 })?.dissolveFrames).toBe(1);
   });
+
+  it("clamps tiny and extreme speeds consistently in sfxMix and v2OverlayFilter", () => {
+    const t: Timeline = {
+      name: "Speed Clamp Test",
+      fps: 30,
+      width: 320,
+      height: 180,
+      sources: {
+        game: { versionId: "game", name: "Game", fps: 30, tc: 0, dur: 90, w: 320, h: 180 },
+        beep: { versionId: "beep", name: "Beep", fps: 30, tc: 0, dur: 90, w: 0, h: 0 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    t.tracks.V1.items = [{ src: "game", in: 0, len: 60, rec: 0 }];
+    t.tracks.V2.items = [
+      { src: "game", in: 0, len: 30, rec: 0, speed: 0.01 },
+      { src: "game", in: 0, len: 30, rec: 30, speed: 0 },
+    ];
+    t.tracks.A3.items = [
+      {
+        src: "beep",
+        in: 0,
+        len: 30,
+        rec: 0,
+        speed: 0.01,
+        keys: { gain_db: [[0, 0, "linear"], [30, -12, "linear"]] },
+      } as unknown as Item,
+      {
+        src: "beep",
+        in: 0,
+        len: 30,
+        rec: 30,
+        speed: 5000,
+        keys: { gain_db: [[0, 0, "linear"], [30, -12, "linear"]] },
+      } as unknown as Item,
+    ];
+
+    const v2 = v2OverlayFilter(t, { game: "/f/game.mp4" }, 1)!;
+    // Both 0.01 and 0 clamp to 0.05 in setpts and input duration trim (Math.ceil(31 * 0.05) = 2 frames = 0.066667s)
+    expect(v2.filter).toContain("setpts=(PTS-STARTPTS)/0.05");
+    expect(v2.filter).not.toContain("/0.01");
+    expect(v2.filter).not.toContain("/0,");
+    expect(v2.inputs.filter((x) => x === "0.066667")).toHaveLength(2);
+
+    const mix = sfxMix(t, { beep: "/f/beep.wav" }, 1, "[0:a]", ["A3"])!;
+    // Tiny speed 0.01 -> clamped to 0.05 for both atempo and gainFilter (src.fps * 0.05 = 1.5)
+    expect(mix.filter).toContain(atempo(0.05).join(","));
+    expect(mix.filter).toContain("t*1.5");
+    // Extreme speed 5000 -> capped at 1000 for both atempo (100*10) and gainFilter (src.fps * 1000 = 30000)
+    expect(mix.filter).toContain("atempo=100,atempo=10");
+    expect(mix.filter).toContain("t*30000");
+    expect(mix.filter).not.toContain("t*150000");
+  });
 });
 

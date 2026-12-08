@@ -2,9 +2,13 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Design, DesignPage, Layer, Stroke } from "@contracts/design";
+import type { Design, DesignPage, GroupLayer, Layer, Stroke, TextLayer } from "@contracts/design";
 import { viewStore } from "@/lib/design/view";
+import { ComponentSection } from "./ComponentSection";
+import { FramePresets } from "./FramePresets";
 import { Inspector, StrokeList } from "./Inspector";
+import { LayersPanel } from "./LayersPanel";
+import { DesignStylesContext } from "./StylesSection";
 
 function Harness({ initial, locked }: { initial: Stroke[]; locked?: boolean }) {
   const [strokes, setStrokes] = useState<Stroke[]>(initial);
@@ -81,7 +85,7 @@ describe("StrokeList", () => {
     expect(host.querySelector('input[aria-label="Dash length"]')).toBeNull();
   });
 
-  it("blocks mutations and live previews when locked while keeping Stroke settings readable", () => {
+  it("blocks mutations and live previews when locked while keeping Stroke settings readable and inputs copyable", () => {
     const onSet = vi.fn();
     const onLive = vi.fn();
     const onDropper = vi.fn();
@@ -110,11 +114,15 @@ describe("StrokeList", () => {
     expect(addBtn.disabled).toBe(true);
     expect(removeBtn.disabled).toBe(true);
     expect(hideBtn.disabled).toBe(true);
-    expect(widthInput.disabled).toBe(true);
-    expect(hexInput.disabled).toBe(true);
+    expect(widthInput.readOnly).toBe(true);
+    expect(widthInput.disabled).toBe(false);
+    expect(hexInput.readOnly).toBe(true);
+    expect(hexInput.disabled).toBe(false);
     expect(swatchBtn.disabled).toBe(true);
 
-    // Attempt scrub on width label: must not trigger onLive or onSet
+    // Attempt typing into readOnly inputs or scrubbing width label: must not trigger onLive or onSet
+    typeAndBlur(widthInput, "99");
+    typeAndBlur(hexInput, "FF0000");
     const widthField = host.querySelector<HTMLElement>('[data-field="Stroke width"] > span')!;
     act(() => {
       widthField.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 10 }));
@@ -124,13 +132,14 @@ describe("StrokeList", () => {
     expect(onLive).not.toHaveBeenCalled();
     expect(onSet).not.toHaveBeenCalled();
 
-    // Stroke settings disclosure stays interactive for read-only inspection, while inner controls are disabled
+    // Stroke settings disclosure stays interactive for read-only inspection, while inner controls are readOnly/disabled
     const settingsBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Stroke settings"]')!;
     expect(settingsBtn.disabled).toBe(false);
     act(() => settingsBtn.click());
     const dashInput = host.querySelector<HTMLInputElement>('input[aria-label="Dash length"]')!;
     expect(dashInput).not.toBeNull();
-    expect(dashInput.disabled).toBe(true);
+    expect(dashInput.readOnly).toBe(true);
+    expect(dashInput.disabled).toBe(false);
   });
 });
 
@@ -151,7 +160,7 @@ describe("Inspector locked mode", () => {
     root = null;
   });
 
-  it("disables editing controls and blocks preview/crop/edit callbacks while keeping Export enabled", () => {
+  it("disables editing controls and blocks preview/crop/edit callbacks while keeping Export enabled and inputs readOnly", () => {
     const pictureLayer: Layer = {
       id: "l1",
       type: "image",
@@ -236,12 +245,13 @@ describe("Inspector locked mode", () => {
       );
     });
 
-    // Editing controls are disabled
+    // Editing controls are readOnly / disabled
     const xInput = host.querySelector<HTMLInputElement>('input[aria-label="X"]')!;
     const cropBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Move the picture inside its box"]')!;
     const alignBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Align left"]')!;
     const slider = host.querySelector<HTMLDivElement>('[role="slider"][aria-label="Exposure"]')!;
-    expect(xInput.disabled).toBe(true);
+    expect(xInput.readOnly).toBe(true);
+    expect(xInput.disabled).toBe(false);
     expect(cropBtn.disabled).toBe(true);
     expect(alignBtn.disabled).toBe(true);
     expect(slider.getAttribute("aria-disabled")).toBe("true");
@@ -275,5 +285,249 @@ describe("Inspector locked mode", () => {
     act(() => jpgBtn.click());
     act(() => exportBtn.click());
     expect(onExport).toHaveBeenCalledWith(0, { jpeg: true, scale: 1 });
+  });
+
+  it("keeps Go to main component enabled and blocks WordsField/instance edits, frame name, safe zones, and style mutations when locked", () => {
+    const mainTitle: TextLayer = {
+      id: "m_txt",
+      type: "text",
+      text: "Hello",
+      font: "Inter",
+      size: 48,
+      color: "#111111",
+      align: "left",
+      x: 0,
+      y: 0,
+      w: 200,
+      h: 60,
+      bind: { text: "Heading", visible: "Show heading" },
+    };
+    const mainComp: GroupLayer = {
+      id: "main_1",
+      type: "group",
+      name: "Card",
+      component: "card",
+      x: 0,
+      y: 0,
+      w: 300,
+      h: 200,
+      layers: [mainTitle],
+    };
+    const inst: GroupLayer = {
+      id: "inst_1",
+      type: "group",
+      name: "Card copy",
+      instance: { of: "card", props: { Heading: "Tiny Acrobatics", "Show heading": true } },
+      x: 40,
+      y: 40,
+      w: 300,
+      h: 200,
+      layers: [],
+    };
+    const styledText: TextLayer = {
+      id: "t_1",
+      type: "text",
+      text: "Body copy",
+      font: "Inter",
+      size: 32,
+      color: "#222222",
+      align: "left",
+      textStyle: "body",
+      styleOwn: ["size"],
+      marks: [{ color: "#f2b63c", words: "Body" }],
+      x: 10,
+      y: 10,
+      w: 200,
+      h: 50,
+    };
+    const page: DesignPage = {
+      id: "p1",
+      name: "Slide 1",
+      x: 0,
+      y: 0,
+      w: 1080,
+      h: 1350,
+      background: "#ffffff",
+      layers: [mainComp, inst, styledText],
+    };
+    const design: Design = {
+      id: "d1",
+      owner: "u1",
+      name: "Tiny Acrobatics Deck",
+      kind: "carousel",
+      format: "portrait",
+      width: 1080,
+      height: 1350,
+      pages: [page],
+      pictures: [],
+      styles: { text: { body: { name: "Body", font: "Inter", size: 24 } } },
+      createdAt: 1767225600000,
+      updatedAt: 1767225600000,
+    };
+
+    const onLayer = vi.fn();
+    const onGoToMain = vi.fn();
+    const onPage = vi.fn();
+    const onPatch = vi.fn();
+    const onSetStyles = vi.fn();
+
+    const renderInspector = (picked: Layer[]) => {
+      act(() => {
+        root!.render(
+          <DesignStylesContext.Provider value={{ styles: design.styles ?? {}, set: onSetStyles, locked: true }}>
+            <Inspector
+              design={design}
+              page={page}
+              at={0}
+              count={1}
+              picked={picked}
+              locked
+              onPreview={() => {}}
+              onPatch={onPatch}
+              onPage={onPage}
+              onPagePreview={() => {}}
+              onAlign={() => {}}
+              onDistribute={() => {}}
+              view={viewStore()}
+              onZoom={() => {}}
+              framesPicked={[]}
+              onExport={() => {}}
+              cropping={false}
+              onCrop={() => {}}
+              ratio={false}
+              onRatio={() => {}}
+              onCutOut={() => {}}
+              onSplit={() => {}}
+              cutting={false}
+              onGroup={() => {}}
+              onUngroup={() => {}}
+              onAutoLayout={() => {}}
+              onCombine={() => {}}
+              components={
+                <ComponentSection
+                  pages={[page]}
+                  picked={picked}
+                  path={[]}
+                  onLayer={onLayer}
+                  onMake={() => {}}
+                  onPlace={() => {}}
+                  onGoToMain={onGoToMain}
+                />
+              }
+              flow={null}
+              colours={[]}
+              onDropper={() => {}}
+              onCopySize={() => {}}
+            />
+          </DesignStylesContext.Provider>,
+        );
+      });
+    };
+
+    // 1. Instance selected: Go to main component stays interactive; WordsField is readOnly and does not mutate state/callbacks; Reset/Detach disabled
+    renderInspector([inst]);
+    const goBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Go to main component"]')!;
+    expect(goBtn.disabled).toBe(false);
+    act(() => goBtn.click());
+    expect(onGoToMain).toHaveBeenCalledWith("card");
+
+    const wordsInput = host.querySelector<HTMLInputElement>('input[aria-label="Heading"]')!;
+    expect(wordsInput.readOnly).toBe(true);
+    expect(wordsInput.disabled).toBe(false);
+    expect(wordsInput.value).toBe("Tiny Acrobatics");
+    typeAndBlur(wordsInput, "Changed");
+    expect(wordsInput.value).toBe("Tiny Acrobatics");
+    expect(onLayer).not.toHaveBeenCalled();
+
+    const resetBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Reset")!;
+    const detachBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Detach")!;
+    expect(resetBtn.disabled).toBe(true);
+    expect(detachBtn.disabled).toBe(true);
+
+    // 2. Styled text selected: Highlighted words is readOnly; Reset to style & Update style are disabled
+    renderInspector([styledText]);
+    const highlightInput = host.querySelector<HTMLInputElement>('input[aria-label="Highlighted words"]')!;
+    expect(highlightInput.readOnly).toBe(true);
+    expect(highlightInput.disabled).toBe(false);
+    const resetStyleBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Reset to style")!;
+    const updateStyleBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Update style")!;
+    expect(resetStyleBtn.disabled).toBe(true);
+    expect(updateStyleBtn.disabled).toBe(true);
+
+    // 3. Frame selected: frame name & Fill hex are readOnly; Safe zones checkboxes are disabled
+    renderInspector([]);
+    const frameName = host.querySelector<HTMLInputElement>('input[aria-label="The frame\'s name"]')!;
+    const fillHex = host.querySelector<HTMLInputElement>('input[aria-label="Fill as a hex code"]')!;
+    expect(frameName.readOnly).toBe(true);
+    expect(frameName.disabled).toBe(false);
+    expect(fillHex.readOnly).toBe(true);
+    expect(fillHex.disabled).toBe(false);
+    const safeCheckboxes = [...host.querySelectorAll<HTMLButtonElement>('div[aria-label="Safe zones"] button[role="checkbox"]')];
+    expect(safeCheckboxes.length).toBeGreaterThan(0);
+    expect(safeCheckboxes.every((b) => b.disabled)).toBe(true);
+    act(() => safeCheckboxes[0]!.click());
+    expect(onPage).not.toHaveBeenCalled();
+  });
+
+  it("disables mutation controls in FramePresets and LayersPanel when locked while keeping selection and expansion working", () => {
+    const onAdd = vi.fn();
+    act(() => {
+      root!.render(<FramePresets view={viewStore()} locked onZoom={() => {}} onAdd={onAdd} />);
+    });
+    const presetBtns = [...host.querySelectorAll<HTMLButtonElement>('ul[aria-label="Frame sizes"] button')];
+    expect(presetBtns.length).toBeGreaterThan(0);
+    expect(presetBtns.every((b) => b.disabled)).toBe(true);
+    act(() => presetBtns[0]!.click());
+    expect(onAdd).not.toHaveBeenCalled();
+
+    const page: DesignPage = {
+      id: "p1",
+      name: "Slide 1",
+      x: 0,
+      y: 0,
+      w: 1080,
+      h: 1350,
+      background: "#ffffff",
+      layers: [{ id: "l1", type: "shape", shape: "rect", fill: "#000000", x: 0, y: 0, w: 100, h: 100, name: "Box" }],
+    };
+    const onPick = vi.fn();
+    const onPage = vi.fn();
+    const onAddPage = vi.fn();
+    act(() => {
+      root!.render(
+        <LayersPanel
+          pages={[page]}
+          at={0}
+          selected={[]}
+          framed={false}
+          framedIds={[]}
+          locked
+          onPick={onPick}
+          onPoint={() => {}}
+          onPage={onPage}
+          onMovePage={() => {}}
+          onAddPage={onAddPage}
+          onZoomTo={() => {}}
+          onCarry={() => {}}
+        />,
+      );
+    });
+    const addFrameBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Add a frame"]')!;
+    const lockBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Lock"]')!;
+    const hideBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Hide"]')!;
+    expect(addFrameBtn.disabled).toBe(true);
+    expect(lockBtn.disabled).toBe(true);
+    expect(hideBtn.disabled).toBe(true);
+
+    // Double-click on layer does not open rename input, while single click still selects
+    const layerRow = host.querySelector<HTMLElement>('[data-row="l:p1:l1"]')!;
+    act(() => {
+      layerRow.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      layerRow.click();
+    });
+    expect(host.querySelector('input[aria-label="Name"]')).toBeNull();
+    expect(onPick).toHaveBeenCalledWith(0, ["l1"]);
+    expect(onPage).not.toHaveBeenCalled();
+    expect(onAddPage).not.toHaveBeenCalled();
   });
 });

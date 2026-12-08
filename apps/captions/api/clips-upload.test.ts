@@ -120,3 +120,69 @@ describe("Video Notes under Blur faces", () => {
     expect(mediaLabel("video/mp4")).toBe("recording");
   });
 });
+
+describe("disk reserve enforcement on clip uploads", () => {
+  it("serializes concurrent /init requests and returns 507 when free space minus pending uploads is short", async () => {
+    const { freeBytes, PART_SIZE, pendingUploadBytes, startUpload } = await import("./lib/uploads");
+
+    const freeNow = await freeBytes(dataDir);
+    const existingPending = await pendingUploadBytes(path.join(dataDir, "clips"));
+    const totalSize = PART_SIZE + 1024;
+    expect(freeNow - existingPending).toBeGreaterThan(totalSize * 2);
+
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    const reviewPendingDir = path.join(dataDir, "review", "uploads", "rev-clip-pending");
+    const createdIds: string[] = [];
+    try {
+      // ~1.5x totalSize of headroom above existing pending uploads: two concurrent /init calls cannot both succeed
+      const headroom = Math.floor(totalSize * 1.5);
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - existingPending - headroom) / 1024 ** 3).toFixed(6);
+
+      const startInit = (name: string) =>
+        app.request("/api/clips/init", json({ name, mime: "video/webm", size: totalSize }));
+      const [r1, r2] = await Promise.all([startInit("take-1.webm"), startInit("take-2.webm")]);
+      expect([r1.status, r2.status].sort((a, b) => a - b)).toEqual([200, 507]);
+
+      const okRes = r1.status === 200 ? r1 : r2;
+      const failRes = r1.status === 507 ? r1 : r2;
+      expect(await failRes.json()).toMatchObject({ code: "disk_reserve" });
+      createdIds.push(((await okRes.json()) as { id: string }).id);
+
+      // Clear that clip init, then seed a pending review upload that consumes the headroom
+      for (const id of createdIds.splice(0)) rmSync(path.join(dataDir, "clips", id), { recursive: true, force: true });
+      await startUpload(reviewPendingDir, { total: totalSize, partSize: PART_SIZE, name: "review.mp4", mime: "video/mp4", owner: "ana" });
+
+      const crossDenied = await startInit("take-3.webm");
+      expect(crossDenied.status).toBe(507);
+      expect(await crossDenied.json()).toMatchObject({ code: "disk_reserve" });
+    } finally {
+      for (const id of createdIds) rmSync(path.join(dataDir, "clips", id), { recursive: true, force: true });
+      rmSync(reviewPendingDir, { recursive: true, force: true });
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+
+  it("rejects single-shot POST /api/clips with 507 before writing when Content-Length exceeds disk reserve", async () => {
+    const { freeBytes, pendingUploadBytes } = await import("./lib/uploads");
+
+    const freeNow = await freeBytes(dataDir);
+    const existingPending = await pendingUploadBytes(path.join(dataDir, "clips"));
+    const payload = Buffer.alloc(64 * 1024, 3);
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    try {
+      // Leave only 16 KiB headroom above reserve so a 64 KiB single-shot POST fails with 507
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - existingPending - 16 * 1024) / 1024 ** 3).toFixed(6);
+      const res = await app.request("/api/clips?name=short.webm&mime=video/webm", {
+        method: "POST",
+        headers: { "content-length": String(payload.length), "content-type": "video/webm" },
+        body: payload,
+      });
+      expect(res.status).toBe(507);
+      expect(await res.json()).toMatchObject({ code: "disk_reserve" });
+    } finally {
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+});

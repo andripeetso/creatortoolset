@@ -1,6 +1,6 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PACK_SLOTS, isPackSkillSlot, type InstalledPack, type Pack, type PackEditorItems, type PackLevel, type PackOrigin, type PackSlot } from "../../contracts/packs";
@@ -112,6 +112,47 @@ export async function listInstalled(username: string): Promise<InstalledPack[]> 
 }
 
 /**
+ * Deterministic 16-hex-char preset id for an unseen default pack preset so client GET/DELETE/POST
+ * references stay stable before and after the pack is materialized.
+ */
+const defaultPresetId = (username: string, packId: string, kind: PresetRecord["kind"], name: string) =>
+  createHash("sha256").update(`preset:${username}:${packId}:${kind}:${name.toLowerCase()}`).digest("hex").slice(0, 16);
+
+/**
+ * Returns starter caption/text presets from any unseen default packs for `username` without writing to disk.
+ * Mirrors `listInstalled`'s account visibility check (`account || username === "local"`).
+ */
+export async function unseenDefaultPresets(username: string): Promise<PresetRecord[]> {
+  if (!USER.test(username)) return [];
+  const state = await readState(username);
+  const seen = new Set(state.defaultsSeen ?? []);
+  const unseen = DEFAULT_PACKS.filter((id) => !seen.has(id) && !state.packs.some((p) => p.id === id));
+  if (!unseen.length) return [];
+  const account = findUser(username);
+  if (!account && username !== "local") return [];
+  const official = readOfficialPacks();
+  const out: PresetRecord[] = [];
+  for (const id of unseen) {
+    const o = official.find((x) => x.pack.id === id);
+    if (!o?.pack.captionStyles?.length) continue;
+    const origin: PackOrigin = { pack: o.pack.id, version: o.pack.version };
+    for (const s of o.pack.captionStyles) {
+      out.push({
+        id: defaultPresetId(username, o.pack.id, s.kind, s.name),
+        name: s.name,
+        kind: s.kind,
+        scope: "user",
+        owner: username,
+        style: s.style,
+        createdAt: 0,
+        from: origin,
+      });
+    }
+  }
+  return out;
+}
+
+/**
  * Whether the account has a Resolve pack installed (not delisted): its devices may then take the resolve step. Called on
  * every device claim (about every 15 s), so `listInstalled` stays strictly read-only.
  */
@@ -160,8 +201,8 @@ const FRAMEWORK_INDEX_SCHEMA = `
   CREATE TABLE IF NOT EXISTS framework_owners (
     id       TEXT PRIMARY KEY,
     owner    TEXT NOT NULL,
-    mtime_ms REAL NOT NULL,
-    size     INTEGER NOT NULL
+    mtime_ms REAL NOT NULL DEFAULT 0,
+    size     INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_framework_owners_owner ON framework_owners(owner);
   CREATE TABLE IF NOT EXISTS framework_index_meta (
@@ -209,15 +250,13 @@ export function closeFrameworkOwnerIndex(): void {
 
 export async function indexFrameworkWrite(id: string, owner: string): Promise<void> {
   try {
-    const st = await stat(frameworkFile(id)).catch(() => null);
-    if (!st || !st.isFile()) return;
     fwIndexDb()
       .prepare(`
         INSERT INTO framework_owners (id, owner, mtime_ms, size)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, mtime_ms = excluded.mtime_ms, size = excluded.size
+        VALUES (?, ?, 0, 0)
+        ON CONFLICT(id) DO UPDATE SET owner = excluded.owner
       `)
-      .run(id, owner, st.mtimeMs, st.size);
+      .run(id, owner);
   } catch {
     /* index is an acceleration layer; disk JSON remains authoritative */
   }
@@ -244,26 +283,24 @@ async function backfillFrameworkOwnerIndex(): Promise<void> {
     const db = fwIndexDb();
     const dir = path.dirname(frameworkFile("x"));
     const names = await readdir(dir).catch(() => [] as string[]);
-    const rows: { id: string; owner: string; mtimeMs: number; size: number }[] = [];
+    const rows: { id: string; owner: string }[] = [];
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
       const id = name.slice(0, -5);
       const file = path.join(dir, name);
-      const st = await stat(file).catch(() => null);
-      if (!st || !st.isFile()) continue;
       const fw = await readJson<Framework>(file);
       if (!fw || typeof fw.owner !== "string") continue;
-      rows.push({ id, owner: fw.owner, mtimeMs: st.mtimeMs, size: st.size });
+      rows.push({ id, owner: fw.owner });
     }
     db.exec("BEGIN IMMEDIATE");
     try {
       const ins = db.prepare(`
         INSERT OR IGNORE INTO framework_owners (id, owner, mtime_ms, size)
-        VALUES (?, ?, ?, ?)
+        VALUES (?, ?, 0, 0)
       `);
       for (const row of rows) {
         if (!existsSync(frameworkFile(row.id))) continue;
-        ins.run(row.id, row.owner, row.mtimeMs, row.size);
+        ins.run(row.id, row.owner);
       }
       db.prepare(
         "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
@@ -317,14 +354,18 @@ function lookupOwnedFrameworkIdsReadOnly(username: string): { ids: string[]; boo
     return query(fwIndexDbHandle);
   }
   if (!existsSync(target)) return null;
-  const ro = new DatabaseSync(target, { readOnly: true });
+  let ro: DatabaseSync | null = null;
   try {
+    ro = new DatabaseSync(target, { readOnly: true });
+    ro.exec("PRAGMA busy_timeout = 5000;");
     return query(ro);
   } finally {
-    try {
-      ro.close();
-    } catch {
-      /* already closed */
+    if (ro) {
+      try {
+        ro.close();
+      } catch {
+        /* already closed */
+      }
     }
   }
 }
@@ -445,7 +486,9 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
     const taken = new Set(store.filter((p) => p.owner === username).map((p) => `${p.kind}:${p.name.toLowerCase()}`));
     for (const s of pack.captionStyles ?? []) {
       if (taken.has(`${s.kind}:${s.name.toLowerCase()}`)) continue;
-      const rec: PresetRecord = { id: randomBytes(8).toString("hex"), name: s.name, kind: s.kind, scope: "user", owner: username, style: s.style, createdAt: now, from: origin };
+      const defaultId = DEFAULT_PACKS.includes(pack.id) ? defaultPresetId(username, pack.id, s.kind, s.name) : null;
+      const id = defaultId && !store.some((p) => p.id === defaultId) ? defaultId : randomBytes(8).toString("hex");
+      const rec: PresetRecord = { id, name: s.name, kind: s.kind, scope: "user", owner: username, style: s.style, createdAt: now, from: origin };
       store.push(rec);
       presets.push(rec.id);
     }

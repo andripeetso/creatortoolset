@@ -1207,29 +1207,40 @@ class Folder:
         """Acquire an exclusive non-blocking advisory lock on the claim file so concurrent writers serialize lease
         checks without a stat-then-rename live-claim eviction race. Returns a release callback."""
         claim = f"{self.lock}.claim"
+        flock_claim = f"{self.lock}.claim.flock"
         if fcntl is not None:
+            fallback_to_excl = False
             for _ in range(2):
-                fd = os.open(claim, os.O_RDWR | os.O_CREAT, 0o600)
+                fd = os.open(flock_claim, os.O_RDWR | os.O_CREAT, 0o600)
+                keep_open = False
                 try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as e:
-                    os.close(fd)
-                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                        raise RuntimeError("Another computer is writing to this folder now") from None
-                    raise
-                try:
-                    fd_st = os.fstat(fd)
-                    path_st = os.stat(claim)
-                    if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
-                        os.close(fd)
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise RuntimeError("Another computer is writing to this folder now") from None
+                        if e.errno in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.ENOLCK, errno.EINVAL):
+                            fallback_to_excl = True
+                            break
+                        raise
+                    try:
+                        fd_st = os.fstat(fd)
+                        path_st = os.stat(flock_claim)
+                        if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+                            continue
+                    except FileNotFoundError:
                         continue
-                except FileNotFoundError:
-                    os.close(fd)
-                    continue
+                    keep_open = True
+                finally:
+                    if not keep_open:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
 
                 def release():
                     try:
@@ -1242,7 +1253,8 @@ class Folder:
                         pass
 
                 return release
-            raise RuntimeError("Another computer is writing to this folder now")
+            if not fallback_to_excl:
+                raise RuntimeError("Another computer is writing to this folder now")
 
         for attempt in range(2):
             try:

@@ -522,10 +522,13 @@ function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
   }
 }
 
-function isSqliteBusy(err: unknown): boolean {
+export function isSqliteBusy(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { errcode?: number; errstr?: string; message?: string };
-  if (e.errcode === 5 || e.errcode === 6) return true;
+  if (typeof e.errcode === "number") {
+    const base = e.errcode & 0xff;
+    if (base === 5 || base === 6) return true;
+  }
   const msg = `${e.errstr ?? ""} ${e.message ?? ""}`.toLowerCase();
   return msg.includes("database is locked") || msg.includes("sqlite_busy");
 }
@@ -567,7 +570,7 @@ function openClientsDb(target: string): DatabaseSync {
     /* ignore on filesystems without POSIX permissions */
   }
   try {
-    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA busy_timeout = 200;");
     withBusyRetry(() => {
       const mode = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
       if (mode?.journal_mode?.toLowerCase() !== "wal") {
@@ -575,8 +578,9 @@ function openClientsDb(target: string): DatabaseSync {
       }
       db.exec("PRAGMA synchronous = NORMAL;");
       db.exec(SCHEMA_SQL);
-    });
-    withBusyRetry(() => migrateLegacyJsonIfPresent(db, path.join(path.dirname(target), "clients.json")));
+    }, 1500);
+    withBusyRetry(() => migrateLegacyJsonIfPresent(db, path.join(path.dirname(target), "clients.json")), 1500);
+    db.exec("PRAGMA busy_timeout = 5000;");
     return db;
   } catch (err) {
     try {

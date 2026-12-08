@@ -1,12 +1,13 @@
 import { Check, Eye, EyeOff, Minus, Plus, X } from "lucide-react";
 import { DESIGN_AIDS, DESIGN_SAFE, type DesignGrid, type DesignPage } from "@contracts/design";
-import { Choice, Colour, Num, Section, Tap } from "./Inspector";
+import { Choice, Colour, Num, Section, Tap, useLocked } from "./Inspector";
 import { cn } from "@/lib/utils";
 
 const KINDS = [["columns", "Columns"], ["rows", "Rows"], ["grid", "Grid"]] as const;
 
 /** The frame's aids in its Inspector: its layout grids, its guides (made from the rulers) and the parts Instagram cuts or covers. */
 export function FrameAids({ page, onPage, colours, onDropper }: { page: DesignPage; onPage: (page: DesignPage, merge?: string) => void; colours: readonly string[]; onDropper: (take: (hex: string) => void) => void }) {
+  const locked = useLocked();
   const grids = page.grids ?? [];
   const w = page.w ?? 1080;
   const setGrids = (next: DesignGrid[], merge?: string) => onPage({ ...page, grids: next.length ? next : undefined }, merge);
@@ -81,11 +82,13 @@ export function FrameAids({ page, onPage, colours, onDropper }: { page: DesignPa
                 type="button"
                 role="checkbox"
                 aria-checked={on}
+                disabled={locked}
                 onClick={() => {
+                  if (locked) return;
                   const next = on ? safe.filter((s) => s !== z.id) : DESIGN_SAFE.map((d) => d.id).filter((id) => id === z.id || safe.includes(id));
                   onPage({ ...page, safe: next.length ? next : undefined });
                 }}
-                className="flex h-6 items-center gap-2 rounded-[5px] px-1 text-left hover:bg-zinc-500/15"
+                className="flex h-6 items-center gap-2 rounded-[5px] px-1 text-left enabled:hover:bg-zinc-500/15 disabled:opacity-50"
               >
                 <span className={cn("flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border", on ? "border-[#0d99ff] bg-[#0d99ff] text-white" : "border-zinc-400 dark:border-[#666]")}>{on && <Check className="h-2.5 w-2.5" />}</span>
                 {z.name}

@@ -248,6 +248,7 @@ export function terminateChild(
   },
   graceMs = TRANSCODE_KILL_GRACE_MS,
 ): void {
+  if (p.exitCode !== null || p.signalCode !== null) return;
   let killTimer: ReturnType<typeof setTimeout> | null = null;
   const clearKill = () => {
     if (killTimer) {
@@ -325,6 +326,7 @@ export function transcodeProxy(
         };
 
         const resetIdle = () => {
+          if (settled) return;
           if (idleTimer) clearTimeout(idleTimer);
           idleTimer = setTimeout(
             () => killChild(new Error(`ffmpeg transcode stalled for ${TRANSCODE_IDLE_TIMEOUT_MS}ms`)),

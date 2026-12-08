@@ -65,6 +65,19 @@ describe("review transcode child termination", () => {
       terminateChild(cooperative, 200);
       vi.advanceTimersByTime(500);
       expect(cooperative.signals).toEqual(["SIGTERM"]);
+
+      const alreadyExited = Object.assign(new EventEmitter(), {
+        exitCode: 0 as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        signals: [] as string[],
+        kill(sig?: NodeJS.Signals | number) {
+          this.signals.push(String(sig));
+          return true;
+        },
+      });
+      terminateChild(alreadyExited, 200);
+      vi.advanceTimersByTime(500);
+      expect(alreadyExited.signals).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

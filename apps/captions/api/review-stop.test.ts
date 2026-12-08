@@ -54,7 +54,7 @@ vi.mock("./work/tasks", async (real) => {
   };
 });
 const { ffmpegCommand } = await import("./ffmpeg-runtime");
-const { reviewApp, addVersion, finishReviewTranscode, reviewJobsDone, reviewVersionDir, sourcePath } = await import("./review");
+const { reviewApp, addVersion, failReviewTranscode, finishReviewTranscode, reviewJobsDone, reviewVersionDir, sourcePath } = await import("./review");
 const { inRequestWorkspace } = await import("./lib/workspace-scope");
 
 const WS = "eeeeeeee-0000-4000-8000-0000000000c1";
@@ -226,6 +226,106 @@ it("a Stop during finishReviewTranscode keep() does not get overwritten to ready
     taskHooks.offload = false;
     taskHooks.onStartTask = null;
     taskHooks.onKeep = null;
+    taskHooks.activeTasks.clear();
+  }
+}, 30_000);
+
+it("Stop + immediate Retry while finishReviewTranscode is awaiting keep() returns 409 until finalization finishes", async () => {
+  taskHooks.offload = true;
+  taskHooks.dropped.length = 0;
+  taskHooks.activeTasks.clear();
+  taskHooks.onStartTask = async () => ({ state: "queued", id: 703 });
+
+  try {
+    const added = await addVersion(undefined, { owner: "ana", name: "ImmediateRetryRace.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
+    const id = added!.meta.id;
+    await reviewJobsDone();
+
+    let enteredKeep!: () => void;
+    const keepEntered = new Promise<void>((r) => (enteredKeep = r));
+    let releaseKeep!: () => void;
+    const keepGate = new Promise<void>((r) => (releaseKeep = r));
+    const fakeProxy = path.join(dataDir, "fake-proxy-703.mp4");
+    writeFileSync(fakeProxy, "proxy-bytes");
+    taskHooks.onKeep = async (_src, dest) => {
+      enteredKeep();
+      await keepGate;
+      writeFileSync(dest, "proxy-bytes");
+    };
+
+    const finishing = finishReviewTranscode(id, 1, fakeProxy);
+    await keepEntered;
+
+    expect((await app.request(`/${id}/stop`, { method: "POST" })).status).toBe(200);
+    // Immediate Retry while finishReviewTranscode is still in-flight must be refused with 409
+    expect((await app.request(`/${id}/retry`, { method: "POST" })).status).toBe(409);
+
+    releaseKeep();
+    await finishing;
+
+    const version = async () => ((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0];
+    expect(await version()).toMatchObject({ status: "error", error: "Stopped" });
+    expect(existsSync(path.join(reviewVersionDir(id, 1), "proxy.mp4"))).toBe(false);
+
+    // Once finishReviewTranscode has exited, Retry succeeds cleanly
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    taskHooks.onKeep = null;
+    expect((await app.request(`/${id}/retry`, { method: "POST" })).status).toBe(200);
+    await reviewJobsDone();
+    expect((await version()).status).toBe("ready");
+  } finally {
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    taskHooks.onKeep = null;
+    taskHooks.activeTasks.clear();
+  }
+}, 30_000);
+
+it("a late failReviewTranscode after Stop + Retry does not clobber a live processing or ready version", async () => {
+  taskHooks.offload = true;
+  taskHooks.dropped.length = 0;
+  taskHooks.activeTasks.clear();
+  taskHooks.onStartTask = async () => ({ state: "queued", id: 704 });
+
+  try {
+    const added = await addVersion(undefined, { owner: "ana", name: "LateFailRace.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
+    const id = added!.meta.id;
+    await reviewJobsDone(); // offloaded to computer
+
+    expect((await app.request(`/${id}/stop`, { method: "POST" })).status).toBe(200);
+
+    // Retry locally while held so the new run is actively processing in the local queue
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    hold = true;
+    expect((await app.request(`/${id}/retry`, { method: "POST" })).status).toBe(200);
+
+    const version = async () => ((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0];
+    expect((await version()).status).toBe("processing");
+
+    // Stale failure from the dropped offloaded task must not overwrite the live processing retry
+    await failReviewTranscode(id, 1, "stale computer transcode failure");
+    expect((await version()).status).toBe("processing");
+
+    // Let the retry finish to ready (stop the held sleep, retry cleanly without hold)
+    expect((await app.request(`/${id}/stop`, { method: "POST" })).status).toBe(200);
+    await reviewJobsDone();
+    hold = false;
+    expect((await app.request(`/${id}/retry`, { method: "POST" })).status).toBe(200);
+    await reviewJobsDone();
+    expect((await version()).status).toBe("ready");
+    const proxy = path.join(reviewVersionDir(id, 1), "proxy.mp4");
+    expect(existsSync(proxy)).toBe(true);
+
+    // Another late failure after the retry is ready must neither flip status to error nor delete proxy.mp4
+    await failReviewTranscode(id, 1, "very late transcode failure");
+    expect((await version()).status).toBe("ready");
+    expect(existsSync(proxy)).toBe(true);
+  } finally {
+    hold = false;
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
     taskHooks.activeTasks.clear();
   }
 }, 30_000);

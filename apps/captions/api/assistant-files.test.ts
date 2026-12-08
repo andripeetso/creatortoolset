@@ -238,4 +238,31 @@ describe("disk reserve enforcement on assistant file uploads", () => {
       else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
     }
   });
+
+  it("skips completed clip frames/ subdirectories in pendingUploadBytes while counting active uploads", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { PART_SIZE, pendingUploadBytes, startUpload } = await import("./lib/uploads");
+
+    const clipsRoot = path.join(dataDir, "clips");
+    const doneClip = path.join(clipsRoot, "clip-done-frames");
+    const framesDir = path.join(doneClip, "frames", "nested");
+    const strayNoMeta = path.join(clipsRoot, "clip-frames-only", "frames");
+    const activeClipParts = path.join(clipsRoot, "clip-active-1", "upload.parts");
+    try {
+      mkdirSync(framesDir, { recursive: true });
+      writeFileSync(path.join(doneClip, "meta.json"), JSON.stringify({ id: "clip-done-frames" }));
+      // Stray state.json buried inside frames/ must be ignored (never walked)
+      await startUpload(framesDir, { total: 50 * 1024 * 1024, partSize: PART_SIZE, name: "stray.mp4", mime: "video/mp4", owner: "local" });
+      await startUpload(path.join(strayNoMeta, "parts"), { total: 25 * 1024 * 1024, partSize: PART_SIZE, name: "stray2.mp4", mime: "video/mp4", owner: "local" });
+      // Active clip upload is still counted accurately
+      await startUpload(activeClipParts, { total: 4 * 1024 * 1024, partSize: PART_SIZE, name: "active.webm", mime: "video/webm", owner: "local" });
+      writeFileSync(path.join(activeClipParts, "1"), Buffer.alloc(1024 * 1024));
+
+      expect(await pendingUploadBytes(clipsRoot)).toBe(3 * 1024 * 1024);
+    } finally {
+      rmSync(doneClip, { recursive: true, force: true });
+      rmSync(path.dirname(strayNoMeta), { recursive: true, force: true });
+      rmSync(path.dirname(activeClipParts), { recursive: true, force: true });
+    }
+  });
 });

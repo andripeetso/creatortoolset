@@ -9,7 +9,7 @@ import { useOwnFonts } from "@/lib/design/own-fonts";
 import { coloursOf, styleId, styleOf, stylesFull, swapColour, textStyleOf, withStyle } from "@/lib/design/styles";
 import { cn } from "@/lib/utils";
 import { CHECKS } from "./ColourPicker";
-import { Colour, DIM, Effects, FIELD, fieldsFor, Num, PickOne, Section, Tap } from "./Inspector";
+import { Colour, DIM, Effects, FIELD, fieldsFor, Num, PickOne, Section, Tap, useLocked } from "./Inspector";
 
 /**
  * The design's styles in the panels (lib/design/styles.ts): the lists to name one from beside a colour, a text and
@@ -130,6 +130,7 @@ const without = <L extends Layer>(l: L, ...keys: string[]): L => {
 /** The text style of the picked texts: pick one from the list (the fields they set on top of it go), detach it, make one of a text, and a text changed on top of its style put back to it or made the style. */
 export function TextStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (fn: (l: Layer) => Layer, merge?: string) => void }) {
   const ctx = useDesignStyles();
+  const locked = useLocked() || !!ctx?.locked;
   const [open, setOpen] = useState(false);
   if (!ctx) return null;
   const texts = picked.filter((l): l is TextLayer => l.type === "text");
@@ -145,7 +146,7 @@ export function TextStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (f
       <div className="flex items-center gap-1">
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger asChild>
-            <button type="button" aria-label="Text style" disabled={ctx.locked} className={cn(FIELD, "flex-1 justify-between outline-none")}>
+            <button type="button" aria-label="Text style" disabled={locked} className={cn(FIELD, "flex-1 justify-between outline-none")}>
               <span className="truncate">{st ? `${st.name}${own ? " (changed)" : ""}` : now === null ? "Mixed" : "No text style"}</span>
               <ChevronDown className="h-3 w-3 shrink-0" />
             </button>
@@ -189,17 +190,19 @@ export function TextStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (f
       </div>
       {st && own && (
         <div className="flex gap-1">
-          <button type="button" onClick={() => onPatch((l) => (l.type === "text" ? without(l, "styleOwn") : l))} className={cn(FIELD, "flex-1 justify-center")}>
+          <button type="button" disabled={locked} onClick={() => !locked && onPatch((l) => (l.type === "text" ? without(l, "styleOwn") : l))} className={cn(FIELD, "flex-1 justify-center disabled:opacity-50")}>
             Reset to style
           </button>
           {one && (
             <button
               type="button"
+              disabled={locked}
               onClick={() => {
+                if (locked) return;
                 ctx.set((s) => withStyle(s, "text", now!, textStyleOf(one, st.name)));
                 onPatch((l) => (l.type === "text" ? without(l, "styleOwn") : l));
               }}
-              className={cn(FIELD, "flex-1 justify-center")}
+              className={cn(FIELD, "flex-1 justify-center disabled:opacity-50")}
             >
               Update style
             </button>

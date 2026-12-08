@@ -74,11 +74,12 @@ function openBridgeDb(now = Date.now()): DatabaseSync | null {
     bridgeDb = null;
     bridgeDbDir = null;
   }
+  let d: DatabaseSync | null = null;
   try {
     mkdirSync(dir, { recursive: true });
-    const d = new DatabaseSync(path.join(dir, "nle-bridge.db"));
+    d = new DatabaseSync(path.join(dir, "nle-bridge.db"));
     d.exec(`
-      PRAGMA busy_timeout = 100;
+      PRAGMA busy_timeout = 2000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS nle_asks (
         id TEXT PRIMARY KEY,
@@ -98,6 +99,13 @@ function openBridgeDb(now = Date.now()): DatabaseSync | null {
     bridgeDb = d;
     bridgeDbDir = dir;
   } catch (e) {
+    if (d) {
+      try {
+        d.close();
+      } catch {
+        /* ignore */
+      }
+    }
     console.error("[nle-bridge] falling back to in-memory queue:", e instanceof Error ? e.message : e);
     return null;
   }

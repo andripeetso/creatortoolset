@@ -33,8 +33,9 @@ export function createPieceSaveQueue<TBase = unknown>(): PieceSaveQueue<TBase> {
     run: (base: TBase | undefined, advanceBase: (next: TBase) => void) => Promise<boolean>,
     initialBase?: TBase,
   ): Promise<boolean> => {
-    counts.set(docId, (counts.get(docId) ?? 0) + 1);
-    if (!bases.has(docId) && initialBase !== undefined) bases.set(docId, initialBase);
+    const prevCount = counts.get(docId) ?? 0;
+    counts.set(docId, prevCount + 1);
+    if (prevCount === 0 && initialBase !== undefined) bases.set(docId, initialBase);
     const invoke = () =>
       run(bases.get(docId), (nextBase) => {
         bases.set(docId, nextBase);

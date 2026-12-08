@@ -30,6 +30,7 @@ import { folderFor } from "../lib/storage";
 import { allowsLibrary, claimsFresh, mayClaim, offOf, readBalanceSync, takesOriginals, type WorkerSeen } from "../lib/balance";
 import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, setDeviceWork, touchDevice } from "../lib/devices";
 import { env } from "../lib/env";
+import { tallyInto, type Tally } from "../lib/mac-claude";
 import { libraryChanged } from "../library/access";
 import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, versionUpload } from "../library/db";
 import { mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
@@ -46,7 +47,7 @@ import { sortAfter } from "../library/roll";
 import { serveBlob } from "../library/routes";
 import { askVersionIn, fileTranscript, hearSound, keySound, NeedsKey } from "../library/transcribe";
 import { resolveDevice } from "../library/whereis";
-import { aiWaits, described, describeFromStills, leaveToComputers } from "../library/worker";
+import { aiWaits, described, describeFromStills, leaveToComputers, recordJobEstimateSamples } from "../library/worker";
 import { hasMacFrames } from "../library/on-mac";
 import { status } from "./waits";
 import { mayRead } from "./offline";
@@ -837,7 +838,8 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
       if (librarySetting(job.library_id, "embed") && canEmbed(job.actor)) enqueueJob(db, job.library_id, job.version_id!, "embed", job.actor, true);
     }
     // the stills its computer cut: the actor's AI describes them here (decision 12: the computer reads the footage)
-    if (job.kind === "describe") await describeFromStills(db, job.library_id, job.version_id!, job.actor, stills);
+    const sink: Tally | undefined = job.kind === "describe" ? { calls: 0, tokens: 0, costUsd: 0, byLabel: {} } : undefined;
+    if (job.kind === "describe") await tallyInto(sink!, () => describeFromStills(db, job.library_id, job.version_id!, job.actor, stills));
     // a proxy the computer kept in its own cache (keepProxy): record its place row before libraryChanged so the
     // editor's check sees it immediately without waiting for the worker's next claim poll
     if (job.kind === "proxy" && !files.proxy && (r.keptProxy === true || (r.keptProxy === undefined && keepsProxy(versionUpload(job.version_id!))))) {
@@ -862,6 +864,11 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
     }
     missedLocal.delete(job.id);
     finishJob(db, job.id, true, undefined, Date.now(), "jobs", job.claim_id);
+    try {
+      recordJobEstimateSamples(db, job, sink?.byLabel);
+    } catch {
+      // estimate sample persistence is best-effort
+    }
     return "done";
   } catch (e) {
     // no AI for it: parked, as the server's own run parks it; a usage limit or a busy AI waits, never fails (library/worker.ts)

@@ -130,7 +130,7 @@ export type MacAskStatus = "waiting" | "allowed" | "denied" | "expired";
 
 /* ---- usage: every answer's tokens and API-equivalent cost, by hour (UTC) and what it was for ---- */
 
-export type Tally = { calls: number; tokens: number; costUsd: number };
+export type Tally = { calls: number; tokens: number; costUsd: number; byLabel?: Record<string, { calls: number; costUsd: number }> };
 /** Totals, and the same split by `${scope}:${instance}` (`by`). Entries from before scopes have a bare instance id: those are the workspace's. */
 type Split = Tally & { by?: Record<string, Tally> };
 /**
@@ -185,6 +185,11 @@ export async function recordUsage(label: string, u: MacUsage, instance?: string,
     sink.calls++;
     sink.tokens += u.tokens;
     sink.costUsd += u.costUsd;
+    if (sink.byLabel) {
+      const entry = (sink.byLabel[label] ??= { calls: 0, costUsd: 0 });
+      entry.calls++;
+      entry.costUsd += u.costUsd;
+    }
   }
   const all = await loadTally();
   const hour = new Date().toISOString().slice(0, 13);

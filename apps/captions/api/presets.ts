@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import type { AuthVars } from "./auth";
 import type { PackOrigin } from "../contracts/packs";
 import { env } from "./lib/env";
+import { ensureDefaults, unseenDefaultPresets } from "./lib/packs";
 
 /**
  * Custom style presets, file-based like users.json:
@@ -64,13 +65,21 @@ export const packPresetStore = { all: () => presets, save: persist };
 
 export const presetsApp = new Hono<{ Variables: AuthVars }>();
 
-/** Presets visible to the caller: all global ones + their own. */
-presetsApp.get("/", (c) => {
+/** Presets visible to the caller: all global ones + their own + any unseen default pack presets (read-only). */
+presetsApp.get("/", async (c) => {
   const user = c.get("user")!;
   const visible = presets.filter(
     (p) => p.scope === "global" || p.owner === user.username
   );
-  return c.json(visible);
+  if (user.role === "visitor") return c.json(visible);
+  const defaults = await unseenDefaultPresets(user.username);
+  if (!defaults.length) return c.json(visible);
+  const seenIds = new Set(visible.map((p) => p.id));
+  const seenKeys = new Set(visible.map((p) => `${p.kind}:${p.name.toLowerCase()}`));
+  const extra = defaults.filter(
+    (p) => !seenIds.has(p.id) && !seenKeys.has(`${p.kind}:${p.name.toLowerCase()}`)
+  );
+  return c.json([...visible, ...extra]);
 });
 
 /**
@@ -91,15 +100,27 @@ presetsApp.post("/", async (c) => {
   const scope: PresetRecord["scope"] =
     user.role === "admin" ? "global" : "user";
 
+  const findExisting = () =>
+    presets.find(
+      (p) =>
+        p.kind === kind &&
+        p.name.toLowerCase() === name.toLowerCase() &&
+        (p.scope === "global"
+          ? user.role === "admin"
+          : p.owner === user.username)
+    );
+
   // same name + kind within the caller's write scope → overwrite
-  const existing = presets.find(
-    (p) =>
-      p.kind === kind &&
-      p.name.toLowerCase() === name.toLowerCase() &&
-      (p.scope === "global"
-        ? user.role === "admin"
-        : p.owner === user.username)
-  );
+  let existing = findExisting();
+  if (!existing) {
+    const matchDefault = (await unseenDefaultPresets(user.username)).find(
+      (p) => p.kind === kind && p.name.toLowerCase() === name.toLowerCase()
+    );
+    if (matchDefault?.from?.pack) {
+      await ensureDefaults(user.username, [matchDefault.from.pack]);
+      existing = findExisting();
+    }
+  }
   if (existing) {
     existing.style = style;
     existing.scope = scope;
@@ -123,9 +144,24 @@ presetsApp.post("/", async (c) => {
 });
 
 /** Delete a preset — admins any, users their own. */
-presetsApp.delete("/:id", (c) => {
+presetsApp.delete("/:id", async (c) => {
   const user = c.get("user")!;
-  const i = presets.findIndex((p) => p.id === c.req.param("id"));
+  const id = c.req.param("id");
+  let i = presets.findIndex((p) => p.id === id);
+  if (i < 0 && user.role !== "visitor") {
+    const matchDefault = (await unseenDefaultPresets(user.username)).find((p) => p.id === id);
+    if (matchDefault?.from?.pack) {
+      await ensureDefaults(user.username, [matchDefault.from.pack]);
+      i = presets.findIndex(
+        (p) =>
+          p.id === id ||
+          (p.owner === user.username &&
+            p.kind === matchDefault.kind &&
+            p.name.toLowerCase() === matchDefault.name.toLowerCase() &&
+            p.from?.pack === matchDefault.from!.pack)
+      );
+    }
+  }
   if (i < 0) return c.json({ error: "Not found" }, 404);
   const p = presets[i];
   if (user.role !== "admin" && p.owner !== user.username) {

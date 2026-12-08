@@ -469,16 +469,20 @@ function withAutoReadDb<T>(fn: (db: DatabaseSync) => T, fallback: T): T {
     return fn(autoDbHandle);
   }
   if (!existsSync(target)) return fallback;
-  const ro = new DatabaseSync(target, { readOnly: true });
+  let ro: DatabaseSync | null = null;
   try {
+    ro = new DatabaseSync(target, { readOnly: true });
+    ro.exec("PRAGMA busy_timeout = 5000;");
     return fn(ro);
   } catch {
     return fallback;
   } finally {
-    try {
-      ro.close();
-    } catch {
-      /* already closed */
+    if (ro) {
+      try {
+        ro.close();
+      } catch {
+        /* already closed */
+      }
     }
   }
 }

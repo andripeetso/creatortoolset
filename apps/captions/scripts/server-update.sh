@@ -119,6 +119,7 @@ env_var() {
       val = substr($0, eq + 1)
       sub(/^[ \t]+/, "", val)
       sub(/[ \t]+$/, "", val)
+      quoted = 0
       if (length(val) >= 2) {
         first = substr(val, 1, 1)
         last = substr(val, length(val), 1)
@@ -126,7 +127,13 @@ env_var() {
           val = substr(val, 2, length(val) - 2)
           sub(/^[ \t]+/, "", val)
           sub(/[ \t]+$/, "", val)
+          quoted = 1
         }
+      }
+      if (!quoted) {
+        if (substr(val, 1, 1) == "#") val = ""
+        else sub(/[ \t]+#.*$/, "", val)
+        sub(/[ \t]+$/, "", val)
       }
       found = val
       has_found = 1

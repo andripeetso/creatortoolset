@@ -78,6 +78,29 @@ vi.mock("./transcribe", async (real) => {
       heard.on ? (async () => void heard.files.push(typeof a[2] === "string" ? a[2] : await a[2]()))() : stuck.model ? Promise.reject(new ModelNotReady("not downloaded")) : m.transcribeVersion(...a),
   };
 });
+const aiHooks = vi.hoisted(() => ({
+  describe: null as ((versionId: string) => Promise<void>) | null,
+  look: null as ((versionId: string) => Promise<void>) | null,
+}));
+vi.mock("./describe", async (real) => {
+  const m = await real<typeof import("./describe")>();
+  return {
+    ...m,
+    describeVersion: (...a: Parameters<typeof m.describeVersion>) => (aiHooks.describe ? aiHooks.describe(a[1]) : m.describeVersion(...a)),
+    describeSlot: (...a: Parameters<typeof m.describeSlot>) => (aiHooks.describe ? () => {} : m.describeSlot(...a)),
+  };
+});
+vi.mock("./shots", async (real) => {
+  const m = await real<typeof import("./shots")>();
+  return {
+    ...m,
+    lookVersion: (...a: Parameters<typeof m.lookVersion>) => (aiHooks.look ? aiHooks.look(a[1]) : m.lookVersion(...a)),
+    needLookRoute: (...a: Parameters<typeof m.needLookRoute>) => {
+      if (!aiHooks.look) (m.needLookRoute as (actor: string | null) => void)(...a);
+    },
+    lookAllowed: (...a: Parameters<typeof m.lookAllowed>) => (aiHooks.look ? Promise.resolve(true) : m.lookAllowed(...a)),
+  };
+});
 
 describe("a transcript of a clip with a proxy", () => {
   it("is made from its proxy's sound, as every reader that only measures a clip, also when the original is here", async () => {
@@ -642,7 +665,7 @@ describe("the lanes' pick", () => {
 
   it("persists learned pace samples to estimate-state.json when worker jobs finish", async () => {
     const { readFileSync } = await import("node:fs");
-    const { clearEstimateState } = await import("./estimate");
+    const { clearEstimateState, flushEstimateState } = await import("./estimate");
     clearEstimateState();
     madeThumb.jpeg = jpegOf(16, 9);
     const srcFile = path.join(dir, "sample-thumb-src.mp4");
@@ -657,6 +680,7 @@ describe("the lanes' pick", () => {
       enqueueJob(d, "lib_a", "ver_est", "thumb", "local");
       const started = Date.now() - 2000;
       expect(await tick(started, ["thumb"])).toBe(true);
+      flushEstimateState();
       const state = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
         learned: { pace: Record<string, { samples: number[] }> };
       };
@@ -668,6 +692,88 @@ describe("the lanes' pick", () => {
       d.prepare("DELETE FROM jobs WHERE version_id = 'ver_est'").run();
       d.prepare("DELETE FROM asset_versions WHERE id = 'ver_est'").run();
       d.prepare("DELETE FROM assets WHERE id = 'ast_est'").run();
+      clearEstimateState();
+    }
+  });
+
+  it("isolates per-job AI cost samples when Mac-provider and API-key describe/look ticks overlap concurrently", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { clearEstimateState, flushEstimateState } = await import("./estimate");
+    const { DESCRIBE_LABEL } = await import("./describe");
+    const { LOOK_LABEL } = await import("./shots");
+    const { recordUsage } = await import("../lib/mac-claude");
+    clearEstimateState();
+    const ids = ["conc_dm", "conc_da", "conc_lm", "conc_la"] as const;
+    for (const v of ids) {
+      const f = path.join(dir, `${v}.mp4`);
+      writeFileSync(f, v);
+      await blobs.put(`libraries/lib_a/v/${v}/src.mp4`, f);
+      d.prepare("INSERT OR REPLACE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_a', 'video', ?, ?, 'local', 1)").run(`ast_${v}`, v, v);
+      d.prepare(
+        `INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at)
+         VALUES (?, ?, 1, ?, 4, ?, '{"duration":30,"vcodec":"h264"}', 'ready', 'local', 1)`,
+      ).run(v, `ast_${v}`, `libraries/lib_a/v/${v}/src.mp4`, `sha_${v}`);
+    }
+    enqueueJob(d, "lib_a", "conc_dm", "describe", "local");
+    enqueueJob(d, "lib_a", "conc_da", "describe", "local");
+    enqueueJob(d, "lib_a", "conc_lm", "look", "local");
+    enqueueJob(d, "lib_a", "conc_la", "look", "local");
+
+    // Synchronize all 4 ticks so they are all in-flight simultaneously before recording usage
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((r) => (releaseBarrier = r));
+    const waitTogether = async () => {
+      if (++arrived === 4) releaseBarrier();
+      await barrier;
+    };
+
+    aiHooks.describe = async (versionId) => {
+      await waitTogether();
+      if (versionId === "conc_dm") {
+        d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES (?, 'ai', 'mac', 'mac-instance', 1)").run(versionId);
+        await recordUsage(DESCRIBE_LABEL, { tokens: 120, costUsd: 0.09 });
+      } else {
+        d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES (?, 'ai', 'api', 'anthropic', 1)").run(versionId);
+        await recordUsage(`${DESCRIBE_LABEL} (API)`, { tokens: 90, costUsd: 0.02 });
+      }
+    };
+    aiHooks.look = async (versionId) => {
+      await waitTogether();
+      if (versionId === "conc_lm") {
+        await recordUsage(LOOK_LABEL, { tokens: 300, costUsd: 0.30 });
+        await recordUsage(LOOK_LABEL, { tokens: 300, costUsd: 0.50 });
+      } else {
+        await recordUsage(`${LOOK_LABEL} (API)`, { tokens: 250, costUsd: 0.18 });
+      }
+    };
+
+    try {
+      const now = Date.now();
+      const results = await Promise.all([
+        tick(now, ["describe"]),
+        tick(now, ["describe"]),
+        tick(now, ["look"]),
+        tick(now, ["look"]),
+      ]);
+      expect(results).toEqual([true, true, true, true]);
+      flushEstimateState();
+      const state = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
+        learned: { cost: Record<string, { samples: number[] }> };
+      };
+      expect(state.learned.cost[DESCRIBE_LABEL]?.samples).toEqual([0.09]);
+      expect(state.learned.cost[`${DESCRIBE_LABEL} (API)`]?.samples).toEqual([0.02]);
+      expect(state.learned.cost[LOOK_LABEL]?.samples).toEqual([0.4]);
+      expect(state.learned.cost[`${LOOK_LABEL} (API)`]?.samples).toEqual([0.18]);
+    } finally {
+      aiHooks.describe = null;
+      aiHooks.look = null;
+      for (const v of ids) {
+        d.prepare("DELETE FROM descriptions WHERE version_id = ?").run(v);
+        d.prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+        d.prepare("DELETE FROM asset_versions WHERE id = ?").run(v);
+        d.prepare("DELETE FROM assets WHERE id = ?").run(`ast_${v}`);
+      }
       clearEstimateState();
     }
   });

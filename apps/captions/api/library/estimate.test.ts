@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import type { Tally } from "../lib/mac-claude";
 
 vi.mock("../ai-complete", async (real) => {
   const m = await real<typeof import("../ai-complete")>();
@@ -33,6 +34,7 @@ const {
   clearEstimateState,
   estimate,
   FILE_STEP_PROFILES,
+  flushEstimateState,
   getTranscriptionRateOverride,
   libraryStatus,
   makeCost,
@@ -544,6 +546,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       for (const usd of [0.1, 0.12, 0.14]) recordEstimateSample({ type: "cost", label: DESCRIBE_LABEL, usd });
 
       // Simulate a full server restart (clear in-memory cache and re-read from DATA_DIR/library/estimate-state.json)
+      flushEstimateState();
       reloadEstimateState();
 
       const warm = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000 });
@@ -555,6 +558,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       // Rolling window stays bounded to 200 samples
       const dgKey = paceMetricKey("transcribe", { table: "transcripts", provider: "deepgram" });
       for (let i = 0; i < 250; i++) recordEstimateSample({ type: "pace", key: dgKey, seconds: i < 50 ? 100 : 12 });
+      flushEstimateState();
       reloadEstimateState();
       const bounded = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
       // Last 200 samples are all 12 s; transcripts lane size is 8, so 8 clips = 12 s
@@ -581,6 +585,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       const before = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
       expect(before.steps.find((s) => s.step === "transcript")).toMatchObject({ route: "deepgram", measured: true });
       expect(before.steps.find((s) => s.step === "transcript")!.seconds).toBeCloseTo(9, 4);
+      flushEstimateState();
       expect(existsSync(statePath)).toBe(false);
 
       // Explicitly recorded samples persist across DB pruning and server restart
@@ -588,6 +593,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       for (let i = 0; i < 3; i++) recordEstimateSample({ type: "pace", key: dgKey, seconds: 9 });
       d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
       d.prepare("DELETE FROM transcripts").run();
+      flushEstimateState();
       reloadEstimateState();
 
       const afterRestart = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
@@ -609,6 +615,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       // Idle progress before any run must not create estimate-state.json
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      flushEstimateState();
       expect(existsSync(statePath)).toBe(false);
 
       // Active run -> completes -> records runEnded once
@@ -616,6 +623,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 1, clips: 1 });
       d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'thumb'").run(Date.now());
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      flushEstimateState();
       expect(existsSync(statePath)).toBe(true);
 
       const savedBefore = readFileSync(statePath, "utf8");
@@ -627,6 +635,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       await new Promise((r) => setTimeout(r, 25));
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      flushEstimateState();
       expect(readFileSync(statePath, "utf8")).toBe(savedBefore);
       expect(statSync(statePath).mtimeMs).toBe(mtimeBefore);
 
@@ -654,6 +663,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
 
       // Per-account override persists across restart and applies to estimate() & makeCost()
       setTranscriptionRateOverride("local", "deepgram", 0.0025);
+      flushEstimateState();
       reloadEstimateState();
       expect(getTranscriptionRateOverride("local", "deepgram")).toBe(0.0025);
       const acctEst = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000 });
@@ -804,6 +814,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       expect(midBeforeRestart.stages?.find((s) => s.kind === "thumb")).toMatchObject({ done: 2, of: 4 });
 
       // Simulate server restart: clear in-memory maps and hydrate from estimate-state.json
+      flushEstimateState();
       reloadEstimateState();
 
       const midAfterRestart = await progress("lib_w4", "local");
@@ -934,6 +945,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
     try {
       // Active toCome-only run writes { versions: [], since } to disk
       expect(await progress("lib_w4", "local")).toMatchObject({ clips: 2, left: 2, share: 0 });
+      flushEstimateState();
       const beforeRestart = JSON.parse(readFileSync(statePath, "utf8")) as {
         runs: Record<string, { versions: string[]; since?: number; ended?: number }>;
       };
@@ -947,6 +959,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       // Incoming clips finish before any jobs appear -> left drops to 0
       folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobatics", { files: 2, adding: 0 });
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0, share: 0 });
+      flushEstimateState();
 
       const afterEnd = JSON.parse(readFileSync(statePath, "utf8")) as {
         runs: Record<string, { versions: string[]; since?: number; ended?: number }>;
@@ -959,6 +972,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
       const mtimeAfterEnd = statSync(statePath).mtimeMs;
       await new Promise((r) => setTimeout(r, 25));
       expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      flushEstimateState();
       expect(readFileSync(statePath, "utf8")).toBe(savedAfterEnd);
       expect(statSync(statePath).mtimeMs).toBe(mtimeAfterEnd);
 
@@ -976,15 +990,50 @@ describe("Wave 4 estimate accuracy fixes", () => {
     }
   });
 
+  it("does not rewrite estimate-state.json on repeated toCome-only progress polls and coalesces debounced writes", async () => {
+    const { existsSync, readFileSync, statSync } = await import("node:fs");
+    const { ESTIMATE_PERSIST_DEBOUNCE_MS } = await import("./estimate-state");
+    const statePath = path.join(dir, "library", "estimate-state.json");
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    watchedFolders.set("lib_w4", new Set(["/Volumes/Card/TinyAcrobaticsPoll"]));
+    folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobaticsPoll", { files: 4, adding: 4 });
+    try {
+      // First toCome-only poll schedules a debounced write (no sync disk write on the hot path)
+      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 4, left: 4, share: 0 });
+      expect(existsSync(statePath)).toBe(false);
+      // Wait for the debounced async write to land on disk
+      await new Promise((r) => setTimeout(r, ESTIMATE_PERSIST_DEBOUNCE_MS + 100));
+      expect(existsSync(statePath)).toBe(true);
+
+      const savedOnce = readFileSync(statePath, "utf8");
+      const mtimeOnce = statSync(statePath).mtimeMs;
+      const sinceOnce = (JSON.parse(savedOnce) as { runs: Record<string, { since?: number }> }).runs.lib_w4?.since;
+      expect(typeof sinceOnce).toBe("number");
+
+      // Repeated toCome-only polls must keep the exact same runSince and avoid rewriting estimate-state.json
+      await new Promise((r) => setTimeout(r, 25));
+      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 4, left: 4, share: 0 });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 4, left: 4, share: 0 });
+      flushEstimateState();
+      expect(readFileSync(statePath, "utf8")).toBe(savedOnce);
+      expect(statSync(statePath).mtimeMs).toBe(mtimeOnce);
+    } finally {
+      folderWalks.clear();
+      watchedFolders.clear();
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      clearEstimateState();
+    }
+  });
+
   it("persists learned pace, lookPace, and AI cost samples from completed worker jobs across restarts", async () => {
-    const { recordUsage } = await import("../lib/mac-claude");
-    const { LOOK_LABEL } = await import("./shots");
+    const { recordUsage, tallyInto } = await import("../lib/mac-claude");
     clearEstimateState();
     d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
     d.prepare("DELETE FROM transcripts WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
     d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
     try {
-      const since = Date.now() - 2 * 3_600_000;
       const doneRow = (versionId: string, kind: string, startedAt: number, doneAt: number, claim: string) => {
         const res = d
           .prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at, claim_id) VALUES ('lib_w4', ?, ?, 'done', 'local', ?, ?, ?)")
@@ -995,24 +1044,19 @@ describe("Wave 4 estimate accuracy fixes", () => {
       // 3 deepgram transcribe completions (7s each) + 3 look completions (30s for 60s video => 0.5 s/s) + 3 describe provider completions (14s + $0.08 each)
       for (const [idx, v] of (["wv1", "wv2", "wv3"] as const).entries()) {
         d.prepare("INSERT INTO transcripts (version_id, provider, language, text, segments, created_at) VALUES (?, 'deepgram', 'en', '', '[]', 1)").run(v);
-        await recordJobEstimateSamples(d, doneRow(v, "transcribe", 10_000 + idx * 1000, 17_000 + idx * 1000, `c-tr-${idx}`));
+        recordJobEstimateSamples(d, doneRow(v, "transcribe", 10_000 + idx * 1000, 17_000 + idx * 1000, `c-tr-${idx}`));
 
-        const lookBefore = new Map<string, { calls: number; usd: number }>([
-          [LOOK_LABEL, { calls: 0, usd: 0 }],
-          [`${LOOK_LABEL} (API)`, { calls: 0, usd: 0 }],
-        ]);
-        await recordJobEstimateSamples(d, doneRow(v, "look", 20_000, 50_000, `c-lk-${idx}`), lookBefore, since);
+        const lookSink: Tally = { calls: 0, tokens: 0, costUsd: 0, byLabel: {} };
+        recordJobEstimateSamples(d, doneRow(v, "look", 20_000, 50_000, `c-lk-${idx}`), lookSink.byLabel);
 
         d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES (?, 'ai', 'clip', 'mac-instance', 1)").run(v);
-        const descBefore = new Map<string, { calls: number; usd: number }>([
-          [DESCRIBE_LABEL, { calls: idx, usd: idx * 0.08 }],
-          [`${DESCRIBE_LABEL} (API)`, { calls: 0, usd: 0 }],
-        ]);
-        await recordUsage(DESCRIBE_LABEL, { tokens: 100, costUsd: 0.08 });
-        await recordJobEstimateSamples(d, doneRow(v, "describe", 30_000, 44_000, `c-ds-${idx}`), descBefore, since);
+        const descSink: Tally = { calls: 0, tokens: 0, costUsd: 0, byLabel: {} };
+        await tallyInto(descSink, () => recordUsage(DESCRIBE_LABEL, { tokens: 100, costUsd: 0.08 }));
+        recordJobEstimateSamples(d, doneRow(v, "describe", 30_000, 44_000, `c-ds-${idx}`), descSink.byLabel);
       }
 
       // Verify estimate-state.json recorded all three learned sample types on disk
+      flushEstimateState();
       const { readFileSync } = await import("node:fs");
       const saved = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
         learned: {
@@ -1044,6 +1088,78 @@ describe("Wave 4 estimate accuracy fixes", () => {
       d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
       d.prepare("DELETE FROM transcripts WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
       d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
+      clearEstimateState();
+    }
+  });
+
+  it("isolates per-job AI cost samples under overlapping Mac-provider and API-key describe/look jobs without cross-contamination", async () => {
+    const { recordUsage, tallyInto } = await import("../lib/mac-claude");
+    const { LOOK_LABEL } = await import("./shots");
+    clearEstimateState();
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2')").run();
+    try {
+      const doneRow = (versionId: string, kind: string, claim: string) => {
+        const res = d
+          .prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at, claim_id) VALUES ('lib_w4', ?, ?, 'done', 'local', 1000, 5000, ?)")
+          .run(versionId, kind, claim);
+        return { id: Number(res.lastInsertRowid), kind, version_id: versionId, claim_id: claim };
+      };
+      d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES ('wv1', 'ai', 'a', 'mac-instance', 1), ('wv2', 'ai', 'b', 'anthropic', 1)").run();
+
+      const macDescSink: Tally = { calls: 0, tokens: 0, costUsd: 0, byLabel: {} };
+      const apiDescSink: Tally = { calls: 0, tokens: 0, costUsd: 0, byLabel: {} };
+      const macLookSink: Tally = { calls: 0, tokens: 0, costUsd: 0, byLabel: {} };
+      const apiLookSink: Tally = { calls: 0, tokens: 0, costUsd: 0, byLabel: {} };
+
+      // Run all four jobs concurrently with interleaved async awaits and recordUsage calls
+      await Promise.all([
+        tallyInto(macDescSink, async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          await recordUsage(DESCRIBE_LABEL, { tokens: 100, costUsd: 0.11 });
+          recordJobEstimateSamples(d, doneRow("wv1", "describe", "c-mac-d"), macDescSink.byLabel);
+        }),
+        tallyInto(apiDescSink, async () => {
+          await recordUsage(`${DESCRIBE_LABEL} (API)`, { tokens: 80, costUsd: 0.03 });
+          await new Promise((r) => setTimeout(r, 15));
+          recordJobEstimateSamples(d, doneRow("wv2", "describe", "c-api-d"), apiDescSink.byLabel);
+        }),
+        tallyInto(macLookSink, async () => {
+          await recordUsage(LOOK_LABEL, { tokens: 500, costUsd: 0.40 });
+          await new Promise((r) => setTimeout(r, 5));
+          await recordUsage(LOOK_LABEL, { tokens: 500, costUsd: 0.60 });
+          recordJobEstimateSamples(d, doneRow("wv3", "look", "c-mac-l"), macLookSink.byLabel);
+        }),
+        tallyInto(apiLookSink, async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          await recordUsage(`${LOOK_LABEL} (API)`, { tokens: 400, costUsd: 0.25 });
+          recordJobEstimateSamples(d, doneRow("wv4", "look", "c-api-l"), apiLookSink.byLabel);
+        }),
+      ]);
+
+      // Each sink captured ONLY its own exact label/calls/costUsd
+      expect(macDescSink.byLabel).toEqual({ [DESCRIBE_LABEL]: { calls: 1, costUsd: 0.11 } });
+      expect(apiDescSink.byLabel).toEqual({ [`${DESCRIBE_LABEL} (API)`]: { calls: 1, costUsd: 0.03 } });
+      expect(macLookSink.byLabel).toEqual({ [LOOK_LABEL]: { calls: 2, costUsd: 1.0 } });
+      expect(apiLookSink.byLabel).toEqual({ [`${LOOK_LABEL} (API)`]: { calls: 1, costUsd: 0.25 } });
+
+      flushEstimateState();
+      const { readFileSync } = await import("node:fs");
+      const saved = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
+        learned: { cost: Record<string, { samples: number[] }> };
+      };
+      // Exactly 1 sample per job/label (no double-counting or cross-label pollution)
+      expect(saved.learned.cost[DESCRIBE_LABEL]?.samples).toHaveLength(1);
+      expect(saved.learned.cost[DESCRIBE_LABEL]!.samples[0]).toBeCloseTo(0.11, 6);
+      expect(saved.learned.cost[`${DESCRIBE_LABEL} (API)`]?.samples).toHaveLength(1);
+      expect(saved.learned.cost[`${DESCRIBE_LABEL} (API)`]!.samples[0]).toBeCloseTo(0.03, 6);
+      expect(saved.learned.cost[LOOK_LABEL]?.samples).toHaveLength(1);
+      expect(saved.learned.cost[LOOK_LABEL]!.samples[0]).toBeCloseTo(0.5, 6);
+      expect(saved.learned.cost[`${LOOK_LABEL} (API)`]?.samples).toHaveLength(1);
+      expect(saved.learned.cost[`${LOOK_LABEL} (API)`]!.samples[0]).toBeCloseTo(0.25, 6);
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2')").run();
       clearEstimateState();
     }
   });

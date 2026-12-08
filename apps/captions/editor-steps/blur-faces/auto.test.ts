@@ -839,5 +839,20 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
     // The queued job survived untouched and can be freshly claimed
     expect(autoJobs.claim(mac)?.id).toBe(claimed.id);
   });
+
+  it("read paths return fallbacks instead of throwing when auto.db is corrupt or unreadable", async () => {
+    await settings({});
+    await resetAuto();
+    mkdirSync(autoDir(), { recursive: true });
+    writeFileSync(path.join(autoDir(), "auto.db"), "corrupt-not-sqlite-header");
+
+    const res = await call("GET", "/auto");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { running: string[]; failed: unknown[] };
+    expect(body.running).toEqual([]);
+    expect(body.failed).toEqual([]);
+    expect(autoJobs.waits("ana", "mac-1")).toBe(false);
+    expect(autoJobs.preparing("lib_a")).toEqual([]);
+  });
 });
 

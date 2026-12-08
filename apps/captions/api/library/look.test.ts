@@ -18,7 +18,7 @@ vi.mock("./media/run", async (importOriginal) => {
   };
 });
 
-import { withSignal } from "./media/run";
+import { ffmpegSlot, runMediaTool, withSignal } from "./media/run";
 import { blurOf, cameraOf, lookPrompt, measuresOf, parseShowinfoPtsLine, pictureHash, projOf, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, SHAKE_BURST_BAD, SHAKE_OK, shiftOf, shotsOf, stretchSheetsSequential, zoomOf, type PictureRead } from "./look";
 import { MIGRATIONS } from "./schema";
 import { setUserLine, storeStretches, stretchesOf } from "./stretches";
@@ -370,6 +370,49 @@ describe("lookPrompt", () => {
       expect(seenSignal).toBe(active.signal);
     } finally {
       mediaRunOverride.runMediaTool = null;
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("short-circuits pre-aborted jobSignal immediately without waiting on a saturated ffmpegSlot", async () => {
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    process.env.FFMPEG_CONCURRENCY = "1";
+    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+    mkdirSync(scratch, { recursive: true });
+    const outDir = mkdtempSync(path.join(scratch, "look-slot-abort-"));
+    let releaseSlot!: () => void;
+    const held = ffmpegSlot(() => new Promise<void>((r) => (releaseSlot = r)), false);
+    const raceNotHung = <T>(p: Promise<T>) =>
+      Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error("blocked on ffmpegSlot")), 500))]);
+    try {
+      const preAborted = new AbortController();
+      const abortErr = new Error("job cancelled before slot");
+      preAborted.abort(abortErr);
+
+      // runMediaTool resolves immediately with aborted: true without waiting on the occupied heavy slot
+      const toolRes = await raceNotHung(
+        withSignal(preAborted.signal, () => runMediaTool(["-version"], { soon: false })),
+      );
+      expect(toolRes).toEqual({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true });
+
+      // stretchSheetsSequential also short-circuits before queueing into ffmpegSlot
+      await expect(
+        raceNotHung(
+          withSignal(preAborted.signal, () =>
+            stretchSheetsSequential("nonexistent.mp4", [{ a: 0, b: 3 }], 3, true, [path.join(outDir, "sheet-0.jpg")]),
+          ),
+        ),
+      ).rejects.toMatchObject({ name: "AbortError", message: "ffmpeg sequential decode aborted" });
+
+      // readPicture falls back to jobSignal() and short-circuits before cutModel() / ffmpegSlot
+      await expect(
+        raceNotHung(withSignal(preAborted.signal, () => readPicture("nonexistent.mp4", 25))),
+      ).rejects.toBe(abortErr);
+    } finally {
+      releaseSlot();
+      await held;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
       rmSync(outDir, { recursive: true, force: true });
     }
   });

@@ -530,4 +530,57 @@ describe("SQLite-backed NLE bridge queue", () => {
       await app.request("/api/assistant/stop", json({ reply: replyId }, { cookie: memberCookie }));
     }
   });
+
+  it("waits cleanly through a brief SQLite write lock during openBridgeDb instead of falling back to in-memory queue", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { reconcileNleBridge, resetNleBridgeForTest } = await import("./nle-bridge");
+
+    // Ensure DB file and schema exist, seed an expired row, then close our handle to force a fresh openBridgeDb()
+    reconcileNleBridge();
+    const dbPath = path.join(process.env.DATA_DIR!, "editor", "nle-bridge.db");
+    const seed = new DatabaseSync(dbPath);
+    try {
+      seed
+        .prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', 1, 2)")
+        .run("expired-lock-test", "nle-ana", CLIENT, "{}");
+    } finally {
+      seed.close();
+    }
+    resetNleBridgeForTest();
+
+    const ready = new Int32Array(new SharedArrayBuffer(4));
+    const workerCode = `
+      import { workerData } from "node:worker_threads";
+      import { DatabaseSync } from "node:sqlite";
+      const d = new DatabaseSync(workerData.dbPath);
+      d.exec("BEGIN EXCLUSIVE");
+      const view = new Int32Array(workerData.ready);
+      Atomics.store(view, 0, 1);
+      Atomics.notify(view, 0);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+      d.exec("COMMIT");
+      d.close();
+    `;
+    const worker = new Worker(workerCode, { eval: true, workerData: { dbPath, ready: ready.buffer } });
+    const workerDone = new Promise<void>((resolve, reject) => {
+      worker.on("error", reject);
+      worker.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`worker exited ${code}`))));
+    });
+    while (Atomics.load(ready, 0) === 0) {
+      Atomics.wait(ready, 0, 0, 50);
+    }
+
+    // With busy_timeout = 2000 (previously 100), openBridgeDb waits out the 250ms exclusive lock and prunes the expired row on disk
+    reconcileNleBridge(10);
+    await workerDone;
+
+    const inspect = new DatabaseSync(dbPath);
+    try {
+      const row = inspect.prepare("SELECT id FROM nle_asks WHERE id = ?").get("expired-lock-test");
+      expect(row).toBeUndefined();
+    } finally {
+      inspect.close();
+    }
+  });
 });

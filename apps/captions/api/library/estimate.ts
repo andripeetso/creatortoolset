@@ -20,6 +20,7 @@ import { pluginDeviceJobs, type DeviceJobSlot } from "../lib/plugin";
 import {
   clearEstimateState,
   ensureEstimateState,
+  flushEstimateState,
   learnedAverage,
   persistEstimateState,
   pushLearnedSample,
@@ -28,7 +29,7 @@ import {
   type TranscriptionPricingProvider,
 } from "./estimate-state";
 
-export { clearEstimateState, reloadEstimateState, type TranscriptionPricingProvider };
+export { clearEstimateState, flushEstimateState, reloadEstimateState, type TranscriptionPricingProvider };
 
 /**
  * How much processing clips will take, before they go in, and how much is left (GET /api/library/:id/estimate and
@@ -806,9 +807,10 @@ export async function progress(libraryId: string, username: string): Promise<Pro
   live.madeRuns.set(libraryId, madeRunBySlot);
   const allMadeVersions = [...madeRunBySlot.values()].flatMap((s) => [...s.versions]);
   // a clip blurred in this run and analyzed now is the same run
-  if (!coming.length && ![...run, ...allMadeVersions].some((v) => open.some((o) => o.v === v) || flying.includes(v))) {
+  if ((run.size > 0 || allMadeVersions.length > 0) && !coming.length && ![...run, ...allMadeVersions].some((v) => open.some((o) => o.v === v) || flying.includes(v))) {
     run.clear();
     madeRunBySlot.clear();
+    live.runSince.delete(libraryId);
   }
   for (const s of pluginSlots) {
     const slotComing = s.items.filter((m) => !m.failed && !m.waiting && comingSet.has(m.versionId)).map((m) => m.versionId);
@@ -818,7 +820,7 @@ export async function progress(libraryId: string, username: string): Promise<Pro
     for (const v of slotComing) entry.versions.add(v);
     madeRunBySlot.set(s.key, entry);
   }
-  if (!run.size) live.runSince.set(libraryId, Math.max(Date.now() - 60_000, live.runEnded.get(libraryId) ?? 0));
+  if (!run.size && !live.runSince.has(libraryId)) live.runSince.set(libraryId, Math.max(Date.now() - 60_000, live.runEnded.get(libraryId) ?? 0));
   for (const { v } of open) run.add(v);
   for (const v of flying) run.add(v);
   persistEstimateState();

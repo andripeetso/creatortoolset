@@ -14,7 +14,7 @@ import { claimJob, defer, enqueueJob, extendLease, finishJob, firstClips, graceH
 import { ModelNotReady } from "../lib/device-transcribe";
 import { ComputerOff } from "../lib/computer-transcribe";
 import { AiProviderError } from "../ai-complete";
-import { MacClaudeError, macUsageSince, usageIn, wakeEditorPolls } from "../lib/mac-claude";
+import { MacClaudeError, tallyInto, usageIn, wakeEditorPolls, type Tally } from "../lib/mac-claude";
 import { limitLine } from "../../contracts/plans";
 import { hostsOriginals, hostsProxies, SOUNDS } from "../../contracts/library";
 import { tagSoundType } from "./sfx-type";
@@ -388,30 +388,12 @@ export function releaseRunningJobs(now = Date.now()): void {
 /** The month this server last woke budget-parked jobs in (tick). */
 let budgetMonth = "";
 
-/** Sums calls and API-equivalent USD for the given usage labels since `since` (ms). */
-async function usageTotals(labels: readonly string[], since: number): Promise<Map<string, { calls: number; usd: number }>> {
-  const tally = await macUsageSince(since);
-  const out = new Map<string, { calls: number; usd: number }>();
-  for (const label of labels) out.set(label, { calls: 0, usd: 0 });
-  for (const hour of Object.values(tally)) {
-    for (const label of labels) {
-      const entry = hour[label];
-      if (!entry) continue;
-      const cur = out.get(label)!;
-      cur.calls += entry.calls ?? 0;
-      cur.usd += entry.costUsd ?? 0;
-    }
-  }
-  return out;
-}
-
 /** Persists learned pace, lookPace, and AI cost samples for a completed library job without GET-path disk writes. */
-export async function recordJobEstimateSamples(
+export function recordJobEstimateSamples(
   db: ReturnType<typeof libraryDb>,
   job: Pick<JobRow, "id" | "kind" | "version_id" | "claim_id">,
-  costBefore?: Map<string, { calls: number; usd: number }> | null,
-  costWindowSince?: number,
-): Promise<void> {
+  byLabel?: Record<string, { calls: number; costUsd: number }> | null,
+): void {
   const finished = db
     .prepare("SELECT started_at, done_at FROM jobs WHERE id = ? AND state = 'done' AND claim_id IS ?")
     .get(job.id, job.claim_id ?? null) as { started_at: number | null; done_at: number | null } | undefined;
@@ -475,16 +457,12 @@ export async function recordJobEstimateSamples(
     }
   }
 
-  if (costBefore && costWindowSince !== undefined && (job.kind === "describe" || job.kind === "look")) {
-    const labels = [...costBefore.keys()];
-    const costAfter = await usageTotals(labels, costWindowSince);
+  if (byLabel && (job.kind === "describe" || job.kind === "look")) {
+    const labels = job.kind === "describe" ? [DESCRIBE_LABEL, `${DESCRIBE_LABEL} (API)`] : [LOOK_LABEL, `${LOOK_LABEL} (API)`];
     for (const label of labels) {
-      const before = costBefore.get(label)!;
-      const after = costAfter.get(label)!;
-      const deltaCalls = after.calls - before.calls;
-      const deltaUsd = after.usd - before.usd;
-      if (deltaCalls > 0 && deltaUsd >= 0) {
-        recordEstimateSample({ type: "cost", label, usd: deltaUsd / deltaCalls });
+      const entry = byLabel[label];
+      if (entry && entry.calls > 0 && Number.isFinite(entry.costUsd) && entry.costUsd >= 0) {
+        recordEstimateSample({ type: "cost", label, usd: entry.costUsd / entry.calls });
       }
     }
   }
@@ -523,16 +501,14 @@ export async function tick(now = Date.now(), kinds: readonly string[] = LANES.fl
   try {
     // a job runs in no request: its AI calls count under its library's workspace (Settings → Usage)
     const workspace = ON_AI.includes(job.kind) ? await workspaceIdOf(db, job.version_id ?? "").catch(() => undefined) : undefined;
-    const costWindowSince = Date.now() - 2 * 3_600_000;
-    const costBefore = ON_AI.includes(job.kind)
-      ? await usageTotals(
-          job.kind === "describe" ? [DESCRIBE_LABEL, `${DESCRIBE_LABEL} (API)`] : [LOOK_LABEL, `${LOOK_LABEL} (API)`],
-          costWindowSince,
-        ).catch(() => null)
-      : null;
-    await usageIn(workspace, () => run(job));
+    const sink: Tally | undefined = ON_AI.includes(job.kind) ? { calls: 0, tokens: 0, costUsd: 0, byLabel: {} } : undefined;
+    await usageIn(workspace, () => (sink ? tallyInto(sink, () => run(job)) : run(job)));
     finishJob(db, job.id, true, undefined, Math.max(now, Date.now()), "jobs", job.claim_id); // its end, so done_at - started_at is how long it took
-    await recordJobEstimateSamples(db, job, costBefore, costWindowSince).catch(() => {});
+    try {
+      recordJobEstimateSamples(db, job, sink?.byLabel);
+    } catch {
+      // estimate sample persistence is best-effort
+    }
     if (ON_AI.includes(job.kind)) releaseLimit(db, job.actor);
   } catch (e) {
     if (e instanceof NeedsKey) {

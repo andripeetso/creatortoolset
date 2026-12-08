@@ -285,4 +285,51 @@ describe("createPieceSaveQueue", () => {
     expect(await pA).toBe(true);
     expect(await queues.get("session-a")!.whenIdle()).toBe(true);
   });
+
+  it("only seeds initialBase when the piece queue is idle so Save 2 cannot overwrite Save 1's undefined base", async () => {
+    const queue = createPieceSaveQueue<string>();
+    const seen: Array<{ save: number; base: string | undefined }> = [];
+    const gate = deferred<void>();
+
+    // Save 1 starts with initialBase = undefined (prevCount === 0)
+    const p1 = queue.enqueue(
+      "doc-1",
+      async (base) => {
+        seen.push({ save: 1, base });
+        await gate.promise;
+        return false; // does not advance base
+      },
+      undefined,
+    );
+
+    // Save 2 arrives while Save 1 is in-flight (prevCount === 1) with a non-undefined initialBase
+    const p2 = queue.enqueue(
+      "doc-1",
+      async (base) => {
+        seen.push({ save: 2, base });
+        return true;
+      },
+      "stale-base",
+    );
+
+    gate.resolve();
+    expect(await p1).toBe(false);
+    expect(await p2).toBe(true);
+    expect(seen).toEqual([
+      { save: 1, base: undefined },
+      { save: 2, base: undefined },
+    ]);
+
+    // Once idle again (prevCount === 0), a new save seeds its initialBase normally
+    const afterIdle: Array<string | undefined> = [];
+    await queue.enqueue(
+      "doc-1",
+      async (base) => {
+        afterIdle.push(base);
+        return true;
+      },
+      "fresh-base",
+    );
+    expect(afterIdle).toEqual(["fresh-base"]);
+  });
 });

@@ -314,7 +314,7 @@ function sfxItemsMix(tl: Timeline, items: Item[], files: Record<string, string>,
     const src = tl.sources[it.src]!;
     inputs.push("-ss", (it.in / src.fps).toFixed(6), "-i", files[it.src]!);
     const fades = fadeFilter(it, 0, it.len, tl.fps, true).map((f) => `${f},`).join("");
-    const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
+    const spd = typeof it.speed === "number" ? Math.min(1000, safeStretchSpeed(it.speed)) : 1;
     const tempo = spd !== 1 ? atempo(spd) : [];
     const speed = tempo.length ? `${tempo.join(",")},` : "";
     const gain = gainFilter(it as RenderItem, it.in, src.fps * spd, it.len / tl.fps);
@@ -399,7 +399,7 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
     const it = rawIt as RenderItem;
     const src = tl.sources[it.src]!;
     const still = isStillSource(src);
-    const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 && it.speed !== 1 ? it.speed : 1;
+    const spd = typeof it.speed === "number" ? safeStretchSpeed(it.speed) : 1;
     // a frame more than the clip is read, then cut to the frame (trim): a source at another rate never ends one short
     inputs.push(...alphaDecoderArgs(src, files[it.src]!), ...(still ? [] : ["-ss", (it.in / src.fps).toFixed(6), "-t", secs(Math.ceil((it.len + 1) * spd))]), "-i", files[it.src]!);
     // truly opaque full-frame overlays replace what's under them; anything with alpha, fade, opacity, crop, rot, blend, keys or partial framing sits over

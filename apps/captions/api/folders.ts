@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { AuthVars } from "./auth";
@@ -39,8 +39,8 @@ const SHARE_INDEX_SCHEMA = `
   CREATE TABLE IF NOT EXISTS folder_index_files (
     tool     TEXT NOT NULL,
     username TEXT NOT NULL,
-    mtime_ms REAL NOT NULL,
-    size     INTEGER NOT NULL,
+    mtime_ms REAL NOT NULL DEFAULT 0,
+    size     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (tool, username)
   );
   CREATE TABLE IF NOT EXISTS folder_index_meta (
@@ -90,7 +90,6 @@ function replaceUserSharesInIndex(
   tool: FolderTool,
   username: string,
   data: ToolFolders,
-  fileStat?: { mtimeMs: number; size: number } | null,
 ): void {
   const db = shareIndexDb();
   db.exec("BEGIN IMMEDIATE");
@@ -107,10 +106,9 @@ function replaceUserSharesInIndex(
       }
     }
     db.prepare(`
-      INSERT INTO folder_index_files (tool, username, mtime_ms, size)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(tool, username) DO UPDATE SET mtime_ms = excluded.mtime_ms, size = excluded.size
-    `).run(tool, username, fileStat?.mtimeMs ?? Date.now(), fileStat?.size ?? -1);
+      INSERT OR IGNORE INTO folder_index_files (tool, username, mtime_ms, size)
+      VALUES (?, ?, 0, 0)
+    `).run(tool, username);
     db.exec("COMMIT");
   } catch (err) {
     try {
@@ -133,16 +131,14 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
     const db = shareIndexDb();
     const dir = path.join(env.dataDir, "folders", tool);
     const files = await readdir(dir).catch(() => [] as string[]);
-    const updated: { username: string; data: ToolFolders; mtimeMs: number; size: number }[] = [];
+    const updated: { username: string; data: ToolFolders }[] = [];
     for (const file of files) {
       const username = file.endsWith(".json") ? file.slice(0, -5) : "";
       if (!USER.test(username)) continue;
-      const st = await stat(fileOf(tool, username)).catch(() => null);
-      if (!st || !st.isFile()) continue;
       // one person's unreadable file must not hide everyone else's shared folders
       const data = await read(tool, username).catch(() => null);
       if (!data) continue;
-      updated.push({ username, data, mtimeMs: st.mtimeMs, size: st.size });
+      updated.push({ username, data });
     }
 
     db.exec("BEGIN IMMEDIATE");
@@ -154,7 +150,7 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
       `);
       const insFile = db.prepare(`
         INSERT OR IGNORE INTO folder_index_files (tool, username, mtime_ms, size)
-        VALUES (?, ?, ?, ?)
+        VALUES (?, ?, 0, 0)
       `);
       for (const item of updated) {
         // Skip users already written live via replaceUserSharesInIndex so concurrent creates/deletes aren't clobbered.
@@ -164,7 +160,7 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
             insShare.run(tool, f.share, item.username, f.id);
           }
         }
-        insFile.run(tool, item.username, item.mtimeMs, item.size);
+        insFile.run(tool, item.username);
       }
       db.prepare(
         "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
@@ -217,8 +213,13 @@ export async function read(tool: FolderTool, username: string): Promise<ToolFold
 async function save(tool: FolderTool, username: string, data: ToolFolders) {
   const file = fileOf(tool, username);
   await writeJsonAtomic(file, data);
-  const st = await stat(file).catch(() => null);
-  replaceUserSharesInIndex(tool, username, data, st ? { mtimeMs: st.mtimeMs, size: st.size } : null);
+  if (SHAREABLE_TOOLS.includes(tool)) {
+    try {
+      replaceUserSharesInIndex(tool, username, data);
+    } catch (err) {
+      console.warn(`[folders] failed to update share index for ${tool}/${username}: ${(err as Error).message}`);
+    }
+  }
 }
 
 // one writer per file: every change reads, changes and writes the whole file. Exported for a plug-in that files its own
@@ -414,14 +415,18 @@ function lookupShareIndexReadOnly(tool: FolderTool, token: string): { username: 
     return query(shareIndexDbHandle);
   }
   if (!existsSync(target)) return null;
-  const ro = new DatabaseSync(target, { readOnly: true });
+  let ro: DatabaseSync | null = null;
   try {
+    ro = new DatabaseSync(target, { readOnly: true });
+    ro.exec("PRAGMA busy_timeout = 5000;");
     return query(ro);
   } finally {
-    try {
-      ro.close();
-    } catch {
-      /* already closed */
+    if (ro) {
+      try {
+        ro.close();
+      } catch {
+        /* already closed */
+      }
     }
   }
 }

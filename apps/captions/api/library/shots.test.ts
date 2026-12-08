@@ -596,4 +596,39 @@ describe("sheets and picture hashes", () => {
       }
     }
   });
+
+  it("propagates jobSignal from lookVersion into readPicture and short-circuits immediately when pre-aborted", async () => {
+    const { lookVersion } = await import("./shots");
+    const { ffmpegSlot, withSignal } = await import("./media/run");
+    const v = await seed("ast-look-abort");
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    process.env.FFMPEG_CONCURRENCY = "1";
+    let releaseSlot!: () => void;
+    const held = ffmpegSlot(() => new Promise<void>((r) => (releaseSlot = r)), false);
+    try {
+      const ac = new AbortController();
+      const abortErr = new Error("look cancelled before readPicture");
+      ac.abort(abortErr);
+      await expect(
+        Promise.race([
+          withSignal(ac.signal, () =>
+            lookVersion(
+              libraryDb(),
+              v,
+              async () => cuts,
+              { duration: 20, width: 160, height: 90, fps: 10, rotation: 0, format: "mp4", vcodec: "h264", pixFmt: "yuv420p", acodec: "" },
+              "local",
+              path.join(dir, "scratch"),
+            ),
+          ),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("blocked on ffmpegSlot")), 500)),
+        ]),
+      ).rejects.toBe(abortErr);
+    } finally {
+      releaseSlot();
+      await held;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
+    }
+  });
 });

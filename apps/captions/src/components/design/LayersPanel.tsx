@@ -55,6 +55,7 @@ export function LayersPanel({
   selected,
   framed,
   framedIds,
+  locked = false,
   onPick,
   onPoint,
   onPage,
@@ -71,6 +72,7 @@ export function LayersPanel({
   framed: boolean;
   /** every picked frame, by id */
   framedIds: readonly string[];
+  locked?: boolean;
   onPick: (at: number, ids: string[], framed?: boolean, frames?: string[]) => void;
   /** the layer the pointer is on, for the canvas to outline */
   onPoint: (id: string | null) => void;
@@ -102,10 +104,10 @@ export function LayersPanel({
   const [renaming, setRenaming] = useState<string | null>(null);
   useEffect(() => {
     const p = pages[at];
-    if (renameAsk && p) setRenaming(selected.length === 1 ? `l:${p.id}:${selected[0]}` : framed ? `p:${p.id}` : null);
+    if (!locked && renameAsk && p) setRenaming(selected.length === 1 ? `l:${p.id}:${selected[0]}` : framed ? `p:${p.id}` : null);
     // only a new ask renames
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [renameAsk]);
+  }, [renameAsk, locked]);
   const [drop, setDrop] = useState<Drop | null>(null);
   const dropped = useRef(false);
   const dragging = useRef(false);
@@ -170,7 +172,7 @@ export function LayersPanel({
    * those, WebKit gives the next press no pointerdown, and the canvas would miss a click (found in a real browser).
    */
   const dragRow = (e: React.PointerEvent, fits: (key: string) => boolean | "into", done: (to: Drop) => void) => {
-    if (e.button !== 0) return;
+    if (locked || e.button !== 0) return;
     const x0 = e.clientX;
     const y0 = e.clientY;
     let to: Drop | null = null;
@@ -239,6 +241,7 @@ export function LayersPanel({
             aria-label={layerName(l)}
             aria-selected={on}
             onPointerDown={(e) =>
+              !locked &&
               !owner &&
               dragRow(
                 e,
@@ -268,7 +271,7 @@ export function LayersPanel({
               const mine = k === at && selected.length && parentOf(p.layers, selected[0]!)?.id === parentOf(p.layers, l.id)?.id ? selected : [];
               onPick(k, e.shiftKey || e.metaKey || e.ctrlKey ? (mine.includes(l.id) ? mine.filter((id) => id !== l.id) : [...mine, l.id]) : [l.id]);
             }}
-            onDoubleClick={() => !owner && setRenaming(key)}
+            onDoubleClick={() => !locked && !owner && setRenaming(key)}
             className={cn(ROW, on ? ON : "hover:bg-zinc-500/10", (l.hidden || !own) && "text-zinc-500")}
             style={indent}
           >
@@ -280,13 +283,13 @@ export function LayersPanel({
             <span data-icon onDoubleClick={zoomOn(k, l.id)} className="flex shrink-0" {...(l.mask && !combined ? { title: "Mask" } : cut.has(l.id) ? { "data-masked": "" } : {})}>
               <Icon className={cn("h-3 w-3 shrink-0", isMain(l) || isInstance(l) ? "text-[#9747ff]" : "text-zinc-500 dark:text-[#b3b3b3]")} />
             </span>
-            {renaming === key ? rename(layerName(l), (name) => set({ name: name || undefined })) : <span className="min-w-0 flex-1 truncate">{layerName(l)}</span>}
+            {!locked && renaming === key ? rename(layerName(l), (name) => set({ name: name || undefined })) : <span className="min-w-0 flex-1 truncate">{layerName(l)}</span>}
             {/* shown while designing only: never in a saved picture, a thumbnail or a video */}
             {l.reference && <span title="Shown while designing only, never in an export" className="shrink-0 rounded-[3px] border border-zinc-500/40 px-1 text-[9px] leading-[14px] text-zinc-500 dark:text-[#b3b3b3]">Reference</span>}
-            <button type="button" aria-label={l.locked ? "Unlock" : "Lock"} aria-pressed={!!l.locked} onClick={(e) => (e.stopPropagation(), set({ locked: l.locked ? undefined : true }))} className={cn("flex h-5 w-5 shrink-0 items-center justify-center rounded-sm hover:bg-zinc-500/20", !l.locked && "opacity-0 focus-visible:opacity-100 group-hover:opacity-100")}>
+            <button type="button" disabled={locked} aria-label={l.locked ? "Unlock" : "Lock"} aria-pressed={!!l.locked} onClick={(e) => (e.stopPropagation(), !locked && set({ locked: l.locked ? undefined : true }))} className={cn("flex h-5 w-5 shrink-0 items-center justify-center rounded-sm enabled:hover:bg-zinc-500/20 disabled:opacity-40", !l.locked && (locked ? "pointer-events-none opacity-0" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-100"))}>
               {l.locked ? <Lock className="h-3 w-3" /> : <LockOpen className="h-3 w-3" />}
             </button>
-            <button type="button" aria-label={l.hidden ? "Show" : "Hide"} aria-pressed={!!l.hidden} onClick={(e) => (e.stopPropagation(), set({ hidden: l.hidden ? undefined : true }))} className={cn("flex h-5 w-5 shrink-0 items-center justify-center rounded-sm hover:bg-zinc-500/20", !l.hidden && "opacity-0 focus-visible:opacity-100 group-hover:opacity-100")}>
+            <button type="button" disabled={locked} aria-label={l.hidden ? "Show" : "Hide"} aria-pressed={!!l.hidden} onClick={(e) => (e.stopPropagation(), !locked && set({ hidden: l.hidden ? undefined : true }))} className={cn("flex h-5 w-5 shrink-0 items-center justify-center rounded-sm enabled:hover:bg-zinc-500/20 disabled:opacity-40", !l.hidden && (locked ? "pointer-events-none opacity-0" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-100"))}>
               {l.hidden ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
             </button>
             {line(key)}
@@ -302,7 +305,7 @@ export function LayersPanel({
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#e6e6e6] pl-4 pr-2 dark:border-[#444]">
         <h2 className="font-semibold">Layers</h2>
         <Tip label="Add a frame" side="right">
-          <button type="button" aria-label="Add a frame" onClick={onAddPage} className="flex h-6 w-6 items-center justify-center rounded-[5px] hover:bg-zinc-500/15">
+          <button type="button" disabled={locked} aria-label="Add a frame" onClick={() => !locked && onAddPage()} className="flex h-6 w-6 items-center justify-center rounded-[5px] enabled:hover:bg-zinc-500/15 disabled:opacity-35">
             <Plus className="h-3.5 w-3.5" />
           </button>
         </Tip>
@@ -324,6 +327,7 @@ export function LayersPanel({
                 aria-expanded={open}
                 aria-selected={(k === at && framed) || framedIds.includes(p.id)}
                 onPointerDown={(e) =>
+                  !locked &&
                   dragRow(
                     e,
                     (key) => key.startsWith("p:") && key !== pageKey,
@@ -344,7 +348,7 @@ export function LayersPanel({
                   if (first < 0) onPick(k, []);
                   else onPick(first, [], true, next);
                 }}
-                onDoubleClick={() => setRenaming(pageKey)}
+                onDoubleClick={() => !locked && setRenaming(pageKey)}
                 onContextMenu={() => !((k === at && framed) || framedIds.includes(p.id)) && onPick(k, [], true)}
                 className={cn(ROW, "pl-1 font-semibold", (k === at && framed) || framedIds.includes(p.id) ? ON : "hover:bg-zinc-500/10")}
               >
@@ -354,7 +358,7 @@ export function LayersPanel({
                 <span onDoubleClick={zoomOn(k)} className="flex shrink-0">
                   <Frame className="h-3 w-3 shrink-0 text-zinc-500 dark:text-[#b3b3b3]" />
                 </span>
-                {renaming === pageKey ? rename(pageName(p, k), (name) => onPage({ ...p, name: name || undefined })) : <span className="min-w-0 flex-1 truncate">{pageName(p, k)}</span>}
+                {!locked && renaming === pageKey ? rename(pageName(p, k), (name) => onPage({ ...p, name: name || undefined })) : <span className="min-w-0 flex-1 truncate">{pageName(p, k)}</span>}
                 {line(pageKey)}
               </div>
               )}

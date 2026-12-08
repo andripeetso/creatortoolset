@@ -64,7 +64,8 @@ const STATE_MS = 15 * 60_000;
 /** This server's own address, as the browser reached it (nginx passes Host and X-Forwarded-Proto). */
 export function originOf(c: Context): string {
   const url = new URL(c.req.url);
-  const proto = c.req.header("x-forwarded-proto") ?? url.protocol.replace(":", "");
+  const rawProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const proto = rawProto === "http" || rawProto === "https" ? rawProto : url.protocol.replace(":", "");
   return process.env.PUBLIC_ORIGIN?.replace(/\/$/, "") || `${proto}://${url.host}`;
 }
 

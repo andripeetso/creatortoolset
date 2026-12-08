@@ -492,4 +492,17 @@ describe("two servers on one database (the no-downtime swap)", () => {
     expect(c.resolveToken(other.token).ok).toBe(true);
     expect(c.redeemGrant(credential, {})).toEqual({ ok: false, error: "invalid_grant" });
   });
+
+  it("recognizes extended SQLite busy/locked error codes when retrying", () => {
+    expect(c.isSqliteBusy({ errcode: 5 })).toBe(true); // SQLITE_BUSY
+    expect(c.isSqliteBusy({ errcode: 6 })).toBe(true); // SQLITE_LOCKED
+    expect(c.isSqliteBusy({ errcode: 261 })).toBe(true); // SQLITE_BUSY_RECOVERY (5 | 1<<8)
+    expect(c.isSqliteBusy({ errcode: 517 })).toBe(true); // SQLITE_BUSY_SNAPSHOT (5 | 2<<8)
+    expect(c.isSqliteBusy({ errcode: 262 })).toBe(true); // SQLITE_LOCKED_SHAREDCACHE (6 | 1<<8)
+    expect(c.isSqliteBusy({ errcode: 1 })).toBe(false); // SQLITE_ERROR
+    expect(c.isSqliteBusy({ errcode: 19 })).toBe(false); // SQLITE_CONSTRAINT
+    expect(c.isSqliteBusy({ errcode: 257 })).toBe(false); // 1 | 1<<8
+    expect(c.isSqliteBusy({ message: "database is locked" })).toBe(true);
+    expect(c.isSqliteBusy(null)).toBe(false);
+  });
 });

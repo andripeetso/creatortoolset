@@ -911,4 +911,46 @@ describe("transcribe reads the server original when no local copy or proxy exist
     expect(fromProxy.transcript?.words).toHaveLength(1);
     expect(fromProxy.probe).toBeUndefined();
   }, 60_000);
+
+  it("records learned estimate pace samples into estimate-state.json when an offloaded computer job completes via applyLibraryResult", async () => {
+    const { applyLibraryResult } = await import("./library-package");
+    const { clearEstimateState, flushEstimateState, paceMetricKey } = await import("../library/estimate");
+    clearEstimateState();
+    const v = "ver_offload_est";
+    const claim = "claim-offload-est";
+    const startedAt = Date.now() - 6_000;
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_all', 'video', 'OffloadClip', ?, 'tiny', 1)").run(`ast_${v}`, v);
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, 'k', 100, 'sha_offload', 'ready', 'tiny', 1)").run(v, `ast_${v}`);
+    const ins = d
+      .prepare(
+        `INSERT INTO jobs (library_id, version_id, kind, state, actor, held_by, claim_id, started_at, lease_until)
+         VALUES ('lib_all', ?, 'transcribe', 'running', 'tiny', ?, ?, ?, ?)`,
+      )
+      .run(v, mac.device.id, claim, startedAt, Date.now() + 60_000);
+    const jobId = Number(ins.lastInsertRowid);
+    try {
+      const outcome = await applyLibraryResult(
+        jobId,
+        mac.device.id,
+        {
+          v: WORK_V,
+          outcome: { done: true },
+          files: [],
+          transcript: { provider: "deepgram", language: "en", segments: [{ start: 0, end: 2, text: "hello" }], words: [{ w: "hello", s: 0, e: 2 }] },
+        },
+        claim,
+      );
+      expect(outcome).toBe("done");
+      flushEstimateState();
+      const saved = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
+        learned: { pace: Record<string, { samples: number[] }> };
+      };
+      const samples = saved.learned.pace[paceMetricKey("transcribe", { table: "transcripts", provider: "deepgram" })]?.samples ?? [];
+      expect(samples.length).toBe(1);
+      expect(samples[0]).toBeGreaterThanOrEqual(5);
+      expect(samples[0]).toBeLessThan(30);
+    } finally {
+      clearEstimateState();
+    }
+  });
 });

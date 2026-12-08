@@ -1133,11 +1133,15 @@ export function refitKeptShot(kept: PlanShot, at: number, dur: number, source?: 
     src = { generate: { ...src.generate, seconds: nextDur } };
   } else if (source && !isStill(source) && source.dur > 0) {
     const avail = Math.max(0.01, source.dur - src.inS - 0.001);
-    const span = sourceSpan(nextDur, speed ?? 1, ramp);
+    let span = sourceSpan(nextDur, speed ?? 1, ramp);
     if (span > avail) {
       const k2 = (avail / span) * 0.999;
       if (ramp) ramp = ramp.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * k2)) }));
       if (speed !== undefined || !ramp) speed = Math.max(0.05, r3((speed ?? 1) * k2));
+      span = sourceSpan(nextDur, speed ?? 1, ramp);
+      if (span > source.dur - src.inS - 0.001) {
+        src = { ...src, inS: r3(Math.max(0, source.dur - span - 0.001)) };
+      }
     }
   }
   const out: PlanShot = { ...kept, at: nextAt, dur: nextDur, src };
@@ -1302,10 +1306,11 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
   for (let k = 0; k < n; k++) {
     const s = shots[k]!;
     const a = frames[k]! / fps;
-    const dur = r3(r3(frames[k + 1]! / fps) - r3(frames[k]! / fps));
+    let shotFrames = frames[k + 1]! - frames[k]!;
+    let dur = r3(r3(frames[k + 1]! / fps) - r3(frames[k]! / fps));
     if (s.kept) {
       keptAt.add(out.length);
-      lens.push(frames[k + 1]! - frames[k]!);
+      lens.push(shotFrames);
       const keptSource = "source" in s.kept.src ? byId(s.kept.src.source) : undefined;
       out.push(refitKeptShot(s.kept, a, dur, keptSource));
       continue;
@@ -1317,6 +1322,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     let sound = s.sound;
     let split: PlanShot["split"];
     if ("source" in s.src) {
+      const wantInS = s.src.inS;
       let { source } = s.src;
       if (isStill(source)) {
         // still images have unbounded duration: speed stays 1, inS stays 0, sound stays off (zero division-by-0 risk)
@@ -1347,7 +1353,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
           span = sourceSpan(dur, speed, ramp);
           slowed++;
         }
-        let inS = clamp(s.src.inS, 0, Math.max(0, source.dur - span - 0.001));
+        let inS = clamp(wantInS, 0, Math.max(0, source.dur - span - 0.001));
         let free = freeIn(used.get(source.id) ?? [], span, inS, source.dur, logged(source) ? 0 : APART_S);
         // unusable junk (or static/UI under montage policies): another moment instead
         const junk = free !== undefined && junkAt(source, free, span, c.policy);
@@ -1358,30 +1364,70 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
         const after = out.reduce((t, p) => ("source" in p.src && p.src.source === source.id ? Math.max(t, p.src.inS) : t), -Infinity);
         const before = shots.slice(k + 1, n).reduce((t, p) => (p.kept && "source" in p.kept.src && p.kept.src.source === source.id ? Math.min(t, p.kept.src.inS) : t), Infinity);
         const near = { id: source.id, inS, after, before };
+        // when flooring speed at 0.05 still leaves span > source.dur and no longer source fits, cap dur to fit source.dur / 0.05
+        const capShortSource = (): boolean => {
+          if (!(span > source.dur && source.dur > 0)) return false;
+          let fitFrames = Math.max(1, Math.floor((source.dur / 0.05) * fps));
+          while (fitFrames > 1 && sourceSpan(r3(fitFrames / fps), 0.05) > source.dur + 1e-6) fitFrames--;
+          shotFrames = Math.min(shotFrames, fitFrames);
+          dur = r3(shotFrames / fps);
+          speed = 0.05;
+          ramp = undefined;
+          span = sourceSpan(dur, speed);
+          const cappedIn = clamp(wantInS, 0, Math.max(0, source.dur - span - 0.001));
+          const cappedFree = freeIn(used.get(source.id) ?? [], span, cappedIn, source.dur, logged(source) ? 0 : APART_S);
+          if (cappedFree !== undefined && !junkAt(source, cappedFree, span, c.policy)) {
+            inS = cappedFree;
+            return true;
+          }
+          const retry = logged(source)
+            ? nextBest(c.index, used, shown, span, { ...near, inS: cappedIn }, c.policy)
+            : spare(c.index, used, span, shown, { ...near, inS: cappedIn }, false, c.policy);
+          if (retry) {
+            ({ source, inS } = retry);
+            if (isStill(source)) {
+              speed = 1;
+              ramp = undefined;
+              sound = "off";
+            } else if (source.sound === false) sound = "off";
+            return true;
+          }
+          if (!out.length) {
+            inS = 0;
+            return true;
+          }
+          return false;
+        };
         if (logged(source) && (free === undefined || shownAlready(picturesAt(source, free, span), shown))) {
           // a picture the cut shows already, junk, or no room left in this source: the next best stretch not shown yet
           const other = nextBest(c.index, used, shown, span, near, c.policy);
           if (!other) {
-            gone++;
-            continue;
+            if (!capShortSource()) {
+              gone++;
+              continue;
+            }
+          } else {
+            ({ source, inS } = other);
+            if (isStill(source) || source.sound === false) sound = "off";
+            if (!junk) repeats++;
           }
-          ({ source, inS } = other);
-          if (isStill(source) || source.sound === false) sound = "off";
-          if (!junk) repeats++;
         } else if (free === undefined) {
           // the source has no stretch this long left unshown (or only junk): nearest clean moment in this source, else least used
           const other = spare(c.index, used, span, shown, near, false, c.policy);
           if (!other) {
-            gone++;
-            continue;
+            if (!capShortSource()) {
+              gone++;
+              continue;
+            }
+          } else {
+            ({ source, inS } = other);
+            if (isStill(source)) {
+              speed = 1;
+              ramp = undefined;
+              sound = "off";
+            } else if (source.sound === false) sound = "off";
+            if (!junk) moved++;
           }
-          ({ source, inS } = other);
-          if (isStill(source)) {
-            speed = 1;
-            ramp = undefined;
-            sound = "off";
-          } else if (source.sound === false) sound = "off";
-          if (!junk) moved++;
         } else if (Math.abs(free - inS) > 1e-6) {
           inS = free;
           moved++;
@@ -1432,7 +1478,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     }
     // an inset sits over the shot before it: the first shot has none
     const frame = split || (s.frame === "inset" && !out.length) ? undefined : s.frame;
-    lens.push(frames[k + 1]! - frames[k]!);
+    lens.push(shotFrames);
     out.push({
       at: r3(a),
       dur: r3(dur),

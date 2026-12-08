@@ -255,7 +255,7 @@ export async function redoLook(db: DatabaseSync, versionId: string, actor: strin
 
 async function readAndKeep(db: DatabaseSync, versionId: string, file: string, p: ProbeSummary, scratch: string): Promise<KeptSheets> {
   const level = levelOfVersion(db, versionId);
-  const read = await readPicture(file, p.fps);
+  const read = await readPicture(file, p.fps, jobSignal());
   const found = shotsOf(read, p.duration, level);
   const turned = p.rotation === 90 || p.rotation === 270;
   const landscape = (turned ? p.height : p.width) >= (turned ? p.width : p.height);

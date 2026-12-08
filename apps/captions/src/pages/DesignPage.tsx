@@ -1180,7 +1180,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
       const c = e.code;
       const has = mine.length > 0;
       const run = (fn: () => unknown) => (e.preventDefault(), void fn());
-      const toolAllowed = (t: Tool | undefined) => !!t && (!locked || t === "move" || t === "hand");
+      const toolAllowed = (t: Tool | undefined) => !!t && (!locked || t === "hand");
       // nothing picked: the arrows pan the view
       const pan = ARROWS[e.key];
       if (pan && !mod && !e.altKey && !has && !framed && !shaping && !cropping)
@@ -1236,7 +1236,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
       if (shaping && (e.key === "Escape" || e.key === "Enter")) return run(() => setShaping(null));
       if (!locked && shaping && shaping.anchor !== null && (e.key === "Delete" || e.key === "Backspace")) return run(removePoint);
       // Esc: out of the container the picked layers are in (it is picked), then nothing picked
-      if (e.key === "Escape") return run(() => (dropper ? setDropper(null) : tool !== "move" ? setTool("move") : scope ? outward() : pick(k, [])));
+      if (e.key === "Escape") return run(() => (dropper ? setDropper(null) : !locked && tool !== "move" ? setTool("move") : scope ? outward() : pick(k, [])));
       if (locked) return;
       if (e.key === "Delete" || e.key === "Backspace") return run(remove);
       const by = ARROWS[e.key];
@@ -1552,7 +1552,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
         )}
       </AppBar>
       <div className="flex min-h-0 flex-1">
-        <LayersPanel pages={shown} at={k} selected={selected} framed={framed} framedIds={framedIds} onPick={pick} onPoint={setPointed} onPage={setPage} onMovePage={movePage} onAddPage={() => addFrame()} onZoomTo={zoomTo} onCarry={carry} menu={menu} renameAsk={renameAsk} />
+        <LayersPanel pages={shown} at={k} selected={selected} framed={framed} framedIds={framedIds} locked={locked} onPick={pick} onPoint={setPointed} onPage={setPage} onMovePage={movePage} onAddPage={() => addFrame()} onZoomTo={zoomTo} onCarry={carry} menu={menu} renameAsk={renameAsk} />
 
         <div ref={frame} data-dropping={dropping || undefined} className={cn("relative min-w-0 flex-1 overflow-hidden bg-[#f5f5f5] dark:bg-[#1e1e1e]", dropping && "ring-2 ring-inset ring-[#0d99ff]")}>
           {/* messages lie over the canvas, never above it: the canvas never moves under the pointer when one comes or goes.
@@ -1660,7 +1660,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
 
         {/* the frame tool out, or no frame yet: the sizes a frame can be made in; else what is picked */}
         {tool === "frame" || !page || !here || (page.loose && !picked.length) ? (
-          <FramePresets view={view} onZoom={zoom} onAdd={(size) => (setTool("move"), addFrame(undefined, undefined, size))} />
+          <FramePresets view={view} locked={locked} onZoom={zoom} onAdd={(size) => (setTool("move"), addFrame(undefined, undefined, size))} />
         ) : (
         <Inspector
           design={design}

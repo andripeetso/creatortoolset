@@ -33,6 +33,7 @@ import { mimeOf, uploadLink } from "./assistant-files";
 import { SESSION_STATUSES } from "./lib/workshop/types";
 import { postedFromUrl } from "./lib/workshop/posted";
 import { innerCall, jobTurn, type AuthVars } from "./auth";
+import { originOf } from "./sign-in";
 import type { SessionUser } from "./users";
 import { pluginReplaces, type ServerPlugin } from "./lib/plugin";
 import { offHere } from "./lib/plugin-workspaces";
@@ -2063,13 +2064,13 @@ export function buildUploadCommand(
     const psQuote = (s: string) => `'${s.replace(/['\u2018\u2019\u201a\u201b]/g, (m) => m + m)}'`;
     const psFile = psQuote(filePath);
     const psUrlBase = psQuote(uploadUrlBase);
-    const command = `$ErrorActionPreference='Stop'; $fs=[System.IO.File]::OpenRead(${psFile}); try { $buf=New-Object byte[] ${safePartSize}; for ($n=1; $n -le ${safeParts}; $n++) { $read=0; while ($read -lt $buf.Length) { $got=$fs.Read($buf,$read,$buf.Length-$read); if ($got -le 0) { break }; $read+=$got }; if ($read -le 0) { break }; if ($read -eq $buf.Length) { $chunk=$buf } else { $chunk=New-Object byte[] $read; [Array]::Copy($buf,$chunk,$read) }; Invoke-RestMethod -Method Put -Uri (${psUrlBase}+'/'+$n) -Body $chunk -ContentType 'application/octet-stream' | Out-Null } } finally { $fs.Dispose() }`;
+    const command = `$ErrorActionPreference='Stop'; $fs=[System.IO.File]::OpenRead(${psFile}); try { $buf=New-Object byte[] ${safePartSize}; for ($n=1; $n -le ${safeParts}; $n++) { $read=0; while ($read -lt $buf.Length) { $got=$fs.Read($buf,$read,$buf.Length-$read); if ($got -le 0) { break }; $read+=$got }; if ($read -le 0) { throw "Unexpected EOF at part $n" }; if ($read -eq $buf.Length) { $chunk=$buf } else { $chunk=New-Object byte[] $read; [Array]::Copy($buf,$chunk,$read) }; Invoke-RestMethod -Method Put -Uri (${psUrlBase}+'/'+$n) -Body $chunk -ContentType 'application/octet-stream' | Out-Null } } finally { $fs.Dispose() }`;
     return { shell: "powershell", command };
   }
   const shQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
   const file = shQuote(filePath);
   const urlBase = shQuote(uploadUrlBase);
-  const command = `for n in $(seq 1 ${safeParts}); do dd if=${file} bs=${safePartSize} skip=$((n-1)) count=1 2>/dev/null | curl -fsS -X PUT --data-binary @- ${urlBase}/"$n" >/dev/null || break; done`;
+  const command = `(for n in $(seq 1 ${safeParts}); do dd if=${file} bs=${safePartSize} skip=$((n-1)) count=1 2>/dev/null | curl -fsS -X PUT --data-binary @- ${urlBase}/"$n" >/dev/null || exit 1; done)`;
   return { shell: "sh", command };
 }
 
@@ -2320,10 +2321,7 @@ export function mcpApp(call: Call, plugins: ServerPlugin[] = []) {
     const user = c.get("user");
     const inner: Call = (path, init) => innerCall.run(user, () => call(path, init));
     // this server's public address: PUBLIC_ORIGIN, else the address the request came in on (as connectors.ts)
-    const url = new URL(c.req.url);
-    const rawProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
-    const proto = rawProto === "http" || rawProto === "https" ? rawProto : url.protocol.replace(":", "");
-    const origin = process.env.PUBLIC_ORIGIN?.replace(/\/$/, "") || `${proto}://${url.host}`;
+    const origin = originOf(c);
     // a reply in a chat works in that chat's workspace and on its picked AI, whichever one the app has open meanwhile
     const turn = jobTurn(auth.get("authorization") ?? undefined);
     const ws = await workspaceOfTurn(user.username, turn);

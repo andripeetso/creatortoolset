@@ -814,7 +814,7 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     expect(stretched.dur).toBe(6);
     expect(sourceSpan(stretched.dur, stretched.speed, stretched.ramp)).toBeLessThanOrEqual(4 + 1e-3);
 
-    // Extreme stretch near EOF where r3(speed * k2) would round to 0: speed and ramp clamp at >= 0.05 (never 0)
+    // Extreme stretch near EOF where r3(speed * k2) would round to 0: speed and ramp clamp at >= 0.05 and inS shifts earlier so the clip isn't truncated
     const extreme = refitKeptShot(
       { ...kept, src: { source: "ver_1", inS: 179.99 }, dur: 1, speed: 0.2, ramp: [{ t: 0, speed: 0.1 }, { t: 1, speed: 0.2 }] },
       0,
@@ -823,6 +823,8 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     );
     expect(extreme.speed).toBeGreaterThanOrEqual(0.05);
     expect(extreme.ramp?.every((p) => p.speed >= 0.05)).toBe(true);
+    expect("source" in extreme.src && extreme.src.inS).toBeCloseTo(169.999, 3);
+    expect("source" in extreme.src ? extreme.src.inS + sourceSpan(extreme.dur, extreme.speed, extreme.ramp) : 0).toBeLessThanOrEqual(refitSource.dur);
 
     // End-to-end through repairPlan: kept shot (keep: 1 from last plan) whose slot shifts under beat-snapping refits fx & ramp
     const keepShot = {
@@ -884,5 +886,29 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
         expect(s.ramp.every((p) => p.speed >= 0.05)).toBe(true);
       }
     }
+  });
+
+  it("caps shot dur instead of dropping all shots when every source is too short even at 0.05x speed", () => {
+    const onlyShortIdx: FootageIndex = {
+      sources: [
+        { id: "ver_tiny", title: "Tiny Acrobatics blip", dur: 0.05, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 0.05, motion: 0.5 }] },
+      ],
+    };
+    const { plan } = repairPlan(
+      {
+        lead: "sources",
+        shots: [
+          { src: "ver_tiny", in: 0, dur: 6, speed: 1 },
+          { src: "ver_tiny", in: 0, dur: 6, ramp: [{ t: 0, speed: 0.5 }, { t: 6, speed: 1.5 }] },
+        ],
+      },
+      ctx({ index: onlyShortIdx, song: undefined }),
+    );
+    expect(plan.shots.length).toBeGreaterThanOrEqual(1);
+    const first = plan.shots[0]!;
+    expect(first.speed).toBe(0.05);
+    expect(first.dur).toBeLessThanOrEqual(0.05 / 0.05 + 1e-6);
+    expect(first.dur).toBeGreaterThanOrEqual(1 / 30 - 1e-3);
+    expect(sourceSpan(first.dur, first.speed, first.ramp)).toBeLessThanOrEqual(0.05 + 1e-6);
   });
 });

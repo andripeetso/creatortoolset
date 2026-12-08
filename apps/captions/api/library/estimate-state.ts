@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
 
@@ -194,22 +195,32 @@ export function ensureEstimateState(): { persisted: PersistedEstimateState; live
   return { persisted, live };
 }
 
-export function persistEstimateState(): void {
-  const file = stateFile();
-  if (loadedFile !== file) {
-    loadedFile = file;
-    hydrateFromDisk(file);
+export const ESTIMATE_PERSIST_DEBOUNCE_MS = 250;
+
+let pendingWrite: { file: string; json: string } | null = null;
+let inFlightWrite: { file: string; json: string } | null = null;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let writeChain: Promise<void> = Promise.resolve();
+let writeGeneration = 0;
+let exitHooksRegistered = false;
+
+function cancelPendingWrites(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
   }
-  persisted.runs = serializeRuns();
-  const json = JSON.stringify(persisted);
-  if (json === lastSavedJson) return;
+  pendingWrite = null;
+  inFlightWrite = null;
+  writeGeneration++;
+}
+
+function writeSyncAtomic(file: string, json: string): void {
   const dir = path.dirname(file);
   mkdirSync(dir, { recursive: true });
   const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
   try {
     writeFileSync(tmp, json, { mode: 0o600 });
     renameSync(tmp, file);
-    lastSavedJson = json;
   } catch (e) {
     try {
       rmSync(tmp, { force: true });
@@ -220,14 +231,105 @@ export function persistEstimateState(): void {
   }
 }
 
+function enqueueAsyncWrite(target: { file: string; json: string }): void {
+  const gen = writeGeneration;
+  inFlightWrite = target;
+  writeChain = writeChain.then(async () => {
+    try {
+      if (gen !== writeGeneration) return;
+      if (loadedFile === target.file && target.json === lastSavedJson) return;
+      const dir = path.dirname(target.file);
+      const tmp = `${target.file}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
+      try {
+        await mkdir(dir, { recursive: true });
+        if (gen !== writeGeneration) return;
+        await writeFile(tmp, target.json, { mode: 0o600 });
+        if (gen !== writeGeneration) {
+          await rm(tmp, { force: true }).catch(() => {});
+          return;
+        }
+        await rename(tmp, target.file);
+        if (gen === writeGeneration && loadedFile === target.file) {
+          lastSavedJson = target.json;
+        }
+      } catch (e) {
+        await rm(tmp, { force: true }).catch(() => {});
+        console.warn(`[library] estimate state not saved: ${e instanceof Error ? e.message : e}`);
+      }
+    } finally {
+      if (inFlightWrite === target) inFlightWrite = null;
+    }
+  });
+}
+
+function ensureExitHooks(): void {
+  if (exitHooksRegistered) return;
+  exitHooksRegistered = true;
+  process.once("beforeExit", flushEstimateState);
+  process.once("exit", flushEstimateState);
+}
+
+/** Schedules a coalesced async write of estimate state so bursts of job completions do not stall the event loop. */
+export function persistEstimateState(): void {
+  const file = stateFile();
+  if (loadedFile !== file) {
+    loadedFile = file;
+    hydrateFromDisk(file);
+  }
+  persisted.runs = serializeRuns();
+  const json = JSON.stringify(persisted);
+  if (json === lastSavedJson) {
+    if (pendingWrite && pendingWrite.file === file) {
+      pendingWrite = null;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    }
+    return;
+  }
+  if (!pendingWrite && inFlightWrite && inFlightWrite.file === file && inFlightWrite.json === json) {
+    return;
+  }
+  pendingWrite = { file, json };
+  ensureExitHooks();
+  if (!flushTimer) {
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      const next = pendingWrite;
+      pendingWrite = null;
+      if (next) enqueueAsyncWrite(next);
+    }, ESTIMATE_PERSIST_DEBOUNCE_MS);
+    flushTimer.unref?.();
+  }
+}
+
+/** Synchronously flushes any pending debounced estimate state to disk (used on shutdown and in tests). */
+export function flushEstimateState(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  const target = pendingWrite ?? inFlightWrite;
+  pendingWrite = null;
+  inFlightWrite = null;
+  if (!target) return;
+  if (loadedFile === target.file && target.json === lastSavedJson) return;
+  writeGeneration++;
+  writeSyncAtomic(target.file, target.json);
+  if (loadedFile === target.file) lastSavedJson = target.json;
+}
+
 /** Drops in-memory caches and reloads from disk (simulates a server restart in tests). */
 export function reloadEstimateState(): void {
+  cancelPendingWrites();
   loadedFile = null;
   ensureEstimateState();
 }
 
 /** Clears both in-memory state and the persisted state file on disk (for test cleanup). */
 export function clearEstimateState(): void {
+  cancelPendingWrites();
   const file = stateFile();
   loadedFile = file;
   persisted = emptyPersisted();

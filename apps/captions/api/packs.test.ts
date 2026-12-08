@@ -324,6 +324,53 @@ describe("the team's default packs", () => {
     expect(state.defaultsSeen).not.toContain("no-such-pack");
     expect((await listInstalled("latecreator")).length).toBe(DEFAULT_PACKS.length);
   });
+
+  it("serves all 4 starter caption presets on GET /api/presets with zero disk writes, and materializes cleanly on edit/delete", async () => {
+    const { createUser } = await import("./users");
+    const { presetsApp } = await import("./presets");
+    createUser("freshpresets", "secret-pass");
+
+    const pApp = new Hono<{ Variables: { user: unknown } }>();
+    pApp.use("*", async (c, next) => {
+      c.set("user", { username: "freshpresets", role: "user", cloud: true, off: [] });
+      await next();
+    });
+    pApp.route("/api/presets", presetsApp as never);
+
+    const installedPath = path.join(dataDir, "packs", "installed", "freshpresets.json");
+    const presetsFile = path.join(dataDir, "presets.json");
+    const presetsMtimeBefore = existsSync(presetsFile) ? readFileSync(presetsFile, "utf-8") : null;
+
+    const getRes = await pApp.request("/api/presets");
+    expect(getRes.status).toBe(200);
+    const list = (await getRes.json()) as { id: string; name: string; kind: string; from?: { pack: string } }[];
+    const starterNames = list.filter((p) => p.from?.pack === "caption-styles-basics").map((p) => p.name);
+    expect(starterNames).toEqual(["Clean subtitle", "Boxed line", "Bold centre", "Soft lower third"]);
+    // Strictly read-only on GET: no installed state file created and presets.json untouched
+    expect(existsSync(installedPath)).toBe(false);
+    expect(existsSync(presetsFile) ? readFileSync(presetsFile, "utf-8") : null).toBe(presetsMtimeBefore);
+
+    // Deleting a virtual starter preset materializes caption-styles-basics and keeps the preset deleted permanently
+    const boxed = list.find((p) => p.name === "Boxed line")!;
+    const delRes = await pApp.request(`/api/presets/${boxed.id}`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(existsSync(installedPath)).toBe(true);
+
+    const afterDelete = (await (await pApp.request("/api/presets")).json()) as { id: string; name: string }[];
+    expect(afterDelete.map((p) => p.name)).not.toContain("Boxed line");
+    expect(afterDelete.map((p) => p.name)).toEqual(expect.arrayContaining(["Clean subtitle", "Bold centre", "Soft lower third"]));
+
+    // Editing another starter preset by name drops its pack origin and shadows cleanly
+    const editRes = await pApp.request("/api/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Clean subtitle", kind: "caption", style: { fontFamily: "Inter", fontSizePct: 4.2 } }),
+    });
+    expect(editRes.status).toBe(200);
+    const edited = (await editRes.json()) as { name: string; style: { fontSizePct: number }; from?: unknown };
+    expect(edited.style.fontSizePct).toBe(4.2);
+    expect(edited.from).toBeUndefined();
+  });
 });
 
 describe("which projects a pack reaches", () => {

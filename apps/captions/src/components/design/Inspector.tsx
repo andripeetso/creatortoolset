@@ -78,6 +78,7 @@ import { colourStyleName, ColourStyles, EffectStyleRow, SelectionColours, Styles
  */
 
 const LockedContext = createContext(false);
+export const useLocked = () => useContext(LockedContext);
 const noop = () => {};
 
 /** What has corners to round: a picture, a rectangle, a frame-like container. */
@@ -131,7 +132,7 @@ function Num({ label, title, value, onLive, onCommit, min = -Infinity, max = Inf
       <input
         aria-label={title}
         inputMode="decimal"
-        disabled={locked}
+        readOnly={locked}
         value={draft ?? (value === null ? "" : String(round(value)))}
         placeholder={value === null ? "Mixed" : undefined}
         onChange={(e) => !locked && setDraft(e.target.value)}
@@ -208,7 +209,7 @@ function Colour({ title, value, colours, onSet, onDropper, alpha = false, styled
       ) : (
       <input
         aria-label={`${title} as a hex code`}
-        disabled={locked}
+        readOnly={locked}
         value={draft ?? (value === null ? "" : value.slice(1, 7).toUpperCase())}
         placeholder={value === null ? "Mixed" : undefined}
         maxLength={alpha ? 9 : 7}
@@ -782,7 +783,7 @@ function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: 
                 <input
                   key={`${keyBase}:${idx}:${mark.words ?? ""}`}
                   aria-label="Highlighted words"
-                  disabled={locked}
+                  readOnly={locked}
                   placeholder="Every line"
                   defaultValue={mark.words ?? ""}
                   maxLength={200}
@@ -792,7 +793,7 @@ function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: 
                     const words = e.currentTarget.value.replace(/\s+/g, " ").trim();
                     if (words !== (mark.words ?? "")) onPatch(editMark(idx, (m) => ({ ...m, words: words || undefined })));
                   }}
-                  className={cn(FIELD, "w-full text-[11px] outline-none placeholder:text-zinc-400 disabled:opacity-60")}
+                  className={cn(FIELD, "w-full text-[11px] outline-none placeholder:text-zinc-400", locked && "opacity-60")}
                 />
                 <Choice
                   label="Highlight position"
@@ -1039,12 +1040,12 @@ export function Inspector({
             <input
               key={`${page.id}:${page.name ?? ""}`}
               aria-label="The frame's name"
-              disabled={locked}
+              readOnly={locked}
               defaultValue={pageName(page, at)}
               maxLength={60}
               onKeyDown={(e) => (e.stopPropagation(), !locked && e.key === "Enter" && e.currentTarget.blur())}
               onBlur={(e) => !locked && e.currentTarget.value.trim() !== pageName(page, at) && onPage({ ...page, name: e.currentTarget.value.trim() || undefined })}
-              className={cn(FIELD, "outline-none disabled:opacity-60")}
+              className={cn(FIELD, "outline-none", locked && "opacity-60")}
             />
             <div className="grid grid-cols-2 gap-2">
               {fnum("X", "X", frame.x, (n) => ({ x: n, y: frame.y }), far)}
@@ -1642,7 +1643,7 @@ function FillList({ fills, design, colours, onSet, onLive, onDropper, base }: { 
                 <input
                   key={p.color}
                   aria-label="Fill as a hex code"
-                  disabled={locked}
+                  readOnly={locked}
                   defaultValue={p.color.slice(1, 7).toUpperCase()}
                   maxLength={9}
                   onFocus={(e) => e.currentTarget.select()}

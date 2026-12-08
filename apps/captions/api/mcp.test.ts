@@ -651,11 +651,38 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(posix.command).toContain("dd if='/Users/tiny/My'\\''s Video/clip.mov'");
     expect(posix.command).toContain("'https://tools.example.com/api/upload/tok'\\''1'/\"$n\"");
     expect(posix.command).toContain("seq 1 3");
+    expect(posix.command).toMatch(/^\(for n in \$\(seq 1 3\);.*\|\| exit 1; done\)$/);
+
+    // Running the POSIX command with a failing curl exits non-zero and stops before subsequent parts
+    const { spawnSync } = await import("node:child_process");
+    const { chmodSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
+    const scratch = mkdtempSync(path.join(tmpdir(), "mcp-upload-cmd-"));
+    try {
+      const sampleFile = path.join(scratch, "clip.bin");
+      const callsLog = path.join(scratch, "calls.log");
+      const fakeCurl = path.join(scratch, "curl");
+      writeFileSync(sampleFile, Buffer.alloc(2048, 7));
+      writeFileSync(fakeCurl, `#!/bin/sh\necho "$@" >> "${callsLog}"\nexit 22\n`);
+      chmodSync(fakeCurl, 0o755);
+      const failingPosix = buildUploadCommand(sampleFile, 3, 1024, "https://tools.example.com/api/upload/tok", "posix");
+      const run = spawnSync("sh", ["-c", failingPosix.command], {
+        env: { ...process.env, PATH: `${scratch}:${process.env.PATH ?? ""}` },
+        encoding: "utf8",
+      });
+      expect(run.status).toBe(1);
+      const logged = readFileSync(callsLog, "utf8").trim().split("\n");
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toContain("/tok/1");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
 
     const win = buildUploadCommand("C:\\Users\\Tiny\\My's Videos\\clip.mov", 2, 2048, "https://tools.example.com/api/upload/tok");
     expect(win.shell).toBe("powershell");
     expect(win.command).toContain("[System.IO.File]::OpenRead('C:\\Users\\Tiny\\My''s Videos\\clip.mov')");
     expect(win.command).toContain("while ($read -lt $buf.Length) { $got=$fs.Read($buf,$read,$buf.Length-$read); if ($got -le 0) { break }; $read+=$got }");
+    expect(win.command).toContain('if ($read -le 0) { throw "Unexpected EOF at part $n" }');
+    expect(win.command).not.toContain("if ($read -le 0) { break }");
     expect(win.command).toContain("$chunk=New-Object byte[] $read; [Array]::Copy($buf,$chunk,$read)");
     expect(win.command).not.toContain("$buf[0..($read-1)]");
     expect(win.command).toContain("Invoke-RestMethod -Method Put");
