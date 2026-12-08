@@ -417,13 +417,13 @@ function Review({
     // Writing playbackRate mid-seek can wedge AVFoundation in WKWebView; onSeeked re-applies targetRateRef
     if (!el.seeking && Math.abs(el.playbackRate - next) > 1e-3) el.playbackRate = next;
   };
-  const applySpeed = (next: number, opts?: { play?: boolean }) => {
   // a speed from the 1/3 keys (they pass play) lasts until a pause; the speed menu's choice stays
   const keySpeed = useRef(false);
+  const applySpeed = (next: number, opts?: { play?: boolean }) => {
     endHold();
     resumeSound();
-    const clamped = clampRate(next);
     keySpeed.current = !!opts?.play;
+    const clamped = clampRate(next);
     targetRateRef.current = clamped;
     setShuttle(0);
     setSpeed(clamped);
@@ -506,8 +506,8 @@ function Review({
       void el.play().catch(() => {});
     } else {
       pause();
-    }
       if (keySpeed.current) applySpeed(1);
+    }
   };
 
   const pendingSeek = useRef<number | null>(null);
