@@ -172,7 +172,7 @@ struct PanelBody<Rows: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // ponytail: 12 rows a part, no scrolling; the window's pages hold the rest
+            // Note: 12 rows a part, no scrolling; the window's pages hold the rest
             part("Running", active, top: 4)
             part("Waiting on you", forYou, top: active.isEmpty ? 4 : 10)
             if let limit {

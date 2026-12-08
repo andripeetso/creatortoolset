@@ -26,7 +26,7 @@ export function serviceOrigin(): string {
   return origin === process.env.PUBLIC_ORIGIN?.trim().replace(/\/$/, "") ? "" : origin;
 }
 
-// ponytail: one cached answer per process; 10 minutes when it answered, 1 minute when it did not (an offline install never waits twice)
+// Note: one cached answer per process; 10 minutes when it answered, 1 minute when it did not (an offline install never waits twice)
 let cached: { at: number; ttl: number; logins: Record<LoginKind, boolean> } | null = null;
 
 /**

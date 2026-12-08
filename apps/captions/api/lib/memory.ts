@@ -57,7 +57,7 @@ export interface Said {
   at: number;
 }
 
-// ponytail: the newest 100 removals are remembered; past that the oldest could be kept again from its old message,
+// Note: the newest 100 removals are remembered; past that the oldest could be kept again from its old message,
 // which by then sits far outside the 20 messages a chat's prompt carries
 const REMOVED_KEPT = 100;
 const SAFE_WS = /^[a-zA-Z0-9._-]{1,128}$/;

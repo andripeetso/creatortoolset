@@ -96,7 +96,7 @@ export async function copyHere(f: WorkFile, folders: string[], may: (p: string) 
   if (found[f.id] && (await same(found[f.id]!))) return found[f.id]!;
   const names = new Set([...direct.map((p) => path.basename(p)), f.title].filter(Boolean));
   for (const root of folders) {
-    // ponytail: a listing of each folder, by name only; a renamed file is found by Locate (phase 5)
+    // Note: a listing of each folder, by name only; a renamed file is found by Locate (phase 5)
     for (const p of await filesIn(root)) {
       if (names.has(path.basename(p)) && (await same(p))) {
         writeFileSync(foundFile(), JSON.stringify({ ...found, [f.id]: p }));

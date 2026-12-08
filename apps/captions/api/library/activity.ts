@@ -17,7 +17,7 @@ export interface LibraryWork {
 }
 
 const RECENT_MS = 2 * 60_000;
-// ponytail: routes.ts STAGE_DAYS: each part moves an upload's expiry this far ahead, so the expiry says when it last moved
+// Note: routes.ts STAGE_DAYS: each part moves an upload's expiry this far ahead, so the expiry says when it last moved
 const STAGE_MS = 7 * 86_400_000;
 
 export async function libraryWork(user: SessionUser, now = Date.now()): Promise<LibraryWork[]> {

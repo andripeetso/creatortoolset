@@ -624,7 +624,7 @@ final class Places: @unchecked Sendable {
     }
 
     /// POST …/places with what this check learnt that the server wasn't told this run: granted files only (`check`).
-    /// ponytail: at most 20 quick
+    /// Note: at most 20 quick
     /// fingerprints per check (2 MiB read each); the rest are filled by later checks.
     private func tell(_ checked: Checked, tries: [String: VersionPlaces], library: String, device: String, site: Site) {
         let server = site.base.absoluteString

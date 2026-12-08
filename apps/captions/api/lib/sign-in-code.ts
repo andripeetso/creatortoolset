@@ -151,7 +151,7 @@ export function wrongTry(account: string, address: string, now = Date.now()): nu
   const all = (fresh ? 0 : s.n) + 1;
   slow.delete(account);
   slow.set(account, { n: all, at: fresh ? now : s.at, until: all >= ACCOUNT_TRIES ? now + ACCOUNT_WAIT : 0 });
-  // ponytail: past 50,000 entries the oldest goes first; a lock only holds back the address that guessed, so losing one frees only it
+  // Note: past 50,000 entries the oldest goes first; a lock only holds back the address that guessed, so losing one frees only it
   for (const m of [locks, slow]) if (m.size > 50_000) m.delete(m.keys().next().value!);
   return all;
 }

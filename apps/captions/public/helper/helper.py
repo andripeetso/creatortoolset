@@ -843,7 +843,7 @@ def scan_pages(f, cache, known, mounted, quick=quick_print, pause=QUICK_PAUSE_S)
     fingerprint is read once per size and time (`cache`: path here → [bytes, mtime, quick, sha256]), one at a time."""
     top, scan, seen, page = f["mountPath"], uuid.uuid4().hex, set(), 0
     host = lambda p: to_host(p, [f])
-    # ponytail: an empty folder reads as not there (an unmounted share's mount point is empty too); a folder emptied on
+    # Note: an empty folder reads as not there (an unmounted share's mount point is empty too); a folder emptied on
     # purpose shows "not checked" instead of "missing" until a file is in it again
     if not (os.path.isdir(top) and soon(lambda: os.listdir(top), SCAN_DIR_S)):
         state, disk = folder_state(top, known, mounted)

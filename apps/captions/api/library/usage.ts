@@ -52,7 +52,7 @@ function view(libraryId: string): LibraryStorage {
   const base = { kind: r.storage_kind, keysSet: false, serverBucket: !!serverBucket(), locked: holdsFiles(libraryId), days: [] };
   const proxies = proxyPlace(libraryId);
   if (!c && !zone && !proxies) return base;
-  // ponytail: egress is not metered: playback is a 302 to the bucket, so the server never sees the bytes; the
+  // Note: egress is not metered: playback is a 302 to the bucket, so the server never sees the bytes; the
   // provider's own bill has it
   const days = db()
     .prepare("SELECT day, stored_bytes AS storedBytes FROM usage_daily WHERE library_id = ? ORDER BY day DESC LIMIT 30")

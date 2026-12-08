@@ -234,7 +234,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const site = siteFrameFor(window.location.hostname, pathname, window.location.search, webPlugins);
   const hasSite = !!site;
 
-  // shortcut: browsers block silent detection of custom URL schemes, so auto-open runs once the person has clicked "Open in Creator Toolset" in this browser
+  // Note: browsers block silent detection of custom URL schemes, so auto-open runs once the person has clicked "Open in Creator Toolset" in this browser
   useEffect(() => {
     if (state !== "login" || hasSite || publicShare || (invite && team) || inMacApp() || !onMacBrowser() || connecting || !readOpenInApp()) return;
     if (autoOpened.current === appHref) return;

@@ -273,7 +273,7 @@ export async function makeSfx(
   const key = r.key;
   const asked = typeof input.seconds === "number" && Number.isFinite(input.seconds) ? Math.min(SFX_GEN_MAX_S, Math.max(SFX_GEN_MIN_S, input.seconds)) : undefined;
   const res = await generate(key, { text: prompt, ...(asked ? { duration_seconds: asked } : {}) }, input.signal);
-  // ponytail: records one use, not the seconds: the price list has no per-second rate for sound effects
+  // Note: records one use, not the seconds: the price list has no per-second rate for sound effects
   void recordService({ service: "ELEVENLABS_API_KEY", key, actor: user.username, label: "Editor: sound effect", units: 1, unit: "sound effect" });
 
   const dir = await mkdtemp(path.join(tmpdir(), "ct-sfx-"));

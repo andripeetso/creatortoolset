@@ -442,7 +442,7 @@ export function queuedFor(d: Device, now = Date.now(), balance: Balance = readBa
   const mineJson = JSON.stringify(mineOf(me.id));
   const { prefixes, win } = reachPrefixes(me);
   const prefixesJson = JSON.stringify(prefixes);
-  // ponytail: when any of those paths is a Windows path, inside() folds case and slashes, so keep every row with a mac_path/from_path
+  // Note: when any of those paths is a Windows path, inside() folds case and slashes, so keep every row with a mac_path/from_path
   const inFolder = win
     ? "(v.mac_path IS NOT NULL OR v.from_path IS NOT NULL)"
     : `(EXISTS (SELECT 1 FROM json_each(?) f WHERE v.mac_path = f.value OR substr(v.mac_path, 1, length(f.value) + 1) = f.value || '/')` +
@@ -981,7 +981,7 @@ libWorkApp.post("/:id/hear", async (c) => {
   const file = path.join(incoming(job.id), `sound.${keySound(job.actor, job.version_id) ?? "wav"}`);
   try {
     await pipeline(Readable.fromWeb(body as never), capped(FILE_MAX), createWriteStream(file));
-    // ponytail: one request for the whole hearing; an hour of talk takes the key's provider well under a minute
+    // Note: one request for the whole hearing; an hour of talk takes the key's provider well under a minute
     return c.json(await hearSound(job.version_id, job.actor, file));
   } catch (e) {
     return c.json({ error: (e instanceof Error ? e.message : String(e)).slice(0, 500) }, 502);

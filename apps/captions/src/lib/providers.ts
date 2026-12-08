@@ -148,7 +148,7 @@ export function activeSet(view: ProvidersView): { settings: ProviderSettings; sc
 export const thisMacDevice = (): string | undefined =>
   typeof document === "undefined" ? undefined : document.documentElement.dataset.macDevice || undefined;
 
-// ponytail: a file made on a Linux helper (/home/…) is never on this Mac, so it keeps Download; when localDeviceId is
+// Note: a file made on a Linux helper (/home/…) is never on this Mac, so it keeps Download; when localDeviceId is
 // present we match it against thisMacDevice() directly instead of guessing by path prefix alone.
 const MAC_PATH = /^\/(Users|Volumes)\//;
 export function isLocalOnThisMac(v: { local?: string; localDeviceId?: string } | undefined): boolean {

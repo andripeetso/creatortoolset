@@ -380,7 +380,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
             guard t >= 0 else { return }
             if click { self.events.clicks.append([t, x, y]) }
             else if release { self.events.releases.append([t, x, y]) }
-            // ponytail: moves at most 30 a second (an hour ≈ 3 MB); Review interpolates between them
+            // Note: moves at most 30 a second (an hour ≈ 3 MB); Review interpolates between them
             else if t - self.lastMove >= 1.0 / 30 { self.events.moves.append([t, x, y]); self.lastMove = t }
         }
     }

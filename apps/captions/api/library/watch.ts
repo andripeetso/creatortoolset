@@ -930,7 +930,7 @@ async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; 
       : undefined;
     const versionId = randomUUID();
     const sourceKey = `libraries/${libraryId}/v/${versionId}/source`;
-    // ponytail: reference = a link under the blob key, so the worker and media routes read it like any blob; a remote
+    // Note: reference = a link under the blob key, so the worker and media routes read it like any blob; a remote
     // store (S3) can't hold a link, and hosted servers don't watch folders
     if (f.mode === "reference") await symlink(file, staged);
     await blobs.put(sourceKey, staged); // a rename: same disk as the blobs
@@ -993,7 +993,7 @@ export async function copyInto(root: string, copyTo: string, file: string, size:
         return nth(n);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "EEXIST") continue;
-        // ponytail: a drive with no hard links (exFAT): a move after a look, EXDEV-safe across filesystems
+        // Note: a drive with no hard links (exFAT): a move after a look, EXDEV-safe across filesystems
         if (await stat(nth(n)).catch(() => null)) continue;
         await moveFile(tmp, nth(n));
         return nth(n);

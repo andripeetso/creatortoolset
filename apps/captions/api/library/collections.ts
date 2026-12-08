@@ -409,7 +409,7 @@ interface Deleted {
   pieces: string[];
   at: number;
 }
-// ponytail: in memory, so a restart forgets them; the Undo that reads it lasts seconds
+// Note: in memory, so a restart forgets them; the Undo that reads it lasts seconds
 const deleted = new Map<string, Deleted>();
 const RESTORE_MS = 10 * 60_000;
 

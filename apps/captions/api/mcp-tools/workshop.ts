@@ -33,7 +33,7 @@ async function workspaceFiles(a: Args, ctx: ToolContext) {
   if (!s) throw new ToolError("No such file in this workspace: workspace_files with no file lists them.");
   const lines = (await (await ctx.api(`/api/workshop/context-files/${String(s.id)}/text`)).text()).split("\n");
   const from = Math.max(1, Math.floor(Number(a.from) || 1));
-  // ponytail: 600 lines a call, a file's sections (in the list) say where to read next
+  // Note: 600 lines a call, a file's sections (in the list) say where to read next
   const to = Math.min(lines.length, Math.floor(Number(a.to) || from + 599), from + 599);
   return { id: s.id, title: s.title || s.name, lines: lines.length, from, to, text: lines.slice(from - 1, to).join("\n") };
 }

@@ -505,7 +505,7 @@ function clipOriginalInfo(
     const st = statSync(clipOriginalPath(home, clipId));
     return { hasOriginal: true, originalBytes: st.size };
   } catch {
-    // ponytail: assumed still in the library; the render's own lookup (ensureProjectOriginal) answers NO_ORIGINAL if not
+    // Note: assumed still in the library; the render's own lookup (ensureProjectOriginal) answers NO_ORIGINAL if not
     return { hasOriginal: !!clip?.libraryVersionId, originalBytes: 0 };
   }
 }

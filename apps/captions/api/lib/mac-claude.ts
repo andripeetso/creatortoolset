@@ -522,7 +522,7 @@ export function streamMacClaude(
   onUsage?: (u: MacUsage) => void,
   opts: MacOpts = {},
 ): Promise<string> {
-  // ponytail: no device = nothing to run it: an unclaimed miss, so an API-key fallback may still answer
+  // Note: no device = nothing to run it: an unclaimed miss, so an API-key fallback may still answer
   if (!opts.provider?.device) return Promise.reject(new MacClaudeError("No Mac runs this provider: pick one in Settings → Providers", "unclaimed"));
   return wait(
     { id: randomUUID(), device: opts.provider.device, system, user, web: !!opts.web, background: !!opts.background, label: opts.label ?? "other", files: opts.files, once: opts.once, model: opts.model, provider: opts.provider, workspace: usageWorkspace(), sink: jobTally.getStore(), session: opts.session, mcp: opts.mcp, permissionMode: opts.permissionMode, keep: opts.keep, timeoutMs: opts.timeoutMs, skipFailOutcome: opts.skipFailOutcome },

@@ -130,7 +130,7 @@ struct DictationKeys: Equatable {
     }
 
     /// Whether a keyboard with F13 is plugged in.
-    /// ponytail: by name, Apple's full-size keyboards ("… with Numeric Keypad"); key descriptors list F13 on every
+    /// Note: by name, Apple's full-size keyboards ("… with Numeric Keypad"); key descriptors list F13 on every
     /// keyboard and mouse alike. A third-party keyboard with F13 isn't recognised: its owner picks the key in the guide.
     static func keyboardHasF13() -> Bool {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)

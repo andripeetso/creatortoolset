@@ -96,7 +96,7 @@ export async function purgeTrashedPieces(now = Date.now()): Promise<number> {
     .prepare("SELECT id, cover_key FROM pieces WHERE trashed_at IS NOT NULL AND trashed_at < ? LIMIT 500")
     .all(now - PIECE_TRASH_DAYS * DAY) as { id: string; cover_key: string | null }[];
   if (!pieces.length) return 0;
-  // ponytail: one DELETE per piece id; a piece in the trash is rare, so no batching
+  // Note: one DELETE per piece id; a piece in the trash is rare, so no batching
   for (const p of pieces) d.prepare("DELETE FROM pieces WHERE id = ?").run(p.id);
   for (const p of pieces) if (p.cover_key) await blobs.delete(p.cover_key).catch((e) => console.error("[library] piece purge:", p.cover_key, e));
   await sweepPlayCopies(["library/"]).catch((e) => console.error("[library] playback copies:", e));

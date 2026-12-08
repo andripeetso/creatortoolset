@@ -527,7 +527,7 @@ export async function putFinal(
 ): Promise<{ linked?: boolean; pieceId?: string } | undefined> {
   const signal = opts?.signal;
   const body = opts?.docId ? { assetId, docId: opts.docId } : { assetId };
-  // ponytail: five minutes of asking; past that the file stays in the library to link from Finals
+  // Note: five minutes of asking; past that the file stays in the library to link from Finals
   for (let i = 0; i < 150; i++) {
     signal?.throwIfAborted();
     const r = await fetch(`/api/workshop/sessions/${id}/finals`, { ...jsonInit(body), signal });

@@ -142,7 +142,7 @@ export async function downloadEnhanced(
 ): Promise<void> {
   const url = `/api/enhance/${s.id}/download?mix=${mix}${kind === "video" ? "&kind=video" : ""}`;
   try {
-    // shortcut: asks for ten minutes at most; the Download button asks again after that
+    // Note: asks for ten minutes at most; the Download button asks again after that
     for (let n = 0; ; n++) {
       const r = await fetch(`${url}&ready=1`);
       if (r.status !== 202) {

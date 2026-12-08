@@ -26,7 +26,7 @@ export function timeQueries(db: DatabaseSync, overMs = 500, log: (line: string) 
       }
     }) as F;
   const prepare = db.prepare.bind(db);
-  // shortcut: a text built from a count of "?" makes a statement per count; cleared past 2000, a size no app query nears
+  // Note: a text built from a count of "?" makes a statement per count; cleared past 2000, a size no app query nears
   const built = new Map<string, StatementSync>();
   db.prepare = (sql: string): StatementSync => {
     const kept = built.get(sql);

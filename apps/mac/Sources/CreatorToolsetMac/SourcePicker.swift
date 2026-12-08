@@ -27,7 +27,7 @@ enum PickerGeometry {
         let x = min(max(rect.minX, bounds.minX), bounds.maxX - width)
         let y = min(max(rect.minY, bounds.minY), bounds.maxY - height)
         let s = max(scale, 1)
-        // ponytail: 1e-6 absorbs float noise before flooring; no other rounding rules needed
+        // Note: 1e-6 absorbs float noise before flooring; no other rounding rules needed
         func even(_ points: CGFloat) -> CGFloat {
             let pixels = ((points * s) + 1e-6).rounded(.down)
             return (pixels - pixels.truncatingRemainder(dividingBy: 2)) / s

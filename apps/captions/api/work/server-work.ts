@@ -117,7 +117,7 @@ export function serverAllows(workspace: string | null | undefined, account: stri
   if (grant !== undefined) return grant;
   const s = readServerWork();
   if (!s) return false;
-  // ponytail: a thing filed in no workspace (from before workspaces) counts only under All workspaces
+  // Note: a thing filed in no workspace (from before workspaces) counts only under All workspaces
   return s.on && (!s.projectIds || (!!workspace && s.projectIds.includes(workspace)));
 }
 

@@ -97,7 +97,7 @@ export function shotToKeys(it: NleItem, rate: number): Partial<NleItem> {
     const b = it[`${p}_to`];
     if (typeof b !== "number" || b === a) continue;
     if (u1 === u0) {
-      // shortcut: a zero-length move is held at its point on the curve as the clip's own value, not keyed
+      // Note: a zero-length move is held at its point on the curve as the clip's own value, not keyed
       out[p] = a + (b - a) * (how === "linear" ? Math.min(1, Math.max(0, u0)) : ease(u0));
       continue;
     }
