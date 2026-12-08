@@ -165,6 +165,25 @@ describe("AI Editor preview", () => {
     expect(apart(0, 14)).toBeGreaterThan(1); // the shot before it plays on
   }, 60_000);
 
+  it("turns an HDR clip into normal video beside a normal one, and labels the whole draft normal", async () => {
+    const green = (file: string, color: string) =>
+      execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x30C030:s=360x640:r=30:d=1", "-vf", `setparams=${color}`, "-c:v", "libx264", "-pix_fmt", "yuv420p", file]);
+    const hdr = path.join(dir, "Tiny Acrobatics hlg.mp4");
+    const sdr = path.join(dir, "Tiny Acrobatics green.mp4");
+    green(hdr, "color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc");
+    green(sdr, "color_primaries=bt709:color_trc=bt709:colorspace=bt709");
+    const src = (versionId: string) => ({ versionId, name: versionId, fps: 30, tc: 0, dur: 30, w: 360, h: 640 });
+    const t: Timeline = { name: "Mixed", fps: 30, width: 360, height: 640, sources: { ver_h: src("ver_h"), ver_s: src("ver_s") }, tracks: emptyTracks(), markers: [] };
+    t.tracks.V1.items = [{ src: "ver_h", in: 0, len: 10, rec: 0 }, { src: "ver_s", in: 0, len: 10, rec: 10 }];
+    const out = path.join(dir, "mixed-hdr.mp4");
+    await renderPreview(t, { ver_h: hdr, ver_s: sdr }, out);
+    // the draft took the first clip's HDR label before, so the player showed the normal clip as HDR
+    expect(ffprobe(out, "-select_streams", "v", "-show_entries", "stream=color_transfer,color_primaries,color_space", "-of", "csv=p=0")).toBe("bt709,bt709,bt709");
+    const red = (n: number) => execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", `select=eq(n\\,${n}),crop=2:2`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])[0]!;
+    // the same green in both files: passed through as it was, the HDR clip would read exactly as the normal one
+    expect(red(15) - red(5)).toBeGreaterThan(20);
+  }, 60_000);
+
   it("fades a shot from and to black as the editor's player does (to 9/255), and a gap on V1 stays black for its length", async () => {
     const white = path.join(dir, "Tiny Acrobatics white.mp4");
     execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=360x640:r=30:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", white]);

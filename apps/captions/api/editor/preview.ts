@@ -16,7 +16,7 @@ import { enqueueJob } from "../library/jobs";
 import { readable, safeEditFile } from "./media";
 import { libraryRole } from "../library/access";
 import { ffmpeg, ffmpegSlot, ffmpegTo } from "../library/media/run";
-import { probe } from "../library/media/probe";
+import { detectVideoColor, hdrTonemapFilter, isHdrTransfer, probe } from "../library/media/probe";
 import { makeThumb } from "../library/media/thumb";
 import { makeWave } from "../library/media/wave";
 import { ask, onComputer, pathOf } from "../work/on-computer";
@@ -397,7 +397,36 @@ export function pathExpr(keys: { t: number; x: number }[], from = 0, speed = 1):
  */
 const LETTERBOX_RATIO = 2.39;
 
+// sources whose file is HDR (render-local copies from withHdr): their tonemap to normal video
+const sdrOf = new WeakMap<object, string>();
+/** The filter turning this source's HDR picture into normal video, or "" (a draft mixing both carried one label and showed the other clips neon) */
+export const toSdr = (src?: object): string => (src && sdrOf.get(src)) || "";
+
+/** A copy of the timeline whose sources know which of their files are HDR, for toSdr. */
+export async function withHdr(tl: Timeline, files: Record<string, string>): Promise<Timeline> {
+  const sources = Object.fromEntries(
+    await Promise.all(
+      Object.entries(tl.sources).map(async ([id, s]) => {
+        const copy = { ...s };
+        const file = files[id];
+        if (file && s.w && !s.alpha && !isStillSource(s)) {
+          const color = await detectVideoColor(file);
+          if (isHdrTransfer(color.colorTransfer)) sdrOf.set(copy, hdrTonemapFilter(color));
+        }
+        return [id, copy] as const;
+      }),
+    ),
+  );
+  return { ...tl, sources };
+}
+
 export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1, padPrefix = ""): string {
+  const sdr = toSdr(tl.sources[item.src]);
+  const chain = shotChain(tl, item, grade, band, from, clear, speed, padPrefix);
+  return sdr ? `${sdr},${chain}` : chain;
+}
+
+function shotChain(tl: Timeline, item: RenderItem, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1, padPrefix = ""): string {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const f = fitted(src, tl.width, tl.height);
@@ -618,6 +647,7 @@ export function buildVisualChain(
   const cropShiftY = ec ? ((ec[1] - ec[3]) / 2) * f.h * k : 0;
 
   const fgFilters: string[] = [];
+  if (toSdr(src)) fgFilters.push(toSdr(src));
   if (opts.prep) fgFilters.push(opts.prep);
   fgFilters.push(`fps=${den}/${num}`, `tpad=stop_mode=clone:stop=${opts.frames}`, `trim=end_frame=${opts.frames}`, "setpts=PTS-STARTPTS");
   fgFilters.push(...flips);
@@ -967,6 +997,7 @@ export async function renderPreview(
   opts?: { writeSig?: boolean },
 ): Promise<void> {
   const writeSig = opts?.writeSig !== false;
+  tl = await withHdr(tl, files);
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
   if (tl.plan) {
     await renderPlanPreview(tl, files, out, signal, grade);
@@ -1254,10 +1285,12 @@ export async function renderPreview(
         chunkFrames = acc;
       }
 
+      // every draft is normal (bt709) video: its first clip's label would otherwise stand for the whole file
+      chains.push(`[${finalV}]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]`);
       const args = [
         ...cmdInputs,
         "-filter_complex", chains.join(";"),
-        "-map", `[${finalV}]`, "-map", `[${finalA}]`,
+        "-map", "[vout]", "-map", `[${finalA}]`,
         "-frames:v", String(chunkFrames), "-t", secs(chunkFrames),
         "-fps_mode", "cfr", "-video_track_timescale", "90000",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",

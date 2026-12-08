@@ -21,6 +21,7 @@ import {
   normalizeBlendMode,
   previewSize,
   shotFilter,
+  toSdr,
   type RenderItem,
 } from "./preview";
 
@@ -91,6 +92,8 @@ const cover = (src: { w: number; h: number }, w: number, h: number, focus?: { x:
 /** Clamps a stretch speed to the finite >= 0.05 floor used for setpts, atempo, gain keyframes, and source advance. */
 export const safeStretchSpeed = (speed: number): number => (Number.isFinite(speed) ? Math.max(0.05, speed) : 1);
 
+const sdrPre = (src?: object) => (toSdr(src) ? `${toSdr(src)},` : "");
+
 function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: { w: number; h: number; alpha?: boolean } }): string[] {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
@@ -99,15 +102,17 @@ function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: 
   const speed = `setpts=(PTS-STARTPTS)/${n4(safeSpeed)}`;
   // backwards: the stretch's own source seconds, read and reversed
   const head = item.fx?.some((f) => f.type === "reverse") ? [`trim=duration=${n4((s.frames / tl.fps) * safeSpeed + 1 / src.fps)}`, "reverse", speed] : [speed];
+  // the split, blur and inset pictures below skip shotFilter, so turn HDR into normal video here
+  const sdrHead = toSdr(src) ? [toSdr(src), ...head] : head;
   const end = ["setsar=1", `fps=${den}/${num}`, ...(cdlFilter(o.grade) ? [cdlFilter(o.grade)] : []), "format=yuv420p"];
   const tidy = `setsar=1,fps=${den}/${num},format=yuv420p`;
   const premul = (x?: { alpha?: boolean }) => (x?.alpha ? "format=rgba,premultiply=inplace=1," : "");
   const f = fitted(src, tl.width, tl.height);
   if (item.split?.length) {
-    const pics = [{ src, at: "", focus: item.focus }, ...item.split.map((p, j) => ({ src: tl.sources[p.src]!, at: `[${j + 2}:v]${speed},`, focus: p.focus }))];
+    const pics = [{ src, at: "", focus: item.focus }, ...item.split.map((p, j) => ({ src: tl.sources[p.src]!, at: `[${j + 2}:v]${speed},${sdrPre(tl.sources[p.src])}`, focus: p.focus }))];
     const h = pics.map((_, j) => (j < pics.length - 1 ? even(PH / pics.length) : PH - even(PH / pics.length) * (pics.length - 1)));
     const cells = pics.map((p, j) => `${j ? p.at : ""}${cover(p.src, PW, h[j]!, p.focus)},${premul(p.src)}${tidy}[c${j}]`);
-    return [...head, `${cells.join(";")};${pics.map((_, j) => `[c${j}]`).join("")}vstack=inputs=${pics.length}`, ...end];
+    return [...sdrHead, `${cells.join(";")};${pics.map((_, j) => `[c${j}]`).join("")}vstack=inputs=${pics.length}`, ...end];
   }
   const z = typeof item.zoom === "number" && Number.isFinite(item.zoom) && item.zoom > 0 ? item.zoom : 1;
   const sw = even(f.w * k * z);
@@ -118,13 +123,13 @@ function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: 
     const ox = Math.round((sw > PW ? -(sw - PW) * fx : (PW - sw) / 2) + (item.pan ?? 0) * k);
     const oy = Math.round((sh > PH ? -(sh - PH) * fy : (PH - sh) / 2) - (item.tilt ?? 0) * k);
     const bgPremul = src.alpha ? "format=rgba,premultiply=inplace=1,format=yuv420p," : "";
-    return [...head, `split[pa][pb];[pa]${bgPremul}${cover(src, PW, PH, item.focus)},gblur=sigma=${Math.max(4, Math.round(PH / 18))},eq=brightness=-0.12[pbg];[pb]scale=${sw}:${sh}[pfg];[pbg][pfg]overlay=x=${ox}:y=${oy}`, ...end];
+    return [...sdrHead, `split[pa][pb];[pa]${bgPremul}${cover(src, PW, PH, item.focus)},gblur=sigma=${Math.max(4, Math.round(PH / 18))},eq=brightness=-0.12[pbg];[pb]scale=${sw}:${sh}[pfg];[pbg][pfg]overlay=x=${ox}:y=${oy}`, ...end];
   }
   if (item.frame === "inset" && o.under) {
     const b = Math.max(2, Math.round(PH / 160));
     return [
-      ...head,
-      `${premul(src)}scale=${sw}:${sh},pad=iw+${2 * b}:ih+${2 * b}:${b}:${b}:white,${tidy}[fg];[2:v]${speed},${premul(o.under)}${cover(o.under, PW, PH)},${tidy},eq=brightness=-0.08[bg];[bg][fg]overlay=x=(W-w)/2:y=(H-h)/2`,
+      ...sdrHead,
+      `${premul(src)}scale=${sw}:${sh},pad=iw+${2 * b}:ih+${2 * b}:${b}:${b}:white,${tidy}[fg];[2:v]${speed},${sdrPre(o.under)}${premul(o.under)}${cover(o.under, PW, PH)},${tidy},eq=brightness=-0.08[bg];[bg][fg]overlay=x=(W-w)/2:y=(H-h)/2`,
       ...end,
     ];
   }
