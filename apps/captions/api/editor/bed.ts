@@ -267,13 +267,13 @@ function cuesForCardItem(
 }
 
 /**
- * The moments sound effects mark on a cut around speech: a whoosh where a run of B-roll comes in and where it leaves (not
- * at the very start or end), exact prioritized visual impact cues for placed cards (`cardStartS + cue.at`, across V2..V9),
- * and a fallback pop where a cueless V2 card comes in. Cards are the edit's own clips (`TimelineSource.file`).
+ * The moments sound effects mark on a cut around speech: exact prioritized visual impact cues for placed cards
+ * (`cardStartS + cue.at`, across V2..V9), and a fallback pop where a cueless V2 card comes in. Cards are the edit's own
+ * clips (`TimelineSource.file`). B-roll cutaways get none: they cover the speaker's jump cuts, and a whoosh on each one
+ * made a talking-head cut sound like a game.
  */
 export function cutMoments(tl: Timeline, opts?: CutMomentsOptions): SfxMoment[] {
   const fps = tl.fps;
-  const end = cutEnd(tl);
   const out: SfxMoment[] = [];
 
   const pushCardCues = (i: Item, cues: readonly CardCue[], cardId?: string) => {
@@ -297,28 +297,12 @@ export function cutMoments(tl: Timeline, opts?: CutMomentsOptions): SfxMoment[] 
     }
   };
 
-  const v2 = tl.tracks.V2.items.filter((i) => i.enabled !== false).sort((a, b) => a.rec - b.rec);
-  let run: { a: number; b: number } | null = null;
-  const close = () => {
-    if (!run) return;
-    if (run.a > 0) out.push({ at: run.a / fps, prio: 2, types: ["whoosh", "swipe"] });
-    if (run.b < end) out.push({ at: run.b / fps, prio: 2, types: ["whoosh", "swipe"] });
-  };
-  for (const i of v2) {
-    if (tl.sources[i.src]?.file) {
-      const { cues, cardId } = cuesForCardItem(i, tl, opts);
-      if (cues.length > 0) pushCardCues(i, cues, cardId);
-      else out.push({ at: i.rec / fps, prio: 3, types: ["pop", "click", "ding"] });
-      continue;
-    }
-    // two cutaways a frame or two apart are one run
-    if (run && i.rec <= run.b + 2) run.b = Math.max(run.b, i.rec + i.len);
-    else {
-      close();
-      run = { a: i.rec, b: i.rec + i.len };
-    }
+  for (const i of tl.tracks.V2.items) {
+    if (i.enabled === false || !tl.sources[i.src]?.file) continue;
+    const { cues, cardId } = cuesForCardItem(i, tl, opts);
+    if (cues.length > 0) pushCardCues(i, cues, cardId);
+    else out.push({ at: i.rec / fps, prio: 3, types: ["pop", "click", "ding"] });
   }
-  close();
 
   // Also emit exact card-cue moments for overlay cards placed on V3..V9
   if (opts?.cardCues || opts?.editId) {
@@ -396,7 +380,7 @@ export function laySfx(
 
 /**
  * A draft's bed and sound effects, each laid once: music when the edit asks for it (bedSong) and A2 is empty, sound effects
- * when its set is the library's (and policy sfxStyle !== "none") and there is B-roll or a card to mark and A3 is empty.
+ * when its set is the library's (and policy sfxStyle !== "none") and there is a card to mark and A3 is empty.
  * Returns the draft unchanged when nothing was laid. A planned cut has its own (plan.ts).
  */
 export function laySound(edit: EditMeta, d: { timeline: Timeline; notes: string[] }): { timeline: Timeline; notes: string[] } {
@@ -424,7 +408,7 @@ export function laySound(edit: EditMeta, d: { timeline: Timeline; notes: string[
     const placedCount = SFX_TRACKS.reduce((n, tr) => n + (laid.tracks[tr]?.items.length ?? 0), 0);
     if (placedCount > 0) {
       timeline = laid;
-      notes.push(`${SFX_NOTE}: ${placedCount} on the B-roll and cards`);
+      notes.push(`${SFX_NOTE}: ${placedCount} on the cards`);
     }
   }
   return timeline === d.timeline ? d : { timeline, notes };
