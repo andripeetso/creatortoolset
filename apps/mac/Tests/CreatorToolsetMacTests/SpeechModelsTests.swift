@@ -692,4 +692,117 @@ final class TranscriptSoundTests: XCTestCase {
         XCTAssertNil(try TranscribeJob(api: api, step: EditorJob(id: 7, kind: transcribeKind, options: ["version": "v_gone"]), speech: speech,
                                        proxies: proxies, ffmpeg: ffmpeg, granted: [dir.path]).ownCopy("/api/devices/relay/transcribe/7"))
     }
+
+    func testLocalMovedFileIsFoundByFingerprintOnlyInsideGrantedFolders() throws {
+        let dir = testFolder("speech-fp")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let granted = dir.appendingPathComponent("Granted", isDirectory: true)
+        let movedDir = granted.appendingPathComponent("Archive/2026", isDirectory: true)
+        let ungranted = dir.appendingPathComponent("Ungranted", isDirectory: true)
+        try FileManager.default.createDirectory(at: movedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ungranted, withIntermediateDirectories: true)
+
+        let payload = Data("unique-moved-clip-bytes-0123456789".utf8)
+        let movedFile = movedDir.appendingPathComponent("clip.mp4")
+        let secretFile = ungranted.appendingPathComponent("secret.mp4")
+        try payload.write(to: movedFile)
+        try payload.write(to: secretFile)
+        let expectedQuick = try XCTUnwrap(Imports.quickPrint(movedFile.path))
+
+        nonisolated(unsafe) var fingerprinted: [String] = []
+        let matched = TranscribeJob.findLocalByFingerprint(
+            quick: expectedQuick,
+            bytes: Int64(payload.count),
+            hintPath: granted.appendingPathComponent("OldFolder/clip.mp4").path,
+            granted: [granted.path],
+            quickPrint: { path in
+                fingerprinted.append(path)
+                return Imports.quickPrint(path)
+            }
+        )
+        XCTAssertEqual(matched?.resolvingSymlinksInPath().path, movedFile.resolvingSymlinksInPath().path)
+        XCTAssertFalse(fingerprinted.contains { $0.contains("Ungranted") }, "ungranted folder must never be fingerprinted")
+
+        // When the matching file exists only outside granted folders, nothing is matched or read.
+        try FileManager.default.removeItem(at: movedFile)
+        fingerprinted = []
+        let missing = TranscribeJob.findLocalByFingerprint(
+            quick: expectedQuick,
+            bytes: Int64(payload.count),
+            hintPath: ungranted.appendingPathComponent("secret.mp4").path,
+            granted: [granted.path],
+            quickPrint: { path in
+                fingerprinted.append(path)
+                return Imports.quickPrint(path)
+            }
+        )
+        XCTAssertNil(missing)
+        XCTAssertTrue(fingerprinted.isEmpty)
+    }
+
+    func testProxyDownloadResumesWithRangeFallsBackOn200AndPreservesPartOnCancel() throws {
+        let dir = testFolder("speech-range")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let proxies = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
+
+        let fullPayload = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        let half = fullPayload.count / 2
+        let speech = SpeechLink(claim: { [:] }, answered: { _, _ in false }, transcribe: { _, _, _, _ in ([], nil) })
+
+        // 1. Pre-existing .part file resumes via HTTP Range and 206 Partial Content.
+        let resumeSite = FakeSite()
+        resumeSite.answer = { req in
+            if req.headers["range"] == "bytes=\(half)-" { return (206, "") }
+            return (200, "")
+        }
+        resumeSite.bytes = { req in
+            if req.headers["range"] == "bytes=\(half)-" { return Data(fullPayload[half...]) }
+            return fullPayload
+        }
+        let resumePart = proxies.appendingPathComponent("v_resume.mp4.part")
+        try Data(fullPayload[..<half]).write(to: resumePart)
+        let resumeJob = TranscribeJob(
+            api: DeviceAPI(base: resumeSite.url, token: "ctd_test"),
+            step: EditorJob(id: 9, kind: transcribeKind, options: ["version": "v_resume", "proxy": String(fullPayload.count)]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        let resumedURL = try XCTUnwrap(resumeJob.ownCopy("/api/devices/relay/transcribe/9"))
+        XCTAssertEqual(try Data(contentsOf: resumedURL), fullPayload)
+        XCTAssertEqual(resumeSite.requests.first?.headers["range"], "bytes=\(half)-")
+
+        // 2. Server ignores Range and answers 200 OK with full body: truncates stale .part and writes cleanly.
+        let resetSite = FakeSite()
+        resetSite.answer = { _ in (200, "") }
+        resetSite.bytes = { _ in fullPayload }
+        let resetPart = proxies.appendingPathComponent("v_reset.mp4.part")
+        try Data("stale-partial-prefix".utf8).write(to: resetPart)
+        let resetJob = TranscribeJob(
+            api: DeviceAPI(base: resetSite.url, token: "ctd_test"),
+            step: EditorJob(id: 10, kind: transcribeKind, options: ["version": "v_reset", "proxy": String(fullPayload.count)]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        let resetURL = try XCTUnwrap(resetJob.ownCopy("/api/devices/relay/transcribe/10"))
+        XCTAssertEqual(try Data(contentsOf: resetURL), fullPayload)
+
+        // 3. Cancellation aborts cleanly as .gone while keeping .part on disk for the next resume.
+        let cancelPart = proxies.appendingPathComponent("v_cancel.mp4.part")
+        let partialBytes = Data(fullPayload[..<512])
+        try partialBytes.write(to: cancelPart)
+        let cancelJob = TranscribeJob(
+            api: DeviceAPI(base: resetSite.url, token: "ctd_test"),
+            step: EditorJob(id: 11, kind: transcribeKind, options: ["version": "v_cancel", "proxy": String(fullPayload.count)]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path],
+            stopped: { true }
+        )
+        XCTAssertEqual(cancelJob.run().end, .gone)
+        XCTAssertEqual(try Data(contentsOf: cancelPart), partialBytes, "cancelled download must preserve .part for resume")
+    }
 }
+

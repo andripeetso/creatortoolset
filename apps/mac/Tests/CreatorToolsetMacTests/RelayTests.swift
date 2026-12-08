@@ -902,6 +902,37 @@ final class RelayTests: XCTestCase {
         XCTAssertNil(grokInline("Look.", files: ["a.md": "first", "shot.png": "base64:iVBORw0KGgo="]))
     }
 
+    func testGrokInlineRanksTrimsAndListsOmittedFilesWhenOverBudget() throws {
+        let relevant = String(repeating: "R", count: 140)
+        let fillerA = String(repeating: "A", count: 600)
+        let fillerB = String(repeating: "B", count: 600)
+        let prompt = try XCTUnwrap(grokInline(
+            "Summarize notes/target.md for me.",
+            files: [
+                "archive/filler-a.md": fillerA,
+                "archive/filler-b.md": fillerB,
+                "notes/target.md": relevant,
+            ],
+            budget: 520
+        ))
+        XCTAssertTrue(prompt.contains("trimmed to fit Grok's context"))
+        XCTAssertTrue(prompt.contains("<file path=\"notes/target.md\">\n\(relevant)\n</file>"), "referenced file is kept whole first")
+        XCTAssertTrue(prompt.contains("<omitted-files count=\"2\">"))
+        XCTAssertTrue(prompt.contains("archive/filler-a.md"))
+        XCTAssertTrue(prompt.contains("archive/filler-b.md"))
+        XCTAssertFalse(prompt.contains(fillerA))
+
+        let hugeTarget = String(repeating: "T", count: 900)
+        let truncated = try XCTUnwrap(grokInline(
+            "Check notes/target.md",
+            files: ["notes/target.md": hugeTarget],
+            budget: 460
+        ))
+        XCTAssertTrue(truncated.contains("truncated to fit Grok context; omitted"))
+        XCTAssertLessThan(truncated.count, hugeTarget.count)
+    }
+
+
     /// A Grok run never sits in a folder of files: a Workshop session's files reach it in the prompt, it runs in an empty
     /// folder of its own, and a picture is refused before the program starts.
     func testAGrokRunHasNoFolderOfFiles() throws {

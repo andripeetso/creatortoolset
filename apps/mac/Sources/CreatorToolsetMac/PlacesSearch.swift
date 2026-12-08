@@ -41,7 +41,7 @@ struct GoneFile: Decodable, Equatable {
 private struct GoneList: Decodable { let gone: [GoneFile] }
 
 /// A gone file found again: where, and its fingerprint (read there).
-struct SearchFound: Equatable {
+struct SearchFound: Equatable, Sendable {
     let versionId: String
     let path: String
     let quick: String
@@ -265,6 +265,38 @@ final class PlacesSearch: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 30, execute: item)
     }
 
+    /// Maximum confirmed-hit batch POSTs kept in flight concurrently.
+    static let maxBatchConcurrency = 4
+
+    /// Splits `hits` into `batchSize`-sized chunks and sends them with bounded concurrency (`maxConcurrent` in flight).
+    static func postConfirmedBatches(
+        _ hits: [SearchFound],
+        batchSize: Int = placesMax,
+        maxConcurrent: Int = maxBatchConcurrency,
+        send: @escaping @Sendable ([SearchFound]) async -> Void
+    ) async {
+        guard !hits.isEmpty else { return }
+        let limit = max(1, maxConcurrent)
+        let step = max(1, batchSize)
+        let batches = stride(from: 0, to: hits.count, by: step).map { Array(hits[$0..<min($0 + step, hits.count)]) }
+        await withTaskGroup(of: Void.self) { group in
+            var next = 0
+            let initial = min(limit, batches.count)
+            while next < initial {
+                let batch = batches[next]
+                next += 1
+                group.addTask { await send(batch) }
+            }
+            while await group.next() != nil {
+                if next < batches.count {
+                    let batch = batches[next]
+                    next += 1
+                    group.addTask { await send(batch) }
+                }
+            }
+        }
+    }
+
     /// `places:search:{library}` (pressed) or the one after a check: starts unless one runs. The state.
     func start(library: String, site: Site, device: String?, pressed: Bool) -> [String: Any] {
         guard let device, let encoded = device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return state }
@@ -292,9 +324,8 @@ final class PlacesSearch: @unchecked Sendable {
                     c.resume(returning: hits)
                 }
             }
-            // ponytail: one POST per 200 found, one after another; a search that finds thousands waits on each
-            for i in stride(from: 0, to: hits.count, by: placesMax) {
-                let confirmed = hits[i..<min(i + placesMax, hits.count)].map { ["versionId": $0.versionId, "path": $0.path, "quick": $0.quick] }
+            await Self.postConfirmedBatches(hits) { batch in
+                let confirmed = batch.map { ["versionId": $0.versionId, "path": $0.path, "quick": $0.quick] }
                 try? await site.post("/api/library/\(library)/places", ["device": device, "confirmed": confirmed, "gone": [String]()])
             }
             lock.withLock { running = false }

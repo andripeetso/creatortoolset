@@ -357,4 +357,31 @@ final class ProjectTests: XCTestCase {
         XCTAssertTrue(stopped.allSatisfy { $0.calls.isEmpty })
         XCTAssertTrue(scheme.live.isEmpty)
     }
+
+    func testProjectLookupUsesCacheAndRecoversWhenFolderMovesOrDeletes() throws {
+        ProjectStore.clearCache(for: root)
+        let project = try LocalProject.create(in: root, at: Date())
+        let scansAfterCreate = ProjectStore.scanCount
+
+        // Create registers the project in the cache, so lookups avoid rescanning root.
+        XCTAssertEqual(ProjectStore.project(id: project.id, root: root)?.folder, project.folder)
+        XCTAssertEqual(ProjectStore.project(id: project.id, root: root)?.folder, project.folder)
+        XCTAssertEqual(ProjectStore.scanCount, scansAfterCreate)
+
+        // Rename the .ctrec folder externally: cached path misses, lookup rescans once and re-caches.
+        let renamed = root.appendingPathComponent("Moved Recording.ctrec", isDirectory: true)
+        try FileManager.default.moveItem(at: project.folder, to: renamed)
+        let foundAfterMove = ProjectStore.project(id: project.id, root: root)
+        XCTAssertEqual(foundAfterMove?.folder.resolvingSymlinksInPath(), renamed.resolvingSymlinksInPath())
+        XCTAssertEqual(ProjectStore.scanCount, scansAfterCreate + 1)
+
+        // Next lookup hits the updated cache without another directory scan.
+        XCTAssertEqual(ProjectStore.project(id: project.id, root: root)?.id, project.id)
+        XCTAssertEqual(ProjectStore.scanCount, scansAfterCreate + 1)
+
+        // Deleting removes it cleanly.
+        try foundAfterMove?.delete()
+        XCTAssertNil(ProjectStore.project(id: project.id, root: root))
+    }
 }
+

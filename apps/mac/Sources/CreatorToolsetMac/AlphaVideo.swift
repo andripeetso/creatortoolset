@@ -8,6 +8,7 @@
 // with the sound. It is large (about 3 GB a minute), so all of it is written on the disk that was chosen.
 import Accelerate
 import AVFoundation
+import VideoToolbox
 
 enum AlphaVideoError: LocalizedError {
     case noVideo
@@ -46,11 +47,86 @@ func alphaFrame(stacked: Bool, width: Int, height: Int) -> (width: Int, height: 
     return stacked ? (width, height / 2) : (width / 2, height)
 }
 
-/// About the bytes the finished video takes: ProRes 4444 runs near 5.3 bits a pixel a frame, whatever is in the
-/// picture (measured here: 5.0 on a full 1080×1124 frame, 2.7 GB a minute at 60 frames a second).
-/// ponytail: the format's nominal rate, not this recording's; ask the encoder if the guess turns people away wrongly
-func alphaVideoBytes(width: Int, height: Int, frames: Double) -> Int64 {
-    Int64(Double(width * height) * frames * 5.3 / 8)
+/// Nominal ProRes 4444 rate used when the encoder cannot be probed (about 5.3 bits a pixel a frame).
+private let proRes4444NominalBitsPerPixel = 5.3
+
+/// Encodes one ProRes 4444 frame through VideoToolbox to measure this recording's encoded frame size in bytes.
+/// Uses `frame` when given (the recording's own joined first frame); otherwise synthesises a sample buffer of that size.
+/// Returns nil if the encoder cannot be opened or produces no sample.
+func probeAlphaFrameBytes(width: Int, height: Int, frame: CVPixelBuffer? = nil) -> Int? {
+    guard width > 0, height > 0 else { return nil }
+    var sessionOut: VTCompressionSession?
+    let created = VTCompressionSessionCreate(
+        allocator: kCFAllocatorDefault,
+        width: Int32(width),
+        height: Int32(height),
+        codecType: kCMVideoCodecType_AppleProRes4444,
+        encoderSpecification: nil,
+        imageBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ] as CFDictionary,
+        compressedDataAllocator: nil,
+        outputCallback: nil,
+        refcon: nil,
+        compressionSessionOut: &sessionOut
+    )
+    guard created == noErr, let session = sessionOut else { return nil }
+    defer { VTCompressionSessionInvalidate(session) }
+
+    let source: CVPixelBuffer
+    if let frame {
+        source = frame
+    } else {
+        var made: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &made) == kCVReturnSuccess,
+              let buf = made else { return nil }
+        CVPixelBufferLockBaseAddress(buf, [])
+        if let base = CVPixelBufferGetBaseAddress(buf) {
+            let rows = CVPixelBufferGetBytesPerRow(buf)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<height {
+                let row = bytes + y * rows
+                for x in 0..<width {
+                    let i = x * 4
+                    row[i] = UInt8((x ^ y) & 0xFF)
+                    row[i + 1] = UInt8((x &+ y) & 0xFF)
+                    row[i + 2] = UInt8((x &* 3 &+ y) & 0xFF)
+                    row[i + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buf, [])
+        source = buf
+    }
+
+    let lock = NSLock()
+    var encodedBytes: Int?
+    let encodeStatus = VTCompressionSessionEncodeFrame(
+        session,
+        imageBuffer: source,
+        presentationTimeStamp: .zero,
+        duration: CMTime(value: 1, timescale: 30),
+        frameProperties: nil,
+        infoFlagsOut: nil
+    ) { status, _, sampleBuffer in
+        guard status == noErr, let sampleBuffer else { return }
+        let size = CMSampleBufferGetTotalSampleSize(sampleBuffer)
+        if size > 0 { lock.withLock { encodedBytes = size } }
+    }
+    guard encodeStatus == noErr else { return nil }
+    _ = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+    return lock.withLock { encodedBytes }
+}
+
+/// Estimated bytes the finished ProRes 4444 video needs. Uses a measured encoder frame size (with 15% headroom for
+/// frame-to-frame complexity changes) when available, falling back to ProRes 4444's nominal 5.3 bpp rate.
+func alphaVideoBytes(width: Int, height: Int, frames: Double, measuredFrameBytes: Int? = nil) -> Int64 {
+    if let measured = measuredFrameBytes, measured > 0 {
+        return Int64(Double(measured) * 1.15 * frames)
+    }
+    return Int64(Double(width * height) * frames * proRes4444NominalBitsPerPixel / 8)
 }
 
 /// One frame from one packed picture, both BGRA: the colours from the first half, the alpha from the other half's
@@ -127,9 +203,26 @@ func convertAlphaVideo(packed: URL, stacked: Bool, output: URL, progress: (@Send
     guard let size = alphaFrame(stacked: stacked, width: Int(natural.width), height: Int(natural.height)) else {
         throw AlphaVideoError.notTwoHalves(Int(natural.width), Int(natural.height))
     }
-    // a disk without the room is not filled to find that out
+    // a disk without the room is not filled to find that out; probe the recording's own first frame with ProRes 4444
     let count = try await asset.load(.duration).seconds * Double(try await track.load(.nominalFrameRate))
-    let need = alphaVideoBytes(width: size.width, height: size.height, frames: count)
+    let sampleFrame: CVPixelBuffer? = {
+        guard let probeReader = try? AVAssetReader(asset: asset) else { return nil }
+        let probeOut = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        probeOut.alwaysCopiesSampleData = false
+        probeReader.add(probeOut)
+        guard probeReader.startReading() else { return nil }
+        defer { probeReader.cancelReading() }
+        while let sample = probeOut.copyNextSampleBuffer() {
+            guard let packedBuf = CMSampleBufferGetImageBuffer(sample) else { continue }
+            var joined: CVPixelBuffer?
+            guard CVPixelBufferCreate(kCFAllocatorDefault, size.width, size.height, kCVPixelFormatType_32BGRA, nil, &joined) == kCVReturnSuccess,
+                  let buf = joined, (try? joinAlpha(packedBuf, into: buf, stacked: stacked)) != nil else { return nil }
+            return buf
+        }
+        return nil
+    }()
+    let measured = probeAlphaFrameBytes(width: size.width, height: size.height, frame: sampleFrame)
+    let need = alphaVideoBytes(width: size.width, height: size.height, frames: count, measuredFrameBytes: measured)
     let room = try? output.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
     // (a disk that does not say how much it has free answers 0: not known, so not refused)
     if let free = room?.volumeAvailableCapacityForImportantUsage, free > 0, free < need { throw AlphaVideoError.noRoom(need: need, free: free) }

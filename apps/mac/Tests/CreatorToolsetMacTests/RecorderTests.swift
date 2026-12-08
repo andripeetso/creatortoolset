@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import VideoToolbox
 import XCTest
 @testable import CreatorToolsetMac
 
@@ -379,4 +380,73 @@ final class RecorderTests: XCTestCase {
         XCTAssertEqual(clockText(42.9), "0:42")
         XCTAssertEqual(clockText(3725), "1:02:05")
     }
+
+    func testRecorderVideoSettingsUsesConstantQualityWithCapAndFallsBackSafely() {
+        let qualitySettings = recorderVideoSettings(
+            width: 1920,
+            height: 1080,
+            bitRate: 16_000_000,
+            frameRate: 60,
+            quality: 0.72,
+            qualitySupported: true
+        )
+        let qComp = qualitySettings[AVVideoCompressionPropertiesKey] as? [String: Any]
+        XCTAssertEqual(qComp?[AVVideoQualityKey] as? Double, 0.72)
+        XCTAssertEqual(qComp?[kVTCompressionPropertyKey_DataRateLimits as String] as? [Int], [2_000_000, 1])
+        XCTAssertNil(qComp?[AVVideoAverageBitRateKey])
+        XCTAssertEqual(qComp?[AVVideoAllowFrameReorderingKey] as? Bool, false)
+        XCTAssertEqual(qComp?[AVVideoMaxKeyFrameIntervalDurationKey] as? Int, 2)
+
+        let fallbackSettings = recorderVideoSettings(
+            width: 1920,
+            height: 1080,
+            bitRate: 16_000_000,
+            frameRate: 60,
+            quality: 0.72,
+            qualitySupported: false
+        )
+        let fComp = fallbackSettings[AVVideoCompressionPropertiesKey] as? [String: Any]
+        XCTAssertNil(fComp?[AVVideoQualityKey])
+        XCTAssertNil(fComp?[kVTCompressionPropertyKey_DataRateLimits as String])
+        XCTAssertEqual(fComp?[AVVideoAverageBitRateKey] as? Int, 16_000_000)
+        XCTAssertEqual(fComp?[AVVideoAllowFrameReorderingKey] as? Bool, false)
+    }
+
+    func testWindowBoundsTrackerFollowsMovedAndResizedWindow() {
+        let initial = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let moved = CGRect(x: 300, y: 200, width: 400, height: 300)
+        var current: CGRect? = initial
+        var queries = 0
+        let tracker = WindowBoundsTracker(windowID: 42, initial: initial, minInterval: 0.05) { _ in
+            queries += 1
+            return current
+        }
+
+        // First sample queries WindowServer and returns initial rect.
+        let r0 = tracker.currentRect(at: 1.0)
+        XCTAssertEqual(r0, initial)
+        XCTAssertEqual(queries, 1)
+
+        // Within minInterval, throttles lookup even if window moved.
+        current = moved
+        let rThrottled = tracker.currentRect(at: 1.02)
+        XCTAssertEqual(rThrottled, initial)
+        XCTAssertEqual(queries, 1)
+
+        // After minInterval, updates to the moved/resized bounds and keeps normalizedPointer accurate.
+        let rMoved = tracker.currentRect(at: 1.06)
+        XCTAssertEqual(rMoved, moved)
+        XCTAssertEqual(queries, 2)
+        // Center of moved window in AppKit coordinates (mainHeight = 1000): x = 500, y = 1000 - (200 + 150) = 650.
+        let center = normalizedPointer(CGPoint(x: 500, y: 650), display: rMoved, mainHeight: 1000)
+        XCTAssertEqual(center.x, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(center.y, 0.5, accuracy: 0.0001)
+
+        // Force refresh immediately queries; nil lookup falls back to last known rect.
+        current = nil
+        let rFallback = tracker.currentRect(at: 1.07, force: true)
+        XCTAssertEqual(rFallback, moved)
+        XCTAssertEqual(queries, 3)
+    }
 }
+

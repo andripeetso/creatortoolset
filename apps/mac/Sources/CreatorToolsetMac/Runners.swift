@@ -62,6 +62,43 @@ struct HostSwitches {
         on[host] = value
         defaults.set(on, forKey: Self.key)
     }
+
+    /// Canonical per-environment key for a server URL: lowercased `host` on default ports (80/443), or `host:port`
+    /// for non-default ports, so distinct server environments on the same host keep independent `aiOn` flags.
+    static func environmentKey(for url: URL) -> String {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return "" }
+        let scheme = url.scheme?.lowercased()
+        let defaultPort = scheme == "https" ? 443 : scheme == "http" ? 80 : nil
+        if let port = url.port, port != defaultPort { return "\(host):\(port)" }
+        return host
+    }
+
+    /// Per-environment `aiOn` lookup with fallback to legacy bare-host preference and frozen global default.
+    func aiOn(for url: URL) -> Bool {
+        let env = Self.environmentKey(for: url)
+        guard !env.isEmpty else { return aiDefault }
+        if let explicit = on[env] { return explicit }
+        if let host = url.host?.lowercased(), host != env, let legacy = on[host] { return legacy }
+        return aiDefault
+    }
+
+    /// Whether the server environment at `url` gets a runner now.
+    func runs(for url: URL) -> Bool {
+        let env = Self.environmentKey(for: url)
+        let host = url.host?.lowercased() ?? ""
+        return aiOn(for: url) && !pairFailed.contains(env) && !pairFailed.contains(host)
+    }
+
+    mutating func set(for url: URL, _ value: Bool) {
+        let env = Self.environmentKey(for: url)
+        guard !env.isEmpty else { return }
+        set(env, value)
+    }
+
+    mutating func clearPairFailed(for url: URL) {
+        pairFailed.remove(Self.environmentKey(for: url))
+        if let host = url.host?.lowercased() { pairFailed.remove(host) }
+    }
 }
 
 /// The notice when a server refused this Mac's token.

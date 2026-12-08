@@ -48,6 +48,10 @@ struct TranscribeJob {
     var granted: [String] = []
     /// seconds between heartbeat calls while this transcript runs (override in tests)
     var beatEvery: TimeInterval = 15
+    /// returns true when the runner is stopping and this job should abort cleanly
+    var stopped: @Sendable () -> Bool = { false }
+    /// fingerprint function for local moved-file lookup (override in tests)
+    var quickPrint: @Sendable (String) -> String? = { Imports.quickPrint($0) }
 
     /// Fallback heartbeat path when a server does not expose `/transcribe/:id/beat`: calls `deviceCaller` to refresh
     /// the Mac's online timestamp without touching any editor job (`id = 0` is never held).
@@ -58,20 +62,24 @@ struct TranscribeJob {
         let lease = Lease()
         Thread { [api, base, beatEvery] in Self.keep(lease, api: api, base: base, every: beatEvery) }.start()
         defer { lease.end() }
+        let halt: @Sendable () -> Bool = { [stopped] in lease.isLost || stopped() || Task.isCancelled }
         let why: String
         do {
+            if halt() { return (.gone, false) }
             let samples: [Float]
-            if let ffmpeg, FileManager.default.isExecutableFile(atPath: ffmpeg.path), let src = try ownCopy(base) {
+            if let ffmpeg, FileManager.default.isExecutableFile(atPath: ffmpeg.path), let src = try ownCopy(base, halt: halt) {
+                if halt() { return (.gone, false) }
                 samples = try Self.cut(ffmpeg: ffmpeg, src)
             } else {
+                if halt() { return (.gone, false) }
                 let audio = try api.get(base, tries: 2, timeout: 600)
                 if audio.status == 401 { return (.gone, false) }
                 guard audio.status == 200 else { throw TranscribeRefused(why: "The recording could not be read from the server (HTTP \(audio.status)).") }
                 samples = try WAVReader.samples(audio.data)
             }
-            if lease.isLost { return (.gone, false) }
+            if halt() { return (.gone, false) }
             let heard = try speech.transcribe(step.model ?? "", step.languages, samples, step.soon)
-            if lease.isLost { return (.gone, false) }
+            if halt() { return (.gone, false) }
             let reply = try api.call("POST", base, Self.body(heard.words, language: heard.language), tries: 3, timeout: 300)
             if reply.status == 200 { return (.done, RelayRunner.editorWaits(reply.data)) }
             // no longer this Mac's (it took too long, or the Mac was removed): nothing more to say
@@ -84,7 +92,7 @@ struct TranscribeJob {
         } catch {
             why = "This Mac could not transcribe it: \(error.localizedDescription)."
         }
-        if lease.isLost { return (.gone, false) }
+        if halt() { return (.gone, false) }
         let reply = try? api.call("POST", "\(base)/fail", ["error": String(why.prefix(500))], tries: 4)
         return (.failed(why), reply.map { $0.status == 200 && RelayRunner.editorWaits($0.data) } ?? false)
     }
@@ -121,30 +129,142 @@ struct TranscribeJob {
     }
 
     /// The Media Library file to cut the sound from, in the order the worker reads files (api/work/files.ts): the file
-    /// itself where the server says it is on this Mac (same size, in a folder the person gave this app), its proxy in the
-    /// cache, else the server's proxy downloaded into the cache. Nil when the job names no file or the server has no proxy
-    /// of one that is not here: the server's audio then. Never the original from the server.
-    // ponytail: a moved original is found by Locate, not by a fingerprint search here; download without Cancel or Range resume
-    func ownCopy(_ base: String) throws -> URL? {
+    /// itself where the server says it is on this Mac (same size, in a folder the person gave this app), a moved local
+    /// copy matching its size and quick fingerprint inside granted folders, its proxy in the cache, else the server's
+    /// proxy downloaded into the cache with HTTP Range resume and cancellation support. Nil when the job names no file
+    /// or the server has no proxy of one that is not here: the server's audio then. Never the original from the server.
+    func ownCopy(_ base: String, halt: @escaping @Sendable () -> Bool = { false }) throws -> URL? {
         let o = step.options
         guard let version = o["version"], version.range(of: "^[A-Za-z0-9_-]{1,100}$", options: .regularExpression) != nil else { return nil }
+        if halt() { throw TranscribeGone() }
         if let path = o["path"], let bytes = Int64(o["bytes"] ?? ""), case .file(let real, _) = MediaFiles.gate(path, granted: granted), Self.size(real) == bytes {
             return URL(fileURLWithPath: real)
         }
+        if let quick = o["quick"], !quick.isEmpty, let bytes = Int64(o["bytes"] ?? ""), bytes > 0,
+           let matched = Self.findLocalByFingerprint(quick: quick, bytes: bytes, hintPath: o["path"], granted: granted, quickPrint: quickPrint, halt: halt) {
+            return matched
+        }
+        if halt() { throw TranscribeGone() }
         guard let proxies, let want = Int64(o["proxy"] ?? "") else { return nil }
         let cached = proxies.appendingPathComponent("\(version).mp4")
         if let have = Self.size(cached.path), want == 0 || have == want { return cached }
         try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
         let part = proxies.appendingPathComponent("\(version).mp4.part")
-        let status = try api.download("\(base)/proxy", to: part, timeout: 1800)
+        let status = try downloadProxy("\(base)/proxy", to: part, expectedBytes: want, halt: halt)
         if status == 401 || status == 404 { throw TranscribeGone() }
-        guard status == 200, want == 0 || Self.size(part.path) == want else {
+        guard status == 200 || status == 206, want == 0 || Self.size(part.path) == want else {
             try? FileManager.default.removeItem(at: part)
             throw TranscribeRefused(why: "The proxy could not be downloaded from the server (HTTP \(status)).")
         }
         try? FileManager.default.removeItem(at: cached)
         try FileManager.default.moveItem(at: part, to: cached)
         return cached
+    }
+
+    /// Searches granted folders (starting near `hintPath`) for a regular media file of `bytes` whose `quickPrint`
+    /// matches `quick`, always enforcing `MediaFiles.gate` so ungranted files are never read.
+    static func findLocalByFingerprint(
+        quick: String,
+        bytes: Int64,
+        hintPath: String?,
+        granted: [String],
+        quickPrint: @Sendable (String) -> String? = { Imports.quickPrint($0) },
+        halt: @Sendable () -> Bool = { false },
+        budget: Int = 20_000
+    ) -> URL? {
+        guard !quick.isEmpty, bytes > 0, !granted.isEmpty else { return nil }
+        var roots: [String] = []
+        var seenRoots = Set<String>()
+        func addRoot(_ dir: String) {
+            let clean = Imports.resolved(dir)
+            guard !clean.isEmpty, Imports.inside(clean, granted) != nil, seenRoots.insert(clean).inserted else { return }
+            roots.append(clean)
+        }
+        if let hintPath, !hintPath.isEmpty {
+            var cur = (hintPath as NSString).deletingLastPathComponent
+            for _ in 0..<3 {
+                addRoot(cur)
+                let parent = (cur as NSString).deletingLastPathComponent
+                if parent == cur || parent.isEmpty { break }
+                cur = parent
+            }
+        }
+        for folder in granted { addRoot(folder) }
+
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .isDirectoryKey]
+        var seenFiles = Set<String>()
+        var looked = 0
+        for root in roots {
+            if halt() || looked >= budget { return nil }
+            let url = URL(fileURLWithPath: root)
+            guard let walk = FileManager.default.enumerator(
+                at: url,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let entry as URL in walk {
+                looked += 1
+                if looked % 256 == 0, halt() { return nil }
+                if looked > budget { return nil }
+                let path = entry.path
+                guard MediaFiles.isPlainMedia(path) else { continue }
+                guard let vals = try? entry.resourceValues(forKeys: Set(keys)),
+                      vals.isRegularFile == true,
+                      vals.fileSize.map(Int64.init) == bytes else { continue }
+                guard case .file(let real, _) = MediaFiles.gate(path, granted: granted),
+                      seenFiles.insert(real).inserted else { continue }
+                if quickPrint(real) == quick { return URL(fileURLWithPath: real) }
+            }
+        }
+        return nil
+    }
+
+    /// Downloads `path` into `part` using HTTP Range resume when a partial file already exists on disk.
+    /// Preserves `part` on cancellation or transient transport errors so the next attempt can resume.
+    private func downloadProxy(_ path: String, to part: URL, expectedBytes want: Int64, halt: @escaping @Sendable () -> Bool) throws -> Int {
+        guard let url = LibraryCopyJob.serverURL(path, base: api.base) else {
+            throw TranscribeRefused(why: "The server sent a proxy URL this Mac won't download from.")
+        }
+        var existing = Self.size(part.path) ?? 0
+        if want > 0 && existing == want { return 200 }
+        if want > 0 && existing > want {
+            try? FileManager.default.removeItem(at: part)
+            existing = 0
+        }
+        var attempts = 0
+        while true {
+            if halt() { throw TranscribeGone() }
+            if !FileManager.default.fileExists(atPath: part.path) {
+                try Data().write(to: part)
+                existing = 0
+            }
+            let handle = try FileHandle(forUpdating: part)
+            defer { try? handle.close() }
+            if existing > 0 { try handle.seekToEnd() } else { try handle.truncate(atOffset: 0) }
+
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 120
+            request.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
+            request.setValue("CreatorToolsetMac/\(appVersion)", forHTTPHeaderField: "User-Agent")
+            if existing > 0 { request.setValue("bytes=\(existing)-", forHTTPHeaderField: "Range") }
+
+            let stream = ProxyDownloadStream(handle: handle, offset: existing, halt: halt, base: api.base)
+            let session = URLSession(configuration: .ephemeral, delegate: stream, delegateQueue: nil)
+            session.dataTask(with: request).resume()
+            stream.done.wait()
+            session.finishTasksAndInvalidate()
+
+            if stream.cancelled || halt() { throw TranscribeGone() }
+            if stream.status == 416 && existing > 0 && attempts == 0 {
+                attempts += 1
+                try? FileManager.default.removeItem(at: part)
+                existing = 0
+                continue
+            }
+            if let error = stream.error { throw error }
+            try? handle.synchronize()
+            return stream.status
+        }
     }
 
     /// The sound of `src` as 16 kHz mono samples, cut with the server's own arguments (api/library/transcribe.ts
@@ -216,5 +336,72 @@ enum WAVReader {
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             (0..<raw.count / 2).map { Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 2, as: Int16.self))) / 32768 }
         }
+    }
+}
+
+/// Streams a proxy download into an open `FileHandle`, supporting HTTP 206 Range resume, HTTP 200 reset fallback,
+/// cross-origin Authorization stripping on redirects, and cooperative cancellation via `halt`.
+private final class ProxyDownloadStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let handle: FileHandle
+    let offset: Int64
+    let halt: @Sendable () -> Bool
+    let base: URL
+    let done = DispatchSemaphore(value: 0)
+    var status = 0
+    var cancelled = false
+    var error: Error?
+
+    init(handle: FileHandle, offset: Int64, halt: @escaping @Sendable () -> Bool, base: URL) {
+        self.handle = handle
+        self.offset = offset
+        self.halt = halt
+        self.base = base
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(LibraryCopyJob.redirected(request, base: base))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if halt() {
+            cancelled = true
+            completionHandler(.cancel)
+            return
+        }
+        // Server ignored Range and sent the full body: truncate partial to 0 and overwrite cleanly.
+        if status == 200, offset > 0 {
+            do {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+            } catch {
+                self.error = error
+            }
+        }
+        completionHandler((status == 200 || status == 206) && error == nil ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard error == nil, !cancelled else { return }
+        if halt() {
+            cancelled = true
+            dataTask.cancel()
+            return
+        }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            self.error = error
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if !cancelled, self.error == nil, let error, status == 0 || status == 200 || status == 206 {
+            self.error = error
+        }
+        done.signal()
     }
 }

@@ -179,13 +179,44 @@ struct LibraryCopyJob {
         return stat(a, &x) == 0 && stat(b, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino
     }
 
+    /// Per-folder directory listing cache (`dir.path -> [NFC name: on-disk filename]`) used across a check or copy run
+    /// so missing or NFD/NFC filenames do not re-list the same folder on every lookup.
+    final class DirectoryCache {
+        private var listings: [String: [String: String]] = [:]
+        private let listDir: (String) -> [String]?
+
+        init(listDir: @escaping (String) -> [String]? = { try? FileManager.default.contentsOfDirectory(atPath: $0) }) {
+            self.listDir = listDir
+        }
+
+        func match(name: String, in dir: URL) -> URL? {
+            let key = dir.path
+            let map: [String: String]
+            if let cached = listings[key] {
+                map = cached
+            } else {
+                var built: [String: String] = [:]
+                for entry in listDir(key) ?? [] {
+                    built[entry.precomposedStringWithCanonicalMapping] = entry
+                }
+                listings[key] = built
+                map = built
+            }
+            return map[name.precomposedStringWithCanonicalMapping].map { dir.appendingPathComponent($0) }
+        }
+
+        func invalidate(_ dir: URL) {
+            listings.removeValue(forKey: dir.path)
+        }
+    }
+
     /// The file at `rel` in the folder, its name compared in NFC (Swift compares strings by canonical equivalence, so an
     /// NFD name on a share equals its NFC form); nil when there is none.
-    static func onDisk(_ rel: String, root: URL) -> URL? {
+    static func onDisk(_ rel: String, root: URL, cache: DirectoryCache? = nil) -> URL? {
         let url = root.appendingPathComponent(rel)
         if FileManager.default.fileExists(atPath: url.path) { return url }
         let dir = url.deletingLastPathComponent(), name = url.lastPathComponent
-        // ponytail: lists the folder for each name not found as is; a cached listing if folders get huge
+        if let cache { return cache.match(name: name, in: dir) }
         return (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.first { $0 == name }.map { dir.appendingPathComponent($0) }
     }
 
@@ -219,8 +250,9 @@ struct LibraryCopyJob {
     }
 
     /// The marker's files no longer there at their size.
-    static func gone(_ m: CopyMarker, root: URL) -> [String] {
-        m.files.filter { onDisk($0.value.rel, root: root).flatMap(size) != $0.value.size }.map(\.key).sorted()
+    static func gone(_ m: CopyMarker, root: URL, cache: DirectoryCache? = nil) -> [String] {
+        let dirCache = cache ?? DirectoryCache()
+        return m.files.filter { onDisk($0.value.rel, root: root, cache: dirCache).flatMap(size) != $0.value.size }.map(\.key).sorted()
     }
 
     static func sha256(of url: URL) throws -> String {
@@ -355,8 +387,9 @@ struct LibraryCopyJob {
         }
         let sha = o["sha256"].map { $0.lowercased() }.flatMap { $0.isEmpty ? nil : $0 }
         let paths = Self.list(o["paths"])
+        let dirCache = DirectoryCache()
         let at = { (r: String) in root.appendingPathComponent(r) }
-        let onDisk = { (r: String) in Self.onDisk(r, root: root) }
+        let onDisk = { (r: String) in Self.onDisk(r, root: root, cache: dirCache) }
         let exists = { (r: String) in onDisk(r) != nil }
         let partialOf = { (r: String) in at(r).deletingLastPathComponent().appendingPathComponent(".\(at(r).lastPathComponent).\(device).partial") }
         // this computer's partials an earlier job left go; the one this job resumes stays
@@ -382,7 +415,10 @@ struct LibraryCopyJob {
         if let prev, let from = onDisk(prev), var old = marker.files.first(where: { $0.key != key && $0.value.rel == prev && $0.value.asset == asset }) {
             let dest = Self.free(Self.versionRel(prev, n: old.value.n), device: device, taken: exists)
             try Self.makeDirs((dest as NSString).deletingLastPathComponent, in: root)
-            try FileManager.default.moveItem(at: from, to: at(dest))
+            let destURL = at(dest)
+            try FileManager.default.moveItem(at: from, to: destURL)
+            dirCache.invalidate(from.deletingLastPathComponent())
+            dirCache.invalidate(destURL.deletingLastPathComponent())
             old.value.rel = dest
             try Self.update(root, library: marker.library, copy: marker.copy, [old.key: old.value])
         }
@@ -403,7 +439,8 @@ struct LibraryCopyJob {
             try? FileManager.default.removeItem(at: partial)
             throw CopyRefused(why: "The copied file is not the same as the original (\(got.size == size ? "checksum" : "size")): it is copied again later.")
         }
-        // something may have taken the name meanwhile: never over it
+        // something may have taken the name meanwhile: refresh cache for target's folder before final check
+        dirCache.invalidate(at(target).deletingLastPathComponent())
         let final = exists(target) ? Self.free(target, device: device, taken: exists) : target
         try FileManager.default.moveItem(at: partial, to: at(final))
         return try record(final, disk)

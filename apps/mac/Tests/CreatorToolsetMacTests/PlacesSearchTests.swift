@@ -155,4 +155,41 @@ final class PlacesSearchTests: XCTestCase {
         XCTAssertEqual(placesAsk(#"places:search:{"library":"lib_1"}"#), .search(library: "lib_1"))
         XCTAssertNil(placesAsk(#"places:search:{"library":"../x"}"#))
     }
+
+    func testPostConfirmedBatchesSplitsAndCapsConcurrency() async {
+        final class Tracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var active = 0
+            var peak = 0
+            var batches: [[String]] = []
+
+            func enter() {
+                lock.withLock {
+                    active += 1
+                    if active > peak { peak = active }
+                }
+            }
+
+            func leave(_ ids: [String]) {
+                lock.withLock {
+                    active -= 1
+                    batches.append(ids)
+                }
+            }
+        }
+
+        let hits = (0..<10).map { SearchFound(versionId: "v\($0)", path: "/tmp/f\($0).mov", quick: "q\($0)") }
+        let tracker = Tracker()
+        await PlacesSearch.postConfirmedBatches(hits, batchSize: 2, maxConcurrent: 3) { batch in
+            tracker.enter()
+            try? await Task.sleep(for: .milliseconds(40))
+            tracker.leave(batch.map(\.versionId))
+        }
+
+        XCTAssertEqual(tracker.batches.count, 5)
+        XCTAssertEqual(Set(tracker.batches.flatMap { $0 }), Set(hits.map(\.versionId)))
+        XCTAssertLessThanOrEqual(tracker.peak, 3, "in-flight batches must never exceed maxConcurrent")
+        XCTAssertGreaterThanOrEqual(tracker.peak, 2, "batches should execute concurrently")
+    }
 }
+

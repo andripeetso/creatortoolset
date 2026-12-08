@@ -85,6 +85,48 @@ func normalizedPointer(_ location: CGPoint, display: CGRect, mainHeight: CGFloat
     return (round((location.x - display.minX) / display.width), round((mainHeight - location.y - display.minY) / display.height))
 }
 
+/// Tracks a recorded window's live screen bounds in global top-left Quartz coordinates so moving or resizing the window
+/// during recording keeps normalized pointer coordinates aligned. Throttles WindowServer queries and falls back to the
+/// last known frame if the lookup returns nil.
+final class WindowBoundsTracker {
+    private let windowID: CGWindowID
+    private let minInterval: TimeInterval
+    private let lookup: (CGWindowID) -> CGRect?
+    private var lastRect: CGRect
+    private var lastSampled: TimeInterval
+
+    init(
+        windowID: CGWindowID,
+        initial: CGRect,
+        minInterval: TimeInterval = 1.0 / 30.0,
+        lookup: @escaping (CGWindowID) -> CGRect? = WindowBoundsTracker.liveBounds
+    ) {
+        self.windowID = windowID
+        self.lastRect = initial
+        self.minInterval = minInterval
+        self.lookup = lookup
+        self.lastSampled = -.infinity
+    }
+
+    func currentRect(at timestamp: TimeInterval, force: Bool = false) -> CGRect {
+        if force || timestamp - lastSampled >= minInterval {
+            lastSampled = timestamp
+            if let live = lookup(windowID), live.width > 0, live.height > 0 {
+                lastRect = live
+            }
+        }
+        return lastRect
+    }
+
+    static func liveBounds(for windowID: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let dict = list.first,
+              let boundsDict = dict[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        var rect = CGRect.zero
+        return CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) ? rect : nil
+    }
+}
+
 /// The capture size: the display's pixels, scaled down to fit `long` on the long side (3840 unless Settings says less)
 /// and that size's 16:9 pixel count in all, which keeps a 4K file at H.264 level 5.2 (a 3008×3130 window at full
 /// sharpness comes out as level 6.0, which fewer players and web views take), even numbers for the encoder.
@@ -197,9 +239,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureVideoD
     init(file: URL, width: Int, height: Int, mic withMic: Bool, system withSystem: Bool, soundName: String = "system") throws {
         writer = try AVAssetWriter(outputURL: file, fileType: .mp4)
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)   // a crash leaves a playable file
-        // ponytail: one bitrate for every screen (~20 Mbit/s at 4K, more than text needs); per-content rate control if files run big
+        // Content-adaptive quality rate control capped by resolution-scaled bitrate so static text screens stay small.
         video = AVAssetWriterInput(mediaType: .video, outputSettings: recorderVideoSettings(
-            width: width, height: height, bitRate: max(6_000_000, width * height * 60 / 25), frameRate: 60))
+            width: width, height: height, bitRate: max(6_000_000, width * height * 60 / 25), frameRate: 60, quality: 0.72))
         video.expectsMediaDataInRealTime = true
         // the voice in one channel (it plays in both ears), the sound of the Mac or the device in two
         let aac = { (channels: Int, bitRate: Int) -> [String: Any] in
@@ -756,7 +798,7 @@ final class Recorder: ObservableObject {
             self.camera = made.camera
             self.project = project
             phone = nil   // the recording has its session now, and stops it
-            if let feed { watchPointer(capture, rect: feed.rect, folder: project.folder) }   // a device has no pointer
+            if let feed { watchPointer(capture, rect: feed.rect, windowID: feed.windowID, folder: project.folder) }   // a device has no pointer
             saver = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
                 capture.eventsSoFar { events in try? project.writeEvents(JSONEncoder().encode(events)) }
             }
@@ -786,15 +828,17 @@ final class Recorder: ObservableObject {
     }
 
     /// What the capture stream records, and how, for a display, a window or an area: `rect` is the recorded part in
-    /// global points (top left origin), `size` its pixels in the file.
+    /// global points (top left origin), `windowID` is set for window captures so pointer tracking follows live moves,
+    /// `size` its pixels in the file.
     @available(macOS 15.0, *)
     private func screenFeed(_ source: RecordSource, on screen: NSScreen, mic micDevice: AVCaptureDevice?) async throws
-        -> (filter: SCContentFilter, config: SCStreamConfiguration, rect: CGRect, size: (width: Int, height: Int)) {
+        -> (filter: SCContentFilter, config: SCStreamConfiguration, rect: CGRect, windowID: CGWindowID?, size: (width: Int, height: Int)) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         // our own floating windows stay out of the picture; the app's main window can still be recorded
         let ours = Set(ownWindows().map { CGWindowID($0.windowNumber) })
         let hidden = content.windows.filter { ours.contains($0.windowID) }
         var windowScale: CGFloat?
+        var trackedWindow: CGWindowID?
         let filter: SCContentFilter
         let rect: CGRect
         let config = SCStreamConfiguration()
@@ -806,7 +850,7 @@ final class Recorder: ObservableObject {
         case .window(let id, _):
             guard let window = content.windows.first(where: { $0.windowID == id }) else { throw RecorderError.noDisplay }
             filter = SCContentFilter(desktopIndependentWindow: window)
-            // ponytail: the window's place at the start; a window moved while recording shifts the drawn pointer
+            trackedWindow = id
             rect = window.frame
             let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
             let center = NSPoint(x: rect.midX, y: mainHeight - rect.midY)
@@ -835,19 +879,26 @@ final class Recorder: ObservableObject {
         config.channelCount = 2
         config.captureMicrophone = micDevice != nil
         if let micDevice, !setup.micID.isEmpty { config.microphoneCaptureDeviceID = micDevice.uniqueID }
-        return (filter, config, rect, size)
+        return (filter, config, rect, trackedWindow, size)
     }
 
     /// The start in progress; `finish()` clears it, so a start interrupted by Stop or Throw away gives up.
     private var starting: UUID?
 
-    private func watchPointer(_ capture: AnyObject, rect: CGRect, folder: URL) {
+    private func watchPointer(_ capture: AnyObject, rect: CGRect, windowID: CGWindowID? = nil, folder: URL) {
         guard #available(macOS 15.0, *), let capture = capture as? Capture else { return }
         let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
-        capture.setPointScale(pointsWide: rect.width)
+        var lastWidth = rect.width
+        capture.setPointScale(pointsWide: lastWidth)
+        let tracker = windowID.map { WindowBoundsTracker(windowID: $0, initial: rect) }
         let cursors = CursorLog(folder: folder)
         let handle = { [weak self] (event: NSEvent) in
-            let p = normalizedPointer(NSEvent.mouseLocation, display: rect, mainHeight: mainHeight)
+            let activeRect = tracker?.currentRect(at: event.timestamp, force: event.type != .mouseMoved) ?? rect
+            if activeRect.width != lastWidth {
+                lastWidth = activeRect.width
+                capture.setPointScale(pointsWide: lastWidth)
+            }
+            let p = normalizedPointer(NSEvent.mouseLocation, display: activeRect, mainHeight: mainHeight)
             let own = self?.ownWindows() ?? []
             capture.note(x: p.x, y: p.y, click: logsClick(event.type, on: event.window, own: own),
                          release: logsRelease(event.type, on: event.window, own: own), at: event.timestamp)

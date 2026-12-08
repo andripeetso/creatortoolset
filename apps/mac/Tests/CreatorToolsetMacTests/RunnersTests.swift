@@ -230,4 +230,41 @@ final class RunnersTests: XCTestCase {
         XCTAssertFalse(aiHoldsUpdate(running: 0, drawing: false, waited: 0))
         XCTAssertTrue(aiHoldsUpdate(running: 0, drawing: true, waited: 0))
     }
+
+    func testHostSwitchesScopesPreferencesByEnvironmentURL() throws {
+        let suite = "com.creatortoolset.mac.tests.switches.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let devA = try XCTUnwrap(URL(string: "http://localhost:3000"))
+        let devB = try XCTUnwrap(URL(string: "http://localhost:4000"))
+        let prodDefault = try XCTUnwrap(URL(string: "https://app.example.com:443"))
+        let prodBare = try XCTUnwrap(URL(string: "https://app.example.com"))
+
+        XCTAssertEqual(HostSwitches.environmentKey(for: devA), "localhost:3000")
+        XCTAssertEqual(HostSwitches.environmentKey(for: devB), "localhost:4000")
+        XCTAssertEqual(HostSwitches.environmentKey(for: prodDefault), "app.example.com")
+        XCTAssertEqual(HostSwitches.environmentKey(for: prodBare), "app.example.com")
+
+        var sw = HostSwitches(defaults: defaults, paired: [])
+        sw.set(for: devA, true)
+        XCTAssertTrue(sw.aiOn(for: devA))
+        XCTAssertFalse(sw.aiOn(for: devB), "different ports on the same host must not share aiOn state")
+        XCTAssertTrue(sw.runs(for: devA))
+        XCTAssertFalse(sw.runs(for: devB))
+
+        sw.pairFailed.insert(HostSwitches.environmentKey(for: devA))
+        XCTAssertFalse(sw.runs(for: devA))
+        sw.clearPairFailed(for: devA)
+        XCTAssertTrue(sw.runs(for: devA))
+
+        // Legacy bare-host preference is respected until a port-specific setting is saved.
+        sw.set("staging.example.com", true)
+        let stagingPort = try XCTUnwrap(URL(string: "https://staging.example.com:8443"))
+        XCTAssertTrue(sw.aiOn(for: stagingPort))
+        sw.set(for: stagingPort, false)
+        XCTAssertFalse(sw.aiOn(for: stagingPort))
+        XCTAssertTrue(sw.aiOn("staging.example.com"))
+    }
 }
+

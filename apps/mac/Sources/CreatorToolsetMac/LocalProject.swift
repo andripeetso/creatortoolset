@@ -64,6 +64,7 @@ struct LocalProject {
         let project = LocalProject(id: id, folder: folder, name: "Screen recording \(label)", createdAt: date,
                                    durationMs: 0, width: 0, height: 0, tracks: [], camera: false, state: "recording")
         try project.writeMeta()
+        ProjectStore.register(project, root: root)
         return project
     }
 
@@ -118,6 +119,7 @@ struct LocalProject {
 
     /// Moves the whole folder to the Trash.
     func delete() throws {
+        ProjectStore.invalidate(id: id, root: folder.deletingLastPathComponent())
         try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
     }
 
@@ -140,6 +142,43 @@ struct LocalProject {
 
 /// Finds local projects. The only way from an id (which comes from a URL) to a folder.
 enum ProjectStore {
+    private static let lock = NSLock()
+    /// Per-root id -> folder URL cache so scheme range requests do not rescan all `.ctrec` folders on every call.
+    private static var indexByRoot: [String: [String: URL]] = [:]
+    private static var scans = 0
+
+    static var scanCount: Int { lock.withLock { scans } }
+
+    private static func rootKey(_ root: URL) -> String {
+        root.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    static func register(_ project: LocalProject, root: URL) {
+        let key = rootKey(root)
+        lock.withLock {
+            var map = indexByRoot[key] ?? [:]
+            map[project.id] = project.folder
+            indexByRoot[key] = map
+        }
+    }
+
+    static func invalidate(id: String, root: URL) {
+        let key = rootKey(root)
+        lock.withLock {
+            indexByRoot[key]?.removeValue(forKey: id)
+        }
+    }
+
+    static func clearCache(for root: URL? = nil) {
+        lock.withLock {
+            if let root {
+                indexByRoot.removeValue(forKey: rootKey(root))
+            } else {
+                indexByRoot.removeAll()
+            }
+        }
+    }
+
     /// Exactly 12 lowercase hex characters.
     static func isValidID(_ id: String) -> Bool {
         id.utf8.count == 12 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
@@ -150,16 +189,30 @@ enum ProjectStore {
         all(root: root).filter { $0.state == "ready" }.sorted { $0.createdAt > $1.createdAt }
     }
 
-    /// Any project with this id, ready or still recording.
-    // ponytail: scans the folders on every call (the scheme asks once per range request); fine for hundreds of takes, keep an id-to-folder map when it is not.
+    /// Any project with this id, ready or still recording. Uses the cached id->folder map and rescans on miss or change.
     static func project(id: String, root: URL) -> LocalProject? {
         guard isValidID(id) else { return nil }
+        let key = rootKey(root)
+        if let cachedFolder = lock.withLock({ indexByRoot[key]?[id] }) {
+            if let opened = try? LocalProject.open(folder: cachedFolder), opened.id == id {
+                return opened
+            }
+            lock.withLock { indexByRoot[key]?.removeValue(forKey: id) }
+        }
         return all(root: root).first { $0.id == id }
     }
 
     private static func all(root: URL) -> [LocalProject] {
         let entries = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
                                                                     options: [.skipsHiddenFiles])) ?? []
-        return entries.filter { $0.pathExtension == "ctrec" }.compactMap { try? LocalProject.open(folder: $0) }
+        let projects = entries.filter { $0.pathExtension == "ctrec" }.compactMap { try? LocalProject.open(folder: $0) }
+        let key = rootKey(root)
+        var map: [String: URL] = [:]
+        for p in projects { map[p.id] = p.folder }
+        lock.withLock {
+            scans += 1
+            indexByRoot[key] = map
+        }
+        return projects
     }
 }

@@ -491,4 +491,34 @@ final class LibraryCopyJobTests: XCTestCase {
         let get = try XCTUnwrap(target.requests.first { $0.method == "GET" })
         XCTAssertNil(get.headers["authorization"], "different port on same host must not receive Authorization")
     }
+
+    func testDirectoryCacheListsEachFolderOnceAndInvalidatesOnWrite() throws {
+        let root = try folder()
+        let nfdName = "Cafe\u{0301}.mov"
+        let nfcName = "Caf\u{00E9}.mov"
+        var listCounts: [String: Int] = [:]
+        let cache = LibraryCopyJob.DirectoryCache { dir in
+            listCounts[dir, default: 0] += 1
+            // Simulate a share returning an NFD filename when direct stat on NFC fails.
+            return (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [nfdName]
+        }
+        // Directly test cache.match for NFC/NFD lookup + repeated misses in the same folder.
+        let sub = root.appendingPathComponent("nonexistent-dir-on-share")
+        XCTAssertEqual(cache.match(name: nfcName, in: sub)?.lastPathComponent, nfdName)
+        XCTAssertNil(cache.match(name: "missing-1.mov", in: sub))
+        XCTAssertNil(cache.match(name: "missing-2.mov", in: sub))
+        XCTAssertEqual(listCounts[sub.path], 1, "repeated lookups in one folder should list it only once")
+
+        // Real folder: repeated onDisk misses list only once, and invalidate refreshes after a write.
+        XCTAssertNil(LibraryCopyJob.onDisk("absent-a.mov", root: root, cache: cache))
+        XCTAssertNil(LibraryCopyJob.onDisk("absent-b.mov", root: root, cache: cache))
+        XCTAssertEqual(listCounts[root.path], 1)
+
+        try Data("new".utf8).write(to: root.appendingPathComponent("added.mov"))
+        cache.invalidate(root)
+        XCTAssertNil(LibraryCopyJob.onDisk("still-absent.mov", root: root, cache: cache))
+        XCTAssertEqual(listCounts[root.path], 2)
+        XCTAssertEqual(LibraryCopyJob.onDisk("added.mov", root: root, cache: cache)?.lastPathComponent, "added.mov")
+    }
 }
+

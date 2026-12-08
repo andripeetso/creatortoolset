@@ -242,4 +242,18 @@ final class AlphaVideoTests: XCTestCase {
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
     }
+
+    func testProbedFrameSizeDrivesEstimatedVideoBytesAndFallsBackWhenNil() {
+        XCTAssertNil(probeAlphaFrameBytes(width: 0, height: 64))
+        let measured = probeAlphaFrameBytes(width: 128, height: 64)
+        XCTAssertNotNil(measured)
+        if let measured {
+            XCTAssertGreaterThan(measured, 0)
+            let withProbe = alphaVideoBytes(width: 128, height: 64, frames: 30, measuredFrameBytes: measured)
+            XCTAssertEqual(withProbe, Int64(Double(measured) * 1.15 * 30))
+        }
+        let fallback = alphaVideoBytes(width: 128, height: 64, frames: 30, measuredFrameBytes: nil)
+        XCTAssertEqual(fallback, Int64(Double(128 * 64) * 30 * 5.3 / 8))
+    }
 }
+

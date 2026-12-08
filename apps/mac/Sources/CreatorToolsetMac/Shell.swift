@@ -54,7 +54,7 @@ final class Shell: NSObject, ObservableObject {
     /// "Take work from this server", per server; a change starts or stops that server's runner.
     private var switches: HostSwitches {
         didSet {
-            aiOn = hasServer && switches.aiOn(base.host ?? "")
+            aiOn = hasServer && switches.aiOn(for: base)
             syncRunners()
         }
     }
@@ -395,7 +395,7 @@ final class Shell: NSObject, ObservableObject {
             MainActor.assumeIsolated { self?.serverChanged(state) }
         }
         server?.onReady = { [weak self] in self?.serverReady() }
-        aiOn = hasServer && switches.aiOn(base.host ?? "")
+        aiOn = hasServer && switches.aiOn(for: base)
         pluginCount = PluginRecord.live.load().on.count
         markDevice()
         let back = UserDefaults.standard.url(forKey: pageBeforeUpdateKey).flatMap { isSite($0, base) ? $0 : nil }
@@ -581,8 +581,7 @@ final class Shell: NSObject, ObservableObject {
             if !(webView.url.map { isSite($0, base) } ?? false) {
                 if let back, isSite(back, base) { webView.load(URLRequest(url: back)) } else { open("/") }
             }
-            // ponytail: aiOn is one flag for every site; per environment when the Mac app keeps several (slice 8)
-            if startsAIWhenReady(aiOn: aiOn, running: runner != nil) { startAI() }
+            if let localURL = server?.url, startsAIWhenReady(aiOn: switches.aiOn(for: localURL), running: runner != nil) { startAI() }
         }
     }
 
@@ -1014,7 +1013,7 @@ final class Shell: NSObject, ObservableObject {
         runners.windowHost = hasServer ? host : nil
         Consent.show(hasServer ? Consent.key(for: url) : nil)
         // shown again: a pairing that failed is tried again (the didSet syncs the runners and sets aiOn)
-        switches.pairFailed.remove(host)
+        switches.clearPairFailed(for: url)
         // a token is per site: pair again if this one has none (the server on this Mac: once it answers, serverReady)
         if aiOn && !runsHere && hasServer { startAI() }
     }
@@ -1085,7 +1084,7 @@ final class Shell: NSObject, ObservableObject {
     /// window) and starts its runner; off stops that one and keeps the pairing. Other servers' runners are untouched.
     func setAI(_ on: Bool) {
         guard hasServer else { return }
-        switches.set(base.host ?? "", on)
+        switches.set(for: base, on)
         if on { startAI() }
     }
 
@@ -1106,7 +1105,7 @@ final class Shell: NSObject, ObservableObject {
                 do {
                     try await pairThisMac()
                 } catch {
-                    if base == site { pairingFailed(site.host ?? "", "Could not add this Mac: \(error.localizedDescription)") }
+                    if base == site { pairingFailed(site, "Could not add this Mac: \(error.localizedDescription)") }
                     return false
                 }
                 // turned off, or another server opened, while pairing: the pairing stays, no runner
@@ -1165,10 +1164,15 @@ final class Shell: NSObject, ObservableObject {
     /// `localRunning`: whether This Mac's own server runs (passed while its state is changing).
     func syncRunners(localRunning: Bool? = nil) {
         let urls = listed.map { Self.url(of: $0.id, in: listed, local: server) }.filter { $0 != Self.noServer }
-        let hosts = runnerHosts(listed: urls, on: { self.switches.runs($0) }, hasToken: { DeviceVault.token(for: $0) != nil },
-                                localHost: server?.url.host, localRunning: localRunning ?? (server?.state == .running))
+        let localUp = localRunning ?? (server?.state == .running)
+        let localURL = server?.url
         var wanted: [String: URL] = [:]
-        for url in urls { if let host = url.host, hosts.contains(host), wanted[host] == nil { wanted[host] = url } }
+        for url in urls {
+            guard let host = url.host, wanted[host] == nil else { continue }
+            guard switches.runs(for: url), DeviceVault.token(for: host) != nil else { continue }
+            if url == localURL && !localUp { continue }
+            wanted[host] = url
+        }
         // once a launch, before any worker starts: the caches go to the Download location (its default the first time)
         if lastLocation == nil {
             lastLocation = .some(DownloadLocation.path())
@@ -1193,7 +1197,7 @@ final class Shell: NSObject, ObservableObject {
                 }
             },
             onRevoked: { [weak self] in
-                Task { @MainActor in self?.revoked(host: host, token: token) }
+                Task { @MainActor in self?.revoked(host: host, url: url, token: token) }
             },
             // from the runner's thread: whether a worker was started now (one runs already, or This Mac: no)
             onWork: { [weak self] in
@@ -1211,24 +1215,24 @@ final class Shell: NSObject, ObservableObject {
 
     /// A server no longer knows this Mac (its token was refused): only when that token is still the one in the vault and
     /// in that server's runner, drop it, stop that server's runner and say so. A late refusal from a replaced runner only syncs.
-    private func revoked(host: String, token: String) {
+    private func revoked(host: String, url: URL, token: String) {
         guard runners.refused(host: host, token: token, vault: DeviceVault.token(for: host)) else { return syncRunners() }
         DeviceVault.remove(for: host)
         DeviceVault.setDeviceID(nil, for: host)
         markDevice()
         runners.stop(host: host)
-        setAIOff(host: host, removedNotice(serverName(host)))
+        setAIOff(url: url, removedNotice(serverName(host)))
     }
 
     /// That server's switch goes off (its runner stops); other servers are untouched.
-    private func setAIOff(host: String, _ message: String?) {
-        switches.set(host, false)
+    private func setAIOff(url: URL, _ message: String?) {
+        switches.set(for: url, false)
         notice = message
     }
 
     /// A pairing failed: no runner for that server until the window shows it again or the app restarts; its switch stays.
-    private func pairingFailed(_ host: String, _ message: String) {
-        switches.pairFailed.insert(host)
+    private func pairingFailed(_ url: URL, _ message: String) {
+        switches.pairFailed.insert(HostSwitches.environmentKey(for: url))
         notice = message
     }
 
@@ -1242,7 +1246,7 @@ final class Shell: NSObject, ObservableObject {
         let siteBase = self.base
         let host = siteBase.host ?? ""
         let id = DeviceVault.deviceID(for: host)
-        setAIOff(host: host, nil)
+        setAIOff(url: siteBase, nil)
         DeviceVault.remove(for: host)
         DeviceVault.setDeviceID(nil, for: host)
         markDevice()

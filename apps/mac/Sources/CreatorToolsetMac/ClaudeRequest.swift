@@ -830,15 +830,82 @@ let grokWebTools = "web_search,web_fetch"
 /// What a request that brings Grok a picture or another file is answered with.
 let grokNoFiles = "Grok can't take pictures or files yet. Paste the text itself, or use another AI for this."
 
+/// Default character budget for inlined Workshop text files in Grok prompts (keeps prompts inside Grok's context).
+let grokInlineCharBudget = 400_000
+
+/// Scores how strongly `path` is referenced by `user` so Grok inline trimming keeps requested files first.
+private func grokFileRelevance(path: String, userLower: String, userTokens: Set<String>) -> Int {
+    let lower = path.lowercased()
+    var score = 0
+    if userLower.contains(lower) { score += 1000 }
+    let fileName = (lower as NSString).lastPathComponent
+    if !fileName.isEmpty, userLower.contains(fileName) { score += 500 }
+    let stem = (fileName as NSString).deletingPathExtension
+    if stem.count >= 3, userLower.contains(stem) { score += 250 }
+    let pathTokens = lower.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 3 }
+    for token in Set(pathTokens) where userTokens.contains(token) { score += 20 }
+    return score
+}
+
 /// A Grok run has no folder of files. Its read tools take any path on the Mac and no permission rule or tool switch keeps
-/// them in a folder (grokArguments), so it gets none of them: the request's text files go into the prompt whole, each under
-/// its path. nil when one of them is bytes (a picture, another file), which Grok can't be given then (grokNoFiles).
-/// ponytail: every text file goes in whole; trim to what the request names if a Workshop folder outgrows Grok's context.
-func grokInline(_ user: String, files: [String: String]) -> String? {
+/// them in a folder (grokArguments), so it gets none of them: the request's text files go into the prompt, each under
+/// its path. When the files exceed `budget`, they are ranked by relevance to `user`, trimmed to fit, and any omitted
+/// paths are listed. nil when one of them is bytes (a picture, another file), which Grok can't be given then (grokNoFiles).
+func grokInline(_ user: String, files: [String: String], budget: Int = grokInlineCharBudget) -> String? {
     if files.isEmpty { return user }
     if files.values.contains(where: { $0.hasPrefix("base64:") }) { return nil }
-    let blocks = files.keys.sorted().map { "<file path=\"\($0)\">\n\(files[$0] ?? "")\n</file>" }
-    return "The files this request needs are below, each whole under its path.\n\n" + blocks.joined(separator: "\n\n") + "\n\n" + user
+    let sortedPaths = files.keys.sorted()
+    let fullBlocks = sortedPaths.map { "<file path=\"\($0)\">\n\(files[$0] ?? "")\n</file>" }
+    let full = "The files this request needs are below, each whole under its path.\n\n" + fullBlocks.joined(separator: "\n\n") + "\n\n" + user
+    if full.count <= budget { return full }
+
+    let header = "The files most relevant to this request are below (trimmed to fit Grok's context)."
+    let userLower = user.lowercased()
+    let userTokens = Set(userLower.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 3 })
+    let ranked = sortedPaths.map { path in
+        (path: path, score: grokFileRelevance(path: path, userLower: userLower, userTokens: userTokens))
+    }.sorted { lhs, rhs in
+        if lhs.score != rhs.score { return lhs.score > rhs.score }
+        let lc = files[lhs.path]?.count ?? 0, rc = files[rhs.path]?.count ?? 0
+        if lc != rc { return lc < rc }
+        return lhs.path < rhs.path
+    }
+
+    // Reserve room for header, user prompt, and an omission footer.
+    let footerReserve = 160 + sortedPaths.reduce(0) { $0 + $1.count + 2 }
+    var remaining = max(0, budget - header.count - user.count - footerReserve)
+    var included: [(path: String, block: String)] = []
+    var omitted: [String] = []
+
+    for item in ranked {
+        let content = files[item.path] ?? ""
+        let openTag = "<file path=\"\(item.path)\">\n"
+        let closeTag = "\n</file>"
+        let whole = openTag + content + closeTag
+        let cost = whole.count + (included.isEmpty ? 0 : 2)
+        if cost <= remaining {
+            included.append((item.path, whole))
+            remaining -= cost
+        } else if (item.score > 0 || included.isEmpty) && remaining > openTag.count + closeTag.count + 80 {
+            let noteReserve = 64
+            let keep = max(0, remaining - openTag.count - closeTag.count - noteReserve - (included.isEmpty ? 0 : 2))
+            let omittedChars = max(0, content.count - keep)
+            let truncated = openTag + String(content.prefix(keep)) + "\n… [truncated to fit Grok context; omitted \(omittedChars) chars]" + closeTag
+            included.append((item.path, truncated))
+            remaining = max(0, remaining - truncated.count - (included.count > 1 ? 2 : 0))
+        } else {
+            omitted.append(item.path)
+        }
+    }
+
+    var sections = [header]
+    if !included.isEmpty { sections.append(included.map(\.block).joined(separator: "\n\n")) }
+    if !omitted.isEmpty {
+        let listed = omitted.sorted().joined(separator: ", ")
+        sections.append("<omitted-files count=\"\(omitted.count)\">\nOmitted to fit Grok's context: \(listed)\n</omitted-files>")
+    }
+    sections.append(user)
+    return sections.joined(separator: "\n\n")
 }
 
 /// the Mac relay grok_cmd: `grok -p`'s headless stream, the prompt in `promptFile`. Its only tools are the web's when asked:
@@ -1146,6 +1213,9 @@ struct MuseStream: RunStream {
     private var message = ""   // the agent message being written
     private var tokens: [String: Int] = [:]
     private var models: [String] = []
+    private var nextRpcId = 4
+    private var pendingPage: (rpcId: Int, itemId: String, buffer: String, pages: Int)?
+    private var resultDeferred = false
     /// how the turn ended ("completed", "failed", "cancelled"; "" = it never did), Muse's own words, and a closed plan window
     private(set) var terminal = ""
     private(set) var error = ""
@@ -1178,6 +1248,9 @@ struct MuseStream: RunStream {
             return [.write(jsonLine(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "this client does not take \(method)"]])), .result]
         }
         if let id = obj["id"] as? Int {
+            if let page = pendingPage, page.rpcId == id {
+                return handlePageResponse(obj, page: page)
+            }
             if let err = obj["error"] as? [String: Any] {
                 error = err["message"] as? String ?? "error \(id)"
                 return [.result]
@@ -1204,10 +1277,23 @@ struct MuseStream: RunStream {
             if id != message {   // a new message: what was said before it is not the answer
                 message = id
                 text = ""
+                pendingPage = nil
             }
-            // ponytail: a long message's text may come cut short (truncated); its deltas are kept then, without fetching the rest page by page
-            if let said = item["text"] as? String, item["truncated"] as? Bool != true, said.count >= text.count { text = said }
-            return [.text(text)]
+            let truncated = item["truncated"] as? Bool == true
+            let said = item["text"] as? String ?? ""
+            if !truncated {
+                if said.count >= text.count { text = said }
+                return [.text(text)]
+            }
+            // Keep accumulated deltas intact; if the server gave a longer prefix, take it, and paginate on completion.
+            if said.count > text.count { text = said }
+            var updates: [StreamUpdate] = [.text(text)]
+            if method == "item/completed", pendingPage?.itemId != id {
+                let cursor = (item["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let offset = (item["nextOffset"] as? Int) ?? (item["nextOffset"] as? NSNumber)?.intValue ?? said.count
+                updates.append(.write(requestItemPage(itemId: id, buffer: said, cursor: cursor, offset: offset, pages: 1)))
+            }
+            return updates
         case "item/delta":
             guard params["itemId"] as? String == message, (params["field"] as? String ?? "text") == "text" else { return [] }
             text += params["delta"] as? String ?? ""
@@ -1222,11 +1308,78 @@ struct MuseStream: RunStream {
             kind = err?["kind"] as? String ?? ""
             if let quota = err?["quota"] as? [String: Any] { resetsAt = Date(timeIntervalSince1970: number(quota["resetsAtMs"]) / 1000) }
             if let usage = params["usage"] as? [String: Any] { tokens = usage.mapValues { Int(number($0)) } }   // the turn's own total
+            if terminal == "completed", pendingPage != nil {
+                resultDeferred = true
+                return []
+            }
+            pendingPage = nil
+            resultDeferred = false
             return [.result]
         default:
             break
         }
         return []
+    }
+
+    private mutating func requestItemPage(itemId: String, buffer: String, cursor: String?, offset: Int, pages: Int) -> Data {
+        let rpcId = nextRpcId
+        nextRpcId += 1
+        pendingPage = (rpcId: rpcId, itemId: itemId, buffer: buffer, pages: pages)
+        var params: [String: Any] = ["sessionId": session, "itemId": itemId, "field": "text"]
+        if let cursor {
+            params["cursor"] = cursor
+        } else {
+            params["offset"] = offset
+        }
+        return rpc(rpcId, "item/read", params)
+    }
+
+    private mutating func handlePageResponse(_ obj: [String: Any], page: (rpcId: Int, itemId: String, buffer: String, pages: Int)) -> [StreamUpdate] {
+        // If the server doesn't support item/read or errors, keep accumulated deltas and finish cleanly.
+        if obj["error"] != nil {
+            pendingPage = nil
+            if resultDeferred {
+                resultDeferred = false
+                return [.result]
+            }
+            return []
+        }
+        let result = obj["result"] as? [String: Any] ?? [:]
+        let itemObj = result["item"] as? [String: Any]
+        let chunk = result["text"] as? String ?? itemObj?["text"] as? String ?? ""
+        var buffer = page.buffer
+        if !chunk.isEmpty {
+            if !buffer.isEmpty, chunk.hasPrefix(buffer) {
+                buffer = chunk
+            } else {
+                buffer += chunk
+            }
+        }
+        let nextCursor = (result["nextCursor"] as? String ?? itemObj?["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let nextOffset = (result["nextOffset"] as? Int) ?? (result["nextOffset"] as? NSNumber)?.intValue
+        let hasMoreFlag = (result["hasMore"] as? Bool) ?? (result["truncated"] as? Bool) ?? (itemObj?["truncated"] as? Bool)
+        let more = (hasMoreFlag ?? (nextCursor != nil)) && page.pages < 64 && (!chunk.isEmpty || nextCursor != nil || nextOffset != nil)
+
+        var updates: [StreamUpdate] = []
+        if page.itemId == message, buffer.count > text.count {
+            text = buffer
+            updates.append(.text(text))
+        }
+        if more {
+            let next = requestItemPage(itemId: page.itemId, buffer: buffer, cursor: nextCursor, offset: nextOffset ?? buffer.count, pages: page.pages + 1)
+            updates.append(.write(next))
+            return updates
+        }
+        pendingPage = nil
+        if page.itemId == message, buffer.count >= text.count, buffer != text {
+            text = buffer
+            updates.append(.text(text))
+        }
+        if resultDeferred {
+            resultDeferred = false
+            updates.append(.result)
+        }
+        return updates
     }
 
     /// The run's result line, as the claude stream's: the answer, or what went wrong in plain words, Muse's own words after.

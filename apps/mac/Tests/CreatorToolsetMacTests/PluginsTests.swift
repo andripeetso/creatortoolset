@@ -210,4 +210,54 @@ final class PluginsTests: XCTestCase {
         XCTAssertTrue(store.save(PluginApprovals(waits: true)))
         XCTAssertEqual(store.load(), PluginApprovals(waits: true))
     }
+
+    func testPluginFolderWatcherCachesUnchangedFoldersAndInvalidatesOnFSEvent() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("plugins-watch-\(UUID().uuidString)", isDirectory: true)
+        let alpha = root.appendingPathComponent("alpha", isDirectory: true)
+        let beta = root.appendingPathComponent("beta", isDirectory: true)
+        try FileManager.default.createDirectory(at: alpha, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: beta, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("v1".utf8).write(to: alpha.appendingPathComponent("plugin.json"))
+        try Data("b1".utf8).write(to: beta.appendingPathComponent("plugin.json"))
+
+        let watcher = PluginFolderWatcher(root: root)
+        XCTAssertTrue(watcher.start())
+        defer { watcher.stop() }
+        XCTAssertTrue(watcher.isRunning)
+
+        // Initial verification stats each plugin folder once, then reuses cached stamps without rescanning.
+        let alpha1 = watcher.stamp(for: "alpha")
+        let beta1 = watcher.stamp(for: "beta")
+        XCTAssertNotNil(alpha1)
+        XCTAssertNotNil(beta1)
+        XCTAssertEqual(watcher.scanCount, 2)
+
+        XCTAssertEqual(watcher.stamp(for: "alpha"), alpha1)
+        XCTAssertEqual(watcher.stamp(for: "beta"), beta1)
+        XCTAssertEqual(watcher.scanCount, 2, "unchanged folders must reuse cached stamps")
+
+        // Modify only alpha: FSEvents invalidates alpha's cache entry while keeping beta cached.
+        try Data("version-2-updated".utf8).write(to: alpha.appendingPathComponent("plugin.json"))
+        let deadline = Date().addingTimeInterval(3.0)
+        var alpha2 = alpha1
+        while Date() < deadline {
+            alpha2 = watcher.stamp(for: "alpha")
+            if alpha2 != alpha1 { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertNotEqual(alpha2, alpha1, "FSEvents must invalidate modified plugin folder")
+        let scansAfterAlpha = watcher.scanCount
+        XCTAssertGreaterThan(scansAfterAlpha, 2)
+        XCTAssertEqual(watcher.stamp(for: "beta"), beta1)
+        XCTAssertEqual(watcher.scanCount, scansAfterAlpha, "unmodified sibling plugin stays cached")
+
+        // Stopping the watcher falls back to direct pluginFolderStamp scans.
+        watcher.stop()
+        XCTAssertFalse(watcher.isRunning)
+        _ = watcher.stamp(for: "beta")
+        XCTAssertEqual(watcher.scanCount, scansAfterAlpha + 1)
+    }
 }
+

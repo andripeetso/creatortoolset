@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import VideoToolbox
 
 /// What a recording captures: a whole display, one window, an area of a display, or the screen of an iPhone or iPad
 /// on a cable.
@@ -97,18 +98,66 @@ func saveSoundTracks(of video: URL, names: [String], to url: (String) -> URL) as
     }
 }
 
-func recorderVideoSettings(width: Int, height: Int, bitRate: Int, frameRate: Int) -> [String: Any] {
-    [
+/// Whether VideoToolbox accepts constant-quality (`kVTCompressionPropertyKey_Quality`) on H.264 on this Mac.
+private let h264QualitySupportLock = NSLock()
+private var cachedH264QualitySupport: Bool?
+
+func supportsVideoToolboxQualityH264() -> Bool {
+    if let cached = h264QualitySupportLock.withLock({ cachedH264QualitySupport }) { return cached }
+    var sessionOut: VTCompressionSession?
+    let created = VTCompressionSessionCreate(
+        allocator: kCFAllocatorDefault,
+        width: 320,
+        height: 240,
+        codecType: kCMVideoCodecType_H264,
+        encoderSpecification: nil,
+        imageBufferAttributes: nil,
+        compressedDataAllocator: nil,
+        outputCallback: nil,
+        refcon: nil,
+        compressionSessionOut: &sessionOut
+    )
+    let supported: Bool
+    if created == noErr, let session = sessionOut {
+        defer { VTCompressionSessionInvalidate(session) }
+        supported = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.72)) == noErr
+    } else {
+        supported = false
+    }
+    h264QualitySupportLock.withLock { cachedH264QualitySupport = supported }
+    return supported
+}
+
+/// Video settings for screen and camera recordings. When `quality` (0...1) is provided and supported by VideoToolbox,
+/// uses content-adaptive constant-quality encoding capped by `bitRate` (via `DataRateLimits`) so static text screens
+/// use minimal bandwidth while motion scales up; falls back safely to `AVVideoAverageBitRateKey` when `quality` is nil
+/// or unsupported. Frame reordering stays disabled so fragmented MP4 writes always close cleanly.
+func recorderVideoSettings(
+    width: Int,
+    height: Int,
+    bitRate: Int,
+    frameRate: Int,
+    quality: Double? = nil,
+    qualitySupported: Bool? = nil
+) -> [String: Any] {
+    var compression: [String: Any] = [
+        AVVideoExpectedSourceFrameRateKey: frameRate,
+        AVVideoMaxKeyFrameIntervalDurationKey: 2,
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+        AVVideoAllowFrameReorderingKey: false,
+    ]
+    let useQuality = quality.map { $0 > 0 && $0 <= 1.0 } ?? false
+    if useQuality, let quality, qualitySupported ?? supportsVideoToolboxQualityH264() {
+        compression[AVVideoQualityKey] = quality
+        compression[kVTCompressionPropertyKey_DataRateLimits as String] = [max(1, bitRate / 8), 1]
+    } else {
+        compression[AVVideoAverageBitRateKey] = bitRate
+    }
+    return [
         AVVideoCodecKey: AVVideoCodecType.h264,
         AVVideoWidthKey: width,
         AVVideoHeightKey: height,
-        AVVideoCompressionPropertiesKey: [
-            AVVideoAverageBitRateKey: bitRate,
-            AVVideoExpectedSourceFrameRateKey: frameRate,
-            AVVideoMaxKeyFrameIntervalDurationKey: 2,
-            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-            AVVideoAllowFrameReorderingKey: false,
-        ],
+        AVVideoCompressionPropertiesKey: compression,
     ]
 }
 

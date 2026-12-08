@@ -265,4 +265,65 @@ final class MuseTests: XCTestCase {
         XCTAssertEqual(usage?.plan, "everyday")
         XCTAssertNil(signInFrom(driver: "musecode", output: "error: network unreachable"))
     }
+
+    func testTruncatedAgentMessagePaginatesItemReadBeforeCompletingTurn() throws {
+        var s = stream()
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"\#(s.session)","item":{"itemId":"m1","kind":"agentMessage","text":""}}}"#)
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"\#(s.session)","itemId":"m1","field":"text","delta":"part1"}}"#)
+        let completedUpdates = s.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(s.session)","item":{"itemId":"m1","kind":"agentMessage","status":"completed","truncated":true,"text":"part1","nextCursor":"c2"}}}"#)
+        let writes1 = completedUpdates.compactMap { update -> [String: Any]? in
+            guard case .write(let data) = update else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        XCTAssertEqual(writes1.count, 1)
+        XCTAssertEqual(writes1.first?["method"] as? String, "item/read")
+        let rpc1 = try XCTUnwrap(writes1.first?["id"] as? Int)
+        let params1 = try XCTUnwrap(writes1.first?["params"] as? [String: Any])
+        XCTAssertEqual(params1["itemId"] as? String, "m1")
+        XCTAssertEqual(params1["cursor"] as? String, "c2")
+
+        // Turn completes while page is in flight: .result is deferred until pagination finishes.
+        let deferred = s.feed(#"{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"\#(s.session)","terminal":"completed"}}"#)
+        XCTAssertTrue(deferred.isEmpty)
+
+        // First page returns more text and another cursor.
+        let page1Updates = s.feed(#"{"jsonrpc":"2.0","id":\#(rpc1),"result":{"text":"-part2","hasMore":true,"nextCursor":"c3"}}"#)
+        XCTAssertEqual(s.text, "part1-part2")
+        let writes2 = page1Updates.compactMap { update -> [String: Any]? in
+            guard case .write(let data) = update else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        XCTAssertEqual(writes2.count, 1)
+        let rpc2 = try XCTUnwrap(writes2.first?["id"] as? Int)
+
+        // Final page finishes pagination and emits the deferred .result.
+        let page2Updates = s.feed(#"{"jsonrpc":"2.0","id":\#(rpc2),"result":{"text":"-part3","hasMore":false}}"#)
+        XCTAssertEqual(s.text, "part1-part2-part3")
+        XCTAssertTrue(page2Updates.contains { if case .result = $0 { return true }; return false })
+    }
+
+    func testTruncatedAgentMessageKeepsDeltasWhenItemReadErrorsAndAbortsOnFailedTurn() throws {
+        var s = stream()
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"\#(s.session)","item":{"itemId":"m2","kind":"agentMessage","text":""}}}"#)
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"\#(s.session)","itemId":"m2","field":"text","delta":"alpha"}}"#)
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"\#(s.session)","itemId":"m2","field":"text","delta":"beta"}}"#)
+        let reqUpdates = s.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(s.session)","item":{"itemId":"m2","kind":"agentMessage","status":"completed","truncated":true,"text":"alp"}}}"#)
+        XCTAssertEqual(s.text, "alphabeta", "accumulated deltas are preserved when completed payload is truncated")
+        let rpcId = try XCTUnwrap(reqUpdates.compactMap { update -> Int? in
+            guard case .write(let data) = update,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+            return obj["id"] as? Int
+        }.first)
+        XCTAssertTrue(s.feed(#"{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"\#(s.session)","terminal":"completed"}}"#).isEmpty)
+        let afterErr = s.feed(#"{"jsonrpc":"2.0","id":\#(rpcId),"error":{"code":-32601,"message":"method not found"}}"#)
+        XCTAssertEqual(s.text, "alphabeta")
+        XCTAssertTrue(afterErr.contains { if case .result = $0 { return true }; return false })
+
+        // A failed turn does not wait on pending pagination.
+        var failed = stream()
+        _ = failed.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(failed.session)","item":{"itemId":"m3","kind":"agentMessage","truncated":true,"text":"hi"}}}"#)
+        let done = failed.feed(#"{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"\#(failed.session)","terminal":"failed","reason":"boom"}}"#)
+        XCTAssertTrue(done.contains { if case .result = $0 { return true }; return false })
+    }
 }
+

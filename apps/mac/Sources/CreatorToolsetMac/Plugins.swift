@@ -9,6 +9,7 @@
 // server half: in the builds that are released, the record is in the file-based Keychain, and such a program can
 // write the approved copy and the record itself (see PluginRecord). Closing that needs a provisioning profile.
 import AppKit
+import CoreServices
 import CreatorToolsetShared
 import Foundation
 import Security
@@ -243,7 +244,6 @@ let pluginLookSeconds: TimeInterval = 5
 /// A folder's files as a cheap stamp (each path with its size and change time; hidden files and node_modules left out,
 /// as the server's fingerprint leaves them out). nil when the folder is gone. It only says "something moved": whether
 /// the plug-in really changed is the server's fingerprint to say.
-// ponytail: a stat of every file each look (a plug-in is 2,000 files at most); FSEvents if that ever costs
 func pluginFolderStamp(_ folder: URL) -> String? {
     let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
     guard let walk = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys) else { return nil }
@@ -263,6 +263,151 @@ func pluginFolderStamp(_ folder: URL) -> String? {
         if lines.count > 2000 { break }   // the server refuses a folder this big
     }
     return lines.sorted().joined(separator: "\n")
+}
+
+/// Watches the plugins root directory with macOS FSEvents so unchanged plugin folders reuse their cached stamp instead
+/// of re-statting every file on every look. Falls back automatically to `pluginFolderStamp` on startup, when FSEvents
+/// is unavailable or stopped, or when the kernel reports dropped/root-changed events.
+final class PluginFolderWatcher: @unchecked Sendable {
+    let root: URL
+    private let rootPath: String
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "creatortoolset.plugins.fsevents", qos: .utility)
+    private var stream: FSEventStreamRef?
+    private var running = false
+    /// Top-level folder name -> cached stamp (`.some(nil)` means the folder was verified absent).
+    private var cached: [String: String?] = [:]
+    private var scans = 0
+
+    var isRunning: Bool { lock.withLock { running } }
+    var scanCount: Int { lock.withLock { scans } }
+
+    init(root: URL) {
+        self.root = root
+        let resolved = root.resolvingSymlinksInPath().standardizedFileURL.path
+        self.rootPath = resolved.hasSuffix("/") ? resolved : resolved + "/"
+    }
+
+    deinit { stop() }
+
+    @discardableResult
+    func start() -> Bool {
+        lock.lock()
+        if running { lock.unlock(); return true }
+        lock.unlock()
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else { return false }
+
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
+        let paths = [root.resolvingSymlinksInPath().standardizedFileURL.path] as CFArray
+        let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, eventFlags, _ in
+            guard let info else { return }
+            let watcher = Unmanaged<PluginFolderWatcher>.fromOpaque(info).takeUnretainedValue()
+            let cfPaths = unsafeBitCast(eventPaths, to: NSArray.self)
+            var changed: [String] = []
+            changed.reserveCapacity(numEvents)
+            var mustRescanAll = false
+            let rescanMask = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagMustScanSubDirs |
+                kFSEventStreamEventFlagUserDropped |
+                kFSEventStreamEventFlagKernelDropped |
+                kFSEventStreamEventFlagRootChanged |
+                kFSEventStreamEventFlagMount |
+                kFSEventStreamEventFlagUnmount
+            )
+            for i in 0..<numEvents {
+                if (eventFlags[i] & rescanMask) != 0 {
+                    mustRescanAll = true
+                    break
+                }
+                if let p = cfPaths[i] as? String { changed.append(p) }
+            }
+            watcher.handleEvents(paths: changed, mustRescanAll: mustRescanAll)
+        }
+        guard let created = FSEventStreamCreate(kCFAllocatorDefault, callback, &context, paths, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else {
+            return false
+        }
+        FSEventStreamSetDispatchQueue(created, queue)
+        guard FSEventStreamStart(created) else {
+            FSEventStreamInvalidate(created)
+            FSEventStreamRelease(created)
+            return false
+        }
+        lock.withLock {
+            stream = created
+            running = true
+            cached.removeAll()   // startup verification: force one initial stat per folder
+        }
+        return true
+    }
+
+    func stop() {
+        let toStop: FSEventStreamRef? = lock.withLock {
+            running = false
+            cached.removeAll()
+            let s = stream
+            stream = nil
+            return s
+        }
+        guard let toStop else { return }
+        FSEventStreamStop(toStop)
+        FSEventStreamInvalidate(toStop)
+        FSEventStreamRelease(toStop)
+    }
+
+    func invalidate(folder: String) {
+        lock.withLock { cached.removeValue(forKey: folder) }
+    }
+
+    func invalidateAll() {
+        lock.withLock { cached.removeAll() }
+    }
+
+    /// Returns the folder's cached stamp when FSEvents is active and observed no change inside it;
+    /// otherwise performs a stat scan via `pluginFolderStamp` and caches the result.
+    func stamp(for folderName: String) -> String? {
+        if let hit = lock.withLock({ running ? cached[folderName] : nil }) {
+            return hit
+        }
+        let fresh = pluginFolderStamp(root.appendingPathComponent(folderName))
+        lock.withLock {
+            scans += 1
+            if running { cached[folderName] = fresh }
+        }
+        return fresh
+    }
+
+    private func handleEvents(paths: [String], mustRescanAll: Bool) {
+        if mustRescanAll {
+            invalidateAll()
+            return
+        }
+        var dirty: Set<String> = []
+        for raw in paths {
+            guard raw.hasPrefix(rootPath) else {
+                // Root directory itself changed
+                if raw + "/" == rootPath { invalidateAll(); return }
+                continue
+            }
+            let rel = String(raw.dropFirst(rootPath.count))
+            let parts = rel.split(separator: "/").map(String.init)
+            guard let top = parts.first, !top.isEmpty, !top.hasPrefix(".") else { continue }
+            // Ignore changes inside hidden paths or node_modules (pluginFolderStamp skips both).
+            if parts.dropFirst().contains(where: { $0.hasPrefix(".") || $0 == "node_modules" }) { continue }
+            dirty.insert(top)
+        }
+        guard !dirty.isEmpty else { return }
+        lock.withLock {
+            for folder in dirty { cached.removeValue(forKey: folder) }
+        }
+    }
 }
 
 /// Whether a folder is looked into now: it is there, it stood still since the last look, and this state of it has not
@@ -338,6 +483,17 @@ final class PluginWatch {
     var looking = false
     /// The page the window was on when the server was restarted, to go back to when it answers.
     var returnTo: URL?
+    /// FSEvents watcher for `pluginsFolder`, started lazily when the plugins folder exists.
+    private var folderWatcher: PluginFolderWatcher?
+
+    func stamp(for folderName: String, in root: URL) -> String? {
+        if folderWatcher?.root.path != root.path {
+            folderWatcher?.stop()
+            folderWatcher = PluginFolderWatcher(root: root)
+        }
+        if let watcher = folderWatcher, !watcher.isRunning { _ = watcher.start() }
+        return folderWatcher?.stamp(for: folderName) ?? pluginFolderStamp(root.appendingPathComponent(folderName))
+    }
 
     func forget(_ id: String) {
         last[id] = nil
@@ -346,6 +502,7 @@ final class PluginWatch {
         waiting[id] = nil
         takeUps[id] = nil
         refused[id] = nil
+        folderWatcher?.invalidateAll()
     }
 }
 
@@ -500,7 +657,7 @@ extension Shell {
         for (id, on) in record.on {
             guard runsHere else { return }   // another server was opened during the look: nothing is prepared there
             let folder = pluginsFolder.appendingPathComponent(on.folder)
-            let stamp = pluginFolderStamp(folder)
+            let stamp = watch.stamp(for: on.folder, in: pluginsFolder)
             defer { watch.last[id] = stamp }
             if let r = watch.refused[id], pluginRetriesNow(refused: r.stamp, stamp: stamp, retried: r.retried, since: Date().timeIntervalSince(r.at)) {
                 watch.refused[id]?.retried = true

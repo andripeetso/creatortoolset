@@ -28,15 +28,22 @@ private let extraBinDirs = ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin
 
 /// The PATH a login shell gives (zsh -lic also reads .zshrc, where nvm is set up). nil when the shell says nothing
 /// usable. A Finder-launched app does not inherit the Terminal's PATH, so this is how a CLI under nvm is found.
-/// Read again after a minute, so a CLI installed or an nvm Node changed while the app runs is seen on the next report.
-/// ponytail: one zsh per minute, shared by every which() in a report; per-report read if a report ever needs it fresh.
+/// Cached for a minute by default; pass `fresh: true` for a report that must bypass the cache and re-read PATH now.
 private var shellPathCache: (value: String?, at: Date)?
 private let shellPathLock = NSLock()
-func loginShellPath(now: Date = Date()) -> String? {
-    if let cache = shellPathLock.withLock({ shellPathCache }), shellPathFresh(readAt: cache.at, now: now) { return cache.value }
-    let value = runQuick("/bin/zsh", ["-lic", "echo $PATH"], seconds: 5).flatMap(pathFromShellOutput)
+func loginShellPath(now: Date = Date(), fresh: Bool = false, read: (() -> String?)? = nil) -> String? {
+    if !fresh, let cache = shellPathLock.withLock({ shellPathCache }), shellPathFresh(readAt: cache.at, now: now) { return cache.value }
+    let value: String? = if let read {
+        read()
+    } else {
+        runQuick("/bin/zsh", ["-lic", "echo $PATH"], seconds: 5).flatMap(pathFromShellOutput)
+    }
     shellPathLock.withLock { shellPathCache = (value, now) }
     return value
+}
+
+func resetShellPathCache() {
+    shellPathLock.withLock { shellPathCache = nil }
 }
 
 /// True while a login-shell PATH read is still within a minute.
@@ -330,9 +337,9 @@ private func probeClaudeModels(binary path: String, home: URL?) -> [String] {
 /// the Mac relay drivers(): each driver's CLI, installed, its version, path and live models.
 /// The sign-in probe reads each CLI's login (Claude's from the keychain), so it runs only with the plan-limits opt-in on
 /// (Limits.swift). Off, a row has no signedIn or plan: the contract leaves both optional.
-func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot) -> [[String: Any]] {
+func driverReport(home: URL, signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot, fresh: Bool = false) -> [[String: Any]] {
     // Prime the cached login shell PATH once before concurrent driver probes so only one zsh runs.
-    _ = loginShellPath()
+    _ = loginShellPath(fresh: fresh)
     let lock = NSLock()
     var rows = Array<[String: Any]?>(repeating: nil, count: reportDrivers.count)
     DispatchQueue.concurrentPerform(iterations: reportDrivers.count) { idx in
@@ -428,10 +435,10 @@ func jsonObject(_ url: URL) -> [String: Any]? {
 }
 
 /// The whole MacReport body (`POST /api/devices/relay/report`).
-func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(), signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot) -> [String: Any] {
+func macReport(home: URL = FileManager.default.homeDirectoryForCurrentUser, now: Date = Date(), signIn: Bool = limitsReadingOn(), probeModels: Bool = true, antigravity: URL = antigravityRoot, fresh: Bool = false) -> [String: Any] {
     [
         "at": Int(now.timeIntervalSince1970 * 1000),
-        "drivers": driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity),
+        "drivers": driverReport(home: home, signIn: signIn, probeModels: probeModels, antigravity: antigravity, fresh: fresh),
         "homes": homeReport(home: home, probeModels: probeModels && signIn),
         "machine": machineReport(),
     ]
