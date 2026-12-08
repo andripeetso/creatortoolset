@@ -473,4 +473,67 @@ describe("a run with files or tools", () => {
     expect(isTrustedFramework({ ...base, role: "argument" }, shipped as never)).toBe(false);
     expect(isTrustedFramework({ ...base, from: { pack: "unknown-pack", version: "1.0.0" } }, shipped as never)).toBe(false);
   });
+
+  it("ownFrameworks uses SQLite framework-owner-index.db with backfill, write-through, and external file reconciliation", async () => {
+    const { mkdirSync, rmSync } = await import("node:fs");
+    const { closeFrameworkOwnerIndex, ownFrameworks } = await import("./lib/packs");
+
+    mkdirSync(fwDir, { recursive: true });
+    // Write pre-existing frameworks for two owners directly on disk (simulating workshop.ts writes)
+    const fwAlice = {
+      id: "fw-idx-alice-1",
+      owner: "idx-alice",
+      name: "Alice Arc",
+      role: "narrative",
+      summary: "Alice summary",
+      steps: ["Open", "Close"],
+      whenToUse: "Stories",
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    const fwBob = {
+      id: "fw-idx-bob-1",
+      owner: "idx-bob",
+      name: "Bob Arc",
+      role: "argument",
+      summary: "Bob summary",
+      steps: ["Claim", "Proof"],
+      whenToUse: "Debates",
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    writeFileSync(path.join(fwDir, `${fwAlice.id}.json`), JSON.stringify(fwAlice));
+    writeFileSync(path.join(fwDir, `${fwBob.id}.json`), JSON.stringify(fwBob));
+
+    // Cold-start backfill from disk populates framework-owner-index.db
+    closeFrameworkOwnerIndex();
+    rmSync(path.join(dataDir, "packs", "framework-owner-index.db"), { force: true });
+    rmSync(path.join(dataDir, "packs", "framework-owner-index.db-wal"), { force: true });
+    rmSync(path.join(dataDir, "packs", "framework-owner-index.db-shm"), { force: true });
+
+    const aliceList = await ownFrameworks("idx-alice");
+    expect(aliceList.map((f) => f.id)).toEqual([fwAlice.id]);
+    expect(existsSync(path.join(dataDir, "packs", "framework-owner-index.db"))).toBe(true);
+
+    // Write-through via installPack & removePack stays in sync with ownFrameworks
+    const p = checkPack(pack("1.0.0", { id: "idx-pack", frameworks: [
+      { name: "Pack Hook", role: "narrative", summary: "Hook", steps: ["A"], whenToUse: "Always" },
+    ] })).pack!;
+    await installPack("idx-alice", p, 0);
+    expect((await ownFrameworks("idx-alice")).map((f) => f.name).sort()).toEqual(["Alice Arc", "Pack Hook"]);
+    await removePack("idx-alice", "idx-pack");
+    expect((await ownFrameworks("idx-alice")).map((f) => f.name)).toEqual(["Alice Arc"]);
+
+    // External add, edit, and delete are reconciled incrementally
+    const fwAlice2 = { ...fwAlice, id: "fw-idx-alice-2", name: "Alice Second" };
+    writeFileSync(path.join(fwDir, `${fwAlice2.id}.json`), JSON.stringify(fwAlice2));
+    expect((await ownFrameworks("idx-alice")).map((f) => f.id).sort()).toEqual(["fw-idx-alice-1", "fw-idx-alice-2"]);
+
+    writeFileSync(path.join(fwDir, `${fwAlice2.id}.json`), JSON.stringify({ ...fwAlice2, name: "Alice Renamed", updatedAt: 20 }));
+    expect((await ownFrameworks("idx-alice")).find((f) => f.id === fwAlice2.id)?.name).toBe("Alice Renamed");
+
+    rmSync(path.join(fwDir, `${fwAlice2.id}.json`), { force: true });
+    expect((await ownFrameworks("idx-alice")).map((f) => f.id)).toEqual([fwAlice.id]);
+    expect((await ownFrameworks("idx-bob")).map((f) => f.id)).toEqual([fwBob.id]);
+  });
 });

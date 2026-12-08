@@ -1,7 +1,7 @@
 // Face Blur's automatic covers: what is queued when a file comes into the Media Library, the claim by the Mac that has it,
 // the AI's answer, the copy recorded as the clip's blurred version, and each way a file ends (docs/face-blur-intake-prd.md
 // §3a). Only the person's AI and the Macs are stood in.
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,6 +32,12 @@ const { saveToLibrary } = await import("../../api/library/routes");
 const { default: plugin, autoJobs, outOf, queueVersion, resetAuto, sweep, AUTO_LIMITS } = await import("./plugin");
 
 const dir = process.env.DATA_DIR;
+const autoDir = () => path.join(dir, "plugins", "blur-faces");
+const clearAutoStore = () => {
+  for (const name of ["auto.json", "auto.json.bak", "auto.db", "auto.db-wal", "auto.db-shm"]) {
+    rmSync(path.join(autoDir(), name), { force: true });
+  }
+};
 const mac = { id: "mac-1", owner: "ana" };
 const app = new Hono<{ Variables: { user: unknown } }>();
 app.use(async (c, next) => {
@@ -76,7 +82,7 @@ beforeEach(async () => {
   macs.kinds = ["faceblur-intake"];
   // nothing left over from the test before
   await resetAuto();
-  rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+  clearAutoStore();
 });
 
 describe("what comes into the Media Library", () => {
@@ -498,7 +504,7 @@ describe("background blurring after upload and deduplicating AI analysis", () =>
     expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId });
     // isolate this clip's job so earlier unblurred test clips in lib_a are not claimed first
     await resetAuto();
-    rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+    clearAutoStore();
     expect(await queueVersion(event(versionId))).toBe(true);
     const job = autoJobs.claim(mac);
     expect(job?.options?.path).toBe("/Volumes/Tiny/Footage/SendLaterTake.mp4");
@@ -527,7 +533,7 @@ describe("background blurring after upload and deduplicating AI analysis", () =>
     expect(await sweep()).toBeGreaterThanOrEqual(1);
     expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: v });
     await resetAuto();
-    rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+    clearAutoStore();
     expect(await queueVersion(event(v))).toBe(true);
     const job = autoJobs.claim(mac);
     expect(job?.options?.path).toBe(copyPath);
@@ -604,9 +610,119 @@ describe("background blurring after upload and deduplicating AI analysis", () =>
     db.prepare("UPDATE asset_versions SET mac_path = NULL, mac_device = NULL, source_key = 'libraries/lib_a/v/missing/source', quick = NULL WHERE id = ?").run(broken);
     const valid = await added("mp4");
     await resetAuto();
-    rmSync(path.join(dir, "plugins", "blur-faces", "auto.json"), { force: true });
+    clearAutoStore();
     expect(await sweep()).toBeGreaterThanOrEqual(1);
     expect(taskFor("library-save", `pull:${proxyOnly}`)).toBeUndefined();
     expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: valid });
   });
 });
+
+describe("SQLite auto queue & legacy auto.json migration", () => {
+  it("migrates legacy map auto.json atomically into auto.db, backs up auto.json.bak, and preserves state across restarts", async () => {
+    await settings({});
+    const vQueued = await added("mp4");
+    const vFailed = await added("mp4");
+    const vFresh = await added("mp4");
+    const futurePause = Date.now() + 60_000;
+    const legacyPath = path.join(autoDir(), "auto.json");
+    const backupPath = path.join(autoDir(), "auto.json.bak");
+    const dbPath = path.join(autoDir(), "auto.db");
+
+    mkdirSync(autoDir(), { recursive: true });
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        next: 42,
+        jobs: {
+          [vQueued]: {
+            n: 7,
+            versionId: vQueued,
+            owner: "ana",
+            libraryId: "lib_a",
+            title: "Tiny take queued.mp4",
+            kind: "video",
+            state: "queued",
+            mac: "mac-1",
+            out: "/Volumes/Tiny/Footage/Blurred",
+            since: 1_000,
+            tries: 0,
+          },
+          [vFailed]: {
+            n: 8,
+            versionId: vFailed,
+            owner: "ana",
+            libraryId: "lib_a",
+            title: "Tiny take failed.mp4",
+            kind: "video",
+            state: "failed",
+            mac: "mac-1",
+            out: "/Volumes/Tiny/Footage/Blurred",
+            since: 2_000,
+            tries: 3,
+            error: "vision timed out",
+          },
+        },
+        paused: { ana: futurePause },
+      }),
+    );
+
+    const beforeRestart = await auto();
+    expect(beforeRestart.pausedUntil).toBe(futurePause);
+    expect(beforeRestart.failed).toEqual([{ versionId: vFailed, title: "Tiny take failed.mp4", error: "vision timed out" }]);
+    expect(existsSync(dbPath)).toBe(true);
+    expect(existsSync(legacyPath)).toBe(false);
+    expect(existsSync(backupPath)).toBe(true);
+    if (process.platform !== "win32") expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+
+    // Simulate restart and verify migrated jobs + pause + monotonic `next` survive in auto.db
+    await resetAuto();
+    const afterRestart = await auto();
+    expect(afterRestart.pausedUntil).toBe(futurePause);
+    expect(afterRestart.failed).toEqual([{ versionId: vFailed, title: "Tiny take failed.mp4", error: "vision timed out" }]);
+    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: vQueued, waiting: true });
+
+    // Clear pause by turning auto on, then queue a fresh job and check `n` starts >= 42
+    expect((await call("PUT", "/auto", { on: true })).status).toBe(200);
+    expect(await queueVersion(event(vFresh))).toBe(true);
+    const first = autoJobs.claim(mac);
+    expect(first?.id).toBe(7);
+    const second = autoJobs.claim(mac);
+    expect(second?.id).toBe(42);
+  });
+
+  it("ignores legacy array-shaped auto.json without failing (matching sweep recovery) and persists retry error clearing across restart", async () => {
+    await settings({});
+    const vFailed = await added("mp4");
+    const legacyPath = path.join(autoDir(), "auto.json");
+    const backupPath = path.join(autoDir(), "auto.json.bak");
+    mkdirSync(autoDir(), { recursive: true });
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        next: 10,
+        jobs: [{ versionId: vFailed, state: "failed", error: "old format" }],
+        paused: {},
+      }),
+    );
+
+    // Old array-format auto.json is discarded safely and backed up (startup sweep re-queues clips)
+    expect((await auto()).failed).toEqual([]);
+    expect(existsSync(legacyPath)).toBe(false);
+    expect(existsSync(backupPath)).toBe(true);
+
+    // Now fail a job and retry it, verifying error & tries are cleared durably across restart
+    expect(await queueVersion(event(vFailed))).toBe(true);
+    const claimed = autoJobs.claim(mac);
+    expect(claimed).toBeTruthy();
+    expect(autoJobs.fail("mac-1", claimed!.id, "temporary failure")).toBe(true);
+    expect((await auto()).failed).toEqual([{ versionId: vFailed, title: expect.any(String), error: "temporary failure" }]);
+
+    expect((await call("POST", "/auto/retry", { versionId: vFailed })).status).toBe(200);
+    await resetAuto();
+    expect((await auto()).failed).toEqual([]);
+    expect(autoJobs.waits("ana", "mac-1")).toBe(true);
+    const reclaimed = autoJobs.claim(mac);
+    expect(reclaimed?.id).toBe(claimed!.id);
+  });
+});
+

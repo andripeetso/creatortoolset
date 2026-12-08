@@ -17,7 +17,7 @@ import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, enrichPreview, filedAs, HAND_NOTE, handCut, listDraftHistory, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, parseHistoryCursor, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -83,7 +83,7 @@ import { buildClosedManifest, draftManifestPath, fileSymbolicReviewMap, readClos
 import { cancelPendingMaterialize, markRead as markFeedbackRead, stopEdit, wakeEditorWorkers } from "./worker";
 import { emitEvent, onEvent } from "../lib/events";
 import { answerComments, readComments, readMeta } from "../review";
-import { inProjectOf, projectOf } from "../lib/project-of";
+import { inProjectOf, loadSharedWorkspaceAccess, projectOf } from "../lib/project-of";
 import { MEDIA_EXT } from "../work/tasks";
 import { sharedHere } from "../lib/workshop/workspace";
 import { currentWorkspaceId, listWorkspaceId } from "../lib/workspace-scope";
@@ -322,22 +322,18 @@ const settingsOf = async (c: C) => (await sharedHere(c.get("user")))?.owner ?? c
 // an edit made from clips still uploading (a phone's New edit) starts once the last one is in
 onUploadDone.push((id, version) => void uploadFinished(id, version));
 
-// ponytail: every edit on the server is read to find the one a Review video belongs to, as finished.ts does
 /** A Review video an edit made is set to Changes: the open comments of its newest version become the edit's notes, each once. */
 onEvent("review.changes", async ({ asset, owner }) => {
-  for (const e of allEdits()) {
-    if (ownerOf(e) !== owner || e.trashedAt) continue;
-    const variant = Object.entries(readStep(e.id, "review") ?? {}).find(([, p]) => p.assetId === asset)?.[0];
-    if (!variant) continue;
-    const newest = Math.max(0, ...((await readMeta(asset))?.versions ?? []).map((v) => v.n));
-    const open = (await readComments(asset)).filter((x) => x.version === newest && !x.parentId && !x.resolved && x.text.trim());
-    await serialFor(e.id, async () => {
-      const cur = readEdit(e.id);
-      if (!cur || cur.trashedAt) return;
-      await addFeedback(e.id, open.map((x) => ({ at: x.createdAt, from: "review" as const, variant, ...(x.t !== undefined ? { t: x.t } : {}), text: x.text, by: x.user ?? x.author })));
-    });
-    return;
-  }
+  const hit = findEditByReviewAsset(asset, owner);
+  if (!hit) return;
+  const { edit: e, variant } = hit;
+  const newest = Math.max(0, ...((await readMeta(asset))?.versions ?? []).map((v) => v.n));
+  const open = (await readComments(asset)).filter((x) => x.version === newest && !x.parentId && !x.resolved && x.text.trim());
+  await serialFor(e.id, async () => {
+    const cur = readEdit(e.id);
+    if (!cur || cur.trashedAt) return;
+    await addFeedback(e.id, open.map((x) => ({ at: x.createdAt, from: "review" as const, variant, ...(x.t !== undefined ? { t: x.t } : {}), text: x.text, by: x.user ?? x.author })));
+  });
 });
 
 /**
@@ -345,18 +341,14 @@ onEvent("review.changes", async ({ asset, owner }) => {
  * cut of the version, and only from someone who may work on the edit (a guest on a share link approves, nothing starts).
  */
 onEvent("review.approved", async ({ asset, owner, by, n }) => {
-  for (const e of allEdits()) {
-    if (ownerOf(e) !== owner || e.trashedAt) continue;
-    const filed = Object.entries(readStep(e.id, "review") ?? {}).find(([, p]) => p.assetId === asset);
-    if (!filed) continue;
-    const [variant, p] = filed;
-    // as Carry on: the AI Editor on and not read-only for them (boot.ts gates), and the edit theirs to work on (load)
-    const u = by ? findUser(by) : null;
-    if (p.n !== n || !u || !mayUse(u, "editor") || !mayChange(u, "editor") || !(await editRole(by, e)) || !(await seesEdit(by, e))) return;
-    const next = (await readMeta(asset))?.versions.find((v) => v.n === n)?.next;
-    await approvePass(e, variant, next, by);
-    return;
-  }
+  const hit = findEditByReviewAsset(asset, owner);
+  if (!hit) return;
+  const { edit: e, variant, preview: p } = hit;
+  // as Carry on: the AI Editor on and not read-only for them (boot.ts gates), and the edit theirs to work on (load)
+  const u = by ? findUser(by) : null;
+  if (p.n !== n || !u || !mayUse(u, "editor") || !mayChange(u, "editor") || !(await editRole(by, e)) || !(await seesEdit(by, e))) return;
+  const next = (await readMeta(asset))?.versions.find((v) => v.n === n)?.next;
+  await approvePass(e, variant, next, by);
 });
 
 editorApp.post("/", async (c) => {
@@ -441,14 +433,14 @@ async function listFor(user: SessionUser): Promise<EditSummary[]> {
 
 /** Every edit `user` sees, not in the trash, with the project it is in (as its workspace's owner files it). */
 async function seenBy(user: SessionUser): Promise<{ e: EditMeta; projectId?: string }[]> {
-  const ofs = new Map<string, ((own?: string) => string) | null>();
+  const sharedAccess = await loadSharedWorkspaceAccess(user.username);
+  const preloaded = { sharedAccess, home: homeOf(user.username) };
   const out: { e: EditMeta; projectId?: string }[] = [];
-  // ponytail: editRole reads the given workspaces once per edit; read them once per list if a team's list gets slow
   for (const e of allEdits()) {
-    if (e.trashedAt || !(await editRole(user.username, e))) continue;
+    if (e.trashedAt || !(await editRole(user.username, e, preloaded))) continue;
     const owner = ownerOf(e);
-    if (!ofs.has(owner)) ofs.set(owner, await projectOf({ username: owner } as SessionUser));
-    out.push({ e, projectId: ofs.get(owner)?.(e.projectId) });
+    const of = await sharedAccess.projectOf(owner);
+    out.push({ e, projectId: of?.(e.projectId) });
   }
   return out;
 }
@@ -2229,13 +2221,37 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
   });
 });
 
-/** Lists restorable draft revisions and Review-filed snapshots for this version, newest first. */
+/** Lists restorable draft revisions and Review-filed snapshots for this version, newest first, with optional cursor pagination. */
 editorApp.get("/:id/drafts/:name/history", async (c) => {
   const r = await load(c, true);
   const name = c.req.param("name");
   const d = r && readDraft(r.e.id, name);
   if (!r || !d) return notFound(c);
-  return c.json({ history: listDraftHistory(r.e.id, name) });
+  const rawCursor = c.req.query("cursor");
+  if (rawCursor !== undefined && !parseHistoryCursor(rawCursor)) {
+    return c.json({ error: "Invalid history cursor", code: "invalid" }, 400);
+  }
+  const parsePositiveInt = (raw: string | undefined): number | undefined | "invalid" => {
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 1 ? n : "invalid";
+  };
+  const limit = parsePositiveInt(c.req.query("limit"));
+  const revLimit = parsePositiveInt(c.req.query("revLimit"));
+  const filedLimit = parsePositiveInt(c.req.query("filedLimit"));
+  if (limit === "invalid" || revLimit === "invalid" || filedLimit === "invalid") {
+    return c.json({ error: "limit, revLimit, and filedLimit must be positive integers", code: "invalid" }, 400);
+  }
+  const paginated = rawCursor !== undefined || limit !== undefined || revLimit !== undefined || filedLimit !== undefined;
+  const page = listDraftHistoryPage(r.e.id, name, {
+    ...(rawCursor !== undefined ? { cursor: rawCursor } : {}),
+    ...(revLimit !== undefined ? { revLimit } : limit !== undefined ? { revLimit: limit } : {}),
+    ...(filedLimit !== undefined ? { filedLimit } : limit !== undefined ? { filedLimit: limit } : {}),
+  });
+  return c.json({
+    history: page.entries,
+    ...(paginated || page.hasMore ? { nextCursor: page.nextCursor, hasMore: page.hasMore } : {}),
+  });
 });
 
 /**

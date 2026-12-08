@@ -1,7 +1,9 @@
 import { Hono, type Context } from "hono";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFile, readdir } from "node:fs/promises";
+import { chmodSync, mkdirSync } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { AuthVars } from "./auth";
 import { FOLDER_TOOLS, isFolderTool, SHAREABLE_TOOLS, type FolderTool, type ToolFolder, type ToolFolders } from "../contracts/folders";
 import { env } from "./lib/env";
@@ -23,6 +25,210 @@ const MAX_MOVE = 500;
 
 const fileOf = (tool: FolderTool, username: string) => path.join(env.dataDir, "folders", tool, `${username}.json`);
 
+/* ---- Share-token SQLite index ($DATA_DIR/folders/share-index.db) ---- */
+
+const SHARE_INDEX_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS folder_shares (
+    tool      TEXT NOT NULL,
+    token     TEXT NOT NULL,
+    username  TEXT NOT NULL,
+    folder_id TEXT NOT NULL,
+    PRIMARY KEY (tool, token)
+  );
+  CREATE INDEX IF NOT EXISTS idx_folder_shares_user ON folder_shares(tool, username);
+  CREATE TABLE IF NOT EXISTS folder_index_files (
+    tool     TEXT NOT NULL,
+    username TEXT NOT NULL,
+    mtime_ms REAL NOT NULL,
+    size     INTEGER NOT NULL,
+    PRIMARY KEY (tool, username)
+  );
+  CREATE TABLE IF NOT EXISTS folder_index_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`;
+
+let shareIndexDbHandle: DatabaseSync | null = null;
+let shareIndexDbPath: string | null = null;
+
+function shareIndexDb(): DatabaseSync {
+  const target = path.join(env.dataDir, "folders", "share-index.db");
+  if (!shareIndexDbHandle || shareIndexDbPath !== target) {
+    closeFolderShareIndex();
+    mkdirSync(path.dirname(target), { recursive: true });
+    const db = new DatabaseSync(target);
+    try {
+      chmodSync(target, 0o600);
+    } catch {
+      /* ignore on filesystems without POSIX permissions */
+    }
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec(SHARE_INDEX_SCHEMA);
+    shareIndexDbHandle = db;
+    shareIndexDbPath = target;
+  }
+  return shareIndexDbHandle;
+}
+
+/** Closes the cached share-index handle (used in tests simulating cold restarts or DATA_DIR changes). */
+export function closeFolderShareIndex(): void {
+  if (shareIndexDbHandle) {
+    try {
+      shareIndexDbHandle.close();
+    } catch {
+      /* already closed */
+    }
+    shareIndexDbHandle = null;
+    shareIndexDbPath = null;
+  }
+}
+
+function replaceUserSharesInIndex(
+  tool: FolderTool,
+  username: string,
+  data: ToolFolders,
+  fileStat?: { mtimeMs: number; size: number } | null,
+): void {
+  const db = shareIndexDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?").run(tool, username);
+    const ins = db.prepare(`
+      INSERT INTO folder_shares (tool, token, username, folder_id)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(tool, token) DO UPDATE SET username = excluded.username, folder_id = excluded.folder_id
+    `);
+    for (const f of data.folders) {
+      if (typeof f.share === "string" && SHARE_TOKEN.test(f.share)) {
+        ins.run(tool, f.share, username, f.id);
+      }
+    }
+    if (fileStat) {
+      db.prepare(`
+        INSERT INTO folder_index_files (tool, username, mtime_ms, size)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(tool, username) DO UPDATE SET mtime_ms = excluded.mtime_ms, size = excluded.size
+      `).run(tool, username, fileStat.mtimeMs, fileStat.size);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+function removeUserFromShareIndex(tool: FolderTool, username: string): void {
+  const db = shareIndexDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?").run(tool, username);
+    db.prepare("DELETE FROM folder_index_files WHERE tool = ? AND username = ?").run(tool, username);
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+async function scanToolFolderFiles(tool: FolderTool, onlyChanged: boolean): Promise<void> {
+  const db = shareIndexDb();
+  const dir = path.join(env.dataDir, "folders", tool);
+  const files = await readdir(dir).catch(() => [] as string[]);
+  const onDisk = new Set<string>();
+  for (const file of files) {
+    const username = file.endsWith(".json") ? file.slice(0, -5) : "";
+    if (USER.test(username)) onDisk.add(username);
+  }
+
+  const tracked = new Map<string, { mtimeMs: number; size: number }>();
+  if (onlyChanged) {
+    const rows = db
+      .prepare("SELECT username, mtime_ms, size FROM folder_index_files WHERE tool = ?")
+      .all(tool) as { username: string; mtime_ms: number; size: number }[];
+    for (const r of rows) tracked.set(r.username, { mtimeMs: r.mtime_ms, size: r.size });
+  }
+
+  const deletedUsers: string[] = [];
+  for (const username of tracked.keys()) {
+    if (!onDisk.has(username)) deletedUsers.push(username);
+  }
+
+  const updated: { username: string; data: ToolFolders; mtimeMs: number; size: number }[] = [];
+  for (const username of onDisk) {
+    const st = await stat(fileOf(tool, username)).catch(() => null);
+    if (!st || !st.isFile()) continue;
+    const prev = tracked.get(username);
+    if (onlyChanged && prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) continue;
+    // one person's unreadable file must not hide everyone else's shared folders
+    const data = await read(tool, username).catch(() => null);
+    if (!data) continue;
+    updated.push({ username, data, mtimeMs: st.mtimeMs, size: st.size });
+  }
+
+  if (onlyChanged && deletedUsers.length === 0 && updated.length === 0) return;
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const delShares = db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?");
+    const delFile = db.prepare("DELETE FROM folder_index_files WHERE tool = ? AND username = ?");
+    const insShare = db.prepare(`
+      INSERT INTO folder_shares (tool, token, username, folder_id)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(tool, token) DO UPDATE SET username = excluded.username, folder_id = excluded.folder_id
+    `);
+    const insFile = db.prepare(`
+      INSERT INTO folder_index_files (tool, username, mtime_ms, size)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(tool, username) DO UPDATE SET mtime_ms = excluded.mtime_ms, size = excluded.size
+    `);
+    for (const username of deletedUsers) {
+      delShares.run(tool, username);
+      delFile.run(tool, username);
+    }
+    for (const item of updated) {
+      delShares.run(tool, item.username);
+      for (const f of item.data.folders) {
+        if (typeof f.share === "string" && SHARE_TOKEN.test(f.share)) {
+          insShare.run(tool, f.share, item.username, f.id);
+        }
+      }
+      insFile.run(tool, item.username, item.mtimeMs, item.size);
+    }
+    if (!onlyChanged) {
+      db.prepare(
+        "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+      ).run(`bootstrapped:${tool}`);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+async function ensureToolShareIndexBackfilled(tool: FolderTool): Promise<void> {
+  const flag = shareIndexDb()
+    .prepare("SELECT value FROM folder_index_meta WHERE key = ?")
+    .get(`bootstrapped:${tool}`) as { value: string } | undefined;
+  if (flag?.value === "1") return;
+  await scanToolFolderFiles(tool, false);
+}
+
 // only a missing file is an empty list: any other read error, or a file that is not JSON, throws, so change() never saves
 // an empty list over the person's folders
 export async function read(tool: FolderTool, username: string): Promise<ToolFolders> {
@@ -35,7 +241,14 @@ export async function read(tool: FolderTool, username: string): Promise<ToolFold
 }
 
 async function save(tool: FolderTool, username: string, data: ToolFolders) {
-  await writeJsonAtomic(fileOf(tool, username), data);
+  const file = fileOf(tool, username);
+  await writeJsonAtomic(file, data);
+  try {
+    const st = await stat(file).catch(() => null);
+    replaceUserSharesInIndex(tool, username, data, st ? { mtimeMs: st.mtimeMs, size: st.size } : null);
+  } catch {
+    /* index is an acceleration layer; disk JSON remains authoritative */
+  }
 }
 
 // one writer per file: every change reads, changes and writes the whole file. Exported for a plug-in that files its own
@@ -191,10 +404,7 @@ foldersApp.delete("/:tool/:fid/share", async (c) => {
 
 export const SHARE_TOKEN = /^[A-Za-z0-9_-]{22}$/;
 
-/** The folder a link's token shares, and whose it is. null: no such link (or it was turned off). */
-// ponytail: reads every person's file of the tool per open; an index file if a server has thousands of people
-export async function sharedFolder(tool: FolderTool, token: string): Promise<{ username: string; data: ToolFolders; folder: ToolFolder } | null> {
-  if (!SHARE_TOKEN.test(token)) return null;
+async function scanSharedFolderFromDisk(tool: FolderTool, token: string): Promise<{ username: string; data: ToolFolders; folder: ToolFolder } | null> {
   const files = await readdir(path.join(env.dataDir, "folders", tool)).catch(() => [] as string[]);
   for (const file of files) {
     const username = file.endsWith(".json") ? file.slice(0, -5) : "";
@@ -206,6 +416,47 @@ export async function sharedFolder(tool: FolderTool, token: string): Promise<{ u
     if (folder) return { username, data, folder };
   }
   return null;
+}
+
+async function verifyIndexedShare(
+  tool: FolderTool,
+  username: string,
+  token: string,
+): Promise<{ username: string; data: ToolFolders; folder: ToolFolder } | null> {
+  const st = await stat(fileOf(tool, username)).catch(() => null);
+  if (!st || !st.isFile()) {
+    removeUserFromShareIndex(tool, username);
+    return null;
+  }
+  const data = await read(tool, username).catch(() => null);
+  if (!data) return null;
+  const folder = data.folders.find((f) => f.share === token);
+  if (folder) return { username, data, folder };
+  // File changed externally and no longer carries this share token: refresh this user's index rows.
+  replaceUserSharesInIndex(tool, username, data, { mtimeMs: st.mtimeMs, size: st.size });
+  return null;
+}
+
+/** The folder a link's token shares, and whose it is. null: no such link (or it was turned off). */
+export async function sharedFolder(tool: FolderTool, token: string): Promise<{ username: string; data: ToolFolders; folder: ToolFolder } | null> {
+  if (!SHARE_TOKEN.test(token)) return null;
+  try {
+    await ensureToolShareIndexBackfilled(tool);
+    const db = shareIndexDb();
+    const lookup = db.prepare("SELECT username FROM folder_shares WHERE tool = ? AND token = ?");
+    const hit = lookup.get(tool, token) as { username: string } | undefined;
+    if (hit) {
+      const verified = await verifyIndexedShare(tool, hit.username, token);
+      if (verified) return verified;
+    }
+    // Miss or stale hit: reconcile only newly added / modified / deleted files without reading unchanged users.
+    await scanToolFolderFiles(tool, true);
+    const retry = lookup.get(tool, token) as { username: string } | undefined;
+    if (!retry) return null;
+    return await verifyIndexedShare(tool, retry.username, token);
+  } catch {
+    return await scanSharedFolderFromDisk(tool, token);
+  }
 }
 
 /** Is folder `id` the folder `root` or inside it (at any depth)? */

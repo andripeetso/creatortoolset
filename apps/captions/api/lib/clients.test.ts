@@ -26,11 +26,13 @@ describe("pairing credentials", () => {
     expect(c.normalizeCredential("short")).toBeNull();
   });
 
-  it("work once, within 5 minutes, and the file never holds the code", () => {
+  it("work once, within 5 minutes, and the database never holds the code", () => {
     const now = Date.now();
     const a = c.createGrant({ kind: "pairing", subject: "admin", scopes: c.STANDARD, label: "iPad", now });
     expect(Date.parse(a.link.expiresAt) - now).toBe(5 * 60_000);
-    expect(readFileSync(path.join(process.env.DATA_DIR!, "clients.json"), "utf8")).not.toContain(a.credential);
+    const dbPath = path.join(process.env.DATA_DIR!, "clients.db");
+    expect(readFileSync(dbPath, "latin1")).not.toContain(a.credential);
+    if (existsSync(`${dbPath}-wal`)) expect(readFileSync(`${dbPath}-wal`, "latin1")).not.toContain(a.credential);
     const r = c.redeemGrant(a.credential.toLowerCase(), { now: now + 1000 });
     expect(r).toMatchObject({ ok: true, scopes: ["read", "write", "access"], grant: { subject: "admin", label: "iPad" } });
     expect(c.redeemGrant(a.credential, { now: now + 2000 })).toEqual({ ok: false, error: "invalid_grant" });
@@ -125,14 +127,22 @@ describe("client sessions", () => {
   });
 });
 
-describe("the file is written only when something changed", () => {
-  const file = () => path.join(process.env.DATA_DIR!, "clients.json");
+describe("the store is written only when something changed", () => {
+  const dbPath = () => path.join(process.env.DATA_DIR!, "clients.db");
   const stamp = () => {
-    const st = statSync(file());
-    return `${st.ino}:${st.mtimeMs}`;
+    const parts: string[] = [];
+    for (const p of [dbPath(), `${dbPath()}-wal`]) {
+      try {
+        const st = statSync(p);
+        parts.push(`${st.ino}:${st.mtimeMs}:${st.size}`);
+      } catch {
+        parts.push("none");
+      }
+    }
+    return parts.join("|");
   };
 
-  it("a redeem that spends nothing leaves the file as it was", () => {
+  it("a redeem that spends nothing leaves the database as it was", () => {
     const g = c.createGrant({ kind: "connect", subject: "admin", scopes: c.READ_ONLY, jkt: "k".repeat(43) });
     const before = stamp();
     expect(c.redeemGrant("ZZZZZZZZZZZZ", {})).toEqual({ ok: false, error: "invalid_grant" });
@@ -143,7 +153,8 @@ describe("the file is written only when something changed", () => {
     expect(stamp()).not.toBe(before);
   });
 
-  it("lastConnectedAt is kept in memory and written for every session at once, surviving a re-read meanwhile", () => {
+  it("lastConnectedAt is kept in memory and written for every session at once, surviving other writes meanwhile", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
     const now = Date.now();
     const a = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" }, now });
     const b = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "tablet" }, now });
@@ -151,22 +162,28 @@ describe("the file is written only when something changed", () => {
     c.touchSession(a.row, now + 1);
     c.touchSession(b.row, now + 2);
     expect(stamp()).toBe(before); // a request never writes
-    // another write re-reads the file: the touches still count
+    // another write happens: the in-memory touches still count
     c.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
     const listed = (id: string) => c.accessSnapshot(all).clientSessions.find((x) => x.sessionId === id)?.lastConnectedAt;
     expect(listed(a.row.id)).toBe(new Date(now + 1).toISOString());
     c.flushTouches();
-    const onDisk = JSON.parse(readFileSync(file(), "utf8")).sessions as { id: string; lastConnectedAt: number | null }[];
-    expect(onDisk.find((r) => r.id === a.row.id)?.lastConnectedAt).toBe(now + 1);
-    expect(onDisk.find((r) => r.id === b.row.id)?.lastConnectedAt).toBe(now + 2);
+    const inspect = new DatabaseSync(dbPath());
+    try {
+      const rowA = inspect.prepare("SELECT last_connected_at FROM sessions WHERE id = ?").get(a.row.id) as { last_connected_at: number | null };
+      const rowB = inspect.prepare("SELECT last_connected_at FROM sessions WHERE id = ?").get(b.row.id) as { last_connected_at: number | null };
+      expect(rowA.last_connected_at).toBe(now + 1);
+      expect(rowB.last_connected_at).toBe(now + 2);
+    } finally {
+      inspect.close();
+    }
     const flushed = stamp();
     c.flushTouches(); // nothing new: no write
     expect(stamp()).toBe(flushed);
   });
 
-  it("a token is found by its hash, not by going through every session", () => {
+  it("a token is found by its hash index, not by scanning every session", () => {
     const tokens = Array.from({ length: 20 }, () => c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } }).token);
-    c.resolveToken(tokens[0]); // the index is built once
+    c.resolveToken(tokens[0]);
     const find = vi.spyOn(Array.prototype, "find");
     try {
       for (const t of tokens) expect(c.resolveToken(t).ok).toBe(true);
@@ -174,61 +191,150 @@ describe("the file is written only when something changed", () => {
     } finally {
       find.mockRestore();
     }
-    // a session issued after the index was built is found too
     const late = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
     expect(c.resolveToken(late.token).ok).toBe(true);
   });
 });
 
-describe("two servers on one file (the no-downtime swap)", () => {
+describe("SQLite migration from legacy clients.json and parity", () => {
+  it("atomically migrates legacy clients.json grants and sessions into WAL SQLite and creates clients.json.bak", async () => {
+    const { createHash } = await import("node:crypto");
+    const { DatabaseSync } = await import("node:sqlite");
+    const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-migrate-"));
+    const prevDataDir = process.env.DATA_DIR;
+    try {
+      const now = Date.now();
+      const legacyCode = "23456789ABCD";
+      const legacyToken = `cts_${"m".repeat(43)}`;
+      const revokedToken = `cts_${"r".repeat(43)}`;
+      const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+      const legacyPayload = {
+        grants: [
+          {
+            id: "pl_legacy_1",
+            hash: sha(legacyCode),
+            kind: "pairing",
+            subject: "tinyacrobatics",
+            label: "Legacy Phone",
+            scopes: ["read", "write"],
+            deviceType: "mobile",
+            createdAt: now - 1000,
+            expiresAt: now + 300_000,
+          },
+        ],
+        sessions: [
+          {
+            id: "cs_legacy_1",
+            hash: sha(legacyToken),
+            subject: "tinyacrobatics",
+            scopes: ["read", "write", "access"],
+            method: "bearer-access-token",
+            client: { label: "Legacy iPhone", deviceType: "mobile", os: "iOS" },
+            issuedAt: now - 5000,
+            expiresAt: now + 3600_000,
+            lastConnectedAt: now - 1000,
+            revokedAt: null,
+          },
+          {
+            id: "cs_legacy_revoked",
+            hash: sha(revokedToken),
+            subject: "tinyacrobatics",
+            scopes: ["read"],
+            method: "bearer-access-token",
+            client: { deviceType: "tablet" },
+            issuedAt: now - 5000,
+            expiresAt: now + 3600_000,
+            lastConnectedAt: null,
+            revokedAt: now - 500,
+          },
+        ],
+      };
+      const jsonPath = path.join(scratch, "clients.json");
+      const bakPath = path.join(scratch, "clients.json.bak");
+      const dbPath = path.join(scratch, "clients.db");
+      writeFileSync(jsonPath, JSON.stringify(legacyPayload), { mode: 0o600 });
+
+      process.env.DATA_DIR = scratch;
+      vi.resetModules();
+      const m = await import("./clients");
+      try {
+        // Legacy session resolves with full parity
+        const resolved = m.resolveToken(legacyToken, now);
+        expect(resolved).toMatchObject({
+          ok: true,
+          row: {
+            id: "cs_legacy_1",
+            subject: "tinyacrobatics",
+            scopes: ["read", "write", "access"],
+            method: "bearer-access-token",
+            lastConnectedAt: now - 1000,
+            client: { label: "Legacy iPhone", deviceType: "mobile", os: "iOS" },
+          },
+        });
+        expect(m.resolveToken(revokedToken, now)).toEqual({ ok: false, code: "SESSION_REVOKED" });
+        expect(m.sessionById("cs_legacy_1")?.subject).toBe("tinyacrobatics");
+
+        // Legacy JSON was atomically renamed to .json.bak and SQLite runs in WAL mode with 0600 permissions
+        expect(existsSync(jsonPath)).toBe(false);
+        expect(existsSync(bakPath)).toBe(true);
+        expect(JSON.parse(readFileSync(bakPath, "utf8"))).toEqual(legacyPayload);
+        expect(existsSync(dbPath)).toBe(true);
+        expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+
+        const inspect = new DatabaseSync(dbPath);
+        try {
+          const mode = inspect.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+          expect(mode.journal_mode.toLowerCase()).toBe("wal");
+        } finally {
+          inspect.close();
+        }
+
+        // Legacy grant is listed and redeemable once
+        expect(m.accessSnapshot(all, undefined, now).pairingLinks.map((l) => l.id)).toContain("pl_legacy_1");
+        const redeemed = m.redeemGrant(legacyCode, { now });
+        expect(redeemed).toMatchObject({ ok: true, scopes: ["read", "write"], grant: { id: "pl_legacy_1", label: "Legacy Phone" } });
+        expect(m.redeemGrant(legacyCode, { now })).toEqual({ ok: false, error: "invalid_grant" });
+      } finally {
+        m.resetClientsForTest();
+      }
+    } finally {
+      process.env.DATA_DIR = prevDataDir;
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("two servers on one database (the no-downtime swap)", () => {
   it("see each other's revokes and issues, and spend a code once", async () => {
     vi.resetModules();
     const b = await import("./clients"); // a second store, as the other process holds it
-    const one = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
-    expect(b.resolveToken(one.token).ok).toBe(true);
-    c.revokeSession(one.row.id, all);
-    expect(b.resolveToken(one.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
-    // a later write by B keeps A's revoke
-    b.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-    expect(c.resolveToken(one.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
-    // one code, redeemed by both: it works once
-    const { credential } = b.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-    c.resolveToken(one.token); // A has read the file with the code in it
-    const results = [c.redeemGrant(credential, {}), b.redeemGrant(credential, {})];
-    expect(results.filter((r) => r.ok)).toHaveLength(1);
-    // a session issued by B is kept through a write by A
-    const two = b.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
-    c.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-    expect(b.resolveToken(two.token).ok).toBe(true);
-    expect(c.resolveToken(two.token).ok).toBe(true);
-  });
-
-  it("a lock left by a server that died is cleared; the file is never written without it", () => {
-    const file = path.join(process.env.DATA_DIR!, "clients.json");
-    const lock = `${file}.lock`;
-    writeFileSync(lock, "");
-    const old = (Date.now() - c.LOCK_STALE_MS - 1000) / 1000;
-    utimesSync(lock, old, old);
-    c.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
-    expect(existsSync(lock)).toBe(false);
-    expect(JSON.parse(readFileSync(file, "utf8")).grants.length).toBeGreaterThan(0);
-  });
-
-  it("a change waits for the other server's lock a moment, never seconds, while it blocks every request", () => {
-    const lock = path.join(process.env.DATA_DIR!, "clients.json.lock");
-    writeFileSync(lock, ""); // fresh: held by a live server
-    const t = Date.now();
     try {
-      expect(() => c.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] })).toThrow(/stayed locked/);
-      expect(Date.now() - t).toBeLessThan(c.LOCK_WAIT_MS + 500);
+      const one = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
+      expect(b.resolveToken(one.token).ok).toBe(true);
+      c.revokeSession(one.row.id, all);
+      expect(b.resolveToken(one.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
+      // a later write by B keeps A's revoke
+      b.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
+      expect(c.resolveToken(one.token)).toEqual({ ok: false, code: "SESSION_REVOKED" });
+      // one code, redeemed by both: it works once
+      const { credential } = b.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
+      c.resolveToken(one.token);
+      const results = [c.redeemGrant(credential, {}), b.redeemGrant(credential, {})];
+      expect(results.filter((r) => r.ok)).toHaveLength(1);
+      // a session issued by B is kept through a write by A
+      const two = b.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });
+      c.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"] });
+      expect(b.resolveToken(two.token).ok).toBe(true);
+      expect(c.resolveToken(two.token).ok).toBe(true);
     } finally {
-      rmSync(lock, { force: true });
+      b.resetClientsForTest();
     }
   });
 
-  it("stale-lock takeover is atomic: at most one waiter clears a stale lock and a fresh lock is never removed", async () => {
+  it("stale-lock takeover is atomic and concurrent worker writes to SQLite preserve all grants without lost updates", async () => {
     const { Worker } = await import("node:worker_threads");
     const { pathToFileURL } = await import("node:url");
+    const { DatabaseSync } = await import("node:sqlite");
     const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-stale-"));
     try {
       const lock = path.join(scratch, "clients.json.lock");
@@ -254,7 +360,7 @@ describe("two servers on one file (the no-downtime swap)", () => {
       expect(existsSync(lock)).toBe(false);
       expect(existsSync(reap)).toBe(false);
 
-      // Concurrent worker threads racing on the exact same stale lock:
+      // Concurrent worker threads racing on the exact same stale lock & SQLite DB:
       // 1) Exactly one worker clears the stale lock via clearStaleLock
       writeFileSync(lock, "");
       utimesSync(lock, old, old);
@@ -274,6 +380,7 @@ describe("two servers on one file (the no-downtime swap)", () => {
           parentPort.postMessage(mod.clearStaleLock(workerData.lock));
         } else {
           const g = mod.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"], label: workerData.label });
+          mod.resetClientsForTest();
           parentPort.postMessage(g.link.id);
         }
       `;
@@ -301,19 +408,20 @@ describe("two servers on one file (the no-downtime swap)", () => {
       expect(existsSync(lock)).toBe(false);
       expect(existsSync(reap)).toBe(false);
 
-      // 2) Concurrent createGrant calls racing on a stale lock preserve all writes without lost updates
-      writeFileSync(lock, "");
-      utimesSync(lock, old, old);
+      // 2) Concurrent createGrant calls across worker threads preserve all writes in SQLite without lost updates
       const barrier2 = new Int32Array(new SharedArrayBuffer(4));
       const grantIds = (await Promise.all(
         Array.from({ length: count }, (_, i) =>
           runWorker({ dir: scratch, clientsUrl, barrier: barrier2.buffer, count, lock, mode: "grant", label: `w-${i}` }),
         ),
       )) as string[];
-      const saved = JSON.parse(readFileSync(path.join(scratch, "clients.json"), "utf8")) as { grants: { id: string }[] };
-      expect(saved.grants.map((g) => g.id).sort()).toEqual([...grantIds].sort());
-      expect(existsSync(lock)).toBe(false);
-      expect(existsSync(reap)).toBe(false);
+      const inspect = new DatabaseSync(path.join(scratch, "clients.db"));
+      try {
+        const rows = inspect.prepare("SELECT id FROM grants").all() as { id: string }[];
+        expect(rows.map((g) => g.id).sort()).toEqual([...grantIds].sort());
+      } finally {
+        inspect.close();
+      }
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

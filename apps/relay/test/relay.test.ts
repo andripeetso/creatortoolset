@@ -566,3 +566,51 @@ test('reap does not delete an unfinished row that gained a tunnel concurrently',
   assert.equal(row?.tunnel_id, 't2');
 });
 
+test('reap paginates across multiple batches with mid-sweep deletions without skipping or double-processing rows', async () => {
+  const ins = deps.db.prepare(
+    `INSERT INTO computers (id, account_id, name, origin, hostname, tunnel_id, dns_id, idle_since, created_at, recovers)
+     VALUES (?, 'acct-1', ?, 'http://127.0.0.1:43128', ?, ?, ?, NULL, ?, 1)`,
+  );
+  // Insert 235 rows (> default REAP_BATCH_SIZE of 200): even rows are stale unfinished links (deleted mid-sweep),
+  // odd rows have healthy tunnels (kept).
+  const total = 235;
+  for (let i = 0; i < total; i++) {
+    const id = `cmp-${String(i).padStart(4, '0')}`;
+    const unfinished = i % 2 === 0;
+    ins.run(
+      id,
+      `Mac ${i}`,
+      `${id}.${ZONE}`,
+      unfinished ? '' : `tun-${i}`,
+      unfinished ? '' : `dns-${i}`,
+      clock - 10_000,
+    );
+  }
+  const checked: string[] = [];
+  const cf = {
+    ...deps.cf,
+    tunnelStatus: async (tunnelId: string) => {
+      checked.push(tunnelId);
+      return 'healthy';
+    },
+  } as unknown as Cloudflare;
+
+  // First verify small custom batchSize with dryRun
+  const dry = await reap({ db: deps.db, cf, now: deps.now }, { afterSeconds: 1800, dryRun: true, batchSize: 17 });
+  assert.equal(dry.length, total);
+  assert.equal(new Set(dry.map((r) => r.id)).size, total);
+  assert.equal(dry.filter((r) => r.action === 'would-remove').length, Math.ceil(total / 2));
+  assert.equal(dry.filter((r) => r.action === 'kept').length, Math.floor(total / 2));
+
+  // Then run real sweep using default REAP_BATCH_SIZE (200) so it spans 2 batches while deleting half the rows mid-sweep
+  checked.length = 0;
+  const real = await reap({ db: deps.db, cf, now: deps.now }, { afterSeconds: 1800, dryRun: false });
+  assert.equal(real.length, total);
+  assert.equal(new Set(real.map((r) => r.id)).size, total);
+  assert.equal(real.filter((r) => r.action === 'removed').length, Math.ceil(total / 2));
+  assert.equal(real.filter((r) => r.action === 'kept').length, Math.floor(total / 2));
+  assert.equal(checked.length, Math.floor(total / 2));
+  const remaining = deps.db.prepare('SELECT COUNT(*) AS n FROM computers').get() as { n: number };
+  assert.equal(remaining.n, Math.floor(total / 2));
+});
+

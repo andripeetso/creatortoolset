@@ -1674,6 +1674,33 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(saved.tracks.A2.items.some((i) => i.src === "ver_sting_m")).toBe(true);
     expect(saved.tracks.A3.items.some((i) => i.src === "ver_sting_m")).toBe(false);
   });
+
+  it("GET /:id/drafts/:name/history supports cursor pagination and rejects invalid cursors", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    settle(id);
+    for (let i = 1; i <= 7; i++) {
+      await saveDraft(id, "v1", { timeline: sampleTl(30 * i), notes: [`Rev ${i}`] });
+    }
+    // 6 archived revisions (r1..r6)
+    const bad = await call("maker", "GET", `/api/editor/${id}/drafts/v1/history?cursor=not-valid`);
+    expect(bad.status).toBe(400);
+
+    const seen: number[] = [];
+    let cursor: string | null = null;
+    for (let step = 0; step < 5; step++) {
+      const url = cursor
+        ? `/api/editor/${id}/drafts/v1/history?limit=2&cursor=${encodeURIComponent(cursor)}`
+        : `/api/editor/${id}/drafts/v1/history?limit=2`;
+      const res = await call("maker", "GET", url);
+      expect(res.status).toBe(200);
+      const body = await json<{ history: { kind: string; rev?: number }[]; nextCursor: string | null; hasMore: boolean }>(res);
+      seen.push(...body.history.map((h) => h.rev!));
+      cursor = body.nextCursor;
+      if (!body.hasMore) break;
+    }
+    expect(seen).toEqual([6, 5, 4, 3, 2, 1]);
+    expect(cursor).toBeNull();
+  });
 });
 
 

@@ -95,6 +95,112 @@ describe("AI Editor draft revisions", () => {
     expect(reviews[0]!.reviewVersion).toBe(25);
     expect(reviews.at(-1)!.reviewVersion).toBe(6);
   });
+
+  it("listRevs and listDraftHistoryPage paginate past MAX_HISTORY_REVS and MAX_HISTORY_FILED with zero duplicates or gaps", async () => {
+    const { listDraftHistoryPage, listRevs, parseHistoryCursor, saveFiled } = await import("./store");
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3c9";
+    for (let i = 1; i <= 48; i++) {
+      await saveDraft(id, "v1", { timeline: draft(`rev-${i}`), notes: [`Note ${i}`] });
+    }
+    for (let n = 1; n <= 26; n++) {
+      await saveFiled(id, "ast_pag", n, { variant: "v1", timeline: draft(`filed-${n}`), notes: [`Filed ${n}`] });
+    }
+    // Also add another variant's filed snapshot to ensure variant filtering preserves accurate cursors
+    await saveFiled(id, "ast_other", 1, { variant: "v2", timeline: draft("other-v2"), notes: [] });
+
+    // Walk listRevs in pages of 15
+    const seenRevs: number[] = [];
+    let revCursor: number | undefined;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = listRevs(id, "v1", { limit: 15, cursor: revCursor });
+      seenRevs.push(...page.revisions);
+      if (page.nextCursor === null) break;
+      revCursor = page.nextCursor;
+    }
+    expect(seenRevs).toEqual(Array.from({ length: 47 }, (_, i) => 47 - i));
+
+    // Walk listDraftHistoryPage using default caps (40 revs + 20 Review snapshots per page)
+    const allRevs: number[] = [];
+    const allFiled: number[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    for (; pages < 10; ) {
+      const page = listDraftHistoryPage(id, "v1", { cursor });
+      pages++;
+      for (const e of page.entries) {
+        if (e.kind === "revision") allRevs.push(e.rev!);
+        else allFiled.push(e.reviewVersion!);
+      }
+      if (!page.hasMore) {
+        expect(page.nextCursor).toBeNull();
+        break;
+      }
+      expect(typeof page.nextCursor).toBe("string");
+      expect(parseHistoryCursor(page.nextCursor!)).not.toBeNull();
+      cursor = page.nextCursor!;
+    }
+    expect(pages).toBe(2);
+    expect(allRevs).toEqual(Array.from({ length: 47 }, (_, i) => 47 - i));
+    expect(allFiled).toEqual(Array.from({ length: 26 }, (_, i) => 26 - i));
+    expect(parseHistoryCursor("not-a-valid-cursor")).toBeNull();
+  });
+
+  it("handCut paginates past MAX_HISTORY_REVS to find older hand cuts on disk", async () => {
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3ca";
+    await saveDraft(id, "v1", { timeline: draft("initial"), notes: [] });
+    await saveDraft(id, "v1", { timeline: draft("hand-older"), notes: ["Cut by hand on the timeline"] });
+    // Overwrite 45 times with AI runs so the hand cut sits at revision 2 (older than 40 revisions)
+    for (let i = 0; i < 45; i++) {
+      await saveDraft(id, "v1", { timeline: draft(`ai-${i}`), notes: ["Cut by the AI"] });
+    }
+    expect(handCut(id, "v1", readDraft(id, "v1")!)).toBe(2);
+  });
+
+  it("findEditByReviewAsset uses review_video_index with write-through, backfill, purge cleanup, and stale-entry repair", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const { createEdit, findEditByReviewAsset, purgeEdit, saveStep } = await import("./store");
+    const { closeEditsIndexDb, findReviewVideoIndexEntries } = await import("./store-index");
+
+    const e1 = await createEdit("alex", { name: "Indexed review edit" }, false, undefined, "alex");
+    const e2 = await createEdit("alex", { name: "Second edit" }, false, undefined, "alex");
+    expect(e1 && e2).toBeTruthy();
+
+    // Write-through via saveStep populates review_video_index
+    await saveStep(e1!.id, "review", { v1: { assetId: "rev_asset_1", n: 2 } });
+    await saveStep(e2!.id, "review", { v1: { assetId: "rev_asset_2", n: 1 } });
+    expect(findReviewVideoIndexEntries("rev_asset_1")).toEqual([
+      { assetId: "rev_asset_1", editId: e1!.id, variant: "v1", n: 2 },
+    ]);
+
+    // Indexed lookup respects owner and returns exact edit + variant + preview
+    expect(findEditByReviewAsset("rev_asset_1", "alex")?.edit.id).toBe(e1!.id);
+    expect(findEditByReviewAsset("rev_asset_1", "alex")?.variant).toBe("v1");
+    expect(findEditByReviewAsset("rev_asset_1", "alex")?.preview).toEqual({ assetId: "rev_asset_1", n: 2 });
+    expect(findEditByReviewAsset("rev_asset_1", "someone-else")).toBeNull();
+    expect(findEditByReviewAsset("rev_unknown", "alex")).toBeNull();
+
+    // Simulate upgrade/cold start: delete edits-index.db and verify one-time backfill restores mappings from disk
+    closeEditsIndexDb();
+    rmSync(path.join(dir, "editor", "edits-index.db"), { force: true });
+    rmSync(path.join(dir, "editor", "edits-index.db-wal"), { force: true });
+    rmSync(path.join(dir, "editor", "edits-index.db-shm"), { force: true });
+    const backfilled = findEditByReviewAsset("rev_asset_1", "alex");
+    expect(backfilled?.edit.id).toBe(e1!.id);
+    expect(backfilled?.variant).toBe("v1");
+    expect(findReviewVideoIndexEntries("rev_asset_2")).toHaveLength(1);
+
+    // Simulate external review.json edit causing stale index row: lookup repairs index and finds new mapping
+    writeFileSync(path.join(editDir(e1!.id), "review.json"), JSON.stringify({ v2: { assetId: "rev_asset_1", n: 3 } }));
+    const repaired = findEditByReviewAsset("rev_asset_1", "alex");
+    expect(repaired?.edit.id).toBe(e1!.id);
+    expect(repaired?.variant).toBe("v2");
+    expect(repaired?.preview.n).toBe(3);
+
+    // Purge removes review_video_index rows
+    await purgeEdit(e1!.id);
+    expect(findReviewVideoIndexEntries("rev_asset_1")).toEqual([]);
+    expect(findEditByReviewAsset("rev_asset_1", "alex")).toBeNull();
+  });
 });
 
 describe("why a step failed, as a person reads it", () => {

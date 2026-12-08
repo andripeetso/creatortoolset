@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readdir, readFile, rm } from "node:fs/promises";
+import { chmodSync, mkdirSync } from "node:fs";
+import { readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PACK_SLOTS, isPackSkillSlot, type InstalledPack, type Pack, type PackEditorItems, type PackLevel, type PackOrigin, type PackSlot } from "../../contracts/packs";
 import { readOfficialPacks } from "../official-packs";
 import { packPresetStore, type PresetRecord } from "../presets";
@@ -111,12 +113,163 @@ export async function ensureDefaults(username: string, ids = DEFAULT_PACKS): Pro
   });
 }
 
-// ponytail: reads every framework file per install; an owner index if installs get frequent on a big server
-async function ownFrameworks(username: string): Promise<Framework[]> {
+/* ---- Framework owner SQLite index ($DATA_DIR/packs/framework-owner-index.db) ---- */
+
+const FRAMEWORK_INDEX_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS framework_owners (
+    id       TEXT PRIMARY KEY,
+    owner    TEXT NOT NULL,
+    mtime_ms REAL NOT NULL,
+    size     INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_framework_owners_owner ON framework_owners(owner);
+`;
+
+let fwIndexDbHandle: DatabaseSync | null = null;
+let fwIndexDbPath: string | null = null;
+
+function fwIndexDb(): DatabaseSync {
+  const target = path.join(ROOT(), "framework-owner-index.db");
+  if (!fwIndexDbHandle || fwIndexDbPath !== target) {
+    closeFrameworkOwnerIndex();
+    mkdirSync(path.dirname(target), { recursive: true });
+    const db = new DatabaseSync(target);
+    try {
+      chmodSync(target, 0o600);
+    } catch {
+      /* ignore on filesystems without POSIX permissions */
+    }
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec(FRAMEWORK_INDEX_SCHEMA);
+    fwIndexDbHandle = db;
+    fwIndexDbPath = target;
+  }
+  return fwIndexDbHandle;
+}
+
+/** Closes the cached framework-owner index DB handle (used in tests simulating cold restarts). */
+export function closeFrameworkOwnerIndex(): void {
+  if (fwIndexDbHandle) {
+    try {
+      fwIndexDbHandle.close();
+    } catch {
+      /* already closed */
+    }
+    fwIndexDbHandle = null;
+    fwIndexDbPath = null;
+  }
+}
+
+async function indexFrameworkWrite(id: string, owner: string): Promise<void> {
+  try {
+    const st = await stat(frameworkFile(id)).catch(() => null);
+    if (!st || !st.isFile()) return;
+    fwIndexDb()
+      .prepare(`
+        INSERT INTO framework_owners (id, owner, mtime_ms, size)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, mtime_ms = excluded.mtime_ms, size = excluded.size
+      `)
+      .run(id, owner, st.mtimeMs, st.size);
+  } catch {
+    /* index is an acceleration layer; disk JSON remains authoritative */
+  }
+}
+
+function indexFrameworkDelete(id: string): void {
+  try {
+    fwIndexDb().prepare("DELETE FROM framework_owners WHERE id = ?").run(id);
+  } catch {
+    /* index is an acceleration layer; disk JSON remains authoritative */
+  }
+}
+
+async function scanOwnFrameworksFromDisk(username: string): Promise<Framework[]> {
   const dir = path.dirname(frameworkFile("x"));
   const names = await readdir(dir).catch(() => [] as string[]);
   const all = await Promise.all(names.filter((n) => n.endsWith(".json")).map((n) => readJson<Framework>(path.join(dir, n))));
   return all.filter((f): f is Framework => f?.owner === username);
+}
+
+/**
+ * Loads all Workshop frameworks owned by `username` using the SQLite owner index.
+ * Unchanged framework files belonging to other users are never opened or parsed; newly added or modified
+ * files (e.g. written by `workshop.ts` or external tools) are reconciled incrementally by `(mtime_ms, size)`.
+ */
+export async function ownFrameworks(username: string): Promise<Framework[]> {
+  const dir = path.dirname(frameworkFile("x"));
+  const names = await readdir(dir).catch(() => [] as string[]);
+  const diskIds = new Set(names.filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5)));
+  if (diskIds.size === 0) {
+    try {
+      fwIndexDb().exec("DELETE FROM framework_owners");
+    } catch {
+      /* ignore */
+    }
+    return [];
+  }
+
+  try {
+    const db = fwIndexDb();
+    const trackedRows = db
+      .prepare("SELECT id, owner, mtime_ms, size FROM framework_owners")
+      .all() as { id: string; owner: string; mtime_ms: number; size: number }[];
+    const tracked = new Map(trackedRows.map((r) => [r.id, r]));
+
+    const deletedIds: string[] = [];
+    for (const id of tracked.keys()) {
+      if (!diskIds.has(id)) deletedIds.push(id);
+    }
+
+    const toUpsert: { id: string; owner: string; mtimeMs: number; size: number }[] = [];
+    const freshlyRead = new Map<string, Framework>();
+    for (const id of diskIds) {
+      const file = path.join(dir, `${id}.json`);
+      const st = await stat(file).catch(() => null);
+      if (!st || !st.isFile()) continue;
+      const prev = tracked.get(id);
+      if (prev && prev.mtime_ms === st.mtimeMs && prev.size === st.size) continue;
+      const fw = await readJson<Framework>(file);
+      if (!fw || typeof fw.owner !== "string") continue;
+      toUpsert.push({ id, owner: fw.owner, mtimeMs: st.mtimeMs, size: st.size });
+      if (fw.owner === username) freshlyRead.set(id, fw);
+    }
+
+    if (deletedIds.length > 0 || toUpsert.length > 0) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const del = db.prepare("DELETE FROM framework_owners WHERE id = ?");
+        const ins = db.prepare(`
+          INSERT INTO framework_owners (id, owner, mtime_ms, size)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, mtime_ms = excluded.mtime_ms, size = excluded.size
+        `);
+        for (const id of deletedIds) del.run(id);
+        for (const row of toUpsert) ins.run(row.id, row.owner, row.mtimeMs, row.size);
+        db.exec("COMMIT");
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          /* ignore */
+        }
+        throw err;
+      }
+    }
+
+    const ownedIds = (db.prepare("SELECT id FROM framework_owners WHERE owner = ?").all(username) as { id: string }[]).map((r) => r.id);
+    const out: Framework[] = [];
+    for (const id of ownedIds) {
+      const cached = freshlyRead.get(id);
+      const fw = cached ?? (await readJson<Framework>(path.join(dir, `${id}.json`)));
+      if (fw?.owner === username) out.push(fw);
+    }
+    return out;
+  } catch {
+    return await scanOwnFrameworksFromDisk(username);
+  }
 }
 
 /** The editor items a pack carries, kept on its installed record: the record is the person's copy, so it is what they see and change. */
@@ -172,8 +325,10 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
     const frameworks: string[] = [];
     for (const id of prev?.items.frameworks ?? []) {
       const f = await readJson<Framework>(frameworkFile(id));
-      if (untouched(f, pack.id)) await rm(frameworkFile(id), { force: true });
-      else if (f && f.owner === username) { frameworks.push(id); kept++; }
+      if (untouched(f, pack.id)) {
+        await rm(frameworkFile(id), { force: true });
+        indexFrameworkDelete(id);
+      } else if (f && f.owner === username) { frameworks.push(id); kept++; }
     }
     // a framework the person already has by that name (their own, a starter one, an edited pack copy) stays theirs
     const own = await ownFrameworks(username);
@@ -187,6 +342,7 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
       if (have.has(f.name.toLowerCase())) continue;
       const fw: Framework = { id: randomUUID(), owner: username, ...f, from: origin, createdAt: now - i, updatedAt: now - i };
       await writeJsonAtomic(frameworkFile(fw.id), fw);
+      await indexFrameworkWrite(fw.id, fw.owner);
       frameworks.push(fw.id);
     }
 
@@ -260,8 +416,10 @@ export function removePack(username: string, id: string): Promise<{ removed: boo
     let kept = 0;
     for (const fid of pack.items.frameworks) {
       const f = await readJson<Framework>(frameworkFile(fid));
-      if (untouched(f, id)) await rm(frameworkFile(fid), { force: true });
-      else if (f) kept++;
+      if (untouched(f, id)) {
+        await rm(frameworkFile(fid), { force: true });
+        indexFrameworkDelete(fid);
+      } else if (f) kept++;
     }
     const store = packPresetStore.all();
     for (const pid of pack.items.presets) {

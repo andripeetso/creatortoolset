@@ -143,4 +143,40 @@ describe("folders in the tools with none of their own", () => {
     expect((await anon(`/api/clips/f/${on.share}`)).status).toBe(404);
     expect((await anon("/api/clips/f/AAAAAAAAAAAAAAAAAAAAAA")).status).toBe(404);
   });
+
+  it("sharedFolder uses SQLite share-index.db with backfill, folder-delete cleanup, and external file reconciliation", async () => {
+    const { rmSync } = await import("node:fs");
+    const { closeFolderShareIndex, sharedFolder } = await import("./folders");
+
+    // Create and share a folder for ben
+    const f = (await (await send(ben, "POST", "/api/folders/notes", { name: "Indexed Share" })).json()) as Folders["folders"][number];
+    const shared = (await (await send(ben, "POST", `/api/folders/notes/${f.id}/share`)).json()) as { share: string };
+    expect(existsSync(path.join(process.env.DATA_DIR!, "folders", "share-index.db"))).toBe(true);
+    expect((await sharedFolder("notes", shared.share))?.username).toBe("ben");
+
+    // Simulate cold start / upgrade: remove share-index.db and verify one-time backfill finds ben's share
+    closeFolderShareIndex();
+    rmSync(path.join(process.env.DATA_DIR!, "folders", "share-index.db"), { force: true });
+    rmSync(path.join(process.env.DATA_DIR!, "folders", "share-index.db-wal"), { force: true });
+    rmSync(path.join(process.env.DATA_DIR!, "folders", "share-index.db-shm"), { force: true });
+    const backfilled = await sharedFolder("notes", shared.share);
+    expect(backfilled?.username).toBe("ben");
+    expect(backfilled?.folder.id).toBe(f.id);
+
+    // External direct file write (bypassing save()) is picked up by incremental reconciliation on miss
+    const extToken = "ExtShareToken123456789";
+    const extFile = path.join(process.env.DATA_DIR!, "folders", "notes", "external_user.json");
+    writeFileSync(extFile, JSON.stringify({ folders: [{ id: "ext-1", name: "External", parentId: null, createdAt: 1, share: extToken }], items: {} }));
+    const extHit = await sharedFolder("notes", extToken);
+    expect(extHit?.username).toBe("external_user");
+    expect(extHit?.folder.id).toBe("ext-1");
+
+    // External deletion clears stale index entry
+    rmSync(extFile, { force: true });
+    expect(await sharedFolder("notes", extToken)).toBeNull();
+
+    // Deleting a shared folder via API removes its share token from the index
+    expect((await send(ben, "DELETE", `/api/folders/notes/${f.id}`)).status).toBe(200);
+    expect(await sharedFolder("notes", shared.share)).toBeNull();
+  });
 });

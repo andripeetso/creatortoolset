@@ -59,6 +59,20 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_edits_index_updated
     ON edits_index(updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS review_video_index (
+    asset_id TEXT NOT NULL,
+    edit_id  TEXT NOT NULL,
+    variant  TEXT NOT NULL,
+    n        INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (asset_id, edit_id, variant)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_review_video_index_asset
+    ON review_video_index(asset_id);
+
+  CREATE INDEX IF NOT EXISTS idx_review_video_index_edit
+    ON review_video_index(edit_id);
 `;
 
 export function openEditsIndexDb(dbPath = path.join(env.dataDir, "editor", "edits-index.db")): DatabaseSync {
@@ -73,9 +87,9 @@ export function openEditsIndexDb(dbPath = path.join(env.dataDir, "editor", "edit
       /* ignore on filesystems without POSIX permissions */
     }
   }
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA_SQL);
   return db;
 }
@@ -168,6 +182,7 @@ export function upsertEditIndex(meta: IndexedEditMeta, db: DatabaseSync = editsI
 
 export function deleteEditIndex(id: string, db: DatabaseSync = editsIndexDb()): void {
   db.prepare("DELETE FROM edits_index WHERE id = ?").run(id);
+  db.prepare("DELETE FROM review_video_index WHERE edit_id = ?").run(id);
 }
 
 export function getEditFromIndex<T = IndexedEditMeta>(
@@ -296,4 +311,117 @@ export function rebuildEditsIndexIfEmpty(
     throw err;
   }
   return count;
+}
+
+export interface ReviewVideoIndexEntry {
+  assetId: string;
+  editId: string;
+  variant: string;
+  n: number;
+}
+
+/** Replaces all `review_video_index` rows for one edit atomically (write-through from `saveStep(id, "review", ...)`). */
+export function replaceReviewVideoIndex(
+  editId: string,
+  review: Record<string, { assetId?: string; n?: number } | null | undefined> | null | undefined,
+  db: DatabaseSync = editsIndexDb(),
+): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM review_video_index WHERE edit_id = ?").run(editId);
+    if (review) {
+      const insert = db.prepare(`
+        INSERT INTO review_video_index (asset_id, edit_id, variant, n)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(asset_id, edit_id, variant) DO UPDATE SET n = excluded.n
+      `);
+      for (const [variant, preview] of Object.entries(review)) {
+        if (!preview || typeof preview.assetId !== "string" || !preview.assetId) continue;
+        const n = typeof preview.n === "number" && Number.isFinite(preview.n) ? Math.floor(preview.n) : 1;
+        insert.run(preview.assetId, editId, variant, n);
+      }
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+export function deleteReviewVideoIndex(editId: string, db: DatabaseSync = editsIndexDb()): void {
+  db.prepare("DELETE FROM review_video_index WHERE edit_id = ?").run(editId);
+}
+
+export function findReviewVideoIndexEntries(
+  assetId: string,
+  db: DatabaseSync = editsIndexDb(),
+): ReviewVideoIndexEntry[] {
+  const rows = db
+    .prepare("SELECT asset_id, edit_id, variant, n FROM review_video_index WHERE asset_id = ? ORDER BY edit_id ASC, variant ASC")
+    .all(assetId) as { asset_id: string; edit_id: string; variant: string; n: number }[];
+  return rows.map((r) => ({ assetId: r.asset_id, editId: r.edit_id, variant: r.variant, n: r.n }));
+}
+
+function writeReviewVideoIndexFull(
+  items: Iterable<ReviewVideoIndexEntry>,
+  clearExisting: boolean,
+  db: DatabaseSync,
+): number {
+  const stmt = db.prepare(`
+    INSERT INTO review_video_index (asset_id, edit_id, variant, n)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(asset_id, edit_id, variant) DO UPDATE SET n = excluded.n
+  `);
+  let count = 0;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (clearExisting) {
+      db.exec("DELETE FROM review_video_index");
+    }
+    for (const item of items) {
+      if (!item.assetId || !item.editId || !item.variant) continue;
+      const n = typeof item.n === "number" && Number.isFinite(item.n) ? Math.floor(item.n) : 1;
+      stmt.run(item.assetId, item.editId, item.variant, n);
+      count++;
+    }
+    db.prepare(
+      "INSERT INTO edits_index_meta (key, value) VALUES ('review_bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+    ).run();
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+  return count;
+}
+
+/**
+ * One-time backfill of `review_video_index` gated on `edits_index_meta` `'review_bootstrapped' = '1'`.
+ * Separate from `'bootstrapped'` so existing `edits-index.db` files automatically backfill Review mappings on upgrade.
+ */
+export function rebuildReviewVideoIndexIfEmpty(
+  scanFn: () => Iterable<ReviewVideoIndexEntry>,
+  db: DatabaseSync = editsIndexDb(),
+): number {
+  const flag = db
+    .prepare("SELECT value FROM edits_index_meta WHERE key = 'review_bootstrapped'")
+    .get() as { value: string } | undefined;
+  if (flag?.value === "1") return 0;
+  return writeReviewVideoIndexFull(scanFn(), false, db);
+}
+
+/** Forces a full rebuild of `review_video_index` (used to recover after a failed write-through). */
+export function rebuildReviewVideoIndex(
+  scanFn: () => Iterable<ReviewVideoIndexEntry>,
+  db: DatabaseSync = editsIndexDb(),
+): number {
+  return writeReviewVideoIndexFull(scanFn(), true, db);
 }

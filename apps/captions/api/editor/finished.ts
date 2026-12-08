@@ -20,7 +20,7 @@ import { workspaceOf } from "../lib/workshop/context";
 import { tfidf } from "../lib/workshop/posted";
 import { typedIn } from "./own-words";
 import { nextPass } from "./passes";
-import { allEdits, ownerOf, readDraft, readEdit, readStep, saveStep, type EditMeta } from "./store";
+import { findEditByReviewAsset, ownerOf, readDraft, readEdit, readStep, saveStep, type EditMeta } from "./store";
 import { findStyle, mutateStyle } from "./styles";
 import { ask, onComputer } from "../work/on-computer";
 
@@ -184,7 +184,6 @@ export function keepLearned(e: EditMeta, variant: string): void {
   );
 }
 
-// ponytail: every edit on the server is read to find the one a Review video belongs to (one small file each, once per approval); an index by video when that is slow
 onEvent("review.finished", ({ asset, owner, by, key, words, turn }) => {
   // only the maker's own press: not a reviewer's or an admin's
   if (by !== owner) return;
@@ -192,15 +191,13 @@ onEvent("review.finished", ({ asset, owner, by, key, words, turn }) => {
   // typed there (own-words.ts), and the finished list keeps nothing, as before
   const tool = key || !!innerCall.getStore();
   if (tool && !(turn && words && typedIn(owner, turn, words))) return;
-  for (const e of allEdits()) {
-    if (ownerOf(e) !== owner || e.trashedAt) continue;
-    const variant = Object.entries(readStep(e.id, "review") ?? {}).find(([, p]) => p.assetId === asset)?.[0];
-    if (!variant) continue;
-    // a cut with a pass still to come (passes.ts): its Approve is the go for that pass, not a finished cut
-    if (nextPass(e, variant)) return;
-    if (!tool) keepFinished(e, variant);
-    return keepLearned(e, variant);
-  }
+  const hit = findEditByReviewAsset(asset, owner);
+  if (!hit) return;
+  const { edit: e, variant } = hit;
+  // a cut with a pass still to come (passes.ts): its Approve is the go for that pass, not a finished cut
+  if (nextPass(e, variant)) return;
+  if (!tool) keepFinished(e, variant);
+  return keepLearned(e, variant);
 });
 
 /* ---- what the script step gets ---- */

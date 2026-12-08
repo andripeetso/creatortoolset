@@ -3,40 +3,56 @@ import type { Cloudflare } from './cloudflare.ts';
 import { dropGrantsOf } from './gateway.ts';
 import { releaseTunnel } from './link.ts';
 
+export const REAP_BATCH_SIZE = 200;
+
 export interface ReapOptions {
   dryRun: boolean; // log what would go, delete nothing
   afterSeconds: number; // a tunnel that has not been healthy this long is released
+  batchSize?: number; // rows fetched per keyset-paginated batch (defaults to REAP_BATCH_SIZE)
 }
 
 type Action = 'kept' | 'would-remove' | 'removed' | 'would-release' | 'released' | 'failed';
+
+interface ComputerReapRow {
+  id: string;
+  tunnel_id: string;
+  dns_id: string;
+  idle_since: number | null;
+  released_at: number | null;
+  recovers: number;
+  created_at: number;
+}
 
 // One sweep. It never takes a computer off its account: a computer whose tunnel has been down past the window (or that
 // Cloudflare no longer has) only loses the tunnel, and gets a new one on the same hostname when it is back
 // (link.ts renewTunnel). Only computers that have asked for a tunnel that way are released: an older app cannot, so its
 // tunnel stays. The one row it removes is a link cut short before its tunnel was saved. A healthy tunnel resets its clock.
-// ponytail: runs over every row each sweep; fine for a few hundred computers, page it when that stops being true.
 export async function reap(
   d: { db: DatabaseSync; cf: Cloudflare; now: () => number },
   opts: ReapOptions,
 ): Promise<{ id: string; action: Action }[]> {
   const now = d.now();
-  const rows = d.db
-    .prepare('SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, created_at FROM computers')
-    .all() as unknown as {
-    id: string;
-    tunnel_id: string;
-    dns_id: string;
-    idle_since: number | null;
-    released_at: number | null;
-    recovers: number;
-    created_at: number;
-  }[];
+  const batchSize =
+    typeof opts.batchSize === 'number' && Number.isFinite(opts.batchSize) && opts.batchSize >= 1
+      ? Math.floor(opts.batchSize)
+      : REAP_BATCH_SIZE;
+  const firstPage = d.db.prepare(
+    'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, created_at FROM computers ORDER BY id ASC LIMIT ?',
+  );
+  const nextPage = d.db.prepare(
+    'SELECT id, tunnel_id, dns_id, idle_since, released_at, recovers, created_at FROM computers WHERE id > ? ORDER BY id ASC LIMIT ?',
+  );
   const out: { id: string; action: Action }[] = [];
-  for (const row of rows) {
-    if (row.released_at !== null || (row.tunnel_id && !row.recovers)) {
-      out.push({ id: row.id, action: 'kept' });
-      continue;
-    }
+  let lastId: string | null = null;
+  for (;;) {
+    const rows = (lastId === null ? firstPage.all(batchSize) : nextPage.all(lastId, batchSize)) as unknown as ComputerReapRow[];
+    if (rows.length === 0) break;
+    lastId = rows[rows.length - 1]!.id;
+    for (const row of rows) {
+      if (row.released_at !== null || (row.tunnel_id && !row.recovers)) {
+        out.push({ id: row.id, action: 'kept' });
+        continue;
+      }
     // A row with no tunnel yet is a link in progress (link.ts reserves it first). Past the window, the link was cut
     // short (a crash before the tunnel was saved), so the row goes; it would otherwise count against the limit forever.
     if (!row.tunnel_id) {
@@ -97,6 +113,8 @@ export async function reap(
       console.error('reap: release failed', row.id, (e as Error).message);
       out.push({ id: row.id, action: 'failed' });
     }
+    }
+    if (rows.length < batchSize) break;
   }
   return out;
 }

@@ -74,6 +74,53 @@ export async function inProjectOf(user: SessionUser, projectId: string | undefin
 }
 
 /**
+ * Preloaded shared-workspace grants for a user, avoiding repeated disk reads when checking many items in a list.
+ * Equivalent to calling `sharedTo` / `projectOf` per item, loaded fresh once per request.
+ */
+export interface SharedWorkspaceAccess {
+  /** Whether a thing of `owner`'s (by its own `projectId`) is in one of the workspaces granted to this user. */
+  has(owner: string, projectId?: string): boolean;
+  /** Cached `projectOf` resolver for `owner` (loads on demand for owners not in shared grants, e.g. the caller). */
+  projectOf(owner: string): Promise<((own?: string) => string) | null>;
+}
+
+/** Loads all workspaces granted to `username` once and preloads each granting owner's project map. */
+export async function loadSharedWorkspaceAccess(username: string): Promise<SharedWorkspaceAccess> {
+  const shared = await allSharedProjects(username);
+  const grantedByOwner = new Map<string, Set<string>>();
+  for (const p of shared) {
+    let ids = grantedByOwner.get(p.owner);
+    if (!ids) {
+      ids = new Set();
+      grantedByOwner.set(p.owner, ids);
+    }
+    ids.add(p.id);
+  }
+  const ownerProjects = new Map<string, Awaited<ReturnType<typeof projectsOf>>>();
+  await Promise.all(
+    [...grantedByOwner.keys()].map(async (owner) => {
+      ownerProjects.set(owner, await projectsOf({ username: owner } as SessionUser));
+    }),
+  );
+  return {
+    has(owner: string, projectId?: string): boolean {
+      const granted = grantedByOwner.get(owner);
+      if (!granted || granted.size === 0) return false;
+      const p = ownerProjects.get(owner);
+      if (!p) return false;
+      const resolved = p.of(projectId);
+      return !!resolved && p.ids.has(resolved) && granted.has(resolved);
+    },
+    async projectOf(owner: string): Promise<((own?: string) => string) | null> {
+      if (!ownerProjects.has(owner)) {
+        ownerProjects.set(owner, await projectsOf({ username: owner } as SessionUser));
+      }
+      return ownerProjects.get(owner)?.of ?? null;
+    },
+  };
+}
+
+/**
  * Whether a thing of `owner`'s (by its own `projectId`) is in one of the workspaces any team owner gave this account
  * (Settings → Team → Access). Read fresh across all teams, so taking a workspace away holds at once.
  */

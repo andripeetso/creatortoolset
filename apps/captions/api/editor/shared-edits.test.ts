@@ -258,4 +258,19 @@ describe.skipIf(rootReplaced)("AI Editor: a teammate's reach into an edit they w
       setRead(findUser("bo")!, []);
     }
   });
+
+  it("batch-loaded editRole matches per-edit editRole across owner, granted member, and ungranted workspaces", async () => {
+    const { loadSharedWorkspaceAccess } = await import("../lib/project-of");
+    const { homeOf } = await import("../library/access");
+    const { allEdits, editRole } = await import("./store");
+    const edits = allEdits();
+    expect(edits.length).toBeGreaterThan(0);
+    for (const u of ["ana", "bo", "cy", "dee", "eve"]) {
+      const sharedAccess = await loadSharedWorkspaceAccess(u);
+      const preloaded = { sharedAccess, home: homeOf(u) };
+      for (const e of edits) {
+        expect(await editRole(u, e, preloaded)).toBe(await editRole(u, e));
+      }
+    }
+  });
 });

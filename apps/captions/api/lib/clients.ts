@@ -1,7 +1,8 @@
 import type { ServerKind } from "../../contracts/work";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { env } from "./env";
 
 // Phone connection contract types (api/connect/contract.md has the rules and the words). The store is below them.
@@ -207,15 +208,14 @@ export interface RelayConfigInput {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The store: one-time grants (pairing links and connect credentials) and the client sessions they turn into. Kept in
-// DATA_DIR/clients.json (mode 0600) with only the SHA-256 of each credential and token, so the file opens nothing.
+// DATA_DIR/clients.db (SQLite WAL, mode 0600) with only the SHA-256 of each credential and token, so the file opens
+// nothing. Any existing legacy DATA_DIR/clients.json is imported once atomically and moved aside to clients.json.bak.
 
 export const PAIRING_TTL_MS = 5 * 60_000;
 export const CONNECT_TTL_MS = 2 * 60_000;
 export const BEARER_TTL_MS = 30 * 24 * 3600_000; // fixed: never extended
 export const DPOP_TTL_MS = 3600_000;
 export const COOKIE_TTL_MS = 180 * 24 * 3600_000; // a sign-in's cookie, about 6 months: fixed, never extended
-// shortcut: every session of every account is in one JSON file, written whole on a change (a sign-in, a sign-out, the
-// minute's last-seen times); fine for one team's server, a table of its own once Cloud holds many accounts
 const TOUCH_EVERY_MS = 60_000;
 
 /** The pairing alphabet: no 0/O, 1/I/L, so a code read aloud or typed can't be mistaken. */
@@ -252,61 +252,308 @@ export interface SessionRow {
   own?: true;
 }
 
-interface Store {
-  grants: GrantRow[];
-  sessions: SessionRow[];
+interface LegacyStore {
+  grants?: GrantRow[];
+  sessions?: SessionRow[];
 }
+
+interface DbGrantRow {
+  id: string;
+  hash: string;
+  kind: string;
+  subject: string;
+  label: string | null;
+  scopes: string;
+  jkt: string | null;
+  device_type: string | null;
+  created_at: number;
+  expires_at: number;
+}
+
+interface DbSessionRow {
+  id: string;
+  hash: string;
+  subject: string;
+  scopes: string;
+  method: string;
+  jkt: string | null;
+  client_json: string;
+  issued_at: number;
+  expires_at: number;
+  last_connected_at: number | null;
+  revoked_at: number | null;
+  own: number;
+}
+
+const SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS grants (
+    id          TEXT PRIMARY KEY,
+    hash        TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL,
+    subject     TEXT NOT NULL,
+    label       TEXT,
+    scopes      TEXT NOT NULL,
+    jkt         TEXT,
+    device_type TEXT,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_grants_expires ON grants(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_grants_subject ON grants(subject);
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    id                TEXT PRIMARY KEY,
+    hash              TEXT NOT NULL UNIQUE,
+    subject           TEXT NOT NULL,
+    scopes            TEXT NOT NULL,
+    method            TEXT NOT NULL,
+    jkt               TEXT,
+    client_json       TEXT NOT NULL,
+    issued_at         INTEGER NOT NULL,
+    expires_at        INTEGER NOT NULL,
+    last_connected_at INTEGER,
+    revoked_at        INTEGER,
+    own               INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_subject ON sessions(subject);
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+  CREATE TABLE IF NOT EXISTS clients_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`;
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const iso = (ms: number) => new Date(ms).toISOString();
-const file = () => path.join(env.dataDir, "clients.json");
-let store: Store | null = null;
-let readAs = ""; // the file as `store` was read from it: inode, mtime, size (a write by another process changes them)
-let byHash: Map<string, SessionRow> | null = null; // sessions by token hash, for `store` as it is (dropped on any change)
+const dbFile = () => path.join(env.dataDir, "clients.db");
+const legacyJsonFile = () => path.join(env.dataDir, "clients.json");
+
+let cachedDb: DatabaseSync | null = null;
+let cachedPath: string | null = null;
 const touched = new Map<string, number>(); // session id -> lastConnectedAt not written yet (flushTouches)
 
-const fileStamp = () => {
+function rowToGrant(r: DbGrantRow): GrantRow {
+  let scopes: Scope[] = [];
   try {
-    const st = statSync(file());
-    return `${st.ino}:${st.mtimeMs}:${st.size}`;
+    scopes = JSON.parse(r.scopes) as Scope[];
   } catch {
-    return "";
+    scopes = [];
   }
-};
-
-/**
- * The store as the file holds it now. Two servers can run on one data dir for a moment (the no-downtime swap), so a
- * change written by the other is read here at the next request.
- */
-function load(): Store {
-  const now = fileStamp();
-  if (store && now === readAs) return store;
-  try {
-    const s = JSON.parse(readFileSync(file(), "utf8")) as Partial<Store>;
-    store = { grants: s.grants ?? [], sessions: s.sessions ?? [] };
-  } catch {
-    store = { grants: [], sessions: [] };
-  }
-  readAs = now;
-  byHash = null;
-  // requests seen here since the last flush still count
-  for (const r of store.sessions) {
-    const at = touched.get(r.id);
-    if (at !== undefined && (r.lastConnectedAt ?? 0) < at) r.lastConnectedAt = at;
-  }
-  return store;
+  return {
+    id: r.id,
+    hash: r.hash,
+    kind: r.kind === "connect" ? "connect" : "pairing",
+    subject: r.subject,
+    ...(r.label ? { label: r.label } : {}),
+    scopes,
+    ...(r.jkt ? { jkt: r.jkt } : {}),
+    ...(r.device_type ? { deviceType: r.device_type as DeviceType } : {}),
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  };
 }
 
-const sessionByHash = (hash: string): SessionRow | undefined => {
-  const s = load();
-  if (!byHash) byHash = new Map(s.sessions.map((r) => [r.hash, r]));
-  return byHash.get(hash);
-};
+function rowToSession(r: DbSessionRow): SessionRow {
+  let scopes: Scope[] = [];
+  let client: ClientMetadata = { deviceType: "unknown" };
+  try {
+    scopes = JSON.parse(r.scopes) as Scope[];
+  } catch {
+    scopes = [];
+  }
+  try {
+    client = JSON.parse(r.client_json) as ClientMetadata;
+  } catch {
+    client = { deviceType: "unknown" };
+  }
+  const pending = touched.get(r.id);
+  const lastConnectedAt =
+    pending !== undefined && (r.last_connected_at ?? 0) < pending ? pending : r.last_connected_at;
+  return {
+    id: r.id,
+    hash: r.hash,
+    subject: r.subject,
+    scopes,
+    method: r.method as SessionMethod,
+    ...(r.jkt ? { jkt: r.jkt } : {}),
+    client,
+    issuedAt: r.issued_at,
+    expiresAt: r.expires_at,
+    lastConnectedAt,
+    revokedAt: r.revoked_at,
+    ...(r.own ? { own: true as const } : {}),
+  };
+}
+
+function insertGrantRow(db: DatabaseSync, g: GrantRow, orIgnore = false): void {
+  const verb = orIgnore ? "INSERT OR IGNORE" : "INSERT";
+  db.prepare(
+    `${verb} INTO grants (id, hash, kind, subject, label, scopes, jkt, device_type, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    g.id,
+    g.hash,
+    g.kind,
+    g.subject,
+    g.label ?? null,
+    JSON.stringify(g.scopes),
+    g.jkt ?? null,
+    g.deviceType ?? null,
+    g.createdAt,
+    g.expiresAt,
+  );
+}
+
+function insertSessionRow(db: DatabaseSync, r: SessionRow, orIgnore = false): void {
+  const verb = orIgnore ? "INSERT OR IGNORE" : "INSERT";
+  db.prepare(
+    `${verb} INTO sessions (id, hash, subject, scopes, method, jkt, client_json, issued_at, expires_at, last_connected_at, revoked_at, own)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    r.id,
+    r.hash,
+    r.subject,
+    JSON.stringify(r.scopes),
+    r.method,
+    r.jkt ?? null,
+    JSON.stringify(r.client),
+    r.issuedAt,
+    r.expiresAt,
+    r.lastConnectedAt,
+    r.revokedAt,
+    r.own ? 1 : 0,
+  );
+}
+
+function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
+  if (!existsSync(jsonPath)) return;
+  let parsed: LegacyStore;
+  try {
+    parsed = JSON.parse(readFileSync(jsonPath, "utf8")) as LegacyStore;
+  } catch (e) {
+    console.warn("clients.db: could not parse legacy clients.json for migration:", (e as Error).message);
+    return;
+  }
+  const grants = Array.isArray(parsed?.grants) ? parsed.grants : [];
+  const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!existsSync(jsonPath)) {
+      db.exec("ROLLBACK");
+      return;
+    }
+    for (const g of grants) {
+      if (g && typeof g.id === "string" && typeof g.hash === "string") insertGrantRow(db, g, true);
+    }
+    for (const r of sessions) {
+      if (r && typeof r.id === "string" && typeof r.hash === "string") insertSessionRow(db, r, true);
+    }
+    db.prepare(
+      "INSERT INTO clients_meta (key, value) VALUES ('migrated_json_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run(String(Date.now()));
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+  const bakPath = `${jsonPath}.bak`;
+  try {
+    renameSync(jsonPath, bakPath);
+    try {
+      chmodSync(bakPath, 0o600);
+    } catch {
+      /* ignore on filesystems without POSIX permissions */
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn("clients.db: migrated clients.json but could not rename backup:", (e as Error).message);
+    }
+  }
+}
+
+function openClientsDb(target: string): DatabaseSync {
+  mkdirSync(path.dirname(target), { recursive: true });
+  const db = new DatabaseSync(target);
+  try {
+    chmodSync(target, 0o600);
+  } catch {
+    /* ignore on filesystems without POSIX permissions */
+  }
+  db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec(SCHEMA_SQL);
+  migrateLegacyJsonIfPresent(db, path.join(path.dirname(target), "clients.json"));
+  return db;
+}
+
+function getDb(): DatabaseSync {
+  const target = dbFile();
+  if (!cachedDb || cachedPath !== target) {
+    closeDb();
+    cachedDb = openClientsDb(target);
+    cachedPath = target;
+  } else if (existsSync(legacyJsonFile())) {
+    migrateLegacyJsonIfPresent(cachedDb, legacyJsonFile());
+  }
+  return cachedDb;
+}
+
+function closeDb(): void {
+  if (cachedDb) {
+    try {
+      cachedDb.close();
+    } catch {
+      /* already closed */
+    }
+    cachedDb = null;
+    cachedPath = null;
+  }
+}
+
+function pruneExpired(db: DatabaseSync, now: number): void {
+  // expired links go; a session goes once it expired and nothing holds a line open on it (a revoked one stays marked
+  // until then, so its token is answered "signed out on the computer", not "unknown")
+  db.prepare("DELETE FROM grants WHERE expires_at <= ?").run(now);
+  // a sign-in that was signed out or replaced goes at once: its cookie reads as signed out either way, and a row a
+  // sign-in would otherwise sit here for months
+  const openIds = [...lines.entries()].filter(([, set]) => set.size > 0).map(([id]) => id);
+  if (openIds.length === 0) {
+    db.prepare(
+      "DELETE FROM sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND method = 'browser-cookie')",
+    ).run(now);
+  } else {
+    const placeholders = openIds.map(() => "?").join(", ");
+    db.prepare(
+      `DELETE FROM sessions WHERE (expires_at <= ? OR (revoked_at IS NOT NULL AND method = 'browser-cookie')) AND id NOT IN (${placeholders})`,
+    ).run(now, ...openIds);
+  }
+}
+
+function inImmediateTx<T>(db: DatabaseSync, fn: () => { out: T; commit: boolean }): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const { out, commit } = fn();
+    db.exec(commit ? "COMMIT" : "ROLLBACK");
+    return out;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
 
 export const LOCK_STALE_MS = 10_000;
-const pause = new Int32Array(new SharedArrayBuffer(4));
 
-/** How long a change waits for the other server's write, blocking this one meanwhile: a write takes milliseconds. */
+/** How long a change waits for another server's lock, kept exported for callers/tests. */
 export const LOCK_WAIT_MS = 250;
 
 /**
@@ -357,62 +604,9 @@ export function clearStaleLock(lock: string, staleMs = LOCK_STALE_MS): boolean {
   }
 }
 
-/** Runs `fn` holding DATA_DIR/clients.json.lock (made with O_EXCL), so a change by one server never undoes another's. */
-function locked<T>(fn: () => T): T {
-  mkdirSync(env.dataDir, { recursive: true });
-  const lock = `${file()}.lock`;
-  let lockIno = -1;
-  for (let tries = 0; ; tries++) {
-    try {
-      const fd = openSync(lock, "wx", 0o600);
-      lockIno = fstatSync(fd).ino;
-      closeSync(fd);
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      // a write takes milliseconds: a lock this old was left by a server that died holding it
-      const cleared = clearStaleLock(lock);
-      if (tries * 5 >= LOCK_WAIT_MS) throw new Error("clients.json stayed locked");
-      if (!cleared) Atomics.wait(pause, 0, 0, 5);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      if (statSync(lock).ino === lockIno) rmSync(lock, { force: true });
-    } catch { /* gone already */ }
-  }
-}
-
-/** One change: under the lock, on the file as it is now, written back whole (temp file + rename) unless `wrote` says no. */
-function change<T>(fn: (s: Store) => T, wrote: (out: T) => boolean = () => true): T {
-  return locked(() => {
-    store = null;
-    const s = load();
-    const out = fn(s);
-    if (!wrote(out)) return out;
-    byHash = null;
-    const now = Date.now();
-    // expired links go; a session goes once it expired and nothing holds a line open on it (a revoked one stays marked
-    // until then, so its token is answered "signed out on the computer", not "unknown")
-    s.grants = s.grants.filter((g) => g.expiresAt > now);
-    // a sign-in that was signed out or replaced goes at once: its cookie reads as signed out either way, and a row a
-    // sign-in would otherwise sit here for months
-    s.sessions = s.sessions.filter((r) => (r.expiresAt > now && !(r.revokedAt && r.method === "browser-cookie")) || (lines.get(r.id)?.size ?? 0) > 0);
-    const tmp = `${file()}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 });
-    renameSync(tmp, file());
-    readAs = fileStamp();
-    return out;
-  });
-}
-
-/** Forget the store in memory (tests that swap DATA_DIR). */
+/** Forget the store in memory and close the SQLite handle (tests that swap DATA_DIR). */
 export const resetClientsForTest = () => {
-  store = null;
-  readAs = "";
-  byHash = null;
+  closeDb();
   touched.clear();
   lines.clear();
   listeners.clear();
@@ -478,7 +672,12 @@ export function createGrant(o: { kind: "pairing" | "connect"; subject: string; s
     createdAt: now,
     expiresAt: now + (o.ttlMs ?? (o.kind === "connect" ? CONNECT_TTL_MS : PAIRING_TTL_MS)),
   };
-  change((s) => s.grants.push(row));
+  const db = getDb();
+  inImmediateTx(db, () => {
+    insertGrantRow(db, row);
+    pruneExpired(db, Date.now());
+    return { out: undefined, commit: true };
+  });
   // connect grants are the connect service's, made and spent within seconds: the access list shows pairing links only
   if (o.kind === "pairing") emit({ type: "pairingLinkUpserted", link: linkOf(row) });
   return { link: linkOf(row), credential };
@@ -495,32 +694,49 @@ export function redeemGrant(credential: string, o: { jkt?: string; requested?: S
   const c = normalizeCredential(credential);
   if (!c) return { ok: false, error: "invalid_grant" };
   const hash = sha(c);
-  // a code the file doesn't hold (load() reads another server's write) is answered without the lock or a write
-  if (!load().grants.some((g) => g.hash === hash)) return { ok: false, error: "invalid_grant" };
-  // looked at and spent under one lock: two servers on one file never both spend a code
-  const { result, gone } = change((s): { result: RedeemResult; gone?: GrantRow } => {
-    const i = s.grants.findIndex((g) => g.hash === hash);
-    if (i < 0) return { result: { ok: false, error: "invalid_grant" } };
-    const g = s.grants[i];
+  const db = getDb();
+  // a code the store doesn't hold is answered without a write transaction
+  const peek = db.prepare("SELECT * FROM grants WHERE hash = ?").get(hash) as DbGrantRow | undefined;
+  if (!peek) return { ok: false, error: "invalid_grant" };
+  // pre-check non-spending rejections before opening a write transaction
+  const peeked = rowToGrant(peek);
+  if (peeked.expiresAt > now) {
+    if (peeked.jkt && peeked.jkt !== o.jkt) return { ok: false, error: "invalid_grant" };
+    const scopes = o.requested ? peeked.scopes.filter((x) => o.requested!.includes(x)) : peeked.scopes;
+    if (scopes.length === 0) return { ok: false, error: "invalid_scope" };
+  }
+  // looked at and spent under one IMMEDIATE transaction: two servers on one DB never both spend a code
+  const { result, gone } = inImmediateTx(db, (): { out: { result: RedeemResult; gone?: GrantRow }; commit: boolean } => {
+    const raw = db.prepare("SELECT * FROM grants WHERE hash = ?").get(hash) as DbGrantRow | undefined;
+    if (!raw) return { out: { result: { ok: false, error: "invalid_grant" } }, commit: false };
+    const g = rowToGrant(raw);
     if (g.expiresAt <= now) {
-      s.grants.splice(i, 1);
-      return { result: { ok: false, error: "invalid_grant" }, gone: g };
+      db.prepare("DELETE FROM grants WHERE id = ?").run(g.id);
+      pruneExpired(db, Date.now());
+      return { out: { result: { ok: false, error: "invalid_grant" }, gone: g }, commit: true };
     }
-    if (g.jkt && g.jkt !== o.jkt) return { result: { ok: false, error: "invalid_grant" } };
+    if (g.jkt && g.jkt !== o.jkt) return { out: { result: { ok: false, error: "invalid_grant" } }, commit: false };
     const scopes = o.requested ? g.scopes.filter((x) => o.requested!.includes(x)) : g.scopes;
-    if (scopes.length === 0) return { result: { ok: false, error: "invalid_scope" } };
-    s.grants.splice(i, 1);
+    if (scopes.length === 0) return { out: { result: { ok: false, error: "invalid_scope" } }, commit: false };
+    db.prepare("DELETE FROM grants WHERE id = ?").run(g.id);
+    pruneExpired(db, Date.now());
     const { hash: _h, ...grant } = g;
-    return { result: { ok: true, grant, scopes }, gone: g };
-  }, (o) => o.gone !== undefined);
+    return { out: { result: { ok: true, grant, scopes }, gone: g }, commit: true };
+  });
   if (gone?.kind === "pairing") emit({ type: "pairingLinkRemoved", id: gone.id, subject: gone.subject });
   return result;
 }
 
 export function revokeLink(id: string, may: (subject: string) => boolean): boolean {
-  const g = change((s) => {
-    const i = s.grants.findIndex((x) => x.id === id && x.kind === "pairing" && may(x.subject));
-    return i < 0 ? null : s.grants.splice(i, 1)[0];
+  const db = getDb();
+  const g = inImmediateTx(db, (): { out: GrantRow | null; commit: boolean } => {
+    const raw = db.prepare("SELECT * FROM grants WHERE id = ? AND kind = 'pairing'").get(id) as DbGrantRow | undefined;
+    if (!raw) return { out: null, commit: false };
+    const grant = rowToGrant(raw);
+    if (!may(grant.subject)) return { out: null, commit: false };
+    db.prepare("DELETE FROM grants WHERE id = ?").run(grant.id);
+    pruneExpired(db, Date.now());
+    return { out: grant, commit: true };
   });
   if (!g) return false;
   emit({ type: "pairingLinkRemoved", id: g.id, subject: g.subject });
@@ -547,21 +763,30 @@ export function issueSession(o: { subject: string; scopes: Scope[]; jkt?: string
     revokedAt: null,
     ...(o.own ? { own: true as const } : {}),
   };
-  change((s) => s.sessions.push(row));
+  const db = getDb();
+  inImmediateTx(db, () => {
+    insertSessionRow(db, row);
+    pruneExpired(db, Date.now());
+    return { out: undefined, commit: true };
+  });
   emit({ type: "clientUpserted", row });
   return { token, row };
 }
 
 /** A session by its id (the request's, set by the account gate in boot.ts). */
-export const sessionById = (id: string): SessionRow | undefined => load().sessions.find((r) => r.id === id);
+export function sessionById(id: string): SessionRow | undefined {
+  const raw = getDb().prepare("SELECT * FROM sessions WHERE id = ?").get(id) as DbSessionRow | undefined;
+  return raw ? rowToSession(raw) : undefined;
+}
 
 export type ResolveResult = { ok: true; row: SessionRow } | { ok: false; code: "INVALID_TOKEN" | "SESSION_EXPIRED" | "SESSION_REVOKED" };
 
 export function resolveToken(token: string, now = Date.now()): ResolveResult {
   if (!TOKEN_RE.test(token)) return { ok: false, code: "INVALID_TOKEN" };
   const hash = sha(token);
-  const row = sessionByHash(hash);
-  if (!row) return { ok: false, code: "INVALID_TOKEN" };
+  const raw = getDb().prepare("SELECT * FROM sessions WHERE hash = ?").get(hash) as DbSessionRow | undefined;
+  if (!raw) return { ok: false, code: "INVALID_TOKEN" };
+  const row = rowToSession(raw);
   if (row.revokedAt) return { ok: false, code: "SESSION_REVOKED" };
   if (row.expiresAt <= now) return { ok: false, code: "SESSION_EXPIRED" };
   return { ok: true, row };
@@ -575,20 +800,25 @@ export function touchSession(row: SessionRow, now = Date.now()): void {
   emit({ type: "clientUpserted", row });
 }
 
-/** Every session's lastConnectedAt seen since the last flush, in one write. Once a minute, and at exit. */
+/** Every session's lastConnectedAt seen since the last flush, in one transaction. Once a minute, and at exit. */
 export function flushTouches(): void {
   if (touched.size === 0) return;
   const batch = new Map(touched);
   try {
-    change((s) => {
-      for (const r of s.sessions) {
-        const at = batch.get(r.id);
-        if (at !== undefined && (r.lastConnectedAt ?? 0) < at) r.lastConnectedAt = at;
+    const db = getDb();
+    inImmediateTx(db, () => {
+      const stmt = db.prepare(
+        "UPDATE sessions SET last_connected_at = ? WHERE id = ? AND (last_connected_at IS NULL OR last_connected_at < ?)",
+      );
+      for (const [id, at] of batch) {
+        stmt.run(at, id, at);
       }
+      pruneExpired(db, Date.now());
+      return { out: undefined, commit: true };
     });
     for (const [id, at] of batch) if (touched.get(id) === at) touched.delete(id);
   } catch (e) {
-    console.error("clients.json: lastConnectedAt not written yet", (e as Error).message); // kept for the next flush
+    console.error("clients.db: lastConnectedAt not written yet", (e as Error).message); // kept for the next flush
   }
 }
 setInterval(flushTouches, TOUCH_EVERY_MS).unref();
@@ -602,14 +832,14 @@ export function holdLine(sessionId: string, end: () => void): () => void {
   let set = lines.get(sessionId);
   if (!set) lines.set(sessionId, (set = new Set()));
   set.add(end);
-  const row = load().sessions.find((r) => r.id === sessionId);
+  const row = sessionById(sessionId);
   if (row && set.size === 1) emit({ type: "clientUpserted", row });
   return () => {
     const s = lines.get(sessionId);
     if (!s?.delete(end)) return;
     if (s.size === 0) {
       lines.delete(sessionId);
-      const r = load().sessions.find((x) => x.id === sessionId);
+      const r = sessionById(sessionId);
       if (r && !r.revokedAt) emit({ type: "clientUpserted", row: r });
     }
   };
@@ -617,14 +847,32 @@ export function holdLine(sessionId: string, end: () => void): () => void {
 
 export const isConnected = (sessionId: string) => (lines.get(sessionId)?.size ?? 0) > 0;
 
-/** Marks every matching live session revoked (one write), then ends their open lines. */
-function revokeWhere(match: (r: SessionRow) => boolean, now: number, alsoGrants?: (g: GrantRow) => boolean): number {
-  const { hit, links } = change((s) => {
-    const hit = s.sessions.filter((r) => !r.revokedAt && match(r));
-    for (const r of hit) r.revokedAt = now;
-    const links = alsoGrants ? s.grants.filter(alsoGrants) : [];
-    if (alsoGrants) s.grants = s.grants.filter((g) => !alsoGrants(g));
-    return { hit, links };
+/** Marks every matching live session revoked (one transaction), then ends their open lines. */
+function revokeWhere(
+  selectSessions: (db: DatabaseSync) => DbSessionRow[],
+  match: (r: SessionRow) => boolean,
+  now: number,
+  selectGrants?: (db: DatabaseSync) => DbGrantRow[],
+): number {
+  const db = getDb();
+  const { hit, links } = inImmediateTx(db, () => {
+    const candidates = selectSessions(db).map(rowToSession);
+    const hit = candidates.filter((r) => !r.revokedAt && match(r));
+    const upd = db.prepare("UPDATE sessions SET revoked_at = ? WHERE id = ?");
+    for (const r of hit) {
+      r.revokedAt = now;
+      upd.run(now, r.id);
+    }
+    const links = selectGrants ? selectGrants(db).map(rowToGrant) : [];
+    if (links.length > 0) {
+      const delGrant = db.prepare("DELETE FROM grants WHERE id = ?");
+      for (const g of links) delGrant.run(g.id);
+    }
+    if (hit.length > 0 || links.length > 0) {
+      pruneExpired(db, Date.now());
+      return { out: { hit, links }, commit: true };
+    }
+    return { out: { hit, links }, commit: false };
   });
   for (const r of hit) {
     for (const end of [...(lines.get(r.id) ?? [])]) end();
@@ -636,18 +884,34 @@ function revokeWhere(match: (r: SessionRow) => boolean, now: number, alsoGrants?
 }
 
 export const revokeSession = (id: string, may: (subject: string) => boolean, now = Date.now()): boolean =>
-  revokeWhere((r) => r.id === id && may(r.subject), now) > 0;
+  revokeWhere(
+    (db) => db.prepare("SELECT * FROM sessions WHERE id = ? AND revoked_at IS NULL").all(id) as unknown as DbSessionRow[],
+    (r) => may(r.subject),
+    now,
+  ) > 0;
 
 /** Every live session the caller may see, but `keep`. */
 export const revokeOthers = (keep: string | undefined, may: (subject: string) => boolean, now = Date.now()): number =>
-  revokeWhere((r) => r.id !== keep && may(r.subject), now);
+  revokeWhere(
+    (db) =>
+      (keep !== undefined
+        ? db.prepare("SELECT * FROM sessions WHERE revoked_at IS NULL AND id <> ?").all(keep)
+        : db.prepare("SELECT * FROM sessions WHERE revoked_at IS NULL").all()) as unknown as DbSessionRow[],
+    (r) => may(r.subject),
+    now,
+  );
 
 /**
  * An account's password changed, it signed out everywhere or it was deleted (users.ts): every device of it is signed
  * out and its unused links and codes go, as its browsers' cookies stop working.
  */
 export const revokeAccount = (subject: string, now = Date.now()): number =>
-  revokeWhere((r) => r.subject === subject, now, (g) => g.subject === subject);
+  revokeWhere(
+    (db) => db.prepare("SELECT * FROM sessions WHERE subject = ? AND revoked_at IS NULL").all(subject) as unknown as DbSessionRow[],
+    () => true,
+    now,
+    (db) => db.prepare("SELECT * FROM grants WHERE subject = ?").all(subject) as unknown as DbGrantRow[],
+  );
 
 // ---- listing --------------------------------------------------------------------------------------------------------
 
@@ -669,9 +933,18 @@ export const sessionView = (r: SessionRow, currentId?: string): ClientSession =>
 export const listedSession = (r: SessionRow, now = Date.now()) => !r.revokedAt && !r.own && (r.expiresAt > now || isConnected(r.id));
 
 export function accessSnapshot(may: (subject: string) => boolean, currentId?: string, now = Date.now()): AccessSnapshot {
-  const s = load();
+  const db = getDb();
+  const grantRows = db
+    .prepare("SELECT * FROM grants WHERE kind = 'pairing' AND expires_at > ?")
+    .all(now) as unknown as DbGrantRow[];
+  const sessionRows = db
+    .prepare("SELECT * FROM sessions WHERE revoked_at IS NULL AND own = 0")
+    .all() as unknown as DbSessionRow[];
   return {
-    pairingLinks: s.grants.filter((g) => g.kind === "pairing" && g.expiresAt > now && may(g.subject)).map(linkOf),
-    clientSessions: s.sessions.filter((r) => listedSession(r, now) && may(r.subject)).map((r) => sessionView(r, currentId)),
+    pairingLinks: grantRows.map(rowToGrant).filter((g) => may(g.subject)).map(linkOf),
+    clientSessions: sessionRows
+      .map(rowToSession)
+      .filter((r) => listedSession(r, now) && may(r.subject))
+      .map((r) => sessionView(r, currentId)),
   };
 }

@@ -1,7 +1,8 @@
 import { Hono } from "hono";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { DeviceJob } from "../../contracts/devices";
 import type { AuthVars } from "../../api/auth";
 import { anyVisionConfigured, completeVisionWithFallback } from "../../api/ai-vision";
@@ -84,7 +85,7 @@ const isHeld = (user: string) => existsSync(heldFile(user));
 async function setHeld(user: string, held: boolean): Promise<void> {
   if (!held) {
     await rm(heldFile(user), { force: true });
-    if (jobs().paused?.[user]) setPaused(user, null);
+    if (pausedUntil(user)) setPaused(user, null);
     void wakeEditorPolls();
     return;
   }
@@ -251,62 +252,312 @@ export interface AutoJob {
   /** its Mac could not read it (disk not connected): not offered to that Mac again before this time */
   awayUntil?: number;
 }
-const autoFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.json");
-// shortcut: the whole list in one file, rewritten (coalesced) on each change; a table when accounts cover tens of thousands of files
-type AutoList = { next: number; jobs: Record<string, AutoJob>; paused?: Record<string, number> };
-let auto: AutoList | null = null;
-const jobs = (): AutoList => {
-  if (!auto) {
-    try {
-      const raw = JSON.parse(readFileSync(autoFile(), "utf8")) as { next: number; jobs: AutoJob[] | Record<string, AutoJob>; paused?: Record<string, number> };
-      const rawPaused = raw.paused && typeof raw.paused === "object" && !Array.isArray(raw.paused) ? raw.paused : undefined;
-      const now = Date.now();
-      const paused = rawPaused
-        ? Object.fromEntries(Object.entries(rawPaused).filter(([, until]) => typeof until === "number" && Number.isFinite(until) && until > now))
-        : undefined;
-      // a list from before (an array, the old kind's): its files are found again by the start-up sweep
-      auto = Array.isArray(raw.jobs)
-        ? { next: raw.next, jobs: {}, ...(paused && Object.keys(paused).length ? { paused } : {}) }
-        : { next: raw.next, jobs: raw.jobs ?? {}, ...(paused && Object.keys(paused).length ? { paused } : {}) };
-    } catch {
-      auto = { next: 1, jobs: {} };
-    }
+const autoLegacyFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.json");
+const autoBackupFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.json.bak");
+const autoDbFile = () => path.join(env.dataDir, "plugins", "blur-faces", "auto.db");
+
+const AUTO_DB_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS blur_auto_jobs (
+    version_id TEXT PRIMARY KEY,
+    n          INTEGER NOT NULL UNIQUE,
+    owner      TEXT NOT NULL,
+    library_id TEXT NOT NULL,
+    workspace  TEXT,
+    title      TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    mac        TEXT NOT NULL,
+    out_dir    TEXT NOT NULL,
+    device     TEXT,
+    since      INTEGER NOT NULL,
+    tries      INTEGER NOT NULL DEFAULT 0,
+    error      TEXT,
+    sha256     TEXT,
+    away_until INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_blur_auto_jobs_owner_state ON blur_auto_jobs(owner, state, n);
+  CREATE INDEX IF NOT EXISTS idx_blur_auto_jobs_library ON blur_auto_jobs(library_id);
+  CREATE INDEX IF NOT EXISTS idx_blur_auto_jobs_device_state ON blur_auto_jobs(device, state, n);
+
+  CREATE TABLE IF NOT EXISTS blur_auto_paused (
+    owner TEXT PRIMARY KEY,
+    until INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS blur_auto_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`;
+
+interface AutoJobRow {
+  version_id: string;
+  n: number;
+  owner: string;
+  library_id: string;
+  workspace: string | null;
+  title: string;
+  kind: "video" | "image";
+  state: "queued" | "running" | "failed";
+  mac: string;
+  out_dir: string;
+  device: string | null;
+  since: number;
+  tries: number;
+  error: string | null;
+  sha256: string | null;
+  away_until: number | null;
+}
+
+const rowToJob = (r: AutoJobRow): AutoJob => ({
+  n: r.n,
+  owner: r.owner,
+  libraryId: r.library_id,
+  ...(r.workspace ? { workspace: r.workspace } : {}),
+  versionId: r.version_id,
+  title: r.title,
+  kind: r.kind,
+  state: r.state,
+  mac: r.mac,
+  out: r.out_dir,
+  ...(r.device ? { device: r.device } : {}),
+  since: r.since,
+  tries: r.tries,
+  ...(r.error !== null ? { error: r.error } : {}),
+  ...(r.sha256 ? { sha256: r.sha256 } : {}),
+  ...(r.away_until !== null ? { awayUntil: r.away_until } : {}),
+});
+
+let autoDbHandle: DatabaseSync | null = null;
+let autoDbPath: string | null = null;
+
+function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
+  const legacyPath = autoLegacyFile();
+  if (!existsSync(legacyPath)) return;
+  let raw: { next?: unknown; jobs?: unknown; paused?: unknown };
+  try {
+    raw = JSON.parse(readFileSync(legacyPath, "utf8")) as { next?: unknown; jobs?: unknown; paused?: unknown };
+  } catch {
+    return;
   }
-  return auto;
-};
-const all = () => Object.values(jobs().jobs);
-let saving: Promise<void> = Promise.resolve();
-let dirty = false;
-const saveJobs = () => {
-  if (dirty) return; // one write already waits: it takes this change too
-  dirty = true;
-  saving = saving.then(async () => {
-    dirty = false;
-    const snapshot = structuredClone(jobs());
-    await mkdir(path.dirname(autoFile()), { recursive: true, mode: 0o700 });
-    await writeJsonAtomic(autoFile(), snapshot);
-  }).catch((e: unknown) => console.warn(`[blur-faces] could not save its list: ${(e as Error).message}`));
-};
-const pausedUntil = (owner: string, now = Date.now()) => {
-  const until = jobs().paused?.[owner] ?? 0;
-  return until > now ? until : undefined;
-};
-const setPaused = (owner: string, until: number | null) => {
-  const list = jobs();
   const now = Date.now();
-  const next: Record<string, number> = {};
-  for (const [k, v] of Object.entries(list.paused ?? {})) {
-    if (k !== owner && v > now) next[k] = v;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!existsSync(legacyPath)) {
+      db.exec("COMMIT");
+      return;
+    }
+    const curNextRow = db.prepare("SELECT value FROM blur_auto_meta WHERE key = 'next'").get() as { value: string } | undefined;
+    let nextN = Math.max(1, Number(curNextRow?.value) || 1);
+    if (typeof raw.next === "number" && Number.isInteger(raw.next) && raw.next > nextN) {
+      nextN = raw.next;
+    }
+    // a list from before (an array, the old kind's): its files are found again by the start-up sweep
+    if (raw.jobs && typeof raw.jobs === "object" && !Array.isArray(raw.jobs)) {
+      const ins = db.prepare(`
+        INSERT OR IGNORE INTO blur_auto_jobs
+          (version_id, n, owner, library_id, workspace, title, kind, state, mac, out_dir, device, since, tries, error, sha256, away_until)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const [key, item] of Object.entries(raw.jobs as Record<string, Partial<AutoJob>>)) {
+        if (!item || typeof item !== "object") continue;
+        const versionId = typeof item.versionId === "string" && item.versionId ? item.versionId : key;
+        if (
+          typeof item.n !== "number" ||
+          !Number.isInteger(item.n) ||
+          typeof item.owner !== "string" ||
+          typeof item.libraryId !== "string" ||
+          typeof item.title !== "string" ||
+          (item.kind !== "video" && item.kind !== "image") ||
+          (item.state !== "queued" && item.state !== "running" && item.state !== "failed") ||
+          typeof item.mac !== "string" ||
+          typeof item.out !== "string"
+        ) {
+          continue;
+        }
+        ins.run(
+          versionId,
+          item.n,
+          item.owner,
+          item.libraryId,
+          typeof item.workspace === "string" && item.workspace ? item.workspace : null,
+          item.title,
+          item.kind,
+          item.state,
+          item.mac,
+          item.out,
+          typeof item.device === "string" && item.device ? item.device : null,
+          typeof item.since === "number" && Number.isFinite(item.since) ? item.since : now,
+          typeof item.tries === "number" && Number.isInteger(item.tries) ? item.tries : 0,
+          typeof item.error === "string" ? item.error : null,
+          typeof item.sha256 === "string" && item.sha256 ? item.sha256 : null,
+          typeof item.awayUntil === "number" && Number.isFinite(item.awayUntil) ? item.awayUntil : null,
+        );
+        if (item.n >= nextN) nextN = item.n + 1;
+      }
+    }
+    if (raw.paused && typeof raw.paused === "object" && !Array.isArray(raw.paused)) {
+      const insPause = db.prepare(`
+        INSERT INTO blur_auto_paused (owner, until) VALUES (?, ?)
+        ON CONFLICT(owner) DO UPDATE SET until = MAX(blur_auto_paused.until, excluded.until)
+      `);
+      for (const [owner, until] of Object.entries(raw.paused as Record<string, unknown>)) {
+        if (typeof until === "number" && Number.isFinite(until) && until > now) {
+          insPause.run(owner, until);
+        }
+      }
+    }
+    db.prepare("INSERT INTO blur_auto_meta (key, value) VALUES ('next', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(nextN));
+    const backup = autoBackupFile();
+    renameSync(legacyPath, backup);
+    try {
+      chmodSync(backup, 0o600);
+    } catch {
+      /* ignore on filesystems without POSIX permissions */
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
   }
-  if (until !== null && until > now) next[owner] = until;
-  if (Object.keys(next).length) list.paused = next;
-  else delete list.paused;
-  saveJobs();
+}
+
+function autoDb(): DatabaseSync {
+  const target = autoDbFile();
+  if (!autoDbHandle || autoDbPath !== target) {
+    if (autoDbHandle) {
+      try {
+        autoDbHandle.close();
+      } catch {
+        /* already closed */
+      }
+      autoDbHandle = null;
+      autoDbPath = null;
+    }
+    mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(target);
+    try {
+      chmodSync(target, 0o600);
+    } catch {
+      /* ignore on filesystems without POSIX permissions */
+    }
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec(AUTO_DB_SCHEMA);
+    migrateLegacyAutoJsonIfPresent(db);
+    autoDbHandle = db;
+    autoDbPath = target;
+  }
+  return autoDbHandle;
+}
+
+const getAutoJob = (versionId: string): AutoJob | undefined => {
+  const row = autoDb().prepare("SELECT * FROM blur_auto_jobs WHERE version_id = ?").get(versionId) as AutoJobRow | undefined;
+  return row ? rowToJob(row) : undefined;
 };
-/** Tests: forget the list and pauses cached in memory (and wait for the last save). */
+
+const hasAutoJob = (versionId: string): boolean =>
+  !!autoDb().prepare("SELECT 1 FROM blur_auto_jobs WHERE version_id = ?").get(versionId);
+
+const insertAutoJob = (input: Omit<AutoJob, "n">): boolean => {
+  const db = autoDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (db.prepare("SELECT 1 FROM blur_auto_jobs WHERE version_id = ?").get(input.versionId)) {
+      db.exec("COMMIT");
+      return false;
+    }
+    const row = db.prepare("SELECT value FROM blur_auto_meta WHERE key = 'next'").get() as { value: string } | undefined;
+    const maxRow = db.prepare("SELECT COALESCE(MAX(n), 0) AS m FROM blur_auto_jobs").get() as { m: number };
+    const n = Math.max(1, Number(row?.value) || 1, maxRow.m + 1);
+    db.prepare(`
+      INSERT INTO blur_auto_jobs
+        (version_id, n, owner, library_id, workspace, title, kind, state, mac, out_dir, device, since, tries, error, sha256, away_until)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.versionId,
+      n,
+      input.owner,
+      input.libraryId,
+      input.workspace ?? null,
+      input.title,
+      input.kind,
+      input.state,
+      input.mac,
+      input.out,
+      input.device ?? null,
+      input.since,
+      input.tries,
+      input.error ?? null,
+      input.sha256 ?? null,
+      input.awayUntil ?? null,
+    );
+    db.prepare("INSERT INTO blur_auto_meta (key, value) VALUES ('next', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(n + 1));
+    db.exec("COMMIT");
+    return true;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+};
+
+const updateAutoJob = (j: AutoJob): void => {
+  autoDb()
+    .prepare(
+      `UPDATE blur_auto_jobs
+       SET state = ?, device = ?, since = ?, tries = ?, error = ?, sha256 = ?, away_until = ?
+       WHERE version_id = ?`,
+    )
+    .run(j.state, j.device ?? null, j.since, j.tries, j.error ?? null, j.sha256 ?? null, j.awayUntil ?? null, j.versionId);
+};
+
+const pausedUntil = (owner: string, now = Date.now()) => {
+  const row = autoDb().prepare("SELECT until FROM blur_auto_paused WHERE owner = ?").get(owner) as { until: number } | undefined;
+  return row && row.until > now ? row.until : undefined;
+};
+
+const setPaused = (owner: string, until: number | null) => {
+  const db = autoDb();
+  const now = Date.now();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM blur_auto_paused WHERE until <= ?").run(now);
+    if (until !== null && until > now) {
+      db.prepare("INSERT INTO blur_auto_paused (owner, until) VALUES (?, ?) ON CONFLICT(owner) DO UPDATE SET until = excluded.until").run(owner, until);
+    } else {
+      db.prepare("DELETE FROM blur_auto_paused WHERE owner = ?").run(owner);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+};
+
+/** Tests: close the cached SQLite handle so the next access reopens from disk (simulating a restart). */
 export const resetAuto = async () => {
-  await saving;
-  auto = null;
+  if (autoDbHandle) {
+    try {
+      autoDbHandle.close();
+    } catch {
+      /* already closed */
+    }
+    autoDbHandle = null;
+    autoDbPath = null;
+  }
 };
 
 /** The folder on computer `device` a copy of `libraryId`'s file goes in: the library's Imports there (as saveOnComputer's). */
@@ -341,7 +592,7 @@ function placeOnMac(versionId: string, owner: string): { path: string; device: s
 export async function queueVersion(ev: { libraryId: string; versionId: string; owner: string }): Promise<boolean> {
   const f = fileBlur(ev.versionId);
   if (f?.blur !== "yes" || f.blurredVersionId) return false;
-  if (jobs().jobs[ev.versionId]) return false;
+  if (hasAutoJob(ev.versionId)) return false;
   // the library's own account covers it, whoever added it: its Mac has the file, and its copy is trusted as the blurred render
   const e = { ...ev, owner: libraryAccount(ev.libraryId) ?? ev.owner };
   const workspace = await workspaceOfLibrary(e.owner, e.libraryId);
@@ -360,12 +611,10 @@ export async function queueVersion(ev: { libraryId: string; versionId: string; o
     return false;
   }
   const out = (await importsOn(e.owner, e.libraryId, at.device)) ?? path.join(path.dirname(at.path), "Blurred");
-  if (jobs().jobs[e.versionId]) return false; // queued meanwhile, by the other event
-  const list = jobs();
-  list.jobs[e.versionId] = {
-    n: list.next++, ...e, ...(workspace ? { workspace } : {}), title: a.title, kind: a.kind, state: "queued", mac: at.device, out, since: Date.now(), tries: 0,
-  };
-  saveJobs();
+  const inserted = insertAutoJob({
+    ...e, ...(workspace ? { workspace } : {}), title: a.title, kind: a.kind, state: "queued", mac: at.device, out, since: Date.now(), tries: 0,
+  });
+  if (!inserted) return false; // queued meanwhile, by the other event
   void wakeEditorPolls();
   return true;
 }
@@ -379,33 +628,52 @@ export function outOf(s: Pick<Settings, "location" | "folder">, queued: string, 
 
 /** A file whose Mac went quiet, or held it too long, goes back in the queue; after AUTO_LIMITS.tries it fails. */
 function releaseStale(now = Date.now()): void {
-  let changed = false;
-  for (const j of all()) {
-    if (j.state !== "running" || (isOnline(j.device ?? "") && now - j.since < AUTO_LIMITS.holdMs)) continue;
-    j.tries++;
-    Object.assign(j, j.tries >= AUTO_LIMITS.tries ? { state: "failed", error: "The computer stopped before it finished this file, three times." } : { state: "queued", since: now });
-    delete j.device;
-    changed = true;
+  const db = autoDb();
+  const running = (db.prepare("SELECT * FROM blur_auto_jobs WHERE state = 'running' ORDER BY n ASC").all() as unknown as AutoJobRow[]).map(rowToJob);
+  const stale = running.filter((j) => !(isOnline(j.device ?? "") && now - j.since < AUTO_LIMITS.holdMs));
+  if (!stale.length) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const upd = db.prepare("UPDATE blur_auto_jobs SET state = ?, device = NULL, since = ?, tries = ?, error = ? WHERE version_id = ? AND state = 'running'");
+    for (const j of stale) {
+      const tries = j.tries + 1;
+      if (tries >= AUTO_LIMITS.tries) {
+        upd.run("failed", j.since, tries, "The computer stopped before it finished this file, three times.", j.versionId);
+      } else {
+        upd.run("queued", now, tries, j.error ?? null, j.versionId);
+      }
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
   }
-  if (changed) saveJobs();
 }
 
-const held = (device: string, n: number) => all().find((j) => j.n === n && j.device === device && j.state === "running");
+const held = (device: string, n: number): AutoJob | undefined => {
+  const row = autoDb()
+    .prepare("SELECT * FROM blur_auto_jobs WHERE n = ? AND device = ? AND state = 'running'")
+    .get(n, device) as AutoJobRow | undefined;
+  return row ? rowToJob(row) : undefined;
+};
 /** Done: the copy is in, or the file is kept as filmed. Nothing is kept of it (queueVersion reads the library again). */
 const done = (j: AutoJob) => {
-  delete jobs().jobs[j.versionId];
-  saveJobs();
+  autoDb().prepare("DELETE FROM blur_auto_jobs WHERE version_id = ?").run(j.versionId);
 };
 const failed = (j: AutoJob, error: string) => {
   Object.assign(j, { state: "failed", error });
   delete j.device;
-  saveJobs();
+  updateAutoJob(j);
 };
 /** Back in the queue with no try counted. */
 const back = (j: AutoJob, extra: Partial<AutoJob> = {}) => {
   Object.assign(j, { state: "queued", since: Date.now(), ...extra });
   delete j.device;
-  saveJobs();
+  updateAutoJob(j);
 };
 const versionGone = (versionId: string) =>
   !libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL").get(versionId);
@@ -433,6 +701,7 @@ async function keepAsFilmed(versionId: string): Promise<void> {
 function noteSha(j: AutoJob, sha: unknown): boolean {
   if (typeof sha !== "string" || !HEX64.test(sha)) return false;
   j.sha256 = sha;
+  autoDb().prepare("UPDATE blur_auto_jobs SET sha256 = ? WHERE version_id = ?").run(sha, j.versionId);
   libraryDb().prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ? AND full_sha256 IS NULL").run(sha, j.versionId);
   return true;
 }
@@ -452,7 +721,9 @@ export const autoJobs = {
     releaseStale();
     if (!ready(owner)) return false;
     const now = Date.now();
-    return all().some((j) => j.owner === owner && offered(j, device, now));
+    return !!autoDb()
+      .prepare("SELECT 1 FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) LIMIT 1")
+      .get(owner, device, now);
   },
   // a file its Mac is blurring, or will take now: not one on a Mac that is offline, paused or without an AI provider
   // (a running job's Mac gone to sleep is not counted either: nothing releases it until a computer asks for work)
@@ -462,8 +733,10 @@ export const autoJobs = {
     const isReady = (owner: string) => ok.get(owner) ?? ok.set(owner, ready(owner)).get(owner)!;
     const why = new Map<string, ReturnType<typeof notReady>>();
     const out: { versionId: string; running?: true; waiting?: true; failed?: true; error?: string; why?: string; href?: string }[] = [];
-    for (const j of all()) {
-      if (j.libraryId !== libraryId) continue;
+    const rows = (
+      autoDb().prepare("SELECT * FROM blur_auto_jobs WHERE library_id = ? ORDER BY n ASC").all(libraryId) as unknown as AutoJobRow[]
+    ).map(rowToJob);
+    for (const j of rows) {
       if (j.state === "failed") out.push({ versionId: j.versionId, failed: true, ...(j.error ? { error: j.error } : {}) });
       else if (!isReady(j.owner)) {
         if (!why.has(j.owner)) why.set(j.owner, notReady(j.owner)); // reads a file, as ready(): once per owner
@@ -478,8 +751,12 @@ export const autoJobs = {
     releaseStale();
     if (!ready(device.owner)) return null;
     const now = Date.now();
-    for (const j of all()) {
-      if (j.owner !== device.owner || !offered(j, device.id, now)) continue;
+    const candidates = (
+      autoDb()
+        .prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) ORDER BY n ASC")
+        .all(device.owner, device.id, now) as unknown as AutoJobRow[]
+    ).map(rowToJob);
+    for (const j of candidates) {
       // a file deleted since it came in, or kept as filmed since (its folder, its own answer), is not covered
       if (versionGone(j.versionId) || fileBlur(j.versionId)?.blur !== "yes") {
         done(j);
@@ -500,9 +777,10 @@ export const autoJobs = {
         )
         .get(device.id, device.id, device.id, j.versionId) as { mac_path: string | null } | undefined;
       if (!v?.mac_path) continue;
-      Object.assign(j, { state: "running", device: device.id, since: now });
-      delete j.awayUntil;
-      saveJobs();
+      const claimed = autoDb()
+        .prepare("UPDATE blur_auto_jobs SET state = 'running', device = ?, since = ?, away_until = NULL WHERE version_id = ? AND state = 'queued'")
+        .run(device.id, now, j.versionId);
+      if (Number(claimed.changes) === 0) continue;
       const style = { look: s.look, strength: String(s.strength), softness: String(s.softness), size: String(s.size), color: s.color };
       const output = { longSide: LONG_SIDE[s.resolution], bitrate: String(s.bitrate * 1_000_000) };
       return { id: j.n, kind: AUTO_KIND, editId: "", variant: "", options: { media: j.kind === "video" ? "video" : "photo", path: v.mac_path, out: outOf(s, j.out, v.mac_path), ...style, ...output } };
@@ -598,7 +876,9 @@ export async function sweep(): Promise<number> {
 
 routes.get("/auto", async (c) => {
   const user = c.get("user").username;
-  const mine = all().filter((j) => j.owner === user);
+  const mine = (
+    autoDb().prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? ORDER BY n ASC").all(user) as unknown as AutoJobRow[]
+  ).map(rowToJob);
   const until = pausedUntil(user);
   return c.json({
     ...(await autoCan(user, await currentWorkspaceId(c.get("user")))),
@@ -612,10 +892,10 @@ routes.get("/auto", async (c) => {
 routes.post("/auto/retry", async (c) => {
   const user = c.get("user").username;
   const b = (await c.req.json().catch(() => null)) as { versionId?: unknown } | null;
-  const j = typeof b?.versionId === "string" ? jobs().jobs[b.versionId] : undefined;
+  const j = typeof b?.versionId === "string" ? getAutoJob(b.versionId) : undefined;
   if (!j || j.owner !== user || j.state !== "failed") return c.json({ error: "Not found" }, 404);
-  back(j, { tries: 0 });
   delete j.error;
+  back(j, { tries: 0 });
   void wakeEditorPolls();
   return c.json({ ok: true });
 });
@@ -679,7 +959,10 @@ const faceBlur = definePlugin({
     // Only with a file of that library waiting or being covered: a Stop with nothing of this to stop switched the covers
     // off for files added days later, and nothing said so
     onEvent("library.stopped", ({ libraryId, by }) =>
-      by === (libraryAccount(libraryId) ?? by) && all().some((j) => j.libraryId === libraryId && j.state !== "failed") ? setHeld(by, true) : undefined,
+      by === (libraryAccount(libraryId) ?? by) &&
+      !!autoDb().prepare("SELECT 1 FROM blur_auto_jobs WHERE library_id = ? AND state <> 'failed' LIMIT 1").get(libraryId)
+        ? setHeld(by, true)
+        : undefined,
     );
     // after start-up, so a long list never holds the server's first requests
     setTimeout(() => void sweep().catch((err: unknown) => console.warn(`[blur-faces] sweep: ${(err as Error).message}`)), 5_000).unref();
