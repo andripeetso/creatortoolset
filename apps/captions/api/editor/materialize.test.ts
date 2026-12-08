@@ -1341,5 +1341,52 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       expect(parity.materializedLufs).not.toBeNull();
     }
   }, 45_000);
+
+  it("materializeStep cleans up stale revise-req.json sidecar after marking symbolic.materialized = true", async () => {
+    const { reviseReqPath } = await import("./revise");
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "render_sandbox",
+      masterPath: MASTER_VIDEO_AUDIO,
+      width: 160,
+      height: 284,
+      fps: 25,
+      durationFrames: 50,
+      recipeRef: "drafts/v1.recipe.json",
+      createdAt: Date.now(),
+      symbols: [
+        { id: "scene:1", kind: "scene", track: "V1", label: "Scene 1", startFrame: 0, durationFrames: 50, requiresBake: true },
+      ],
+    };
+    const edit = await createSymbolicDraftEdit("mira", manifest);
+    const reqPath = reviseReqPath(edit.id, "v1");
+    mkdirSync(path.dirname(reqPath), { recursive: true });
+    writeFileSync(reqPath, JSON.stringify({ note: "stale pre-materialize revise request" }));
+    expect(existsSync(reqPath)).toBe(true);
+
+    await materializeStep(edit.id, "v1", {
+      edit,
+      variant: "v1",
+      job: {
+        id: 901,
+        workspace_id: edit.workspaceId,
+        edit_id: edit.id,
+        version_id: `${edit.id}:v1`,
+        kind: "materialize",
+        state: "running",
+        actor: "mira",
+        attempts: 1,
+        error: null,
+        created_at: 0,
+        lease_until: null,
+        line: null,
+      } as never,
+      signal: new AbortController().signal,
+    });
+
+    expect(readDraft(edit.id, "v1")?.symbolic?.materialized).toBe(true);
+    expect(existsSync(reqPath)).toBe(false);
+  }, 45_000);
 });
+
 

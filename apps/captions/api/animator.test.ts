@@ -853,8 +853,55 @@ describe("standalone Animator API", () => {
     expect(bPatch.status).toBe(200);
     expect(((await bPatch.json()) as { item: { name: string } }).item.name).toBe("Updated By Teammate B");
 
+    // Teammate B must NOT be allowed to reassign or clear meta.linkedEdit (would hijack ownership/access)
+    const teamBPrivateEdit = await createEdit("team_b", { name: "Teammate B Private Cut" }, false, undefined, homeOf("team_b"));
+    expect(teamBPrivateEdit).toBeTruthy();
+    expect(
+      (
+        await call("team_b", "PATCH", `/api/animator/${item.id}`, {
+          linkedEdit: { editId: teamBPrivateEdit!.id, draft: "v1" },
+        })
+      ).status,
+    ).toBe(403);
+    expect((await call("team_b", "PATCH", `/api/animator/${item.id}`, { linkedEdit: null })).status).toBe(403);
+
     // Unrelated user C outside the workspace gets 404 on GET and PATCH
     expect((await call("outsider_c", "GET", `/api/animator/${item.id}`)).status).toBe(404);
     expect((await call("outsider_c", "PATCH", `/api/animator/${item.id}`, { name: "Blocked" })).status).toBe(404);
+
+    // reviseAnimatorFromSymbolic rejects unlinked animations owned by edit.createdBy and hidden-clip edits
+    const { reviseAnimatorFromSymbolic } = await import("./animator");
+    const { libraryDb } = await import("./library/db");
+    const unlinkedRes = await call("team_a", "POST", "/api/animator", { name: "Private Unlinked", text: "Secret" });
+    expect(unlinkedRes.status).toBe(201);
+    const { item: unlinkedItem } = (await unlinkedRes.json()) as { item: { id: string } };
+    await expect(
+      reviseAnimatorFromSymbolic("team_b", unlinkedItem.id, "change text", edit!.id, "v1"),
+    ).rejects.toThrow(/was not found/i);
+
+    // Create a clip in a library that team_b cannot read (different workspace), attach to shared edit -> editRole passes, seesEdit fails
+    const hiddenLibId = "lib_hidden_anim_test";
+    const hiddenAssetId = "ast_hidden_anim_test";
+    const hiddenVerId = "ver_hidden_anim_test";
+    libraryDb().exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('${hiddenLibId}', 'outsider_c', 'Hidden', 'local', '{"upload":"all"}', 0);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES ('${hiddenAssetId}', '${hiddenLibId}', 'video', 'Hidden Clip', 'outsider_c', 0, NULL);
+      INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('${hiddenVerId}', '${hiddenAssetId}', 1, 'k_hidden', 1, 'sha_hidden', 'ready', 'outsider_c', 0);
+    `);
+    const { saveEdit } = await import("./editor/store");
+    const hiddenEdit = await createEdit("team_a", { name: "Hidden Clip Edit" }, false, projectId, homeOf("team_a"));
+    expect(hiddenEdit).toBeTruthy();
+    await saveEdit({ ...hiddenEdit!, sources: [hiddenVerId] });
+    const linkedHiddenRes = await call("team_a", "POST", "/api/animator", {
+      name: "Hidden Linked",
+      text: "Hello",
+      linkedEdit: { editId: hiddenEdit!.id, draft: "v1" },
+    });
+    expect(linkedHiddenRes.status).toBe(201);
+    const { item: linkedHiddenItem } = (await linkedHiddenRes.json()) as { item: { id: string } };
+    await expect(
+      reviseAnimatorFromSymbolic("team_b", linkedHiddenItem.id, "change text", hiddenEdit!.id, "v1"),
+    ).rejects.toThrow(/permission to revise/i);
   });
 });
+

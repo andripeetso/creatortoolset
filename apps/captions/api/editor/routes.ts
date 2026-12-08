@@ -2329,8 +2329,9 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
       }
       await syncCardsAfterCut(r.e.id, name, restored.timeline, { dropUndrawn: true, reattachFromTimeline: true });
     }
-    if (restored && viaTool(c) && b.stage === undefined && priorDue && restored.due !== priorDue) {
-      restored = { ...restored, due: priorDue };
+    if (restored && viaTool(c) && b.stage === undefined && restored.due !== priorDue) {
+      const { due: _d, ...restWithoutDue } = restored;
+      restored = priorDue ? { ...restWithoutDue, due: priorDue } : restWithoutDue;
       await markDraft(r.e.id, name, restored);
     }
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;

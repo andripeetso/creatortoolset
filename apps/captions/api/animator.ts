@@ -67,13 +67,12 @@ import { SCRIPT_MAX, STILLS, type PlannedCard } from "./editor/cards/state";
 import { answer, macStatus, MAKE_PICTURES, stylePictures, withdraw } from "./editor/cards/step";
 import { escapeUntrusted, UNTRUSTED_BEGIN, UNTRUSTED_END } from "./editor/revise";
 import { DRAFT, editRole, ownerOf, plainWhy, readDraft, readEdit, seesEdit, type EditMeta } from "./editor/store";
-import { env } from "./lib/env";
 import { wakeEditorPolls } from "./lib/mac-claude";
 import { FILE_HEADERS, sendFile } from "./lib/send-file";
 import { announce } from "./lib/sync";
 import { resolveProjectId } from "./lib/workshop/workspace";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
-import { workspacePermissionsOf } from "./lib/workspaces";
+import { workspacePermissionsOf, workspacesOf } from "./lib/workspaces";
 import { libraryDb } from "./library/db";
 import { enqueueJob } from "./library/jobs";
 import { mayChange } from "./users";
@@ -163,14 +162,18 @@ async function authorizeLinkedEdit(
 async function resolveAnimatorOwner(
   caller: string,
   id: string,
+  hintOwners?: string[],
 ): Promise<{ animOwner: string; meta: AnimatorMeta } | null> {
   if (!ANIMATOR_UUID.test(id)) return null;
   const own = readAnimatorMeta(caller, id);
   if (own) return { animOwner: caller, meta: own };
-  const rootDir = path.join(env.dataDir, "animator");
-  const users = await readdir(rootDir).catch(() => [] as string[]);
-  for (const candidate of users) {
-    if (candidate === caller || !ANIMATOR_USER.test(candidate)) continue;
+  const candidates = new Set<string>(hintOwners ?? []);
+  for (const w of workspacesOf(caller)) {
+    for (const m of w.members) candidates.add(m.username);
+  }
+  candidates.delete(caller);
+  for (const candidate of candidates) {
+    if (!ANIMATOR_USER.test(candidate)) continue;
     const meta = readAnimatorMeta(candidate, id);
     if (!meta) continue;
     if (!meta.linkedEdit?.editId) return null;
@@ -496,14 +499,19 @@ animatorApp.patch("/:id", async (c) => {
     return c.json({ error: "Animation style not found" }, 400);
   }
   let parsedLink: AnimationLinkedEdit | null | undefined;
-  if (b.linkedEdit === null) {
-    parsedLink = null;
-  } else if (b.linkedEdit !== undefined) {
-    const link = parseLinkedEdit(b.linkedEdit);
-    if (!link) return c.json({ error: "Invalid linkedEdit" }, 400);
-    const auth = await authorizeLinkedEdit(caller, link);
-    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
-    parsedLink = link;
+  if (b.linkedEdit !== undefined) {
+    if (caller !== animOwner) {
+      return c.json({ error: "Only the animation owner can change linkedEdit" }, 403);
+    }
+    if (b.linkedEdit === null) {
+      parsedLink = null;
+    } else {
+      const link = parseLinkedEdit(b.linkedEdit);
+      if (!link) return c.json({ error: "Invalid linkedEdit" }, 400);
+      const auth = await authorizeLinkedEdit(caller, link);
+      if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+      parsedLink = link;
+    }
   }
   const nextEngine: AnimationEngine = b.engine === "kit" || b.engine === "effectcraft" ? b.engine : animatorEngineOf(initial);
   if (typeof b.script === "string") {
@@ -1233,27 +1241,12 @@ export async function reviseAnimatorFromSymbolic(
   if (!edit || !(await editRole(owner, edit)) || !(await seesEdit(owner, edit))) {
     throw new Error("You do not have permission to revise this edit.");
   }
-  const candidateOwners = [
-    ...new Set([owner, edit.createdBy, ownerOf(edit)].filter((u): u is string => Boolean(u))),
-  ];
-  let meta: AnimatorMeta | null = null;
-  let animOwner = owner;
-  for (const candidate of candidateOwners) {
-    const found = readAnimatorMeta(candidate, animId);
-    if (found) {
-      meta = found;
-      animOwner = candidate;
-      break;
-    }
+  const hints = [edit.createdBy, ownerOf(edit)].filter((u): u is string => Boolean(u));
+  const resolved = await resolveAnimatorOwner(owner, animId, hints);
+  if (!resolved || (resolved.animOwner !== owner && resolved.meta.linkedEdit?.editId !== editId)) {
+    throw new Error(`Animator composition ${animId} was not found.`);
   }
-  if (!meta) {
-    const resolved = await resolveAnimatorOwner(owner, animId);
-    if (resolved) {
-      meta = resolved.meta;
-      animOwner = resolved.animOwner;
-    }
-  }
-  if (!meta) throw new Error(`Animator composition ${animId} was not found.`);
+  const { animOwner, meta } = resolved;
   if (!resolveAnimatorCliOwner(owner, animOwner)) {
     throw new Error(LAYERED_UNAVAILABLE);
   }

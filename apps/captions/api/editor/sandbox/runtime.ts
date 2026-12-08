@@ -131,7 +131,6 @@ function splitFilterTokens(src: string, delimiters: string): string[] {
   const out: string[] = [];
   let cur = "";
   let inSingle = false;
-  let inDouble = false;
   let escaped = false;
   for (let i = 0; i < src.length; i++) {
     const ch = src[i]!;
@@ -145,24 +144,19 @@ function splitFilterTokens(src: string, delimiters: string): string[] {
       escaped = true;
       continue;
     }
-    if (!inDouble && ch === "'") {
+    if (ch === "'") {
       inSingle = !inSingle;
       cur += ch;
       continue;
     }
-    if (!inSingle && ch === '"') {
-      inDouble = !inDouble;
-      cur += ch;
-      continue;
-    }
-    if (!inSingle && !inDouble && delimiters.includes(ch)) {
+    if (!inSingle && delimiters.includes(ch)) {
       out.push(cur);
       cur = "";
       continue;
     }
     cur += ch;
   }
-  if (inSingle || inDouble || escaped) {
+  if (inSingle || escaped) {
     throw new Error("Sandbox rejected unsafe file/network directive in filterComplex (unterminated quote or escape).");
   }
   out.push(cur);
@@ -171,7 +165,6 @@ function splitFilterTokens(src: string, delimiters: string): string[] {
 
 function findUnquotedEquals(src: string): number {
   let inSingle = false;
-  let inDouble = false;
   let escaped = false;
   for (let i = 0; i < src.length; i++) {
     const ch = src[i]!;
@@ -183,22 +176,18 @@ function findUnquotedEquals(src: string): number {
       escaped = true;
       continue;
     }
-    if (!inDouble && ch === "'") inSingle = !inSingle;
-    else if (!inSingle && ch === '"') inDouble = !inDouble;
-    else if (!inSingle && !inDouble && ch === "=") return i;
+    if (ch === "'") inSingle = !inSingle;
+    else if (!inSingle && ch === "=") return i;
   }
   return -1;
 }
 
-/** Strips outer matching quotes and FFmpeg backslash escapes (up to 4 passes for nested filtergraph unescaping). */
+/** Strips outer matching single quotes and FFmpeg backslash escapes (up to 4 passes for nested filtergraph unescaping). */
 function unescapeFfmpegValue(raw: string): string {
   let cur = raw.trim();
   for (let pass = 0; pass < 4; pass++) {
     let next = cur;
-    if (
-      (next.length >= 2 && next.startsWith("'") && next.endsWith("'")) ||
-      (next.length >= 2 && next.startsWith('"') && next.endsWith('"'))
-    ) {
+    if (next.length >= 2 && next.startsWith("'") && next.endsWith("'")) {
       next = next.slice(1, -1);
     }
     let out = "";

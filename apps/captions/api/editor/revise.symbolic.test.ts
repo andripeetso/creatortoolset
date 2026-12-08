@@ -1413,7 +1413,50 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     const restored = await call("POST", `/api/editor/${id2}/drafts/v1/restore`, { rev: 1, render: false });
     expect(restored.status).toBe(200);
     expect(readDraft(id2, "v1")?.due).toBeUndefined();
+
+    // AI tool (viaTool) restore without explicit stage must ALSO clear resurrected due when priorDue was undefined,
+    // and preserve due when priorDue was defined (staged)
+    const { innerCall } = await import("../auth");
+    const makerSession = { username: "maker", role: "user" as const, cloud: false, off: [] };
+    const toolRestoreFiled = await innerCall.run(makerSession, () =>
+      call("POST", `/api/editor/${id2}/drafts/v1/restore`, { rev: 1, render: false }),
+    );
+    expect(toolRestoreFiled.status).toBe(200);
+    expect(readDraft(id2, "v1")?.due).toBeUndefined();
+
+    // Now stage the current draft (due: 1) and restore rev 2 (which has no due) via AI tool without stage -> stays staged (due: 1)
+    await saveDraft(id2, "v1", { timeline: tlWithClip, notes: ["Staged cut"], due: 1 });
+    const toolRestoreStaged = await innerCall.run(makerSession, () =>
+      call("POST", `/api/editor/${id2}/drafts/v1/restore`, { rev: 2, render: false }),
+    );
+    expect(toolRestoreStaged.status).toBe(200);
+    expect(readDraft(id2, "v1")?.due).toBe(1);
+
+    // Materialized draft cannot restore an unmaterialized symbolic .r1.json snapshot OR an empty symbolic filed Review version
+    const createRes3 = await call("POST", "/api/editor", { name: "Symbolic Restore Target Guard", sources: ["ver_a1"] });
+    const { id: id3 } = (await createRes3.json()) as { id: string };
+    await saveDraft(id3, "v1", {
+      timeline: { ...tl, tracks: emptyTracks() },
+      notes: [],
+      symbolic: { generator: "render_sandbox", materialized: false, manifestRef: "drafts/v1.manifest.json" },
+    });
+    await saveDraft(id3, "v1", {
+      timeline: tlWithClip,
+      notes: [],
+      symbolic: { generator: "render_sandbox", materialized: true, manifestRef: "drafts/v1.manifest.json" },
+    });
+    const restoreSymSnap = await call("POST", `/api/editor/${id3}/drafts/v1/restore`, { rev: 1, render: false });
+    expect(restoreSymSnap.status).toBe(409);
+    expect(await restoreSymSnap.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const symReviewAssetId = "rev_sym_empty_1";
+    await saveStep(id3, "review", { v1: { assetId: symReviewAssetId, n: 1 } });
+    await saveFiled(id3, symReviewAssetId, 1, { variant: "v1", timeline: { ...tl, tracks: emptyTracks() } });
+    const restoreSymReview = await call("POST", `/api/editor/${id3}/drafts/v1/restore`, { reviewVersion: 1, render: false });
+    expect(restoreSymReview.status).toBe(409);
+    expect(await restoreSymReview.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
   });
 });
+
 
 

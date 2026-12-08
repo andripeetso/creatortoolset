@@ -769,5 +769,25 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     const badRange = await readBoundedSandboxAsset(samplePath, "bytes=5000-5100", 1024, 512);
     expect(badRange.status).toBe(416);
   });
+
+  it("E2E-13: validateSandboxFilterComplex blocks double-quote filter-chain injection while allowing single-quoted text with double quotes", () => {
+    // FFmpeg av_get_token only quotes with single quotes ('), never double quotes ("), so commas/semicolons
+    // inside "..." still terminate the filter and inject a disallowed filter such as movie=/etc/passwd.
+    expect(() =>
+      validateSandboxFilterComplex('[0:v]drawtext=text="x,movie=/etc/passwd,drawtext=text=y"[v]'),
+    ).toThrow(/filter "movie" is not allowed/i);
+    expect(() =>
+      validateSandboxFilterComplex('[0:v]scale="100,movie=/etc/passwd,scale=100"[v]'),
+    ).toThrow(/filter "movie" is not allowed/i);
+    expect(() =>
+      validateSandboxFilterComplex('[0:v]drawtext=text="a;amovie=/etc/passwd"[v]'),
+    ).toThrow(/filter "amovie" is not allowed/i);
+
+    // Single-quoted drawtext values containing double quotes and commas remain allowed
+    expect(() =>
+      validateSandboxFilterComplex(`[0:v]drawtext=text='He said "hi", friend'[v]`),
+    ).not.toThrow();
+  });
 });
+
 
