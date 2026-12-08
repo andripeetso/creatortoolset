@@ -1116,6 +1116,8 @@ export function parseAnswer<T>(id: ProviderId, text: string, parse: (text: strin
   try {
     return parse(text);
   } catch (e) {
+    // what came back, so an answer that never parses can be read in the log
+    console.warn(`[ai] the Mac's answer did not parse: ${JSON.stringify(text.slice(0, 400))}`);
     throw new MacClaudeError(e instanceof Error ? e.message : "The answer did not parse", "failed");
   }
 }

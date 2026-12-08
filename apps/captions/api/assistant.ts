@@ -1597,16 +1597,17 @@ function cutEdit(cut: Cut, meta?: ReturnType<typeof readMetaSync>): { editId: st
   return draft ? { editId: draft.edit, variant: draft.name } : null;
 }
 
-/** True while an edit (or this variant of it) has queued or running jobs in SQLite. */
-function editBusy(editId: string, variant?: string): boolean {
+/** True while an edit (or this variant of it) has queued or running jobs in SQLite; `making`: only jobs that make a cut (a check of one does not). */
+function editBusy(editId: string, variant?: string, making = false): boolean {
   try {
     const db = libraryDb();
+    const skip = making ? " AND kind != 'critique'" : "";
     if (variant) {
       return !!db
-        .prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running') AND (version_id = ? OR version_id = ?) LIMIT 1")
+        .prepare(`SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running') AND (version_id = ? OR version_id = ?)${skip} LIMIT 1`)
         .get(editId, `${editId}:`, `${editId}:${variant}`);
     }
-    return !!db.prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running') LIMIT 1").get(editId);
+    return !!db.prepare(`SELECT 1 FROM edit_jobs WHERE edit_id = ? AND state IN ('queued', 'running')${skip} LIMIT 1`).get(editId);
   } catch {
     return false;
   }
@@ -1615,6 +1616,8 @@ function editBusy(editId: string, variant?: string): boolean {
 /** True when a running work card in a later message belongs to this edit (and not solely to another variant's review card). */
 function workForCut(w: AssistantWork, editId: string, variant?: string): boolean {
   if (w.status !== "running" || !(cardOf(w.id, `edit:${editId}`) || cardOf(w.id, `cut:${editId}`))) return false;
+  // a check of the cut (editor-agent.ts `:critique` card) makes no new version
+  if (/:critique(?::|$)/.test(w.id)) return false;
   const rev = /^(?:edit:[^:]+:review|cut:[^:]+):(.+)$/.exec(w.id);
   return !rev || !variant || rev[1] === variant;
 }
@@ -1640,7 +1643,7 @@ export function enrichMessages(stored: AssistantMessage[], latestByAsset?: Reado
   const busyMap = new Map<string, boolean>();
   const busyOf = (editId: string, variant?: string) => {
     const key = `${editId}:${variant ?? ""}`;
-    if (!busyMap.has(key)) busyMap.set(key, editBusy(editId, variant));
+    if (!busyMap.has(key)) busyMap.set(key, editBusy(editId, variant, true));
     return busyMap.get(key)!;
   };
   const drafts = new Map<string, ReturnType<typeof readDraft>>();

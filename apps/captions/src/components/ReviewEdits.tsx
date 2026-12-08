@@ -757,7 +757,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
       </div>
       {own && working && (
         <div role="status" className="text-[11px] text-violet-300">
-          {isSymbolic ? `Revising with AI${doing(working.line)}` : `Making the next version${doing(working.line)}`}
+          {isSymbolic ? `Revising with AI${doing(working.line)}` : `${working.kind === "critique" ? "Checking this version" : "Making the next version"}${doing(working.line)}`}
         </div>
       )}
       {own && !working && aiRevising && (

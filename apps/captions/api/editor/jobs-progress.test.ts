@@ -46,4 +46,14 @@ describe("jobsOf: which computer works on a step", () => {
     expect(jobs[3]!.progress).toBeUndefined();
     expect(jobs[3]!.line).toBeUndefined();
   });
+
+  it("a step queued again after a failed try says why, before what it waits for; a first wait does not", () => {
+    const again = add("edit_b:v1", "critique", "queued");
+    libraryDb().prepare("UPDATE edit_jobs SET attempts = 1, error = 'The AI’s answer could not be read' WHERE id = ?").run(again);
+    const waited = add("edit_b:v2", "cards", "queued");
+    libraryDb().prepare("UPDATE edit_jobs SET attempts = 0, error = 'Your computer is making it now' WHERE id = ?").run(waited);
+    const [a, b] = jobsOf("edit_b");
+    expect(a!.line).toBe("Trying again after: The AI’s answer could not be read · Waits for one of your computers. Open Creator Toolset on your Mac");
+    expect(b!.line).toBe("Waits for one of your computers. Open Creator Toolset on your Mac");
+  });
 });

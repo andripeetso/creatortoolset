@@ -156,6 +156,18 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(out[3]!.media![0]!.cut!.state).toBeUndefined();
   });
 
+  it("a check of a cut (its critique step or card) is not making the next draft", () => {
+    const a = seedAsset({ name: "Tiny Acrobatics — Check", editId: "edit_chk" });
+    const msgs: AssistantMessage[] = [
+      cutMsg("m1", a, 1, { editor: "/editor/edit_chk/v1" }),
+      { id: "m2", role: "assistant", text: "Checking it.", at: 2000, work: [{ id: "edit:edit_chk:v1:critique:7", kind: "edit", title: "Check", href: "/editor/edit_chk", status: "running" }] },
+    ];
+    enqueueJob(libraryDb(), "ana", "edit_chk:v1", "critique", "ana", true, "edit_jobs");
+    expect(enrichMessages(msgs)[0]!.media![0]!.cut!.state).toBeUndefined();
+    enqueueJob(libraryDb(), "ana", "edit_chk:v1", "draft", "ana", true, "edit_jobs");
+    expect(enrichMessages(msgs)[0]!.media![0]!.cut!.state).toBe("updating");
+  });
+
   it("includes live cut status marks in promptFor so the assistant sees rejected and active cuts", async () => {
     const a1 = seedAsset({ name: "Tiny Acrobatics — Hook 1", editId: "edit_p1" });
     await setApproval(a1, "rejected", "ana");

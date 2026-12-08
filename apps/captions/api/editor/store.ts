@@ -1559,14 +1559,17 @@ export function jobsOf(id: string): EditJob[] {
     const p = r.state === "running" ? progressOf(r.id) : undefined;
     const progress = p ? { device: p.device, done: p.done, total: p.total, leftS: p.leftS } : r.state === "running" && r.device ? { device: deviceName(r.device) } : undefined;
     // queued: why no computer has taken it, when none that runs it can read its files (reach.ts)
-    const line = r.state === "running" ? (p?.line ?? lineOf(r.id)) : r.state === "queued" && r.actor ? waitLine(r.actor, r) : undefined;
+    // queued after a failed try (finishJob keeps its error; a step's own wait gives its try back, jobs.ts defer): says so
+    const why = plainWhy(r.error);
+    const again = r.state === "queued" && r.attempts > 0 && why ? `Trying again after: ${why}` : undefined;
+    const line = r.state === "running" ? (p?.line ?? lineOf(r.id)) : [again, r.state === "queued" && r.actor ? waitLine(r.actor, r) : undefined].filter(Boolean).join(" · ") || undefined;
     // queued with no reader and a server copy to download: the chat asks to turn Downloads on (reach.ts downloadsAsk)
     const downloads = r.state === "queued" && r.actor ? downloadsAsk(r) : undefined;
     const usage = spent[r.id];
     // the cards step of an edit in passes waits on its look sheet for the person's go (cards/step.ts)
     const st = r.kind === "cards" && r.state === "queued" ? readCards(id, r.version_id.slice(id.length + 1)) : null;
     const sheet = st?.sheet && !st.go ? { at: st.sheet.at } : undefined;
-    return { id: r.id, kind: r.kind, variant: r.version_id.slice(id.length + 1), state: r.state, attempts: r.attempts, error: plainWhy(r.error), ...(line ? { line } : {}), ...(progress ? { progress } : {}), ...(downloads ? { downloads } : {}), ...(usage ? { usage } : {}), ...(sheet ? { sheet } : {}) };
+    return { id: r.id, kind: r.kind, variant: r.version_id.slice(id.length + 1), state: r.state, attempts: r.attempts, error: why, ...(line ? { line } : {}), ...(progress ? { progress } : {}), ...(downloads ? { downloads } : {}), ...(usage ? { usage } : {}), ...(sheet ? { sheet } : {}) };
   });
 }
 
