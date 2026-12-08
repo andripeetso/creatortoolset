@@ -80,7 +80,8 @@ import { cardsFrontmatter, exportFilename, exportStem, pictureIds, PICTURE_TOKEN
 import { PICTURE_EXT, PICTURE_TYPES, parsePictureUpload } from "./lib/workshop/pictures";
 import { ZipFile } from "yazl";
 import { buildGeneratePrompt, clipLoadedKnowledge, matchKnowledge, renderAccountContext } from "./lib/workshop/prompt";
-import { DRAFT_SYSTEM, OCR_BATCH, OCR_SYSTEM, READ_SYSTEM, SOURCE_LIMITS, inlineFiles, keptFiles, knowledgeFiles, splitBundle, knowledgeIndex, ocrPrompt, parseDraft, parseReading, parseSourcePatch, readPrompt, type Filing } from "./lib/workshop/sources";
+import { DRAFT_SYSTEM, OCR_BATCH, OCR_SYSTEM, READ_SYSTEM, SOURCE_LIMITS, inlineFiles, keptFiles, knowledgeFiles, knowledgePath, splitBundle, knowledgeIndex, ocrPrompt, parseDraft, parseReading, parseSourcePatch, readPrompt, type Filing } from "./lib/workshop/sources";
+import { encodeSourceForMac, encodeSourcesForMac } from "./workshop-source-cache";
 import { documentText, webPageText } from "./lib/workshop/source-files";
 import { parseYoutubeUrl } from "./lib/youtube/url";
 import { channelFiles } from "./connectors";
@@ -443,10 +444,15 @@ async function fileSourceOnce(user: SessionUser, id: string, signal: AbortSignal
     if (pages.length) await rm(sourcePagesDir(id), { recursive: true, force: true });
     if (!text.trim()) throw new Error("No text came out of it");
     const lines = lineCount(text);
-    // ponytail: the whole text goes to the Mac on each read; fine for one file at a time
+    const sourceForMac = encodeSourceForMac(text, {
+      owner: user.username,
+      deviceId: ai.mac?.provider?.device,
+      filePath: sourceTextPath(id),
+      fixed: ai.fixed,
+    });
     const filing = await completeWithFallback(READ_SYSTEM, readPrompt(s.name, lines), signal, (t) => parseReading(t, lines), {
       ...ai,
-      mac: { ...ai.mac, label: "Knowledge", background: true, files: { "source.txt": text } },
+      mac: { ...ai.mac, label: "Knowledge", background: true, files: { "source.txt": sourceForMac } },
       onUsage: (u) => (usage = sumUsage(usage, u)),
     });
     // deleted while it was read: patchSource finds nothing and writes nothing
@@ -1226,6 +1232,7 @@ async function turnFolder(
   project: Project | null,
   sources: Array<{ id: string; handle: string }>,
   own: Awaited<ReturnType<typeof ownPostsForWorkshop>>,
+  macTarget?: { deviceId?: string; fixed?: boolean },
 ): Promise<Folder> {
   const files: Folder = {};
   const account = await ownAccountContextFor(user, projectAccount(project));
@@ -1236,8 +1243,22 @@ async function turnFolder(
     const pack = packs.find((x) => x.id === e.id);
     if (pack) files[sourceFile(`S${i + 1}`, e.handle)] = outsideWords(pack.markdown);
   });
-  // ponytail: every source's whole text rides along each turn; send hashes the Mac caches once books add up
-  Object.assign(files, knowledgeFiles(project?.knowledge ?? []));
+  const rawKnowledge = knowledgeFiles(project?.knowledge ?? []);
+  const sourcePaths = new Map<string, string>();
+  for (const k of project?.knowledge ?? []) {
+    if (!k.text.trim()) continue;
+    const file = knowledgePath(k.name);
+    if (file in rawKnowledge && rawKnowledge[file] === k.text) sourcePaths.set(file, sourceTextPath(k.id));
+  }
+  Object.assign(
+    files,
+    encodeSourcesForMac(rawKnowledge, {
+      owner: user.username,
+      deviceId: macTarget?.deviceId,
+      fixed: macTarget?.fixed,
+      filePaths: sourcePaths,
+    }),
+  );
   const knowledge = knowledgeIndex(project?.knowledge ?? []);
   if (knowledge) files["context/INDEX.md"] = knowledge;
   Object.assign(files, channelFiles(user.username, project?.id));
@@ -1498,7 +1519,8 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     let folder: Folder | null = null;
     // Grok's prompt gets the folder's files whole and it can't be given pictures: no skills for it. The chat's earlier
     // pictures go to Claude only, which opens one when it needs it (Codex is handed every picture in the folder, each turn)
-    const driver = workshopAi(user, session.ai).mac?.provider?.driver;
+    const macAi = workshopAi(user, session.ai);
+    const driver = macAi.mac?.provider?.driver;
     const grok = driver === "grok";
     const keepsPictures = !driver || driver === "claude";
     if (onMac(user, session.ai) && !(captionOnly && !approvedWeb)) {
@@ -1509,7 +1531,10 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         await transcribeMissing(untranscribed);
       }
       const t = Date.now();
-      folder = await turnFolder(session, user, project, index, own).catch((e: unknown) => {
+      folder = await turnFolder(session, user, project, index, own, {
+        deviceId: macAi.mac?.provider?.device,
+        fixed: macAi.fixed,
+      }).catch((e: unknown) => {
         console.warn(`[workshop] folder not made, packed prompt instead: ${errorMessage(e)}`);
         return null;
       });

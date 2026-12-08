@@ -221,3 +221,106 @@ taskKind<FrameInput, null>(REVIEW_FRAME, {
     }
   },
 });
+
+/** Review upload proxy transcode offloaded to a paired computer when mayRunHere places it there. */
+export const REVIEW_TRANSCODE = "review-transcode";
+
+export interface TranscodeInput {
+  assetId: string;
+  version: number;
+  src: string;
+  out: string;
+  duration: number;
+  fps: number;
+}
+
+function transcodeProxy(
+  src: string,
+  out: string,
+  duration: number,
+  fps: number,
+  onProgress?: (f: number) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error("Aborted"));
+  const gop = String(Math.max(15, Math.round(fps || 30)));
+  return ffmpegSlot(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("Aborted"));
+          return;
+        }
+        const p = spawn(ffmpegCommand(), [
+          "-hide_banner", "-loglevel", "error", "-y",
+          "-i", src,
+          "-map", "0:v:0?", "-map", "0:a:0?",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+          "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+          "-vf", "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))',format=yuv420p",
+          "-c:a", "aac", "-b:a", "192k",
+          "-movflags", "+faststart",
+          "-progress", "pipe:1", "-nostats",
+          out,
+        ]);
+        let err = "";
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          fn();
+        };
+        const onAbort = () => {
+          try {
+            p.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+          finish(() => reject(new Error("Aborted")));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-4000)));
+        p.stdout.on("data", (d) => {
+          const m = /out_time_us=(\d+)/.exec(d.toString());
+          if (m && duration && onProgress) onProgress(Math.min(1, Number(m[1]) / 1e6 / duration));
+        });
+        p.on("error", (e) => finish(() => reject(e)));
+        p.on("close", (code) => finish(() => (code === 0 ? resolve() : reject(new Error(err.trim() || `ffmpeg exited ${code}`)))));
+      }),
+    false,
+  );
+}
+
+taskKind<TranscodeInput, null>(REVIEW_TRANSCODE, {
+  serve: (t, name) => (name === "src" ? (t.input as TranscodeInput).src : undefined),
+  canRunOnServer: (t) => Boolean(t.input.src),
+  can: (_d, t) => Boolean(t.input.src),
+  async run(input, ctx) {
+    const src = await ctx.file("src");
+    const out = path.join(ctx.dir, "proxy.mp4");
+    let last = 0;
+    await transcodeProxy(
+      src,
+      out,
+      input.duration,
+      input.fps,
+      (f) => {
+        if (Date.now() - last < 1500) return;
+        last = Date.now();
+        ctx.beat(`Transcoding ${Math.round(f * 100)}%`);
+      },
+      ctx.signal,
+    );
+    return { result: null, files: ["proxy.mp4"] };
+  },
+  async apply(t, _r, files) {
+    const { finishReviewTranscode } = await import("../../review");
+    await finishReviewTranscode(t.input.assetId, t.input.version, files["proxy.mp4"]);
+  },
+  failed(t, error) {
+    void import("../../review")
+      .then((m) => m.failReviewTranscode(t.input.assetId, t.input.version, error))
+      .catch((e) => console.error(`[review] transcode task failure handler ${t.input.assetId}/${t.input.version}:`, e));
+  },
+});

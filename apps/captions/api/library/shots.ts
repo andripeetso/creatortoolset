@@ -14,7 +14,7 @@ import { blobs, libraryLookLevel, librarySetting, LOOK_SINCE } from "./db";
 import { whoFor, workspaceOf } from "./describe";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { CUTS_BY_MODEL } from "./cuts";
-import { clock, FRAME_H, FRAME_W, lookPrompt, parseRated, pictureHash, readPicture, SHEET_STRETCHES, shotsOf, STRETCH_COLS, STRETCH_FRAMES, stretchSheet, type RatedLine } from "./look";
+import { clock, FRAME_H, FRAME_W, lookPrompt, parseRated, pictureHash, readPicture, SHEET_STRETCHES, shotsOf, shouldUseSequentialDecode, STRETCH_COLS, STRETCH_FRAMES, stretchSheet, stretchSheetsSequential, type RatedLine } from "./look";
 import { ffmpegSlot } from "./media/run";
 import type { ProbeSummary } from "./media/probe";
 import { storeLines, storeStretches, stretchLevelOf, type StretchLine } from "./stretches";
@@ -262,16 +262,25 @@ async function readAndKeep(db: DatabaseSync, versionId: string, file: string, p:
   const dir = path.join(scratch, `look-${randomUUID()}`);
   await mkdir(dir, { recursive: true });
   try {
-    // ponytail: a seek per frame (13 sheets of a heavy 20-minute 720p file: 102 s); one decode of the whole file that
-    // keeps the frames asked for, if the sheets ever take longer than the AI's calls (12 to 17 minutes an hour)
     const kept: KeptSheets = { format: SHEET_FORMAT, sheets: [] };
     const ph: string[] = [];
+    const chunks: { start: number; stretches: typeof found; out: string }[] = [];
     for (let i = 0; i < found.length; i += SHEET_STRETCHES) {
-      const out = path.join(dir, `${i}.jpg`);
-      const these = found.slice(i, i + SHEET_STRETCHES);
-      await stretchSheet(file, these, p.duration, landscape, out);
-      ph.push(...(await sheetHashes(out, these.length, landscape)));
-      kept.sheets.push({ segs: these.map((_, k) => i + k), jpeg: (await readFile(out)).toString("base64") });
+      chunks.push({ start: i, stretches: found.slice(i, i + SHEET_STRETCHES), out: path.join(dir, `${i}.jpg`) });
+    }
+    let decodedSequentially = false;
+    if (shouldUseSequentialDecode(found.length, p.duration)) {
+      try {
+        await stretchSheetsSequential(file, found, p.duration, landscape, chunks.map((c) => c.out));
+        decodedSequentially = true;
+      } catch (e) {
+        console.warn("[library] sequential sheet decode failed, falling back to per-frame seek:", e instanceof Error ? e.message : e);
+      }
+    }
+    for (const chunk of chunks) {
+      if (!decodedSequentially) await stretchSheet(file, chunk.stretches, p.duration, landscape, chunk.out);
+      ph.push(...(await sheetHashes(chunk.out, chunk.stretches.length, landscape)));
+      kept.sheets.push({ segs: chunk.stretches.map((_, k) => chunk.start + k), jpeg: (await readFile(chunk.out)).toString("base64") });
     }
     storeStretches(db, versionId, found.map((s, i) => ({ ...s, ph: ph[i] })), level, read.cuts ? CUTS_BY_MODEL : null);
     const json = path.join(dir, "sheets.json");

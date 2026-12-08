@@ -13,7 +13,7 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        test: { name: "adobe-enhance", include: ["plugins/adobe-enhance/**/*.test.ts"], maxWorkers: 1, testTimeout: 120_000 },
+        test: { name: "adobe-enhance", include: ["editor-steps/adobe-enhance/**/*.test.ts", "plugins/adobe-enhance/**/*.test.ts"], maxWorkers: 1, testTimeout: 120_000 },
       },
     ],
   },

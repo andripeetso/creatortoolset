@@ -99,22 +99,90 @@ export function refusal(user: SessionUser): string | null {
 /** Signed in to Adobe, here: the Audio Enhancer counts as set up (the needs slot). */
 export const setUp = (user: SessionUser): boolean => mine(user) && !!chromePath() && signedIn(user.username);
 
-/* ---- one Chrome at a time ---- */
+/* ---- per-account Chrome locks + bounded cross-account pool ---- */
 
-// ponytail: one Chrome for the whole server (sign-ins and runs queue); per-profile locks if several accounts ever run it
-let turn: Promise<unknown> = Promise.resolve();
-let chromeFor: string | null = null;
-function oneAtATime<T>(u: string, fn: () => Promise<T>): Promise<T> {
-  const mineTurn = turn.then(async () => {
-    chromeFor = u;
-    try {
-      return await fn();
-    } finally {
-      chromeFor = null;
+const DEFAULT_CHROME_CONCURRENCY = 2;
+const MAX_CHROME_CONCURRENCY = 8;
+
+/** Configured max concurrent Chrome instances across distinct accounts (ADOBE_ENHANCE_CONCURRENCY, default 2, clamped 1..8). */
+export function adobeChromeConcurrency(raw = process.env.ADOBE_ENHANCE_CONCURRENCY): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return DEFAULT_CHROME_CONCURRENCY;
+  return Math.min(MAX_CHROME_CONCURRENCY, Math.floor(n));
+}
+
+export interface AccountChromePool {
+  run<T>(account: string, fn: () => Promise<T>): Promise<T>;
+  isActive(account: string): boolean;
+  readonly activeCount: number;
+}
+
+/**
+ * Per-account Chrome profile locks paired with a bounded concurrency pool across accounts:
+ * operations for the same account strictly serialize (Chrome refuses concurrent launches on one userDataDir),
+ * while distinct accounts run concurrently up to `maxConcurrency`.
+ */
+export function createAccountChromePool(maxConcurrency?: number): AccountChromePool {
+  const accountChains = new Map<string, Promise<unknown>>();
+  const activeAccounts = new Set<string>();
+  const waiters: Array<() => void> = [];
+  let inFlight = 0;
+
+  const limit = () =>
+    typeof maxConcurrency === "number" && Number.isFinite(maxConcurrency) && maxConcurrency >= 1
+      ? Math.min(MAX_CHROME_CONCURRENCY, Math.floor(maxConcurrency))
+      : adobeChromeConcurrency();
+
+  const acquireSlot = async (): Promise<void> => {
+    if (inFlight < limit()) {
+      inFlight++;
+      return;
     }
-  });
-  turn = mineTurn.catch(() => {});
-  return mineTurn;
+    await new Promise<void>((resolve) => waiters.push(resolve));
+  };
+
+  const releaseSlot = (): void => {
+    const next = waiters.shift();
+    if (next) {
+      next();
+    } else {
+      inFlight--;
+    }
+  };
+
+  const run = <T>(account: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = accountChains.get(account) ?? Promise.resolve();
+    const mine = prev.then(async () => {
+      await acquireSlot();
+      activeAccounts.add(account);
+      try {
+        return await fn();
+      } finally {
+        activeAccounts.delete(account);
+        releaseSlot();
+      }
+    });
+    const settled = mine.catch(() => {});
+    accountChains.set(account, settled);
+    void settled.finally(() => {
+      if (accountChains.get(account) === settled) accountChains.delete(account);
+    });
+    return mine;
+  };
+
+  return {
+    run,
+    isActive: (account: string) => activeAccounts.has(account),
+    get activeCount() {
+      return inFlight;
+    },
+  };
+}
+
+export const chromePool = createAccountChromePool();
+
+function oneAtATime<T>(u: string, fn: () => Promise<T>): Promise<T> {
+  return chromePool.run(u, fn);
 }
 
 async function openChrome(u: string, hidden: boolean): Promise<BrowserContext> {
@@ -199,7 +267,7 @@ export function startSignIn(u: string): void {
 
 /** Forgets the profile. Refused while Chrome has it open. */
 export function signOut(u: string): string | null {
-  if (chromeFor === u || signingIn.has(u)) return "Adobe is open in Chrome now. Try again when it is done.";
+  if (chromePool.isActive(u) || signingIn.has(u)) return "Adobe is open in Chrome now. Try again when it is done.";
   for (const f of [profileOf(u), signedFile(u), offFile(u)]) rmSync(f, { recursive: true, force: true });
   lastError.delete(u);
   changed(u);

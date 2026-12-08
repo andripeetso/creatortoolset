@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import type { WorkPackage, WorkResult } from "../../contracts/work";
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-computer-"));
 process.env.DATA_DIR = dir;
 
-const { classify, client, idleFor, librarySlots, reportLeftover, runJob, startComputerWorker, STOPPED_LINE } = await import("./computer");
+const { classify, client, idleFor, librarySlots, ownCacheDir, reportLeftover, runJob, startComputerWorker, STOPPED_LINE, trimOwnCache } = await import("./computer");
 const { claimLook } = await import("./look");
 const { takeTurn } = await import("./turn");
 const { STEPS } = await import("../editor/worker");
@@ -517,4 +518,83 @@ describe("the Mac-wide turn (turn.ts, PRD 26)", () => {
       delete process.env.CT_TURN_DIR;
     }
   }, 10_000);
+
+  it("caches pkg.own files by sha256 across steps, verifies hashes, recovers from corruption, and trims by LRU", async () => {
+    const content = Buffer.from("tinyacrobatics-preview-bytes-v1");
+    const sha = createHash("sha256").update(content).digest("hex");
+    let ownFetches = 0;
+    let bodyToServe: Buffer = content;
+    const cachedOpts = {
+      ...o,
+      fetch: async (u: string, i?: RequestInit) => {
+        if (u.includes("/own?")) {
+          ownFetches++;
+          return new Response(new Uint8Array(bodyToServe), { status: 200 });
+        }
+        return fake.request(u, i);
+      },
+    };
+    const mkPkg = (): WorkPackage => ({
+      ...pkg("preview"),
+      own: [{ path: "previews/v0.mp4", bytes: content.length, sha256: sha }],
+    });
+
+    let seenBytes = "";
+    STEPS.preview = async ({ edit }) => {
+      seenBytes = readFileSync(path.join(editDir(edit.id), "previews/v0.mp4"), "utf8");
+    };
+
+    // First step: cache miss -> fetches once and populates editor/cache/own/<sha>
+    expect(await runJob(mkPkg(), cachedOpts)).toBe("done");
+    expect(ownFetches).toBe(1);
+    expect(seenBytes).toBe(content.toString("utf8"));
+    expect(existsSync(path.join(ownCacheDir(), sha))).toBe(true);
+    // diff must never upload cached own files back to the server
+    const done1 = calls.find((c) => c.at === "done 11")!.body as WorkResult;
+    expect(done1.uploads.some((u) => u.includes("cache/own"))).toBe(false);
+
+    // Second step with same sha256: cache hit -> zero fetches
+    seenBytes = "";
+    expect(await runJob(mkPkg(), cachedOpts)).toBe("done");
+    expect(ownFetches).toBe(1);
+    expect(seenBytes).toBe(content.toString("utf8"));
+
+    // Corrupted cached file on disk: detected via hash check, deleted, and transparently refetched
+    writeFileSync(path.join(ownCacheDir(), sha), "corrupted-bytes-of-same-len!!!!");
+    expect(await runJob(mkPkg(), cachedOpts)).toBe("done");
+    expect(ownFetches).toBe(2);
+    expect(readFileSync(path.join(ownCacheDir(), sha), "utf8")).toBe(content.toString("utf8"));
+
+    // Corrupt server download fails hash verification and does not overwrite valid cache
+    rmSync(path.join(ownCacheDir(), sha), { force: true });
+    bodyToServe = Buffer.from("wrong-payload");
+    expect(await runJob(mkPkg(), cachedOpts)).toBe("failed");
+    expect(existsSync(path.join(ownCacheDir(), sha))).toBe(false);
+    expect((calls.filter((c) => c.at === "fail 11").at(-1)?.body as { error: string }).error).toMatch(/Hash mismatch/);
+
+    // Bounded LRU eviction by entry count and total bytes
+    rmSync(ownCacheDir(), { recursive: true, force: true });
+    mkdirSync(ownCacheDir(), { recursive: true });
+    const h1 = createHash("sha256").update("one").digest("hex");
+    const h2 = createHash("sha256").update("two").digest("hex");
+    const h3 = createHash("sha256").update("three").digest("hex");
+    for (const [idx, [h, data]] of ([
+      [h1, "1111111111"],
+      [h2, "2222222222"],
+      [h3, "3333333333"],
+    ] as const).entries()) {
+      const f = path.join(ownCacheDir(), h);
+      writeFileSync(f, data);
+      const t = new Date(1_700_000_000_000 + idx * 10_000);
+      utimesSync(f, t, t);
+    }
+    trimOwnCache(2, 1024);
+    expect(existsSync(path.join(ownCacheDir(), h1))).toBe(false);
+    expect(existsSync(path.join(ownCacheDir(), h2))).toBe(true);
+    expect(existsSync(path.join(ownCacheDir(), h3))).toBe(true);
+
+    trimOwnCache(10, 15);
+    expect(existsSync(path.join(ownCacheDir(), h2))).toBe(false);
+    expect(existsSync(path.join(ownCacheDir(), h3))).toBe(true);
+  });
 });

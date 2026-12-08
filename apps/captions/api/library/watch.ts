@@ -64,6 +64,10 @@ export const QUICK_SETTLE_MS = 5_000;
 const MAX_FOLDERS = 20;
 const GiB = 1024 ** 3;
 export const HASH_CONCURRENCY = 3;
+export const INGEST_CONCURRENCY = 3;
+export const LIBRARY_SCAN_CONCURRENCY = 3;
+export const STAT_FOLDER_CONCURRENCY = 4;
+export const STAT_FILE_CONCURRENCY = 16;
 const MAX_HASH_CACHE = 5_000;
 const WATCH_DEBOUNCE_MS = 500;
 const db = () => libraryDb();
@@ -133,6 +137,67 @@ async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item
     }
   };
   await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, () => worker()));
+}
+
+export interface BatchStatResult {
+  stats: Map<string, { size: number; mtimeMs: number } | null>;
+  foldersScanned: number;
+  statCalls: number;
+  skippedByDir: number;
+}
+
+const normEntryName = (name: string): string =>
+  process.platform === "darwin" || process.platform === "win32" ? name.toLowerCase() : name;
+
+/**
+ * Stats file paths grouped by parent folder:
+ * - Reads each unique parent directory once via `readdir()` (bounded by `folderConcurrency`).
+ * - Missing/unreadable folders (e.g. unplugged drive) resolve every path inside to `null` with zero `stat()` calls.
+ * - Filenames absent from the directory listing resolve to `null` without calling `stat()`.
+ * - Present files are `stat()`'d with bounded concurrency (`fileConcurrency`), deduplicating repeated paths.
+ */
+export async function batchStatByFolder(
+  paths: readonly string[],
+  opts: { folderConcurrency?: number; fileConcurrency?: number } = {},
+): Promise<BatchStatResult> {
+  const stats = new Map<string, { size: number; mtimeMs: number } | null>();
+  const byDir = new Map<string, { name: string; fullPath: string }[]>();
+  for (const p of paths) {
+    if (stats.has(p)) continue;
+    stats.set(p, null);
+    const dir = path.dirname(p);
+    const bucket = byDir.get(dir);
+    const item = { name: path.basename(p), fullPath: p };
+    if (bucket) bucket.push(item);
+    else byDir.set(dir, [item]);
+  }
+  let foldersScanned = 0;
+  let statCalls = 0;
+  let skippedByDir = 0;
+  const folderConcurrency = opts.folderConcurrency ?? STAT_FOLDER_CONCURRENCY;
+  const fileConcurrency = opts.fileConcurrency ?? STAT_FILE_CONCURRENCY;
+
+  await runBounded([...byDir.entries()], folderConcurrency, async ([dir, items]) => {
+    foldersScanned++;
+    const listing = await readdir(dir).catch(() => null);
+    if (!listing) {
+      skippedByDir += items.length;
+      return;
+    }
+    const present = new Set(listing.map(normEntryName));
+    const toStat: string[] = [];
+    for (const { name, fullPath } of items) {
+      if (present.has(normEntryName(name))) toStat.push(fullPath);
+      else skippedByDir++;
+    }
+    await runBounded(toStat, fileConcurrency, async (fullPath) => {
+      statCalls++;
+      const s = await stat(fullPath).catch(() => null);
+      stats.set(fullPath, s ? { size: s.size, mtimeMs: s.mtimeMs } : null);
+    });
+  });
+
+  return { stats, foldersScanned, statCalls, skippedByDir };
 }
 
 /**
@@ -437,7 +502,7 @@ async function scriptText(file: string): Promise<string | null> {
   );
 }
 
-/** One import at a time per library (the scan and the AI's imports alike): a check-then-insert never races another. */
+/** Serializes DB dedup and version commits per library so check-then-insert never races another file. */
 const queues = new Map<string, Promise<unknown>>();
 function serial<T>(libraryId: string, job: () => Promise<T>): Promise<T> {
   const run = (queues.get(libraryId) ?? Promise.resolve()).then(job, job);
@@ -447,30 +512,66 @@ function serial<T>(libraryId: string, job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Serializes concurrent operations on the exact same `(libraryId, file)` path while distinct files ingest in parallel. */
+const fileQueues = new Map<string, Promise<unknown>>();
+function serialFile<T>(key: string, job: () => Promise<T>): Promise<T> {
+  const run = (fileQueues.get(key) ?? Promise.resolve()).then(job, job);
+  const tail = run.catch(() => {});
+  fileQueues.set(key, tail);
+  void tail.then(() => fileQueues.get(key) === tail && fileQueues.delete(key));
+  return run;
+}
+
+function readSeenRow(libraryId: string, file: string, size: number, mtime: number, skipBrokenTrash?: boolean): {
+  seen: { size: number; mtime: number; version_id: string | null } | undefined;
+  unchanged: boolean;
+} {
+  const seen = db().prepare("SELECT size, mtime, version_id FROM watch_seen WHERE library_id = ? AND path = ?").get(libraryId, file) as
+    | { size: number; mtime: number; version_id: string | null }
+    | undefined;
+  if (seen && seen.size === size && seen.mtime === mtime) {
+    const brokenTrash =
+      skipBrokenTrash &&
+      seen.version_id &&
+      db().prepare(`SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND ${UNUSABLE_TRASH_SQL}`).get(seen.version_id);
+    if (!brokenTrash) return { seen, unchanged: true };
+  }
+  return { seen, unchanged: false };
+}
+
 /**
  * A file into the library once: one already taken at this size and mtime gives its version again (null when it was
  * never taken), anything else is ingested and remembered in `watch_seen`. `fresh` = whether it was ingested now.
+ * Heavy I/O (copying and hashing) runs concurrently across distinct files and libraries; only the final DB dedup and
+ * version commit acquires the per-library serial lock.
  */
-export function takeFile(libraryId: string, f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null; skipBrokenTrash?: boolean }, file: string, size: number, mtime: number): Promise<{ versionId: string | null; fresh: boolean }> {
-  return serial(libraryId, async () => {
-    const seen = db().prepare("SELECT size, mtime, version_id FROM watch_seen WHERE library_id = ? AND path = ?").get(libraryId, file) as
-      | { size: number; mtime: number; version_id: string | null }
-      | undefined;
-    if (seen && seen.size === size && seen.mtime === mtime) {
-      const brokenTrash =
-        f.skipBrokenTrash &&
-        seen.version_id &&
-        db().prepare(`SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND ${UNUSABLE_TRASH_SQL}`).get(seen.version_id);
-      if (!brokenTrash) return { versionId: seen.version_id, fresh: false };
+export function takeFile(
+  libraryId: string,
+  f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null; skipBrokenTrash?: boolean },
+  file: string,
+  size: number,
+  mtime: number,
+): Promise<{ versionId: string | null; fresh: boolean }> {
+  return serialFile(`${libraryId}\0${file}`, async () => {
+    const initial = readSeenRow(libraryId, file, size, mtime, f.skipBrokenTrash);
+    if (initial.unchanged) return { versionId: initial.seen!.version_id, fresh: false };
+    const prep = await prepareIngest(f, file, size, mtime);
+    try {
+      return await serial(libraryId, async () => {
+        const current = readSeenRow(libraryId, file, size, mtime, f.skipBrokenTrash);
+        if (current.unchanged) return { versionId: current.seen!.version_id, fresh: false };
+        const versionId = await commitIngest(libraryId, f, prep, size, current.seen?.version_id ?? null);
+        db()
+          .prepare(
+            `INSERT INTO watch_seen (library_id, path, size, mtime, version_id) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (library_id, path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, version_id = excluded.version_id`,
+          )
+          .run(libraryId, file, size, mtime, versionId);
+        return { versionId, fresh: true };
+      });
+    } finally {
+      await rm(prep.staged, { force: true });
     }
-    const versionId = await ingest(libraryId, f, file, size, seen?.version_id ?? null);
-    db()
-      .prepare(
-        `INSERT INTO watch_seen (library_id, path, size, mtime, version_id) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (library_id, path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, version_id = excluded.version_id`,
-      )
-      .run(libraryId, file, size, mtime, versionId);
-    return { versionId, fresh: true };
   });
 }
 
@@ -882,15 +983,22 @@ export async function filesIn(root: string, keepOut: string[] = [], media: Stora
   });
 }
 
-/** A file of a copied folder: copied into place first, then read in place there like any referenced file. */
-async function ingestCopy(libraryId: string, f: WatchFolder & { copyTo?: string }, file: string, size: number, priorVersion: string | null): Promise<string> {
-  const copy = await copyInto(f.path, f.copyTo!, file, size);
-  return ingest(libraryId, { ...f, copyTo: undefined }, copy, size, priorVersion);
+interface PreparedIngest {
+  file: string;
+  mode: WatchFolder["mode"];
+  staged: string;
+  sha256: string;
+  quick: string | null;
 }
 
-/** One file into the library: a new asset, or version n+1 of the asset this path made before. Returns the version id. */
-async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null; skipBrokenTrash?: boolean }, file: string, size: number, priorVersion: string | null): Promise<string> {
-  if (f.mode === "reference" && f.copyTo) return ingestCopy(libraryId, f, file, size, priorVersion);
+/** Phase 1 of ingest (concurrent I/O): copies into place/staging and computes sha256 + quick fingerprint. */
+async function prepareIngest(
+  f: WatchFolder & { copyTo?: string },
+  file: string,
+  size: number,
+  mtime: number,
+): Promise<PreparedIngest> {
+  const target = f.mode === "reference" && f.copyTo ? await copyInto(f.path, f.copyTo, file, size) : file;
   await mkdir(stagingDir(), { recursive: true });
   const staged = path.join(stagingDir(), `watch-${randomUUID()}`);
   try {
@@ -898,70 +1006,83 @@ async function ingest(libraryId: string, f: WatchFolder & { blur?: Blur | null; 
     let quick: string | null;
     if (f.mode === "copy") {
       if ((await freeBytes(stagingDir())) - size < diskReserve()) throw new Error("Not enough free disk space to copy it");
-      await copyFile(file, staged);
+      await copyFile(target, staged);
       const [h, q] = await Promise.all([sha256File(staged), quickPrint(staged)]);
       sha256 = h;
       quick = q ?? null;
     } else {
-      const hashed = await hashFileCached(file);
+      const hashed = await hashFileCached(target, target === file ? { size, mtime } : undefined);
       sha256 = hashed.sha256;
       quick = hashed.quick;
     }
-    const dup = db()
-      .prepare(
-        `SELECT v.id, v.asset_id, v.state, v.source_key, v.source_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-         WHERE a.library_id = ? AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?))
-           ${f.skipBrokenTrash ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
-         ORDER BY a.trashed_at IS NOT NULL, v.state = 'missing' DESC, v.created_at LIMIT 1`,
-      )
-      .get(libraryId, sha256, quick, size) as { id: string; asset_id: string; state: string; source_key: string; source_path: string | null } | undefined;
-    // the same file read where it is (outside a left-out folder: filesIn and in-place keep those out): one hidden while it
-    // waited is here after all
-    if (dup) showHidden(dup.asset_id);
-    // a referenced file gone from its path, here now (moved or renamed): it reads it here, and refreshMissing brings it back
-    if (dup?.state === "missing" && dup.source_path && f.mode === "reference") await pointSource(dup.id, dup.source_key, file);
-    // already in the library (a browser upload of it, the same file in another folder), or in its trash: it stays there
-    if (dup) return dup.id;
-
-    const prior = priorVersion
-      ? (db()
-          .prepare("SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL")
-          .get(priorVersion, libraryId) as { id: string } | undefined)
-      : undefined;
-    const versionId = randomUUID();
-    const sourceKey = `libraries/${libraryId}/v/${versionId}/source`;
-    // Note: reference = a link under the blob key, so the worker and media routes read it like any blob; a remote
-    // store (S3) can't hold a link, and hosted servers don't watch folders
-    if (f.mode === "reference") await symlink(file, staged);
-    await blobs.put(sourceKey, staged); // a rename: same disk as the blobs
-    const d = db();
-    d.exec("BEGIN IMMEDIATE");
-    try {
-      recordVersion(d, {
-        libraryId,
-        assetId: prior?.id,
-        versionId,
-        sourceKey,
-        sourcePath: f.mode === "reference" ? file : null,
-        filename: file,
-        size,
-        sha256,
-        by: f.addedBy,
-        collectionId: prior ? null : f.collectionId, // a new version stays where the asset is
-        blur: f.blur ?? blurAtIntake(f.addedBy, libraryId, undefined, f.collectionId), // a file picked by hand (in-place) carries the import's answer; a watched Finals folder's is kept as filmed where its sender may keep one
-        proxy: f.proxy ?? null,
-      });
-      d.exec("COMMIT");
-    } catch (e) {
-      d.exec("ROLLBACK");
-      await blobs.delete(sourceKey);
-      throw e;
-    }
-    wakeWorker();
-    return versionId;
-  } finally {
-    await rm(staged, { force: true });
+    return { file: target, mode: f.mode, staged, sha256, quick };
+  } catch (e) {
+    await rm(staged, { force: true }).catch(() => {});
+    throw e;
   }
+}
+
+/** Phase 2 of ingest (serialized per library): deduplicates by sha256/quick, links blob, and records the version atomically. */
+async function commitIngest(
+  libraryId: string,
+  f: WatchFolder & { blur?: Blur | null; proxy?: ProxyAnswer | null; skipBrokenTrash?: boolean },
+  prep: PreparedIngest,
+  size: number,
+  priorVersion: string | null,
+): Promise<string> {
+  const { file, mode, staged, sha256, quick } = prep;
+  const dup = db()
+    .prepare(
+      `SELECT v.id, v.asset_id, v.state, v.source_key, v.source_path FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+       WHERE a.library_id = ? AND (v.sha256 = ? OR (v.quick = ? AND v.bytes = ?))
+         ${f.skipBrokenTrash ? `AND NOT ${UNUSABLE_TRASH_SQL}` : ""}
+       ORDER BY a.trashed_at IS NOT NULL, v.state = 'missing' DESC, v.created_at LIMIT 1`,
+    )
+    .get(libraryId, sha256, quick, size) as { id: string; asset_id: string; state: string; source_key: string; source_path: string | null } | undefined;
+  // the same file read where it is (outside a left-out folder: filesIn and in-place keep those out): one hidden while it
+  // waited is here after all
+  if (dup) showHidden(dup.asset_id);
+  // a referenced file gone from its path, here now (moved or renamed): it reads it here, and refreshMissing brings it back
+  if (dup?.state === "missing" && dup.source_path && mode === "reference") await pointSource(dup.id, dup.source_key, file);
+  // already in the library (a browser upload of it, the same file in another folder), or in its trash: it stays there
+  if (dup) return dup.id;
+
+  const prior = priorVersion
+    ? (db()
+        .prepare("SELECT a.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.library_id = ? AND a.trashed_at IS NULL")
+        .get(priorVersion, libraryId) as { id: string } | undefined)
+    : undefined;
+  const versionId = randomUUID();
+  const sourceKey = `libraries/${libraryId}/v/${versionId}/source`;
+  // Note: reference = a link under the blob key, so the worker and media routes read it like any blob; a remote
+  // store (S3) can't hold a link, and hosted servers don't watch folders
+  if (mode === "reference") await symlink(file, staged);
+  await blobs.put(sourceKey, staged); // a rename: same disk as the blobs
+  const d = db();
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    recordVersion(d, {
+      libraryId,
+      assetId: prior?.id,
+      versionId,
+      sourceKey,
+      sourcePath: mode === "reference" ? file : null,
+      filename: file,
+      size,
+      sha256,
+      by: f.addedBy,
+      collectionId: prior ? null : f.collectionId, // a new version stays where the asset is
+      blur: f.blur ?? blurAtIntake(f.addedBy, libraryId, undefined, f.collectionId), // a file picked by hand (in-place) carries the import's answer; a watched Finals folder's is kept as filmed where its sender may keep one
+      proxy: f.proxy ?? null,
+    });
+    d.exec("COMMIT");
+  } catch (e) {
+    d.exec("ROLLBACK");
+    await blobs.delete(sourceKey);
+    throw e;
+  }
+  wakeWorker();
+  return versionId;
 }
 
 /**
@@ -1149,8 +1270,9 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
       walked.set(folderKey, { files: files.length, adding });
     };
     const waiting = new Set<string>();
+    const { stats: fileStats } = await batchStatByFolder(files);
     for (const file of files) {
-      const s = await stat(file).catch(() => null);
+      const s = fileStats.get(file);
       if (!s) continue;
       const size = s.size;
       const mtime = Math.floor(s.mtimeMs);
@@ -1169,7 +1291,7 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
       if (!p || p.size !== size || p.mtime !== mtime) pending.set(key, { size, mtime, since: now });
     }
     count(waiting.size);
-    // the count first (a folder just chosen says at once how many clips it holds), then the files one by one
+    // the count first (a folder just chosen says at once how many clips it holds), then the files as each comes in
     if (!before || before.files !== files.length || before.adding !== adding) tell(libraryId);
     const settled: { file: string; key: string; size: number; mtime: number }[] = [];
     for (const file of waiting) {
@@ -1185,17 +1307,19 @@ async function scanFolders(libraryId: string, now: number, folders: WatchFolder[
         await hashFileCached(item.file, { size: item.size, mtime: item.mtime }).catch(() => {});
       });
     }
-    for (const item of settled) {
+    if (settled.length) {
       takingClips.add(libraryId);
-      try {
-        // through the same queue as the AI's imports, which may have taken this file meanwhile
-        if ((await takeFile(libraryId, f, item.file, item.size, item.mtime)).fresh) took++;
-      } catch (e) {
-        stuck.add(item.key);
-        console.error("[library] watch:", item.file, e instanceof Error ? e.message : e); // tried again once it settles again
-      }
-      count(adding - 1);
-      tell(libraryId);
+      await runBounded(settled, INGEST_CONCURRENCY, async (item) => {
+        try {
+          // through the same queue as the AI's imports, which may have taken this file meanwhile
+          if ((await takeFile(libraryId, f, item.file, item.size, item.mtime)).fresh) took++;
+        } catch (e) {
+          stuck.add(item.key);
+          console.error("[library] watch:", item.file, e instanceof Error ? e.message : e); // tried again once it settles again
+        }
+        count(adding - 1);
+        tell(libraryId);
+      });
     }
   }
   // a file moved, removed or in a folder this pass did not read is not waiting any more: its settle timer and failed mark go
@@ -1245,9 +1369,11 @@ async function refreshMissing(): Promise<void> {
   const refs = db()
     .prepare("SELECT v.id, v.state, v.source_path, v.created_by, a.library_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.source_path IS NOT NULL AND a.trashed_at IS NULL")
     .all() as { id: string; state: string; source_path: string; created_by: string; library_id: string }[];
+  if (!refs.length) return;
+  const { stats } = await batchStatByFolder(refs.map((v) => v.source_path));
   let woken = false;
   for (const v of refs) {
-    const st = await stat(v.source_path).catch(() => null);
+    const st = stats.get(v.source_path) ?? null;
     const there = !!st;
     serverPlace(v.id, v.created_by, v.source_path, st);
     if (!there && v.state !== "missing") {
@@ -1284,9 +1410,9 @@ export async function scanWatchFolders(now = Date.now()): Promise<number> {
   watchedFolders.clear();
   for (const [id, list] of lists) watchedFolders.set(id, new Set(list.map((f) => f.path)));
   let took = 0;
-  // ponytail: one file at a time, outside the job queue (an ingest has no version yet); per-library workers if it lags
-  for (const [id, list] of lists) took += await scanLibrary(id, now, list);
-  // ponytail: stats every referenced file each pass; fine to tens of thousands, batch by folder past that
+  await runBounded([...lists.entries()], LIBRARY_SCAN_CONCURRENCY, async ([id, list]) => {
+    took += await scanLibrary(id, now, list);
+  });
   await refreshMissing();
   // a clip hidden on a computer that stopped reporting goes to the trash (report.ts settleSilent)
   for (const l of await settleSilent(now)) libraryChanged(l);

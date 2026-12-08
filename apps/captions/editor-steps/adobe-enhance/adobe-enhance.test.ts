@@ -127,4 +127,89 @@ describe("Adobe Enhance Speech", () => {
     expect((await app.request("/api/x/adobe-enhance", { headers: admin })).status).toBe(403);
     expect((await get("/api/enhance/availability")).adobespeech).toBe(false);
   });
+
+  it("serializes same-account Chrome runs while running distinct accounts concurrently up to the pool cap", async () => {
+    const { adobeChromeConcurrency, chromePool, createAccountChromePool, signOut } = await import("./engine");
+    expect(adobeChromeConcurrency(undefined)).toBe(2);
+    expect(adobeChromeConcurrency("0")).toBe(2);
+    expect(adobeChromeConcurrency("4")).toBe(4);
+    expect(adobeChromeConcurrency("99")).toBe(8);
+
+    const pool = createAccountChromePool(2);
+    const events: string[] = [];
+    let peak = 0;
+    const defer = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+    const gateA1 = defer();
+    const gateB1 = defer();
+    const gateC1 = defer();
+
+    const a1 = pool.run("alice", async () => {
+      events.push("alice:1:start");
+      peak = Math.max(peak, pool.activeCount);
+      await gateA1.promise;
+      events.push("alice:1:end");
+    });
+    // Same account must wait for alice:1 even though a second pool slot is free.
+    const a2 = pool.run("alice", async () => {
+      events.push("alice:2:start");
+      peak = Math.max(peak, pool.activeCount);
+      events.push("alice:2:end");
+    });
+    // Distinct account uses the second pool slot concurrently with alice:1.
+    const b1 = pool.run("bob", async () => {
+      events.push("bob:1:start");
+      peak = Math.max(peak, pool.activeCount);
+      await gateB1.promise;
+      events.push("bob:1:end");
+    });
+    // Third distinct account queues until one of the 2 pool slots frees up.
+    const c1 = pool.run("carol", async () => {
+      events.push("carol:1:start");
+      peak = Math.max(peak, pool.activeCount);
+      await gateC1.promise;
+      events.push("carol:1:end");
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["alice:1:start", "bob:1:start"]);
+    expect(pool.isActive("alice")).toBe(true);
+    expect(pool.isActive("bob")).toBe(true);
+    expect(pool.isActive("carol")).toBe(false);
+    expect(pool.activeCount).toBe(2);
+
+    // Releasing bob frees a slot for carol while alice:2 stays serialized behind alice:1.
+    gateB1.resolve();
+    await b1;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["alice:1:start", "bob:1:start", "bob:1:end", "carol:1:start"]);
+    expect(pool.activeCount).toBe(2);
+
+    // Releasing alice:1 lets alice:2 wait for a slot; releasing carol lets alice:2 finish.
+    gateA1.resolve();
+    await a1;
+    gateC1.resolve();
+    await Promise.all([a2, c1]);
+    expect(peak).toBe(2);
+    expect(pool.activeCount).toBe(0);
+    expect(events.indexOf("alice:1:end")).toBeLessThan(events.indexOf("alice:2:start"));
+
+    // Errors on one account do not wedge subsequent runs on that account.
+    await expect(pool.run("alice", async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(await pool.run("alice", async () => "ok")).toBe("ok");
+
+    // Per-account signOut blocks only the account holding Chrome, not an idle account.
+    const hold = defer();
+    const activeRun = chromePool.run("admin", async () => {
+      await hold.promise;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(signOut("admin")).toBe("Adobe is open in Chrome now. Try again when it is done.");
+    expect(signOut("member")).toBeNull();
+    hold.resolve();
+    await activeRun;
+  });
 });

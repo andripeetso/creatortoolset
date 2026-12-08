@@ -51,22 +51,151 @@ const variantOf = (job: Pick<JobRow, "version_id">) => {
   return vid.slice(vid.indexOf(":") + 1);
 };
 
-/** How well computer `d` can take `job`: 3 has every file, 2 gets the rest as the server's proxies, 0 never. */
-export function rankFor(d: Device, job: Pick<JobRow, "kind" | "version_id" | "actor">, rows: FileRow[], folders: StorageFolder[]): number {
+/**
+ * Per-tick memoization of placement and ranking inputs: avoids re-querying devices, folders, workspace settings,
+ * edit JSON, and job files when scanning a long queue of waiting steps in one idle tick or claim pass.
+ */
+export interface PlacementMemo {
+  off(owner: string): Set<string>;
+  workspace(versionId: string | null): string | null;
+  workspaceIds(versionId: string | null): string[];
+  serverWorks(ws: string | null, actor: string | null): boolean;
+  serverWeight(actor: string | null): number;
+  serverPreferred(ws: string | null, actor: string | null): boolean;
+  downloadsAllow(actor: string): (libraryId: string) => boolean;
+  files(job: Pick<JobRow, "kind" | "version_id">): FileRow[];
+  folders(actor: string, device: Device): StorageFolder[];
+  onlinePool(actor: string, wsIds: string[]): Device[];
+  edit(editId: string): ReturnType<typeof readEdit>;
+  postStep(editId: string): ReturnType<typeof readStep>;
+  rank(d: Device, job: Pick<JobRow, "kind" | "version_id" | "actor">, rows: FileRow[], folders: StorageFolder[]): number;
+  serverMayTake(job: JobRow): boolean;
+  /** Counters for diagnostics and unit tests verifying deduplication within a tick. */
+  readonly stats: { hits: number; misses: number };
+}
+
+function memoize<K, V>(map: Map<K, V>, key: K, compute: () => V, stats: { hits: number; misses: number }): V {
+  if (map.has(key)) {
+    stats.hits++;
+    return map.get(key)!;
+  }
+  stats.misses++;
+  const v = compute();
+  map.set(key, v);
+  return v;
+}
+
+export function createPlacementMemo(): PlacementMemo {
+  const stats = { hits: 0, misses: 0 };
+  const offMap = new Map<string, Set<string>>();
+  const wsMap = new Map<string, string | null>();
+  const wsIdsMap = new Map<string, string[]>();
+  const worksMap = new Map<string, boolean>();
+  const weightMap = new Map<string, number>();
+  const prefMap = new Map<string, boolean>();
+  const allowMap = new Map<string, (libraryId: string) => boolean>();
+  const filesMap = new Map<string, FileRow[]>();
+  const foldersMap = new Map<string, StorageFolder[]>();
+  const poolMap = new Map<string, Device[]>();
+  const editMap = new Map<string, ReturnType<typeof readEdit>>();
+  const postStepMap = new Map<string, ReturnType<typeof readStep>>();
+  const rankMap = new Map<string, number>();
+  const mayTakeMap = new Map<string, boolean>();
+
+  const memo: PlacementMemo = {
+    stats,
+    off: (owner) => memoize(offMap, owner, () => offOf(owner), stats),
+    workspace: (versionId) => memoize(wsMap, versionId ?? "", () => stepWorkspace(versionId), stats),
+    workspaceIds: (versionId) => memoize(wsIdsMap, versionId ?? "", () => stepWorkspaceIds(versionId), stats),
+    serverWorks: (ws, actor) => memoize(worksMap, `${ws ?? ""}\0${actor ?? ""}`, () => serverWorks(ws, actor), stats),
+    serverWeight: (actor) => memoize(weightMap, actor ?? "", () => serverWeight(actor), stats),
+    serverPreferred: (ws, actor) => memoize(prefMap, `${ws ?? ""}\0${actor ?? ""}`, () => serverPreferred(ws, actor), stats),
+    downloadsAllow: (actor) => memoize(allowMap, actor, () => downloadsAllowFor(actor), stats),
+    files: (job) => memoize(filesMap, `${job.kind}\0${job.version_id ?? ""}`, () => jobFiles(job), stats),
+    folders: (actor, device) => memoize(foldersMap, `${actor}\0${device.id}`, () => foldersForDevice(actor, device), stats),
+    onlinePool: (actor, wsIds) =>
+      memoize(
+        poolMap,
+        `${actor}\0${wsIds.join(",")}`,
+        () => {
+          const off = memo.off(actor);
+          return devicesForActor(actor, wsIds, (x) => isOnline(x.id) && works(x) && !off.has(x.id) && !memo.off(x.owner).has(x.id));
+        },
+        stats,
+      ),
+    edit: (editId) => memoize(editMap, editId, () => readEdit(editId), stats),
+    postStep: (editId) => memoize(postStepMap, editId, () => readStep(editId, "post"), stats),
+    rank: (d, job, rows, folders) =>
+      memoize(rankMap, `${d.id}\0${job.kind}\0${job.version_id ?? ""}\0${job.actor ?? ""}`, () => computeRankFor(d, job, rows, folders, memo), stats),
+    serverMayTake: (job) =>
+      memoize(
+        mayTakeMap,
+        `${job.kind}\0${job.version_id ?? ""}\0${job.actor ?? ""}`,
+        () =>
+          mayRunHere({
+            reads: placeOf(job) === "computer",
+            open: () => serverOpen(job, memo),
+            first: () => serverFirst(job, memo.files(job), memo),
+            computer: () => computerCanTake(job, memo),
+          }) === "server",
+        stats,
+      ),
+  };
+  return memo;
+}
+
+let activeTickMemo: PlacementMemo | null = null;
+
+/** Clears the synchronous tick memo immediately (used by tests that mutate state without awaiting a microtask). */
+export function resetPlacementTickMemo(): void {
+  activeTickMemo = null;
+}
+
+function currentTickMemo(): PlacementMemo {
+  if (!activeTickMemo) {
+    activeTickMemo = createPlacementMemo();
+    queueMicrotask(() => {
+      activeTickMemo = null;
+    });
+  }
+  return activeTickMemo;
+}
+
+function computeRankFor(
+  d: Device,
+  job: Pick<JobRow, "kind" | "version_id" | "actor">,
+  rows: FileRow[],
+  folders: StorageFolder[],
+  memo?: PlacementMemo,
+): number {
   if (!works(d)) return 0;
   // the same rule as the AI Editor's placement (reach.ts atFor): a server copy only when the server won't run it and Downloads allows
-  const serverRuns = serverOpen(job);
-  const allows = downloadsAllowFor(job.actor ?? d.owner);
+  const serverRuns = serverOpen(job, memo);
+  const actor = job.actor ?? d.owner;
+  const allows = memo ? memo.downloadsAllow(actor) : downloadsAllowFor(actor);
   const at = rows.map((r) => atFor(r, d.id, folders, allows, serverRuns));
   if (job.kind === "post") {
     // a plug-in step it lacks would be skipped, and the cut go out without it (post.ts): never
-    if ((readEdit(editOf(job))?.steps ?? []).some((s) => !d.work!.steps.includes(s.id))) return 0;
+    const edit = memo ? memo.edit(editOf(job)) : readEdit(editOf(job));
+    if ((edit?.steps ?? []).some((s) => !d.work!.steps.includes(s.id))) return 0;
     // post rewrites the originals: only a computer that has every one
     return at.every((f) => f && "path" in f) ? 3 : 0;
   }
   // a preview plays the post copies, which stay on the computer that made them
-  const on = job.kind === "preview" ? (readStep(editOf(job), "post")?.[variantOf(job)] as { on?: string } | undefined)?.on : undefined;
+  const postStep = job.kind === "preview" ? (memo ? memo.postStep(editOf(job)) : readStep(editOf(job), "post")) : undefined;
+  const on = (postStep?.[variantOf(job)] as { on?: string } | undefined)?.on;
   return on && on !== d.id ? 0 : rankOf(at);
+}
+
+/** How well computer `d` can take `job`: 3 has every file, 2 gets the rest as the server's proxies, 0 never. */
+export function rankFor(
+  d: Device,
+  job: Pick<JobRow, "kind" | "version_id" | "actor">,
+  rows: FileRow[],
+  folders: StorageFolder[],
+  memo?: PlacementMemo,
+): number {
+  return memo ? memo.rank(d, job, rows, folders) : computeRankFor(d, job, rows, folders);
 }
 
 /**
@@ -78,30 +207,38 @@ export async function fitsWork(d: Device, now = Date.now()): Promise<(job: JobRo
   const full = deviceOf(d.id) ?? d;
   const shared = isSharedDevice(full);
   const balance = await readBalance(full.owner);
+  const memo = createPlacementMemo();
   // the one asking has a free slot, whatever the list says
-  const off = offOf(full.owner);
+  const off = memo.off(full.owner);
   // a peer that has not asked for work lately (its worker stopped) holds no step back
   const ownPeers = computers(full.owner)
     .filter((c) => c.x.id === full.id || (c.free && claimsFresh(c.x, now)))
     .map((c) => (c.x.id === full.id ? full : c.x))
     .filter((x) => works(x) && !off.has(x.id));
+  const sharedPeersCache = new Map<string, Device[]>();
   const serverFree = !libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE state = 'running' AND device IS NULL").get();
   return (job) => {
     if (placeOf(job) !== "computer") return false;
-    const wsIds = stepWorkspaceIds(job.version_id);
+    const wsIds = memo.workspaceIds(job.version_id);
     if (!canClaimFor(full, { actor: job.actor, workspaceIds: wsIds })) return false;
     // the person prefers the server: it goes there first, and to a computer only while the server is busy
-    const rows = jobFiles(job);
-    if (serverFree && serverFirst(job, rows)) return false;
+    const rows = memo.files(job);
+    if (serverFree && serverFirst(job, rows, memo)) return false;
     const actor = job.actor ?? full.owner;
-    const peers =
-      shared && actor !== full.owner
-        ? computers(actor, wsIds)
-            .filter((c) => c.x.id === full.id || (c.free && claimsFresh(c.x, now)))
-            .map((c) => (c.x.id === full.id ? full : c.x))
-            .filter((x) => works(x) && !offOf(x.owner).has(x.id))
-        : ownPeers;
-    const ranked = peers.map((x) => ({ x, r: rankFor(x, job, rows, foldersForDevice(actor, x)) }));
+    let peers = ownPeers;
+    if (shared && actor !== full.owner) {
+      const key = `${actor}\0${wsIds.join(",")}`;
+      let cached = sharedPeersCache.get(key);
+      if (!cached) {
+        cached = computers(actor, wsIds)
+          .filter((c) => c.x.id === full.id || (c.free && claimsFresh(c.x, now)))
+          .map((c) => (c.x.id === full.id ? full : c.x))
+          .filter((x) => works(x) && !memo.off(x.owner).has(x.id));
+        sharedPeersCache.set(key, cached);
+      }
+      peers = cached;
+    }
+    const ranked = peers.map((x) => ({ x, r: rankFor(x, job, rows, memo.folders(actor, x), memo) }));
     const mine = ranked.find((p) => p.x.id === full.id)?.r ?? 0;
     const top = Math.max(0, ...ranked.map((p) => p.r));
     if (!mine || mine < top) return false;
@@ -113,36 +250,42 @@ export async function fitsWork(d: Device, now = Date.now()): Promise<(job: JobRo
 }
 
 /** One of the asker's personal or shared workspace/org computers that can take this step is online (busy or not): the server's loop leaves it to that one. */
-export function computerCanTake(job: JobRow): boolean {
+export function computerCanTake(job: JobRow, memo?: PlacementMemo): boolean {
   if (!job.actor) return false;
-  const off = offOf(job.actor);
-  const wsIds = stepWorkspaceIds(job.version_id);
-  const pool = devicesForActor(job.actor, wsIds, (x) => isOnline(x.id) && works(x) && !off.has(x.id) && !offOf(x.owner).has(x.id));
+  const wsIds = memo ? memo.workspaceIds(job.version_id) : stepWorkspaceIds(job.version_id);
+  const pool = memo
+    ? memo.onlinePool(job.actor, wsIds)
+    : (() => {
+        const off = offOf(job.actor!);
+        return devicesForActor(job.actor!, wsIds, (x) => isOnline(x.id) && works(x) && !off.has(x.id) && !offOf(x.owner).has(x.id));
+      })();
   if (!pool.length) return false;
-  const rows = jobFiles(job);
-  return pool.some((x) => rankFor(x, job, rows, foldersForDevice(job.actor!, x)) > 0);
+  const rows = memo ? memo.files(job) : jobFiles(job);
+  return pool.some((x) => rankFor(x, job, rows, memo ? memo.folders(job.actor!, x) : foldersForDevice(job.actor!, x), memo) > 0);
 }
 
 /**
  * What the server's own loop may take: a step that reads no video or sound; else, where its video work is on for the
  * step (server-work.ts) and the person did not set the server to Off, one they prefer it for or no computer of theirs
- * can take now.
+ * can take now. Placement and ranking inputs are memoized per synchronous tick (or caller-supplied `memo`).
  */
-// ponytail: placed and ranked again per queued step on each idle tick; cache per tick if long queues of waiting steps appear
-export const serverMayTake = (job: JobRow): boolean =>
-  mayRunHere({
-    reads: placeOf(job) === "computer",
-    open: () => serverOpen(job),
-    first: () => serverFirst(job, jobFiles(job)),
-    computer: () => computerCanTake(job),
-  }) === "server";
+export const serverMayTake = (job: JobRow, memo?: PlacementMemo): boolean =>
+  (memo ?? currentTickMemo()).serverMayTake(job);
 
 /** The person prefers the server for this step and it has every file (an upload or its proxy): it goes there first. */
-const serverFirst = (job: JobRow, rows: FileRow[]): boolean =>
-  serverPreferred(stepWorkspace(job.version_id), job.actor) && rows.every((r) => !r.source_key.startsWith("mac:") || !!r.proxy);
+const serverFirst = (job: JobRow, rows: FileRow[], memo?: PlacementMemo): boolean => {
+  const ws = memo ? memo.workspace(job.version_id) : stepWorkspace(job.version_id);
+  const preferred = memo ? memo.serverPreferred(ws, job.actor) : serverPreferred(ws, job.actor);
+  return preferred && rows.every((r) => !r.source_key.startsWith("mac:") || !!r.proxy);
+};
 
 /** The server may run this video step at all: its video work is on for it, and the asker has not set it to Off. */
-export const serverOpen = (job: Pick<JobRow, "version_id" | "actor">): boolean => serverWorks(stepWorkspace(job.version_id), job.actor) && serverWeight(job.actor) > 0;
+export const serverOpen = (job: Pick<JobRow, "version_id" | "actor">, memo?: PlacementMemo): boolean => {
+  const ws = memo ? memo.workspace(job.version_id) : stepWorkspace(job.version_id);
+  const ok = memo ? memo.serverWorks(ws, job.actor) : serverWorks(ws, job.actor);
+  const weight = memo ? memo.serverWeight(job.actor) : serverWeight(job.actor);
+  return ok && weight > 0;
+};
 
 /** Whether a step waits that computer `d` would be handed by a work claim now: what its device runner's long poll is told. */
 export async function workWaits(d: Device, now = Date.now()): Promise<boolean> {

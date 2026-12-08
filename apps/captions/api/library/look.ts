@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { copyFile, link, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { IndexShot } from "../../contracts/edit-plan";
 import { LOOK_LEVELS, STRETCH_TAGS, STRETCH_TEXT_MAX, type CameraMove, type LookLevel } from "../../contracts/library";
 import type { InferenceSession } from "onnxruntime-node";
@@ -837,6 +839,169 @@ export async function stretchSheet(src: string, stretches: { a: number; b: numbe
     await ffmpegTo(out, [...rows.flatMap((p) => ["-i", p]), ...stack, "-frames:v", "1", "-q:v", "4"]);
   } finally {
     await Promise.all(rows.map((p) => rm(p, { force: true })));
+  }
+}
+
+export const SEQUENTIAL_MIN_FRAMES = 24;
+export const SEQUENTIAL_MAX_GAP_S = 15;
+
+/**
+ * True when single-pass sequential decoding beats per-frame seeking:
+ * requires at least `SEQUENTIAL_MIN_FRAMES` requested frames and average spacing <= `SEQUENTIAL_MAX_GAP_S` seconds
+ * (sparse requests on long recordings keep fast keyframe seeking).
+ */
+export function shouldUseSequentialDecode(stretchCount: number, duration: number): boolean {
+  const totalFrames = stretchCount * STRETCH_FRAMES;
+  if (totalFrames < SEQUENTIAL_MIN_FRAMES) return false;
+  if (!Number.isFinite(duration) || duration <= 0) return true;
+  return duration / totalFrames <= SEQUENTIAL_MAX_GAP_S;
+}
+
+function sumBalanced(terms: string[]): string {
+  if (!terms.length) return "0";
+  let cur = terms;
+  while (cur.length > 1) {
+    const next: string[] = [];
+    for (let i = 0; i < cur.length; i += 2) {
+      next.push(i + 1 < cur.length ? `(${cur[i]}+${cur[i + 1]})` : cur[i]!);
+    }
+    cur = next;
+  }
+  return cur[0]!;
+}
+
+/** Builds a balanced ffmpeg `select` expression selecting the first decoded frame at or after each sorted timestamp. */
+function buildSelectExpr(sortedTargets: readonly number[]): string {
+  const terms = sortedTargets.map((t) => {
+    const s = t.toFixed(3);
+    return t <= 0.001 ? "isnan(prev_t)" : `(gte(t,${s})*(isnan(prev_t)+lt(prev_t,${s})))`;
+  });
+  return sumBalanced(terms);
+}
+
+/** Extracts selected frames in a single sequential ffmpeg pass and parses each output frame's PTS from `showinfo`. */
+function decodeSelectedSequential(src: string, filterScript: string, outPattern: string): Promise<number[]> {
+  return ffmpegSlot(
+    () =>
+      new Promise<number[]>((resolve, reject) => {
+        const p = spawn(ffmpegCommand(), [
+          "-hide_banner", "-loglevel", "info", "-y",
+          "-threads", "2",
+          "-i", src,
+          "-an", "-sn", "-dn",
+          "-vsync", "vfr",
+          "-filter_script:v", filterScript,
+          outPattern,
+        ]);
+        const pts: number[] = [];
+        let tail = "";
+        let buf = "";
+        const scan = (chunk: string) => {
+          buf += chunk;
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            const m = /\bpts_time:([0-9]+(?:\.[0-9]+)?)\b/.exec(line);
+            if (m && line.includes("showinfo")) pts.push(Number(m[1]));
+          }
+        };
+        p.stderr.on("data", (d: Buffer) => {
+          const s = d.toString();
+          tail = (tail + s).slice(-4000);
+          scan(s);
+        });
+        p.on("error", reject);
+        p.on("close", (code) => {
+          if (buf) scan("\n");
+          if (code === 0) resolve(pts);
+          else reject(new Error(tail.trim() || `ffmpeg exited ${code}`));
+        });
+      }),
+    false,
+  );
+}
+
+function closestExtractedFrame(extracted: readonly { file: string; pts: number }[], target: number): string {
+  let lo = 0;
+  let hi = extracted.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (extracted[mid]!.pts < target - 0.02) lo = mid + 1;
+    else hi = mid;
+  }
+  const cand = extracted[lo]!;
+  if (lo > 0) {
+    const prev = extracted[lo - 1]!;
+    if (Math.abs(prev.pts - target) < Math.abs(cand.pts - target)) return prev.file;
+  }
+  return cand.file;
+}
+
+/**
+ * Generates all stretch sheets (`outs[k]` for chunk `k` of up to `SHEET_STRETCHES` stretches) in a single sequential
+ * decode pass over `src`, matching `stretchSheet`'s exact tile count, cell dimensions, white padding, and JPEG quality.
+ */
+export async function stretchSheetsSequential(
+  src: string,
+  stretches: readonly { a: number; b: number }[],
+  duration: number,
+  landscape: boolean,
+  outs: readonly string[],
+): Promise<void> {
+  if (!stretches.length || !outs.length) return;
+  const [w, h] = landscape ? [FRAME_W, FRAME_H] : [FRAME_H, FRAME_W];
+  const cols = landscape ? STRETCH_COLS.landscape : STRETCH_COLS.portrait;
+  const across = cols * STRETCH_FRAMES;
+  const cell = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w + 8}:${h + 8}:(ow-iw)/2:(oh-ih)/2:white,setsar=1`;
+
+  const allTimes = stretches.flatMap((s) => stretchTimes(s, duration));
+  const sorted = [...allTimes].sort((a, b) => a - b);
+  const targets: number[] = [];
+  for (const t of sorted) {
+    if (!targets.length || t - targets.at(-1)! >= 0.001) targets.push(t);
+  }
+
+  const workDir = path.join(path.dirname(outs[0]!), `.seq-${randomUUID()}`);
+  const framesDir = path.join(workDir, "frames");
+  const filterFile = path.join(workDir, "filter.txt");
+  await mkdir(framesDir, { recursive: true });
+  try {
+    const selectExpr = buildSelectExpr(targets);
+    await writeFile(filterFile, `select='${selectExpr}',${cell},showinfo`);
+    const ptsList = await decodeSelectedSequential(src, filterFile, path.join(framesDir, "f_%06d.png"));
+    const frameFiles = (await readdir(framesDir))
+      .filter((n) => n.endsWith(".png"))
+      .sort()
+      .map((n) => path.join(framesDir, n));
+    if (!frameFiles.length) throw new Error("Sequential decode produced no frames");
+
+    const extracted = frameFiles.map((file, idx) => ({
+      file,
+      pts: idx < ptsList.length ? ptsList[idx]! : (targets[Math.min(idx, targets.length - 1)] ?? 0),
+    }));
+
+    for (let s = 0; s < outs.length; s++) {
+      const these = stretches.slice(s * SHEET_STRETCHES, (s + 1) * SHEET_STRETCHES);
+      if (!these.length) continue;
+      const sheetTimes = these.flatMap((st) => stretchTimes(st, duration));
+      const sheetRows = Math.ceil(these.length / cols);
+      const sheetDir = path.join(workDir, `sheet-${s}`);
+      await mkdir(sheetDir, { recursive: true });
+      for (let i = 0; i < sheetTimes.length; i++) {
+        const picked = closestExtractedFrame(extracted, sheetTimes[i]!);
+        const dest = path.join(sheetDir, `t_${String(i + 1).padStart(6, "0")}.png`);
+        await link(picked, dest).catch(() => copyFile(picked, dest));
+      }
+      await ffmpegTo(outs[s]!, [
+        "-framerate", "1",
+        "-i", path.join(sheetDir, "t_%06d.png"),
+        "-vf", `tile=${across}x${sheetRows}:color=white`,
+        "-frames:v", "1",
+        "-q:v", "4",
+      ]);
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 }
 

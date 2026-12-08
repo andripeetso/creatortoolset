@@ -1,5 +1,6 @@
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants as fsConstants, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 // the bundle's banner declares createRequire itself (package.json build), so not a named import
 import nodeModule from "node:module";
 import os from "node:os";
@@ -460,6 +461,87 @@ const stamp = (file: string) => {
   return `${s.size}:${s.mtimeMs}`;
 };
 
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const OWN_CACHE_MAX_ENTRIES = 128;
+const OWN_CACHE_MAX_BYTES = 2 * 1024 ** 3;
+
+/** Content-addressed cache of server-owned edit files (`pkg.own`) under `editor/cache/own`, never uploaded by `diff`. */
+export const ownCacheDir = () => path.join(cacheDir(), "own");
+
+const sha256Buf = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
+
+/** Evicts least-recently-used cached `pkg.own` files when count or total bytes exceed bounds. */
+export function trimOwnCache(maxEntries = OWN_CACHE_MAX_ENTRIES, maxBytes = OWN_CACHE_MAX_BYTES): void {
+  const dir = ownCacheDir();
+  if (!existsSync(dir)) return;
+  const entries: { name: string; full: string; bytes: number; mtimeMs: number }[] = [];
+  let total = 0;
+  for (const name of readdirSync(dir)) {
+    if (!SHA256_RE.test(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const s = statSync(full);
+      if (!s.isFile()) continue;
+      entries.push({ name, full, bytes: s.size, mtimeMs: s.mtimeMs });
+      total += s.size;
+    } catch {
+      /* disappeared concurrently */
+    }
+  }
+  entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let remaining = entries.length;
+  for (const e of entries) {
+    if (remaining <= maxEntries && total <= maxBytes) break;
+    rmSync(e.full, { force: true });
+    remaining--;
+    total -= e.bytes;
+  }
+}
+
+async function fetchOwnFile(
+  f: WorkPackage["own"][number],
+  dest: string,
+  own: (rel: string) => Promise<Response>,
+  limits?: { maxEntries?: number; maxBytes?: number },
+): Promise<void> {
+  await mkdir(path.dirname(dest), { recursive: true });
+  const sha = SHA256_RE.test(f.sha256) ? f.sha256.toLowerCase() : null;
+  if (sha) {
+    const cached = path.join(ownCacheDir(), sha);
+    if (existsSync(cached)) {
+      try {
+        const s = statSync(cached);
+        if (s.isFile() && (f.bytes <= 0 || s.size === f.bytes)) {
+          const got = sha256Buf(await readFile(cached));
+          if (got === sha) {
+            const now = new Date();
+            await utimes(cached, now, now).catch(() => {});
+            await copyFile(cached, dest, fsConstants.COPYFILE_FICLONE);
+            return;
+          }
+        }
+      } catch {
+        /* corrupt or vanished: re-fetch below */
+      }
+      await rm(cached, { force: true }).catch(() => {});
+    }
+    const res = await own(f.path);
+    if (!res.ok) throw new Error(`Could not get ${f.path} from the server (${res.status})`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (sha256Buf(buf) !== sha) throw new Error(`Hash mismatch for ${f.path}`);
+    await mkdir(ownCacheDir(), { recursive: true });
+    const tmp = `${cached}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmp, buf);
+    await rename(tmp, cached);
+    await copyFile(cached, dest, fsConstants.COPYFILE_FICLONE);
+    trimOwnCache(limits?.maxEntries, limits?.maxBytes);
+    return;
+  }
+  const res = await own(f.path);
+  if (!res.ok) throw new Error(`Could not get ${f.path} from the server (${res.status})`);
+  await writeFile(dest, Buffer.from(await res.arrayBuffer()));
+}
+
 /**
  * Lays out the edit folder from the package. Other edits' folders go, except their post copies (`post/`), which stay on
  * the computer that made them for the preview that plays them; so does this edit's. The editor caches are kept.
@@ -478,13 +560,8 @@ async function layOut(pkg: WorkPackage, own: (rel: string) => Promise<Response>)
     await mkdir(path.dirname(p), { recursive: true });
     await writeFile(p, text);
   }
-  // ponytail: own files are fetched again each step; keep them by sha256 if previews get large
   for (const f of pkg.own) {
-    const p = inside(dir, f.path);
-    const res = await own(f.path);
-    if (!res.ok) throw new Error(`Could not get ${f.path} from the server (${res.status})`);
-    await mkdir(path.dirname(p), { recursive: true });
-    await writeFile(p, Buffer.from(await res.arrayBuffer()));
+    await fetchOwnFile(f, inside(dir, f.path), own);
   }
   mkdirSync(cacheDir(), { recursive: true });
   for (const [name, b64] of Object.entries(pkg.caches)) await writeFile(inside(cacheDir(), name), Buffer.from(b64, "base64"));

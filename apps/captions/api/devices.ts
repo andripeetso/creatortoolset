@@ -42,6 +42,7 @@ import { SERVER_PLACE } from "./work/server-work";
 import { notePoll, noteRunnerCall } from "./work/library-package";
 import { refused, stuckOn } from "./work/waits";
 import { workApp } from "./work/routes";
+import { lookupWorkshopSourceBlob, noteDeviceBlobSupport } from "./workshop-source-cache";
 
 /**
  * The Macs that run AI jobs (lib/devices.ts). Routes (boot.ts mounts them at /api/devices):
@@ -382,6 +383,23 @@ devicesApp.post("/relay/transcribe/:id/fail", async (c) => {
 });
 
 devicesApp.route("/relay/work", workApp);
+devicesApp.use("/relay/wait", async (c, next) => {
+  if (c.req.method === "POST") {
+    const d = deviceForToken(c.req.header("authorization"));
+    if (d) {
+      const b = (await c.req.raw.clone().json().catch(() => null)) as Record<string, unknown> | null;
+      noteDeviceBlobSupport(d.id, b?.blobs === true);
+    }
+  }
+  await next();
+});
+devicesApp.on(["GET", "POST"], "/relay/blob/:sha", async (c, next) => {
+  const d = deviceCaller(c);
+  if (!d) return c.json({ error: "Unauthorized" }, 401);
+  const text = await lookupWorkshopSourceBlob(d, c.req.param("sha"));
+  if (text !== null) return c.json({ text });
+  return next();
+});
 devicesApp.route(
   "/relay",
   relayRoutes((c) => deviceForToken(c.req.header("authorization"))?.id ?? null, (device, kinds, work) => {

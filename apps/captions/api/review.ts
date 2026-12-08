@@ -54,7 +54,7 @@ import { emitEvent } from "./lib/events";
 import { announceSoon } from "./lib/announce-soon";
 import { announce } from "./lib/sync";
 import type { Started } from "./work/tasks";
-import type { FrameInput, REVIEW_FRAME, Stroke } from "./work/tasks/review";
+import type { FrameInput, REVIEW_FRAME, REVIEW_TRANSCODE, Stroke, TranscodeInput } from "./work/tasks/review";
 import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources, type TimelineView } from "../contracts/timeline-import";
 import { payloadError } from "../contracts/review-payload";
 import type { Critique } from "../contracts/edit-plan";
@@ -895,8 +895,55 @@ async function jobVersion(id: string, n: number, patch: Partial<Version>) {
   return m;
 }
 
-/** Serving (local-first decision 5): an uploaded review file is read, given its thumbnail and made playable in a browser
- *  here, on the server that plays it, whatever Settings → Server's video work says. Its frames are computer tasks. */
+const TRANSCODE: typeof REVIEW_TRANSCODE = "review-transcode";
+/** Versions whose transcode is currently queued or running on a paired computer (`id/n`). */
+const offloaded = new Set<string>();
+
+/** Applies a completed `review-transcode` task result (from a paired computer or server task run). */
+export async function finishReviewTranscode(id: string, n: number, file?: string): Promise<void> {
+  const key = `${id}/${n}`;
+  offloaded.delete(key);
+  if (!file || !existsSync(sourcePath(id, n)) || stopped.has(key)) {
+    stopped.delete(key);
+    return;
+  }
+  const meta = await readMeta(id);
+  const ver = meta?.versions.find((v) => v.n === n);
+  if (!ver || ver.status !== "processing") {
+    stopped.delete(key);
+    return;
+  }
+  const { keep } = await tasks();
+  await keep(file, proxyPath(id, n));
+  await jobVersion(id, n, {
+    status: "ready",
+    progress: 1,
+    proxy: existsSync(proxyPath(id, n)),
+    error: undefined,
+  });
+  stopped.delete(key);
+  void pushCopy(id, n).catch((e) => console.error(`[review] playback copy ${id}/${n}:`, e));
+  await syncLibrary(id);
+}
+
+/** Records a permanent failure from an offloaded `review-transcode` task. */
+export async function failReviewTranscode(id: string, n: number, error: string): Promise<void> {
+  const key = `${id}/${n}`;
+  offloaded.delete(key);
+  await rm(proxyPath(id, n), { force: true }).catch(() => {});
+  if (!stopped.has(key)) {
+    await jobVersion(id, n, {
+      status: "error",
+      error: error.slice(0, 400),
+    });
+  }
+  stopped.delete(key);
+  await syncLibrary(id);
+}
+
+/** Serving (local-first decision 5): an uploaded review file is read, given its thumbnail and made playable in a browser.
+ *  When a paired computer can take the transcode under mayRunHere, it is offloaded via the work/tasks system; otherwise
+ *  it runs in the bounded local transcodePool so serving playback never stalls waiting for an offline computer. */
 async function processVersion(id: string, n: number): Promise<void> {
   const key = `${id}/${n}`;
   const src = sourcePath(id, n);
@@ -929,9 +976,31 @@ async function processVersion(id: string, n: number): Promise<void> {
     }
     halt();
     if (!browserPlayable(info)) {
+      const meta = await readMeta(id);
+      const workspace = meta ? ((await workspaceOfVideo(meta)) ?? null) : null;
+      const tmod = await tasks();
+      const input: TranscodeInput = {
+        assetId: id,
+        version: n,
+        src,
+        out: proxyPath(id, n),
+        duration: info.duration,
+        fps: info.fps,
+      };
+      if (
+        meta &&
+        tmod.taskKinds().includes(TRANSCODE) &&
+        tmod.placeTask({ kind: TRANSCODE, actor: meta.owner, workspace, input }) === "computer"
+      ) {
+        const started = await tmod.startTask<TranscodeInput, null>(TRANSCODE, key, meta.owner, workspace, input);
+        if (started.state === "queued") {
+          offloaded.add(key);
+          return;
+        }
+        if (started.state === "done") return;
+      }
       let last = 0;
       const gop = String(Math.max(15, Math.round(info.fps || 30)));
-      // ponytail: one transcode at a time on the web server; move to a worker if uploads queue up
       await ffmpeg(
         key,
         [
@@ -1052,7 +1121,7 @@ const STOPPED = "Stopped";
 /** Versions stopped while queued or running (`id/n`): their run ends without writing. */
 const stopped = new Set<string>();
 
-/** Stops the video's versions being processed: a queued one is skipped, a running one's ffmpeg killed. */
+/** Stops the video's versions being processed: a queued one is skipped, a running one's ffmpeg killed, and any offloaded task dropped. */
 async function stopProcessing(id: string): Promise<void> {
   const meta = await readMeta(id);
   for (const v of meta?.versions ?? []) {
@@ -1061,6 +1130,11 @@ async function stopProcessing(id: string): Promise<void> {
     // also one still being copied in, not queued yet: its run starts when the copy lands and ends at once
     stopped.add(key);
     children.get(key)?.kill("SIGKILL");
+    if (offloaded.delete(key)) {
+      const { dropTask } = await tasks();
+      dropTask(TRANSCODE, key);
+      stopped.delete(key);
+    }
     await jobVersion(id, v.n, { status: "error", error: STOPPED });
   }
 }
@@ -1071,7 +1145,7 @@ async function stopProcessing(id: string): Promise<void> {
  */
 async function retryProcessing(id: string): Promise<boolean> {
   const versions = (await readMeta(id))?.versions.filter((v) => v.status === "error" && existsSync(sourcePath(id, v.n))) ?? [];
-  if (versions.some((v) => queued.has(`${id}/${v.n}`) || stopped.has(`${id}/${v.n}`))) return false;
+  if (versions.some((v) => queued.has(`${id}/${v.n}`) || offloaded.has(`${id}/${v.n}`) || stopped.has(`${id}/${v.n}`))) return false;
   for (const v of versions) {
     await jobVersion(id, v.n, { status: "processing", progress: 0, error: undefined });
     enqueue(id, v.n);
@@ -1085,7 +1159,8 @@ const assetProcessChain = new Map<string, Promise<void>>();
 
 /** This account's (and workspace teammates') videos being prepared, for Home (api/activity.ts). */
 export async function reviewWork(username: string) {
-  const metas = await Promise.all([...queued].map(async (key) => [key, await readMeta(key.split("/")[0]!)] as const));
+  const activeKeys = new Set([...queued, ...offloaded]);
+  const metas = await Promise.all([...activeKeys].map(async (key) => [key, await readMeta(key.split("/")[0]!)] as const));
   const here = await inWorkspace(username);
   const out: { id: string; assetId: string; name: string; progress: number }[] = [];
   for (const [key, m] of metas) {

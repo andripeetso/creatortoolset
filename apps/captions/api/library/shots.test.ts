@@ -32,7 +32,7 @@ const { stretchesOf, setUserLine } = await import("./stretches");
 const { mayRead } = await import("../work/offline");
 const { LOOK_LABEL, lookable, lookFromSheets, lookStamp, MAC_WAITS, NO_ACCESS, queueLook, redoLook, sheetHashes, sweepLook } = await import("./shots");
 const { storeStretches } = await import("./stretches");
-const { lookPrompt, RULE, samePicture, stretchSheet } = await import("./look");
+const { lookPrompt, RULE, samePicture, SHEET_STRETCHES, shouldUseSequentialDecode, stretchSheet, stretchSheetsSequential } = await import("./look");
 const { describePrompt } = await import("./describe");
 const { estimate, progress } = await import("./estimate");
 const { footageProfile } = await import("../lib/workshop/context");
@@ -550,5 +550,50 @@ describe("sheets and picture hashes", () => {
     expect(card).toMatch(/^[0-9a-f]{16}$/);
     expect(samePicture(bars!, barsAgain!)).toBe(true);
     expect(samePicture(card!, bars!)).toBe(false);
+  });
+
+  it("picks sequential decode only for dense sheet requests and keeps per-frame seek for sparse ones", () => {
+    expect(shouldUseSequentialDecode(3, 20)).toBe(false); // 9 frames < 24
+    expect(shouldUseSequentialDecode(7, 20)).toBe(false); // 21 frames < 24
+    expect(shouldUseSequentialDecode(8, 20)).toBe(true); // 24 frames, 0.83 s/frame
+    expect(shouldUseSequentialDecode(15, 120)).toBe(true); // 45 frames, 2.67 s/frame
+    expect(shouldUseSequentialDecode(8, 1200)).toBe(false); // 24 frames, 50 s/frame (sparse long recording)
+  });
+
+  it("sequential decode matches per-frame seek in sheet count, JPEG geometry, and picture hashes (landscape and portrait)", async () => {
+    const jpegSize = (file: string): [number, number] => {
+      const jpeg = readFileSync(file);
+      let i = 2;
+      while (jpeg[i + 1] !== 0xc0 && jpeg[i + 1] !== 0xc2) i += 2 + jpeg.readUInt16BE(i + 2);
+      return [jpeg.readUInt16BE(i + 7), jpeg.readUInt16BE(i + 5)];
+    };
+
+    // 19 stretches span 2 sheets (16 + 3), exercising both a full sheet and a partial trailing row within the 20 s clip.
+    const stretches = Array.from({ length: SHEET_STRETCHES + 3 }, (_, idx) => ({
+      a: idx * 1.0,
+      b: Math.min(20, (idx + 1) * 1.0),
+    }));
+
+    for (const landscape of [true, false]) {
+      const tag = landscape ? "land" : "port";
+      const seqOuts = [path.join(dir, `seq-${tag}-0.jpg`), path.join(dir, `seq-${tag}-1.jpg`)];
+      const seekOuts = [path.join(dir, `seek-${tag}-0.jpg`), path.join(dir, `seek-${tag}-1.jpg`)];
+
+      await stretchSheetsSequential(cuts, stretches, 20, landscape, seqOuts);
+      await stretchSheet(cuts, stretches.slice(0, SHEET_STRETCHES), 20, landscape, seekOuts[0]!);
+      await stretchSheet(cuts, stretches.slice(SHEET_STRETCHES), 20, landscape, seekOuts[1]!);
+
+      for (let s = 0; s < 2; s++) {
+        const count = s === 0 ? SHEET_STRETCHES : 3;
+        expect(jpegSize(seqOuts[s]!)).toEqual(jpegSize(seekOuts[s]!));
+        const seqHashes = await sheetHashes(seqOuts[s]!, count, landscape);
+        const seekHashes = await sheetHashes(seekOuts[s]!, count, landscape);
+        expect(seqHashes).toHaveLength(count);
+        expect(seekHashes).toHaveLength(count);
+        for (let k = 0; k < count; k++) {
+          expect(samePicture(seqHashes[k]!, seekHashes[k]!, 8)).toBe(true);
+        }
+      }
+    }
   });
 });

@@ -130,4 +130,27 @@ describe.skipIf(!hasFfmpeg)("review frames on a computer", () => {
     expect(Buffer.from(await (await app.request(`/assets/${asset.id}/v/1/refs/${other.id}/look`)).arrayBuffer())).toEqual(fromComputer);
     writeServerWork({ on: false });
   });
+
+  it("offloads non-browser-playable upload transcodes to an online computer when mayRunHere places them there", async () => {
+    writeServerWork({ on: false });
+    setDeviceWork(pc.device.id, { v: WORK_V, steps: [], tasks: ["review-frame", "review-transcode"] });
+    const src = path.join(root, "tiny-acrobatics-offload.mp4");
+    spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv444p", src]);
+
+    const uploaded = await up("tiny-acrobatics-offload.mp4", readFileSync(src));
+    // Queued to the computer instead of transcoded synchronously on the web server
+    expect(uploaded.version.status).toBe("processing");
+    expect(existsSync(path.join(process.env.DATA_DIR!, "review", uploaded.id, "v1", "proxy.mp4"))).toBe(false);
+
+    const claimed = (await c.post<{ task?: TaskPackage }>("work/claim", { v: WORK_V, steps: [], tasks: ["review-transcode"] })).task;
+    expect(claimed).toMatchObject({ task: { kind: "review-transcode", actor: "tiny" } });
+    expect(await runTaskJob(claimed!, c, o)).toBe("done");
+
+    const after = (await read(app.request(`/assets/${uploaded.id}`))).asset.versions[0];
+    expect(after.status).toBe("ready");
+    const meta = JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "review", uploaded.id, "meta.json"), "utf8"));
+    expect(meta.versions[0].proxy).toBe(true);
+    expect(existsSync(path.join(process.env.DATA_DIR!, "review", uploaded.id, "v1", "proxy.mp4"))).toBe(true);
+    setDeviceWork(pc.device.id, { v: WORK_V, steps: [] });
+  });
 });
