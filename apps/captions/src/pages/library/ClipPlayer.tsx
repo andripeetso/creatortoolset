@@ -79,7 +79,11 @@ export function ClipPlayer({
   // what plays, once this computer has answered; `at` the second it starts at when it took over from another
   const [pin, setPin] = useState<Source & { at?: number }>();
   const pick = file === "proxy" ? proxySource : pickSource;
-  useEffect(() => void (places && here && !pin && setPin(pick(check, a.versionId, serverPlays))), [places, here, pin, pick, check, a.versionId, serverPlays]);
+  useEffect(() => {
+    if (!places || !here) return;
+    const next = pick(check, a.versionId, serverPlays);
+    if (!pin || (!pin.src && next.src)) setPin(next);
+  }, [places, here, pin, pick, check, a.versionId, serverPlays]);
   const onServer = !places || !!pin?.src.startsWith("/api/");
   // the original asked for again (`tries`, a new address so the window does not answer from the failed one)
   const [tries, setTries] = useState(0);
@@ -258,7 +262,7 @@ export function ClipPlayer({
     </div>
   );
   const placed = buttons && actions ? createPortal(buttons, actions) : null;
-  const badge = places && pin && phase !== "failed" && (
+  const badge = places && pin && src && phase !== "failed" && !awayNote && (
     <span
       title={pin.badge === "Proxy" ? (awayLine(check) ?? undefined) : undefined}
       className="rounded bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white"
@@ -344,7 +348,7 @@ export function ClipPlayer({
             src={src || undefined}
             playsInline
             preload="auto"
-            className={phase === "failed" ? "hidden" : "absolute left-1/2 top-1/2 cursor-pointer object-contain"}
+            className={!src || phase === "failed" || awayNote ? "hidden" : "absolute left-1/2 top-1/2 cursor-pointer object-contain"}
             // turned about its middle; on its side it is laid out as tall as the box is wide, so it fills the box once turned
             style={{ width: side ? "100cqh" : "100%", height: side ? "100cqw" : "100%", transform: `translate(-50%, -50%) rotate(${turn}deg)` }}
             onClick={(e) => void (e.currentTarget.paused ? e.currentTarget.play().catch(() => {}) : e.currentTarget.pause())}
@@ -359,13 +363,13 @@ export function ClipPlayer({
               poster={picture}
               // the clip's strip as preview frames over the bar (api/library thumbs.vtt)
               thumbs={a.spriteUrl ? `/api/library/media/${a.versionId}/thumbs.vtt` : undefined}
-              className={phase === "failed" ? "hidden" : "absolute inset-0 h-full w-full"}
+              className={!src || phase === "failed" || awayNote ? "hidden" : "absolute inset-0 h-full w-full"}
               {...events}
             />
           </Suspense>
         )}
         {/* a turned clip has no bar, so no bar's spinner: its own while it loads */}
-        {phase === "loading" && turn && !note && (
+        {phase === "loading" && turn && src && !note && !awayNote && (
           // centred by its box: animate-spin's rotate replaces a translate on the icon itself, which threw it off centre
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <Loader2 aria-label="Loading" className="h-6 w-6 animate-spin text-white/80 drop-shadow" />

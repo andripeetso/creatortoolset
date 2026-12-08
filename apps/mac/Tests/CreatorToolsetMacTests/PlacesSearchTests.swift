@@ -116,6 +116,10 @@ final class PlacesSearchTests: XCTestCase {
         // a file that was in Documents is looked for there
         var t = search([at("home/Documents/2025/a.mov")], home: home, granted: [home])
         XCTAssertEqual(t.run().map(\.path), [(top as NSString).appendingPathComponent("home/Documents/a.mov")])
+        // a file moved from Downloads into an explicitly granted Desktop folder is found
+        try file("home/Desktop/Moved/a.mov", 100)
+        var d = search([at("home/Downloads/a.mov")], home: home, granted: [(top as NSString).appendingPathComponent("home/Desktop")])
+        XCTAssertEqual(d.run().map(\.path), [(top as NSString).appendingPathComponent("home/Desktop/Moved/a.mov")])
     }
 
     func testAFileOutsideTheGrantedFoldersIsNeverReadAndItsDiskIsOneToGrant() throws {

@@ -540,6 +540,16 @@ describe("an edit's footage from this Mac (importPlace)", () => {
     expect(m.importCopy).not.toHaveBeenCalled();
   });
 
+  it("copyImports copies even from a globally allowed folder into this workspace's Imports", async () => {
+    m.macReadFolders.mockResolvedValue({ folders: ["/Users/tiny/Downloads"], reads: ["/Users/tiny/Downloads"] });
+    try {
+      m.importCopy.mockResolvedValue({ copied: [{ from: "/Users/tiny/Downloads/a.mp4", to: "/Volumes/Tiny/Footage/Imports/Summer reel/a.mp4" }], failed: [] });
+      expect(await importPlace("lib", file, "Summer reel", undefined, undefined, true)).toBe("/Volumes/Tiny/Footage/Imports/Summer reel/a.mp4");
+    } finally {
+      m.macReadFolders.mockResolvedValue(null);
+    }
+  });
+
   it("its drive away: the copy fails and says so", async () => {
     m.importCopy.mockResolvedValue({ copied: [], failed: [{ from: "/Users/tiny/Downloads/a.mp4", error: "Footage isn't connected." }] });
     await expect(importPlace("lib", file, "Summer reel")).rejects.toThrow("Footage isn't connected.");

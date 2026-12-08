@@ -60,8 +60,8 @@ export async function sourceRowsHere(workspace?: string): Promise<string[]> {
  * where it is from (`inPlace`): those rows and the folders allowed on this Mac in its open panel (Allow folder, Settings
  * → Folders' Allowed folders). A drop or a pick (a card, Downloads) is not one of them: its files are copied.
  */
-export async function readFoldersHere(workspace?: string): Promise<{ rows: string[]; inPlace: string[]; readGiven: boolean }> {
-  const [rows, mac] = await Promise.all([sourceRowsHere(workspace), macReadFolders()]);
+export async function readFoldersHere(workspace?: string, copyImports = false): Promise<{ rows: string[]; inPlace: string[]; readGiven: boolean }> {
+  const [rows, mac] = await Promise.all([sourceRowsHere(workspace), copyImports ? Promise.resolve(null) : macReadFolders()]);
   return { rows, inPlace: [...rows, ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
 }
 
@@ -113,7 +113,7 @@ export async function chatAddInPlace(file: File | MacFile, at: string, workspace
   // undefined: a file the library has already, found by its print (the add answers with that clip)
   let where: string | undefined;
   try {
-    where = await importPlace(lib.id, file, undefined, at, workspace);
+    where = await importPlace(lib.id, file, undefined, at, workspace, !!lib.settings.copyImports);
   } catch (e) {
     return { error: e instanceof ImportCancelledError ? "Cancelled" : e instanceof Error ? e.message : "Could not copy the file" };
   }
@@ -226,10 +226,10 @@ const NO_MEDIA_FOLDER = "Add a Media folder in Settings → Folders";
  * to read (a browser, an older Mac app, or a file the library has already, which is never copied again). Throws ImportCancelledError
  * when the folder panel is cancelled, or an Error when there is no Media folder to go to or the copy fails.
  */
-export async function importPlace(libraryId: string, file: File | MacFile, name?: string, knownAt?: string, workspace?: string): Promise<string | undefined> {
+export async function importPlace(libraryId: string, file: File | MacFile, name?: string, knownAt?: string, workspace?: string, copyImports = false): Promise<string | undefined> {
   const at = knownAt ?? (file instanceof File && macImports() ? await pathOnMac(file) : undefined);
   if (!at) return undefined;
-  const { rows, inPlace } = await readFoldersHere(workspace);
+  const { rows, inPlace } = await readFoldersHere(workspace, copyImports);
   if (inPlace.some((r) => underFolder(at, r))) return at;
   const quick = file instanceof File ? await quickPrint(file) : file.quick;
   if ((await checkUpload(libraryId, file.size, `mac:${quick}`, undefined, workspace).catch(() => null))?.duplicateOf) return undefined;
@@ -455,7 +455,7 @@ export interface ImportLook {
  * or a browser's upload, each other file from outside under the first Media folder's Imports/<the day>/, or null when
  * cancelled or there is no Media folder on this computer (the add is refused, `onError` says so). A file the library has already is never copied (import-queue.ts).
  */
-export function useImportQuestion({ serverHere, onError }: { serverHere: boolean; onError: (e: string) => void }) {
+export function useImportQuestion({ serverHere, copyImports = false, onError }: { serverHere: boolean; copyImports?: boolean; onError: (e: string) => void }) {
   const prepare = async (files: File[], paths?: Map<File, string>): Promise<ImportLook> => {
     const from = addFrom(serverHere);
     let known = paths;
@@ -471,7 +471,7 @@ export function useImportQuestion({ serverHere, onError }: { serverHere: boolean
   // indexed where they are)
   const outsideOf = async (look: ImportLook, files: File[]) => {
     if (look.from === "browser" || !look.paths) return { files: [] as File[], rows: [] as string[], readGiven: false };
-    const { rows, inPlace, readGiven } = await readFoldersHere();
+    const { rows, inPlace, readGiven } = await readFoldersHere(undefined, copyImports);
     const outside = files.filter((f) => {
       const at = look.paths!.get(f);
       // a camera card is asked every time, on the reading list or not: it is ejected and wiped, so an earlier

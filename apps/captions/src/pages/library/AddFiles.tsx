@@ -25,7 +25,7 @@ export function useAddFiles({ library, watch, folder, folderBlur, faceBlur, onEr
   const libId = library?.id;
   const [importAsk, setImportAsk] = useState<ImportAsk | null>(null);
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
-  const importQ = useImportQuestion({ serverHere, onError });
+  const importQ = useImportQuestion({ serverHere, copyImports: !!library?.settings.copyImports, onError });
   // the Mac app with the server elsewhere: files are indexed where they are, never uploaded, unless the library's upload
   // setting says so (Library settings and Settings → Media Library, UploadSelect). Read at each add: an earlier answer
   // can change the setting for the files that follow

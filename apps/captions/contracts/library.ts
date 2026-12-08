@@ -222,6 +222,8 @@ export interface LibrarySettings {
   setupAt?: string;
   /** Use default folders: missing Source media / Project files / Final exports are made at the default paths; absent: on */
   defaultFolders?: boolean;
+  /** Always copy added files from outside this workspace's Source media into Imports/, even from globally allowed folders (Folder access). */
+  copyImports?: boolean;
   /**
    * What a file added from a computer the server is not on sends to the server: "none" (the default) indexes it where it
    * is; "proxies" sends it, keeps only its proxy and forgets the original there; "all" keeps the video file and its proxy.
@@ -971,6 +973,7 @@ export const LIBRARY_WORDS = {
   smartFoldersStatus: "Clips filed into a folder for each shoot.",
   organizeYourselfStatus: "Every clip in one list, newest first.",
   defaultFolders: { label: "Use default folders", tip: "Source media, Project files and Final exports are made in ~/Movies/Creator Toolset/<workspace>." },
+  copyImports: { label: "Always copy into Source media", tip: "Copy added files from outside this workspace's Source media into Imports, even from allowed folders." },
   notSet: "Not set",
   organizationTitle: "Organization",
   smartFolders: { label: "Smart folders", tip: "Clips and photos are filed into a folder for each shoot, by the day and place they were filmed, as they come in. What they show becomes tags. Files on disk never move." },

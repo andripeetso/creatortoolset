@@ -120,9 +120,10 @@ struct MissingSearch {
         let home = nfc(home)
         // where they were: the server's paths, walked from only when plain (absolute, no `.` or `..`)
         let olds = left.keys.compactMap { old[$0] }.filter(MediaFiles.isPlain).map(nfc)
-        // folders macOS guards with a question to the person: kept out of unless a gone file was in one
+        let grantedNfc = granted.map(nfc)
+        // folders macOS guards with a question to the person: kept out of unless a gone file was in one or the user already granted it
         let guarded = ["Desktop", "Documents", "Downloads", "Library"].map { home + "/" + $0 }
-        skip = Set(guarded.filter { g in !olds.contains { Self.inside($0, g) } } + ["/Volumes"] + Self.automount)
+        skip = Set(guarded.filter { g in !olds.contains { Self.inside($0, g) } && !grantedNfc.contains { Self.inside($0, g) } } + ["/Volumes"] + Self.automount)
         skip.formUnion(disks.map { nfc($0.path) }.filter { $0 != "/" })
 
         var out: [String] = []
@@ -141,9 +142,11 @@ struct MissingSearch {
                 d = Self.parent(d)
             }
         }
+        // already-granted local folders before network shares so moved local files don't stall behind SMB walks
+        out += grantedNfc.filter { Places.disk(of: $0, in: disks)?.network != true }
         out += disks.filter(\.network).map { nfc($0.path) }
         if everywhere { out += disks.filter { !$0.network && $0.path != "/" }.map { nfc($0.path) } }
-        out += granted.map(nfc)
+        out += grantedNfc
         // only folders on a disk mounted now, and never an automount
         return out.filter { d in MediaFiles.isPlain(d) && Places.disk(of: d, in: disks) != nil && !Self.automount.contains { Self.inside(d, $0) } }
     }

@@ -241,12 +241,19 @@ describe("under Upload none", () => {
     await skin();
   };
 
-  it("a 'not here' answer (the original missing) never yields a server address, and the panel says where it is", async () => {
+  it("a 'not here' answer (the original missing) never yields a server address, hides the Proxy badge and player, and recovers once found", async () => {
     answer = { state: "gone" };
     await openNone({ ...card, onMac: undefined, placeWord: { word: "on", computer: "Studio" } });
     expect(post).toHaveBeenCalled();
     expect(video().getAttribute("src")).toBeNull();
+    expect(badge()).toBeUndefined();
+    expect(video().parentElement?.className).toContain("hidden");
     expect(host.textContent).toContain("The original is missing on this computer");
+    // once Find missing files relinks the clip and fires mac-places, the open player picks up the original
+    answer = { state: "here", path: "/Volumes/footage/2025/a.mov", url: "ctlocal://media/a" };
+    await act(async () => void window.dispatchEvent(new Event("mac-places")));
+    expect(video().getAttribute("src")).toBe("ctlocal://media/a");
+    expect(badge()).toBe("Original");
   });
 
   it("an away answer with no copy on this computer: no server address, and the disk's line", async () => {

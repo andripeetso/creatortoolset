@@ -3,6 +3,7 @@ import { EVERY_WORKSPACE, FOLDER_LABELS, type AddFolderBody, type StorageFolder,
 import { LIBRARY_WORDS, levelOf, type LibrarySummary, type WatchStatus } from "@contracts/library";
 import { aboutUsd } from "@/components/LibraryProcessing";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { useCachedLoad } from "@/lib/local-cache";
 import { useProviders } from "@/lib/providers";
 import { getEstimate, getWatch, updateLibrary, useLibraryChanges } from "@/lib/library";
@@ -137,6 +138,21 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
           );
         })}
       </LibraryFolderBox>
+      <Row
+        title={LIBRARY_WORDS.copyImports.label}
+        tip={LIBRARY_WORDS.copyImports.tip}
+        control={
+          <Switch
+            aria-label={LIBRARY_WORDS.copyImports.label}
+            checked={!!library.settings.copyImports}
+            onCheckedChange={(copyImports) =>
+              void updateLibrary(library.id, { settings: { copyImports } })
+                .then(onChange)
+                .catch((e: unknown) => onError(e instanceof Error ? e.message : String(e)))
+            }
+          />
+        }
+      />
       {adding && (
         <AddFolderDialog
           open
