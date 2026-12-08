@@ -147,4 +147,35 @@ describe("the page's player follows a plan", () => {
     show({ plan: rated, time: 1, playing: true, base: 0.5 });
     expect(video.playbackRate).toBe(3);
   });
+
+  it("scales hold duration with playback speed and pauses cleanly when a skip reaches the end of the video", () => {
+    show({ plan, time: 199 / 25, playing: true, base: 2 });
+    show({ plan, time: 200 / 25, playing: true, base: 2 });
+    expect(video.paused).toBe(true);
+    // 10 frames at 25fps at 2x speed = 200ms instead of 400ms
+    act(() => vi.advanceTimersByTime(200));
+    expect(video.play).toHaveBeenCalledTimes(1);
+
+    (video as FakeVideo & { duration?: number }).duration = 3;
+    show({ plan, time: 51 / 25, playing: true, base: 1 });
+    expect(video.paused).toBe(true);
+    expect(video.currentTime).toBeCloseTo(2.999);
+  });
+
+  it("triggers a hold placed immediately at the landing frame of a preceding skip", () => {
+    const adjacent: ReviewPlayPlan = { ...plan, skips: [[100, 200]], holds: [{ at: 200, frames: 10 }] };
+    show({ plan: adjacent, time: 99 / 25, playing: true });
+    show({ plan: adjacent, time: 100 / 25, playing: true });
+    expect(video.currentTime).toBe(200 / 25);
+
+    // While the skip seek is still in flight, lastT is preserved until seeking settles
+    video.seeking = true;
+    show({ plan: adjacent, time: 200 / 25, playing: true });
+    expect(follow.holding).toBe(0);
+
+    video.seeking = false;
+    show({ plan: adjacent, time: 200.1 / 25, playing: true });
+    expect(follow.holding).toBe(10);
+    expect(video.paused).toBe(true);
+  });
 });

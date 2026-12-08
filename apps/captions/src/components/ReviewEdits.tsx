@@ -9,7 +9,7 @@ import type { Edit } from "@contracts/editor";
 import { GradeFilter, GradePanel } from "@/components/GradePanel";
 import { FacePanel } from "@/components/FacePanel";
 import type { Grade } from "@contracts/grade";
-import { loudest, peaks, wavePeaks } from "@/lib/waveform";
+import { loudest, peaks, wavePeaks, whenIdle } from "@/lib/waveform";
 import { askMediaFolder, localMediaFiles, localMediaUrl } from "@/lib/local-files";
 import { allowFolders, awayLine as originalsAway, findOriginals, foldersToAllow, openOriginals, type Originals } from "@/lib/relink";
 import { WORDS } from "@/lib/wording";
@@ -262,12 +262,53 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per version and its sound
   }, [api, version.n, version.timeline, version.status, version.removed, stems, playUrl]);
 
+  const scrubSyncAt = useRef(-1e9);
+  const scrubTimer = useRef<number | null>(null);
+  const ownSeekTarget = useRef<number | null>(null);
+  const syncTimelineSeek = (t: number, scrub = false) => {
+    ownSeekTarget.current = t;
+    if (!scrub) {
+      if (scrubTimer.current !== null) {
+        window.clearTimeout(scrubTimer.current);
+        scrubTimer.current = null;
+      }
+      scrubSyncAt.current = performance.now();
+      setTime(t);
+      return;
+    }
+    const now = performance.now();
+    if (now - scrubSyncAt.current >= 50) {
+      scrubSyncAt.current = now;
+      setTime(t);
+    } else {
+      if (scrubTimer.current !== null) window.clearTimeout(scrubTimer.current);
+      scrubTimer.current = window.setTimeout(() => {
+        scrubTimer.current = null;
+        scrubSyncAt.current = performance.now();
+        setTime(t);
+      }, 50);
+    }
+  };
+  useEffect(() => () => {
+    if (scrubTimer.current !== null) window.clearTimeout(scrubTimer.current);
+  }, []);
+
   // the playhead, for the timeline's cursor: event-driven when paused, 200ms ticks only while playing
   useEffect(() => {
     let timer: number | null = null;
     let retry: number | null = null;
     let attached: HTMLVideoElement | null = null;
     const sync = () => setTime(attached?.currentTime ?? 0);
+    const onSeeking = () => {
+      const cur = attached?.currentTime ?? 0;
+      if (ownSeekTarget.current !== null && Math.abs(cur - ownSeekTarget.current) < 0.02) return;
+      ownSeekTarget.current = null;
+      setTime(cur);
+    };
+    const onSeeked = () => {
+      ownSeekTarget.current = null;
+      sync();
+    };
     const stopTick = () => {
       if (timer !== null) {
         window.clearInterval(timer);
@@ -278,6 +319,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
       if (timer === null) timer = window.setInterval(sync, 200);
     };
     const onPlay = () => {
+      ownSeekTarget.current = null;
       sync();
       startTick();
     };
@@ -294,8 +336,8 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         el.addEventListener("play", onPlay);
         el.addEventListener("pause", onPause);
         el.addEventListener("ended", onPause);
-        el.addEventListener("seeking", sync);
-        el.addEventListener("seeked", sync);
+        el.addEventListener("seeking", onSeeking);
+        el.addEventListener("seeked", onSeeked);
         el.addEventListener("loadedmetadata", sync);
         if (!el.paused && !el.ended) startTick();
       }
@@ -316,8 +358,8 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         attached.removeEventListener("play", onPlay);
         attached.removeEventListener("pause", onPause);
         attached.removeEventListener("ended", onPause);
-        attached.removeEventListener("seeking", sync);
-        attached.removeEventListener("seeked", sync);
+        attached.removeEventListener("seeking", onSeeking);
+        attached.removeEventListener("seeked", onSeeked);
         attached.removeEventListener("loadedmetadata", sync);
       }
     };
@@ -495,7 +537,11 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     let next = 0;
     const worker = async () => {
       while (!gone && next < waveFiles.length) {
+        const wait = whenIdle?.();
+        if (wait) await wait;
+        if (gone) break;
         const idx = next++;
+        if (idx >= waveFiles.length) break;
         const [src] = waveFiles[idx];
         got[idx] = await peaks(urlOf(src), LOCAL_WAVE_MAX_BYTES).then((d): [string, Float32Array] => [src, d], () => null);
       }
@@ -523,18 +569,32 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     const plan = split
       ? playPlan(split, playEdits, [...sentHoles, ...(hole ? [{ ...hole, text: text.trim() || hole.text }] : [])])
       : null;
-    // played from the originals, only while there are edits (else the cut plays as rendered, its voice controls on): each
-    // voice clip from its recording and the rest of the sound (music, effects) from the cut's own stem between the skips
-    // and holds; a version without stems (an imported timeline) plays every audio lane from its files
+    // played from the originals only when edits need sound or frames not already in the rendered cut (pulled-out edges,
+    // moved/slipped clips, holds, overlay trims/toggles, wide reframes, or track-level audio mutes); pure cuts play from the render
     const soundLanes = version.stems ? ["A1"] : (view?.tracks ?? []).filter((t) => t.id[0] === "A").map((t) => t.id);
+    const editByKey = new Map(playEdits.map((e) => [e.key, e]));
+    const shiftsMedia = (e: ItemEdit | undefined, it: TimelineItem) =>
+      !e?.remove && !e?.off && ((e?.head ?? 0) > 0 || (e?.tail ?? 0) > 0 || !!e?.move || !!e?.slip || !!e?.copyOf || !!it.copyOf || !!e?.track);
+    const trimsOrHides = (e: ItemEdit | undefined) => !!e?.remove || !!e?.off || (e?.head ?? 0) < 0 || (e?.tail ?? 0) < 0;
+    const hasAudioShift = !!split && split.tracks.some((t) => t.id[0] === "A" && t.items.some((it) => {
+      const e = editByKey.get(it.key);
+      return shiftsMedia(e, it) || (t.id !== "A1" && trimsOrHides(e));
+    }));
+    const hasWideReframe = !!plan?.frames.some(({ box: b }) => b.x < -1e-3 || b.y < -1e-3 || b.x + b.k > 1 + 1e-3 || b.y + b.k > 1 + 1e-3);
+    const hasVideoShift = !!split && (!!plan?.holds.length || hasWideReframe || split.tracks.some((t) => t.id[0] === "V" && t.items.some((it) => {
+      const e = editByKey.get(it.key);
+      return shiftsMedia(e, it) || (t.id !== "V1" && trimsOrHides(e));
+    })));
+    const hasLiveMute = !!plan && plan.mutes.some(([a, b]) => !plan.skips.some(([s0, s1]) => s0 <= a && s1 >= b));
+    const needsSound = hasAudioShift || !!plan?.holds.length || (hasLiveMute && (!!version.stems || soundLanes.length > 1));
     // not with a speed edit: Web Audio would change the voice's pitch with its rate, where the rendered cut keeps it
-    const sound = split && view && plan && originalsOn && !plan.rates?.length && (plan.skips.length + plan.mutes.length + plan.holds.length > 0) ? [
+    const sound = split && view && plan && originalsOn && !plan.rates?.length && needsSound ? [
       ...soundPieces(split, playEdits, plan, soundLanes)
         .filter((p) => found[p.src]).map((p) => ({ ...p, src: urlOf(p.src) })),
       ...(version.stems ? renderPieces(plan, Math.round(version.duration * view.fps), view.fps, api.stem(version, "rest.m4a")) : []),
     ] : null;
-    // and the talent shots from their camera originals, framed as cut: a shot made longer shows the take past the cut
-    const picture = sound && split && view ? picturePieces(split, playEdits, plan!, (s) => !!found[s])
+    // and the talent shots from their camera originals only when video shots extend/shift beyond the rendered cut
+    const picture = split && view && plan && originalsOn && hasVideoShift ? picturePieces(split, playEdits, plan, (s) => !!found[s])
       .filter((p) => found[p.src])
       .map(({ src, at, frames, offset, rate, zoom, pan, tilt }) => {
         const box = cameraIn({ zoom, pan, tilt }, { x: 0, y: 0, k: 1 }, view.width, view.height);
@@ -799,7 +859,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
         view={shown}
         time={time}
         onSeek={(t, scrub) => {
-          setTime(t);
+          syncTimelineSeek(t, scrub);
           slots.current.player.seek(t, scrub);
         }}
         edits={planEdits}

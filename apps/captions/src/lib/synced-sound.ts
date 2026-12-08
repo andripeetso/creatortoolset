@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { editedFrame, rateAt } from "@contracts/edit-timeline";
 import type { ReviewPlayPlan } from "./plugin";
+import { readCappedBuffer, TooBigError } from "./waveform";
 
 // Sound on a picture's clock (Web Audio). Each file is laid on the clock in pieces (from `at` seconds, `offset` seconds
 // into the file, for `dur`), restarted at the clock's time on play, a seek, a stall or a speed change, and when it
@@ -20,19 +21,101 @@ const live = new Set<AudioContext>();
 /** Lets the sound start: call it from a click or a key (browsers start sound only from a gesture). */
 export const resumeSound = () => live.forEach((c) => void c.resume());
 
-/** A file as sound: a WAV is read only around `span` seconds (a long recording isn't loaded whole), anything else whole. */
-export async function readSound(ctx: AudioContext, url: string, span?: [number, number]): Promise<{ buf: AudioBuffer; from: number }> {
-  if (span && /\.wav(\?|$)/i.test(url)) {
+const MAX_SOUND_BYTES = 48 * 1024 * 1024;
+const MAX_SOUND_CACHE = 8;
+const soundCache = new Map<string, Promise<{ buf: AudioBuffer; from: number }>>();
+const tooBigUrls = new Set<string>();
+
+class SoundTooBigError extends Error {
+  constructor() {
+    super("Original file is too large to decode in Web Audio; playing video audio");
+  }
+}
+
+function isWavUrl(url: string): boolean {
+  if (/\.wav(\?|$)/i.test(url)) return true;
+  if (!url.startsWith("ctlocal://media/")) return false;
+  try {
+    const b64 = url.slice("ctlocal://media/".length).split("?")[0].replace(/-/g, "+").replace(/_/g, "/");
+    return /\.wav$/i.test(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)));
+  } catch {
+    return false;
+  }
+}
+
+function rememberSound(key: string, load: () => Promise<{ buf: AudioBuffer; from: number }>): Promise<{ buf: AudioBuffer; from: number }> {
+  const hit = soundCache.get(key);
+  if (hit) {
+    soundCache.delete(key);
+    soundCache.set(key, hit);
+    return hit;
+  }
+  const p = load();
+  soundCache.set(key, p);
+  while (soundCache.size > MAX_SOUND_CACHE) {
+    const oldest = soundCache.keys().next().value;
+    if (oldest !== undefined) soundCache.delete(oldest);
+  }
+  p.catch(() => {
+    if (soundCache.get(key) === p) soundCache.delete(key);
+  });
+  return p;
+}
+
+const activeCtx = (ctx: AudioContext) => (ctx.state === "closed" ? ([...live][0] ?? ctx) : ctx);
+
+/** A file as sound: a WAV is read only around `span` seconds (a long recording isn't loaded whole), anything else whole up to 48 MB. */
+export async function readSound(
+  ctx: AudioContext,
+  url: string,
+  span?: [number, number],
+  signal?: AbortSignal,
+): Promise<{ buf: AudioBuffer; from: number }> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const wav = !!span && isWavUrl(url);
+  if (!wav && tooBigUrls.has(url)) throw new SoundTooBigError();
+  const padded: [number, number] | undefined = wav && span ? [Math.max(0, Math.floor(span[0] - 2)), Math.ceil(span[1] + 2)] : undefined;
+  const cacheKey = padded ? `${url}\0${padded[0]}:${padded[1]}` : url;
+  const out = await rememberSound(cacheKey, () => decodeSound(ctx, url, padded));
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  return out;
+}
+
+async function decodeSound(
+  ctx: AudioContext,
+  url: string,
+  span?: [number, number],
+): Promise<{ buf: AudioBuffer; from: number }> {
+  if (span && isWavUrl(url)) {
     const part = await wavPart(ctx, url, span).catch(() => null);
     if (part) return part;
   }
-  const res = await fetch(url);
+  if (tooBigUrls.has(url)) throw new SoundTooBigError();
+  const stop = new AbortController();
+  const res = await fetch(url, {
+    credentials: url.startsWith("ctlocal:") ? "omit" : "include",
+    signal: stop.signal,
+  });
   if (!res.ok) throw new Error(`${url.split("/").pop()} (${res.status})`);
-  return { buf: await ctx.decodeAudioData(await res.arrayBuffer()), from: 0 };
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await readCappedBuffer(res, MAX_SOUND_BYTES, stop);
+  } catch (e) {
+    if (e instanceof TooBigError) {
+      if (tooBigUrls.size >= 128) tooBigUrls.clear();
+      tooBigUrls.add(url);
+      throw new SoundTooBigError();
+    }
+    throw e;
+  }
+  return { buf: await activeCtx(ctx).decodeAudioData(bytes), from: 0 };
 }
 
 const range = async (url: string, a: number, b: number) => {
-  const res = await fetch(url, { headers: { Range: `bytes=${a}-${b - 1}` } });
+  const res = await fetch(url, {
+    credentials: url.startsWith("ctlocal:") ? "omit" : "include",
+    headers: { Range: `bytes=${a}-${b - 1}` },
+  });
   if (res.status !== 206) throw new Error("no range");
   return new DataView(await res.arrayBuffer());
 };
@@ -61,10 +144,10 @@ async function wavPart(ctx: AudioContext, url: string, [a, b]: [number, number])
   const total = Math.floor(dataLen / frame);
   const s0 = Math.max(0, Math.floor(a * rate));
   const s1 = Math.min(total, Math.ceil(b * rate));
-  if (s1 <= s0) return null;
+  if (s1 <= s0 || (s1 - s0) * frame > MAX_SOUND_BYTES) return null;
   const view = await range(url, data + s0 * frame, data + s1 * frame);
   const n = s1 - s0;
-  const buf = ctx.createBuffer(ch, n, rate);
+  const buf = activeCtx(ctx).createBuffer(ch, n, rate);
   const out = Array.from({ length: ch }, (_, c) => buf.getChannelData(c));
   for (let i = 0; i < n; i++) {
     for (let c = 0; c < ch; c++) {
@@ -90,10 +173,11 @@ export class SyncedSound {
   private timer = 0;
   private el: HTMLMediaElement;
   private clock: Clock;
+  private stopLoad = new AbortController();
 
   constructor(el: HTMLMediaElement, clock?: Clock) {
     this.el = el;
-    this.clock = clock ?? (() => ({ t: el.currentTime, run: !el.paused && !el.ended && el.readyState >= 3, rate: el.playbackRate, steady: true }));
+    this.clock = clock ?? (() => ({ t: el.currentTime, run: !el.paused && !el.ended && !el.seeking && el.readyState >= 3, rate: el.playbackRate, steady: true }));
     this.master.connect(this.ctx.destination);
     live.add(this.ctx);
     void this.ctx.resume();
@@ -106,7 +190,7 @@ export class SyncedSound {
       const mine = pieces.filter((p) => p.file === f && Number.isFinite(p.dur));
       const span: [number, number] | undefined = mine.length === pieces.filter((p) => p.file === f).length && mine.length
         ? [Math.min(...mine.map((p) => p.offset)), Math.max(...mine.map((p) => p.offset + p.dur))] : undefined;
-      const { buf, from } = await readSound(this.ctx, url(f), span);
+      const { buf, from } = await readSound(this.ctx, url(f), span, this.stopLoad.signal);
       const gain = this.ctx.createGain();
       gain.connect(this.master);
       this.files.set(f, { buf, from, gain });
@@ -168,6 +252,7 @@ export class SyncedSound {
   }
 
   close() {
+    this.stopLoad.abort();
     window.clearInterval(this.timer);
     for (const e of EVENTS) this.el.removeEventListener(e, this.follow);
     this.stop();
@@ -184,7 +269,7 @@ export function editedClock(el: HTMLVideoElement, plan: Pick<ReviewPlayPlan, "fp
   const fps = plan.fps || 25;
   let held = { since: 0, at: 0 };
   return () => {
-    const run = !el.paused && !el.ended && el.readyState >= 3;
+    const run = !el.paused && !el.ended && !el.seeking && el.readyState >= 3;
     const r = el.currentTime * fps;
     const t = editedFrame(plan, r) / fps;
     const h = holding.current > 0 ? plan.holds.find((x) => Math.abs(r - (x.at + 0.5)) < 1) : undefined;
@@ -202,18 +287,23 @@ export function editedClock(el: HTMLVideoElement, plan: Pick<ReviewPlayPlan, "fp
 /**
  * An edit played from its originals (the plan's `sound`, frames on the edited timeline): its pieces on the edited
  * timeline's clock, which is the video's frame mapped through the plan's skips and holds, and runs on through a hold
- * while the picture waits. True while it plays its own sound (the page mutes the video then); false while loading or
- * when a file wouldn't load (`error`), and the video's own sound plays.
+ * while the picture waits. True while it plays its own sound (the page mutes the video then); false while loading,
+ * when disabled (e.g. non-1x review speed where `<video>` preserves voice pitch), or when a file wouldn't load (`error`).
  */
-export function useEditSound(video: RefObject<HTMLVideoElement | null>, plan: ReviewPlayPlan | null, holding: number): { live: boolean; error: string } {
+export function useEditSound(
+  video: RefObject<HTMLVideoElement | null>,
+  plan: ReviewPlayPlan | null,
+  holding: number,
+  enabled = true,
+): { live: boolean; error: string } {
   const [state, setState] = useState({ live: false, error: "" });
-  const sound = plan?.sound;
+  const sound = enabled ? plan?.sound : undefined;
   const key = sound ? JSON.stringify([plan!.fps, plan!.skips, plan!.holds, plan!.rates, sound]) : "";
   const hold = useRef(holding);
   hold.current = holding;
   useEffect(() => {
     const el = video.current;
-    if (!key || !el || !plan?.sound) return void setState({ live: false, error: "" });
+    if (!enabled || !key || !el || !plan?.sound) return void setState({ live: false, error: "" });
     const fps = plan.fps || 25;
     const clock = editedClock(el, plan, hold);
     let s: SyncedSound;
@@ -237,6 +327,6 @@ export function useEditSound(video: RefObject<HTMLVideoElement | null>, plan: Re
       s.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on what plays, not on the plan object
-  }, [key]);
+  }, [key, enabled]);
   return state;
 }

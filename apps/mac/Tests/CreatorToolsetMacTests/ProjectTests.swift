@@ -383,5 +383,39 @@ final class ProjectTests: XCTestCase {
         try foundAfterMove?.delete()
         XCTAssertNil(ProjectStore.project(id: project.id, root: root))
     }
+    /// Closed-range video requests larger than `burstBytes` (16 MB) deliver all bytes in 4 MB chunks on the main thread
+    /// and cancel cleanly mid-stream when WebKit stops an obsolete seek.
+    @MainActor
+    func testLargeClosedRangePacesAndStopsCleanlyOnCancel() throws {
+        let project = try LocalProject.create(in: root, at: Date())
+        try Data(count: 24 << 20).write(to: project.screenURL)
+        let folder = root!
+        let scheme = ProjectScheme(root: { folder })
+        scheme.paceDelay = 0.005
+        let web = WKWebView(frame: .zero)
+
+        let full = WrittenTask(ProjectScheme.url(projectID: project.id, file: "screen.mp4"), expectation(description: "24mb"), range: "bytes=0-\((24 << 20) - 1)")
+        scheme.webView(web, start: full)
+        wait(for: [full.done], timeout: 5)
+        XCTAssertEqual(full.status, 206)
+        XCTAssertEqual(full.bytes, 24 << 20)
+        XCTAssertEqual(full.offMain, 0)
+        XCTAssertEqual(full.calls, ["response", "data", "data", "data", "data", "data", "data", "finish"])
+
+        // Start a 24 MB read with a 100ms pace delay after the 16 MB burst, then stop it before the paced tail fires.
+        scheme.paceDelay = 0.1
+        let noFinish = expectation(description: "cancelled-before-finish")
+        noFinish.isInverted = true
+        let cancelled = WrittenTask(ProjectScheme.url(projectID: project.id, file: "screen.mp4"), noFinish, range: "bytes=0-\((24 << 20) - 1)")
+        scheme.webView(web, start: cancelled)
+        let burstWait = expectation(description: "burst-window")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+            scheme.webView(web, stop: cancelled)
+            burstWait.fulfill()
+        }
+        wait(for: [burstWait], timeout: 2)
+        wait(for: [noFinish], timeout: 0.25)
+        XCTAssertLessThanOrEqual(cancelled.bytes, 16 << 20, "stopping during pacing must prevent delivering the remaining chunks")
+    }
 }
 

@@ -350,6 +350,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   const frameAt = (clientX: number) =>
     Math.round(((clientX - inner.current!.getBoundingClientRect().left - LW) / pps) * fps);
   const seekFrame = (f: number, scrub = false) => {
+    if (scrub && lastScrubFrame.current === f) return;
     lastScrubFrame.current = scrub ? f : null;
     onSeek(Math.max(0, Math.min(seconds, f / fps)), scrub);
   };

@@ -35,8 +35,18 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
 
     /// An open-ended range (`bytes=n-`) is cut to this many bytes, so a seek does not read the rest of the file.
     static let openRangeCap: Int64 = 8 << 20
+    /// Initial bytes delivered immediately for non-range reads before pacing.
+    static let burstBytes: Int64 = 16 << 20
+    /// Initial bytes delivered immediately for `Range` reads before pacing so rapid seeks cancel after one 4 MB chunk.
+    static let rangeBurstBytes: Int64 = 4 << 20
     // 4 MB a piece: each piece is one hop to the main thread, and a 4K camera file plays at 5-10 MB a second
     private static let chunk: Int64 = 4 << 20
+    /// Delay between 4 MB pieces after `burstBytes` (~200 MB/s sustained, yielding ioQueue + main runloop so `stop` cancels seeks fast).
+    private var _paceDelay: TimeInterval = 0.02
+    var paceDelay: TimeInterval {
+        get { liveLock.withLock { _paceDelay } }
+        set { liveLock.withLock { _paceDelay = newValue } }
+    }
 
     private let root: @MainActor () -> URL
     /// the folders the page may play from: its server's, for the clip's workspace (`?ws=` on the media URL; none: any)
@@ -319,7 +329,8 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             if only == nil { reply(task, url, 404) }
             return only == nil
         }
-        defer { try? handle.close() }
+        var handedOff = false
+        defer { if !handedOff { try? handle.close() } }
         if let only, only.dev != info.st_dev || only.ino != info.st_ino { return false }
         if let keep, gateKept > 0 {
             let now = CFAbsoluteTimeGetCurrent()
@@ -355,9 +366,11 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         }
 
         var left = end - start + 1
+        var sent: Int64 = 0
         var head: HTTPURLResponse? = Self.response(url, status, headers)
         var more = true
-        while more {
+        let burst = range != nil ? Self.rangeBurstBytes : Self.burstBytes
+        while more && (head != nil || sent < burst) {
             // each piece is let go before the next is read: held to the end, a 3 GB read took 3 GB of memory
             more = autoreleasepool {
                 guard isLive(task) else { return false }
@@ -369,6 +382,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 }
                 guard isLive(task) else { return false }
                 left -= Int64(data.count)
+                sent += Int64(data.count)
                 let (first, done) = (head, left == 0)
                 head = nil
                 return deliver(task, last: done) { t in
@@ -378,7 +392,57 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 } && !done
             }
         }
+        if more && left > 0 {
+            handedOff = true
+            continueStream(handle, left: left, task: task)
+        }
         return true
+    }
+
+    /// Paces chunks past `burstBytes` off `ioQueue` so a closed-range video read (`bytes=offset-(size-1)`) feeds ~200 MB/s
+    /// without tying up `ioQueue` or starving the main runloop before WebKit can deliver `stop` on a seek.
+    private func continueStream(_ handle: FileHandle, left: Int64, task: WKURLSchemeTask) {
+        guard isLive(task) else {
+            try? handle.close()
+            return
+        }
+        let delay = paceDelay
+        let step: @Sendable () -> Void = { [weak self] in
+            guard let self, self.isLive(task) else {
+                try? handle.close()
+                return
+            }
+            self.ioQueue.addOperation { [weak self] in
+                guard let self, self.isLive(task) else {
+                    try? handle.close()
+                    return
+                }
+                var nextLeft = left
+                let keepGoing: Bool = autoreleasepool {
+                    guard let data = try? handle.read(upToCount: Int(min(nextLeft, Self.chunk))), !data.isEmpty else {
+                        self.deliver(task, last: true) { $0.didFailWithError(CocoaError(.fileReadUnknown)) }
+                        return false
+                    }
+                    guard self.isLive(task) else { return false }
+                    nextLeft -= Int64(data.count)
+                    let done = nextLeft == 0
+                    return self.deliver(task, last: done) { t in
+                        t.didReceive(data)
+                        if done { t.didFinish() }
+                    } && !done
+                }
+                if keepGoing && nextLeft > 0 {
+                    self.continueStream(handle, left: nextLeft, task: task)
+                } else {
+                    try? handle.close()
+                }
+            }
+        }
+        if delay > 0 {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: step)
+        } else {
+            step()
+        }
     }
 
     /// A response with no body, then the end of the task.

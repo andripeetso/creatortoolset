@@ -142,4 +142,81 @@ describe("the original sound falls back to the video's own", () => {
       globalThis.fetch = fetched;
     }
   });
+
+  it("an oversized (>48 MB) camera container or non-1x speed hands audio back to the video", async () => {
+    const had = (globalThis as { AudioContext?: unknown }).AudioContext;
+    const gain = () => ({ connect: () => {}, gain: { setTargetAtTime: () => {} } });
+    (globalThis as { AudioContext?: unknown }).AudioContext = class {
+      destination = {};
+      currentTime = 0;
+      createGain = gain;
+      resume = () => Promise.resolve();
+      close = () => Promise.resolve();
+    };
+    const fetched = globalThis.fetch;
+    const bigPlan: ReviewPlayPlan = { ...plan, sound: [{ src: "ctlocal://media/huge-4k-mov", at: 0, frames: 250, offset: 0 }] };
+    globalThis.fetch = (async () => new Response("x", { status: 200, headers: { "Content-Length": String(200 * 1024 * 1024) } })) as typeof fetch;
+    try {
+      const el = document.createElement("video");
+      live(el);
+      let state = { live: true, error: "" };
+      function CappedProbe({ enabled }: { enabled: boolean }) {
+        state = useEditSound({ current: el }, bigPlan, 0, enabled);
+        return null;
+      }
+      await act(async () => root.render(<CappedProbe enabled={true} />));
+      await wait(50);
+      expect(state.live).toBe(false);
+      expect(state.error).toContain("too large");
+
+      await act(async () => root.render(<CappedProbe enabled={false} />));
+      await wait(20);
+      expect(state).toEqual({ live: false, error: "" });
+    } finally {
+      (globalThis as { AudioContext?: unknown }).AudioContext = had;
+      globalThis.fetch = fetched;
+    }
+  });
+
+  it("reuses an in-flight sound download when the edit plan updates mid-fetch without aborting the replacement", async () => {
+    const had = (globalThis as { AudioContext?: unknown }).AudioContext;
+    const gain = () => ({ connect: () => {}, gain: { setTargetAtTime: () => {} } });
+    (globalThis as { AudioContext?: unknown }).AudioContext = class {
+      state = "running";
+      destination = {};
+      currentTime = 0;
+      createGain = gain;
+      createBufferSource = () => ({ buffer: null, playbackRate: { value: 1 }, connect: () => {}, start: () => {}, stop: () => {}, disconnect: () => {} });
+      decodeAudioData = async () => ({ duration: 12 });
+      resume = () => Promise.resolve();
+      close = async function (this: { state: string }) { this.state = "closed"; };
+    };
+    const fetched = globalThis.fetch;
+    let resolveFetch!: (r: Response) => void;
+    let calls = 0;
+    globalThis.fetch = (() => {
+      calls++;
+      return new Promise<Response>((r) => { resolveFetch = r; });
+    }) as typeof fetch;
+    try {
+      const el = document.createElement("video");
+      live(el);
+      let state = { live: false, error: "" };
+      function EdgeDragProbe({ frames }: { frames: number }) {
+        const next: ReviewPlayPlan = { ...plan, sound: [{ src: "ctlocal://media/shared-m4a", at: 0, frames, offset: 0 }] };
+        state = useEditSound({ current: el }, next, 0);
+        return null;
+      }
+      await act(async () => root.render(<EdgeDragProbe frames={250} />));
+      // Rapid edge drag replaces useEditSound before the first fetch resolves
+      await act(async () => root.render(<EdgeDragProbe frames={260} />));
+      expect(calls).toBe(1);
+      await act(async () => resolveFetch(new Response("audio", { status: 200 })));
+      await wait(30);
+      expect(state).toEqual({ live: true, error: "" });
+    } finally {
+      (globalThis as { AudioContext?: unknown }).AudioContext = had;
+      globalThis.fetch = fetched;
+    }
+  });
 });

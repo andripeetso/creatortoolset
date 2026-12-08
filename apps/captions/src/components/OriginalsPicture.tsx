@@ -32,18 +32,46 @@ export function OriginalsPicture({ video, plan, holding, filter }: {
     const fps = plan.fps || 25;
     const clock = editedClock(el, plan, hold);
     const loaded: (Piece | null)[] = [null, null];
+    const queued: (number | null)[] = [null, null];
+    const starting = [false, false];
     // a file that won't play (missing, not allowed, a decode error) is left to the render from then on; a player whose
     // picture stops moving while the clock runs (a stall) shows the render until it moves again
     const bad = new Set<string>();
     const failed = (k: 0 | 1) => () => loaded[k] && bad.add(loaded[k]!.src);
+    const flushSeek = (k: 0 | 1) => {
+      const v = players[k]!;
+      const next = queued[k];
+      if (next === null || v.readyState < 1 || v.seeking) return;
+      queued[k] = null;
+      if (Math.abs(v.currentTime - next) > 0.005) v.currentTime = next;
+    };
     const onError = [failed(0), failed(1)];
-    players.forEach((v, k) => v!.addEventListener("error", onError[k]));
+    const onReady = [() => flushSeek(0), () => flushSeek(1)];
+    players.forEach((v, k) => {
+      v!.addEventListener("error", onError[k]);
+      v!.addEventListener("loadedmetadata", onReady[k]);
+      v!.addEventListener("seeked", onReady[k]);
+    });
     let moved = { el: -1, t: -1, at: 0 };
+    const seekTo = (k: 0 | 1, at: number) => {
+      const v = players[k]!;
+      if (v.readyState < 1 || v.seeking) {
+        queued[k] = at;
+        return;
+      }
+      queued[k] = null;
+      if (Math.abs(v.currentTime - at) > 0.005) v.currentTime = at;
+    };
     const load = (k: 0 | 1, p: Piece, at: number) => {
       const v = players[k]!;
-      if (loaded[k]?.src !== p.src) v.src = p.src;
+      if (loaded[k]?.src !== p.src) {
+        queued[k] = null;
+        if (p.src.startsWith("ctlocal:")) v.crossOrigin = "anonymous";
+        else v.removeAttribute("crossorigin");
+        v.src = p.src;
+      }
       loaded[k] = p;
-      v.currentTime = at;
+      seekTo(k, at);
     };
     let last: { el: 0 | 1; piece: Piece } | null = null;
     let frame = 0;
@@ -59,9 +87,22 @@ export function OriginalsPicture({ video, plan, holding, filter }: {
         on = loaded[0] === now ? 0 : loaded[1] === now ? 1 : last?.el === 0 ? 1 : 0;
         const v = players[on]!;
         if (loaded[on] !== now) load(on, now, want);
-        else if (Math.abs(v.currentTime - want) > (c.run ? DRIFT_S : 0.5 / fps)) v.currentTime = want;
-        v.playbackRate = c.rate * (now.rate ?? 1);
-        if (c.run && v.paused) void v.play().catch(() => {});
+        else {
+          flushSeek(on);
+          if (Math.abs(v.currentTime - want) > (c.run ? DRIFT_S : 0.5 / fps)) seekTo(on, want);
+        }
+        const wantRate = c.rate * (now.rate ?? 1);
+        if (Number.isFinite(wantRate) && wantRate > 0) {
+          v.defaultPlaybackRate = wantRate;
+          if (!v.seeking && Math.abs(v.playbackRate - wantRate) > 1e-3) v.playbackRate = wantRate;
+        }
+        if (c.run && v.paused && !v.seeking && v.readyState >= 1 && !starting[on]) {
+          const slot = on;
+          starting[slot] = true;
+          void v.play().catch(() => {}).finally(() => {
+            starting[slot] = false;
+          });
+        }
         if (!c.run && !v.paused) v.pause();
       }
       // the other player waits on the next shot's first frame
@@ -69,8 +110,10 @@ export function OriginalsPicture({ video, plan, holding, filter }: {
       if (spare !== null && next && loaded[spare] !== next) {
         load(spare, next, next.offset);
         players[spare]!.pause();
+      } else if (spare !== null) {
+        flushSeek(spare);
       }
-      let ready = on !== null && players[on]!.readyState >= 2;
+      let ready = on !== null && players[on]!.readyState >= 2 && !players[on]!.seeking;
       if (on !== null) { // stalled: running, yet its picture hasn't moved for half a second
         const v = players[on]!;
         const ms = performance.now();
@@ -84,7 +127,11 @@ export function OriginalsPicture({ video, plan, holding, filter }: {
     frame = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(frame);
-      players.forEach((v, k) => v!.removeEventListener("error", onError[k]));
+      players.forEach((v, k) => {
+        v!.removeEventListener("error", onError[k]);
+        v!.removeEventListener("loadedmetadata", onReady[k]);
+        v!.removeEventListener("seeked", onReady[k]);
+      });
       for (const v of players) {
         v!.pause();
         v!.removeAttribute("src");

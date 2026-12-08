@@ -22,7 +22,7 @@ const peakRates = new WeakMap<Float32Array, number>();
 const MAX_TOO_BIG_ENTRIES = 200;
 const tooBigLimit = new Map<string, number>();
 
-class TooBigError extends Error {
+export class TooBigError extends Error {
   constructor() {
     super("too big");
     this.name = "TooBigError";
@@ -58,8 +58,8 @@ function cacheGet(url: string): Promise<Levels> | undefined {
 }
 
 /** Reads a fetch response into an ArrayBuffer while enforcing a hard byte cap even when Content-Length is missing. */
-async function readCappedBuffer(res: Response, limit: number, stop: AbortController): Promise<ArrayBuffer> {
-  const declared = res.headers.get("content-length");
+export async function readCappedBuffer(res: Response, limit: number, stop: AbortController): Promise<ArrayBuffer> {
+  const declared = res.headers?.get?.("content-length") ?? null;
   if (declared !== null) {
     const len = Number(declared);
     if (!Number.isFinite(len) || len > limit) {

@@ -108,8 +108,9 @@ import { reviewSlotsFor, reviewTimelineOf, type ReviewActionEntry } from "@/lib/
 import { ReviewActionButtons, ReviewPanelSlots, type ReviewBaseContext, type ReviewBind } from "@/components/ReviewSlots";
 import ReviewEdits, { REVIEW_TIMELINE_ID } from "@/components/ReviewEdits";
 import { ReviewSlotBridge } from "@/lib/review-slots";
-import { mutedAt, usePlanFollow } from "@/lib/review-play";
+import { mutedAt, planBoundaryCrossed, usePlanFollow } from "@/lib/review-play";
 import { resumeSound, useEditSound } from "@/lib/synced-sound";
+import { holdWaves } from "@/lib/waveform";
 import { OriginalsPicture } from "@/components/OriginalsPicture";
 import { PlanOverlay } from "@/components/PlanOverlay";
 import { rateAt } from "@contracts/edit-timeline";
@@ -367,7 +368,18 @@ function Review({
   }, [n]);
 
   // ---- playback ----
-  const pause = () => video.current?.pause();
+  const scrubbingRef = useRef(false);
+  const scrubWasPlaying = useRef(false);
+  const transientPauseRef = useRef(false);
+  const pause = () => {
+    const resumePending = scrubWasPlaying.current || transientPauseRef.current;
+    scrubWasPlaying.current = false;
+    scrubbingRef.current = false;
+    transientPauseRef.current = false;
+    const el = video.current;
+    if (el && !el.paused) el.pause();
+    else if (resumePending) setPlaying(false);
+  };
   // a plug-in's preview (ReviewPlayPlan, lib/review-play.ts): the player skips, holds and follows it while it plays
   const plan = bridge.plan();
   // 1/2/3 control playback speed (1 toggles 0.5×/1×, 2 resets to 1×, 3 toggles 1.5×/2×); J/K/L shuttle safely up to 2×
@@ -375,9 +387,14 @@ function Review({
   const effectiveSpeed = shuttle > 0 ? shuttle : speed;
   const targetRateRef = useRef(1);
   targetRateRef.current = effectiveSpeed;
-  const { holding, endHold } = usePlanFollow(video, plan, time, playing, effectiveSpeed);
-  // the timeline's edits with their sound from the originals (the plan's `sound`): the video plays muted under it
-  const editSound = useEditSound(video, plan, holding);
+  const planSeekRef = useRef<(to: number) => void>(() => {});
+  const { holding, endHold } = usePlanFollow(video, plan, time, playing, effectiveSpeed, {
+    scrubbing: scrubbingRef,
+    onSeek: (to) => planSeekRef.current(to),
+  });
+  // the timeline's edits with their sound from the originals (the plan's `sound`): disabled at non-1x so <video> preserves voice pitch
+  const editSound = useEditSound(video, plan, holding, effectiveSpeed === 1);
+  useEffect(() => (playing ? holdWaves() : undefined), [playing]);
   const pf = time * fps;
   const frameNow = plan?.frames.find((r) => pf >= r.from && pf < r.to);
   const lookNow = plan?.looks?.find((r) => pf >= r.from && pf < r.to);
@@ -420,12 +437,12 @@ function Review({
     } else {
       targetRateRef.current = speed;
       setShuttle(n < 0 ? Math.max(-2, n) : 0);
-      el.pause();
+      pause();
       syncVideoRate(el, speed);
     }
   };
-  const clockMeta = useRef({ duration, fps, hasPlan: !!plan, liveRange: rangeIn !== null && rangeOut === null });
-  clockMeta.current = { duration, fps, hasPlan: !!plan, liveRange: rangeIn !== null && rangeOut === null };
+  const clockMeta = useRef({ duration, fps, plan, liveRange: rangeIn !== null && rangeOut === null });
+  clockMeta.current = { duration, fps, plan, liveRange: rangeIn !== null && rangeOut === null };
   const paintClock = useCallback((t: number) => {
     const { duration: d, fps: f } = clockMeta.current;
     const p = `${d ? Math.min(100, (t / d) * 100) : 0}%`;
@@ -464,18 +481,22 @@ function Review({
       syncVideoRate(el, speed);
       if (shuttle < 0) return;
     }
-    if (el.paused) {
+    if (el.paused && !scrubWasPlaying.current) {
       setDrawMode(false);
       setSelected(null);
       syncVideoRate(el, speed);
       void el.play().catch(() => {});
-    } else el.pause();
+    } else {
+      pause();
+    }
   };
 
   const pendingSeek = useRef<number | null>(null);
   const seekWatchdog = useRef<number | null>(null);
-  const lastScrubSync = useRef(0);
+  const lastScrubSync = useRef(-1e9);
   const scrubTimer = useRef<number | null>(null);
+  const scrubWaveHold = useRef<{ release: () => void; timer: number } | null>(null);
+  const scrubPointerCleanup = useRef<(() => void) | null>(null);
   const lastVfc = useRef(0);
   const clearSeekWatchdog = () => {
     if (seekWatchdog.current !== null) {
@@ -483,8 +504,54 @@ function Review({
       seekWatchdog.current = null;
     }
   };
+  const releaseScrubWaves = (delayMs: number) => {
+    const cur = scrubWaveHold.current;
+    if (!cur) return;
+    window.clearTimeout(cur.timer);
+    if (delayMs <= 0) {
+      scrubWaveHold.current = null;
+      cur.release();
+    } else {
+      cur.timer = window.setTimeout(() => {
+        scrubWaveHold.current = null;
+        cur.release();
+      }, delayMs);
+    }
+  };
+  const finishScrub = useCallback(() => {
+    if (scrubPointerCleanup.current) {
+      scrubPointerCleanup.current();
+      scrubPointerCleanup.current = null;
+    }
+    scrubbingRef.current = false;
+    releaseScrubWaves(150);
+    if (scrubWasPlaying.current) {
+      scrubWasPlaying.current = false;
+      const v = video.current;
+      if (v && v.paused) {
+        syncVideoRate(v);
+        void v.play().catch(() => {
+          transientPauseRef.current = false;
+          setPlaying(false);
+        });
+      } else {
+        transientPauseRef.current = false;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- syncVideoRate reads current refs
+  }, []);
+  planSeekRef.current = (to: number) => {
+    const el = video.current;
+    if (!el) return;
+    paintClock(to);
+    if (el.seeking) pendingSeek.current = to;
+    else if (Math.abs(el.currentTime - to) > 0.005) el.currentTime = to;
+  };
   useEffect(() => {
     pendingSeek.current = null;
+    scrubbingRef.current = false;
+    scrubWasPlaying.current = false;
+    transientPauseRef.current = false;
     clearSeekWatchdog();
     lastVfc.current = 0;
     setShuttle(0);
@@ -492,6 +559,8 @@ function Review({
   useEffect(() => () => {
     clearSeekWatchdog();
     if (scrubTimer.current !== null) window.clearTimeout(scrubTimer.current);
+    if (scrubPointerCleanup.current) scrubPointerCleanup.current();
+    releaseScrubWaves(0);
   }, []);
 
   const seek = useCallback(
@@ -500,6 +569,30 @@ function Review({
       endHold();
       const el = video.current;
       if (!el) return;
+      if (scrub) {
+        scrubbingRef.current = true;
+        if (!scrubWaveHold.current) scrubWaveHold.current = { release: holdWaves(), timer: 0 };
+        releaseScrubWaves(300);
+        if (!scrubPointerCleanup.current) {
+          const onEnd = () => {
+            window.setTimeout(() => {
+              if (scrubbingRef.current) finishScrub();
+            }, 0);
+          };
+          window.addEventListener("pointerup", onEnd, true);
+          window.addEventListener("pointercancel", onEnd, true);
+          scrubPointerCleanup.current = () => {
+            window.removeEventListener("pointerup", onEnd, true);
+            window.removeEventListener("pointercancel", onEnd, true);
+          };
+        }
+        // Pause AVFoundation during active drag-scrubbing so intermediate seeks don't fight CoreAudio time-pitch at 1.5x/2x
+        if (!el.paused) {
+          scrubWasPlaying.current = true;
+          transientPauseRef.current = true;
+          el.pause();
+        }
+      }
       const maxD = Number.isFinite(duration) && duration > 0 ? duration : Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       const clamped = Math.max(0, maxD > 0 ? Math.min(t, Math.max(0, maxD - 0.001)) : t);
       paintClock(clamped);
@@ -515,7 +608,7 @@ function Review({
               pendingSeek.current = null;
               v.currentTime = next;
             }
-          }, 180);
+          }, 900);
         }
       } else {
         clearSeekWatchdog();
@@ -529,6 +622,7 @@ function Review({
         }
         lastScrubSync.current = performance.now();
         setTime(clamped);
+        finishScrub();
       } else {
         const now = performance.now();
         if (now - lastScrubSync.current >= 60) {
@@ -544,16 +638,57 @@ function Review({
       }
       setShuttle((sh) => (sh < 0 ? 0 : sh)); // a seek stops playing backwards
     },
-    [duration, paintClock],
+    [duration, paintClock, finishScrub],
   );
   const step = (frames: number) => {
     endHold();
     const el = video.current;
     if (!el) return;
-    el.pause();
+    pause();
     const from = pendingSeek.current ?? el.currentTime;
     seek(fps ? frameTime(frameAt(from, fps) + frames, fps) : from + frames / 30);
   };
+
+  // Self-heal AVPlayer clock stalls in WKWebView after rapid timeline seeks/speed shifts so the viewer never has to stop & restart
+  useEffect(() => {
+    if (!playing || holding > 0 || shuttle < 0) return;
+    let lastPos = -1;
+    let stuck = 0;
+    const id = window.setInterval(() => {
+      const el = video.current;
+      if (!el || el.paused || el.ended || el.seeking || pendingSeek.current !== null || scrubbingRef.current) {
+        lastPos = el?.currentTime ?? -1;
+        stuck = 0;
+        return;
+      }
+      const localReady = el.readyState >= 2 && !!play.src?.startsWith("ctlocal:");
+      if (el.readyState < 3 && !localReady) {
+        stuck = 0;
+        return;
+      }
+      if (Math.abs(el.currentTime - lastPos) > 1e-4) {
+        lastPos = el.currentTime;
+        stuck = 0;
+        return;
+      }
+      stuck++;
+      if (stuck === 1) {
+        syncVideoRate(el);
+        void el.play().catch(() => {});
+      } else if (stuck >= 2) {
+        stuck = 0;
+        transientPauseRef.current = true;
+        el.pause();
+        syncVideoRate(el);
+        void el.play().catch(() => {
+          transientPauseRef.current = false;
+          setPlaying(false);
+        });
+      }
+    }, 650);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- watches live video refs while playing
+  }, [playing, holding, shuttle, play.src]);
 
   useEffect(() => {
     if (!playing) {
@@ -562,12 +697,14 @@ function Review({
     }
     const el = video.current;
     let lastSync = 0;
+    let lastFrameT = el?.currentTime ?? 0;
     const update = (t: number, now: number) => {
       lastVfc.current = performance.now();
       paintClock(t);
-      // Keep frame-accurate React updates when an edit play plan or live range drag is active;
-      // during normal review playback, throttle full-page React re-renders to ~4 Hz.
-      if (clockMeta.current.hasPlan || clockMeta.current.liveRange || now - lastSync >= 250) {
+      // Trigger immediate React updates only on plan edit boundaries or live range drags; otherwise ~5 Hz
+      const crossed = planBoundaryCrossed(clockMeta.current.plan, t, lastFrameT);
+      lastFrameT = t;
+      if (crossed || clockMeta.current.liveRange || now - lastSync >= 200) {
         lastSync = now;
         setTime(t);
       }
@@ -1199,15 +1336,27 @@ function Review({
                     paintClock(t);
                     setTime(t);
                   }}
-                  onPlay={() => setPlaying(true)}
+                  onPlay={() => {
+                    scrubbingRef.current = false;
+                    transientPauseRef.current = false;
+                    setPlaying(true);
+                  }}
                   onPause={(e) => {
                     setBuffering(false);
+                    if (transientPauseRef.current) {
+                      transientPauseRef.current = false;
+                      return;
+                    }
+                    scrubWasPlaying.current = false;
                     setPlaying(false);
                     const t = e.currentTarget.currentTime;
                     paintClock(t);
                     setTime(t);
                   }}
                   onEnded={(e) => {
+                    scrubWasPlaying.current = false;
+                    scrubbingRef.current = false;
+                    transientPauseRef.current = false;
                     setBuffering(false);
                     setPlaying(false);
                     setShuttle(0);

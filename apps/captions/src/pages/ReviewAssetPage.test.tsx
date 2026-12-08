@@ -734,7 +734,61 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     const playerDiv = host!.querySelector<HTMLDivElement>('div[tabindex="-1"]')!;
     expect(document.activeElement).toBe(playerDiv);
   });
+
+  it("pauses during drag-scrubbing, resumes on release, cancels resume on ArrowRight, and self-heals a frozen clock", async () => {
+    vi.useFakeTimers();
+    try {
+      const { video, playSpy, pauseSpy } = await mountPlayer();
+      Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+      const bar = host!.querySelector<HTMLDivElement>(".group.relative.h-9.cursor-pointer")!;
+      vi.spyOn(bar, "getBoundingClientRect").mockReturnValue({
+        left: 0, top: 0, right: 100, bottom: 36, width: 100, height: 36, x: 0, y: 0, toJSON: () => {},
+      });
+      bar.setPointerCapture = vi.fn();
+
+      // Start playback
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+      });
+      expect(playSpy).toHaveBeenCalledTimes(1);
+      expect(host!.querySelector('button[title="Pause (space)"]')).not.toBeNull();
+
+      // Drag-scrub pauses the underlying <video> while keeping transport in active scrub-resume mode, then resumes on release
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 25, buttons: 1, pointerId: 1, bubbles: true }));
+        bar.dispatchEvent(new PointerEvent("pointermove", { clientX: 30, buttons: 1, pointerId: 1, bubbles: true }));
+      });
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+      expect(host!.querySelector('button[title="Pause (space)"]')).not.toBeNull();
+
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerup", { clientX: 40, pointerId: 1, bubbles: true }));
+        vi.advanceTimersByTime(10);
+      });
+      expect(playSpy).toHaveBeenCalledTimes(2);
+
+      // Pressing ArrowRight mid-scrub cancels resume and syncs the button back to Play
+      await act(async () => {
+        bar.dispatchEvent(new PointerEvent("pointerdown", { clientX: 50, buttons: 1, pointerId: 2, bubbles: true }));
+        bar.dispatchEvent(new PointerEvent("pointermove", { clientX: 55, buttons: 1, pointerId: 2, bubbles: true }));
+      });
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      });
+      expect(host!.querySelector('button[title="Play (space)"]')).not.toBeNull();
+
+      // Restart playback with a frozen currentTime: 650ms baseline -> 1300ms nudges play() -> 1950ms pause/play self-heals without dropping playing state
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+      });
+      const beforeStallPlays = playSpy.mock.calls.length;
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(playSpy.mock.calls.length).toBeGreaterThanOrEqual(beforeStallPlays + 2);
+      expect(host!.querySelector('button[title="Pause (space)"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
-
-
-

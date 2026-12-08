@@ -13,6 +13,7 @@ vi.mock("@/lib/waveform", () => ({
   peaks: vi.fn(async () => new Float32Array([0.5])),
   wavePeaks: vi.fn(async () => new Float32Array([0.5])),
   loudest: vi.fn(() => new Float32Array([0.7])),
+  whenIdle: vi.fn(() => null),
 }));
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -491,6 +492,45 @@ describe("ReviewEdits panel", () => {
     await act(async () => root.unmount());
     expect(bridge.plan()).toBeNull();
     root = createRoot(host);
+  });
+
+  it("keeps pure cuts/skips on the rendered video even when local camera originals are allowed", async () => {
+    const voiced: TimelineView = { ...view, tracks: [
+      { ...view.tracks[0], items: view.tracks[0].items.map((i) => ({ ...i, src: "cam", ins: 2 + i.rec / 25, zoom: 1.25 })) },
+      { id: "A1", name: "A1", items: [{ key: "A1:0", track: "A1", rec: 0, len: 100, label: "Voice 1", src: "cam", ins: 2 }, { key: "A1:100", track: "A1", rec: 100, len: 100, label: "Voice 2", src: "cam", ins: 6 }] },
+    ] };
+    (window as unknown as { webkit: object }).webkit = { messageHandlers: { mediaAccess: { postMessage: async () => ({ granted: ["/Volumes/Shoot"] }) } } };
+    document.documentElement.dataset.macLocalFiles = "3";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("x", { status: 206 })));
+    try {
+      const sources = vi.fn(async () => ({ cam: "/Volumes/Shoot/A001.mov" }));
+      const cut = { id: "c1", data: { edits: [{ key: "V1:0", label: "Shot one", remove: true }, { key: "A1:0", label: "Voice 1", remove: true }] } };
+      const { bridge } = await mount([cut], undefined, { timeline: async () => voiced }, { sources });
+      await act(async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); });
+      const planned = bridge.plan() as ReviewPlayPlan;
+      expect(planned.skips).toEqual([[0, 100]]);
+      expect(planned.picture).toBeUndefined();
+      expect(planned.sound).toBeUndefined();
+
+      // Zooming wider than the 1.25x rendered crop or muting voice over a second audio lane turns originals back on
+      const multiLane: TimelineView = { ...voiced, tracks: [
+        ...voiced.tracks,
+        { id: "A2", name: "A2", items: [{ key: "A2:0", track: "A2", rec: 0, len: 200, label: "Music", src: "cam", ins: 0 }] },
+      ] };
+      const wideAndMute = { id: "c2", data: { edits: [
+        { key: "V1:0", label: "Shot one", zoom: 1 },
+        { key: "A1:0", label: "Voice 1", remove: true },
+      ] } };
+      const { bridge: b2 } = await mount([wideAndMute], undefined, { timeline: async () => multiLane }, { sources });
+      await act(async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0)); });
+      const active = b2.plan() as ReviewPlayPlan;
+      expect(active.picture?.length).toBeGreaterThan(0);
+      expect(active.sound?.length).toBeGreaterThan(0);
+    } finally {
+      vi.unstubAllGlobals();
+      delete (window as unknown as { webkit?: object }).webkit;
+      delete document.documentElement.dataset.macLocalFiles;
+    }
   });
 });
 
