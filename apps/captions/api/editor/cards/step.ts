@@ -16,13 +16,11 @@ import { libraryDb, playOf } from "../../library/db";
 import { whoFor } from "../../library/describe";
 import { enqueueJob } from "../../library/jobs";
 import { probe } from "../../library/media/probe";
-import { ffmpeg } from "../../library/media/run";
-import { fitInto } from "../../work/tasks/frames";
 import { Waiting } from "../analyze";
 import { findAnimation, fitJpeg, pictureFile, saveStylePreview, tilePictures } from "../animation-styles";
 import { registerDeviceKinds } from "../device-kinds";
 import type { StepContext } from "../engine";
-import { extractAudioEnvelope, renderCardsOnServer } from "../generate";
+import { extractAudioEnvelope, renderCardsOnServer, tileAndFitLookSheet } from "../generate";
 import { measurable, safeEditFile } from "../media";
 import { notesPrompt, workspaceSetup } from "../plan";
 import { previewSize } from "../preview";
@@ -389,8 +387,7 @@ export async function lookSheet(
       }
     }
     if (usedLocal) {
-      await ffmpeg(["-y", "-framerate", "1", "-i", path.join(dir, "%03d.png"), "-vf", `scale=540:${h},tile=${cols}x${rows}`, "-frames:v", "1", sheetPng]);
-      await fitInto(sheetPng, sheetJpg, SHEET_MAX_SIDE, SHEET_MAX_BYTES);
+      await tileAndFitLookSheet(dir, sheetPng, sheetJpg, h, cols, rows, SHEET_MAX_SIDE, SHEET_MAX_BYTES);
     }
     return { image: { jpegBase64: (await readFile(sheetJpg)).toString("base64") }, columns };
   } finally {

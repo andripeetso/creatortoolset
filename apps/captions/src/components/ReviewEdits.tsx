@@ -359,8 +359,8 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   const setHole = (v: Placeholder | null) => change((p) => ({ ...p, hole: v }));
   const undo = () => setHist(histUndo);
   const redo = () => setHist(histRedo);
-  const activeVersion = useRef({ mounted: true, key: `${asset.id}:${version.n}` });
-  activeVersion.current.key = `${asset.id}:${version.n}`;
+  const activeVersion = useRef({ mounted: true, key: `${asset?.id ?? ""}:${version.n}` });
+  activeVersion.current.key = `${asset?.id ?? ""}:${version.n}`;
   useEffect(() => {
     activeVersion.current.mounted = true;
     return () => {

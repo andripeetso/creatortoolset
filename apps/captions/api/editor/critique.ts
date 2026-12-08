@@ -25,7 +25,7 @@ import type { StepContext } from "./engine";
 import { knownShots } from "./index";
 import { noteLines, sourceSpan, workspaceSetup } from "./plan";
 import { fixPlannedCut } from "./plan-fix";
-import { fileInReview, isOpaqueFullFrame, previewFile, saidOf, type RenderItem } from "./preview";
+import { fileInReview, previewFile, saidOf } from "./preview";
 import { saidUnder } from "./broll";
 import { macAway } from "./script";
 import { editDir, markDraft, plainWhy, readDraft, readStep, saveDraft, saveStep, type DraftFile, type EditMeta } from "./store";
@@ -715,11 +715,9 @@ export function pictureShots(tl: Timeline): PictureShot[] {
     if (!tr || tr.hidden) return [];
     return tr.items.filter((i) => i.enabled !== false && hasPicture(i.src));
   });
-  const opaqueOverlays = overlays.filter((i) => !tl.sources[i.src] || isOpaqueFullFrame(tl, i as RenderItem));
-  const partialOverlays = overlays.filter((i) => tl.sources[i.src] && !isOpaqueFullFrame(tl, i as RenderItem));
   const overlaySet = new Set(overlays);
   const v1 = tl.tracks.V1.items.filter((i) => i.enabled !== false && hasPicture(i.src));
-  const top = [...opaqueOverlays, ...v1, ...partialOverlays];
+  const top = [...overlays, ...v1];
   const edges = [...new Set(top.flatMap((i) => [i.rec, i.rec + i.len]))].sort((a, b) => a - b);
   const out: (PictureShot & { item: object })[] = [];
   for (let k = 0; k + 1 < edges.length; k++) {

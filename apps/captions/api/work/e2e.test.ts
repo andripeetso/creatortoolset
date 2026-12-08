@@ -439,6 +439,13 @@ describe.skipIf(rootReplaced)("where work runs, end to end: the server on a port
       await sleep(100);
     };
     try {
+      // Closed-first planned drafts block /review until materialized; mark v2 materialized to exercise preview lease loss
+      const v2Path = path.join(S, "editor", anas, "drafts", "v2.json");
+      const v2Draft = JSON.parse(readFileSync(v2Path, "utf8")) as { symbolic?: { materialized?: boolean } };
+      if (v2Draft.symbolic) {
+        v2Draft.symbolic.materialized = true;
+        writeFileSync(v2Path, JSON.stringify(v2Draft));
+      }
       expect((await call("ana", "POST", `/api/editor/${anas}/drafts/v2/review`, {})).status).toBe(200);
       const workers = [work(studio), work(laptop)];
       await ready(studio, laptop);

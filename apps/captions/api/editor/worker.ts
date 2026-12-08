@@ -290,7 +290,7 @@ const stillReadable = async (actor: string, edit: EditMeta, variant?: string) =>
     const draftClips = draft
       ? [
           ...new Set(
-            Object.values(draft.timeline.sources)
+            Object.values(draft.timeline?.sources ?? {})
               .filter((s) => s.versionId && !s.file && !s.local)
               .map((s) => s.versionId),
           ),

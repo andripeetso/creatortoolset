@@ -7,7 +7,7 @@ import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
 import type { GenSpec } from "../../contracts/edit-plan";
 import { resolveFontsDir } from "../export";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { atomically, ffmpegSlot, heavyMediaSlot, writeJsonAtomic } from "../library/media/run";
+import { atomically, ffmpeg, ffmpegSlot, heavyMediaSlot, writeJsonAtomic } from "../library/media/run";
 import { normalizeCardCues, type CardCue } from "./cards/state";
 
 /**
@@ -1741,6 +1741,27 @@ export async function renderHtmlFramesToVideo(opts: {
   });
 
   return { blockedRequests };
+}
+
+/** Tiles numbered PNG card stills in `dir` and fits the resulting look sheet into a size-bounded JPEG. */
+export async function tileAndFitLookSheet(
+  dir: string,
+  sheetPng: string,
+  sheetJpg: string,
+  h: number,
+  cols: number,
+  rows: number,
+  maxSide: number,
+  maxBytes: number,
+): Promise<void> {
+  await ffmpeg(["-y", "-framerate", "1", "-i", path.join(dir, "%03d.png"), "-vf", `scale=540:${h},tile=${cols}x${rows}`, "-frames:v", "1", sheetPng]);
+  for (let s = maxSide; s >= 64; s = Math.round(s * 0.7)) {
+    for (const q of [3, 6, 10, 16, 24, 31]) {
+      await ffmpeg(["-y", "-i", sheetPng, "-frames:v", "1", "-vf", `scale=w='min(${s},iw)':h='min(${s},ih)':force_original_aspect_ratio=decrease`, "-q:v", String(q), "-f", "mjpeg", sheetJpg], true);
+      if ((await stat(sheetJpg)).size <= maxBytes) return;
+    }
+  }
+  throw new Error("The picture could not be made small enough");
 }
 
 

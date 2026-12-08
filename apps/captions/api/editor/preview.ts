@@ -1301,7 +1301,7 @@ export async function localFiles(tl: Timeline, editId?: string, proxies = false)
   return out;
 }
 
-const DRAFT_VARIANT = /^(v[1-9]|m[1-9]\d?)$/;
+const DRAFT_VARIANT = /^(|v[1-9]|m[1-9]\d?)$/;
 const validVariant = (variant: string): string => {
   if (!DRAFT_VARIANT.test(variant)) throw new Error(`Invalid draft variant: ${variant}`);
   return variant;

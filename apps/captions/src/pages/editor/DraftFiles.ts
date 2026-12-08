@@ -164,7 +164,7 @@ export function useDraftFiles({ id, name, workspace, enabled, editable, control 
   }, [enabled, workspace]);
 
   const serverHere = isServerHere(useAuth((s) => s.kind), watch);
-  const importQ = useImportQuestion({ serverHere, copyImports: !!libraries?.[0]?.settings.copyImports, onError: (m) => toast.error(m) });
+  const importQ = useImportQuestion({ serverHere, copyImports: !!libraries?.[0]?.settings?.copyImports, onError: (m) => toast.error(m) });
 
   const hydrate = useCallback((tl: NleTimeline) => {
     const reg = registryRef.current;

@@ -831,7 +831,9 @@ export async function streamCappedToFile(c: Context, max: number, dest: string):
       total += value.byteLength;
       if (total > max) {
         await reader.cancel().catch(() => {});
+        const closed = new Promise<void>((r) => (ws.closed ? r() : ws.once("close", r)));
         ws.destroy();
+        await closed;
         await rm(dest, { force: true }).catch(() => {});
         return "too_large";
       }
