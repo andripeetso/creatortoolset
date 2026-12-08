@@ -470,86 +470,41 @@ function reelBody(blocks: Array<{ text: string }>) {
   return blocks.map((b) => b.text).filter(Boolean).join("\n\n");
 }
 
-/**
- * One version's own post description: typed here it is the author's, saved on its own; "Write" asks the writer for this
- * version's (the chat turn writes into this tab). Empty = the main one is used for it.
- */
-function VersionCaption({
-  doc,
-  version,
-  disabled,
-  canWrite,
-  onSave,
-  onWrite,
-}: {
-  doc: WorkshopDocument;
-  version: { key: string; label: string };
-  disabled: boolean;
-  canWrite: boolean;
-  onSave: (text: string) => void;
-  onWrite: (another: boolean) => void;
-}) {
-  const saved = doc.captions?.[version.key];
-  const [text, setText] = useState(saved?.text ?? "");
-  const [seen, setSeen] = useState(saved?.text ?? "");
-  if (seen !== (saved?.text ?? "")) {
-    setSeen(saved?.text ?? "");
-    setText(saved?.text ?? "");
-  }
-  // typing saves after a pause; anything not yet saved goes when the tab closes
-  const pending = useRef<string | null>(null);
-  const timer = useRef<number | undefined>(undefined);
-  const save = useRef(onSave);
-  save.current = onSave;
-  const flush = () => {
-    window.clearTimeout(timer.current);
-    if (pending.current !== null) save.current(pending.current);
-    pending.current = null;
-  };
-  useEffect(() => flush, []);
-  const change = (t: string) => {
-    setText(t);
-    pending.current = t;
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(flush, 700);
-  };
-  const author = text && text === saved?.text ? saved.author : text ? "user" : null;
-  const shown = text || doc.caption?.text || "";
-  return (
-    <>
-      <div className="mb-1.5 flex items-center gap-2">
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${author === "user" ? "bg-amber-400/70" : author === "ai" ? "bg-violet-400/50" : "bg-transparent"}`} />
-        <p className="min-w-0 truncate text-[11px] text-muted-foreground">Post description · {version.label}</p>
-        {shown.trim() ? (
-          <CopyButton
-            text={() => markdownToPlain(shown)}
-            label="Copy"
-            title="Copy this version's post description"
-            className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-          />
-        ) : null}
-        <button
-          type="button"
-          disabled={disabled || !canWrite}
-          onClick={() => {
-            flush();
-            onWrite(!!text.trim());
-          }}
-          className="text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-40"
-          title={text.trim() ? "Rewrite this version's post description" : "Write this version's post description"}
-        >
-          {text.trim() ? "Rewrite" : "Write"}
-        </button>
-      </div>
-      <AutoTextarea
-        value={text}
-        disabled={disabled}
-        onChange={change}
-        sessionId={doc.sessionId}
-        placeholder={doc.caption?.text ? "Uses the main post description" : "This version's post description"}
-      />
-    </>
-  );
+/** Shorten Finals version labels for the compact tab strip: drop a piece prefix shared by every tab (and a repeated copy of it at the start of the item name), and number identical labels so tabs stay distinguishable. */
+export function shortVersionLabels(versions: Array<{ key: string; label: string }>): Record<string, string> {
+  const split = versions.map((v) => {
+    const at = v.label.indexOf(" · ");
+    return at > 0 ? { prefix: v.label.slice(0, at), rest: v.label.slice(at + 3).trim() } : { prefix: "", rest: v.label.trim() };
+  });
+  const firstPrefix = split.find((s) => s.prefix)?.prefix ?? "";
+  const shared = firstPrefix && split.every((s) => (s.prefix === firstPrefix && s.rest) || (!s.prefix && s.rest === firstPrefix)) ? firstPrefix : "";
+  const raw = split.map((s, i) => {
+    if (!shared) return versions[i]!.label.trim() || `Version ${i + 1}`;
+    if (!s.prefix) return `Version ${i + 1}`;
+    let name = s.rest;
+    if (name.toLowerCase().startsWith(shared.toLowerCase())) {
+      const after = name.slice(shared.length);
+      if (/^[\s_\-·—/:]+/.test(after)) {
+        const tail = after.replace(/^[\s_\-·—/:]+/, "");
+        if (tail) name = tail;
+      }
+    }
+    return name;
+  });
+  const allSame = raw.length > 1 && raw.every((n) => n === raw[0]);
+  const seen = new Map<string, number>();
+  const out: Record<string, string> = {};
+  versions.forEach((v, i) => {
+    if (allSame) {
+      out[v.key] = `Version ${i + 1}`;
+      return;
+    }
+    const base = raw[i]!;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    out[v.key] = count > 1 ? `${base} (${count})` : base;
+  });
+  return out;
 }
 
 /** Scratch page: one field, no beats, no caption. */
@@ -688,6 +643,32 @@ function PieceEditor({
   // which post description shows: the main one, or a Finals version's own
   const [captionTab, setCaptionTab] = useState("main");
   const tabVersion = finalsVersions?.find((v) => v.key === captionTab);
+  const activeCaptionTab = tabVersion ? tabVersion.key : "main";
+  const savedVersion = tabVersion ? doc.captions?.[tabVersion.key] : undefined;
+  const [verDraft, setVerDraft] = useState<{ key: string; text: string; seen: string } | null>(null);
+  const verPending = useRef<{ key: string; text: string } | null>(null);
+  const verTimer = useRef<number | undefined>(undefined);
+  const saveVerRef = useRef(onVersionCaption);
+  saveVerRef.current = onVersionCaption;
+  const flushVersion = () => {
+    window.clearTimeout(verTimer.current);
+    if (verPending.current) saveVerRef.current?.(verPending.current.key, verPending.current.text);
+    verPending.current = null;
+  };
+  useEffect(() => flushVersion, []);
+  const verText = tabVersion ? (verDraft && verDraft.key === tabVersion.key && verDraft.seen === (savedVersion?.text ?? "") ? verDraft.text : (savedVersion?.text ?? "")) : "";
+  const changeVersionCaption = (text: string) => {
+    if (!tabVersion) return;
+    setVerDraft({ key: tabVersion.key, text, seen: savedVersion?.text ?? "" });
+    verPending.current = { key: tabVersion.key, text };
+    window.clearTimeout(verTimer.current);
+    verTimer.current = window.setTimeout(flushVersion, 700);
+  };
+  const selectCaptionTab = (key: string) => {
+    flushVersion();
+    setCaptionTab(key);
+  };
+  const versionLabels = finalsVersions?.length ? shortVersionLabels(finalsVersions) : null;
   const [dragKey, setDragKey] = useState<string | null>(null);
   const [overKey, setOverKey] = useState<string | null>(null);
   const unit = docUnit(doc.kind);
@@ -808,10 +789,23 @@ function PieceEditor({
   };
   /** The AI's words you never said, when "Not mine" is on; your own blocks are yours. */
   const marksFor = (b: EditorBlock) => (mine && b.author === "ai" ? foreignSpans(b.text, mine) : undefined);
-  const captionAuthor = caption ? companionAuthor("caption", caption) : null;
-  const showCaptionGenerate = !!onGenerateCaption && (!caption.trim() || caption === (doc.caption?.text ?? ""));
-  const captionAnother = !!caption.trim();
-  const captionGenerateWhy = !aiAvailable ? "Needs an AI provider" : !hasPiece ? `Write the ${unit.many} first` : captionAnother ? "Rewrite the post description" : "Write the post description";
+  const activeCaptionAuthor = tabVersion
+    ? (verText && verText === savedVersion?.text ? savedVersion.author : verText ? "user" : null)
+    : (caption ? companionAuthor("caption", caption) : null);
+  const activeCaptionCopy = tabVersion ? verText || caption : caption;
+  const showCaptionGenerate = !!onGenerateCaption && (!!tabVersion || !caption.trim() || caption === (doc.caption?.text ?? ""));
+  const captionAnother = !!(tabVersion ? verText : caption).trim();
+  const captionGenerateWhy = !aiAvailable
+    ? "Needs an AI provider"
+    : !hasPiece
+      ? `Write the ${unit.many} first`
+      : tabVersion
+        ? captionAnother
+          ? "Rewrite this version's post description"
+          : "Write this version's post description"
+        : captionAnother
+          ? "Rewrite the post description"
+          : "Write the post description";
   const setText = (key: string, text: string) => emit(blocks.map((b) => (b.key === key ? { ...b, text, author: "user" } : b)));
   const insertAfter = (key: string | null) => {
     const at = key ? blocks.findIndex((b) => b.key === key) + 1 : blocks.length;
@@ -1092,74 +1086,19 @@ function PieceEditor({
             )}
             {!["notes", "newsletter", "thread", "article"].includes(doc.kind) && (
               <div className={`mt-8 grid gap-6 border-t border-border pt-6 sm:grid-cols-2 ${isReel ? "px-3" : ""}`}>
-                <div className="group">
-                  {finalsVersions?.length ? (
-                    <div className="mb-2 flex flex-wrap gap-1" role="tablist" aria-label="Post description per version">
-                      {[{ key: "main", label: "Main" }, ...finalsVersions].map((v) => (
-                        <button
-                          key={v.key}
-                          type="button"
-                          role="tab"
-                          aria-selected={captionTab === v.key}
-                          onClick={() => setCaptionTab(v.key)}
-                          title={v.key === "main" ? "The piece's post description: a version without its own uses this" : `Version ${v.label}`}
-                          className={`max-w-[10rem] truncate rounded-md px-2 py-0.5 text-[11px] ${captionTab === v.key ? "bg-foreground/10 text-foreground" : "text-muted-foreground hover:text-foreground"}`}
-                        >
-                          {v.label}
-                          {v.key !== "main" && !doc.captions?.[v.key]?.text ? <span className="text-muted-foreground/60"> · main</span> : null}
-                        </button>
-                      ))}
-                      {onAddCaptionVersion && !locked ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const key = onAddCaptionVersion();
-                            if (key) setCaptionTab(key);
-                          }}
-                          title="Add another post description version"
-                          aria-label="Add post description version"
-                          className="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
-                        >
-                          <Plus className="h-3 w-3" />
-                        </button>
-                      ) : null}
-                      {onGenerateAllCaptions && finalsVersions.length > 1 ? (() => {
-                        const allHaveOwn = finalsVersions.every((v) => !!doc.captions?.[v.key]?.text?.trim());
-                        return (
-                          <button
-                            type="button"
-                            disabled={locked || writing || !aiAvailable || !hasPiece}
-                            onClick={() => onGenerateAllCaptions(finalsVersions.map((v) => v.key), allHaveOwn)}
-                            title={!aiAvailable ? "Needs an AI provider" : !hasPiece ? `Write the ${unit.many} first` : allHaveOwn ? "Rewrite post descriptions for every version" : "Write post descriptions for every version that doesn't have one yet"}
-                            className="ml-auto rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-40"
-                          >
-                            {allHaveOwn ? "Rewrite all" : "Write all"}
-                          </button>
-                        );
-                      })() : null}
-                    </div>
-                  ) : null}
-                  {tabVersion ? (
-                    <VersionCaption
-                      doc={doc}
-                      version={tabVersion}
-                      disabled={locked}
-                      canWrite={!!onGenerateCaption && aiAvailable && hasPiece}
-                      onSave={(text) => onVersionCaption?.(tabVersion.key, text)}
-                      onWrite={(another) => onGenerateCaption?.(another, tabVersion.key)}
-                    />
-                  ) : (
-                  <>
+                <div className="group min-w-0">
                   <div className="mb-1.5 flex items-center gap-2">
-                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${tick(captionAuthor)}`} title={captionAuthor === "user" ? "Yours" : captionAuthor === "ai" ? "Written by the AI" : undefined} />
-                    <p className="text-[11px] text-muted-foreground" title="The text under the Instagram post">
+                    {activeCaptionAuthor ? (
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${tick(activeCaptionAuthor)}`} title={activeCaptionAuthor === "user" ? "Yours" : "Written by the AI"} />
+                    ) : null}
+                    <p className="text-[11px] text-muted-foreground" title={tabVersion ? `Post description for ${tabVersion.label}` : "The text under the Instagram post"}>
                       Post description
                     </p>
-                    {caption.trim() ? (
+                    {activeCaptionCopy.trim() ? (
                       <CopyButton
-                        text={() => markdownToPlain(caption)}
+                        text={() => markdownToPlain(activeCaptionCopy)}
                         label="Copy"
-                        title="Copy the post description as plain text"
+                        title={tabVersion ? "Copy this version's post description" : "Copy the post description as plain text"}
                         className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
                       />
                     ) : null}
@@ -1167,20 +1106,44 @@ function PieceEditor({
                       <button
                         type="button"
                         disabled={locked || writing || !aiAvailable || !hasPiece}
-                        onClick={() => onGenerateCaption?.(captionAnother)}
+                        onClick={() => {
+                          if (tabVersion) {
+                            flushVersion();
+                            onGenerateCaption?.(captionAnother, tabVersion.key);
+                          } else {
+                            onGenerateCaption?.(captionAnother);
+                          }
+                        }}
                         title={captionGenerateWhy}
                         aria-label={captionAnother ? "Rewrite post description" : "Write post description"}
-                        className="invisible text-[11px] text-muted-foreground hover:text-foreground group-hover:visible group-focus-within:visible disabled:opacity-40"
+                        className={`${tabVersion ? "" : "invisible group-hover:visible group-focus-within:visible "}text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-40`}
                       >
                         {captionAnother ? "Rewrite" : "Write"}
                       </button>
                     )}
+                    {onGenerateAllCaptions && finalsVersions && finalsVersions.length > 1 ? (() => {
+                      const allHaveOwn = finalsVersions.every((v) => !!doc.captions?.[v.key]?.text?.trim());
+                      return (
+                        <button
+                          type="button"
+                          disabled={locked || writing || !aiAvailable || !hasPiece}
+                          onClick={() => {
+                            flushVersion();
+                            onGenerateAllCaptions(finalsVersions.map((v) => v.key), allHaveOwn);
+                          }}
+                          title={!aiAvailable ? "Needs an AI provider" : !hasPiece ? `Write the ${unit.many} first` : allHaveOwn ? "Rewrite post descriptions for every version" : "Write post descriptions for every version that doesn't have one yet"}
+                          className="text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+                        >
+                          {allHaveOwn ? "Rewrite all" : "Write all"}
+                        </button>
+                      );
+                    })() : null}
                     {onAddCaptionVersion && !locked && !finalsVersions?.length ? (
                       <button
                         type="button"
                         onClick={() => {
                           const key = onAddCaptionVersion();
-                          if (key) setCaptionTab(key);
+                          if (key) selectCaptionTab(key);
                         }}
                         title="Add another post description version (v1, v2, v3…)"
                         className="invisible text-[11px] text-muted-foreground hover:text-foreground group-hover:visible group-focus-within:visible"
@@ -1188,28 +1151,82 @@ function PieceEditor({
                         + Version
                       </button>
                     ) : null}
-                    {captionHistory ? <CaptionHistory disabled={locked || writing} load={captionHistory.load} onUse={captionHistory.onUse} /> : null}
+                    {!tabVersion && captionHistory ? <CaptionHistory disabled={locked || writing} load={captionHistory.load} onUse={captionHistory.onUse} /> : null}
                   </div>
-                  <AutoTextarea
-                    value={caption}
-                    disabled={locked}
-                    onChange={(v) => setCompanion("caption", v)}
-                    sessionId={doc.sessionId}
-                    changes={newWords("caption", caption)}
-                    changesOn={changesOn}
-                    onSelectRange={onQuote ? (start, end, at) => select("caption", start, end, at) : undefined}
-                    placeholder="Shown under the post"
-                  />
-                  {citePill("caption", caption, { field: "caption" })}
-                  {caption.length > 1800 ? (
-                    <p className={`mt-1 text-right text-[10px] tabular-nums ${caption.length > 2200 ? "text-red-400" : "text-muted-foreground"}`} title="Instagram cuts a post description at 2,200 characters">
-                      {caption.length.toLocaleString("en-US")} / 2,200{caption.length > 2200 ? " · too long for Instagram" : ""}
-                    </p>
+                  {finalsVersions?.length ? (
+                    <div className="mb-2 inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-md bg-muted/60 p-0.5" role="tablist" aria-label="Post description per version">
+                      {[
+                        { key: "main", label: "Main", full: "The piece's post description: a version without its own uses this" },
+                        ...finalsVersions.map((v) => ({
+                          key: v.key,
+                          label: versionLabels?.[v.key] ?? v.label,
+                          full: `Version ${v.label}${doc.captions?.[v.key]?.text?.trim() ? "" : " (uses Main)"}`,
+                        })),
+                      ].map((v) => {
+                        const hasOwn = v.key !== "main" && !!doc.captions?.[v.key]?.text?.trim();
+                        return (
+                          <button
+                            key={v.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={activeCaptionTab === v.key}
+                            onClick={() => selectCaptionTab(v.key)}
+                            title={v.full}
+                            className={`inline-flex max-w-[12rem] items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors ${activeCaptionTab === v.key ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                          >
+                            <span className="truncate">{v.label}</span>
+                            {hasOwn ? <span className="h-1 w-1 shrink-0 rounded-full bg-foreground/50" aria-hidden /> : null}
+                          </button>
+                        );
+                      })}
+                      {onAddCaptionVersion && !locked ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const key = onAddCaptionVersion();
+                            if (key) selectCaptionTab(key);
+                          }}
+                          title="Add another post description version"
+                          aria-label="Add post description version"
+                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
-                  </>
+                  {tabVersion ? (
+                    <AutoTextarea
+                      key={tabVersion.key}
+                      value={verText}
+                      disabled={locked}
+                      onChange={changeVersionCaption}
+                      sessionId={doc.sessionId}
+                      placeholder={caption.trim() ? "Uses the main post description" : "This version's post description"}
+                    />
+                  ) : (
+                    <>
+                      <AutoTextarea
+                        key="main"
+                        value={caption}
+                        disabled={locked}
+                        onChange={(v) => setCompanion("caption", v)}
+                        sessionId={doc.sessionId}
+                        changes={newWords("caption", caption)}
+                        changesOn={changesOn}
+                        onSelectRange={onQuote ? (start, end, at) => select("caption", start, end, at) : undefined}
+                        placeholder="Shown under the post"
+                      />
+                      {citePill("caption", caption, { field: "caption" })}
+                      {caption.length > 1800 ? (
+                        <p className={`mt-1 text-right text-[10px] tabular-nums ${caption.length > 2200 ? "text-red-400" : "text-muted-foreground"}`} title="Instagram cuts a post description at 2,200 characters">
+                          {caption.length.toLocaleString("en-US")} / 2,200{caption.length > 2200 ? " · too long for Instagram" : ""}
+                        </p>
+                      ) : null}
+                    </>
                   )}
                 </div>
-                <div>
+                <div className="min-w-0">
                   <p className="mb-1.5 text-[11px] text-muted-foreground" title="Usually empty. Use only to sell something or to occupy a comment you know is coming. Never a question hoping people will reply.">
                     Pinned comment <span className="text-muted-foreground/70">(optional)</span>
                   </p>
