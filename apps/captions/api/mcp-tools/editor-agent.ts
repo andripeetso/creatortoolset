@@ -499,7 +499,7 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   out.push(d?.filed ? `${draft} is in Review.` : `${draft} is not in Review yet.`);
   const steps = (e.stepDefs ?? []).map(formatStepDef);
   const on = (e.steps ?? []).map((s) => s.id);
-  out.push(steps.length ? `Post-processing steps: ${steps.join(", ")}. On for this edit: ${on.join(", ") || "none"}. A step is "not turned on" when its switch is off in Settings → AI Editor (editor_step_use turns it on) or its plug-in is not loaded here.` : "Post-processing steps: none are available on this server or its computers.");
+  out.push(steps.length ? `Post-processing steps: ${steps.join(", ")}. On for this edit: ${on.join(", ") || "none"}. A step is "not turned on" when its switch is off in Settings → AI Editor (editor_step_use turns it on) or its plug-in is not loaded here.` : "Post-processing steps: none on this server or the user's computers yet. Face refinement and Voice (cleans and levels the voice) are plug-ins the team makes: the user downloads one in Community on their Mac and switches it on when the Mac app asks. Tell them that rather than saying it cannot be done.");
   const flags = (e.flagDefs ?? []).map((f) => `${f.id} ${(e.flags as Record<string, boolean> | undefined)?.[f.id] ? "on" : "off"}`);
   if (flags.length) out.push(`Flags: ${flags.join(", ")}.`);
   const lines = e.lines ?? [];
