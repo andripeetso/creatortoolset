@@ -715,7 +715,8 @@ export function NewEditSheet({ open, onClose, start, styles, onStyles, dropped }
           // a file the Mac app reads where it lies is not sent: it has no percent
           const onMac = await macIndexOnly(target.libraryId);
           // the import rule: inside a Media folder it is read where it is, from outside it is copied into Imports/<this edit>
-          const at = onMac ? await importPlace(target.libraryId, file, name.trim() || undefined) : undefined;
+          const copyImports = !!libraries.find((l) => l.id === target.libraryId)?.settings.copyImports;
+          const at = onMac ? await importPlace(target.libraryId, file, name.trim() || undefined, undefined, undefined, copyImports) : undefined;
           const up = await uploadFile(target.libraryId, file, (sent, inPlace) => setAdding(`${of}${file.name}${inPlace || !file.size ? "" : ` · ${Math.round((sent / file.size) * 100)}%`}`), target.collectionId, at, { onMac });
           const assetId = up.assetId ?? up.duplicateOf;
           if (!assetId) throw new Error(`Could not add ${file.name} to the Media Library`);

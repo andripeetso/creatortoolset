@@ -8,10 +8,11 @@ import type { Critique } from "../../contracts/edit-plan";
 import { isLocalSource, isStillSource, timelineTrackIds, trackIdsOf, type EdjTrans, type Item, type Key, type KeyProp, type Renders, type Timeline, type TimelineSource, type TransType } from "../../contracts/editor";
 import { cdl as gradeToCdl, isNeutral as isNeutralGrade, type Grade } from "../../contracts/grade";
 import { addVersion, fileTimelineView, readMeta, setApproval, toLibrary, writeReviewPeaks } from "../review";
-import { fileStems, stemsFor } from "./voice-mix";
+import { fileStems, soundDue, stemsFor } from "./voice-mix";
 import { wordsOf } from "../library/transcribe";
 import { draftView } from "./edits";
 import { blobs, fileBlur, isBlurred, libraryDb, playOf, SOUND_ONLY_SQL } from "../library/db";
+import { enqueueJob } from "../library/jobs";
 import { readable, safeEditFile } from "./media";
 import { libraryRole } from "../library/access";
 import { ffmpeg, ffmpegSlot, ffmpegTo } from "../library/media/run";
@@ -1565,10 +1566,13 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
     const fixed = fixAudioIssues(d.timeline, audioQc);
     if (fixed.changed) {
       await saveDraft(edit.id, variant, (d = { ...d, timeline: fixed.timeline, notes: [...d.notes, ...fixed.notes] }));
+      // If voice stems were active (or sound step applies), stemsKey changed with the new gain:
+      // re-run soundStep to rebuild enhanced stems instead of filing raw un-enhanced voice audio.
+      if (stems || soundDue(edit)) {
+        enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "sound", job.actor, true, "edit_jobs");
+        return;
+      }
       await renderPreview(d.timeline, { ...files, ...postFiles(edit.id, variant) }, out, signal, grade, { writeSig: false });
-      const nextStems = await stemsFor(edit, variant, d.timeline);
-      const nextMixSig = nextStems && nextStems.set.voice !== "off" ? { voice: nextStems.set.voice, key: nextStems.key } : null;
-      if (nextStems && nextStems.set.voice !== "off" && !signal.aborted) await withMix(out, nextStems.dir);
       if (signal.aborted) return;
       const nextDurS = previewSeconds(d.timeline);
       const nextChecked = await checkRender(out, { duration: nextDurS, sound: true, rejectBlack: true });
@@ -1576,7 +1580,7 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
         await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
         throw new Error(nextChecked.why);
       }
-      await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: nextMixSig }));
+      await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: null }));
       audioQc = await analyzeAudioQc(out, { durationS: nextDurS, hasAudioClips: timelineHasAudio(d.timeline), signal });
       if (signal.aborted) return;
     }

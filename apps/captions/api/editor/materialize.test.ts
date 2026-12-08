@@ -1298,4 +1298,48 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(musicItem.gainDb).toBe(-26);
     expect((musicItem as { keys?: { gain_db?: unknown } }).keys?.gain_db).toBeUndefined();
   });
+
+  it("verifyMaterializeParity uses chunked audio mixdown cleanly when materialized timeline has > 24 audio clips", async () => {
+    // 30 sequential 8-frame clips (= 240 frames = 9.6s at 25fps) exceeds SFX_MIX_CHUNK_SIZE (24)
+    const clipCount = 30;
+    const clipFrames = 8;
+    const totalFrames = clipCount * clipFrames;
+    const tl: Timeline = {
+      name: "Long Cut Parity",
+      fps: 25,
+      width: 160,
+      height: 284,
+      sources: {
+        master_va: { versionId: "master_va", name: "Master VA", fps: 25, tc: 0, dur: 250, w: 160, h: 284, sound: true },
+      },
+      tracks: {
+        ...emptyTracks(),
+        A1: {
+          name: "A1",
+          items: Array.from({ length: clipCount }, (_, idx) => ({
+            src: "master_va",
+            in: idx * clipFrames,
+            len: clipFrames,
+            rec: idx * clipFrames,
+          })),
+        },
+      },
+      markers: [],
+    };
+
+    const parity = await verifyMaterializeParity({
+      expectedFrames: totalFrames,
+      actualFrames: totalFrames,
+      masterPath: MASTER_VIDEO_AUDIO,
+      timeline: tl,
+      resolveAudioFile: () => MASTER_VIDEO_AUDIO,
+    });
+    expect(parity.ok).toBe(true);
+    if (parity.ok) {
+      expect(parity.audioParity).toBe("verified");
+      expect(parity.masterLufs).not.toBeNull();
+      expect(parity.materializedLufs).not.toBeNull();
+    }
+  }, 45_000);
 });
+

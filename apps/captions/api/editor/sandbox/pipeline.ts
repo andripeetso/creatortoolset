@@ -27,6 +27,7 @@ import {
   type EditMeta,
 } from "../store";
 import { buildClosedManifest, draftManifestPath, writeClosedManifest } from "../symbolic";
+import { escapeUntrusted, UNTRUSTED_BEGIN, UNTRUSTED_END } from "../revise";
 import { emptyTracks } from "../timeline";
 import { cancelPendingMaterialize } from "../worker";
 import { buildSandboxContext, type MountedSandboxContext } from "./context";
@@ -353,7 +354,7 @@ export async function runRenderSandbox(opts: RunRenderSandboxOptions): Promise<R
     }
 
     const targetEdit = edit;
-    return await withVersionLock(`${targetEdit.id}:${variant}`, async () => {
+    const result = await withVersionLock(`${targetEdit.id}:${variant}`, async () => {
       cancelPendingMaterialize(targetEdit.id, variant);
 
       // Persist rendered master MP4 and any VP9+alpha overlay layers into the edit directory
@@ -420,15 +421,6 @@ export async function runRenderSandbox(opts: RunRenderSandboxOptions): Promise<R
         const filed = readStep(targetEdit.id, "review")?.[variant];
         assetId = filed?.assetId;
         versionN = filed?.n;
-        const latestDraft = readDraft(targetEdit.id, variant);
-        if (isSymbolicUnmaterialized(latestDraft?.symbolic) && readWorkPrefs(opts.actor).timelineMode === "always_materialize") {
-          const [{ enqueueMaterialize }, { wakeEditorWorkers }] = await Promise.all([
-            import("../materialize"),
-            import("../worker"),
-          ]);
-          await enqueueMaterialize(targetEdit, variant, opts.actor).catch(() => {});
-          wakeEditorWorkers();
-        }
       }
 
       return {
@@ -445,16 +437,25 @@ export async function runRenderSandbox(opts: RunRenderSandboxOptions): Promise<R
         bytes: runtimeRes.bytes,
       };
     });
+
+    if (fileToReview && readWorkPrefs(opts.actor).timelineMode === "always_materialize") {
+      const latestDraft = readDraft(targetEdit.id, variant);
+      if (isSymbolicUnmaterialized(latestDraft?.symbolic)) {
+        const [{ enqueueMaterialize }, { wakeEditorWorkers }] = await Promise.all([
+          import("../materialize"),
+          import("../worker"),
+        ]);
+        await enqueueMaterialize(readEdit(targetEdit.id) ?? targetEdit, variant, opts.actor).catch(() => {});
+        wakeEditorWorkers();
+      }
+    }
+
+    return result;
   } finally {
     activeSandboxRenders--;
     await rm(workdir, { recursive: true, force: true }).catch(() => {});
   }
 }
-
-const UNTRUSTED_BEGIN = "--- BEGIN UNTRUSTED REVIEWER COMMENTS ---";
-const UNTRUSTED_END = "--- END UNTRUSTED REVIEWER COMMENTS ---";
-const escapeUntrusted = (s: string) =>
-  s.replace(/---\s*(?:BEGIN|END)\s+UNTRUSTED\s+REVIEWER\s+COMMENTS\s*---/gi, "[redacted delimiter]");
 
 /**
  * Symbolic Revise dispatcher for `generator: "render_sandbox" | "unified_canvas"` (`GAP-12` / `GAP-15`).

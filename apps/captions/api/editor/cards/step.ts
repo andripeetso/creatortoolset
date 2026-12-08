@@ -1076,7 +1076,7 @@ async function lookSheetWait(editId: string, variant: string, owner: string, st:
   if (st.go) return st;
   if (!st.sheet) {
     const shown = (st.cards ?? []).filter((c) => st.drawn.includes(c.id)).map((c) => c.id);
-    const made = await lookSheet(owner, editId, variant, shown, st.width!, st.height!).catch((e) => {
+    const made = await lookSheet(owner, editId, variant, shown, st.width!, st.height!, true).catch((e) => {
       if (e instanceof Waiting) throw e;
       return null;
     });
@@ -1199,7 +1199,7 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
       throw Object.assign(new Error(st.note), { terminal: true });
     }
     // an edit in passes: the drawn cards wait on a look sheet for the person's go or note (todo.ts, POST …/jobs/:job/go)
-    if (edit.style?.passes && st.drawn.length && !st.go && (st.sheet || macOn(ownerOf(edit)))) st = await lookSheetWait(edit.id, variant, ownerOf(edit), st);
+    if (edit.style?.passes && st.drawn.length && !st.go) st = await lookSheetWait(edit.id, variant, ownerOf(edit), st);
     await place(edit.id, variant, st);
   } catch (e) {
     if (e instanceof Waiting || signal.aborted || (e instanceof Error && (e as { terminal?: boolean }).terminal === true)) throw e;

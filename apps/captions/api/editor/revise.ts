@@ -1032,12 +1032,14 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
       );
     }
 
-    // Consume sidecar direct Map-view edits & note persisted by POST /:id/drafts/:name/revise so they are never dropped
-    // when open Review comments also exist.
+    // Read sidecar direct Map-view edits & note persisted by POST /:id/drafts/:name/revise;
+    // keep the file until generator dispatch succeeds so retries never lose reviewer edits.
     let directEdits: ItemEdit[] = [];
     let directNote = "";
     const reqPath = reviseReqPath(edit.id, variant);
+    let hasReqFile = false;
     if (existsSync(reqPath)) {
+      hasReqFile = true;
       try {
         const parsed = JSON.parse(await readFile(reqPath, "utf8")) as SymbolicReviseRequest;
         directEdits = cleanEdits(parsed.edits);
@@ -1045,7 +1047,6 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
       } catch {
         /* ignore corrupt sidecar */
       }
-      await rm(reqPath, { force: true }).catch(() => {});
     }
 
     let promptBlock = "";
@@ -1176,6 +1177,11 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
           },
         }).catch(() => {});
       }
+    }
+
+    // Consume sidecar direct-edit request only now that generator dispatch has succeeded
+    if (hasReqFile) {
+      await rm(reqPath, { force: true }).catch(() => {});
     }
 
     // Acknowledge open Review comments only after generator dispatch succeeded so failed dispatches leave no misleading replies.

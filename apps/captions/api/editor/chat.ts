@@ -8,7 +8,7 @@ import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
 import { readCards } from "./cards/state";
 import { directorChecklistFor, houseRulesFor } from "./house";
-import { reviseText, type ReviseComment } from "./revise";
+import { escapeUntrusted, reviseText, UNTRUSTED_BEGIN, UNTRUSTED_END, type ReviseComment } from "./revise";
 import { formatRhythmForPrompt, rhythmReport } from "./rhythm";
 import { animationOf, editRole, readDraft, readEdit, saveEdit, serial, type EditMeta } from "./store";
 
@@ -101,11 +101,6 @@ export function directorPrompt(name: string, variant: string, rhythm?: string, c
     ...(cardsNote ? ["\n" + cardsNote] : []),
   ].join(" ");
 }
-
-const UNTRUSTED_BEGIN = "--- BEGIN UNTRUSTED REVIEWER COMMENTS ---";
-const UNTRUSTED_END = "--- END UNTRUSTED REVIEWER COMMENTS ---";
-const escapeUntrusted = (s: string) =>
-  s.replace(/---\s*(?:BEGIN|END)\s+UNTRUSTED\s+REVIEWER\s+COMMENTS\s*---/gi, "[redacted delimiter]");
 
 /** Review's open comments, for a chat turn that revises the cut (the answers go back with editor_answer). */
 export function revisePrompt(

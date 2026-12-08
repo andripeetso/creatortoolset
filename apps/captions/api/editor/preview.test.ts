@@ -1348,6 +1348,47 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(barSum / barCount).toBeLessThan(25);
     expect(midSum / midCount).toBeGreaterThan(80);
   }, 45_000);
+
+  it("re-queues sound step instead of filing raw un-enhanced audio when pre-file Audio QC attenuates a voiced edit", async () => {
+    const edit = (await createEdit("mem-a", { name: "Voice Stems QC Fix", sources: ["ver_a"] }))!;
+    const withVoice = { ...edit, voice: { fx: "nvidia" as const } };
+    await saveEdit(withVoice);
+    const tl = timeline();
+    await saveDraft(withVoice.id, "v1", { timeline: tl, notes: [] });
+
+    vi.mocked(audioQcMod.analyzeAudioQc).mockResolvedValueOnce({
+      integratedLufs: -12,
+      truePeakDbtp: 0.6,
+      maxShortTermLufs: -10,
+      maxMomentaryLufs: -9,
+      lraLu: 4,
+      sampled: false,
+      issues: [{ code: "CLIPPING", detail: "True peak +0.6 dBTP exceeds -1.0 dBTP ceiling" }],
+      unchecked: false,
+    });
+
+    await previewStep({
+      edit: withVoice,
+      variant: "v1",
+      job: { id: 901, workspace_id: "mem-a", version_id: `${withVoice.id}:v1`, kind: "preview", actor: "mem-a" } as never,
+      signal: new AbortController().signal,
+    });
+
+    // Draft timeline must have the attenuated A1 gain saved
+    const afterDraft = readDraft(withVoice.id, "v1")!;
+    expect(afterDraft.timeline.tracks.A1.items[0]?.gainDb).toBeLessThan(0);
+
+    // Must NOT have filed raw un-enhanced audio into Review
+    expect(readStep(withVoice.id, "review")).toBeNull();
+
+    // Must have enqueued a sound job so enhanced voice stems rebuild with the new gain
+    const soundJob = libraryDb()
+      .prepare("SELECT kind, state FROM edit_jobs WHERE version_id = ? AND kind = 'sound' ORDER BY id DESC LIMIT 1")
+      .get(`${withVoice.id}:v1`) as { kind: string; state: string } | undefined;
+    expect(soundJob?.kind).toBe("sound");
+    expect(soundJob?.state).toBe("queued");
+  }, 45_000);
 });
+
 
 

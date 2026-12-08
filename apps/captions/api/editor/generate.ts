@@ -1,8 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
 import type { GenSpec } from "../../contracts/edit-plan";
@@ -712,6 +711,141 @@ export async function isPngBlank(png: Buffer, transparent: boolean): Promise<boo
   return true;
 }
 
+/** Streams `totalFrames` PNG buffers into FFmpeg (`image2pipe`) with backpressure, EPIPE safety, and abort/timeout kill. */
+async function pipePngFramesToFfmpeg(opts: {
+  outPath: string;
+  fps: number;
+  totalFrames: number;
+  transparent: boolean;
+  renderFrame: (frameIdx: number) => Promise<Buffer>;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onChild?: (child: ReturnType<typeof spawn> | null) => void;
+  onKill?: () => void;
+  errorPrefix?: string;
+}): Promise<void> {
+  if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+  const codecArgs = opts.transparent
+    ? ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30", "-deadline", "realtime", "-cpu-used", "6"]
+    : ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart"];
+  const prefix = opts.errorPrefix ?? "ffmpeg";
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(
+      ffmpegCommand(),
+      [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "image2pipe", "-vcodec", "png", "-framerate", String(opts.fps), "-i", "pipe:0",
+        "-frames:v", String(opts.totalFrames), "-r", String(opts.fps), "-an",
+        ...codecArgs,
+        opts.outPath,
+      ],
+      {
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.env ? { env: opts.env } : {}),
+        stdio: ["pipe", "ignore", "pipe"],
+      },
+    );
+    opts.onChild?.(child);
+    let stderr = "";
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      opts.onChild?.(null);
+      if (err) {
+        opts.onKill?.();
+        try {
+          child.stdin?.destroy();
+          child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+    const onAbort = () => done(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("aborted"));
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer =
+      opts.timeoutMs !== undefined
+        ? setTimeout(() => done(new Error(`${prefix} timed out after ${opts.timeoutMs}ms`)), Math.max(1, opts.timeoutMs))
+        : null;
+
+    child.stderr!.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+      if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
+    });
+    child.stdin!.on("error", (err) => {
+      if (!settled) done(err);
+    });
+    child.on("error", (err) => done(err));
+    child.on("close", (code) => {
+      if (opts.signal?.aborted) onAbort();
+      else if (code === 0) done();
+      else done(new Error(`${prefix} exited ${code}: ${stderr.trim().split(/\r?\n/).slice(-3).join(" | ")}`));
+    });
+
+    const writeFrame = (png: Buffer): Promise<void> => {
+      if (settled || child.stdin!.destroyed || child.stdin!.writableEnded) {
+        return Promise.reject(new Error(`${prefix} closed before all frames were written`));
+      }
+      if (child.stdin!.write(png)) return Promise.resolve();
+      return new Promise<void>((res, rej) => {
+        const cleanup = () => {
+          child.stdin!.off("drain", onDrain);
+          child.stdin!.off("error", onErr);
+          child.stdin!.off("close", onClose);
+          child.off("close", onClose);
+          child.off("error", onErr);
+          opts.signal?.removeEventListener("abort", onPipeAbort);
+        };
+        const onDrain = () => {
+          cleanup();
+          res();
+        };
+        const onErr = (err: Error) => {
+          cleanup();
+          rej(err);
+        };
+        const onClose = () => {
+          cleanup();
+          rej(new Error(`${prefix} closed during frame write`));
+        };
+        const onPipeAbort = () => {
+          cleanup();
+          rej(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("aborted"));
+        };
+        child.stdin!.once("drain", onDrain);
+        child.stdin!.once("error", onErr);
+        child.stdin!.once("close", onClose);
+        child.once("close", onClose);
+        child.once("error", onErr);
+        opts.signal?.addEventListener("abort", onPipeAbort, { once: true });
+      });
+    };
+
+    (async () => {
+      try {
+        for (let i = 0; i < opts.totalFrames; i++) {
+          if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+          if (settled) return;
+          const png = await opts.renderFrame(i);
+          await writeFrame(png);
+        }
+        if (!settled && !child.stdin!.destroyed) child.stdin!.end();
+      } catch (err) {
+        done(err instanceof Error ? err : new Error(String(err)));
+      }
+    })();
+  });
+}
+
 /** Streams PNG frame buffers generated by `renderFrame(frameIdx)` into ffmpeg (WebM VP9 yuva420p or H.264 MP4) and saves first/middle/last PNG stills. */
 async function encodeStreamedPngCard(
   outDir: string,
@@ -731,59 +865,23 @@ async function encodeStreamedPngCard(
   let middlePng: Buffer | null = null;
   let lastPng: Buffer | null = null;
 
-  const codecArgs = transparent
-    ? ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30", "-deadline", "realtime", "-cpu-used", "6"]
-    : ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"];
-
   await atomically(clipPath, (tmp) =>
-    ffmpegSlot(async () => {
-      if (signal?.aborted) throw signal.reason ?? new Error("aborted");
-      const child = spawn(
-        ffmpegCommand(),
-        [
-          "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-          "-f", "image2pipe", "-vcodec", "png", "-framerate", String(fps), "-i", "pipe:0",
-          "-frames:v", String(totalFrames), "-r", String(fps), "-an",
-          ...codecArgs,
-          tmp,
-        ],
-        { signal, stdio: ["pipe", "ignore", "pipe"] },
-      );
-      let err = "";
-      child.stderr!.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-      const done = new Promise<void>((resolve, reject) => {
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (signal?.aborted) reject(signal.reason ?? new Error("aborted"));
-          else if (code === 0) resolve();
-          else reject(new Error(err.trim() || `ffmpeg exited ${code}`));
-        });
-      });
-      // prevent unhandled EPIPE if ffmpeg exits early
-      child.stdin!.on("error", () => {});
-
-      try {
-        for (let i = 0; i < totalFrames; i++) {
-          if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+    ffmpegSlot(() =>
+      pipePngFramesToFfmpeg({
+        outPath: tmp,
+        fps,
+        totalFrames,
+        transparent,
+        signal,
+        renderFrame: async (i) => {
           const png = await renderFrame(i);
           if (i === 0) firstPng = png;
           if (i === midIdx) middlePng = png;
           if (i === lastIdx) lastPng = png;
-          if (!child.stdin!.destroyed && !child.stdin!.writableEnded) {
-            if (!child.stdin!.write(png)) {
-              await Promise.race([once(child.stdin!, "drain"), done.catch(() => {})]);
-            }
-          }
-        }
-        child.stdin!.end();
-      } catch (e) {
-        child.stdin!.destroy();
-        child.kill("SIGKILL");
-        await done.catch(() => {});
-        throw e;
-      }
-      await done;
-    }),
+          return png;
+        },
+      }),
+    ),
   );
 
   const f = firstPng ?? Buffer.alloc(0);
@@ -1279,6 +1377,101 @@ export async function renderCardsOnServer(
   return { arrived, engine: "playwright", ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}) };
 }
 
+/** Maximum file size (bytes) served via a single un-ranged buffered read inside HTML sandbox routes. */
+export const SANDBOX_MAX_ASSET_SERVE_BYTES = 64 * 1024 * 1024;
+/** Maximum byte slice returned per HTTP Range request inside HTML sandbox routes (supports safe `<video>` seeking). */
+export const SANDBOX_MAX_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
+
+export interface BoundedAssetResponse {
+  status: number;
+  contentType: string;
+  headers?: Record<string, string>;
+  body: Buffer | string;
+}
+
+/**
+ * Reads a mounted sandbox asset with bounded memory: serves HTTP `Range: bytes=start-end` slices (capped at 8 MB per
+ * response so `<video>` seeking works on huge camera clips without OOM) and rejects un-ranged full reads over `maxFullBytes`.
+ */
+export async function readBoundedSandboxAsset(
+  target: string,
+  rangeHeader?: string | null,
+  maxFullBytes = SANDBOX_MAX_ASSET_SERVE_BYTES,
+  maxRangeBytes = SANDBOX_MAX_RANGE_CHUNK_BYTES,
+): Promise<BoundedAssetResponse> {
+  const info = statSync(target);
+  const size = info.size;
+  const ext = path.extname(target).toLowerCase();
+  const contentType = SANDBOX_MIME[ext] ?? "application/octet-stream";
+
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!m || (!m[1] && !m[2])) {
+      return {
+        status: 416,
+        contentType: "text/plain",
+        headers: { "Content-Range": `bytes */${size}` },
+        body: "Invalid Range header",
+      };
+    }
+    let start: number;
+    let end: number;
+    if (!m[1]) {
+      const suffix = Math.min(size, Number(m[2]));
+      start = Math.max(0, size - suffix);
+      end = Math.max(0, size - 1);
+    } else {
+      start = Number(m[1]);
+      end = m[2] ? Math.min(size - 1, Number(m[2])) : Math.min(size - 1, start + maxRangeBytes - 1);
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) {
+      return {
+        status: 416,
+        contentType: "text/plain",
+        headers: { "Content-Range": `bytes */${size}` },
+        body: "Requested range not satisfiable",
+      };
+    }
+    end = Math.min(end, start + maxRangeBytes - 1, size - 1);
+    const len = end - start + 1;
+    const buf = Buffer.allocUnsafe(len);
+    const fh = await open(target, "r");
+    try {
+      const { bytesRead } = await fh.read(buf, 0, len, start);
+      const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+      return {
+        status: 206,
+        contentType,
+        headers: {
+          "Accept-Ranges": "bytes",
+          "Content-Range": `bytes ${start}-${start + slice.length - 1}/${size}`,
+          "Content-Length": String(slice.length),
+        },
+        body: slice,
+      };
+    } finally {
+      await fh.close();
+    }
+  }
+
+  if (size > maxFullBytes) {
+    return {
+      status: 413,
+      contentType: "text/plain",
+      headers: { "Accept-Ranges": "bytes" },
+      body: `Asset exceeds ${Math.round(maxFullBytes / (1024 * 1024))} MB buffered limit; use a Range request or hybrid baseVideo.`,
+    };
+  }
+
+  const body = await readFile(target);
+  return {
+    status: 200,
+    contentType,
+    headers: { "Accept-Ranges": "bytes", "Content-Length": String(body.length) },
+    body,
+  };
+}
+
 /**
  * Isolated no-egress headless browser frame renderer for the Universal Render Sandbox (`GAP-15`).
  * Serves the scene and authorized workdir/font assets strictly over a synthetic `http://sandbox.local/`
@@ -1443,12 +1636,12 @@ export async function renderHtmlFramesToVideo(opts: {
                 if (!target) {
                   return route.fulfill({ status: 404, contentType: "text/plain", body: "Not found" });
                 }
-                const body = await readFile(target);
-                const ext = path.extname(target).toLowerCase();
+                const assetRes = await readBoundedSandboxAsset(target, route.request().headers()["range"]);
                 return route.fulfill({
-                  status: 200,
-                  contentType: SANDBOX_MIME[ext] ?? "application/octet-stream",
-                  body,
+                  status: assetRes.status,
+                  contentType: assetRes.contentType,
+                  ...(assetRes.headers ? { headers: assetRes.headers } : {}),
+                  body: assetRes.body,
                 });
               }
             } catch {
@@ -1486,172 +1679,57 @@ export async function renderHtmlFramesToVideo(opts: {
           opts.signal,
         );
 
-        const encArgs = opts.transparent
-          ? [
-              "-y",
-              "-f", "image2pipe",
-              "-vcodec", "png",
-              "-framerate", String(opts.fps),
-              "-i", "pipe:0",
-              "-c:v", "libvpx-vp9",
-              "-pix_fmt", "yuva420p",
-              "-auto-alt-ref", "0",
-              "-b:v", "1500k",
-              "-deadline", "realtime",
-              "-cpu-used", "6",
-              opts.outPath,
-            ]
-          : [
-              "-y",
-              "-f", "image2pipe",
-              "-vcodec", "png",
-              "-framerate", String(opts.fps),
-              "-i", "pipe:0",
-              "-c:v", "libx264",
-              "-preset", "veryfast",
-              "-crf", "20",
-              "-pix_fmt", "yuv420p",
-              "-movflags", "+faststart",
-              opts.outPath,
-            ];
-
-        await new Promise<void>((resolve, reject) => {
-          const child = spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...encArgs], {
-            cwd: opts.workdir,
-            env: scrubbedEnv,
-            stdio: ["pipe", "ignore", "pipe"],
-          });
-          activeChild = child;
-          let stderr = "";
-          let settled = false;
-          const done = (err?: Error) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (activeChild === child) activeChild = null;
-            if (err) {
-              kill();
-              try {
-                child.kill("SIGKILL");
-              } catch {
-                /* ignore */
-              }
-              reject(err);
-            } else {
-              resolve();
-            }
-          };
-          const timer = setTimeout(
-            () => done(new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`)),
-            Math.max(1, deadline - Date.now()),
-          );
-          child.stderr.on("data", (chunk: Buffer) => {
-            stderr += chunk.toString("utf8");
-            if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
-          });
-          // Always catch pipe errors (e.g. EPIPE when encoder exits early) so Node never crashes
-          child.stdin.on("error", (err) => {
-            if (!settled) done(err);
-          });
-          child.on("error", (err) => done(err));
-          child.on("close", (code) => {
-            if (code === 0) done();
-            else done(new Error(`Sandbox encoder exited ${code}: ${stderr.trim().split(/\r?\n/).slice(-3).join(" | ")}`));
-          });
-
-          const writeFrame = (png: Buffer): Promise<void> => {
-            if (settled || child.stdin.destroyed || child.stdin.writableEnded) {
-              return Promise.reject(new Error("Sandbox encoder closed before all frames were written"));
-            }
-            if (child.stdin.write(png)) return Promise.resolve();
-            return new Promise<void>((res, rej) => {
-              const cleanup = () => {
-                child.stdin.off("drain", onDrain);
-                child.stdin.off("error", onErr);
-                child.stdin.off("close", onClose);
-                child.off("close", onClose);
-                child.off("error", onErr);
-                opts.signal?.removeEventListener("abort", onPipeAbort);
-              };
-              const onDrain = () => {
-                cleanup();
-                res();
-              };
-              const onErr = (err: Error) => {
-                cleanup();
-                rej(err);
-              };
-              const onClose = () => {
-                cleanup();
-                rej(new Error("Sandbox encoder closed during frame write"));
-              };
-              const onPipeAbort = () => {
-                cleanup();
-                rej(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("aborted"));
-              };
-              child.stdin.once("drain", onDrain);
-              child.stdin.once("error", onErr);
-              child.stdin.once("close", onClose);
-              child.once("close", onClose);
-              child.once("error", onErr);
-              opts.signal?.addEventListener("abort", onPipeAbort, { once: true });
-            });
-          };
-
-          (async () => {
-            try {
-              for (let f = 0; f < totalFrames; f++) {
-                if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
-                if (settled) return;
-                const timeS = f / opts.fps;
-                const stepMs = Math.min(10_000, remainingMs());
-                await raceTimeout(
-                  page.evaluate(
-                    ({ frameIdx, t, dur, fps }) => {
-                      const g = globalThis as unknown as {
-                        __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
-                        document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
-                      };
-                      if (typeof g.__SANDBOX_FRAME__ === "function") {
-                        g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
-                      } else if (typeof g.document?.getAnimations === "function") {
-                        for (const anim of g.document.getAnimations()) {
-                          anim.pause();
-                          anim.currentTime = t * 1000;
-                        }
-                      }
-                    },
-                    { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
-                  ),
-                  stepMs,
-                  `sandbox frame ${f} evaluation`,
-                  kill,
-                  opts.signal,
-                );
-                const shotMs = Math.min(10_000, remainingMs());
-                const png = await raceTimeout(
-                  page.screenshot({
-                    type: "png",
-                    omitBackground: opts.transparent,
-                    animations: "allow",
-                  }),
-                  shotMs,
-                  `sandbox frame ${f} screenshot`,
-                  kill,
-                  opts.signal,
-                );
-                await writeFrame(png);
-              }
-              if (!settled && !child.stdin.destroyed) child.stdin.end();
-            } catch (err) {
-              try {
-                child.stdin.destroy();
-              } catch {
-                /* ignore */
-              }
-              done(err instanceof Error ? err : new Error(String(err)));
-            }
-          })();
+        await pipePngFramesToFfmpeg({
+          outPath: opts.outPath,
+          fps: opts.fps,
+          totalFrames,
+          transparent: opts.transparent,
+          cwd: opts.workdir,
+          env: scrubbedEnv,
+          timeoutMs: Math.max(1, deadline - Date.now()),
+          signal: opts.signal,
+          onChild: (c) => {
+            activeChild = c;
+          },
+          onKill: kill,
+          errorPrefix: "Sandbox encoder",
+          renderFrame: async (f) => {
+            const timeS = f / opts.fps;
+            await raceTimeout(
+              page.evaluate(
+                ({ frameIdx, t, dur, fps }) => {
+                  const g = globalThis as unknown as {
+                    __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
+                    document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
+                  };
+                  if (typeof g.__SANDBOX_FRAME__ === "function") {
+                    g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
+                  } else if (typeof g.document?.getAnimations === "function") {
+                    for (const anim of g.document.getAnimations()) {
+                      anim.pause();
+                      anim.currentTime = t * 1000;
+                    }
+                  }
+                },
+                { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
+              ),
+              Math.min(10_000, remainingMs()),
+              `sandbox frame ${f} evaluation`,
+              kill,
+              opts.signal,
+            );
+            return raceTimeout(
+              page.screenshot({
+                type: "png",
+                omitBackground: opts.transparent,
+                animations: "allow",
+              }),
+              Math.min(10_000, remainingMs()),
+              `sandbox frame ${f} screenshot`,
+              kill,
+              opts.signal,
+            );
+          },
         });
       } finally {
         await closeSoon(() => context.close(), kill);

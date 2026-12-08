@@ -1672,6 +1672,7 @@ const STEPS: Record<string, string> = {
   instagram_add_account: "Adding the Instagram account",
   instagram_comments: "Reading the comments",
   tools_enable: "Enabling tool domain",
+  render_sandbox: "Rendering in isolated sandbox",
 };
 const PAGES: Record<string, string> = { review: "Review", workshop: "the Workshop", editor: "the Editor", settings: "Settings", instagram: "the Analyzer", analyzer: "the Analyzer" };
 export const stepFor = (name: string, args: Args, plugged: Record<string, string> = {}): string =>

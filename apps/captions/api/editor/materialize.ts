@@ -35,7 +35,7 @@ import { draftView } from "./edits";
 import type { StepContext } from "./engine";
 import { frameForMode } from "./framing";
 import { safeEditFile } from "./media";
-import { sfxMix } from "./plan-render";
+import { renderChunkedSfxMix } from "./plan-render";
 import { localFiles } from "./preview";
 import { wordsFor } from "./revise";
 import { SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
@@ -1345,7 +1345,7 @@ export async function verifyMaterializeParity(opts: {
   if (!existsSync(master)) return { ok: true };
 
   // Measure master QC and materialized audio mixdown+QC in parallel (masterQc is still checked first)
-  let tempWav: string | null = null;
+  let tempDir: string | null = null;
   try {
     const measureMaterialized = async (): Promise<
       | { kind: "ok"; qc: Awaited<ReturnType<typeof analyzeAudioQc>> }
@@ -1359,18 +1359,21 @@ export async function verifyMaterializeParity(opts: {
       if (!audioPathToMeasure && opts.timeline) {
         const audioTracks = trackIdsOf(opts.timeline.tracks, "A");
         const files = await resolveTimelineAudioFiles(opts.timeline, opts.editId, opts.resolveAudioFile);
-        const mix = sfxMix(
+        const fps = Number.isFinite(opts.timeline.fps) && opts.timeline.fps > 0 ? opts.timeline.fps : 25;
+        const durationS = Math.max(opts.actualFrames, opts.expectedFrames, 1) / fps;
+        tempDir = path.join(tmpdir(), `ct-mat-parity-${randomUUID()}`);
+        await mkdir(tempDir, { recursive: true });
+        const mix = await renderChunkedSfxMix(
           opts.timeline,
           files,
           1,
           "[0:a]",
           audioTracks,
           (it) => Boolean(files[it.src] && existsSync(files[it.src]!) && opts.timeline!.sources[it.src]?.sound !== false),
+          { tempDir, durationS, signal: opts.signal },
         );
         if (!mix) return { kind: "no_mix" };
-        const fps = Number.isFinite(opts.timeline.fps) && opts.timeline.fps > 0 ? opts.timeline.fps : 25;
-        const durationS = Math.max(opts.actualFrames, opts.expectedFrames, 1) / fps;
-        tempWav = path.join(tmpdir(), `ct-mat-parity-${randomUUID()}.wav`);
+        const tempWav = path.join(tempDir, "parity-mix.wav");
         const mixed = await renderAudioMixdown({ durationS, mix, outWavPath: tempWav, signal: opts.signal });
         if (!mixed.ok) {
           return { kind: "mix_failed", error: mixed.error ?? "unknown error" };
@@ -1440,7 +1443,7 @@ export async function verifyMaterializeParity(opts: {
     }
     return { ok: true, masterLufs, materializedLufs, audioParity: "verified" };
   } finally {
-    if (tempWav) await rm(tempWav, { force: true }).catch(() => {});
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 

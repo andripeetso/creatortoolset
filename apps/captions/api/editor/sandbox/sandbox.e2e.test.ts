@@ -680,4 +680,74 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     expect(a3?.src).toBe(sfxVerId);
     expect(a3?.gainDb).toBe(-10);
   }, 90_000);
+
+  it("E2E-11: always_materialize mode enqueues materialize without deadlocking withVersionLock and keeps render_sandbox step label", async () => {
+    const { writeWorkPrefs } = await import("../../work-prefs");
+    const { stepFor } = await import("../../mcp");
+    expect(stepFor("render_sandbox", {})).toBe("Rendering in isolated sandbox");
+
+    writeWorkPrefs("maker", { timelineMode: "always_materialize" });
+    try {
+      const filed = await runRenderSandbox({
+        actor: "maker",
+        title: "Always Materialize No Deadlock",
+        assets: [footageAudioVerId],
+        recipe: {
+          mode: SANDBOX_MODE_GRAPH,
+          width: 360,
+          height: 640,
+          fps: 12,
+          durationS: 0.8,
+          graph: {
+            inputs: ["$ASSET_0"],
+            filterComplex: "[0:v]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,fps=12,format=yuv420p[vout]",
+            videoMap: "[vout]",
+          },
+          audio: [{ asset: "$ASSET_0", kind: "voice", atS: 0, durS: 0.8 }],
+        },
+        stageOnly: false,
+        fileToReview: true,
+      });
+      expect(filed.versionN).toBe(1);
+      expect(filed.assetId).toBeTruthy();
+      expect(filed.editId).toBeTruthy();
+
+      const matJob = libraryDb()
+        .prepare("SELECT kind, state FROM edit_jobs WHERE version_id = ? AND kind = 'materialize' ORDER BY id DESC LIMIT 1")
+        .get(`${filed.editId}:${filed.variant}`) as { kind: string; state: string } | undefined;
+      expect(matJob?.kind).toBe("materialize");
+    } finally {
+      writeWorkPrefs("maker", { timelineMode: "symbolic_first" });
+    }
+  }, 60_000);
+
+  it("E2E-12: readBoundedSandboxAsset enforces full-read cap (413) and streams HTTP Range slices (206 / 416)", async () => {
+    const { readBoundedSandboxAsset } = await import("../generate");
+    const samplePath = path.join(fixturesDir, "bounded-range.bin");
+    const payload = Buffer.alloc(2048);
+    for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
+    writeFileSync(samplePath, payload);
+
+    // Full read larger than maxFullBytes rejects with 413 instead of OOM-buffering the whole file
+    const tooLarge = await readBoundedSandboxAsset(samplePath, undefined, 1024, 512);
+    expect(tooLarge.status).toBe(413);
+
+    // Explicit Range request streams a bounded 206 slice
+    const slice = await readBoundedSandboxAsset(samplePath, "bytes=100-199", 1024, 512);
+    expect(slice.status).toBe(206);
+    expect(slice.headers["Content-Range"]).toBe("bytes 100-199/2048");
+    expect(slice.body.length).toBe(100);
+    expect(slice.body.equals(payload.subarray(100, 200))).toBe(true);
+
+    // Open-ended Range request clamps to maxRangeBytes
+    const clamped = await readBoundedSandboxAsset(samplePath, "bytes=1000-", 1024, 256);
+    expect(clamped.status).toBe(206);
+    expect(clamped.headers["Content-Range"]).toBe("bytes 1000-1255/2048");
+    expect(clamped.body.length).toBe(256);
+
+    // Out-of-bounds Range returns 416
+    const badRange = await readBoundedSandboxAsset(samplePath, "bytes=5000-5100", 1024, 512);
+    expect(badRange.status).toBe(416);
+  });
 });
+

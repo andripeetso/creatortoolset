@@ -5,7 +5,7 @@ import type { PlanEffect, PlanText } from "../../contracts/edit-plan";
 import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } from "../../contracts/editor";
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
-import { ffmpeg, ffmpegTo } from "../library/media/run";
+import { ffmpeg, ffmpegTo, withSignal } from "../library/media/run";
 import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
@@ -323,7 +323,7 @@ export async function renderChunkedSfxMix(
     const chunk = items.slice(i, i + chunkSize);
     const sub = sfxItemsMix(tl, chunk, files, 1, "[0:a]");
     const outWav = path.join(opts.tempDir, `sfx-submix-${submixPaths.length}.wav`);
-    await ffmpeg([
+    const submixArgs = [
       "-f", "lavfi", "-t", dur.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",
       ...sub.inputs,
       "-filter_complex", sub.filter,
@@ -331,7 +331,8 @@ export async function renderChunkedSfxMix(
       "-vn",
       "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
       outWav,
-    ]);
+    ];
+    await (opts.signal ? withSignal(opts.signal, () => ffmpeg(submixArgs)) : ffmpeg(submixArgs));
     submixPaths.push(outWav);
   }
   const inputs = submixPaths.flatMap((p) => ["-i", p]);

@@ -1154,5 +1154,86 @@ describe.skipIf(rootReplaced)("Symbolic draft routes (/cut 409 guard & /revise s
     expect(comment?.resolved).toBe(false);
     expect(commentsAfter.filter((c) => c.parentId === "cmt_early_fail_1")).toHaveLength(0);
   });
+
+  it("preserves revise-req sidecar direct Map-view edits when symbolic dispatch throws so retry does not lose them", async () => {
+    const { existsSync } = await import("node:fs");
+    const { editDir } = await import("./store");
+    const { draftManifestPath, writeClosedManifest } = await import("./symbolic");
+    const { reviseReqPath, reviseStep } = await import("./revise");
+
+    const createRes = await call("POST", "/api/editor", { name: "Preserve Revise Req On Fail", sources: ["ver_a1"] });
+    const { id } = (await createRes.json()) as { id: string };
+    const tl = stubTimeline();
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: {
+        generator: "render_sandbox",
+        materialized: false,
+        manifestRef: "drafts/v1.manifest.json",
+      },
+    });
+    await writeClosedManifest(draftManifestPath(id, "v1"), {
+      version: 1,
+      generator: "render_sandbox",
+      width: 1080,
+      height: 1920,
+      fps: 25,
+      durationFrames: 250,
+      recipeRef: "drafts/missing-retry.recipe.json",
+      symbols: [{ id: "sym_scene_1", kind: "scene", track: "V1", label: "Hook", startFrame: 0, durationFrames: 100, requiresBake: true }],
+      createdAt: Date.now(),
+    });
+
+    const postRes = await call("POST", `/api/editor/${id}/drafts/v1/revise`, {
+      symbolic: true,
+      edits: [{ key: "V1:0", label: "Hook", tail: -10 }],
+      note: "Make the hook twice as punchy",
+    });
+    expect(postRes.status).toBe(200);
+    const reqPath = reviseReqPath(id, "v1");
+    expect(existsSync(reqPath)).toBe(true);
+
+    const makeJob = (attempts: number) =>
+      ({
+        id: 405,
+        workspace_id: "maker",
+        edit_id: id,
+        version_id: `${id}:v1`,
+        kind: "revise",
+        state: "running",
+        actor: "maker",
+        attempts,
+        error: null,
+        created_at: 0,
+        lease_until: null,
+        line: null,
+      }) as never;
+
+    // Attempt 1 fails because recipe file is missing (simulates transient dispatch failure)
+    await expect(
+      reviseStep({ edit: readEdit(id)!, job: makeJob(1), variant: "v1", signal: new AbortController().signal }),
+    ).rejects.toThrow();
+
+    // revise-req sidecar MUST still exist on disk so the retry keeps the user's direct Map-view edits
+    expect(existsSync(reqPath)).toBe(true);
+
+    // Fix the recipe file and enable assistant turn so Attempt 2 succeeds
+    const recipePath = path.join(editDir(id), "drafts/missing-retry.recipe.json");
+    mkdirSync(path.dirname(recipePath), { recursive: true });
+    writeFileSync(recipePath, JSON.stringify({ mode: "html", width: 1080, height: 1920, fps: 25, durationSec: 10, html: "<h1>Hi</h1>" }));
+    vi.mocked(canStartEditTurn).mockReset().mockImplementation(() => false).mockReturnValueOnce(true);
+    vi.mocked(startEditTurn).mockReset().mockImplementation(() => null).mockReturnValueOnce("chat_retry_ok" as never);
+
+    await reviseStep({ edit: readEdit(id)!, job: makeJob(2), variant: "v1", signal: new AbortController().signal });
+
+    // Both the user's note and direct Map-view trim edit survived into the retry prompt, and reqPath is now cleaned up
+    const sentPrompt = vi.mocked(startEditTurn).mock.calls.at(-1)?.[2] as string | undefined;
+    expect(sentPrompt).toBeDefined();
+    expect(sentPrompt).toContain("Make the hook twice as punchy");
+    expect(sentPrompt).toContain("TRIM_TAIL -10f");
+    expect(existsSync(reqPath)).toBe(false);
+  });
 });
+
 
