@@ -710,7 +710,7 @@ describe("a file on this computer, by its path", () => {
     const token = mintJobToken("ana", "turn-path");
     const dir = mkdtempSync(path.join(tmpdir(), "footage-"));
     const clip = path.join(dir, "Call recording.mov");
-    writeFileSync(clip, Buffer.alloc(2048, 2));
+    spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", clip]);
     writeFileSync(path.join(dir, "notes.txt"), "hi");
     delete process.env.CT_LOCAL;
     expect((await toolOf(token, "use_file", { path: clip, to: "review" })).text).toMatch(/isn't on your computer/);

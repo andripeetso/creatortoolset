@@ -742,7 +742,8 @@ describe.skipIf(rootReplaced)("2. Concurrency & Locking (withVersionLock & whole
       }),
       call("ana", "POST", `/api/editor/${idStaged}/drafts/v1/restore`, { rev: 1, render: false }),
     ]);
-    expect(cut2.status).toBe(200);
+    // Depending on lock order, restore2 may run first (reverting V2:30 -> V2:35) so cut2 returns 400 instead of 200.
+    expect([200, 400]).toContain(cut2.status);
     expect(restore2.status).toBe(200);
     expect(readDraft(idStaged, "v1")?.timeline.tracks.V1.items).toHaveLength(1);
   });
