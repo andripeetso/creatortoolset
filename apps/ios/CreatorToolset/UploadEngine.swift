@@ -40,10 +40,22 @@ final class UploadEngine: ObservableObject {
     /// In-flight background ticket signing tasks, keyed by upload id, so reconcile/newStep cannot overlap on slice files.
     private var signing: [UUID: Task<Void, Never>] = [:]
 
+    /// High rolling cap on the sidecar removed-uploads file so history never grows unboundedly while retaining far
+    /// beyond any multi-message batch.
+    static let maxRemoved = 10_000
+    private static let legacyRemovedKey = "uploads.removed"
+
+    private let removedFile: URL
+    private var removedSet: Set<String> = []
+
     /// (a test gives its own transfers and queue, so nothing leaves the phone)
-    init(transfers: Transfers = .shared, store: UploadStore? = nil) {
+    init(transfers: Transfers = .shared, store: UploadStore? = nil, defaults: UserDefaults = .standard) {
         self.transfers = transfers
-        self.store = store ?? UploadStore()
+        let resolvedStore = store ?? UploadStore()
+        self.store = resolvedStore
+        self.removedFile = resolvedStore.file.deletingLastPathComponent().appendingPathComponent("uploads-removed.json")
+        self.removed = Self.loadRemoved(from: self.removedFile, migrating: defaults)
+        self.removedSet = Set(self.removed)
         transfers.engine = self
         clearDone()
         // a piece saved into Photos from a server is never offered back as footage
@@ -99,20 +111,57 @@ final class UploadEngine: ObservableObject {
         kick()
     }
 
-    /// The uploads taken off before they were in (Activity's Remove, Stop and remove), by id, kept across launches. A
-    /// chat message that names one must not take it for one that landed and was cleared (`AssistantAdd.send`).
-    // shortcut: the newest 500 only, ten messages of 50 files; a file of its own if a chat ever names more
-    private(set) var removed = UserDefaults.standard.stringArray(forKey: "uploads.removed") ?? [] {
-        didSet { UserDefaults.standard.set(removed, forKey: "uploads.removed") }
-    }
+    /// The uploads taken off before they were in (Activity's Remove, Stop and remove), by id, persisted in a dedicated
+    /// sidecar file beside `uploads.json`. A chat message that names one must not take it for one that landed and was
+    /// cleared (`AssistantAdd.send`).
+    private(set) var removed: [String] = []
 
     func remove(_ id: UUID) {
         signing.removeValue(forKey: id)?.cancel()
-        if store.item(id)?.isFinished == false { removed = Array((removed + [id.uuidString]).suffix(500)) }
+        if store.item(id)?.isFinished == false { recordRemoved(id.uuidString) }
         Task {
             await transfers.cancel(itemId: id)
             store.remove(id)
             AppFiles.removeSlices(of: id)
+        }
+    }
+
+    private func recordRemoved(_ id: String) {
+        guard removedSet.insert(id).inserted else { return }
+        removed.append(id)
+        if removed.count > Self.maxRemoved {
+            let overflow = removed.count - Self.maxRemoved
+            for dropped in removed.prefix(overflow) { removedSet.remove(dropped) }
+            removed.removeFirst(overflow)
+        }
+        Self.writeRemoved(removed, to: removedFile)
+    }
+
+    private static func loadRemoved(from file: URL, migrating defaults: UserDefaults) -> [String] {
+        var entries = (try? Data(contentsOf: file))
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+        if let legacy = defaults.stringArray(forKey: legacyRemovedKey), !legacy.isEmpty {
+            var seen = Set<String>()
+            var merged: [String] = []
+            for id in legacy + entries where seen.insert(id).inserted { merged.append(id) }
+            if merged.count > maxRemoved { merged = Array(merged.suffix(maxRemoved)) }
+            entries = merged
+            if writeRemoved(entries, to: file) {
+                defaults.removeObject(forKey: legacyRemovedKey)
+            }
+        }
+        return entries
+    }
+
+    @discardableResult
+    private static func writeRemoved(_ entries: [String], to file: URL) -> Bool {
+        guard let data = try? JSONEncoder().encode(entries) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 

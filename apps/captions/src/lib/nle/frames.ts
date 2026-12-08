@@ -15,9 +15,28 @@ export function frameSourceOn(): boolean {
   }
 }
 
-// shortcut: one byte budget over every file's kept frames (about 380 frames at 960×540), sized for a 16 GB Mac; raise it
-// when long edits drop frames they need again, lower it when the graphics card runs short
+/** Default byte budget over every file's kept frames (about 380 frames at 960×540), sized for a 16 GB machine. */
 export const FRAME_BUDGET = 768 * 1024 * 1024;
+export const FRAME_BUDGET_MIN = 128 * 1024 * 1024;
+export const FRAME_BUDGET_MAX = 1536 * 1024 * 1024;
+
+/**
+ * Adapts the frame-cache byte budget to available device memory hints (`navigator.deviceMemory` in GB when exposed),
+ * clamped to `[FRAME_BUDGET_MIN, FRAME_BUDGET_MAX]`, keeping `FRAME_BUDGET` as the default on 16 GB machines and
+ * browsers that do not expose `deviceMemory`.
+ */
+export function adaptiveFrameBudget(opts?: { deviceMemory?: number }): number {
+  const mem =
+    opts && "deviceMemory" in opts
+      ? opts.deviceMemory
+      : typeof navigator !== "undefined"
+        ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+        : undefined;
+  if (typeof mem !== "number" || !Number.isFinite(mem) || mem <= 0) return FRAME_BUDGET;
+  const scaled = Math.round(FRAME_BUDGET * (mem / 16));
+  return Math.max(FRAME_BUDGET_MIN, Math.min(FRAME_BUDGET_MAX, scaled));
+}
+
 /** how far ahead of the last decoded frame a wanted frame may be before the decoder starts again at a keyframe */
 const REACH_S = 1;
 // shortcut: decoding runs on the page's own thread in slices of this many ms (a tick between), so a long edit with
@@ -354,10 +373,41 @@ export class FrameBank implements FrameHost {
 
   private user: FrameHost;
   private budget: number;
+  private readonly minBudget: number;
 
-  constructor(user: FrameHost, budget = FRAME_BUDGET) {
+  constructor(user: FrameHost, budget = adaptiveFrameBudget()) {
     this.user = user;
     this.budget = budget;
+    this.minBudget = Math.min(budget, FRAME_BUDGET_MIN);
+  }
+
+  /** Active byte budget (may shrink dynamically on GPU/allocation pressure or context loss). */
+  get currentBudget(): number {
+    return this.budget;
+  }
+
+  /** Shrinks the byte budget under GPU/memory pressure (clamped to `minBudget`) and trims kept frames immediately. */
+  shrink(factor = 0.5): number {
+    const f = Number.isFinite(factor) && factor > 0 && factor < 1 ? factor : 0.5;
+    const next = Math.max(this.minBudget, Math.floor(this.budget * f));
+    if (next < this.budget) {
+      this.budget = next;
+      if (this.bytes_ > this.budget) this.trim();
+    }
+    return this.budget;
+  }
+
+  /** Handles WebGL context loss: drops dead GPU textures and shrinks the budget for recovery. */
+  onContextLost(): void {
+    this.shrink();
+    this.dispose();
+  }
+
+  /** Subscribes to `webglcontextlost` on `target` (e.g. a WebGL canvas) and returns an unsubscribe callback. */
+  attachContextLost(target: EventTarget): () => void {
+    const onLost = () => this.onContextLost();
+    target.addEventListener("webglcontextlost", onLost);
+    return () => target.removeEventListener("webglcontextlost", onLost);
   }
 
   /** The file's source once it has opened here; null while it opens, and for good where it can't play (the element then). */
@@ -372,7 +422,18 @@ export class FrameBank implements FrameHost {
   }
 
   keep(frame: VideoFrame, turn: number, w: number, h: number) {
-    return this.user.keep(frame, turn, w, h);
+    const attempt = (): KeptPicture | null => {
+      try {
+        return this.user.keep(frame, turn, w, h);
+      } catch {
+        return null;
+      }
+    };
+    const pic = attempt();
+    if (pic) return pic;
+    const hadBytes = this.bytes_;
+    this.shrink();
+    return hadBytes > 0 && this.bytes_ < hadBytes ? attempt() : null;
   }
 
   maxSide() {

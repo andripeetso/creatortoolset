@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AssistantView } from "../../contracts/assistant";
 import type { AuthVars } from "../../api/auth";
@@ -47,7 +47,6 @@ routes.post("/", async (c) => {
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 409);
   }
-  // ponytail: kept until the account goes; a sweep when cut-outs pile up on a disk
   const name = `${randomUUID()}.png`;
   const file = path.join(dirOf(user), name);
   await mkdir(dirOf(user), { recursive: true, mode: 0o700 });
@@ -61,6 +60,68 @@ routes.get("/:name", async (c) => {
   const png = FILE.test(name) ? await readFile(path.join(dirOf(c.get("user").username), name)).catch(() => null) : null;
   if (!png) return c.json({ error: "Not found" }, 404);
   return c.body(new Uint8Array(png), 200, { "content-type": "image/png", "cache-control": "private, max-age=86400", "x-content-type-options": "nosniff" });
+});
+
+const CUTOUT_REF = /\/api\/x\/cutout\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png)/g;
+const safeUser = (u: string) => !!u && !u.includes("/") && !u.includes("\\") && u !== "." && u !== "..";
+
+function normalizeCutoutName(nameOrId: string): string | null {
+  const name = nameOrId.endsWith(".png") ? nameOrId : `${nameOrId}.png`;
+  return FILE.test(name) ? name : null;
+}
+
+/** Deletes a single stored cut-out belonging to `user` (by `<id>` or `<id>.png`) and prunes the user's folder if empty. */
+export async function deleteCutout(user: string, nameOrId: string): Promise<boolean> {
+  if (!safeUser(user)) return false;
+  const name = normalizeCutoutName(nameOrId);
+  if (!name) return false;
+  const dir = dirOf(user);
+  const file = path.join(dir, name);
+  const existed = await stat(file).then((s) => s.isFile(), () => false);
+  if (!existed) return false;
+  await rm(file, { force: true });
+  await rmdir(dir).catch(() => {});
+  return true;
+}
+
+/**
+ * Explicit, non-age-based sweep of stored cut-out PNGs for `user` that are not referenced in their assistant chat
+ * (`$DATA_DIR/assistant/<user>.json`) or in `opts.keep`. Never deletes by age.
+ */
+export async function sweepUnreferencedCutouts(
+  user: string,
+  opts: { dryRun?: boolean; keep?: Iterable<string> } = {},
+): Promise<{ removed: string[]; kept: string[]; dryRun: boolean }> {
+  const dryRun = !!opts.dryRun;
+  if (!safeUser(user)) return { removed: [], kept: [], dryRun };
+  const dir = dirOf(user);
+  const files = (await readdir(dir).catch(() => [] as string[])).filter((n) => FILE.test(n));
+  const referenced = new Set<string>();
+  for (const k of opts.keep ?? []) {
+    const n = normalizeCutoutName(k);
+    if (n) referenced.add(n);
+  }
+  const chat = await readFile(path.join(env.dataDir, "assistant", `${user}.json`), "utf8").catch(() => "");
+  for (const m of chat.matchAll(CUTOUT_REF)) referenced.add(m[1]!);
+
+  const removed: string[] = [];
+  const kept: string[] = [];
+  for (const name of files) {
+    if (referenced.has(name)) {
+      kept.push(name);
+      continue;
+    }
+    removed.push(name);
+    if (!dryRun) await rm(path.join(dir, name), { force: true }).catch(() => {});
+  }
+  if (!dryRun && files.length > 0 && kept.length === 0) await rmdir(dir).catch(() => {});
+  return { removed, kept, dryRun };
+}
+
+routes.delete("/:name", async (c) => {
+  const removed = await deleteCutout(c.get("user").username, c.req.param("name"));
+  if (!removed) return c.json({ error: "Not found" }, 404);
+  return c.json({ ok: true });
 });
 
 /**

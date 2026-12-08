@@ -8,7 +8,7 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-eyeline-"));
 process.env.DATA_DIR = dir;
 
-const { eyelineOf, eyesOf, saneEyeline } = await import("./eyeline");
+const { createModelPool, eyelineOf, eyesOf, releaseEyelineModels, saneEyeline, YUNET } = await import("./eyeline");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 /** YuNet's outputs with nothing found, plus `faces` on the stride-32 grid: [row, col, score, box side (log), eyes' row offset]. */
@@ -73,5 +73,74 @@ describe("eye line", () => {
     }
     // a kept line is read even where nothing would be looked for
     expect(await eyelineOf("ver_x", src, dims, undefined, find)).toBe(0.31);
+  });
+
+  it("releases idle ONNX sessions after the idle window and transparently reloads on next call without dropping in-flight runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const created: Array<{ id: number; run: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }> = [];
+      let nextId = 1;
+      const load = vi.fn(async () => {
+        const id = nextId++;
+        const s = {
+          id,
+          inputNames: ["input"],
+          outputNames: ["out"],
+          run: vi.fn(async (_feeds: Record<string, unknown>) => ({ out: { data: new Float32Array([id]) } })),
+          release: vi.fn(async () => {}),
+        };
+        created.push(s);
+        return s;
+      });
+      const pool = createModelPool(load, 1000);
+
+      // Caches session across calls within the idle window
+      const handle = await pool.get(YUNET);
+      await pool.get(YUNET);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(pool.size()).toBe(1);
+      expect((await handle.run({})).out.data[0]).toBe(1);
+
+      // Advances past idle window: releases session 1
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(created[0]!.release).toHaveBeenCalledTimes(1);
+      expect(pool.size()).toBe(0);
+
+      // Running on the previously obtained handle transparently reloads session 2
+      expect((await handle.run({})).out.data[0]).toBe(2);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(pool.size()).toBe(1);
+
+      // Explicit release during an in-flight run waits until the run completes before releasing session 2
+      let finishRun!: () => void;
+      created[1]!.run.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRun = () => resolve({ out: { data: new Float32Array([99]) } });
+          }),
+      );
+      const inFlight = handle.run({});
+      await pool.release();
+      expect(pool.size()).toBe(0);
+      expect(created[1]!.release).not.toHaveBeenCalled();
+
+      // A concurrent caller transparently loads session 3 while session 2 finishes
+      const fresh = await pool.get(YUNET);
+      expect(load).toHaveBeenCalledTimes(3);
+      expect((await fresh.run({})).out.data[0]).toBe(3);
+
+      // Completing the in-flight run returns its value and releases session 2 cleanly
+      finishRun();
+      expect((await inFlight).out.data[0]).toBe(99);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(created[1]!.release).toHaveBeenCalledTimes(1);
+
+      // Explicit release cleans up remaining session 3
+      await pool.release();
+      expect(created[2]!.release).toHaveBeenCalledTimes(1);
+      await expect(releaseEyelineModels()).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

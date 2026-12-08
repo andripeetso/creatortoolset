@@ -388,4 +388,51 @@ describe("on the graphics stage", () => {
     if (curDesc) Object.defineProperty(HTMLMediaElement.prototype, "currentTime", curDesc);
     act(() => root.unmount());
   });
+
+  it("evicts idle 4K video decoders sooner than 720p decoders by estimated decoder memory", async () => {
+    fake.on = true;
+    vi.spyOn(HTMLMediaElement.prototype, "readyState", "get").mockReturnValue(4);
+    vi.spyOn(HTMLMediaElement.prototype, "seeking", "get").mockReturnValue(false);
+    vi.spyOn(HTMLMediaElement.prototype, "src", "set").mockImplementation(() => {});
+    const runWith = async (w: number, h: number) => {
+      for (const [k, v] of [["videoWidth", w], ["videoHeight", h]] as const) Object.defineProperty(HTMLVideoElement.prototype, k, { get: () => v, configurable: true });
+      const run = byHand();
+      const seq = withKeys({
+        timeline: { fps: 25, width: 1080, height: 1920 },
+        sources: {
+          a: { fps: 25, w, h },
+          b: { fps: 25, w, h },
+          c: { fps: 25, w, h },
+          d: { fps: 25, w, h },
+        },
+        tracks: {
+          V1: {
+            items: [
+              { src: "a", rec: 0, len: 25, in: 0 },
+              { src: "b", rec: 25, len: 25, in: 0 },
+              { src: "c", rec: 50, len: 25, in: 0 },
+              { src: "d", rec: 75, len: 25, in: 0 },
+            ],
+          },
+        },
+      } as unknown as NleTimeline);
+      const clock = new NleClock();
+      const box = document.body.appendChild(document.createElement("div"));
+      const root = createRoot(box);
+      await act(async () => root.render(<NlePlayer tl={seq} clock={clock} rate={1} urlOf={(s) => ({ url: `/tiny/${s}.mp4` })} nameOf={(s) => s} />));
+      for (const t of [0.2, 1.2, 2.2, 3.2]) {
+        clock.seek(t);
+        run(2);
+      }
+      const open = box.querySelectorAll("video").length;
+      act(() => root.unmount());
+      box.remove();
+      for (const k of ["videoWidth", "videoHeight"]) Reflect.deleteProperty(HTMLVideoElement.prototype, k);
+      return open;
+    };
+    const kept4k = await runWith(3840, 2160);
+    const kept720 = await runWith(1280, 720);
+    expect(kept4k).toBeLessThanOrEqual(2);
+    expect(kept720).toBe(4);
+  });
 });

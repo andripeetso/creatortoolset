@@ -201,6 +201,7 @@ actor WhisperKitTranscriber: Transcriber {
     private func words(_ audio: [Float], languages: [String], pipeline: WhisperKit) async throws -> (words: [HeardWord], language: String?) {
         let (language, _) = await chooseLanguage(audio, setting: nil, spoken: languages, pipeline: pipeline)
         var options = tuning.decodingOptions(language: language, promptTokens: nil, audioSeconds: Double(audio.count) / Double(WhisperKit.sampleRate))
+        options.withoutTimestamps = false
         options.wordTimestamps = true
         let results = try await pipeline.transcribe(audioArray: audio, decodeOptions: options)
         let words = results.flatMap { $0.segments.flatMap { $0.words ?? [] } }

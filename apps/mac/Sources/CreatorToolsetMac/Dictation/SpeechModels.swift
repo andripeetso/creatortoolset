@@ -5,6 +5,7 @@
 // (`asked`, or the model is gone); pressed on the Voice page they reach this Mac as the server's wish (`want`).
 // The earlier dictation app's folder is only ever read: a model there that is removed is set aside, never deleted.
 // Every server this Mac takes work from says what it wants; a model goes only when no server signed in here wants it.
+import Darwin
 import Foundation
 import WhisperKit
 
@@ -100,9 +101,12 @@ final class SpeechModels {
         let plan = Self.plan(wanted: wanted, held: Self.held(), downloading: Dictation.shared.download?.id, queue: queue, failed: failed,
                              now: now, keep: keep)
         plan.remove.forEach { Dictation.shared.remove($0) }
-        let changed = !plan.remove.isEmpty || plan.queue != queue || plan.failed != failed
+        let changed = !plan.remove.isEmpty || plan.cancel != nil || plan.queue != queue || plan.failed != failed
         queue = plan.queue
         failed = plan.failed
+        if let cancel = plan.cancel {
+            Dictation.shared.cancelDownload(cancel, why: "no longer wanted by the server")
+        }
         startNext()
         return changed
     }
@@ -113,14 +117,15 @@ final class SpeechModels {
     }
 
     /// What `want` does, as data. Pure, so it is tested: a model here that is not wanted goes (not one downloading, nor
-    /// one in `keep`: asked here and not yet told, or the setup page's); a
-    /// wish no longer wanted leaves the queue and the failed list; a wanted one that is missing is queued, unless its
-    /// download failed under `retry` ago. Ids this Mac doesn't run are left alone.
-    /// ponytail: a download already running finishes even when its wish was cancelled; the next claim removes it.
+    /// one in `keep`: asked here and not yet told, or the setup page's); a download in progress whose wish was withdrawn
+    /// (and not in `keep`) is cancelled immediately; a wish no longer wanted leaves the queue and the failed list; a
+    /// wanted one that is missing is queued, unless its download failed under `retry` ago. Ids this Mac doesn't run are
+    /// left alone.
     nonisolated static func plan(wanted: [String], held: [String], downloading: String?, queue: [String], failed: [String: Date], now: Date,
                                  keep: [String] = [])
-        -> (remove: [String], queue: [String], failed: [String: Date]) {
+        -> (remove: [String], cancel: String?, queue: [String], failed: [String: Date]) {
         let remove = held.filter { !wanted.contains($0) && $0 != downloading && !keep.contains($0) }
+        let cancel = downloading.flatMap { !wanted.contains($0) && !keep.contains($0) ? $0 : nil }
         var queue = queue.filter { wanted.contains($0) }
         var failed = failed.filter { wanted.contains($0.key) }
         for id in wanted where ModelRegistry.find(id) != nil && !held.contains(id) && !queue.contains(id) && id != downloading {
@@ -128,7 +133,7 @@ final class SpeechModels {
             failed[id] = nil
             queue.append(id)
         }
-        return (remove, queue, failed)
+        return (remove, cancel, queue, failed)
     }
 
     private func startNext() {
@@ -179,10 +184,10 @@ final class SpeechModels {
     }
 
     /// A transcript with a model on this Mac (never downloaded for it: the server sends only models this Mac said it has).
-    /// ponytail: no heartbeat of its own; the long poll keeps the Mac online, which needs a free slot (four AI requests
-    /// at once could hold every one past 40 s, and the server takes the transcript back); beat like CardJob if that shows.
-    /// ponytail: it loads its own copy of the model beside dictation's (twice the memory while both are in), so a
-    /// dictation never waits behind an hour of transcript; share one pipeline if memory gets tight.
+    /// While running, `TranscribeJob` maintains its own heartbeat so the Mac stays online even when all long-poll slots
+    /// are busy. When memory is constrained or under system memory pressure and dictation already has this model loaded,
+    /// the loaded pipeline is shared cooperatively in bounded chunks so memory does not double and dictation stays
+    /// responsive; otherwise a dedicated copy is loaded (unloaded promptly on memory pressure or completion).
     /// `soon` (the mic: the server waits 15 s): heard by dictation's model when it is this one and loaded, at once; else
     /// refused at once, so the server goes on another way now. Loading a model for it takes longer than the wait.
     nonisolated static func transcript(model id: String, languages: [String], samples: [Float], soon: Bool = false) throws -> (words: [HeardWord], language: String?) {
@@ -193,33 +198,261 @@ final class SpeechModels {
         let done = DispatchSemaphore(value: 0)
         let answer = Heard()
         Task.detached {
-            if soon {
-                do {
-                    guard let warm = await Dictation.shared.loadedTranscriber(m.id) else {
-                        throw TranscribeRefused(why: "\(m.displayName) isn't loaded on this Mac yet.")
+            do {
+                let result = try await runTranscript(
+                    model: m,
+                    languages: languages,
+                    samples: samples,
+                    soon: soon,
+                    loadedTranscriber: { await Dictation.shared.loadedTranscriber(m.id) },
+                    makeDedicated: {
+                        if m.parakeet != nil { return ParakeetTranscriber(model: m) }
+                        return WhisperKitTranscriber(model: m, tuning: .words)
                     }
-                    answer.result = .success(try await heard(by: warm, samples: samples, languages: languages))
-                } catch { answer.result = .failure(error) }
-            } else if m.parakeet != nil {
-                let engine = ParakeetTranscriber(model: m)
-                do { answer.result = .success(try await engine.words(samples)) } catch { answer.result = .failure(error) }
-                await engine.unload()
-            } else {
-                let engine = WhisperKitTranscriber(model: m, tuning: .words)
-                do { answer.result = .success(try await engine.words(samples, languages: languages)) } catch { answer.result = .failure(error) }
-                await engine.unload()
+                )
+                answer.result = .success(result)
+            } catch {
+                answer.result = .failure(error)
             }
             done.signal()
         }
         done.wait()
         return try answer.result!.get()
     }
+
+    /// Target chunk size (60 s at 16 kHz) when sharing dictation's loaded pipeline for a long server transcript.
+    nonisolated static let sharedChunkSamples = 60 * 16_000
+    private nonisolated static let splitSearchSamples = 3 * 16_000
+    private nonisolated static let splitWindowSamples = 1_600   // 100 ms at 16 kHz
+
+    /// Whether server transcription should share dictation's loaded copy of a model rather than loading a second copy.
+    /// Pure, so it is tested. Shares under active memory pressure, on 8 GB Macs, for large (>= 500 MB) models on 16 GB
+    /// Macs, or whenever available memory is below `max(2 GB, 4 * modelSizeMB)`.
+    nonisolated static func shouldSharePipeline(
+        modelSizeMB: Int,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        availableMemoryBytes: UInt64 = MemoryPressureMonitor.availableMemoryBytes(),
+        underMemoryPressure: Bool = MemoryPressureMonitor.shared.underPressure
+    ) -> Bool {
+        if underMemoryPressure { return true }
+        let gib: UInt64 = 1_073_741_824
+        if physicalMemoryBytes <= 8 * gib { return true }
+        if physicalMemoryBytes <= 16 * gib && modelSizeMB >= 500 { return true }
+        let headroomNeeded = max(2 * gib, UInt64(max(0, modelSizeMB)) * 4 * 1_048_576)
+        return availableMemoryBytes < headroomNeeded
+    }
+
+    /// Finds the quietest `window`-sample boundary within `±search` of `target` so chunked shared transcription avoids
+    /// cutting mid-word.
+    nonisolated static func splitPoint(
+        in samples: [Float],
+        near target: Int,
+        search: Int = splitSearchSamples,
+        window: Int = splitWindowSamples
+    ) -> Int {
+        let win = min(max(1, window), max(1, samples.count))
+        let low = max(0, target - search)
+        let high = min(samples.count - win, target + search)
+        guard low <= high else { return min(max(0, target), samples.count) }
+        var energy: Double = 0
+        for i in low..<(low + win) {
+            let s = Double(samples[i])
+            energy += s * s
+        }
+        var bestStart = low
+        var bestEnergy = energy
+        var i = low + 1
+        while i <= high {
+            let outS = Double(samples[i - 1])
+            let inS = Double(samples[i + win - 1])
+            energy += inS * inS - outS * outS
+            if energy < bestEnergy {
+                bestEnergy = energy
+                bestStart = i
+            }
+            i += 1
+        }
+        return bestStart + win / 2
+    }
+
+    /// Runs a server transcript cooperatively in bounded chunks on a shared transcriber, yielding between chunks so an
+    /// incoming dictation request can enter the actor without waiting for an hour-long file to finish.
+    nonisolated static func transcribeShared(
+        samples: [Float],
+        languages: [String],
+        chunkSamples: Int = sharedChunkSamples,
+        run: ([Float], [String]) async throws -> (words: [HeardWord], language: String?)
+    ) async throws -> (words: [HeardWord], language: String?) {
+        guard chunkSamples > 0, samples.count > chunkSamples else { return try await run(samples, languages) }
+        let search = min(splitSearchSamples, chunkSamples / 4)
+        let win = min(splitWindowSamples, max(1, chunkSamples / 10))
+        var allWords: [HeardWord] = []
+        var detectedLanguage: String?
+        var offset = 0
+        while offset < samples.count {
+            try Task.checkCancellation()
+            let remaining = samples.count - offset
+            let end: Int
+            if remaining <= chunkSamples + search {
+                end = samples.count
+            } else {
+                let cut = splitPoint(in: samples, near: offset + chunkSamples, search: search, window: win)
+                end = max(offset + 1, min(samples.count, cut))
+            }
+            let slice = Array(samples[offset..<end])
+            let chunkLanguages = detectedLanguage.map { [$0] } ?? languages
+            let result = try await run(slice, chunkLanguages)
+            if detectedLanguage == nil { detectedLanguage = result.language }
+            let timeOffset = Double(offset) / 16_000.0
+            allWords.append(contentsOf: result.words.map {
+                HeardWord(text: $0.text, start: $0.start + timeOffset, end: $0.end + timeOffset)
+            })
+            offset = end
+            if offset < samples.count { await Task.yield() }
+        }
+        return (allWords, detectedLanguage)
+    }
+
+    /// Async implementation of `transcript`, parameterized for unit tests.
+    nonisolated static func runTranscript(
+        model: TranscriptionModel,
+        languages: [String],
+        samples: [Float],
+        soon: Bool = false,
+        chunkSamples: Int = sharedChunkSamples,
+        pressureMonitor: MemoryPressureMonitor = .shared,
+        shouldShare: Bool? = nil,
+        loadedTranscriber: @Sendable () async -> LoadingTranscriber?,
+        makeDedicated: @Sendable () -> LoadingTranscriber
+    ) async throws -> (words: [HeardWord], language: String?) {
+        if soon {
+            guard let warm = await loadedTranscriber() else {
+                throw TranscribeRefused(why: "\(model.displayName) isn't loaded on this Mac yet.")
+            }
+            return try await heard(by: warm, samples: samples, languages: languages)
+        }
+        let share = shouldShare ?? shouldSharePipeline(
+            modelSizeMB: model.sizeMB,
+            underMemoryPressure: pressureMonitor.underPressure
+        )
+        if share, let warm = await loadedTranscriber() {
+            return try await transcribeShared(samples: samples, languages: languages, chunkSamples: chunkSamples) { chunk, langs in
+                try await heard(by: warm, samples: chunk, languages: langs)
+            }
+        }
+        let engine = makeDedicated()
+        let listenerID = pressureMonitor.onPressure {
+            Task { await engine.unload() }
+        }
+        defer { pressureMonitor.removeListener(listenerID) }
+        do {
+            let result = try await heard(by: engine, samples: samples, languages: languages)
+            await engine.unload()
+            return result
+        } catch {
+            await engine.unload()
+            throw error
+        }
+    }
 }
 
-/// The words, by dictation's own transcriber (a Whisper or a Parakeet one).
+/// Tracks macOS memory pressure events and notifies registered listeners so secondary transcription pipelines release
+/// memory promptly under pressure.
+final class MemoryPressureMonitor: @unchecked Sendable {
+    static let shared = MemoryPressureMonitor()
+
+    private let lock = NSLock()
+    private var _underPressure = false
+    private var listeners: [UUID: @Sendable () -> Void] = [:]
+    private let source: DispatchSourceMemoryPressure?
+
+    var underPressure: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _underPressure
+    }
+
+    init(startSystemSource: Bool = true) {
+        if startSystemSource {
+            let src = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.normal, .warning, .critical],
+                queue: .global(qos: .utility)
+            )
+            self.source = src
+            src.setEventHandler { [weak self] in
+                guard let self else { return }
+                let event = src.data
+                self.handle(underPressure: event.contains(.warning) || event.contains(.critical))
+            }
+            src.resume()
+        } else {
+            self.source = nil
+        }
+    }
+
+    deinit {
+        source?.cancel()
+    }
+
+    func handle(underPressure: Bool) {
+        let callbacks: [@Sendable () -> Void]
+        lock.lock()
+        _underPressure = underPressure
+        callbacks = underPressure ? Array(listeners.values) : []
+        lock.unlock()
+        for cb in callbacks { cb() }
+    }
+
+    @discardableResult
+    func onPressure(_ callback: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        listeners[id] = callback
+        let immediate = _underPressure
+        lock.unlock()
+        if immediate { callback() }
+        return id
+    }
+
+    func removeListener(_ id: UUID) {
+        lock.lock()
+        listeners.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// Reclaimable + free memory from Mach VM statistics, falling back to half of physical memory on error.
+    static func availableMemoryBytes() -> UInt64 {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return ProcessInfo.processInfo.physicalMemory / 2 }
+        var pageSize: vm_size_t = 0
+        host_page_size(mach_host_self(), &pageSize)
+        let pages = UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count)
+        return min(ProcessInfo.processInfo.physicalMemory, pages * UInt64(pageSize))
+    }
+}
+
+/// A loaded transcriber that can return per-word timestamps (WhisperKit, Parakeet, or a test double).
+protocol WordTranscriber: LoadingTranscriber {
+    func words(_ audio: [Float], languages: [String]) async throws -> (words: [HeardWord], language: String?)
+}
+
+extension WhisperKitTranscriber: WordTranscriber {}
+
+extension ParakeetTranscriber: WordTranscriber {
+    func words(_ audio: [Float], languages: [String]) async throws -> (words: [HeardWord], language: String?) {
+        try await words(audio)
+    }
+}
+
+/// The words, by a transcriber that supports word timestamps (Whisper, Parakeet, or test double).
 private func heard(by t: LoadingTranscriber, samples: [Float], languages: [String]) async throws -> (words: [HeardWord], language: String?) {
-    if let w = t as? WhisperKitTranscriber { return try await w.words(samples, languages: languages) }
-    if let p = t as? ParakeetTranscriber { return try await p.words(samples) }
+    if let w = t as? WordTranscriber { return try await w.words(samples, languages: languages) }
     throw TranscribeRefused(why: "This Mac's model can't give the words' times.")
 }
 

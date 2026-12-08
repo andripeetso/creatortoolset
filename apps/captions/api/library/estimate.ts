@@ -16,14 +16,28 @@ import { FINISHED, NOT_FINISHED_JOB, notFinished } from "./query";
 import { LANES, LIMIT_LIKE, leaveToComputers, type WaitSnapshot } from "./worker";
 import { deviceOf, isThisMachine, listDevices } from "../lib/devices";
 import { ownerKeeps } from "../../src/lib/wording";
-import { pluginDeviceJobs } from "../lib/plugin";
+import { pluginDeviceJobs, type DeviceJobSlot } from "../lib/plugin";
+import {
+  clearEstimateState,
+  ensureEstimateState,
+  learnedAverage,
+  persistEstimateState,
+  pushLearnedSample,
+  reloadEstimateState,
+  syncLearnedLookPace,
+  syncLearnedMean,
+  type SlotRunState,
+  type TranscriptionPricingProvider,
+} from "./estimate-state";
+
+export { clearEstimateState, reloadEstimateState, type TranscriptionPricingProvider };
 
 /**
  * How much processing clips will take, before they go in, and how much is left (GET /api/library/:id/estimate and
  * /progress). Per clip: the server's own file steps, a transcript, an AI description (when on), shot descriptions
- * (when on, for a video longer than LOOK_MIN_S), search by meaning (when on: a key, else this computer). Pace is this server's own: the last 200 finished jobs of each kind, by what ran them.
+ * (when on, for a video longer than LOOK_MIN_S), search by meaning (when on: a key, else this computer). Pace is this server's own: the last 200 finished jobs of each kind, by what ran them, persisted across restarts.
  * Cost: a description's average in the usage tally (the CLI's API-equivalent on a connected AI, the real bill on a key),
- * and a transcription service's list price per minute. Until a step has run three times here, the starting guesses below.
+ * and a transcription service's configured or list price per minute. Until a step has run three times (live or persisted), the cold-start defaults below apply.
  */
 
 const STEP_OF: Record<string, LibraryStep> = {
@@ -39,9 +53,15 @@ const STEP_OF: Record<string, LibraryStep> = {
   embed: "embed",
 };
 
+/** Explicit file-step profiles: sound-only clips never run video playable-copy, video thumbnail, or video duplicate-check steps. */
+export const FILE_STEP_PROFILES = {
+  video: ["probe", "thumb", "wave", "fingerprint", "proxy"] as const,
+  audio: ["probe", "wave"] as const,
+} as const;
+
 /** Background calls a Mac runs at once while its person uses it (one slot kept, mac-claude.ts backgroundRoom): the slower case, so a run ends on time or early. */
 const PROVIDER_AT_ONCE = BACKGROUND_SLOTS - 1;
-// ponytail: starting guesses (seconds a job, dollars a description) until this server has finished its own
+// Cold-start defaults (seconds a job, dollars a description) used only until live or persisted learned samples exist
 // (a duplicate check reads the lighter copy: under 2 s a 4K clip, measured)
 const GUESS_S: Record<string, number> = { probe: 1, thumb: 2, wave: 3, fingerprint: 1, embed: 2, deepgram: 5, openai: 15, provider: 30, api: 12 };
 const GUESS_USD = { provider: 0.05, api: 0.02 };
@@ -56,8 +76,69 @@ const GUESS_CALL_USD = 0.44;
 /** On this computer, the speech model takes about a third of the clip's length; on a computer with a downloaded model, a tenth (Whisper large-v3 on a graphics card: a twentieth). */
 const DEVICE_PACE = 0.3;
 const COMPUTER_PACE = 0.1;
-// ponytail: list prices per minute (Deepgram Nova, OpenAI whisper-1), 2025; a plan's own rate may differ
-const PER_MIN_USD = { deepgram: 0.0043, openai: 0.006 };
+
+export interface TranscriptionPricingTable {
+  readonly version: string;
+  readonly updatedAt: string;
+  readonly perMinuteUsd: Readonly<Record<TranscriptionPricingProvider, number>>;
+}
+
+/** Versioned default transcription list prices (USD per minute: Deepgram Nova, OpenAI whisper-1). */
+export const TRANSCRIPTION_PRICING: TranscriptionPricingTable = {
+  version: "2025-01",
+  updatedAt: "2025-01-01",
+  perMinuteUsd: {
+    deepgram: 0.0043,
+    openai: 0.006,
+  },
+};
+
+/** Sets or clears a persisted per-account transcription rate override (USD per minute). Pass null to reset to list price. */
+export function setTranscriptionRateOverride(username: string, provider: TranscriptionPricingProvider, usdPerMinute: number | null): void {
+  const { persisted } = ensureEstimateState();
+  if (usdPerMinute === null) {
+    if (persisted.rateOverrides[username]) {
+      delete persisted.rateOverrides[username]![provider];
+      if (!Object.keys(persisted.rateOverrides[username]!).length) delete persisted.rateOverrides[username];
+    }
+    persistEstimateState();
+    return;
+  }
+  if (!Number.isFinite(usdPerMinute) || usdPerMinute < 0) throw new RangeError("Transcription rate override must be a non-negative finite number");
+  persisted.rateOverrides[username] ??= {};
+  persisted.rateOverrides[username]![provider] = usdPerMinute;
+  persistEstimateState();
+}
+
+/** Reads the persisted per-account transcription rate override (USD per minute), or undefined when unset. */
+export function getTranscriptionRateOverride(username: string, provider: TranscriptionPricingProvider): number | undefined {
+  return ensureEstimateState().persisted.rateOverrides[username]?.[provider];
+}
+
+export interface RateLookupOpts {
+  db?: DatabaseSync;
+  libraryId?: string;
+  username?: string;
+  rates?: Partial<Record<TranscriptionPricingProvider, number>>;
+}
+
+/** Resolves the effective USD/min rate for a transcription provider: explicit override > library setting > per-account override > TRANSCRIPTION_PRICING default. */
+export function transcriptionRatePerMinute(provider: TranscriptionPricingProvider, opts?: RateLookupOpts): number {
+  const direct = opts?.rates?.[provider];
+  if (typeof direct === "number" && Number.isFinite(direct) && direct >= 0) return direct;
+  if (opts?.db && opts.libraryId) {
+    const row = opts.db
+      .prepare(`SELECT json_extract(settings, '$.transcriptionRates.${provider}') AS rate FROM libraries WHERE id = ?`)
+      .get(opts.libraryId) as { rate: unknown } | undefined;
+    if (typeof row?.rate === "number" && Number.isFinite(row.rate) && row.rate >= 0) return row.rate;
+  }
+  if (opts?.username) {
+    const accountRate = getTranscriptionRateOverride(opts.username, provider);
+    if (typeof accountRate === "number" && Number.isFinite(accountRate) && accountRate >= 0) return accountRate;
+  }
+  return TRANSCRIPTION_PRICING.perMinuteUsd[provider];
+}
+
 /** A phone's 1080p video, about 12 Mbit/s, until the library holds some of its own. */
 const GUESS_BYTES_PER_S = 1.5e6;
 /** A song or a voice memo: about 128 kbit/s. */
@@ -73,10 +154,37 @@ const laneSize = (name: (typeof LANES)[number]["name"]) => LANES.find((l) => l.n
 // keeping the started_at of an older try: hours or days that are no work (a description priced at 2.8 h, 2026-11-25)
 const RAN_HERE = `(bv.blurred_of IS NULL OR j.kind NOT IN (${[...ON_ORIGINAL].map((k) => `'${k}'`).join(", ")}))`;
 
+/** Stable persistence key for a job-pace metric. */
+export function paceMetricKey(kind: string, by?: { table: "transcripts" | "descriptions"; provider: string; not?: boolean }, serial = false): string {
+  const base = by ? `${kind}:${by.table}:${by.not ? "not-" : ""}${by.provider}` : kind;
+  return serial ? `${base}:serial` : base;
+}
+
+export type EstimateSample =
+  | { type: "pace"; key: string; seconds: number }
+  | { type: "lookPace"; secondsPerVideoSecond: number }
+  | { type: "cost"; label: string; usd: number };
+
+/** Appends a measured job-duration or cost observation into the persisted rolling sample window. */
+export function recordEstimateSample(sample: EstimateSample): void {
+  const { persisted } = ensureEstimateState();
+  if (sample.type === "pace") {
+    if (!Number.isFinite(sample.seconds) || sample.seconds < 0) return;
+    persisted.learned.pace[sample.key] = pushLearnedSample(persisted.learned.pace[sample.key], sample.seconds);
+  } else if (sample.type === "lookPace") {
+    if (!Number.isFinite(sample.secondsPerVideoSecond) || sample.secondsPerVideoSecond < 0) return;
+    persisted.learned.lookPace = pushLearnedSample(persisted.learned.lookPace, sample.secondsPerVideoSecond);
+  } else {
+    if (!Number.isFinite(sample.usd) || sample.usd < 0) return;
+    persisted.learned.cost[sample.label] = pushLearnedSample(persisted.learned.cost[sample.label], sample.usd);
+  }
+  persistEstimateState();
+}
+
 /**
- * The average seconds a finished `kind` job took here, by what ran it, or null under MIN_RUNS runs. `serial`: the jobs
- * run one at a time however many are claimed (this computer's transcripts), so each counts from when the one before it
- * ended, not the time it waited.
+ * The average seconds a finished `kind` job took here, by what ran it, falling back to persisted learned samples
+ * before returning null under MIN_RUNS runs. `serial`: the jobs run one at a time however many are claimed (this
+ * computer's transcripts), so each counts from when the one before it ended, not the time it waited.
  */
 function paceOf(db: DatabaseSync, kind: string, by?: { table: "transcripts" | "descriptions"; provider: string; not?: boolean }, serial = false): number | null {
   const join = by ? `JOIN ${by.table} t ON t.version_id = j.version_id` : "";
@@ -89,7 +197,14 @@ function paceOf(db: DatabaseSync, kind: string, by?: { table: "transcripts" | "d
        ORDER BY j.done_at DESC LIMIT 200)`,
     )
     .get(kind, ...(by ? [by.provider] : [])) as { s: number | null; n: number };
-  return r.n >= MIN_RUNS && r.s !== null ? r.s / 1000 : null;
+  const key = paceMetricKey(kind, by, serial);
+  const { persisted } = ensureEstimateState();
+  if (r.n >= MIN_RUNS && r.s !== null) {
+    const seconds = r.s / 1000;
+    syncLearnedMean(persisted.learned.pace, key, seconds, r.n);
+    return seconds;
+  }
+  return learnedAverage(persisted.learned.pace[key], MIN_RUNS);
 }
 
 /** The library's footage so far: seconds per byte, seconds per clip, and how many clips needed a playable copy. */
@@ -140,7 +255,7 @@ export function routesOf(libraryId: string, username: string, all = false): Reco
   return { files: { route: "server" }, transcript, describe, look, embed };
 }
 
-/** Average dollars a description (or a shot description call, `of` LOOK_LABEL) cost on this route over the tally's 90 days, or null under MIN_RUNS. */
+/** Average dollars a description (or a shot description call, `of` LOOK_LABEL) cost on this route over the tally's 90 days, falling back to persisted learned samples before returning null under MIN_RUNS. */
 async function describeCost(api: boolean, of = DESCRIBE_LABEL): Promise<number | null> {
   const label = api ? `${of} (API)` : of;
   let calls = 0;
@@ -149,16 +264,39 @@ async function describeCost(api: boolean, of = DESCRIBE_LABEL): Promise<number |
     calls += hour[label]?.calls ?? 0;
     usd += hour[label]?.costUsd ?? 0;
   }
-  return calls >= MIN_RUNS ? usd / calls : null;
+  const { persisted } = ensureEstimateState();
+  if (calls >= MIN_RUNS) {
+    const mean = usd / calls;
+    syncLearnedMean(persisted.learned.cost, label, mean, calls);
+    return mean;
+  }
+  return learnedAverage(persisted.learned.cost[label], MIN_RUNS);
 }
 
 const filesGuess = (kind: string, clipSeconds: number) => (kind === "proxy" ? Math.max(5, clipSeconds * PROXY_PACE) : (GUESS_S[kind] ?? 2));
 
+/** Explicit audio-only file step timing: probe and waveform only (no video proxy, thumbnail, or duplicate check). */
+function audioFilesPerClip(db: DatabaseSync, route: LibraryStepRoute) {
+  if (route === "off" || route === "none") return { seconds: 0, usd: 0, measured: true, at: 1 };
+  const kinds = FILE_STEP_PROFILES.audio;
+  const paces = kinds.map((k) => paceOf(db, k));
+  const seconds = kinds.reduce((t, k, i) => t + (paces[i] ?? filesGuess(k, 0)), 0);
+  const measured = paces.every((p) => p !== null);
+  return { seconds, usd: 0, measured, at: laneSize("files") };
+}
+
 /** Seconds and dollars per clip for one step on its route, and whether this server measured them. */
-async function perClip(db: DatabaseSync, step: LibraryStep, route: LibraryStepRoute, clipSeconds: number, proxyShare: number) {
+async function perClip(
+  db: DatabaseSync,
+  step: LibraryStep,
+  route: LibraryStepRoute,
+  clipSeconds: number,
+  proxyShare: number,
+  rateOpts?: RateLookupOpts,
+) {
   if (route === "off" || route === "none") return { seconds: 0, usd: 0, measured: true, at: 1 };
   if (step === "files") {
-    const kinds = ["probe", "thumb", "wave", "fingerprint", "proxy"] as const;
+    const kinds = FILE_STEP_PROFILES.video;
     const paces = kinds.map((k) => paceOf(db, k));
     const seconds = kinds.reduce((t, k, i) => t + (paces[i] ?? filesGuess(k, clipSeconds)) * (k === "proxy" ? proxyShare : 1), 0);
     // a library whose clips never need a playable copy has measured all it does
@@ -168,7 +306,7 @@ async function perClip(db: DatabaseSync, step: LibraryStep, route: LibraryStepRo
   if (step === "transcript") {
     const pace = paceOf(db, "transcribe", { table: "transcripts", provider: route }, route === "device" || route === "computer");
     const guess = route === "device" ? clipSeconds * DEVICE_PACE : route === "computer" ? clipSeconds * COMPUTER_PACE : GUESS_S[route]!;
-    const usd = route === "deepgram" || route === "openai" ? (clipSeconds / 60) * PER_MIN_USD[route] : 0;
+    const usd = route === "deepgram" || route === "openai" ? (clipSeconds / 60) * transcriptionRatePerMinute(route, { db, ...rateOpts }) : 0;
     // a computer takes one transcript at a time, as this one does
     return { seconds: pace ?? guess, usd, measured: pace !== null, at: route === "device" || route === "computer" ? 1 : laneSize("transcripts") };
   }
@@ -206,7 +344,10 @@ export async function makeCost(libraryId: string, username: string, kind: MadeKi
   const cost = route === "deepgram" || route === "openai" || (route === "none" && (kind === "transcribe" || kind === "embed")) ? "paid" : "tokens";
   if (route === "none" || route === "off") return { cost, ...(missing ? { needs: missing } : {}) };
   if (route === "device" || route === "computer") return { cost: "free" };
-  const each = kind === "look" ? await lookPerClip(db, route, seconds, levelShare(libraryLookLevel(libraryId))) : await perClip(db, step, route, seconds, 0);
+  const each =
+    kind === "look"
+      ? await lookPerClip(db, route, seconds, levelShare(libraryLookLevel(libraryId)))
+      : await perClip(db, step, route, seconds, 0, { libraryId, username });
   return { cost, usd: n * each.usd };
 }
 
@@ -218,7 +359,10 @@ export async function makeMinutes(libraryId: string, username: string, kind: Mad
   if (kind !== "transcribe" && kind !== "describe" && kind !== "look" && kind !== "embed") return 0;
   const step: LibraryStep = kind === "transcribe" ? "transcript" : kind;
   const { route } = routesOf(libraryId, username, true)[step];
-  const each = kind === "look" ? await lookPerClip(db, route, seconds, levelShare(libraryLookLevel(libraryId))) : await perClip(db, step, route, seconds, 0);
+  const each =
+    kind === "look"
+      ? await lookPerClip(db, route, seconds, levelShare(libraryLookLevel(libraryId)))
+      : await perClip(db, step, route, seconds, 0, { libraryId, username });
   return (n * each.seconds) / Math.max(1, each.at) / 60;
 }
 
@@ -247,7 +391,7 @@ async function lookPerClip(db: DatabaseSync, route: LibraryStepRoute, clipSecond
   };
 }
 
-/** Seconds a finished look took here per second of its footage (the last 200), or null under MIN_RUNS. */
+/** Seconds a finished look took here per second of its footage (the last 200), falling back to persisted learned samples before returning null under MIN_RUNS. */
 function lookPace(db: DatabaseSync): number | null {
   const r = db
     .prepare(
@@ -256,7 +400,12 @@ function lookPace(db: DatabaseSync): number | null {
        WHERE j.kind = 'look' AND j.state = 'done' AND j.started_at IS NOT NULL AND j.done_at >= j.started_at AND len > 0 AND v.blurred_of IS NULL ORDER BY j.done_at DESC LIMIT 200)`,
     )
     .get() as { s: number | null; len: number | null; n: number };
-  return r.n >= MIN_RUNS && r.s !== null && r.len ? r.s / 1000 / r.len : null;
+  if (r.n >= MIN_RUNS && r.s !== null && r.len) {
+    const pace = r.s / 1000 / r.len;
+    syncLearnedLookPace(pace, r.n);
+    return pace;
+  }
+  return learnedAverage(ensureEstimateState().persisted.learned.lookPace, MIN_RUNS);
 }
 
 const STEPS: LibraryStep[] = ["files", "transcript", "describe", "look", "embed"];
@@ -272,6 +421,17 @@ function total(steps: { step: LibraryStep; route: LibraryStepRoute; seconds: num
   return Math.max(line, ...steps.filter((s) => !inLine(s)).map((s) => s.seconds));
 }
 
+/** Optional per-item metadata when clip classification or duration is already known before drop intake. */
+export interface DropItem {
+  audio?: boolean;
+  bytes?: number;
+  durationS?: number;
+  /** Known clip classification ("a" = talking take / A-roll, "b" = B-roll). */
+  roll?: "a" | "b";
+  /** Explicit talking-take flag when speech/talking classification is already known. */
+  talking?: boolean;
+}
+
 /** What is going in: `clips` files of `bytes` in all, `audio` of them sound only (`audioBytes`), from a music folder or not. */
 export interface Drop {
   clips: number;
@@ -279,6 +439,12 @@ export interface Drop {
   audio?: number;
   audioBytes?: number;
   music?: boolean;
+  /** Number of confirmed talking-take (A-roll) videos in the drop when already known. */
+  talking?: number;
+  /** Optional per-item metadata when clip classifications or durations are already known. */
+  items?: DropItem[];
+  /** Optional per-call transcription USD/minute rate overrides. */
+  transcriptionRates?: Partial<Record<TranscriptionPricingProvider, number>>;
 }
 
 /**
@@ -290,6 +456,7 @@ export async function estimate(libraryId: string, username: string, drop: Drop):
   const { clips, music = false } = drop;
   const audio = Math.min(clips, drop.audio ?? 0);
   const audioBytes = Math.min(drop.bytes, drop.audioBytes ?? 0);
+  const videos = Math.max(0, clips - audio);
   const proxies = librarySetting(libraryId, "proxy");
   const { secondsPerByte, proxyShare: share } = footageOf(db, libraryId);
   const proxyShare = proxies ? share : 0;
@@ -298,58 +465,105 @@ export async function estimate(libraryId: string, username: string, drop: Drop):
   const routes = routesOf(libraryId, username);
   // how many files each step takes
   // a shot description's time and cost follow the length of the videos, not of the drop's sound files
-  const videoSeconds = clips - audio ? (footage - audioBytes / AUDIO_BYTES_PER_S) / (clips - audio) : 0;
-  // ponytail: shot descriptions counted for every video of the drop when they average over LOOK_MIN_S; a talking take
-  // gets none, and the drop can't tell those apart yet, so this is the most they take
+  const videoSeconds = videos ? (footage - audioBytes / AUDIO_BYTES_PER_S) / videos : 0;
+  const lookTalking = !!(db.prepare("SELECT json_extract(settings, '$.lookTalking') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v;
+  let lookCount: number;
+  let lookSeconds = videoSeconds;
+  if (music || videos === 0) {
+    lookCount = 0;
+  } else if (drop.items?.length) {
+    const videoItems = drop.items.filter((item) => !item.audio).slice(0, videos);
+    const eligibleItems = videoItems.filter((item) => {
+      const dur = item.durationS !== undefined && Number.isFinite(item.durationS) ? item.durationS : videoSeconds;
+      if (dur <= LOOK_MIN_S) return false;
+      const isTalking = item.talking === true || item.roll === "a";
+      return lookTalking || !isTalking;
+    });
+    const unknownVideos = Math.max(0, videos - videoItems.length);
+    const unknownLook = videoSeconds > LOOK_MIN_S ? unknownVideos : 0;
+    lookCount = eligibleItems.length + unknownLook;
+    if (lookCount > 0) {
+      const knownDurTotal = eligibleItems.reduce(
+        (sum, item) => sum + (item.durationS !== undefined && Number.isFinite(item.durationS) ? item.durationS : videoSeconds),
+        0,
+      );
+      lookSeconds = (knownDurTotal + unknownLook * videoSeconds) / lookCount;
+    }
+  } else if (drop.talking !== undefined) {
+    const confirmedTalking = Math.min(videos, Math.max(0, Math.floor(drop.talking)));
+    const eligible = lookTalking ? videos : videos - confirmedTalking;
+    lookCount = videoSeconds <= LOOK_MIN_S ? 0 : eligible;
+  } else {
+    lookCount = videoSeconds <= LOOK_MIN_S ? 0 : videos;
+  }
   const count: Record<LibraryStep, number> = {
     files: clips,
     transcript: music ? 0 : clips,
-    describe: music ? 0 : clips - audio,
-    look: music || videoSeconds <= LOOK_MIN_S ? 0 : clips - audio,
+    describe: music ? 0 : videos,
+    look: lookCount,
     embed: music ? 0 : clips,
   };
+  const rateOpts: RateLookupOpts = { libraryId, username, ...(drop.transcriptionRates ? { rates: drop.transcriptionRates } : {}) };
   const steps: LibraryStepEstimate[] = [];
   for (const step of STEPS) {
     const n = count[step];
     // a step no file here takes says nothing, as a step switched off
     const { route, missing } = n ? routes[step] : { route: "off" as const, missing: undefined };
-    const p = await perClip(db, step, route, step === "look" ? videoSeconds : clipSeconds, proxyShare);
-    // ponytail: a sound-only file is priced as a clip that never needs a playable copy; its thumbnail and duplicate check are counted anyway
-    const files = step === "files" && audio ? await perClip(db, "files", route, clipSeconds, 0) : null;
-    const seconds = files ? ((n - audio) * p.seconds + audio * files.seconds) / p.at : (p.seconds * n) / p.at;
-    steps.push({ step, route, ...(missing ? { missing } : {}), usd: p.usd * n, seconds, measured: p.measured });
+    if (step === "files" && audio > 0) {
+      const audioFiles = audioFilesPerClip(db, route);
+      if (videos === 0) {
+        steps.push({ step, route, ...(missing ? { missing } : {}), usd: 0, seconds: (audioFiles.seconds * audio) / audioFiles.at, measured: audioFiles.measured });
+      } else {
+        const videoFiles = await perClip(db, "files", route, videoSeconds, proxyShare, rateOpts);
+        steps.push({
+          step,
+          route,
+          ...(missing ? { missing } : {}),
+          usd: 0,
+          seconds: (videos * videoFiles.seconds + audio * audioFiles.seconds) / videoFiles.at,
+          measured: videoFiles.measured && audioFiles.measured,
+        });
+      }
+      continue;
+    }
+    const p = await perClip(db, step, route, step === "look" ? lookSeconds : clipSeconds, proxyShare, rateOpts);
+    steps.push({ step, route, ...(missing ? { missing } : {}), usd: p.usd * n, seconds: (p.seconds * n) / p.at, measured: p.measured });
   }
   const seconds = total(steps);
   const out: LibraryEstimate = { clips, minutes: footage / 60, steps, seconds, proxies };
   const look = routes.look.route;
+  const lookLevel = libraryLookLevel(libraryId);
+  const watchModel = libraryWatchModel(db, libraryId);
+  const timelineOn = librarySetting(libraryId, "timeline");
+  const watching = timelineOn && canWatch(db, libraryId, username);
+  let lookHourUsd = 0;
   if (look !== "off" && look !== "none") {
     // an hour of footage at each level, so the person picks with the time and cost in front of them
-    const mine = levelShare(libraryLookLevel(libraryId));
+    const mine = levelShare(lookLevel);
     out.lookLevels = [];
     // with a Gemini key and Timelines on, each level's hour also pays for its timeline (timeline.ts, from measured tokens; Antigravity's costs nothing a call)
-    const watching = librarySetting(libraryId, "timeline") && canWatch(db, libraryId, username);
-    const model = libraryWatchModel(db, libraryId);
     for (const l of LOOK_LEVELS) {
       const p = await lookPerClip(db, look, 3600, levelShare(l.value), mine);
-      out.lookLevels.push({ level: l.value, seconds: p.seconds / p.at, usd: p.usd + (watching ? watchUsdPerHour(l.value, model) : 0) });
+      if (l.value === lookLevel) lookHourUsd = p.usd;
+      out.lookLevels.push({ level: l.value, seconds: p.seconds / p.at, usd: p.usd + (watching ? watchUsdPerHour(l.value, watchModel) : 0) });
     }
   }
   out.timelineKey = !!watchKey(username);
   // each model's timeline of an hour at the library's level, so the person picks one with its cost in front of them
   const stopped = out.timelineKey ? watchStopped(db, libraryId) : null;
   if (stopped) out.timelineStopped = stopped;
-  if (out.timelineKey) out.timelineModels = WATCH_MODELS.filter((m) => m.value !== "antigravity").map((m) => ({ model: m.value, usd: watchUsdPerHour(libraryLookLevel(libraryId), m.value) }));
+  if (out.timelineKey) out.timelineModels = WATCH_MODELS.filter((m) => m.value !== "antigravity").map((m) => ({ model: m.value, usd: watchUsdPerHour(lookLevel, m.value) }));
   if (antigravityRoute(username)) out.timelineAntigravity = true;
   if (count.describe && routes.describe.route === "provider") {
-    const api = await perClip(db, "describe", "api", clipSeconds, proxyShare);
+    const api = await perClip(db, "describe", "api", clipSeconds, proxyShare, rateOpts);
     const faster = total(steps.map((s) => (s.step === "describe" ? { ...s, seconds: (api.seconds * count.describe) / api.at } : s)));
     if (faster < seconds * 0.8) out.withApiKey = { seconds: faster, usd: api.usd * count.describe };
   }
   // the Effort row (UNIFIED-PRD §3.1): the footage not analyzed yet at the library's level, and an hour's cost there
   if (librarySetting(libraryId, "look") || librarySetting(libraryId, "describe")) {
     const step = librarySetting(libraryId, "look") ? "look" : "describe";
-    // shortcut: an hour at Medium and up is priced from its shot descriptions alone (the timeline's cost is left out)
-    const hourUsd = step === "look" ? (out.lookLevels?.find((l) => l.level === libraryLookLevel(libraryId))?.usd ?? 0) : (await perClip(db, "describe", routes.describe.route, 3600, 0)).usd;
+    const timelineHourUsd = timelineOn ? watchUsdPerHour(lookLevel, watchModel) : 0;
+    const hourUsd = step === "look" ? lookHourUsd + timelineHourUsd : (await perClip(db, "describe", routes.describe.route, 3600, 0, rateOpts)).usd;
     out.unanalyzed = { seconds: unanalyzedSeconds(db, libraryId, step), hourUsd };
   }
   return out;
@@ -370,16 +584,27 @@ function unanalyzedSeconds(db: DatabaseSync, libraryId: string, step: "describe"
 /** The steps a person sees go by, in the order they run (worker.ts LANES); probe and wave take a moment and go unsaid. */
 const STAGES: LibraryStage["kind"][] = ["thumb", "proxy", "fingerprint", "transcribe", "describe", "look", "embed"];
 
-// the clips in each library's current run of the queue, added as they are seen with work left and kept until it is
-// empty: every count below is over these, so no number goes down while the run lasts (a clip that is done stays counted)
-// ponytail: in memory; a restart counts from the clips with work left then
-const runs = new Map<string, Set<string>>();
-// the files a computer made ready (Face Blur's blurred copies) during each run, kept the same way, for its step line
-const madeRuns = new Map<string, Set<string>>();
-// when each run began: a clip in it counts the steps queued for this run, not the ones it finished before (a clip that
-// joins for one duplicate check is one step, not its old transcript and descriptions shown again)
-const runSince = new Map<string, number>();
-const runEnded = new Map<string, number>();
+/** A progress stage with optional dynamic display metadata for plug-in device-job slots. */
+export type ProgressStage = LibraryStage & { label?: string; slot?: string };
+export type ProgressSnapshot = Omit<LibraryProgress, "stages"> & { stages?: ProgressStage[] };
+
+type SlotWithMeta = Partial<DeviceJobSlot> & { label?: string; displayName?: string; name?: string };
+
+/** Derives a human-readable stage label from a plug-in device-job slot's own metadata, preserving "Face Blur" for Face Blur. */
+export function pluginSlotLabel(slot: SlotWithMeta): string {
+  const explicit = slot.label?.trim() || slot.displayName?.trim() || slot.name?.trim();
+  if (explicit) return explicit;
+  const kind = slot.kind?.trim();
+  if (!kind || kind === "faceblur-intake" || kind.startsWith("faceblur")) return "Face Blur";
+  const cleaned = kind.replace(/-intake$/, "") || kind;
+  return cleaned
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((word) => word[0]!.toUpperCase() + word.slice(1))
+    .join(" ");
+}
+
+// Active progress run baselines (runs, madeRuns, runSince, runEnded) live in estimate-state.ts and persist across restarts.
 // a step that ended before the run began; a moment's margin keeps one that ended between the queue and the first look
 const FRESH = "(state NOT IN ('done', 'failed', 'stopped') OR IFNULL(done_at, started_at) >= $since)";
 
@@ -465,8 +690,9 @@ function watchPace(db: DatabaseSync, libraryId: string): number | null {
   return gaps.length >= 2 && all > 0 ? all / gaps.length / 1000 : null;
 }
 
-export async function progress(libraryId: string, username: string): Promise<LibraryProgress> {
+export async function progress(libraryId: string, username: string): Promise<ProgressSnapshot> {
   const db = libraryDb();
+  const { live } = ensureEstimateState();
   const snap = statusOf(libraryId);
   const waitIds = snap ? [...snap.byJob].flatMap(([id, c]) => (c.wait === "queued" ? [] : [id])) : [];
   const ids = { waits: JSON.stringify(waitIds), mac: MAC_WAITS };
@@ -482,17 +708,34 @@ export async function progress(libraryId: string, username: string): Promise<Lib
   // the files a watch folder has found and not handed over yet: each is a clip still to prepare, from the moment it is seen
   // the clips whose timeline is still to queue (timeline.ts sweepWatch takes one while there is room to watch it): part
   // of the run from its start, as a watch folder's files are, so its total and what is left never wait for the sweep
+  const folderToCome = stillToCome(db, libraryId);
   const watches = watchesToCome(db, libraryId);
-  const toCome = stillToCome(db, libraryId) + watches;
-  // the files a computer is still making ready (Face Blur's blurred copies): their clips count from the start too, not
-  // one by one as each copy comes in
-  const made = pluginDeviceJobs().flatMap((j) => j.preparing?.(libraryId) ?? []);
+  const toCome = folderToCome + watches;
+  // the files a computer is still making ready for each plug-in slot (e.g. Face Blur's blurred copies): grouped per slot
+  type PreparingItem = NonNullable<ReturnType<NonNullable<DeviceJobSlot["preparing"]>>>[number];
+  const pluginSlots = pluginDeviceJobs()
+    .filter((j) => typeof j.preparing === "function")
+    .map((j, idx) => {
+      const slot = j as SlotWithMeta;
+      const kind = slot.kind?.trim() || undefined;
+      const key = kind || `plugin-${idx}`;
+      const label = pluginSlotLabel(slot);
+      const items: PreparingItem[] = j.preparing?.(libraryId) ?? [];
+      return { key, kind, label, items };
+    });
+  const activeVersionIds = [...new Set(pluginSlots.flatMap((s) => s.items.filter((m) => !m.failed && !m.waiting).map((m) => m.versionId)))];
   const comingRows = (
     db
       .prepare(`SELECT v.id, a.title FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?)) AND a.library_id = ? AND a.trashed_at IS NULL AND NOT ${FINISHED}`)
-      .all(JSON.stringify(made.filter((m) => !m.failed && !m.waiting).map((m) => m.versionId)), libraryId) as { id: string; title: string }[]
+      .all(JSON.stringify(activeVersionIds), libraryId) as { id: string; title: string }[]
   );
+  const comingSet = new Set(comingRows.map((r) => r.id));
+  const comingTitle = new Map(comingRows.map((r) => [r.id, r.title]));
   const coming = comingRows.map((r) => r.id);
+  const comingSlotCount = pluginSlots.reduce(
+    (sum, s) => sum + s.items.filter((m) => !m.failed && !m.waiting && comingSet.has(m.versionId)).length,
+    0,
+  );
   // the timelines Gemini is making now: their look is done and nothing of them is in the queue, yet each is a clip still
   // being prepared (left out, the strip said 47 clips beside "of 51" and closed while the last ones were being made)
   const flying = (
@@ -500,7 +743,7 @@ export async function progress(libraryId: string, username: string): Promise<Lib
       .prepare(`SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id IN (SELECT value FROM json_each(?)) AND a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`)
       .all(JSON.stringify([...watching.keys()]), libraryId) as { id: string }[]
   ).map((r) => r.id);
-  const left = pending.reduce((n, r) => n + r.n, 0) + toCome + coming.length + flying.length;
+  const left = pending.reduce((n, r) => n + r.n, 0) + toCome + comingSlotCount + flying.length;
   // what the library's Stop reaches (made.ts stopQueued): a queued job of a kind with a Cancel, a file still on its way
   // and a look waiting to run again for its timeline (in the queue, or for its Mac): Stop puts it back as done
   const relooks = (db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE library_id = ? AND ${notTrashed("jobs")} AND ${notFinished("jobs")} AND ${RELOOK_WAITS}`).get(libraryId, MAC_WAITS) as { n: number }).n;
@@ -558,50 +801,65 @@ export async function progress(libraryId: string, username: string): Promise<Lib
     if (heldN) waiting.unshift({ step, count: heldN, missing: `${held[0]!.error} They continue then.`, limit: true });
   }
   if (!left) {
-    runs.delete(libraryId);
-    madeRuns.delete(libraryId);
-    runSince.delete(libraryId);
-    runEnded.set(libraryId, Date.now());
+    live.runs.delete(libraryId);
+    live.madeRuns.delete(libraryId);
+    live.runSince.delete(libraryId);
+    live.runEnded.set(libraryId, Date.now());
+    persistEstimateState();
     return { done: 0, left: 0, clips: 0, share: 0, seconds: 0, waiting, stages: [] };
   }
   const open = db
     .prepare(`SELECT DISTINCT version_id AS v FROM jobs j WHERE library_id = ? AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB} AND ((state IN ('queued', 'running') AND NOT ${HELD} AND NOT ${AWAY}) OR ${QL})`)
     .all({ ...away, ...look }, libraryId, LIMIT_LIKE) as { v: string }[];
-  const run = runs.get(libraryId) ?? new Set<string>();
-  runs.set(libraryId, run);
+  const run = live.runs.get(libraryId) ?? new Set<string>();
+  live.runs.set(libraryId, run);
   // the run before is through (nobody looked while the queue was empty): this one counts from nothing
   // while a computer is still making files ready (coming), the run goes on between them
-  const madeRun = madeRuns.get(libraryId) ?? new Set<string>();
-  madeRuns.set(libraryId, madeRun);
+  const madeRunBySlot = live.madeRuns.get(libraryId) ?? new Map<string, SlotRunState>();
+  live.madeRuns.set(libraryId, madeRunBySlot);
+  const allMadeVersions = [...madeRunBySlot.values()].flatMap((s) => [...s.versions]);
   // a clip blurred in this run and analyzed now is the same run
-  if (!coming.length && ![...run, ...madeRun].some((v) => open.some((o) => o.v === v) || flying.includes(v))) {
+  if (!coming.length && ![...run, ...allMadeVersions].some((v) => open.some((o) => o.v === v) || flying.includes(v))) {
     run.clear();
-    madeRun.clear();
+    madeRunBySlot.clear();
   }
-  for (const v of coming) madeRun.add(v);
-  if (!run.size) runSince.set(libraryId, Math.max(Date.now() - 60_000, runEnded.get(libraryId) ?? 0));
+  for (const s of pluginSlots) {
+    const slotComing = s.items.filter((m) => !m.failed && !m.waiting && comingSet.has(m.versionId)).map((m) => m.versionId);
+    if (!slotComing.length) continue;
+    const entry = madeRunBySlot.get(s.key) ?? { label: s.label, versions: new Set<string>() };
+    entry.label = s.label;
+    for (const v of slotComing) entry.versions.add(v);
+    madeRunBySlot.set(s.key, entry);
+  }
+  if (!run.size) live.runSince.set(libraryId, Math.max(Date.now() - 60_000, live.runEnded.get(libraryId) ?? 0));
   for (const { v } of open) run.add(v);
   for (const v of flying) run.add(v);
+  persistEstimateState();
   // a clip, not a file: its original and its blurred copy are one clip
   const clips = (
     db.prepare("SELECT COUNT(DISTINCT asset_id) AS n FROM asset_versions WHERE id IN (SELECT value FROM json_each(?))").get(JSON.stringify([...open.map((o) => o.v), ...coming, ...flying])) as { n: number }
   ).n;
   const ahead = toCome + coming.filter((v) => !run.has(v)).length;
-  const since = { $since: runSince.get(libraryId) ?? 0 };
+  const since = { $since: live.runSince.get(libraryId) ?? 0 };
   const flyingJson = JSON.stringify(flying);
+  const routes = routesOf(libraryId, username);
+  const embedOn = routes.embed.route !== "off" && routes.embed.route !== "none" ? 1 : 0;
   // how far: each clip of the run counts the same, by the share of its steps that are through (a held one is not counted:
   // it is not work here); a clip still to come, or not read yet, counts as not started. A clip's steps are only known once
   // it is read (probe), so counting clips, not steps, keeps the share from going back when ten clips' steps appear at once.
-  // ponytail: search by meaning is queued after a transcript, so a clip's share steps back by one step of its six then
+  // When search by meaning is enabled and a transcript is queued/running without an embed job yet, reserve its planned
+  // embed step upfront in the denominator so progress stays monotonic when transcription queues embed.
   const through = db
     .prepare(
-      `SELECT SUM(CASE WHEN unread THEN 0 ELSE CAST(fin AS REAL) / (n + is_flying) END) AS s, COUNT(*) AS clips, IFNULL(SUM(is_flying), 0) AS flying_in
+      `SELECT SUM(CASE WHEN unread THEN 0 ELSE CAST(fin AS REAL) / (n + is_flying + planned_embed) END) AS s, COUNT(*) AS clips, IFNULL(SUM(is_flying), 0) AS flying_in
        FROM (SELECT SUM(state IN ('done', 'failed', 'stopped')) AS fin, COUNT(*) AS n,
          MAX(kind = 'probe' AND state IN ('queued', 'running')) AS unread,
-         version_id IN (SELECT value FROM json_each($flying)) AS is_flying FROM jobs j
+         version_id IN (SELECT value FROM json_each($flying)) AS is_flying,
+         CASE WHEN $embed_on AND MAX(kind = 'transcribe' AND state IN ('queued', 'running')) AND NOT MAX(kind = 'embed') THEN 1 ELSE 0 END AS planned_embed
+       FROM jobs j
        WHERE library_id = ? AND version_id IN (SELECT value FROM json_each(?)) AND ${NOT_TRASHED} AND ${NOT_FINISHED_JOB} AND ${FRESH} AND ((state != 'needs_key' AND NOT ${HELD} AND NOT ${AWAY}) OR ${QL}) GROUP BY version_id)`,
     )
-    .get({ ...away, ...look, ...since, $flying: flyingJson }, libraryId, JSON.stringify([...run]), LIMIT_LIKE) as { s: number | null; clips: number; flying_in: number };
+    .get({ ...away, ...look, ...since, $flying: flyingJson, $embed_on: embedOn }, libraryId, JSON.stringify([...run]), LIMIT_LIKE) as { s: number | null; clips: number; flying_in: number };
   // a clip of the run whose every step left is held, or that went to the trash, is through, as far as this computer goes;
   // a clip whose timeline is still flying is not through even when its look finished before this run
   const flyingOut = flying.length - through.flying_in;
@@ -619,14 +877,26 @@ export async function progress(libraryId: string, username: string): Promise<Lib
        WHERE j.library_id = ? AND j.state = 'running' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} ORDER BY j.started_at`,
     )
     .all(libraryId) as { kind: string; title: string }[];
-  const routes = routesOf(libraryId, username);
-  const stages: LibraryStage[] = [];
-  // shortcut: every plug-in's computer files are one line, named for Face Blur, the only slot with them; a name from the slot when there is a second
-  if (madeRun.size) {
-    const listed = new Map(made.map((m) => [m.versionId, m]));
-    const failed = [...madeRun].filter((v) => listed.get(v)?.failed).length;
-    const now = comingRows.find((r) => listed.get(r.id)?.running)?.title;
-    stages.push({ kind: "blur", done: [...madeRun].filter((v) => !listed.has(v)).length, of: madeRun.size, failed, ...(now ? { now } : {}) });
+  const stages: ProgressStage[] = [];
+  const slotByKey = new Map(pluginSlots.map((s) => [s.key, s]));
+  for (const [slotKey, entry] of madeRunBySlot) {
+    if (!entry.versions.size) continue;
+    const currentSlot = slotByKey.get(slotKey);
+    const listed = new Map((currentSlot?.items ?? []).map((m) => [m.versionId, m]));
+    const failed = [...entry.versions].filter((v) => listed.get(v)?.failed).length;
+    const runningId = [...entry.versions].find((v) => listed.get(v)?.running && comingTitle.has(v));
+    const now = runningId ? comingTitle.get(runningId) : undefined;
+    const label = currentSlot?.label ?? entry.label;
+    const slotId = currentSlot?.kind ?? (!slotKey.startsWith("plugin-") ? slotKey : undefined);
+    stages.push({
+      kind: "blur",
+      label,
+      ...(slotId ? { slot: slotId } : {}),
+      done: [...entry.versions].filter((v) => !listed.has(v)).length,
+      of: entry.versions.size,
+      failed,
+      ...(now ? { now } : {}),
+    });
   }
   for (const kind of STAGES) {
     // a step with nothing to run it on says so in `waiting`, not as a line that never moves
@@ -650,20 +920,46 @@ export async function progress(libraryId: string, username: string): Promise<Lib
     }
   }
   const done = counts.reduce((n, r) => n + r.done, 0);
-  // time left: each step's jobs at this server's pace, the steps side by side
+  // time left: each step's jobs at this server's pace, the steps side by side, including pending folder clips upfront
   const { proxyShare, secondsPerClip } = footageOf(db, libraryId);
+  const proxiesOn = librarySetting(libraryId, "proxy");
+  const transcribeOn = librarySetting(libraryId, "transcribe");
   const parts: { step: LibraryStep; route: LibraryStepRoute; seconds: number }[] = [];
   for (const step of STEPS) {
     const mine = pending.filter((r) => STEP_OF[r.kind] === step);
-    const n = mine.reduce((t, r) => t + r.n, 0) + (step === "look" ? watches + flying.length : 0);
-    let { route } = routes[step];
+    const configuredRoute = routes[step].route;
+    const folderCount =
+      folderToCome > 0
+        ? step === "files"
+          ? folderToCome
+          : step === "transcript"
+            ? transcribeOn && configuredRoute !== "off" && configuredRoute !== "none"
+              ? folderToCome
+              : 0
+            : step === "describe"
+              ? configuredRoute !== "off" && configuredRoute !== "none"
+                ? folderToCome
+                : 0
+              : step === "look"
+                ? configuredRoute !== "off" && configuredRoute !== "none" && secondsPerClip > LOOK_MIN_S
+                  ? folderToCome
+                  : 0
+                : configuredRoute !== "off" && configuredRoute !== "none"
+                  ? folderToCome
+                  : 0
+        : 0;
+    const n = mine.reduce((t, r) => t + r.n, 0) + folderCount + (step === "look" ? watches + flying.length : 0);
+    let route = configuredRoute;
     // switched off, yet asked for (Describe with AI on one clip): at the pace it would have on
     if (route === "off") route = step === "describe" || step === "look" ? "provider" : "openai";
     if (!n) continue;
     // the server's own steps each at their own pace: a lighter copy takes many pictures' time
     if (step === "files") {
       if (route === "none") continue;
-      parts.push({ step, route, seconds: mine.reduce((t, r) => t + r.n * (paceOf(db, r.kind) ?? filesGuess(r.kind, secondsPerClip)), 0) / laneSize("files") });
+      const queuedSeconds = mine.reduce((t, r) => t + r.n * (paceOf(db, r.kind) ?? filesGuess(r.kind, secondsPerClip)), 0) / laneSize("files");
+      const folderFiles = folderCount ? await perClip(db, "files", "server", secondsPerClip, proxiesOn ? proxyShare : 0) : null;
+      const folderSeconds = folderFiles ? (folderFiles.seconds * folderCount) / folderFiles.at : 0;
+      parts.push({ step, route, seconds: queuedSeconds + folderSeconds });
       continue;
     }
     // a run of timelines goes at the pace timelines come in, end to end (a computer reads each file, Gemini watches
@@ -681,10 +977,9 @@ export async function progress(libraryId: string, username: string): Promise<Lib
       if (step !== "look" || !flying.length) continue;
       route = "provider";
     }
-    const p = await perClip(db, step, route, secondsPerClip, proxyShare);
+    const p = await perClip(db, step, route, secondsPerClip, proxyShare, { libraryId, username });
     const count = step === "look" && routes.look.route === "none" ? flying.length : n;
     parts.push({ step, route, seconds: (p.seconds * count) / p.at });
   }
-  // ponytail: a clip a folder has still to hand over adds no time until it is in; the time grows by its steps then
   return { done, left, clips: clips + toCome, share, seconds: total(parts), canStop, waiting, stages };
 }

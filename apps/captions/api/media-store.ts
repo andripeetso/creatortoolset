@@ -1,6 +1,7 @@
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
+  CopyObjectCommand,
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
@@ -156,6 +157,19 @@ export async function completeSourceMultipart(
 export async function deleteStoredSource(key: string): Promise<void> {
   if (!client) return;
   await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+}
+
+export async function copyStoredSource(
+  fromKey: string,
+  toKey: string,
+): Promise<boolean> {
+  if (!client) return false;
+  if (fromKey === toKey) return true;
+  const source = `${bucket}/${fromKey.split("/").map(encodeURIComponent).join("/")}`;
+  await client.send(
+    new CopyObjectCommand({ Bucket: bucket, Key: toKey, CopySource: source }),
+  );
+  return true;
 }
 
 export async function downloadStoredSource(

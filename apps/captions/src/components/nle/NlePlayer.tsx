@@ -9,6 +9,7 @@ import { lengthOf, type NleItem, type NleTimeline } from "@/lib/nle/model";
 import { chains, drawScale, envPoints, keyed, keyOf, pickSlot, picturesAt, picturesSoon, placement, plainVideo, QUICK_FRAMES, REST_MS, scrubSeek, SLOW_SEEK_MS, soundPieces, sourceTime, spanOf, steer, type SoundPiece } from "@/lib/nle/picture";
 import { localFileState, pathLine } from "@/lib/local-files";
 import { drawnAsShot, lookFilter, shotPlan, shotSource, shotTime, type Pic, type ShotOp } from "@/lib/nle/shot";
+import { MAX_VIDEOS, VIDEO_MEMORY_BUDGET, estimateDecoderBytes, pickVideoEvictions } from "@/lib/nle/video-pool";
 
 // The editor's viewer: the timeline played live from its source files. Every picture at the playhead is drawn on a
 // canvas the timeline's shape (in timeline units, at the size it is shown), V1 at the bottom, each with its transform,
@@ -54,6 +55,9 @@ type Media = {
   seq?: { frame: (n: number) => string; got: Map<number, HTMLImageElement> };
   /** the file's frame source (frames.ts) when it serves the picture: no element, the frames are kept on the card */
   kept?: FrameSource;
+  /** known source dimensions before `<video>` metadata resolves (for decoder memory estimation) */
+  w?: number;
+  h?: number;
 };
 
 /** A source's file as this browser plays it; `lead`: seconds into the file where the source's frame 0 is; `frame`: the
@@ -107,8 +111,6 @@ const SEQ_AHEAD = 8;
 /** the scopes' size in px (as GradePanel's) */
 export const SCOPE_W = 340;
 export const SCOPE_H = 170;
-/** 4K decoders open at once at most (a run of short clips used to open a dozen) */
-const MAX_VIDEOS = 6;
 /** elements per file: the one playing and the one waiting on the next clip's first frame */
 const PER_FILE = 2;
 const isImage = (url: string) => /\.(png|jpe?g|webp|gif|heic|heif|avif|bmp)(\?|$)/i.test(url);
@@ -248,11 +250,23 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       }
       pool.current.delete(k);
     };
-    /** the idle elements let go, longest unused first, until fewer than `max` videos are open; false when none could go */
-    const trim = (max: number) => {
-      const idle = [...pool.current].filter(([, m]) => m.el instanceof HTMLVideoElement && !claimed.has(m) && m.el !== shown).sort((a, b) => a[1].used - b[1].used);
-      while (videos().length >= max && idle.length) drop(idle.shift()![0]);
-      return videos().length < max;
+    const videoBytes = (m: Media) => {
+      const el = m.el instanceof HTMLVideoElement ? m.el : null;
+      return estimateDecoderBytes(el?.videoWidth || m.w, el?.videoHeight || m.h);
+    };
+    /** Idle `<video>` elements evicted LRU by estimated decoder memory (capped at `MAX_VIDEOS`); false when none could go. */
+    const trim = (reserveCount = 0, reserveBytes = 0) => {
+      const entries = [...pool.current]
+        .filter(([, m]) => m.el instanceof HTMLVideoElement)
+        .map(([key, m]) => ({ key, bytes: videoBytes(m), used: m.used, busy: claimed.has(m) || m.el === shown }));
+      const { evict, hasRoom } = pickVideoEvictions(entries, {
+        maxVideos: MAX_VIDEOS,
+        maxBytes: VIDEO_MEMORY_BUDGET,
+        reserveCount,
+        reserveBytes,
+      });
+      for (const k of evict) drop(k);
+      return hasRoom;
     };
     /** The element a run of clips (`owner`) shows `src` from. `urgent`: on screen now (always one); else (a clip about to
      *  start) only when its file has a free one and the cap allows. */
@@ -279,12 +293,15 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
         const i = pickSlot(mine.map((x) => ({ owner: x.owner, used: x.used, busy: claimed.has(x) || x.el === shown })), owner, PER_FILE);
         if (i !== null && i >= 0) m = mine[i];
         else if (i === -1 || urgent) {
-          if (!trim(MAX_VIDEOS) && !urgent) return null;
+          const srcMeta = now.current.tl.sources[src];
+          if (!trim(1, estimateDecoderBytes(srcMeta?.w, srcMeta?.h)) && !urgent) return null;
           const el = Object.assign(document.createElement("video"), { muted: true, playsInline: true, preload: "auto" });
           // in the DOM from birth so WebKit attaches the video layer while pre-cueing, not with a black flash on the cut
           Object.assign(el.style, { position: "absolute", inset: "0", width: "100%", height: "100%", background: "#000", visibility: "hidden" });
           host.current?.appendChild(el);
           pool.current.set(`${u}#${++made}`, (m = make(u, file, el, owner)));
+          m.w = srcMeta?.w;
+          m.h = srcMeta?.h;
         } else return null;
         if (m.owner !== owner) Object.assign(m, { owner, aim: null, rough: false });
         m.lead = file.lead ?? 0;
@@ -459,7 +476,8 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       tick++;
       claimed.clear();
       if (stage?.lost) {
-        bank?.dispose(); // its frames were kept on the card that is gone
+        if (stage.tainted) bank?.dispose();
+        else bank?.onContextLost(); // its frames were kept on the card that is gone; shrink budget for recovery
         toStage(false);
         if (stage.tainted) stage.dispose(); // for good: a picture the card may not read
         else {
@@ -677,10 +695,9 @@ export function NlePlayer({ tl, clock, rate, urlOf, nameOf, className, loop, onS
       for (const [k, m] of pool.current) {
         if (claimed.has(m)) continue;
         if (m.el instanceof HTMLVideoElement && !m.el.paused) m.el.pause();
-        // shortcut: idle files stay open for scrubbing back within MAX_VIDEOS; an LRU by memory if long timelines need it
         if (tick - m.used > 600 && m.el !== shown) drop(k);
       }
-      trim(MAX_VIDEOS + 1);
+      trim();
     };
     raf = requestAnimationFrame(frame);
     const all = pool.current;

@@ -284,6 +284,294 @@ final class SpeechModelsTests: XCTestCase {
         XCTAssertGreaterThan(words.last?.start ?? 0, 30, "times count from the recording's start, past the first window")
         XCTAssertEqual(words.map(\.start), words.map(\.start).sorted())
     }
+
+    // MARK: immediate download cancellation (Marker 4)
+
+    func testCancellingAWishPlansImmediateDownloadCancellationUnlessKept() {
+        let now = Date()
+        // withdrawn wish cancels the active download right away
+        var p = SpeechModels.plan(wanted: [], held: [], downloading: "whisper-small", queue: [], failed: [:], now: now)
+        XCTAssertEqual(p.cancel, "whisper-small")
+        XCTAssertEqual(p.remove, [])
+        // still wanted: never cancelled
+        p = SpeechModels.plan(wanted: ["whisper-small"], held: [], downloading: "whisper-small", queue: [], failed: [:], now: now)
+        XCTAssertNil(p.cancel)
+        // protected by keep (setup page or asked locally): never cancelled
+        p = SpeechModels.plan(wanted: [], held: [], downloading: "whisper-small", queue: [], failed: [:], now: now, keep: ["whisper-small"])
+        XCTAssertNil(p.cancel)
+    }
+
+    @MainActor
+    func testWithdrawingServerWishCancelsActiveDownloadAndCleansPartialFiles() async throws {
+        let dir = testFolder("cancel-download")
+        let host = "cancel-test-\(UUID().uuidString).example.com"
+        let dictation = Dictation.shared
+        let models = SpeechModels.shared
+        let prevBase = dictation.modelBase
+        let prevOnDisk = dictation.isModelOnDisk
+        let prevDownload = dictation.downloadModel
+        let prevSignedIn = models.signedIn
+        let prevWants = UserDefaults.standard.dictionary(forKey: "dictation.wants")
+        defer {
+            dictation.cancelDownload("whisper-small", why: "test teardown")
+            dictation.modelBase = prevBase
+            dictation.isModelOnDisk = prevOnDisk
+            dictation.downloadModel = prevDownload
+            models.signedIn = prevSignedIn
+            if let prevWants { UserDefaults.standard.set(prevWants, forKey: "dictation.wants") }
+            else { UserDefaults.standard.removeObject(forKey: "dictation.wants") }
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let started = expectation(description: "download started")
+        let cancelled = expectation(description: "download task cancelled")
+        dictation.modelBase = dir
+        dictation.isModelOnDisk = { _ in false }
+        dictation.downloadModel = { model, base, _ in
+            let partialDir = ModelFiles.folder(model.whisperKitID!, in: base)
+            try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+            try Data("partial".utf8).write(to: partialDir.appendingPathComponent("AudioEncoder.mlmodelc"))
+            started.fulfill()
+            do {
+                try await Task.sleep(for: .seconds(30))
+            } catch is CancellationError {
+                cancelled.fulfill()
+                throw CancellationError()
+            }
+        }
+        models.signedIn = { $0 == host }
+
+        // Start download via server wish
+        _ = models.want(["whisper-small"], from: host)
+        await fulfillment(of: [started], timeout: 3)
+        XCTAssertEqual(dictation.download?.id, "whisper-small")
+        let partialFolder = ModelFiles.folder("openai_whisper-small", in: dir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialFolder.path))
+
+        // Withdraw server wish -> active download cancelled immediately and partial files removed
+        let changed = models.want([], from: host)
+        XCTAssertTrue(changed)
+        XCTAssertNil(dictation.download)
+        await fulfillment(of: [cancelled], timeout: 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialFolder.path))
+    }
+
+    // MARK: dedicated TranscribeJob heartbeat (Marker 5)
+
+    func testTranscribeJobSendsDedicatedHeartbeatAndStopsOnLostLease() async {
+        let wav = WAVWriter.data(samples: [Float](repeating: 0.1, count: 1600), sampleRate: 16000)
+
+        // 1. Happy path: beats run while transcribing and job completes
+        let okSite = FakeSite()
+        okSite.answer = { _ in (200, #"{"ok":true}"#) }
+        okSite.bytes = { $0.method == "GET" && $0.path == "/api/devices/relay/transcribe/11" ? wav : nil }
+        let slowSpeech = SpeechLink(
+            claim: { [:] },
+            answered: { _, _ in false },
+            transcribe: { _, _, _, _ in
+                Thread.sleep(forTimeInterval: 0.18)
+                return ([HeardWord(text: "Done", start: 0.0, end: 0.2)], "en")
+            }
+        )
+        let okJob = TranscribeJob(
+            api: DeviceAPI(base: okSite.url, token: "ctd_test"),
+            step: EditorJob(id: 11, kind: transcribeKind, model: "whisper-base.en"),
+            speech: slowSpeech,
+            ffmpeg: nil,
+            beatEvery: 0.05
+        )
+        let okResult = await Task.detached { okJob.run() }.value
+        XCTAssertEqual(okResult.end, .done)
+        let beats = okSite.requests.filter { $0.method == "POST" && $0.path == "/api/devices/relay/transcribe/11/beat" }
+        XCTAssertGreaterThanOrEqual(beats.count, 2, "expected dedicated heartbeat calls while transcribing")
+
+        // 2. Lost lease (beat returns ok: false): job returns .gone and does not POST words
+        let lostSite = FakeSite()
+        lostSite.answer = { req in
+            if req.path.hasSuffix("/beat") { return (200, #"{"ok":false}"#) }
+            return (200, #"{"ok":true}"#)
+        }
+        lostSite.bytes = { $0.method == "GET" && $0.path == "/api/devices/relay/transcribe/12" ? wav : nil }
+        let lostJob = TranscribeJob(
+            api: DeviceAPI(base: lostSite.url, token: "ctd_test"),
+            step: EditorJob(id: 12, kind: transcribeKind, model: "whisper-base.en"),
+            speech: slowSpeech,
+            ffmpeg: nil,
+            beatEvery: 0.04
+        )
+        let lostResult = await Task.detached { lostJob.run() }.value
+        XCTAssertEqual(lostResult.end, .gone)
+        XCTAssertFalse(lostSite.requests.contains { $0.method == "POST" && $0.path == "/api/devices/relay/transcribe/12" })
+    }
+
+    func testTranscribeJobHeartbeatFallsBackToEditorBeatOn404() async {
+        let wav = WAVWriter.data(samples: [Float](repeating: 0.1, count: 1600), sampleRate: 16000)
+        let site = FakeSite()
+        site.answer = { req in
+            if req.path == "/api/devices/relay/transcribe/13/beat" { return (404, #"{"error":"not found"}"#) }
+            if req.path == TranscribeJob.fallbackBeatPath { return (200, #"{"ok":false}"#) }
+            return (200, #"{"ok":true}"#)
+        }
+        site.bytes = { $0.method == "GET" && $0.path == "/api/devices/relay/transcribe/13" ? wav : nil }
+        let speech = SpeechLink(
+            claim: { [:] },
+            answered: { _, _ in false },
+            transcribe: { _, _, _, _ in
+                Thread.sleep(forTimeInterval: 0.18)
+                return ([HeardWord(text: "Hi", start: 0.0, end: 0.2)], "en")
+            }
+        )
+        let job = TranscribeJob(
+            api: DeviceAPI(base: site.url, token: "ctd_test"),
+            step: EditorJob(id: 13, kind: transcribeKind, model: "whisper-base.en"),
+            speech: speech,
+            ffmpeg: nil,
+            beatEvery: 0.05
+        )
+        let result = await Task.detached { job.run() }.value
+        XCTAssertEqual(result.end, .done)
+        let directBeats = site.requests.filter { $0.path == "/api/devices/relay/transcribe/13/beat" }
+        let fallbackBeats = site.requests.filter { $0.path == TranscribeJob.fallbackBeatPath }
+        XCTAssertEqual(directBeats.count, 1, "only probes /transcribe/:id/beat once before switching to fallback")
+        XCTAssertGreaterThanOrEqual(fallbackBeats.count, 2, "keeps beating via fallback path without losing lease")
+    }
+
+    // MARK: memory-pressure-aware pipeline sharing (Marker 6)
+
+    func testShouldSharePipelineDecidesByPressurePhysicalAndAvailableMemory() {
+        let gib: UInt64 = 1_073_741_824
+        XCTAssertTrue(SpeechModels.shouldSharePipeline(modelSizeMB: 145, physicalMemoryBytes: 64 * gib, availableMemoryBytes: 40 * gib, underMemoryPressure: true))
+        XCTAssertTrue(SpeechModels.shouldSharePipeline(modelSizeMB: 145, physicalMemoryBytes: 8 * gib, availableMemoryBytes: 4 * gib, underMemoryPressure: false))
+        XCTAssertTrue(SpeechModels.shouldSharePipeline(modelSizeMB: 626, physicalMemoryBytes: 16 * gib, availableMemoryBytes: 10 * gib, underMemoryPressure: false))
+        XCTAssertFalse(SpeechModels.shouldSharePipeline(modelSizeMB: 145, physicalMemoryBytes: 16 * gib, availableMemoryBytes: 8 * gib, underMemoryPressure: false))
+        XCTAssertFalse(SpeechModels.shouldSharePipeline(modelSizeMB: 1620, physicalMemoryBytes: 32 * gib, availableMemoryBytes: 16 * gib, underMemoryPressure: false))
+        XCTAssertTrue(SpeechModels.shouldSharePipeline(modelSizeMB: 1620, physicalMemoryBytes: 32 * gib, availableMemoryBytes: 4 * gib, underMemoryPressure: false))
+    }
+
+    private actor MockWordTranscriber: WordTranscriber {
+        let modelID: String
+        nonisolated let onDisk = true
+        var events: [String] = []
+        var chunkCount = 0
+        var chunkLanguages: [[String]] = []
+        var unloaded = false
+        private let delayNs: UInt64
+        private let onFirstChunk: (@Sendable () -> Void)?
+
+        init(modelID: String, delayMs: UInt64 = 0, onFirstChunk: (@Sendable () -> Void)? = nil) {
+            self.modelID = modelID
+            self.delayNs = delayMs * 1_000_000
+            self.onFirstChunk = onFirstChunk
+        }
+
+        func loaded() async -> Bool { !unloaded }
+        func load() async throws {}
+        func unload() async { unloaded = true }
+
+        func transcribe(_ audio: [Float], context: TranscriptionContext) async throws -> Transcript {
+            events.append("dictation")
+            return Transcript(text: "dictated", timings: TranscriberTimings())
+        }
+
+        func words(_ audio: [Float], languages: [String]) async throws -> (words: [HeardWord], language: String?) {
+            chunkCount += 1
+            let n = chunkCount
+            chunkLanguages.append(languages)
+            events.append("chunk-\(n)")
+            if n == 1 { onFirstChunk?() }
+            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+            let dur = Double(audio.count) / 16_000.0
+            return ([HeardWord(text: "w\(n)", start: 0.1, end: min(dur, 0.2))], "en")
+        }
+    }
+
+    func testSharedPipelineSplitsAtQuietBoundariesOffsetsTimestampsAndYieldsForDictation() async throws {
+        // 3 seconds of loud audio with a clear quiet gap around 1.05 s and 2.05 s
+        var samples = [Float](repeating: 0.5, count: 48_000)
+        for i in 16_600..<17_400 { samples[i] = 0.0 }
+        for i in 32_600..<33_400 { samples[i] = 0.0 }
+
+        let cut = SpeechModels.splitPoint(in: samples, near: 16_000, search: 2_000, window: 400)
+        XCTAssertTrue((16_600...17_400).contains(cut), "splitPoint \(cut) should land in the quiet gap")
+
+        let dictationSignal = DispatchSemaphore(value: 0)
+        let warm = MockWordTranscriber(modelID: "whisper-small", delayMs: 25, onFirstChunk: { dictationSignal.signal() })
+        let dedicatedCreated = LockedFlag()
+        let model = try XCTUnwrap(ModelRegistry.find("whisper-small"))
+
+        let dictationTask = Task {
+            dictationSignal.wait()
+            return try await warm.transcribe([0.1, 0.2], context: TranscriptionContext())
+        }
+
+        let result = try await SpeechModels.runTranscript(
+            model: model,
+            languages: ["en", "et"],
+            samples: samples,
+            soon: false,
+            chunkSamples: 16_000,
+            shouldShare: true,
+            loadedTranscriber: { warm },
+            makeDedicated: {
+                dedicatedCreated.set()
+                return MockWordTranscriber(modelID: "whisper-small")
+            }
+        )
+        _ = try await dictationTask.value
+
+        XCTAssertFalse(dedicatedCreated.value, "should reuse dictation's loaded pipeline instead of loading a second copy")
+        let warmUnloaded = await warm.unloaded
+        XCTAssertFalse(warmUnloaded, "must never unload dictation's shared transcriber")
+        XCTAssertEqual(result.language, "en")
+        XCTAssertEqual(result.words.count, 3)
+        XCTAssertGreaterThan(result.words[1].start, 1.0, "second chunk word timestamps must be offset by chunk start time")
+        XCTAssertGreaterThan(result.words[2].start, 2.0, "third chunk word timestamps must be offset by chunk start time")
+        let langs = await warm.chunkLanguages
+        XCTAssertEqual(langs[0], ["en", "et"])
+        XCTAssertEqual(langs[1], ["en"], "subsequent chunks reuse the detected language")
+        let events = await warm.events
+        XCTAssertTrue(events.contains("dictation"))
+        XCTAssertLessThan(events.firstIndex(of: "dictation") ?? Int.max, events.lastIndex(of: "chunk-3") ?? -1,
+                          "dictation should interleave between chunks instead of waiting for the full audio")
+    }
+
+    func testDedicatedPipelineIsAllocatedWhenHeadroomAllowsAndUnloadedOnMemoryPressure() async throws {
+        let model = try XCTUnwrap(ModelRegistry.find("whisper-base.en"))
+        let monitor = MemoryPressureMonitor(startSystemSource: false)
+        let warm = MockWordTranscriber(modelID: model.id)
+        let pressureFired = DispatchSemaphore(value: 0)
+        let dedicated = MockWordTranscriber(modelID: model.id, delayMs: 50, onFirstChunk: { pressureFired.signal() })
+
+        let trigger = Task.detached {
+            pressureFired.wait()
+            monitor.handle(underPressure: true)
+        }
+
+        let result = try await SpeechModels.runTranscript(
+            model: model,
+            languages: ["en"],
+            samples: [Float](repeating: 0.1, count: 1600),
+            soon: false,
+            pressureMonitor: monitor,
+            shouldShare: false,
+            loadedTranscriber: { warm },
+            makeDedicated: { dedicated }
+        )
+        await trigger.value
+
+        XCTAssertEqual(result.words.count, 1)
+        let warmChunks = await warm.chunkCount
+        XCTAssertEqual(warmChunks, 0, "dedicated path does not touch dictation's transcriber")
+        let dedicatedUnloaded = await dedicated.unloaded
+        XCTAssertTrue(dedicatedUnloaded, "dedicated transcriber is unloaded on pressure and completion")
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = false
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return _value }
+    func set() { lock.lock(); _value = true; lock.unlock() }
 }
 
 /// The setup page's download leaves no wish behind unless the person pressed Get Started (CT WHIP's ruling, 11-13).

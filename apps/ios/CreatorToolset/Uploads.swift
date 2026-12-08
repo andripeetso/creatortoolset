@@ -148,7 +148,7 @@ final class UploadStore: ObservableObject {
     /// The newest upload of each camera-roll clip, per server (`key(asset:server:)`).
     private(set) var byAsset: [String: UploadItem] = [:]
 
-    private let file: URL
+    let file: URL
     var throttle: TimeInterval = 1
     private var due: Task<Void, Never>?
     /// Writes handed to `disk` so far (the tests count them).

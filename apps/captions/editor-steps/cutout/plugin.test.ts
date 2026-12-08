@@ -1,4 +1,5 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -16,6 +17,7 @@ const { pairDevice } = await import("../../api/lib/devices");
 const { saveSettings } = await import("../../api/lib/providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
 const { handle, pluginToolsOf } = await import("../../api/mcp");
+const { deleteCutout, sweepUnreferencedCutouts } = await import("./plugin");
 
 // ana's Mac app takes cut-outs, ben's is older than that, cleo has none
 const ana = createUser("ana", "password1");
@@ -232,5 +234,50 @@ describe("the cut-out plug-in", () => {
     } finally {
       delete process.env.CT_LOCAL;
     }
+  });
+
+  it("deletes explicit cut-outs for their owner and sweeps unreferenced cut-out files without age deletion", async () => {
+    const userDir = path.join(process.env.DATA_DIR!, "plugins", "cutout", "cleo");
+    mkdirSync(userDir, { recursive: true });
+    const keptName = `${randomUUID()}.png`;
+    const pinnedName = `${randomUUID()}.png`;
+    const orphanName = `${randomUUID()}.png`;
+    const manualName = `${randomUUID()}.png`;
+    for (const f of [keptName, pinnedName, orphanName, manualName]) {
+      writeFileSync(path.join(userDir, f), png(64));
+    }
+
+    // Only keptName is referenced in cleo's assistant chat
+    const chatDir = path.join(process.env.DATA_DIR!, "assistant");
+    mkdirSync(chatDir, { recursive: true });
+    writeFileSync(
+      path.join(chatDir, "cleo.json"),
+      JSON.stringify({ messages: [{ role: "assistant", text: `Here it is: ![Cut-out](/api/x/cutout/${keptName})` }] }),
+    );
+
+    // Another account cannot delete cleo's cut-out; cleo can delete manualName via DELETE route
+    expect((await app.request(`/api/x/cutout/${manualName}`, { method: "DELETE", headers: { cookie: await cookieOf("ben") } })).status).toBe(404);
+    expect(existsSync(path.join(userDir, manualName))).toBe(true);
+    expect((await app.request(`/api/x/cutout/${manualName}`, { method: "DELETE", headers: { cookie: await cookieOf("cleo") } })).status).toBe(200);
+    expect(existsSync(path.join(userDir, manualName))).toBe(false);
+    expect(await deleteCutout("cleo", "../escape.png")).toBe(false);
+
+    // Dry-run identifies orphanName without deleting anything, respecting both chat refs and explicit keep
+    const dry = await sweepUnreferencedCutouts("cleo", { dryRun: true, keep: [pinnedName] });
+    expect(dry).toEqual({ removed: [orphanName], kept: expect.arrayContaining([keptName, pinnedName]), dryRun: true });
+    expect(existsSync(path.join(userDir, orphanName))).toBe(true);
+
+    // Real sweep deletes only orphanName, keeping referenced and explicitly kept cut-outs
+    const swept = await sweepUnreferencedCutouts("cleo", { keep: [pinnedName] });
+    expect(swept.removed).toEqual([orphanName]);
+    expect(existsSync(path.join(userDir, orphanName))).toBe(false);
+    expect(existsSync(path.join(userDir, keptName))).toBe(true);
+    expect(existsSync(path.join(userDir, pinnedName))).toBe(true);
+
+    // Once chat no longer references keptName and keep is empty, sweep removes the rest and prunes the empty folder
+    writeFileSync(path.join(chatDir, "cleo.json"), JSON.stringify({ messages: [] }));
+    const finalSweep = await sweepUnreferencedCutouts("cleo");
+    expect(finalSweep.removed.sort()).toEqual([keptName, pinnedName].sort());
+    expect(existsSync(userDir)).toBe(false);
   });
 });

@@ -9,7 +9,8 @@
 //   GET  /api/devices/relay/transcribe/:id/proxy  the proxy (never the original)
 //   POST /api/devices/relay/transcribe/:id        { words: [{ text, start, end }], language } (seconds; ISO 639-1 or null)
 //   or   /api/devices/relay/transcribe/:id/fail   { error } with a reason a person can read
-// While it runs, the long poll goes on, which keeps this Mac online; that is the step's heartbeat.
+// While it runs, a dedicated heartbeat thread keeps this Mac online and the step's lease alive (mirroring CardJob),
+// even when all relay long-poll slots are occupied.
 import Foundation
 
 /// The step kind this Mac lists for a transcript (contracts/devices.ts TRANSCRIBE_KIND).
@@ -45,9 +46,18 @@ struct TranscribeJob {
     var ffmpeg: URL? = HelperCheckJob.ffmpeg
     /// the folders the person gave this app (MediaFiles.swift): a file outside them is never read
     var granted: [String] = []
+    /// seconds between heartbeat calls while this transcript runs (override in tests)
+    var beatEvery: TimeInterval = 15
+
+    /// Fallback heartbeat path when a server does not expose `/transcribe/:id/beat`: calls `deviceCaller` to refresh
+    /// the Mac's online timestamp without touching any editor job (`id = 0` is never held).
+    static let fallbackBeatPath = "/api/devices/relay/editor/job/0/beat"
 
     func run() -> (end: CardJob.End, more: Bool) {
         let base = "/api/devices/relay/transcribe/\(step.id)"
+        let lease = Lease()
+        Thread { [api, base, beatEvery] in Self.keep(lease, api: api, base: base, every: beatEvery) }.start()
+        defer { lease.end() }
         let why: String
         do {
             let samples: [Float]
@@ -59,7 +69,9 @@ struct TranscribeJob {
                 guard audio.status == 200 else { throw TranscribeRefused(why: "The recording could not be read from the server (HTTP \(audio.status)).") }
                 samples = try WAVReader.samples(audio.data)
             }
+            if lease.isLost { return (.gone, false) }
             let heard = try speech.transcribe(step.model ?? "", step.languages, samples, step.soon)
+            if lease.isLost { return (.gone, false) }
             let reply = try api.call("POST", base, Self.body(heard.words, language: heard.language), tries: 3, timeout: 300)
             if reply.status == 200 { return (.done, RelayRunner.editorWaits(reply.data)) }
             // no longer this Mac's (it took too long, or the Mac was removed): nothing more to say
@@ -72,8 +84,40 @@ struct TranscribeJob {
         } catch {
             why = "This Mac could not transcribe it: \(error.localizedDescription)."
         }
+        if lease.isLost { return (.gone, false) }
         let reply = try? api.call("POST", "\(base)/fail", ["error": String(why.prefix(500))], tries: 4)
         return (.failed(why), reply.map { $0.status == 200 && RelayRunner.editorWaits($0.data) } ?? false)
+    }
+
+    /// Keeps this Mac online and the step's lease alive every `beatEvery` seconds (mirroring `CardJob.keep`).
+    /// Tries `<base>/beat` first; on HTTP 404 falls back to `fallbackBeatPath` for the rest of the job.
+    /// A network blip is not a lost step; only 401 or `<base>/beat` answering `{"ok": false}` loses the lease.
+    static func keep(_ lease: Lease, api: DeviceAPI, base: String, every beatEvery: TimeInterval = 15) {
+        let step = min(0.2, max(0.01, beatEvery / 4))
+        var since = 0.0
+        var useFallback = false
+        while !lease.isOver {
+            Thread.sleep(forTimeInterval: step)
+            since += step
+            guard since >= beatEvery, !lease.isOver else { continue }
+            since = 0
+            let path = useFallback ? fallbackBeatPath : "\(base)/beat"
+            guard let reply = try? api.call("POST", path, tries: 1, timeout: 10) else { continue }
+            if !useFallback && reply.status == 404 {
+                useFallback = true
+                guard !lease.isOver, let fallback = try? api.call("POST", fallbackBeatPath, tries: 1, timeout: 10) else { continue }
+                if fallback.status == 401 { lease.lose() }
+                continue
+            }
+            if reply.status == 401 {
+                lease.lose()
+                continue
+            }
+            if !useFallback {
+                let held = ((try? JSONSerialization.jsonObject(with: reply.data)) as? [String: Any])?["ok"] as? Bool
+                if reply.status == 200 && held == false { lease.lose() }
+            }
+        }
     }
 
     /// The Media Library file to cut the sound from, in the order the worker reads files (api/work/files.ts): the file

@@ -326,8 +326,16 @@ final class Dictation: ObservableObject {
     private lazy var pill: DictationPill = { pillMade = true; return DictationPill() }()
     private var pillMade = false
     private var fetching: Task<Void, Never>?
+    /// Active download tasks keyed by model id so cancelling a wish cancels its task immediately.
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
     /// The running download's own mark: a download stopped (`stopDownload`) no longer touches what a new one sets.
     private var fetchMark: UUID?
+    /// Where downloads and partial-file cleanup look (overridden in tests so tests never touch live models).
+    var modelBase: URL = DictationPaths.base
+    /// Test hook to override on-disk presence checks without touching real model folders.
+    var isModelOnDisk: ((TranscriptionModel) -> Bool)?
+    /// Test hook to replace network downloads with a controlled async operation.
+    var downloadModel: ((TranscriptionModel, URL, @escaping @Sendable (Double) -> Void) async throws -> Void)?
     private lazy var sounds = DictationSounds()
     private var transcriber: LoadingTranscriber?
     private var controllerStore: DictationController?
@@ -790,14 +798,29 @@ final class Dictation: ObservableObject {
         stopDownload()
     }
 
+    /// Removes incomplete partial files for `m` under `base` without touching a complete model folder.
+    nonisolated static func cleanupPartialDownload(_ m: TranscriptionModel, base: URL = DictationPaths.base) {
+        if let variant = m.whisperKitID {
+            guard !ModelFiles.isComplete(ModelFiles.folder(variant, in: base)) else { return }
+            ModelFiles.remove(variant, base: base)
+        } else {
+            guard !ParakeetFiles.isComplete(m, in: base) else { return }
+            ParakeetFiles.remove(m, in: base)
+        }
+    }
+
     /// Stops the running download at once: nothing it does after this shows (its pill goes), a new Download can start
     /// straight away, it is not tried again (no retry, no wish), and what came of it is removed (`fetch`).
     private func stopDownload() {
         guard let id = download?.id else { return }
         fetchMark = nil
         download = nil
+        downloadTasks.removeValue(forKey: id)?.cancel()
         fetching?.cancel()
         fetching = nil
+        if let m = ModelRegistry.find(id) {
+            Self.cleanupPartialDownload(m, base: modelBase)
+        }
         if pillMade { pill.hide(ifShowing: Self.downloadingLine) }
         SpeechModels.shared.stopped(id)
     }
@@ -915,18 +938,20 @@ final class Dictation: ObservableObject {
     func fetch(_ m: TranscriptionModel, asked: Bool = true, use: Bool = false) {
         guard download == nil else { return }
         let pickedAtStart = prefs.model
+        let base = modelBase
+        let customDownload = downloadModel
         if asked { SpeechModels.shared.asked(m.id) }
-        if let variant = m.whisperKitID, SpeechModels.restore(variant) {
+        if customDownload == nil, let variant = m.whisperKitID, SpeechModels.restore(variant) {
             if use { update { $0.model = m.id } }
             return SpeechModels.shared.changed()
         }
-        guard !m.onDisk else { return }
+        guard !(isModelOnDisk?(m) ?? m.onDisk) else { return }
         download = (m.id, 0)
         SpeechModels.shared.changed()
         let showing = m.id == model.id
         let mark = UUID()
         fetchMark = mark
-        fetching = Task {
+        let task = Task {
             do {
                 var last = -1
                 let progress: @Sendable (Double) -> Void = { fraction in
@@ -941,21 +966,24 @@ final class Dictation: ObservableObject {
                         }
                     }
                 }
-                if let variant = m.whisperKitID {
+                if let customDownload {
+                    try await customDownload(m, base, progress)
+                } else if let variant = m.whisperKitID {
                     _ = try await WhisperKit.download(variant: variant, downloadBase: try ModelFiles.ownBase()) { progress($0.fractionCompleted) }
                 } else {
-                    try await ParakeetFiles.download(m, progress: progress)
+                    try await ParakeetFiles.download(m, in: base, progress: progress)
                 }
                 // stopped while the files were still coming, and the download finished anyway: not kept
                 try Task.checkCancellation()
                 guard fetchMark == mark else { throw CancellationError() }
                 DictationLog.info("downloaded \(m.id)")
                 download = nil
+                downloadTasks[m.id] = nil
                 fetching = nil
                 fetchMark = nil
                 SpeechModels.shared.finished(m.id, ok: true)
                 if use, prefs.model == pickedAtStart { update { $0.model = m.id } }
-                if m.id == model.id {
+                if m.id == model.id, customDownload == nil {
                     if showing, needs == nil { pill.show(.message("Getting the speech model ready")) }
                     let loaded = (try? await currentTranscriber().load()) != nil
                     if showing { showSetup() }
@@ -968,17 +996,20 @@ final class Dictation: ObservableObject {
                 // 1.6 GB model never sits on the disk unasked, unless the same model is downloading again already
                 guard fetchMark == mark else {
                     if download?.id != m.id {
-                        if let variant = m.whisperKitID { ModelFiles.remove(variant) } else { ParakeetFiles.remove(m) }
+                        if let variant = m.whisperKitID { ModelFiles.remove(variant, base: base) } else { ParakeetFiles.remove(m, in: base) }
                     }
                     return
                 }
                 download = nil
+                downloadTasks[m.id] = nil
                 fetching = nil
                 fetchMark = nil
                 SpeechModels.shared.finished(m.id, ok: false)
                 if showing, prefs.on, !Task.isCancelled { pill.showMessage("The speech model didn't download. Press again to retry") }
             }
         }
+        fetching = task
+        downloadTasks[m.id] = task
     }
 
     // MARK: Settings (ThisMacBridge.swift)

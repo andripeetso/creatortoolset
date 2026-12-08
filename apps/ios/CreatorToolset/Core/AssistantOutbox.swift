@@ -163,6 +163,12 @@ final class AssistantOutbox: ObservableObject {
             .appendingPathComponent(name + ".json")
     }
 
+    /// Folder beside `file` holding the JPEG sidecar files for queued pictures in this outbox.
+    nonisolated static func picturesDir(for file: URL) -> URL {
+        let stem = file.deletingPathExtension().lastPathComponent
+        return file.deletingLastPathComponent().appendingPathComponent(stem + ".pictures", isDirectory: true)
+    }
+
     /// Reads the queue kept in `file`; nil is no account: nothing queued, nothing saved.
     func open(_ file: URL?) {
         guard file != self.file else { return }
@@ -171,8 +177,13 @@ final class AssistantOutbox: ObservableObject {
         beginning = nil
         serverWaits = false
         self.file = file
-        items = (file.flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONDecoder().decode([QueuedMessage].self, from: $0) } ?? []).map(Self.afterRestart)
+        guard let file, let data = try? Data(contentsOf: file),
+              let stored = try? JSONDecoder().decode([StoredMessage].self, from: data) else {
+            items = []
+            return
+        }
+        let dir = Self.picturesDir(for: file)
+        items = stored.map { Self.afterRestart($0.load(from: dir)) }
     }
 
     /// A video Photos was still handing over when the app closed never came: it leaves its message, which
@@ -447,15 +458,112 @@ final class AssistantOutbox: ObservableObject {
         save()
     }
 
-    // ponytail: the pictures sit inside the one JSON file (a few MB at most); a file each if the queue ever gets long
     private func save() {
         guard let file else { return }
+        let fm = FileManager.default
+        let dir = Self.picturesDir(for: file)
         if items.isEmpty {
-            try? FileManager.default.removeItem(at: file)
+            try? fm.removeItem(at: file)
+            try? fm.removeItem(at: dir)
             return
         }
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var keptFiles = Set<String>()
+        var stored: [StoredMessage] = []
+        stored.reserveCapacity(items.count)
+        let hasPictures = items.contains { !$0.images.isEmpty }
+        if hasPictures {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        for item in items {
+            let pictures = item.images.map { picture -> StoredPicture in
+                let filename = Self.sidecarName(for: picture.id)
+                let target = dir.appendingPathComponent(filename)
+                if fm.fileExists(atPath: target.path) {
+                    keptFiles.insert(filename)
+                    return StoredPicture(id: picture.id, name: picture.name, file: filename, jpeg: nil, copy: picture.copy)
+                }
+                if (try? picture.jpeg.write(to: target, options: .atomic)) != nil {
+                    keptFiles.insert(filename)
+                    return StoredPicture(id: picture.id, name: picture.name, file: filename, jpeg: nil, copy: picture.copy)
+                }
+                return StoredPicture(id: picture.id, name: picture.name, file: nil, jpeg: picture.jpeg, copy: picture.copy)
+            }
+            stored.append(StoredMessage(message: item, images: pictures))
+        }
+        guard let data = try? JSONEncoder().encode(stored) else { return }
+        try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)
+        // Remove orphaned sidecar files after the new JSON is atomically in place.
+        if keptFiles.isEmpty {
+            try? fm.removeItem(at: dir)
+        } else if let existing = try? fm.contentsOfDirectory(atPath: dir.path) {
+            for name in existing where !keptFiles.contains(name) {
+                try? fm.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
+    }
+
+    private nonisolated static func sidecarName(for id: String) -> String {
+        let safe = String(id.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" })
+        return (safe.isEmpty ? UUID().uuidString : safe) + ".jpg"
+    }
+
+    /// Outbox-on-disk shape of `QueuedMessage.Picture`: references a sidecar JPEG filename (`file`), while
+    /// transparently decoding legacy inline `jpeg` data from older outbox JSON files.
+    private struct StoredPicture: Codable {
+        var id: String
+        var name: String
+        var file: String?
+        var jpeg: Data?
+        var copy: String?
+
+        func load(from dir: URL) -> QueuedMessage.Picture? {
+            if let file, !file.isEmpty, URL(fileURLWithPath: file).lastPathComponent == file,
+               let data = try? Data(contentsOf: dir.appendingPathComponent(file)) {
+                return QueuedMessage.Picture(id: id, name: name, jpeg: data, copy: copy)
+            }
+            if let jpeg {
+                return QueuedMessage.Picture(id: id, name: name, jpeg: jpeg, copy: copy)
+            }
+            return nil
+        }
+    }
+
+    private struct StoredMessage: Codable {
+        var id: String
+        var text: String
+        var images: [StoredPicture] = []
+        var files: [QueuedMessage.File] = []
+        var videos: [QueuedMessage.Video]?
+        var quote: String?
+        var failed: String?
+        var triedAfter: String?
+        var reply: String?
+
+        init(message: QueuedMessage, images: [StoredPicture]) {
+            self.id = message.id
+            self.text = message.text
+            self.images = images
+            self.files = message.files
+            self.videos = message.videos
+            self.quote = message.quote
+            self.failed = message.failed
+            self.triedAfter = message.triedAfter
+            self.reply = message.reply
+        }
+
+        func load(from dir: URL) -> QueuedMessage {
+            QueuedMessage(
+                id: id,
+                text: text,
+                images: images.compactMap { $0.load(from: dir) },
+                files: files,
+                videos: videos,
+                quote: quote,
+                failed: failed,
+                triedAfter: triedAfter,
+                reply: reply
+            )
+        }
     }
 }

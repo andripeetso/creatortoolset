@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Sentence } from "../../contracts/editor";
 import { languageCode } from "../../contracts/voice";
@@ -74,8 +74,27 @@ export function sentencesOf(words: TimedWord[], src: string, first: number): Sen
   return out;
 }
 
-// ponytail: kept by version id, never purged (about 1.4 MB an hour of footage); drop it with the version when that matters
-export const energyFile = (versionId: string) => path.join(env.dataDir, "editor", "cache", `${versionId}.energy.f32`);
+const cacheDir = () => path.join(env.dataDir, "editor", "cache");
+export const energyFile = (versionId: string) => path.join(cacheDir(), `${versionId}.energy.f32`);
+
+/** Drops cached per-version editor analysis files (energy, loudness, eyeline, faces, index, etc.) when versions are purged. */
+export async function dropVersionAnalysis(versionIds: string | readonly string[]): Promise<number> {
+  const ids = (typeof versionIds === "string" ? [versionIds] : versionIds).filter(
+    (id) => id && !id.includes("/") && !id.includes("\\") && id !== "." && id !== "..",
+  );
+  if (!ids.length) return 0;
+  const dir = cacheDir();
+  const names = await readdir(dir).catch(() => [] as string[]);
+  const prefixes = ids.map((id) => `${id}.`);
+  let removed = 0;
+  for (const name of names) {
+    if (prefixes.some((p) => name.startsWith(p))) {
+      await rm(path.join(dir, name), { force: true }).catch(() => {});
+      removed++;
+    }
+  }
+  return removed;
+}
 
 /**
  * RMS loudness 0..1 of the first audio stream, ENERGY_PER_SECOND reads a second. A two-channel recorder file reads

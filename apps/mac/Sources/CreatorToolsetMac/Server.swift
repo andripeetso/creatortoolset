@@ -34,23 +34,120 @@ func freeBytes(_ url: URL) -> Int64? {
 /// Under 10 GB free on the data disk: the menu and This Mac say so (video fills disks).
 let lowSpaceBytes: Int64 = 10_000_000_000
 
+/// Disposable cache/scratch directories under `DATA_DIR` that are skipped on cross-volume moves and recreated empty
+/// at the destination so big libraries don't copy regenerable thumbnails, proxies, or scratch files.
+let moveSkippedCaches: Set<String> = ["library/cache", "library/scratch", "scratch"]
+
 /// Files and bytes under a folder (what a move must carry over, checked after the copy).
 struct FolderStats: Equatable {
     var files = 0
     var bytes: Int64 = 0
 }
 
-func folderStats(_ url: URL) -> FolderStats {
+func folderStats(_ url: URL, skipping: Set<String> = []) -> FolderStats {
     var stats = FolderStats()
-    let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
-    guard let walk = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) else { return stats }
+    let root = url.resolvingSymlinksInPath().standardized
+    let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+    let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+    guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys) else { return stats }
     for case let file as URL in walk {
+        if !skipping.isEmpty {
+            let path = file.standardized.path
+            if path.hasPrefix(prefix) {
+                let rel = String(path.dropFirst(prefix.count))
+                if skipping.contains(rel) {
+                    walk.skipDescendants()
+                    continue
+                }
+            }
+        }
         // Finder's .DS_Store may sit in the empty folder a move goes to: never counted
         guard file.lastPathComponent != ".DS_Store", let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
         stats.files += 1
         stats.bytes += Int64(values.fileSize ?? 0)
     }
     return stats
+}
+
+/// Copies a data folder from `from` to `dest` with `ditto` (preserving permissions, xattrs, and symlinks), skipping
+/// disposable cache paths in `skipping` and recreating those cache directories empty at `dest`. Verifies the copied
+/// file count and byte size match `expected` (or `folderStats(from, skipping: skipping)`).
+func copyDataFolder(from: URL, to dest: URL, skipping: Set<String> = moveSkippedCaches, expected: FolderStats? = nil) -> Bool {
+    let fm = FileManager.default
+
+    func dittoCopy(_ src: URL, to dst: URL) -> Bool {
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = [src.path, dst.path]
+        guard (try? ditto.run()) != nil else { return false }
+        ditto.waitUntilExit()
+        return ditto.terminationStatus == 0
+    }
+
+    if skipping.isEmpty {
+        guard dittoCopy(from, to: dest) else { return false }
+        let want = expected ?? folderStats(from)
+        return folderStats(dest) == want
+    }
+
+    var ancestors = Set<String>()
+    for skipped in skipping {
+        var parts = skipped.split(separator: "/")
+        while parts.count > 1 {
+            parts.removeLast()
+            ancestors.insert(parts.joined(separator: "/"))
+        }
+    }
+
+    func dirAttributes(from src: URL) -> [FileAttributeKey: Any]? {
+        guard let perms = (try? fm.attributesOfItem(atPath: src.path))?[.posixPermissions] else { return nil }
+        return [.posixPermissions: perms]
+    }
+
+    func walk(_ srcDir: URL, to dstDir: URL, relPrefix: String) -> Bool {
+        if !fm.fileExists(atPath: dstDir.path) {
+            do {
+                try fm.createDirectory(at: dstDir, withIntermediateDirectories: true, attributes: dirAttributes(from: srcDir))
+            } catch {
+                return false
+            }
+        }
+        guard let entries = try? fm.contentsOfDirectory(atPath: srcDir.path) else { return false }
+        for name in entries {
+            let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+            let src = srcDir.appendingPathComponent(name)
+            let dst = dstDir.appendingPathComponent(name)
+            guard let attrs = try? fm.attributesOfItem(atPath: src.path),
+                  let type = attrs[.type] as? FileAttributeType else { return false }
+            if skipping.contains(rel) {
+                if type == .typeDirectory {
+                    do {
+                        try fm.createDirectory(at: dst, withIntermediateDirectories: true, attributes: dirAttributes(from: src))
+                    } catch {
+                        return false
+                    }
+                }
+                continue
+            }
+            if type == .typeDirectory && ancestors.contains(rel) {
+                if !walk(src, to: dst, relPrefix: rel) { return false }
+            } else if type == .typeSymbolicLink {
+                do {
+                    let target = try fm.destinationOfSymbolicLink(atPath: src.path)
+                    try fm.createSymbolicLink(atPath: dst.path, withDestinationPath: target)
+                } catch {
+                    return false
+                }
+            } else {
+                if !dittoCopy(src, to: dst) { return false }
+            }
+        }
+        return true
+    }
+
+    guard walk(from, to: dest, relPrefix: "") else { return false }
+    let want = expected ?? folderStats(from, skipping: skipping)
+    return folderStats(dest) == want
 }
 
 /// Why `dest` can't take the data folder, or nil: it must be another folder, empty (Finder's .DS_Store aside),
@@ -488,10 +585,10 @@ final class LocalServer: ObservableObject {
         start()
     }
 
-    /// Move… : stop the server, move the data folder into `dest` (a rename on the same disk; else a copy with ditto,
-    /// which keeps the files' modes, checked by file count and size), point the app at it and start again. A copy keeps
-    /// the old folder until Remove old copy. Returns what went wrong, or nil.
-    // ponytail: copies caches too (library/cache, scratch); skip them if moves of big libraries get slow
+    /// Move… : stop the server, move the data folder into `dest` (a rename on the same disk; else a copy with ditto
+    /// that skips disposable caches like `library/cache`, `library/scratch`, and `scratch`, recreates those empty
+    /// directories, keeps the files' modes, and checks file count and size), point the app at it and start again. A
+    /// copy keeps the old folder until Remove old copy. Returns what went wrong, or nil.
     func move(to dest: URL) async -> String? {
         let from = dataDir
         let fm = FileManager.default
@@ -512,7 +609,7 @@ final class LocalServer: ObservableObject {
             start()
             return "Could not read \(dest.lastPathComponent): \(error.localizedDescription)"
         }
-        let before = await Task.detached { folderStats(from) }.value
+        let before = await Task.detached { folderStats(from, skipping: moveSkippedCaches) }.value
         if let problem = moveProblem(from: from, to: dest, entries: afterStopEntries, size: before.bytes, free: freeBytes(dest)) {
             start()
             return problem
@@ -541,13 +638,8 @@ final class LocalServer: ObservableObject {
                 return "Could not move it: \(error.localizedDescription)"
             }
         } else {
-            let ok = await Task.detached { () -> Bool in
-                let ditto = Process()
-                ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                ditto.arguments = [from.path, dest.path]
-                guard (try? ditto.run()) != nil else { return false }
-                ditto.waitUntilExit()
-                return ditto.terminationStatus == 0 && folderStats(dest) == before
+            let ok = await Task.detached {
+                copyDataFolder(from: from, to: dest, skipping: moveSkippedCaches, expected: before)
             }.value
             guard ok else {
                 start()

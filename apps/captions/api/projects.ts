@@ -27,6 +27,7 @@ import { env, hasTeam } from "./lib/env";
 import {
   abortSourceMultipart,
   completeSourceMultipart,
+  copyStoredSource,
   createSourceMultipart,
   deleteStoredSource,
   downloadStoredSource,
@@ -2087,13 +2088,30 @@ async function projectIds(): Promise<string[]> {
     .map((entry) => entry.name);
 }
 
+interface HandedOverHome {
+  projectId: string;
+  objectKey?: string;
+  rekeyed: boolean;
+}
+
 /**
  * Admin copies borrow a project's video (mediaProjectId). Before that
  * project goes, each borrowed clip's files move to the first copy still
- * using it, and later copies point there. Returns the clips handed over.
+ * using it, its stored object is rekeyed under the new owner so later
+ * deletion frees it, and later copies point there.
  */
-async function handOverMedia(id: string): Promise<Set<string>> {
-  const newHome = new Map<string, string>();
+async function handOverMedia(
+  id: string,
+  meta: Meta,
+  copySource: (fromKey: string, toKey: string) => Promise<boolean> = copyStoredSource,
+): Promise<Map<string, HandedOverHome>> {
+  const newHome = new Map<string, HandedOverHome>();
+  const ownedKeys = new Map<string, string>();
+  for (const clip of meta.clips) {
+    if (clip.originalObjectKey && clipOwnsStoredSource(id, clip)) {
+      ownedKeys.set(clip.id, clip.originalObjectKey);
+    }
+  }
   for (const otherId of await projectIds()) {
     if (otherId === id) continue;
     const peek = await readMeta(otherId).catch(() => null);
@@ -2105,7 +2123,10 @@ async function handOverMedia(id: string): Promise<Set<string>> {
         if (clip.mediaProjectId !== id) continue;
         const home = newHome.get(clip.id);
         if (home) {
-          clip.mediaProjectId = home;
+          clip.mediaProjectId = home.projectId;
+          if (home.rekeyed && home.objectKey && (!clip.originalObjectKey || clip.originalObjectKey === ownedKeys.get(clip.id))) {
+            clip.originalObjectKey = home.objectKey;
+          }
           continue;
         }
         const from = clipDir(id, clip.id);
@@ -2115,30 +2136,52 @@ async function handOverMedia(id: string): Promise<Set<string>> {
           await rename(path.join(from, name), path.join(clipDir(otherId, clip.id), name));
         }
         delete clip.mediaProjectId;
-        newHome.set(clip.id, otherId);
+        const oldKey = clip.originalObjectKey === sourceObjectKey(id, clip.id) ? clip.originalObjectKey : ownedKeys.get(clip.id);
+        if (oldKey) {
+          const nextKey = sourceObjectKey(otherId, clip.id);
+          const rekeyed = await copySource(oldKey, nextKey).catch(() => false);
+          if (rekeyed) {
+            clip.originalObjectKey = nextKey;
+            newHome.set(clip.id, { projectId: otherId, objectKey: nextKey, rekeyed: true });
+          } else {
+            if (!clip.originalObjectKey) clip.originalObjectKey = oldKey;
+            newHome.set(clip.id, { projectId: otherId, objectKey: oldKey, rekeyed: false });
+          }
+        } else {
+          newHome.set(clip.id, { projectId: otherId, rekeyed: false });
+        }
       }
       await writeMeta(other);
     });
   }
-  return new Set(newHome.keys());
+  return newHome;
 }
 
-async function purgeDeletedProject(id: string, meta: Meta): Promise<void> {
-  const handedOver = await handOverMedia(id);
+export async function purgeDeletedProject(
+  id: string,
+  meta: Meta,
+  ops: {
+    copySource?: (fromKey: string, toKey: string) => Promise<boolean>;
+    deleteSource?: (key: string) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const handedOver = await handOverMedia(id, meta, ops.copySource ?? copyStoredSource);
+  const removeSource = ops.deleteSource ?? deleteStoredSource;
   await Promise.all(
     meta.clips
-      .flatMap((clip) => [
-        ...(clip.objectUpload
-          ? [abortSourceMultipart(clip.objectUpload.key, clip.objectUpload.id)]
-          : []),
-        // ponytail: a handed-over clip's stored source stays under this
-        // project's key, so nothing deletes it later; rekey it if that adds up
-        ...(clip.originalObjectKey &&
-        clipOwnsStoredSource(id, clip) &&
-        !handedOver.has(clip.id)
-          ? [deleteStoredSource(clip.originalObjectKey)]
-          : []),
-      ])
+      .flatMap((clip) => {
+        const home = handedOver.get(clip.id);
+        return [
+          ...(clip.objectUpload
+            ? [abortSourceMultipart(clip.objectUpload.key, clip.objectUpload.id)]
+            : []),
+          ...(clip.originalObjectKey &&
+          clipOwnsStoredSource(id, clip) &&
+          (!home || home.rekeyed)
+            ? [removeSource(clip.originalObjectKey)]
+            : []),
+        ];
+      })
       .map((operation) => operation.catch(() => {})),
   );
   await rm(projDir(id), { recursive: true, force: true });

@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
@@ -2015,9 +2015,13 @@ uploadRelayApp.post("/", async (c) => {
     const store = view.active === "direct" ? serverStore() : null;
     if (store?.direct) {
       const key = `review-uploads/${uid}/source`;
-      // ponytail: a browser that never completes leaves the bucket's multipart upload open; the bucket's lifecycle rule must clear it
       const started = await store.direct.start(key, init.total, { contentType: init.mime });
-      await startUpload<UploadInit>(uploadDir(uid), { ...init, partSize: started.partSize, direct: { key, uploadId: started.uploadId } });
+      try {
+        await startUpload<UploadInit>(uploadDir(uid), { ...init, partSize: started.partSize, direct: { key, uploadId: started.uploadId } });
+      } catch (e) {
+        await store.direct.abort(key, started.uploadId).catch(() => {});
+        throw e;
+      }
       return c.json({ id: uid, relay: "direct", partSize: started.partSize, urls: started.urls });
     }
     await startUpload<UploadInit>(uploadDir(uid), init);
@@ -2025,6 +2029,25 @@ uploadRelayApp.post("/", async (c) => {
   } finally {
     res.release();
   }
+});
+
+/** Aborts any open bucket multipart upload or plug-in relay session for `uid` and removes its local upload folder. */
+export async function abandonRelayUpload(uid: string, state?: UploadInit | null): Promise<void> {
+  const current = state === undefined ? await readUploadState<UploadInit>(uploadDir(uid)) : state;
+  if (current?.relay) await pluginRelay(current.relay.id)?.abandon(current.relay.vid).catch(() => {});
+  if (current?.direct) await serverStore()?.direct?.abort(current.direct.key, current.direct.uploadId).catch(() => {});
+  await rm(uploadDir(uid), { recursive: true, force: true }).catch(() => {});
+}
+
+uploadRelayApp.delete("/:uid", async (c) => {
+  const uid = c.req.param("uid");
+  const user = c.get("user");
+  const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
+  if (!state || (state.owner !== user.username && user.role !== "admin")) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  await abandonRelayUpload(uid, state);
+  return c.json({ ok: true });
 });
 
 uploadRelayApp.get("/:uid/parts", async (c) => {
@@ -2079,12 +2102,18 @@ uploadRelayApp.post("/:uid/complete", async (c) => {
   } catch (e) {
     return c.json({ error: `The bucket did not finish the upload: ${e instanceof Error ? e.message : String(e)}` }, 400);
   }
-  return finishUpload(c, state, async (dest) => {
-    // ponytail: the object is copied from the bucket cache, so a large video takes its size twice on this disk for a moment
-    await copyFile(await store.localCopy(direct.key), dest);
+  let cleaned = false;
+  const res = await finishUpload(c, state, async (dest) => {
+    await linkOrCopy(await store.localCopy(direct.key), dest);
     await store.delete(direct.key);
     await rm(uploadDir(uid), { recursive: true, force: true });
+    cleaned = true;
   });
+  if (!cleaned) {
+    await store.delete(direct.key).catch(() => {});
+    await rm(uploadDir(uid), { recursive: true, force: true }).catch(() => {});
+  }
+  return res;
 });
 
 /** The library a Review video's copy is in (toLibrary: its workspace's), where its Finals piece goes; else the account's first. */
@@ -2677,6 +2706,20 @@ export async function purgeReviewAsset(id: string): Promise<boolean> {
   return true;
 }
 
+/** Removes Review upload sessions left idle past UPLOAD_DAYS, aborting any open direct bucket or plug-in relay uploads. */
+export async function purgeStaleUploads(now = Date.now()): Promise<number> {
+  const stale = now - UPLOAD_DAYS * 86_400_000;
+  let removed = 0;
+  for (const uid of await readdir(path.join(ROOT, "uploads")).catch(() => [] as string[])) {
+    const st = await stat(uploadDir(uid)).catch(() => null);
+    if (UUID.test(uid) && st && st.mtimeMs < stale) {
+      await abandonRelayUpload(uid);
+      removed++;
+    }
+  }
+  return removed;
+}
+
 /** The trash empties itself after TRASH_DAYS; an upload nobody resumed goes after UPLOAD_DAYS. */
 async function purgeTrash(): Promise<void> {
   const cutoff = Date.now() - TRASH_DAYS * 86_400_000;
@@ -2687,15 +2730,7 @@ async function purgeTrash(): Promise<void> {
       await syncLibrary(id);
     }
   }
-  const stale = Date.now() - UPLOAD_DAYS * 86_400_000;
-  for (const uid of await readdir(path.join(ROOT, "uploads")).catch(() => [] as string[])) {
-    const st = await stat(uploadDir(uid)).catch(() => null);
-    if (UUID.test(uid) && st && st.mtimeMs < stale) {
-      const relay = (await readUploadState<UploadInit>(uploadDir(uid)))?.relay;
-      if (relay) await pluginRelay(relay.id)?.abandon(relay.vid).catch(() => {});
-      await rm(uploadDir(uid), { recursive: true, force: true });
-    }
-  }
+  await purgeStaleUploads();
 }
 void purgeTrash().catch(() => {});
 setInterval(() => void purgeTrash().catch(() => {}), 6 * 3600_000).unref();

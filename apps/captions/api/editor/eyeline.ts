@@ -112,22 +112,136 @@ export async function modelBytes(m: ModelSpec): Promise<Uint8Array> {
   return bytes;
 }
 
-// ponytail: kept loaded for the server's life (a few MB, SFace 37); give them back on idle if memory ever matters
-const sessions = new Map<string, Promise<InferenceSession>>();
-const loaded = (m: ModelSpec) => {
-  let s = sessions.get(m.url);
-  if (!s) {
-    s = (async () => {
-      const ort = await import("onnxruntime-node");
-      return ort.InferenceSession.create(await modelBytes(m), { executionProviders: ["cpu"], intraOpNumThreads: 2, interOpNumThreads: 1 });
-    })();
-    sessions.set(m.url, s);
-    s.catch(() => sessions.delete(m.url));
-  }
-  return s;
-};
-export const faceModel = () => loaded(YUNET);
-export const idModel = () => loaded(SFACE);
+/** Idle window before loaded ONNX face models are released back to memory (10 minutes). */
+export const EYELINE_IDLE_MS = 10 * 60 * 1000;
+
+export interface PoolSession {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  run(...args: any[]): Promise<any>;
+  release(): Promise<void>;
+}
+
+interface SessionEntry<T extends PoolSession> {
+  promise: Promise<T>;
+  session?: T;
+  inFlight: number;
+  released: boolean;
+  disposed: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Caches loaded ONNX sessions by model URL and releases them after `idleMs` of inactivity via an `.unref()` timer.
+ * In-flight `run()` calls finish before the underlying session is released, and subsequent calls reload transparently.
+ */
+export function createModelPool<T extends PoolSession>(
+  load: (m: ModelSpec) => Promise<T>,
+  idleMs = EYELINE_IDLE_MS,
+) {
+  const entries = new Map<string, SessionEntry<T>>();
+
+  const dispose = async (entry: SessionEntry<T>): Promise<void> => {
+    if (entry.disposed) return;
+    entry.disposed = true;
+    const raw = entry.session ?? (await entry.promise.catch(() => undefined));
+    await Promise.resolve(raw?.release?.()).catch(() => {});
+  };
+
+  const arm = (url: string, entry: SessionEntry<T>) => {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    if (entry.released || entry.inFlight > 0 || idleMs <= 0) return;
+    entry.timer = setTimeout(() => {
+      void releaseEntry(url, entry);
+    }, idleMs);
+    entry.timer.unref?.();
+  };
+
+  const releaseEntry = async (url: string, entry: SessionEntry<T>): Promise<void> => {
+    if (entries.get(url) === entry) entries.delete(url);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    entry.released = true;
+    if (entry.inFlight === 0) await dispose(entry);
+  };
+
+  const acquire = async (m: ModelSpec): Promise<{ entry: SessionEntry<T>; raw: T }> => {
+    let entry = entries.get(m.url);
+    if (!entry) {
+      const promise = load(m);
+      entry = { promise, inFlight: 0, released: false, disposed: false };
+      entries.set(m.url, entry);
+      const created = entry;
+      promise.then(
+        (s) => {
+          created.session = s;
+        },
+        () => {
+          if (entries.get(m.url) === created) entries.delete(m.url);
+        },
+      );
+    }
+    const raw = await entry.promise;
+    if (entry.released) return acquire(m);
+    return { entry, raw };
+  };
+
+  const wrap = (m: ModelSpec, initialEntry: SessionEntry<T>, initialRaw: T): T => {
+    let current = initialEntry;
+    let currentRaw = initialRaw;
+    return new Proxy(initialRaw, {
+      get(_target, prop) {
+        if (prop === "run") {
+          return async (...args: unknown[]) => {
+            if (current.released) {
+              const next = await acquire(m);
+              current = next.entry;
+              currentRaw = next.raw;
+            }
+            const active = current;
+            const raw = currentRaw;
+            if (active.timer) clearTimeout(active.timer);
+            active.timer = undefined;
+            active.inFlight++;
+            try {
+              return await raw.run(...args);
+            } finally {
+              active.inFlight--;
+              if (active.released && active.inFlight === 0) void dispose(active);
+              else if (active.inFlight === 0) arm(m.url, active);
+            }
+          };
+        }
+        const value = Reflect.get(currentRaw, prop, currentRaw);
+        return typeof value === "function" ? value.bind(currentRaw) : value;
+      },
+    });
+  };
+
+  const get = async (m: ModelSpec): Promise<T> => {
+    const { entry, raw } = await acquire(m);
+    arm(m.url, entry);
+    return wrap(m, entry, raw);
+  };
+
+  const release = async (): Promise<void> => {
+    const current = [...entries.entries()];
+    entries.clear();
+    await Promise.all(current.map(([url, entry]) => releaseEntry(url, entry)));
+  };
+
+  return { get, release, size: () => entries.size };
+}
+
+const modelPool = createModelPool<InferenceSession>(async (m) => {
+  const ort = await import("onnxruntime-node");
+  return ort.InferenceSession.create(await modelBytes(m), { executionProviders: ["cpu"], intraOpNumThreads: 2, interOpNumThreads: 1 });
+});
+
+export const faceModel = () => modelPool.get(YUNET);
+export const idModel = () => modelPool.get(SFACE);
+/** Releases any currently cached YuNet / SFace ONNX sessions; in-flight calls finish first and future calls reload transparently. */
+export const releaseEyelineModels = () => modelPool.release();
 
 /** One frame at `t` seconds, upright, fitted into the top-left of a 640×640 black canvas, as BGR 0..255 planes (the model's input). */
 function frameAt(src: string, t: number, signal?: AbortSignal): Promise<Float32Array> {

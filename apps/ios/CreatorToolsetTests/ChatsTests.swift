@@ -381,4 +381,18 @@ final class ChatsTests: XCTestCase {
         let asks = ChatRow(id: "/?chat=c9", route: .chat("c9"), title: "Clean up", detail: "", status: .approval, at: .distantPast)
         XCTAssertTrue(AppNotifications.notes([asks]).isEmpty)
     }
+
+    func testOpenedRowsArePrunedAboveTheCapWhileKeepingActiveAndNewestEntries() {
+        var opened: [String: Double] = [:]
+        for i in 1...10 { opened["row-\(i)"] = Double(i) }
+        // at or under cap: untouched
+        XCTAssertEqual(ChatsModel.pruneOpened(opened, active: ["row-1"], limit: 10), opened)
+        // over cap: every active row stays (even the oldest), plus the newest inactive ones up to the limit
+        let pruned = ChatsModel.pruneOpened(opened, active: ["row-1", "row-2"], limit: 5)
+        XCTAssertEqual(pruned.count, 5)
+        XCTAssertEqual(Set(pruned.keys), Set(["row-1", "row-2", "row-8", "row-9", "row-10"]))
+        // if active rows alone exceed the limit, all active rows are still preserved and inactive ones dropped
+        let manyActive = ChatsModel.pruneOpened(opened, active: ["row-1", "row-2", "row-3", "row-4"], limit: 3)
+        XCTAssertEqual(Set(manyActive.keys), Set(["row-1", "row-2", "row-3", "row-4"]))
+    }
 }

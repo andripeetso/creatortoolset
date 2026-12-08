@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -15,7 +15,7 @@ vi.mock("./library/db", async (importOriginal) => ({
 
 const dataDir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "relay-"));
 process.env.DATA_DIR = dataDir;
-const { readMeta, reviewJobsDone, uploadRelayApp } = await import("./review");
+const { purgeStaleUploads, readMeta, reviewJobsDone, uploadDir, uploadRelayApp } = await import("./review");
 // an upload's processing runs on after its request is answered: the folder goes when that has ended
 afterAll(async () => {
   await reviewJobsDone();
@@ -143,5 +143,82 @@ describe("upload relay: direct (server bucket)", () => {
     expect(view.active).toBe("chunked");
     const init = await read(app.request(RELAY, json({ name: "clip.mp4", size: 5 })));
     expect(init.relay).toBe("chunked");
+  });
+
+  it("aborts the bucket multipart upload on DELETE cancel and during stale upload cleanup", async () => {
+    const aborted: Array<{ key: string; uploadId: string }> = [];
+    let seq = 1;
+    fake.bucket = {};
+    fake.store = {
+      kind: "s3",
+      direct: {
+        start: async () => ({ uploadId: `u-${seq++}`, partSize: 6, urls: ["https://bucket.test/p1"] }),
+        complete: async () => {},
+        abort: async (key: string, uploadId: string) => void aborted.push({ key, uploadId }),
+      },
+      localCopy: async () => "",
+      delete: async () => {},
+    };
+
+    const first = await read(app.request(RELAY, json({ name: "cancel.mp4", size: 6 })));
+    expect(existsSync(uploadDir(first.id))).toBe(true);
+
+    // Non-owner cannot cancel another account's upload
+    const otherApp = new Hono<{ Variables: AuthVars }>();
+    otherApp.use("*", async (c, next) => {
+      c.set("user", { username: "stranger", role: "user", cloud: false, off: [] });
+      await next();
+    });
+    otherApp.route("/api/uploads/relay", uploadRelayApp);
+    expect((await otherApp.request(`${RELAY}/${first.id}`, { method: "DELETE" })).status).toBe(404);
+    expect(aborted).toEqual([]);
+
+    // Owner cancel aborts the multipart upload in the bucket and removes the local upload folder
+    const cancelled = await app.request(`${RELAY}/${first.id}`, { method: "DELETE" });
+    expect(cancelled.status).toBe(200);
+    expect(aborted).toEqual([{ key: `review-uploads/${first.id}/source`, uploadId: "u-1" }]);
+    expect(existsSync(uploadDir(first.id))).toBe(false);
+
+    // A browser that never completes is aborted when stale uploads are purged
+    const abandoned = await read(app.request(RELAY, json({ name: "abandoned.mp4", size: 6 })));
+    expect(existsSync(uploadDir(abandoned.id))).toBe(true);
+    const purged = await purgeStaleUploads(Date.now() + 30 * 86_400_000);
+    expect(purged).toBeGreaterThanOrEqual(1);
+    expect(aborted).toContainEqual({ key: `review-uploads/${abandoned.id}/source`, uploadId: "u-2" });
+    expect(existsSync(uploadDir(abandoned.id))).toBe(false);
+  });
+
+  it("hard-links from the bucket cache on direct complete instead of duplicating bytes on the same filesystem", async () => {
+    const cachedFile = path.join(dataDir, "bucket-cache-hardlink");
+    let cachedInode = 0;
+    let nlinkBeforeDelete = 0;
+    fake.bucket = {};
+    fake.store = {
+      kind: "s3",
+      direct: {
+        start: async () => ({ uploadId: "u-hl", partSize: 11, urls: ["https://bucket.test/p1"] }),
+        complete: async () => {},
+        abort: async () => {},
+      },
+      localCopy: async () => {
+        writeFileSync(cachedFile, "hello world");
+        cachedInode = statSync(cachedFile).ino;
+        return cachedFile;
+      },
+      delete: async () => {
+        nlinkBeforeDelete = statSync(cachedFile).nlink;
+        rmSync(cachedFile, { force: true });
+      },
+    };
+
+    const init = await read(app.request(RELAY, json({ name: "big.mp4", size: 11 })));
+    const done = await app.request(`${RELAY}/${init.id}/complete`, json({ parts: [{ number: 1, etag: "e1" }] }));
+    expect(done.status).toBe(200);
+    const asset = (await done.json()) as { id: string };
+    const dest = path.join(dataDir, "review", asset.id, "v1", "source");
+    // Hard-linked before the cache entry was unlinked, so both pointed to the same inode (no double disk usage)
+    expect(nlinkBeforeDelete).toBe(2);
+    expect(statSync(dest).ino).toBe(cachedInode);
+    expect(existsSync(cachedFile)).toBe(false);
   });
 });

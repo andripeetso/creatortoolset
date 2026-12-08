@@ -44,6 +44,7 @@ import { patchRange, viewRange } from "@/lib/design/runs";
 import { useOwnFonts } from "@/lib/design/own-fonts";
 import { cn } from "@/lib/utils";
 import { lookOf, styled, unlinked, withLook, type Look } from "@/lib/design/styles";
+import { PictureObjectUrls, referencedPictures } from "@/lib/design/object-urls";
 import { DesignStylesContext } from "@/components/design/StylesSection";
 
 /**
@@ -182,6 +183,12 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   const [dropper, setDropper] = useState<{ take: (hex: string) => void } | null>(null);
   const [version, setVersion] = useState(0);
   const loaded = useRef<Loaded>(new Map()).current;
+  const objectUrls = useRef<PictureObjectUrls>(new PictureObjectUrls());
+  useEffect(() => {
+    const urls = new PictureObjectUrls();
+    objectUrls.current = urls;
+    return () => urls.dispose(loaded);
+  }, [loaded]);
   const frame = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState<{ w: number; h: number } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -320,6 +327,18 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
       img.src = pictureUrl(design.id, src);
     }
   }, [pages, design, loaded]);
+
+  // revoke locally created object URLs once no active layer, live drag, or undo/redo entry still references them
+  useEffect(() => {
+    if (!hist || !objectUrls.current.size) return;
+    const allPages: Page[] = [
+      ...hist.past.flatMap((d) => d.pages),
+      ...hist.now.pages,
+      ...hist.future.flatMap((d) => d.pages),
+      ...(live ?? []),
+    ];
+    objectUrls.current.prune(referencedPictures(allPages), loaded);
+  }, [hist, live, loaded]);
 
   /**
    * What the server has of this design, as far as this window knows: the frames as they were last read from it or
@@ -963,54 +982,64 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     setError(null);
     const space = alone ? DESIGN_LIMITS.loose - latest.current.filter((p) => p.loose).length : files.length;
     if (space < files.length) setError(`A canvas holds at most ${DESIGN_LIMITS.loose} pieces outside its frames`);
+    const urls = objectUrls.current;
+    const pinned: string[] = [];
     const got: { picture: string; w: number; h: number }[] = [];
-    for (const file of files.slice(0, Math.max(0, space))) {
-      const url = URL.createObjectURL(file);
-      const img = new Image();
-      img.src = url;
-      try {
-        await img.decode();
-      } catch {
-        URL.revokeObjectURL(url);
-        setError(`${file.name} could not be read`);
-        continue;
+    try {
+      for (const file of files.slice(0, Math.max(0, space))) {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.src = url;
+        try {
+          await img.decode();
+        } catch {
+          URL.revokeObjectURL(url);
+          setError(`${file.name} could not be read`);
+          continue;
+        }
+        const picture = pictureId(file);
+        if (!urls.track(picture, url, { pin: true })) return;
+        pinned.push(picture);
+        loaded.set(picture, img);
+        got.push({ picture, w: img.naturalWidth, h: img.naturalHeight });
+        // sent before any save that names it: a save naming a picture the server does not have yet would lose it.
+        // The design is newer by this picture alone when this window knew it just before: it goes on from the new stamp
+        saving.current = saving.current.then(() =>
+          addPicture(design.id, file, picture, (updatedAt, was) => void (server.current.at === was && (server.current = { ...server.current, at: updatedAt }))).then(
+            () => {},
+            (e) => {
+              setError(`${file.name}: ${message(e)}`);
+              setDesign((d) => (d ? { ...d, pictures: d.pictures.filter((x) => x !== picture) } : d));
+              change((all) => all.map((p) => ({ ...p, layers: mapLayers(p.layers, (l) => (l.type === "image" && l.picture === picture ? null : l)) })));
+            },
+          ),
+        );
       }
-      // ponytail: the file's address stays open while the page does, as what the picture is drawn from
-      const picture = pictureId(file);
-      loaded.set(picture, img);
-      got.push({ picture, w: img.naturalWidth, h: img.naturalHeight });
-      // sent before any save that names it: a save naming a picture the server does not have yet would lose it.
-      // The design is newer by this picture alone when this window knew it just before: it goes on from the new stamp
-      saving.current = saving.current.then(() =>
-        addPicture(design.id, file, picture, (updatedAt, was) => void (server.current.at === was && (server.current = { ...server.current, at: updatedAt }))).then(
-          () => {},
-          (e) => {
-            setError(`${file.name}: ${message(e)}`);
-            setDesign((d) => (d ? { ...d, pictures: d.pictures.filter((x) => x !== picture) } : d));
-            change((all) => all.map((p) => ({ ...p, layers: mapLayers(p.layers, (l) => (l.type === "image" && l.picture === picture ? null : l)) })));
-          },
-        ),
-      );
+      if (!got.length) return;
+      setDesign((d) => (d ? { ...d, pictures: [...d.pictures, ...got.map((g) => g.picture)] } : d));
+      if (alone) {
+        const fresh = pictureFrames(got, spot.x, spot.y, got.map((_, n) => `p${Date.now().toString(36)}${n}`)).map((p) => ({ ...p, loose: true as const }));
+        const from = latest.current.length;
+        change((all) => [...all, ...fresh]);
+        setTool("move");
+        pick(from, fresh[0]!.layers.map((l) => l.id));
+        return;
+      }
+      // at most 60 % of the frame's width, in the picture's own shape; at the point they were let go, else in the middle
+      const made = got.map((g) => {
+        const w = Math.round(Math.min(f!.w * 0.6, g.w));
+        return { picture: g.picture, w, h: Math.round((w * g.h) / g.w) };
+      });
+      const cx = drop ? drop.x - f!.x : f!.w / 2;
+      const cy = drop ? drop.y - f!.y : f!.h / 2;
+      // onto the frame it was started on, as that frame is by now; several step down and to the right
+      const placed = put(latest.current.findIndex((p) => p.id === onto), made.length, (ids) => made.map((m, n) => ({ id: ids[n]!, type: "image", picture: m.picture, fit: "cover", x: Math.round(cx - m.w / 2) + n * 24, y: Math.round(cy - m.h / 2) + n * 24, w: m.w, h: m.h })));
+      if (!placed) {
+        for (const p of pinned) urls.revokePicture(p, loaded);
+      }
+    } finally {
+      for (const p of pinned) urls.unpin(p);
     }
-    if (!got.length) return;
-    setDesign((d) => (d ? { ...d, pictures: [...d.pictures, ...got.map((g) => g.picture)] } : d));
-    if (alone) {
-      const fresh = pictureFrames(got, spot.x, spot.y, got.map((_, n) => `p${Date.now().toString(36)}${n}`)).map((p) => ({ ...p, loose: true as const }));
-      const from = latest.current.length;
-      change((all) => [...all, ...fresh]);
-      setTool("move");
-      pick(from, fresh[0]!.layers.map((l) => l.id));
-      return;
-    }
-    // at most 60 % of the frame's width, in the picture's own shape; at the point they were let go, else in the middle
-    const made = got.map((g) => {
-      const w = Math.round(Math.min(f!.w * 0.6, g.w));
-      return { picture: g.picture, w, h: Math.round((w * g.h) / g.w) };
-    });
-    const cx = drop ? drop.x - f!.x : f!.w / 2;
-    const cy = drop ? drop.y - f!.y : f!.h / 2;
-    // onto the frame it was started on, as that frame is by now; several step down and to the right
-    put(latest.current.findIndex((p) => p.id === onto), made.length, (ids) => made.map((m, n) => ({ id: ids[n]!, type: "image", picture: m.picture, fit: "cover", x: Math.round(cx - m.w / 2) + n * 24, y: Math.round(cy - m.h / 2) + n * 24, w: m.w, h: m.h })));
   };
   /** Files held over the page: the canvas shows that it takes them. */
   const [dropping, setDropping] = useState(false);

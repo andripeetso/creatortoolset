@@ -79,6 +79,60 @@ final class ServerTests: XCTestCase {
         XCTAssertNotNil(freeBytes(folder.appendingPathComponent("not/made/yet")))   // the nearest existing folder's disk
     }
 
+    func testFolderStatsAndCopyDataFolderSkipCachesRecreateEmptyDirsAndPreserveSymlinks() throws {
+        let fm = FileManager.default
+        let from = try scratch()
+        let dest = try scratch()
+        defer {
+            try? fm.removeItem(at: from)
+            try? fm.removeItem(at: dest)
+        }
+
+        // Real data (must be copied)
+        try fm.createDirectory(at: from.appendingPathComponent("library"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: from.appendingPathComponent("editor/cache"), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 10).write(to: from.appendingPathComponent("users.json"))
+        try Data(repeating: 2, count: 32).write(to: from.appendingPathComponent("library/library.db"))
+        try Data(repeating: 3, count: 20).write(to: from.appendingPathComponent("editor/cache/analysis.json"))
+
+        // Symlinks (must stay symlinks, never dereferenced)
+        try fm.createSymbolicLink(atPath: from.appendingPathComponent("latest").path, withDestinationPath: "users.json")
+        try fm.createSymbolicLink(atPath: from.appendingPathComponent("library/link").path, withDestinationPath: "library.db")
+
+        // Disposable caches (must be skipped, with empty dirs recreated at destination)
+        try fm.createDirectory(at: from.appendingPathComponent("library/cache/nested"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: from.appendingPathComponent("library/scratch"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: from.appendingPathComponent("scratch"), withIntermediateDirectories: true)
+        try Data(repeating: 4, count: 1000).write(to: from.appendingPathComponent("library/cache/thumb.jpg"))
+        try Data(repeating: 5, count: 2000).write(to: from.appendingPathComponent("library/cache/nested/proxy.mp4"))
+        try Data(repeating: 6, count: 500).write(to: from.appendingPathComponent("library/scratch/tmp.wav"))
+        try Data(repeating: 7, count: 400).write(to: from.appendingPathComponent("scratch/job.tmp"))
+
+        let expected = folderStats(from, skipping: moveSkippedCaches)
+        XCTAssertEqual(expected, FolderStats(files: 3, bytes: 62))
+        XCTAssertEqual(folderStats(from), FolderStats(files: 7, bytes: 3962))
+
+        XCTAssertTrue(copyDataFolder(from: from, to: dest, skipping: moveSkippedCaches, expected: expected))
+        XCTAssertEqual(folderStats(dest), expected)
+
+        // Real data and non-skipped editor/cache arrived intact
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("users.json")), Data(repeating: 1, count: 10))
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("library/library.db")), Data(repeating: 2, count: 32))
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("editor/cache/analysis.json")), Data(repeating: 3, count: 20))
+
+        // Skipped cache directories exist at destination and are empty
+        for rel in moveSkippedCaches {
+            let dir = dest.appendingPathComponent(rel)
+            var isDir: ObjCBool = false
+            XCTAssertTrue(fm.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue, "\(rel) should be recreated as a directory")
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: dir.path), [], "\(rel) should be empty")
+        }
+
+        // Symlinks preserved as symlinks
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dest.appendingPathComponent("latest").path), "users.json")
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dest.appendingPathComponent("library/link").path), "library.db")
+    }
+
     func testTheRunnersFolderFollowsTheDataFolderForTheServerHere() {
         let data = URL(fileURLWithPath: "/Volumes/Footage/data")
         XCTAssertEqual(relayFolder(for: URL(string: "http://127.0.0.1:43128")!, localData: data).path, "/Volumes/Footage/data/relay")

@@ -592,6 +592,10 @@ final class ChatsModel: ObservableObject {
                 loaded = true
                 loadedAt = Date()
                 rebuild()
+                if opened.count > Self.maxOpened {
+                    opened = Self.pruneOpened(opened, active: Set(rows.map(\.id)))
+                    UserDefaults.standard.set(opened, forKey: "chats.opened")
+                }
                 DiskCache.write("chats-\(api.cacheKey)", ChatList.merge(videos: seen, others: fresh).map(SavedRow.init))
                 Task { await Workspaces.shared.look() }
             } catch {
@@ -617,10 +621,29 @@ final class ChatsModel: ObservableObject {
     }
     #endif
 
+    /// Upper bound on tracked opened-row timestamps stored in UserDefaults.
+    nonisolated static let maxOpened = 200
+
+    /// Prunes `opened` once it exceeds `limit`: keeps every active row currently on screen, plus the newest
+    /// remaining entries up to `limit` (if active rows alone exceed `limit`, all active rows are preserved).
+    nonisolated static func pruneOpened(_ opened: [String: Double], active: Set<String>, limit: Int = maxOpened) -> [String: Double] {
+        guard opened.count > limit else { return opened }
+        var kept = opened.filter { active.contains($0.key) }
+        let room = limit - kept.count
+        if room > 0 {
+            let recent = opened
+                .filter { !active.contains($0.key) }
+                .sorted { $0.value > $1.value }
+                .prefix(room)
+            for (k, v) in recent { kept[k] = v }
+        }
+        return kept
+    }
+
     private func markOpened(_ id: String) {
         guard rows.contains(where: { $0.id == id }) else { return }
-        // ponytail: one small entry per thing ever opened, never pruned; prune to the rows on screen if it grows
         opened[id] = Date().timeIntervalSince1970
+        opened = Self.pruneOpened(opened, active: Set(rows.map(\.id)))
         UserDefaults.standard.set(opened, forKey: "chats.opened")
         rebuild()
     }

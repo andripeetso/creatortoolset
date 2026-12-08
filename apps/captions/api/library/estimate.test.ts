@@ -8,9 +8,17 @@ vi.mock("../ai-complete", async (real) => {
   return { ...m, aiFor: vi.fn(() => ({ only: ["mac"] })) };
 });
 
-// the versions a plug-in's computer work is still making ready (Face Blur's blurred copies)
-const preparing = vi.hoisted(() => ({ ids: [] as { versionId: string; running?: true; waiting?: true; failed?: true }[] }));
-vi.mock("../lib/plugin", async (real) => ({ ...(await real<typeof import("../lib/plugin")>()), pluginDeviceJobs: () => [{ preparing: () => preparing.ids }] }));
+// the versions a plug-in's computer work is still making ready (Face Blur's blurred copies, or custom slots in tests)
+type MockPreparingItem = { versionId: string; running?: true; waiting?: true; failed?: true };
+type MockPluginSlot = { kind?: string; label?: string; displayName?: string; name?: string; preparing?: (libraryId: string) => MockPreparingItem[] };
+const preparing = vi.hoisted(() => ({
+  ids: [] as MockPreparingItem[],
+  slots: null as MockPluginSlot[] | null,
+}));
+vi.mock("../lib/plugin", async (real) => ({
+  ...(await real<typeof import("../lib/plugin")>()),
+  pluginDeviceJobs: () => preparing.slots ?? [{ preparing: () => preparing.ids }],
+}));
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
@@ -21,9 +29,25 @@ delete process.env.ANTHROPIC_API_KEY;
 process.env.DEEPGRAM_API_KEY = "dg-test";
 const { libraryDb } = await import("./db");
 const { claimJob, enqueueJob, folderWalks, watchedFolders } = await import("./jobs");
-const { estimate, libraryStatus, progress } = await import("./estimate");
-const { describeSlot } = await import("./describe");
+const {
+  clearEstimateState,
+  estimate,
+  FILE_STEP_PROFILES,
+  getTranscriptionRateOverride,
+  libraryStatus,
+  makeCost,
+  paceMetricKey,
+  pluginSlotLabel,
+  progress,
+  recordEstimateSample,
+  reloadEstimateState,
+  setTranscriptionRateOverride,
+  TRANSCRIPTION_PRICING,
+  transcriptionRatePerMinute,
+} = await import("./estimate");
+const { DESCRIBE_LABEL, describeSlot } = await import("./describe");
 const { holdForLimit, releaseLimit, tick } = await import("./worker");
+const { watchUsdPerHour } = await import("./timeline");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -490,3 +514,367 @@ describe("parallel lanes", () => {
     }
   });
 });
+
+describe("Wave 4 estimate accuracy fixes", () => {
+  // Dedicated clean library with 4 ready 60 s / 30 MB clips so footageOf() and FRESH job queries are unaffected by earlier tests
+  d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_w4', 'local', 'W4', 'local', '{"describe":true,"look":true}', 1)`).run();
+  for (const i of [1, 2, 3, 4]) {
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_w4', 'video', ?, ?, 'local', 1)").run(`wa${i}`, `clip-${i}`, `wv${i}`);
+    d.prepare(
+      `INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at)
+       VALUES (?, ?, 1, 'k', 30000000, ?, '{"duration":60,"vcodec":"h264"}', 'ready', 'local', 1)`,
+    ).run(`wv${i}`, `wa${i}`, `ws${i}`);
+  }
+
+  it("persists learned rolling job durations and costs across restarts instead of falling back to cold guesses", async () => {
+    clearEstimateState();
+    process.env.CT_LOCAL = "1";
+    try {
+      // Under MIN_RUNS (2 samples): embed remains unmeasured (falls back to cold 2 s guess)
+      recordEstimateSample({ type: "pace", key: "embed", seconds: 6 });
+      recordEstimateSample({ type: "pace", key: "embed", seconds: 8 });
+      const cold = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000 });
+      expect(cold.steps.find((s) => s.step === "embed")).toMatchObject({ route: "device", seconds: 20, measured: false });
+
+      // 3rd sample reaches MIN_RUNS -> rolling average is (6 + 8 + 10) / 3 = 8 s/clip
+      recordEstimateSample({ type: "pace", key: "embed", seconds: 10 });
+      // Also persist 3 pace + 3 cost samples for describe (provider) = 15 s and $0.12 each
+      const descPaceKey = paceMetricKey("describe", { table: "descriptions", provider: "anthropic", not: true });
+      for (const s of [12, 15, 18]) recordEstimateSample({ type: "pace", key: descPaceKey, seconds: s });
+      for (const usd of [0.1, 0.12, 0.14]) recordEstimateSample({ type: "cost", label: DESCRIBE_LABEL, usd });
+
+      // Simulate a full server restart (clear in-memory cache and re-read from DATA_DIR/library/estimate-state.json)
+      reloadEstimateState();
+
+      const warm = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000 });
+      expect(warm.steps.find((s) => s.step === "embed")).toMatchObject({ route: "device", seconds: 80, measured: true });
+      expect(warm.steps.find((s) => s.step === "describe")!.usd).toBeCloseTo(10 * 0.12, 5);
+      expect(warm.steps.find((s) => s.step === "describe")!.seconds).toBeCloseTo((10 * 15) / 3, 5);
+      expect(warm.steps.find((s) => s.step === "describe")!.measured).toBe(true);
+
+      // Rolling window stays bounded to 200 samples
+      const dgKey = paceMetricKey("transcribe", { table: "transcripts", provider: "deepgram" });
+      for (let i = 0; i < 250; i++) recordEstimateSample({ type: "pace", key: dgKey, seconds: i < 50 ? 100 : 12 });
+      reloadEstimateState();
+      const bounded = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
+      // Last 200 samples are all 12 s; transcripts lane size is 8, so 8 clips = 12 s
+      expect(bounded.steps.find((s) => s.step === "transcript")).toMatchObject({ route: "deepgram", measured: true });
+      expect(bounded.steps.find((s) => s.step === "transcript")!.seconds).toBeCloseTo(12, 4);
+    } finally {
+      delete process.env.CT_LOCAL;
+      clearEstimateState();
+    }
+  });
+
+  it("retains DB-measured pace across restarts even if DB job history is pruned", async () => {
+    clearEstimateState();
+    d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
+    d.prepare("DELETE FROM transcripts").run();
+    try {
+      // Insert 3 done deepgram transcribe jobs at 9 s each, let estimate() learn & persist them
+      for (const v of ["wv1", "wv2", "wv3"]) {
+        d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at) VALUES ('lib_w4', ?, 'transcribe', 'done', 'local', 0, 9000)").run(v);
+        d.prepare("INSERT INTO transcripts (version_id, provider, language, text, segments, created_at) VALUES (?, 'deepgram', 'en', '', '[]', 1)").run(v);
+      }
+      const before = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
+      expect(before.steps.find((s) => s.step === "transcript")).toMatchObject({ route: "deepgram", measured: true });
+      expect(before.steps.find((s) => s.step === "transcript")!.seconds).toBeCloseTo(9, 4);
+
+      // Prune DB job rows and simulate restart
+      d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
+      d.prepare("DELETE FROM transcripts").run();
+      reloadEstimateState();
+
+      const afterRestart = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
+      expect(afterRestart.steps.find((s) => s.step === "transcript")).toMatchObject({ route: "deepgram", measured: true });
+      expect(afterRestart.steps.find((s) => s.step === "transcript")!.seconds).toBeCloseTo(9, 4);
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE kind = 'transcribe'").run();
+      d.prepare("DELETE FROM transcripts").run();
+      clearEstimateState();
+    }
+  });
+
+  it("uses exported versioned transcription pricing table with per-account, library setting, and explicit rate overrides", async () => {
+    clearEstimateState();
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_rate', 'local', 'R', 'local', '{"describe":false}', 1)`).run();
+    try {
+      expect(TRANSCRIPTION_PRICING.version).toBeTruthy();
+      expect(TRANSCRIPTION_PRICING.perMinuteUsd).toEqual({ deepgram: 0.0043, openai: 0.006 });
+      expect(transcriptionRatePerMinute("deepgram")).toBe(0.0043);
+      expect(transcriptionRatePerMinute("openai")).toBe(0.006);
+
+      // Per-account override persists across restart and applies to estimate() & makeCost()
+      setTranscriptionRateOverride("local", "deepgram", 0.0025);
+      reloadEstimateState();
+      expect(getTranscriptionRateOverride("local", "deepgram")).toBe(0.0025);
+      const acctEst = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000 });
+      expect(acctEst.steps.find((s) => s.step === "transcript")!.usd).toBeCloseTo(10 * 0.0025, 6);
+      const acctMake = await makeCost("lib_w4", "local", "transcribe", 10, 60);
+      expect(acctMake.usd).toBeCloseTo(10 * 0.0025, 6);
+
+      // Library setting overrides per-account rate
+      d.prepare(`UPDATE libraries SET settings = '{"describe":false,"transcriptionRates":{"deepgram":0.0015}}' WHERE id = 'lib_rate'`).run();
+      expect(transcriptionRatePerMinute("deepgram", { db: d, libraryId: "lib_rate", username: "local" })).toBe(0.0015);
+      const libMake = await makeCost("lib_rate", "local", "transcribe", 10, 60);
+      expect(libMake.usd).toBeCloseTo(10 * 0.0015, 6);
+
+      // Direct drop override wins over library setting
+      const directEst = await estimate("lib_rate", "local", {
+        clips: 10,
+        bytes: 10 * 1.5e6 * 60,
+        transcriptionRates: { deepgram: 0.001 },
+      });
+      expect(directEst.steps.find((s) => s.step === "transcript")!.usd).toBeCloseTo(10 * 0.001, 6);
+
+      // Clearing per-account override falls back to list price
+      setTranscriptionRateOverride("local", "deepgram", null);
+      expect(getTranscriptionRateOverride("local", "deepgram")).toBeUndefined();
+      expect(transcriptionRatePerMinute("deepgram", { username: "local" })).toBe(0.0043);
+    } finally {
+      setTranscriptionRateOverride("local", "deepgram", null);
+      d.prepare("DELETE FROM libraries WHERE id = 'lib_rate'").run();
+      clearEstimateState();
+    }
+  });
+
+  it("excludes confirmed talking takes from shot descriptions when known while preserving the conservative bound when unknown", async () => {
+    const unknown = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000 });
+    const unknownLook = unknown.steps.find((s) => s.step === "look")!;
+    expect(unknownLook.route).toBe("provider");
+    expect(unknownLook.usd).toBeGreaterThan(0);
+
+    // 6 of 10 videos are confirmed talking takes -> only 4 videos get shot descriptions
+    const partial = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000, talking: 6 });
+    const partialLook = partial.steps.find((s) => s.step === "look")!;
+    expect(partialLook.usd).toBeCloseTo(unknownLook.usd * 0.4, 5);
+    expect(partialLook.seconds).toBeCloseTo(unknownLook.seconds * 0.4, 5);
+
+    // All 10 videos are confirmed talking takes -> look step is off / $0
+    const allTalking = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 30_000_000, talking: 10 });
+    expect(allTalking.steps.find((s) => s.step === "look")).toMatchObject({ route: "off", usd: 0, seconds: 0 });
+
+    // Per-item metadata: 1 talking take (roll "a"), 1 short clip (<= LOOK_MIN_S), 1 long B-roll (roll "b", 60 s), plus 1 unclassified video (60 s conservative bound) -> 2 eligible
+    const withItems = await estimate("lib_w4", "local", {
+      clips: 4,
+      bytes: 4 * 30_000_000,
+      items: [
+        { roll: "a", durationS: 60 },
+        { roll: "b", durationS: 5 },
+        { roll: "b", durationS: 60 },
+      ],
+    });
+    const fourUnknown = await estimate("lib_w4", "local", { clips: 4, bytes: 4 * 30_000_000 });
+    expect(withItems.steps.find((s) => s.step === "look")!.usd).toBeCloseTo(fourUnknown.steps.find((s) => s.step === "look")!.usd * 0.5, 5);
+
+    // At Max effort (lookTalking: true), confirmed talking takes ARE still included in shot descriptions
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_max', 'local', 'Max', 'local', '{"describe":true,"look":true,"lookTalking":true}', 1)`).run();
+    try {
+      const maxAll = await estimate("lib_max", "local", { clips: 4, bytes: 4 * 60 * 1.5e6 });
+      const maxTalking = await estimate("lib_max", "local", { clips: 4, bytes: 4 * 60 * 1.5e6, talking: 4 });
+      expect(maxTalking.steps.find((s) => s.step === "look")!.usd).toBeCloseTo(maxAll.steps.find((s) => s.step === "look")!.usd, 5);
+    } finally {
+      d.prepare("DELETE FROM libraries WHERE id = 'lib_max'").run();
+    }
+  });
+
+  it("prices sound-only files with an explicit audio-only file profile excluding proxy, thumb, and fingerprint", async () => {
+    clearEstimateState();
+    expect(FILE_STEP_PROFILES.audio).toEqual(["probe", "wave"]);
+    expect(FILE_STEP_PROFILES.video).toEqual(["probe", "thumb", "wave", "fingerprint", "proxy"]);
+
+    // Cold guesses: probe=1s, wave=3s -> 4s per audio clip; thumb=2s, fingerprint=1s -> +3s for video (7s without proxy)
+    // files lane size = 1
+    const pureAudio = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 1_000_000, audio: 10, audioBytes: 10 * 1_000_000, music: true });
+    const audioFilesStep = pureAudio.steps.find((s) => s.step === "files")!;
+    expect(audioFilesStep.seconds).toBeCloseTo(10 * (1 + 3), 5);
+    expect(audioFilesStep.measured).toBe(false);
+
+    // Mixed drop (5 videos without proxy + 5 audio): 5*(1+2+3+1) + 5*(1+3) = 55s
+    const mixed = await estimate("lib_w4", "local", { clips: 10, bytes: 5 * 30_000_000 + 5 * 1_000_000, audio: 5, audioBytes: 5 * 1_000_000 });
+    expect(mixed.steps.find((s) => s.step === "files")!.seconds).toBeCloseTo(5 * 7 + 5 * 4, 5);
+
+    // Measuring ONLY probe & wave makes pure audio drop measured=true (even without thumb/fingerprint runs)
+    try {
+      for (let i = 0; i < 3; i++) {
+        recordEstimateSample({ type: "pace", key: "probe", seconds: 0.5 });
+        recordEstimateSample({ type: "pace", key: "wave", seconds: 1.5 });
+      }
+      const measuredAudio = await estimate("lib_w4", "local", { clips: 10, bytes: 10 * 1_000_000, audio: 10, audioBytes: 10 * 1_000_000, music: true });
+      expect(measuredAudio.steps.find((s) => s.step === "files")).toMatchObject({ seconds: 10 * 2, measured: true });
+    } finally {
+      clearEstimateState();
+    }
+  });
+
+  it("includes timeline hourly cost alongside shot descriptions in Medium-and-up unanalyzed hourUsd without double-counting", async () => {
+    const { saveMyKey } = await import("../my-keys");
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_med', 'local', 'Med', 'local', '{"describe":true,"look":true,"lookLevel":"standard","timeline":false}', 1)`).run();
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_high', 'local', 'High', 'local', '{"describe":true,"look":true,"lookLevel":"standard","timeline":true,"timelineModel":"gemini-3.8-flash"}', 1)`).run();
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_agy', 'local', 'Agy', 'local', '{"describe":true,"look":true,"lookLevel":"standard","timeline":true,"timelineModel":"antigravity"}', 1)`).run();
+    try {
+      const timelineUsd = watchUsdPerHour("standard", "gemini-3.8-flash");
+      expect(timelineUsd).toBeGreaterThan(0);
+
+      // Medium (timeline off): shot descriptions alone
+      const med = await estimate("lib_med", "local", { clips: 0, bytes: 0 });
+      // High (timeline on) WITHOUT Gemini key yet: still includes timeline hourly cost
+      const highNoKey = await estimate("lib_high", "local", { clips: 0, bytes: 0 });
+      expect(highNoKey.unanalyzed!.hourUsd - med.unanalyzed!.hourUsd).toBeCloseTo(timelineUsd, 6);
+
+      // High (timeline on) WITH Gemini key: includes timeline cost ONCE (matches lookLevels, no double-counting)
+      saveMyKey("local", "GEMINI_API_KEY", "gk-test");
+      const highWithKey = await estimate("lib_high", "local", { clips: 0, bytes: 0 });
+      expect(highWithKey.unanalyzed!.hourUsd - med.unanalyzed!.hourUsd).toBeCloseTo(timelineUsd, 6);
+      expect(highWithKey.unanalyzed!.hourUsd).toBeCloseTo(highWithKey.lookLevels!.find((l) => l.level === "standard")!.usd, 6);
+
+      // Antigravity model costs $0 for timelines
+      const agy = await estimate("lib_agy", "local", { clips: 0, bytes: 0 });
+      expect(agy.unanalyzed!.hourUsd).toBeCloseTo(med.unanalyzed!.hourUsd, 6);
+    } finally {
+      saveMyKey("local", "GEMINI_API_KEY", null);
+      d.prepare("DELETE FROM libraries WHERE id IN ('lib_med', 'lib_high', 'lib_agy')").run();
+    }
+  });
+
+  it("persists active progress run baselines across restarts so share and stage counts resume cleanly", async () => {
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    try {
+      for (const v of ["wv1", "wv2", "wv3", "wv4"]) {
+        enqueueJob(d, "lib_w4", v, "thumb", "local");
+        enqueueJob(d, "lib_w4", v, "proxy", "local");
+      }
+      const start = await progress("lib_w4", "local");
+      expect(start.share).toBe(0);
+      expect(start.stages?.find((s) => s.kind === "thumb")).toMatchObject({ done: 0, of: 4 });
+
+      // Finish 2 of the 4 clips completely
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id IN ('wv1', 'wv2') AND kind IN ('thumb', 'proxy')").run(Date.now());
+      const midBeforeRestart = await progress("lib_w4", "local");
+      expect(midBeforeRestart.share).toBeCloseTo(0.5, 5);
+      expect(midBeforeRestart.stages?.find((s) => s.kind === "thumb")).toMatchObject({ done: 2, of: 4 });
+
+      // Simulate server restart: clear in-memory maps and hydrate from estimate-state.json
+      reloadEstimateState();
+
+      const midAfterRestart = await progress("lib_w4", "local");
+      expect(midAfterRestart.share).toBeCloseTo(0.5, 5);
+      expect(midAfterRestart.stages?.find((s) => s.kind === "thumb")).toMatchObject({ done: 2, of: 4 });
+      expect(midAfterRestart.stages?.find((s) => s.kind === "proxy")).toMatchObject({ done: 2, of: 4 });
+
+      // Complete remaining clips -> baseline clears cleanly
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id IN ('wv3', 'wv4') AND kind IN ('thumb', 'proxy')").run(Date.now());
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, share: 0, stages: [] });
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      clearEstimateState();
+    }
+  });
+
+  it("accounts for the planned embed step upfront while transcription is queued so progress never steps backward", async () => {
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    process.env.CT_LOCAL = "1"; // enables on-device embed route
+    try {
+      const now = Date.now();
+      // Clip wv1: probe done, thumb/wave/proxy/transcribe queued (embed not queued yet, but planned after transcribe)
+      enqueueJob(d, "lib_w4", "wv1", "probe", "local");
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'probe'").run(now);
+      for (const k of ["thumb", "wave", "proxy", "transcribe"]) enqueueJob(d, "lib_w4", "wv1", k, "local");
+
+      const shares: number[] = [];
+      const snap = async () => {
+        const p = await progress("lib_w4", "local");
+        shares.push(p.share);
+        return p.share;
+      };
+
+      // 1 of 6 (probe done + 4 queued + 1 planned embed)
+      expect(await snap()).toBeCloseTo(1 / 6, 5);
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind IN ('thumb', 'wave', 'proxy')").run(now + 1);
+      // 4 of 6
+      expect(await snap()).toBeCloseTo(4 / 6, 5);
+
+      // Transcribe starts running and enqueues embed BEFORE transcribe is marked done (exact worker.ts sequence)
+      d.prepare("UPDATE jobs SET state = 'running', started_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'transcribe'").run(now + 2);
+      enqueueJob(d, "lib_w4", "wv1", "embed", "local", true);
+      // Still 4 of 6 — NO backward step!
+      expect(await snap()).toBeCloseTo(4 / 6, 5);
+
+      // Transcribe finishes -> 5 of 6
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'transcribe'").run(now + 3);
+      expect(await snap()).toBeCloseTo(5 / 6, 5);
+
+      for (let i = 1; i < shares.length; i++) expect(shares[i]).toBeGreaterThanOrEqual(shares[i - 1]!);
+    } finally {
+      delete process.env.CT_LOCAL;
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      clearEstimateState();
+    }
+  });
+
+  it("derives plug-in computer-file stage labels dynamically and groups multiple plug-in slots separately", async () => {
+    expect(pluginSlotLabel({ kind: "faceblur-intake" })).toBe("Face Blur");
+    expect(pluginSlotLabel({})).toBe("Face Blur");
+    expect(pluginSlotLabel({ kind: "audio-clean", label: "Studio Audio Clean" })).toBe("Studio Audio Clean");
+    expect(pluginSlotLabel({ kind: "color-grade-intake" })).toBe("Color Grade");
+
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    const blurItems: MockPreparingItem[] = [{ versionId: "wv1", running: true }, { versionId: "wv2" }];
+    const gradeItems: MockPreparingItem[] = [{ versionId: "wv3", running: true }];
+    preparing.slots = [
+      { kind: "faceblur-intake", preparing: () => blurItems },
+      { kind: "color-grade", label: "Color Grade", preparing: () => gradeItems },
+    ];
+    try {
+      const first = await progress("lib_w4", "local");
+      const pluginStages = first.stages!.filter((s) => s.kind === "blur");
+      expect(pluginStages).toHaveLength(2);
+      expect(pluginStages[0]).toMatchObject({ kind: "blur", slot: "faceblur-intake", label: "Face Blur", done: 0, of: 2, failed: 0, now: "clip-1" });
+      expect(pluginStages[1]).toMatchObject({ kind: "blur", slot: "color-grade", label: "Color Grade", done: 0, of: 1, failed: 0, now: "clip-3" });
+
+      // Face Blur finishes wv1 while Color Grade is still running wv3 -> each slot tracks independently
+      blurItems.splice(0, 1);
+      const second = await progress("lib_w4", "local");
+      expect(second.stages!.find((s) => s.slot === "faceblur-intake")).toMatchObject({ label: "Face Blur", done: 1, of: 2, failed: 0 });
+      expect(second.stages!.find((s) => s.slot === "color-grade")).toMatchObject({ label: "Color Grade", done: 0, of: 1, failed: 0 });
+    } finally {
+      preparing.slots = null;
+      preparing.ids = [];
+      clearEstimateState();
+    }
+  });
+
+  it("includes pending unhanded-over folder clips in remaining time upfront so ETA does not jump upward mid-import", async () => {
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    watchedFolders.set("lib_w4", new Set(["/Volumes/Card/Import"]));
+    folderWalks.set("lib_w4\0/Volumes/Card/Import", { files: 3, adding: 3 });
+    try {
+      // Before any clip is handed over, remaining seconds already reflects all 3 incoming clips
+      const beforeHandover = await progress("lib_w4", "local");
+      expect(beforeHandover).toMatchObject({ clips: 3, left: 3, share: 0 });
+      expect(beforeHandover.seconds).toBeGreaterThan(0);
+
+      // Hand all 3 clips over into the queue (adding drops to 0, their step jobs appear)
+      folderWalks.set("lib_w4\0/Volumes/Card/Import", { files: 3, adding: 0 });
+      for (const v of ["wv1", "wv2", "wv3"]) {
+        for (const k of ["thumb", "wave", "fingerprint", "transcribe", "describe", "look"]) {
+          enqueueJob(d, "lib_w4", v, k, "local", true);
+        }
+      }
+      const afterHandover = await progress("lib_w4", "local");
+      // Remaining time does not jump upward above the upfront estimate
+      expect(afterHandover.seconds).toBeLessThanOrEqual(beforeHandover.seconds + 1);
+    } finally {
+      folderWalks.clear();
+      watchedFolders.clear();
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      clearEstimateState();
+    }
+  });
+});
+
+

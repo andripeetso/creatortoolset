@@ -12,12 +12,35 @@ import { recordService } from "./service-usage";
 
 export { choice, noul };
 
-// ponytail: one client per key, never dropped; a small LRU if many accounts bring their own keys
+export const MAX_JEV_CLIENTS = 64;
 const clients = new Map<string, TypeSafeClient>();
-const jev = (apiKey: string): TypeSafeClient => {
-  let c = clients.get(apiKey);
-  if (!c) clients.set(apiKey, (c = new TypeSafeClient({ apiKey })));
+
+/** Returns a cached TypeSafeClient for `apiKey`, promoting hits and evicting least-recently-used keys past `max`. */
+export const jevClient = (
+  apiKey: string,
+  max = MAX_JEV_CLIENTS,
+  make: (key: string) => TypeSafeClient = (key) => new TypeSafeClient({ apiKey: key }),
+): TypeSafeClient => {
+  const limit = Math.max(1, max);
+  const existing = clients.get(apiKey);
+  if (existing) {
+    clients.delete(apiKey);
+    clients.set(apiKey, existing);
+    return existing;
+  }
+  const c = make(apiKey);
+  clients.set(apiKey, c);
+  while (clients.size > limit) {
+    const oldest = clients.keys().next().value;
+    if (oldest === undefined) break;
+    clients.delete(oldest);
+  }
   return c;
+};
+
+/** Clears cached Jev clients (for tests). */
+export const clearJevClients = () => {
+  clients.clear();
 };
 
 type Question = ReturnType<typeof choice> | ReturnType<typeof noul>;
@@ -41,7 +64,7 @@ export async function ask(
   label = "Content Analyzer",
 ): Promise<Record<string, Answer>> {
   if (!key) throw new Error("No TypeSafe Jev key");
-  const result = await jev(key).systemOne(
+  const result = await jevClient(key).systemOne(
     { state: state as never, questions },
     { signal, timeout: 30_000 },
   );

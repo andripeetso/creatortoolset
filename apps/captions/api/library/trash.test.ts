@@ -6,7 +6,9 @@ import { afterAll, describe, expect, it } from "vitest";
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "library-trash-"));
 process.env.DATA_DIR = dir;
 const { libraryDb } = await import("./db");
-const { emptyTrash, purgeTrashedPieces, trashHeld } = await import("./trash");
+const { deleteVersions, emptyTrash, purgeTrashedPieces, sweepUnreferencedBlobs, trashHeld } = await import("./trash");
+const { energyFile, loudFile } = await import("../editor/analyze");
+const { eyelineFile } = await import("../editor/eyeline");
 
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
@@ -137,6 +139,87 @@ describe("library trash", () => {
     expect(d.prepare("SELECT COUNT(*) AS n FROM library_copies WHERE library_id = 'lib_del'").get()).toEqual({ n: 0 });
     expect(d.prepare("SELECT COUNT(*) AS n FROM library_moves WHERE library_id = 'lib_del'").get()).toEqual({ n: 0 });
     expect(d.prepare("SELECT COUNT(*) AS n FROM tag_notes WHERE library_id = 'lib_del'").get()).toEqual({ n: 0 });
+  });
+
+  it("drops cached editor analysis files and prunes empty v/<id>/ folders when versions are deleted", async () => {
+    const d = libraryDb();
+    d.prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_cache', 'ws', 'Cache', 'local', 0)").run();
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_c1', 'lib_cache', 'video', 'C1', 'v_c1', 'owner', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_c1', 'ast_c1', 1, 'libraries/lib_cache/v/v_c1/source', 1, 'h', 'ready', 'owner', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_c10', 'ast_c1', 2, 'libraries/lib_cache/v/v_c10/source', 1, 'h2', 'ready', 'owner', 0)").run();
+
+    for (const k of ["libraries/lib_cache/v/v_c1/source", "libraries/lib_cache/v/v_c10/source"]) {
+      mkdirSync(path.dirname(blobFile(k)), { recursive: true });
+      writeFileSync(blobFile(k), "bytes");
+    }
+    for (const f of [energyFile("v_c1"), loudFile("v_c1"), eyelineFile("v_c1"), energyFile("v_c10")]) {
+      mkdirSync(path.dirname(f), { recursive: true });
+      writeFileSync(f, "cached");
+    }
+
+    d.prepare("UPDATE assets SET current_version_id = 'v_c10' WHERE id = 'ast_c1'").run();
+    await deleteVersions(["v_c1"]);
+
+    expect(existsSync(energyFile("v_c1"))).toBe(false);
+    expect(existsSync(loudFile("v_c1"))).toBe(false);
+    expect(existsSync(eyelineFile("v_c1"))).toBe(false);
+    // Prefix-similar sibling version analysis and blob stay untouched
+    expect(existsSync(energyFile("v_c10"))).toBe(true);
+    expect(existsSync(blobFile("libraries/lib_cache/v/v_c10/source"))).toBe(true);
+    // Empty v/v_c1/ folder is pruned once its blobs are gone
+    expect(existsSync(path.join(dir, "library", "blobs", "libraries", "lib_cache", "v", "v_c1"))).toBe(false);
+  });
+
+  it("sweepUnreferencedBlobs finds and removes unreferenced blobs and empty v/<id>/ folders without touching referenced or in-flight files", async () => {
+    const d = libraryDb();
+    d.prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_sw', 'ws', 'Sweep', 'local', 0)").run();
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_live', 'lib_sw', 'video', 'Live', 'v_live', 'owner', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_live', 'ast_live', 1, 'libraries/lib_sw/v/v_live/source', 1, 'h', 'ready', 'owner', 0)").run();
+    d.prepare("INSERT INTO derivatives (version_id, kind, storage_key, bytes) VALUES ('v_live', 'thumb', 'libraries/lib_sw/v/v_live/thumb.jpg', 1)").run();
+
+    // Version with a running job is protected even if its blob isn't recorded yet
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_run', 'lib_sw', 'video', 'Run', 'v_run', 'owner', 0)").run();
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES ('v_run', 'ast_run', 1, 'mac:v_run', 1, 'h', 'ready', 'owner', 0)").run();
+    d.prepare("INSERT INTO jobs (library_id, version_id, kind, state) VALUES ('lib_sw', 'v_run', 'proxy', 'running')").run();
+
+    const liveSrc = "libraries/lib_sw/v/v_live/source";
+    const liveThumb = "libraries/lib_sw/v/v_live/thumb.jpg";
+    const liveOrphan = "libraries/lib_sw/v/v_live/stale.jpg";
+    const orphanSrc = "libraries/lib_sw/v/v_orphan/source";
+    const runningFile = "libraries/lib_sw/v/v_run/proxy.mp4";
+    const emptyDir = path.join(dir, "library", "blobs", "libraries", "lib_sw", "v", "v_empty");
+
+    for (const k of [liveSrc, liveThumb, liveOrphan, orphanSrc, runningFile]) {
+      mkdirSync(path.dirname(blobFile(k)), { recursive: true });
+      writeFileSync(blobFile(k), "x");
+    }
+    mkdirSync(emptyDir, { recursive: true });
+
+    const dry = await sweepUnreferencedBlobs({ dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect(dry.keys).toContain(liveOrphan);
+    expect(dry.keys).toContain(orphanSrc);
+    expect(dry.keys).not.toContain(liveSrc);
+    expect(dry.keys).not.toContain(liveThumb);
+    expect(dry.keys).not.toContain(runningFile);
+    expect(dry.dirs).toContain("libraries/lib_sw/v/v_orphan");
+    expect(dry.dirs).toContain("libraries/lib_sw/v/v_empty");
+    // Dry run left everything on disk
+    expect(existsSync(blobFile(orphanSrc))).toBe(true);
+    expect(existsSync(emptyDir)).toBe(true);
+
+    const swept = await sweepUnreferencedBlobs();
+    expect(swept.dryRun).toBe(false);
+    expect(swept.keys).toContain(liveOrphan);
+    expect(swept.keys).toContain(orphanSrc);
+    expect(existsSync(blobFile(liveOrphan))).toBe(false);
+    expect(existsSync(blobFile(orphanSrc))).toBe(false);
+    expect(existsSync(path.join(dir, "library", "blobs", "libraries", "lib_sw", "v", "v_orphan"))).toBe(false);
+    expect(existsSync(emptyDir)).toBe(false);
+    // Referenced blobs and running-job blobs stay intact
+    expect(existsSync(blobFile(liveSrc))).toBe(true);
+    expect(existsSync(blobFile(liveThumb))).toBe(true);
+    expect(existsSync(blobFile(runningFile))).toBe(true);
   });
 });
 

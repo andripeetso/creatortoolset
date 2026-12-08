@@ -127,6 +127,59 @@ final class AssistantTests: XCTestCase {
         XCTAssertTrue(again.items.isEmpty)
     }
 
+    func testQueuedPicturesLiveInSidecarFilesMigrateLegacyInlineAndCleanUpOnRemove() async throws {
+        let fm = FileManager.default
+        let file = scratch()
+        let dir = AssistantOutbox.picturesDir(for: file)
+        defer {
+            try? fm.removeItem(at: file)
+            try? fm.removeItem(at: dir)
+        }
+        let pic1Bytes = Data(repeating: 0xAB, count: 4096)
+        let pic2Bytes = Data(repeating: 0xCD, count: 2048)
+        let pic1 = QueuedMessage.Picture(id: "pic-1", name: "Photo 1.jpg", jpeg: pic1Bytes)
+        let pic2 = QueuedMessage.Picture(id: "pic-2", name: "Photo 2.jpg", jpeg: pic2Bytes)
+        let m1 = QueuedMessage(text: "first", images: [pic1])
+        let m2 = QueuedMessage(text: "second", images: [pic2])
+
+        let outbox = AssistantOutbox()
+        outbox.open(file)
+        outbox.add(m1)
+        outbox.add(m2)
+
+        // JSON holds only the sidecar filename, not inline base64 picture bytes
+        let jsonData = try Data(contentsOf: file)
+        XCTAssertLessThan(jsonData.count, 1024)
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("pic-1.jpg")), pic1Bytes)
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("pic-2.jpg")), pic2Bytes)
+
+        // Reloading restores full picture bytes transparently
+        let reloaded = AssistantOutbox()
+        reloaded.open(file)
+        XCTAssertEqual(reloaded.items, [m1, m2])
+
+        // Removing the first message cleans up only its sidecar file
+        reloaded.remove(m1.id)
+        XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent("pic-1.jpg").path))
+        XCTAssertTrue(fm.fileExists(atPath: dir.appendingPathComponent("pic-2.jpg").path))
+
+        // Sending the last message removes both the JSON and the sidecar folder
+        await reloaded.drain { _ in .sent }
+        XCTAssertFalse(fm.fileExists(atPath: file.path))
+        XCTAssertFalse(fm.fileExists(atPath: dir.path))
+
+        // Legacy inline JSON (encoded directly as [QueuedMessage]) still loads transparently
+        let legacyBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02])
+        let legacyMsg = QueuedMessage(text: "legacy", images: [.init(id: "leg-1", name: "Old.jpg", jpeg: legacyBytes)])
+        try JSONEncoder().encode([legacyMsg]).write(to: file, options: .atomic)
+        let migrated = AssistantOutbox()
+        migrated.open(file)
+        XCTAssertEqual(migrated.items, [legacyMsg])
+        // Next save migrates the inline payload to a sidecar file
+        migrated.retry(legacyMsg.id)
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("leg-1.jpg")), legacyBytes)
+    }
+
     func testOneMessageGoesAtATime() async {
         final class Seen {
             var sent: [String] = []

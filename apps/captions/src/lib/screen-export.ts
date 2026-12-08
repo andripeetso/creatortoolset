@@ -1,5 +1,21 @@
-import { ALL_FORMATS, AudioSample, BlobSource, BufferTarget, Conversion, Input, Mp4OutputFormat, Output, Quality, UrlSource } from "mediabunny";
-import { VideoSample, VideoSampleSink } from "mediabunny";
+import {
+  ALL_FORMATS,
+  AppendOnlyStreamTarget,
+  AudioSample,
+  BlobSource,
+  BufferTarget,
+  Conversion,
+  Input,
+  Mp4OutputFormat,
+  Output,
+  Quality,
+  StreamTarget,
+  UrlSource,
+  VideoSample,
+  VideoSampleSink,
+  type StreamTargetChunk,
+  type Target,
+} from "mediabunny";
 import { VoiceMono, heardTracks, stereoMix, type TrackReader } from "./screen-sound";
 import { openTrackReader } from "./screen-sound-reader";
 import { alphaPacking, drawFrame, pointerPath, type CameraImage, type CursorImages, type FaceAim, type ScreenEvents, type ScreenLook } from "./screen-recording";
@@ -19,6 +35,163 @@ import { frameReader } from "./frame-reader";
 /** Export's automatic quality: a share of the High rate (exportBitrate). `custom`: a bit rate set by hand. */
 export const QUALITY = { best: 2, high: 1, medium: 0.5, low: 0.25 } as const;
 export type ExportQuality = keyof typeof QUALITY | "custom";
+
+/** Chunk size for StreamTarget writes (4 MiB keeps peak JS heap usage small even on long recordings). */
+export const EXPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
+const OPFS_DIR = "ct-screen-export";
+const OPFS_STALE_MS = 60 * 60 * 1000;
+const OPFS_FILE_RE = /^export-(\d+)-/;
+const blobCleanups = new WeakMap<Blob, () => Promise<void>>();
+
+type OpfsWritable =
+  | WritableStream<StreamTargetChunk>
+  | {
+      write: (chunk: StreamTargetChunk) => Promise<void> | void;
+      close: () => Promise<void> | void;
+      abort?: (reason?: unknown) => Promise<void> | void;
+    };
+type OpfsFileHandle = {
+  createWritable?: () => Promise<OpfsWritable>;
+  getFile: () => Promise<File>;
+};
+type OpfsDirHandle = {
+  getDirectoryHandle: (name: string, opts?: { create?: boolean }) => Promise<OpfsDirHandle>;
+  getFileHandle: (name: string, opts?: { create?: boolean }) => Promise<OpfsFileHandle>;
+  removeEntry: (name: string) => Promise<void>;
+  keys?: () => AsyncIterable<string>;
+};
+export type ExportStorage = {
+  getDirectory?: () => Promise<OpfsDirHandle>;
+};
+
+export type ExportTargetMode = "stream" | "writable" | "opfs" | "buffer";
+export type ExportTargetHandle = {
+  target: Target;
+  format: Mp4OutputFormat;
+  mode: ExportTargetMode;
+  result: () => Promise<Blob>;
+  cleanup: () => Promise<void>;
+};
+
+/** Releases temporary disk storage associated with an OPFS-backed export Blob once the caller is done reading it. */
+export async function releaseExportBlob(blob: Blob): Promise<void> {
+  const fn = blobCleanups.get(blob);
+  if (!fn) return;
+  blobCleanups.delete(blob);
+  await fn();
+}
+
+async function sweepStaleOpfs(dir: OpfsDirHandle, now: number): Promise<void> {
+  if (typeof dir.keys !== "function") return;
+  try {
+    for await (const name of dir.keys()) {
+      const m = OPFS_FILE_RE.exec(name);
+      if (!m) continue;
+      const ts = Number(m[1]);
+      if (Number.isFinite(ts) && now - ts > OPFS_STALE_MS) {
+        await dir.removeEntry(name).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore sweep errors; active exports should never fail because of cleanup
+  }
+}
+
+/**
+ * Picks the lowest-memory output target available for an MP4 export:
+ * 1. Caller-supplied append-only `stream` (`AppendOnlyStreamTarget` + fragmented MP4).
+ * 2. Caller-supplied seekable `writable` (`StreamTarget`, chunked).
+ * 3. OPFS temporary file via `StreamTarget` returning a disk-backed `Blob` without holding the full MP4 in JS RAM.
+ * 4. In-memory `BufferTarget` fallback when streaming / OPFS is unavailable.
+ */
+export async function createExportTarget(opts: {
+  stream?: WritableStream<Uint8Array>;
+  writable?: WritableStream<StreamTargetChunk>;
+  storage?: ExportStorage | null;
+  now?: () => number;
+} = {}): Promise<ExportTargetHandle> {
+  if (opts.stream) {
+    return {
+      target: new AppendOnlyStreamTarget(opts.stream),
+      format: new Mp4OutputFormat({ fastStart: "fragmented" }),
+      mode: "stream",
+      result: async () => new Blob([], { type: "video/mp4" }),
+      cleanup: async () => {},
+    };
+  }
+  if (opts.writable) {
+    return {
+      target: new StreamTarget(opts.writable, { chunked: true, chunkSize: EXPORT_STREAM_CHUNK_BYTES }),
+      format: new Mp4OutputFormat({ fastStart: false }),
+      mode: "writable",
+      result: async () => new Blob([], { type: "video/mp4" }),
+      cleanup: async () => {},
+    };
+  }
+  const storage = opts.storage !== undefined ? opts.storage : typeof navigator !== "undefined" ? (navigator.storage as ExportStorage | undefined) : undefined;
+  if (typeof storage?.getDirectory === "function") {
+    let dir: OpfsDirHandle | null = null;
+    let fileName: string | null = null;
+    try {
+      const now = (opts.now ?? Date.now)();
+      const root = await storage.getDirectory();
+      dir = await root.getDirectoryHandle(OPFS_DIR, { create: true });
+      await sweepStaleOpfs(dir, now);
+      fileName = `export-${now}-${Math.random().toString(36).slice(2, 10)}.mp4`;
+      const fileHandle = await dir.getFileHandle(fileName, { create: true });
+      if (typeof fileHandle.createWritable === "function") {
+        const rawWritable = await fileHandle.createWritable();
+        const writableStream =
+          rawWritable instanceof WritableStream
+            ? (rawWritable as WritableStream<StreamTargetChunk>)
+            : new WritableStream<StreamTargetChunk>({
+                write: (chunk) => rawWritable.write(chunk),
+                close: () => rawWritable.close(),
+                abort: (reason) => rawWritable.abort?.(reason),
+              });
+        const capturedDir = dir;
+        const capturedName = fileName;
+        const removeFile = async () => {
+          await capturedDir.removeEntry(capturedName).catch(() => {});
+        };
+        return {
+          target: new StreamTarget(writableStream, { chunked: true, chunkSize: EXPORT_STREAM_CHUNK_BYTES }),
+          format: new Mp4OutputFormat({ fastStart: false }),
+          mode: "opfs",
+          result: async () => {
+            const file = await fileHandle.getFile();
+            if (!file.size) throw new Error("The video came out empty");
+            const blob = file.type === "video/mp4" ? file : file.slice(0, file.size, "video/mp4");
+            blobCleanups.set(blob, removeFile);
+            return blob;
+          },
+          cleanup: async () => {
+            try {
+              await rawWritable.abort?.();
+            } catch {
+              // already closed or aborted
+            }
+            await removeFile();
+          },
+        };
+      }
+      await dir.removeEntry(fileName).catch(() => {});
+    } catch {
+      if (dir && fileName) await dir.removeEntry(fileName).catch(() => {});
+    }
+  }
+  const target = new BufferTarget();
+  return {
+    target,
+    format: new Mp4OutputFormat({ fastStart: "in-memory" }),
+    mode: "buffer",
+    result: async () => {
+      if (!target.buffer) throw new Error("The video came out empty");
+      return new Blob([target.buffer], { type: "video/mp4" });
+    },
+    cleanup: async () => {},
+  };
+}
 
 /**
  * The video's bit rate (variable: a screen that stands still uses less), for a frame of this size: about 15 Mbit/s at
@@ -50,6 +223,10 @@ export async function renderScreenVideo(opts: {
   fps?: number;
   bitrate?: number;
   alpha?: boolean;
+  /** Optional append-only byte stream (e.g. direct chunked upload); outputs fragmented MP4 without buffering in RAM. */
+  stream?: WritableStream<Uint8Array>;
+  /** Optional seekable chunk stream (e.g. FileSystemWritableFileStream); streams MP4 directly to the sink. */
+  writable?: WritableStream<StreamTargetChunk>;
   onProgress: (p: number) => void;
   signal?: AbortSignal;
 }): Promise<Blob> {
@@ -71,10 +248,9 @@ export async function renderScreenVideo(opts: {
   if (!ctx || (packing && (!clear || !matte))) throw new Error("This browser can't draw the video");
   const path = pointerPath(events);
   await allowHighH264(); // a large window's recording is H.264 level 6.0, which the Mac app's web view takes only this way
-  // ponytail: the whole MP4 in memory (~75 MB a minute at 1080p); stream it to the upload if long recordings run out of memory
-  const target = new BufferTarget();
+  const exportTarget = await createExportTarget({ stream: opts.stream, writable: opts.writable });
   const input = new Input({ source: opts.file ? new BlobSource(opts.file) : new UrlSource(opts.url), formats: ALL_FORMATS });
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target });
+  const output = new Output({ format: exportTarget.format, target: exportTarget.target });
   const cameraInput = opts.cameraFile
     ? new Input({ source: new BlobSource(opts.cameraFile), formats: ALL_FORMATS })
     : opts.cameraUrl
@@ -89,6 +265,7 @@ export async function renderScreenVideo(opts: {
   }
   const cut = opts.trim?.start ?? 0;
   const readers: { reader: TrackReader; close: () => void }[] = [];
+  let completed = false;
   try {
     camera = cameraInput ? await cameraSource(cameraInput) : null;
     // the sound: what is heard is read from its own track and mixed; the conversion's own sound track only times it
@@ -193,9 +370,12 @@ export async function renderScreenVideo(opts: {
     opts.signal?.addEventListener("abort", () => void conversion.cancel());
     conversion.onProgress = opts.onProgress;
     await conversion.execute();
-    if (!target.buffer) throw new Error("The video came out empty");
-    return new Blob([target.buffer], { type: "video/mp4" });
+    if (opts.signal?.aborted) throw new Error("The export was cancelled");
+    const blob = await exportTarget.result();
+    completed = true;
+    return blob;
   } finally {
+    if (!completed) await exportTarget.cleanup();
     readers.forEach((r) => r.close());
     reader?.dispose();
     await camera?.close();

@@ -169,6 +169,47 @@ final class ChatAddsTests: XCTestCase {
         XCTAssertEqual(named, "u3")
     }
 
+    func testRemovedUploadHistoryPersistsInSidecarPastFiveHundredAndMigratesLegacyDefaults() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("chat-adds-history-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let suite = "upload-removed-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let transfers = Transfers(configuration: .ephemeral)
+        defer {
+            transfers.session.invalidateAndCancel()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        // Seed legacy UserDefaults records: they migrate into the sidecar file and leave UserDefaults on load
+        let legacyIDs = (0..<5).map { _ in UUID().uuidString }
+        defaults.set(legacyIDs, forKey: "uploads.removed")
+        let storeFile = folder.appendingPathComponent("uploads.json")
+        let sidecar = folder.appendingPathComponent("uploads-removed.json")
+        let engine = UploadEngine(transfers: transfers, store: UploadStore(file: storeFile), defaults: defaults)
+        XCTAssertEqual(engine.removed, legacyIDs)
+        XCTAssertNil(defaults.stringArray(forKey: "uploads.removed"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+
+        // Removing more than 500 unfinished uploads retains all of them (no 500-entry hard drop)
+        let batch = (0..<520).map { i in
+            UploadItem(id: UUID(), filename: "Clip-\(i).mov", size: 100, server: "s", state: .sending)
+        }
+        engine.store.add(batch)
+        for item in batch { engine.remove(item.id) }
+        XCTAssertEqual(engine.removed.count, 525)
+        XCTAssertTrue(engine.removed.contains(legacyIDs[0]))
+        XCTAssertTrue(engine.removed.contains(batch[0].id.uuidString))
+        XCTAssertTrue(engine.removed.contains(batch[519].id.uuidString))
+
+        // Reloading from disk preserves the full sidecar history
+        let reloaded = UploadEngine(transfers: transfers, store: UploadStore(file: storeFile), defaults: defaults)
+        XCTAssertEqual(reloaded.removed.count, 525)
+        XCTAssertTrue(reloaded.removed.contains(legacyIDs[0]))
+        XCTAssertTrue(reloaded.removed.contains(batch[0].id.uuidString))
+        XCTAssertTrue(reloaded.removed.contains(batch[519].id.uuidString))
+    }
+
     func testTryAgainAsksForAnAddsUploadAgain() {
         let outbox = AssistantOutbox()
         var message = QueuedMessage(text: "Edit these", videos: [video("Add.mov", file: "u1", add: true), video("Own.mov", file: "f1")])
