@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { askSavePlace, savedOnMac } from "./mac-record";
+import { askSavePlace, canSaveExportChunked, savedOnMac, saveExportOnMac } from "./mac-record";
 
 const said: string[] = [];
-const app = (on: boolean) => {
-  document.documentElement.dataset.macSaveAs = on ? "1" : "";
+// "2"/"3": an app with save-place and exportSave, which keeps macSaveAs at "1" for older pages
+const app = (version: "" | "1" | "2" | "3" | boolean) => {
+  const v = typeof version === "boolean" ? (version ? "1" : "") : version;
+  document.documentElement.dataset.macSaveAs = v && "1";
+  if (v === "2" || v === "3") document.documentElement.dataset.macExportSave = "1";
   (window as unknown as { webkit: unknown }).webkit = { messageHandlers: { window: { postMessage: (m: string) => said.push(m) } } };
 };
 const fire = (type: string, detail: unknown) => window.dispatchEvent(new CustomEvent(type, { detail }));
@@ -12,6 +15,7 @@ const fire = (type: string, detail: unknown) => window.dispatchEvent(new CustomE
 afterEach(() => {
   said.length = 0;
   delete document.documentElement.dataset.macSaveAs;
+  delete document.documentElement.dataset.macExportSave;
   vi.restoreAllMocks();
 });
 
@@ -22,8 +26,9 @@ describe("Export asks where the video goes before it is made", () => {
     expect(said).toEqual([]);
   });
 
-  it("asks the app, and goes on only when a place was chosen", async () => {
-    app(true);
+  it("asks the v1 app with save-as / save-for, and goes on only when a place was chosen", async () => {
+    app("1");
+    expect(canSaveExportChunked()).toBe(false);
     const chosen = askSavePlace("Take (zoomed).mp4");
     expect(said).toEqual(["record-save-as:Take (zoomed).mp4"]);
     fire("mac-save-as", { ok: true });
@@ -33,6 +38,25 @@ describe("Export asks where the video goes before it is made", () => {
     expect(said[1]).toBe("record-save-for:Take (zoomed).mp4");   // Send to Editor: not shown in Finder
     fire("mac-save-as", { ok: false });
     expect(await cancelled).toBe(false);
+  });
+
+  it("asks the v2 app with save-place JSON including panel message and companion camera name", async () => {
+    app("2");
+    const chosen = askSavePlace("Take (zoomed).mp4", {
+      reveal: false,
+      cameraName: "Take (camera).mp4",
+      message: "Saves both files here.",
+    });
+    expect(said).toHaveLength(1);
+    expect(said[0]!.startsWith("record-save-place:")).toBe(true);
+    expect(JSON.parse(said[0]!.slice("record-save-place:".length))).toEqual({
+      name: "Take (zoomed).mp4",
+      reveal: false,
+      cameraName: "Take (camera).mp4",
+      message: "Saves both files here.",
+    });
+    fire("mac-save-as", { ok: true });
+    expect(await chosen).toBe(true);
   });
 
   it("hears where its own export was written, a failed one as an error, and stops on Stop", async () => {
@@ -49,5 +73,46 @@ describe("Export asks where the video goes before it is made", () => {
     const stopped = savedOnMac("Take (zoomed).mp4", ctl.signal);
     ctl.abort();
     await expect(stopped).rejects.toBeDefined();
+  });
+
+  it("streams chunks over exportSave on v3+, reports progress, and aborts cleanly on failure or cancel", async () => {
+    app("3");
+    expect(canSaveExportChunked()).toBe(true);
+    const ops: Record<string, unknown>[] = [];
+    const chunks: Uint8Array[] = [];
+    (window as unknown as { webkit: { messageHandlers: Record<string, unknown> } }).webkit.messageHandlers.exportSave = {
+      postMessage: async (body: Record<string, unknown>) => {
+        ops.push(body);
+        if (body.op === "open") return { id: "w_1" };
+        if (body.op === "write") {
+          const bin = atob(String(body.data));
+          chunks.push(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+          return { ok: true };
+        }
+        if (body.op === "close") return { path: "/Users/me/Downloads/Take (zoomed).mp4" };
+        return { ok: true };
+      },
+    };
+
+    const pcts: number[] = [];
+    const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const path = await saveExportOnMac(new Blob([payload]), "Take (zoomed).mp4", new AbortController().signal, (p) => pcts.push(p), 4);
+    expect(path).toBe("/Users/me/Downloads/Take (zoomed).mp4");
+    expect(pcts).toEqual([0, 40, 80, 100]);
+    expect(ops.map((o) => o.op)).toEqual(["open", "write", "write", "write", "close"]);
+    expect(new Uint8Array(chunks.flatMap((c) => [...c]))).toEqual(payload);
+
+    // Mid-write error triggers abort
+    const abortOps: string[] = [];
+    (window as unknown as { webkit: { messageHandlers: Record<string, unknown> } }).webkit.messageHandlers.exportSave = {
+      postMessage: async (body: Record<string, unknown>) => {
+        abortOps.push(String(body.op));
+        if (body.op === "open") return { id: "w_2" };
+        if (body.op === "write") return { error: "Disk full" };
+        return { ok: true };
+      },
+    };
+    await expect(saveExportOnMac(new Blob([payload]), "Take (zoomed).mp4", new AbortController().signal, undefined, 4)).rejects.toThrow("Disk full");
+    expect(abortOps).toEqual(["open", "write", "abort"]);
   });
 });

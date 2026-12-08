@@ -3,6 +3,7 @@ import type { LibrarySummary } from "@contracts/library";
 
 const {
   askSavePlaceMock,
+  canAskCompanionSaveMock,
   canAskSavePlaceMock,
   alertDialogMock,
   macIndexOnlyMock,
@@ -12,6 +13,7 @@ const {
   openInWorkspaceMock,
 } = vi.hoisted(() => ({
   askSavePlaceMock: vi.fn(),
+  canAskCompanionSaveMock: vi.fn(),
   canAskSavePlaceMock: vi.fn(),
   alertDialogMock: vi.fn(),
   macIndexOnlyMock: vi.fn(),
@@ -24,6 +26,7 @@ const {
 vi.mock("@/lib/mac-record", async (actual) => ({
   ...(await actual<typeof import("@/lib/mac-record")>()),
   askSavePlace: askSavePlaceMock,
+  canAskCompanionSave: canAskCompanionSaveMock,
   canAskSavePlace: canAskSavePlaceMock,
 }));
 vi.mock("@/lib/dialogs", () => ({ alertDialog: alertDialogMock }));
@@ -40,7 +43,7 @@ vi.mock("@/lib/page-workspace", async (actual) => ({
 }));
 
 import { setCurrentWorkspace } from "@/lib/current-workspace";
-import { makeLibraryAction, makeReviewAction, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
+import { makeLibraryAction, makeReviewAction, saveCompanionCamera, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
 
 const lib = (id: string, upload: string, extra?: Partial<LibrarySummary>) =>
   ({ id, settings: { upload }, ...extra }) as unknown as LibrarySummary;
@@ -72,11 +75,11 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     uploadFileMock.mockImplementation(async (_libId, file: File) => ({ assetId: `asset_${file.name}` }));
   });
 
-  it("save-first (onMac): asks where to save, writes screen and camera, and indexes from saved paths without re-checking macIndexOnly", async () => {
+  it("save-first (onMac): asks once upfront with explanation + companion camera, writes both, and indexes from saved paths without re-checking macIndexOnly", async () => {
     const library = lib("lib_mac", "none");
     macIndexOnlyMock.mockResolvedValue(true);
-    const saveMade = vi.fn(async () => "/Users/a/Movies/Demo.mp4");
-    const saveCamera = vi.fn(async () => "/Users/a/Movies/Demo (camera).mp4");
+    const saveMade = vi.fn(async () => "/Users/a/Movies/Renamed.mp4");
+    const saveCamera = vi.fn(async () => "/Users/a/Movies/Renamed (camera).mp4");
     const uploaded: string[] = [];
 
     const action = makeLibraryAction({
@@ -85,6 +88,7 @@ describe("makeLibraryAction + uploadScreenParts", () => {
       errorTitle: "Err",
       step: "Sending",
       recName: "Demo",
+      workspaceName: "Tiny Homes",
       saveMade,
       saveCamera,
       resolve: async () => ({ libraryId: library.id, library }),
@@ -96,21 +100,26 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     expect(await action.before!("Demo", true)).toBe(true);
     expect(macIndexOnlyMock).toHaveBeenCalledTimes(1);
     expect(macIndexOnlyMock).toHaveBeenCalledWith(library, "ws_start");
-    expect(askSavePlaceMock).toHaveBeenCalledWith("Demo.mp4", false);
+    expect(askSavePlaceMock).toHaveBeenCalledWith("Demo.mp4", {
+      reveal: false,
+      cameraName: "Demo (camera).mp4",
+      message: expect.stringContaining("Tiny Homes"),
+    });
+    expect(askSavePlaceMock.mock.calls[0][1].message).toContain("(camera)");
 
     // Switching workspace while rendering must not affect the export's workspace or macIndexOnly choice
     setCurrentWorkspace("ws_other");
     await action.run({ blob: video, name: "Demo", camera: cam, workspace: "ws_start" }, vi.fn(), signal);
 
     expect(saveMade).toHaveBeenCalledWith(video, "Demo.mp4", signal);
-    expect(saveCamera).toHaveBeenCalledWith(cam, signal, false);
+    expect(saveCamera).toHaveBeenCalledWith(cam, "Demo (camera).mp4", signal, false);
     expect(macIndexOnlyMock).toHaveBeenCalledTimes(1);
     expect(uploadFileMock).toHaveBeenCalledTimes(2);
-    expect(uploadFileMock.mock.calls[0][4]).toBe("/Users/a/Movies/Demo.mp4");
+    expect(uploadFileMock.mock.calls[0][4]).toBe("/Users/a/Movies/Renamed.mp4");
     expect(uploadFileMock.mock.calls[0][5]).toEqual({ onMac: true, workspace: "ws_start", signal });
-    expect(uploadFileMock.mock.calls[1][4]).toBe("/Users/a/Movies/Demo (camera).mp4");
+    expect(uploadFileMock.mock.calls[1][4]).toBe("/Users/a/Movies/Renamed (camera).mp4");
     expect(uploadFileMock.mock.calls[1][5]).toEqual({ onMac: true, workspace: "ws_start", signal });
-    expect(uploaded).toEqual(["asset_Demo.mp4", "asset_Demo (camera).mp4"]);
+    expect(uploaded).toEqual(["asset_Renamed.mp4", "asset_Renamed (camera).mp4"]);
   });
 
   it("direct upload (non-onMac): skips save dialogs and pins the originating workspace if switched mid-render", async () => {
@@ -171,6 +180,45 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     expect(saveCamera).toHaveBeenCalledTimes(1);
     expect(finish).not.toHaveBeenCalled();
     expect(uploadFileMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("saveCompanionCamera", () => {
+  const signal = new AbortController().signal;
+  const cam = new Blob(["camera"], { type: "video/mp4" });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    canAskSavePlaceMock.mockReturnValue(true);
+    askSavePlaceMock.mockResolvedValue(true);
+  });
+
+  it("skips the second Save dialog on an app with macExportSave and writes directly", async () => {
+    canAskCompanionSaveMock.mockReturnValue(true);
+    const saveMade = vi.fn(async () => "/Users/a/Movies/Demo (camera).mp4");
+
+    const path = await saveCompanionCamera(cam, "Demo (camera).mp4", signal, saveMade, false);
+
+    expect(askSavePlaceMock).not.toHaveBeenCalled();
+    expect(saveMade).toHaveBeenCalledWith(cam, "Demo (camera).mp4", signal);
+    expect(path).toBe("/Users/a/Movies/Demo (camera).mp4");
+  });
+
+  it("prompts on an older app and returns false without saving if cancelled", async () => {
+    canAskCompanionSaveMock.mockReturnValue(false);
+    askSavePlaceMock.mockResolvedValueOnce(false);
+    const saveMade = vi.fn();
+
+    const cancelled = await saveCompanionCamera(cam, "Demo (camera).mp4", signal, saveMade, false);
+    expect(askSavePlaceMock).toHaveBeenCalledWith("Demo (camera).mp4", false);
+    expect(saveMade).not.toHaveBeenCalled();
+    expect(cancelled).toBe(false);
+
+    askSavePlaceMock.mockResolvedValueOnce(true);
+    saveMade.mockResolvedValueOnce("/Users/a/Movies/Demo (camera).mp4");
+    const saved = await saveCompanionCamera(cam, "Demo (camera).mp4", signal, saveMade, true);
+    expect(askSavePlaceMock).toHaveBeenLastCalledWith("Demo (camera).mp4", true);
+    expect(saved).toBe("/Users/a/Movies/Demo (camera).mp4");
   });
 });
 

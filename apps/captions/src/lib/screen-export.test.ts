@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AppendOnlyStreamTarget, BufferTarget, StreamTarget, type StreamTargetChunk } from "mediabunny";
 import { createExportTarget, exportBitrate, releaseExportBlob, type ExportStorage } from "./screen-export";
 
-function makeFakeOpfs(opts: { initialFiles?: Record<string, Uint8Array>; withCreateWritable?: boolean; failGetDirectory?: boolean } = {}) {
+function makeFakeOpfs(opts: { initialFiles?: Record<string, Uint8Array>; withCreateWritable?: boolean; failGetDirectory?: boolean; ignoreSubarrayBounds?: boolean } = {}) {
   const files = new Map<string, Uint8Array>(Object.entries(opts.initialFiles ?? {}));
   const removed: string[] = [];
   const aborted: string[] = [];
@@ -26,13 +26,15 @@ function makeFakeOpfs(opts: { initialFiles?: Record<string, Uint8Array>; withCre
           let buf = new Uint8Array(0);
           return new WritableStream<StreamTargetChunk>({
             write(chunk) {
-              const end = chunk.position + chunk.data.byteLength;
+              // WebKit bug simulation: write the entire backing ArrayBuffer instead of the Uint8Array view
+              const src = opts.ignoreSubarrayBounds ? new Uint8Array(chunk.data.buffer) : chunk.data;
+              const end = chunk.position + src.byteLength;
               if (end > buf.byteLength) {
                 const next = new Uint8Array(end);
                 next.set(buf, 0);
                 buf = next;
               }
-              buf.set(chunk.data, chunk.position);
+              buf.set(src, chunk.position);
             },
             close() {
               files.set(name, buf);
@@ -126,6 +128,55 @@ describe("createExportTarget", () => {
     expect(tempNames).toHaveLength(1);
     await releaseExportBlob(blob);
     expect(files.has(tempNames[0]!)).toBe(false);
+  });
+
+  it("a sweep keeps the files this page still holds: the screen video waits while the camera renders past an hour", async () => {
+    const { storage, files, removed } = makeFakeOpfs();
+    const screen = await createExportTarget({ storage, now: () => 5_000_000 });
+    const [screenName] = [...files.keys()];
+    const camera = await createExportTarget({ storage, now: () => 5_000_000 + 2 * 60 * 60 * 1000 });
+    expect(removed).not.toContain(screenName);
+    expect(files.has(screenName!)).toBe(true);
+    await screen.cleanup();
+    await camera.cleanup();
+    // released: the next sweep may take it
+    files.set(screenName!, new Uint8Array(1));
+    await createExportTarget({ storage, now: () => 5_000_000 + 2 * 60 * 60 * 1000 });
+    expect(files.has(screenName!)).toBe(false);
+  });
+
+  it("slices subarray views so WebKit OPFS seek-back patches do not corrupt chunk 0 or pad the tail", async () => {
+    const { storage } = makeFakeOpfs({ ignoreSubarrayBounds: true });
+    const handle = await createExportTarget({ storage, now: () => 5_000_000 });
+    const st = handle.target as unknown as {
+      _start(): void;
+      _write(data: Uint8Array, pos: number): void;
+      _flush(): Promise<void>;
+      _finalize(): Promise<void>;
+    };
+    const ftyp = new Uint8Array(28).fill(0x11);
+    const placeholder = new Uint8Array(16).fill(0x22);
+    const body = new Uint8Array(9 * 1024 * 1024).fill(0xaa); // >2 chunks so chunk 0 flushes before finalize
+    const patchedMdat = new Uint8Array(16).fill(0x77);
+    const moov = new Uint8Array(123).fill(0xbb);
+
+    st._start();
+    st._write(ftyp, 0);
+    st._write(placeholder, 28);
+    st._write(body, 44);
+    await st._flush();
+    // Simulate Mediabunny finalizing: patch mdat header at byte 28 and write moov at EOF
+    st._write(patchedMdat, 28);
+    st._write(moov, 44 + body.byteLength);
+    await st._flush();
+    await st._finalize();
+
+    const out = new Uint8Array(await (await handle.result()).arrayBuffer());
+    expect(out.byteLength).toBe(44 + body.byteLength + moov.byteLength);
+    expect(out.subarray(0, 28)).toEqual(ftyp);
+    expect(out.subarray(28, 44)).toEqual(patchedMdat);
+    expect(out.subarray(44, 60)).toEqual(new Uint8Array(16).fill(0xaa));
+    expect(out.subarray(out.byteLength - moov.byteLength)).toEqual(moov);
   });
 
   it("cleans up the OPFS temp file on error/abort and rejects empty outputs", async () => {

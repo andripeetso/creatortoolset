@@ -84,6 +84,8 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "mediaAccess")
         // Chat mode switched on or off (src/lib/chat-mode.ts washTo): the wave is drawn over the page (ChatWave.swift)
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chatWave")
+        // Chunked native export save (src/lib/mac-record.ts saveExportOnMac): writes >4 GiB exports directly without WKDownload
+        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "exportSave")
         // the editor under this view follows it: the slot is counted from this view's top left corner
         postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: self, queue: .main) { [weak self] _ in
@@ -310,6 +312,8 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     var onThisMacAsk: ((String, @escaping ([String: Any]) -> Void) -> Void)?
     /// Publish a pack (the "publishPack" message): the pack's JSON text; the reply is { state, message }.
     var onPublishPack: ((String, @escaping (AccountReply) -> Void) -> Void)?
+    /// Chunked export writer (Shell sets it): writes only to destinations already approved in NSSavePanel.
+    var onExportSave: (([String: Any], @escaping @MainActor @Sendable ([String: Any]) -> Void) -> Void)?
     /// The site the window shows (Shell sets it): only its own pages may ask for a screenshot.
     var site: (() -> URL)?
     /// A mediaAccess open panel is showing: a second ask while it is gets { granted: [] }.
@@ -328,6 +332,12 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         if message.name == "thisMac" { return thisMac(message, replyHandler) }
         if message.name == "publishPack" { return publishPack(message, replyHandler) }
         if message.name == "mediaAccess" { return mediaAccess(message, replyHandler) }
+        if message.name == "exportSave" {
+            guard isFromSiteMainFrame(message), let body = message.body as? [String: Any], let onExportSave else {
+                return replyHandler(["error": "Export save is unavailable"], nil)
+            }
+            return onExportSave(body) { replyHandler($0, nil) }
+        }
         if message.name == "chatWave" {
             guard isFromSiteMainFrame(message) else {
                 return replyHandler(false, nil)
@@ -488,8 +498,11 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         // a download named "….ctalpha.mp4" becomes a see-through video (AlphaVideo.swift): the editor offers no
         // background only where this is set (mac-record.ts)
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macRecordAlpha = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        // "record-save-as:<file name>" asks where the screen editor's Export goes before it is made (mac-record.ts askSavePlace)
+        // "record-save-as:<file name>" asks where the screen editor's Export goes before it is made (mac-record.ts askSavePlace).
+        // Stays '1': pages from before macExportSave check it for exactly "1"
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macSaveAs = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // "record-save-place:<json>" (the camera's file beside the chosen one) and `exportSave` chunked writes (mac-record.ts)
+        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macExportSave = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // ctlocal:// takes several requests at once from '2' on (ProjectScheme.swift); in an older app the page reads a
         // recording's files one after another instead. '3': it also serves ctlocal://media/ (an edit's originals from
         // the granted folders, MediaFiles.swift). src/lib/local-files.ts

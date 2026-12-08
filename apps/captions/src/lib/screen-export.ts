@@ -42,6 +42,8 @@ const OPFS_DIR = "ct-screen-export";
 const OPFS_STALE_MS = 60 * 60 * 1000;
 const OPFS_FILE_RE = /^export-(\d+)-/;
 const blobCleanups = new WeakMap<Blob, () => Promise<void>>();
+/** OPFS files this page still holds: a sweep skips them (a screen video waits there while the camera renders). */
+const liveOpfs = new Set<string>();
 
 type OpfsWritable =
   | WritableStream<StreamTargetChunk>
@@ -86,7 +88,7 @@ async function sweepStaleOpfs(dir: OpfsDirHandle, now: number): Promise<void> {
   try {
     for await (const name of dir.keys()) {
       const m = OPFS_FILE_RE.exec(name);
-      if (!m) continue;
+      if (!m || liveOpfs.has(name)) continue;
       const ts = Number(m[1]);
       if (Number.isFinite(ts) && now - ts > OPFS_STALE_MS) {
         await dir.removeEntry(name).catch(() => {});
@@ -95,6 +97,40 @@ async function sweepStaleOpfs(dir: OpfsDirHandle, now: number): Promise<void> {
   } catch {
     // ignore sweep errors; active exports should never fail because of cleanup
   }
+}
+
+/**
+ * Copies subarray views (`byteOffset !== 0` or shorter than their backing `ArrayBuffer`) into a tight buffer before
+ * writing. WebKit's `FileSystemWritableFileStream.write({ type: "write", position, data })` ignores `byteOffset` and
+ * `byteLength` and writes the whole backing `ArrayBuffer`, corrupting chunk 0 on the final `mdat` header patch and
+ * padding the file tail to a 4 MiB multiple. Full chunks pass through without copying.
+ */
+function tightBytes(data: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+  return data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data : data.slice();
+}
+
+function safeSeekableWritable(raw: OpfsWritable): { stream: WritableStream<StreamTargetChunk>; abort: (reason?: unknown) => Promise<void> } {
+  if (raw instanceof WritableStream) {
+    const writer = raw.getWriter();
+    return {
+      stream: new WritableStream<StreamTargetChunk>({
+        write: (chunk) => writer.write({ type: "write", position: chunk.position, data: tightBytes(chunk.data) }),
+        close: () => writer.close(),
+        abort: (reason) => writer.abort(reason),
+      }),
+      abort: (reason) => writer.abort(reason),
+    };
+  }
+  return {
+    stream: new WritableStream<StreamTargetChunk>({
+      write: (chunk) => raw.write({ type: "write", position: chunk.position, data: tightBytes(chunk.data) }),
+      close: () => raw.close(),
+      abort: (reason) => raw.abort?.(reason),
+    }),
+    abort: async (reason) => {
+      await raw.abort?.(reason);
+    },
+  };
 }
 
 /**
@@ -120,12 +156,19 @@ export async function createExportTarget(opts: {
     };
   }
   if (opts.writable) {
+    const wrapped = safeSeekableWritable(opts.writable);
     return {
-      target: new StreamTarget(opts.writable, { chunked: true, chunkSize: EXPORT_STREAM_CHUNK_BYTES }),
+      target: new StreamTarget(wrapped.stream, { chunked: true, chunkSize: EXPORT_STREAM_CHUNK_BYTES }),
       format: new Mp4OutputFormat({ fastStart: false }),
       mode: "writable",
       result: async () => new Blob([], { type: "video/mp4" }),
-      cleanup: async () => {},
+      cleanup: async () => {
+        try {
+          await wrapped.abort();
+        } catch {
+          // already closed or aborted
+        }
+      },
     };
   }
   const storage = opts.storage !== undefined ? opts.storage : typeof navigator !== "undefined" ? (navigator.storage as ExportStorage | undefined) : undefined;
@@ -141,21 +184,16 @@ export async function createExportTarget(opts: {
       const fileHandle = await dir.getFileHandle(fileName, { create: true });
       if (typeof fileHandle.createWritable === "function") {
         const rawWritable = await fileHandle.createWritable();
-        const writableStream =
-          rawWritable instanceof WritableStream
-            ? (rawWritable as WritableStream<StreamTargetChunk>)
-            : new WritableStream<StreamTargetChunk>({
-                write: (chunk) => rawWritable.write(chunk),
-                close: () => rawWritable.close(),
-                abort: (reason) => rawWritable.abort?.(reason),
-              });
+        const wrapped = safeSeekableWritable(rawWritable);
         const capturedDir = dir;
         const capturedName = fileName;
         const removeFile = async () => {
+          liveOpfs.delete(capturedName);
           await capturedDir.removeEntry(capturedName).catch(() => {});
         };
+        liveOpfs.add(capturedName);
         return {
-          target: new StreamTarget(writableStream, { chunked: true, chunkSize: EXPORT_STREAM_CHUNK_BYTES }),
+          target: new StreamTarget(wrapped.stream, { chunked: true, chunkSize: EXPORT_STREAM_CHUNK_BYTES }),
           format: new Mp4OutputFormat({ fastStart: false }),
           mode: "opfs",
           result: async () => {
@@ -167,7 +205,7 @@ export async function createExportTarget(opts: {
           },
           cleanup: async () => {
             try {
-              await rawWritable.abort?.();
+              await wrapped.abort();
             } catch {
               // already closed or aborted
             }

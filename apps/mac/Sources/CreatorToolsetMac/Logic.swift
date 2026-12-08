@@ -122,6 +122,149 @@ func uniqueURL(in folder: URL, named name: String) -> URL {
     return candidate
 }
 
+/// Companion camera export beside `url`: `<base> (camera).<ext>` (matching Recorder's writeStreams).
+func companionCameraURL(for url: URL) -> URL {
+    let ext = url.pathExtension
+    let stem = url.deletingPathExtension().lastPathComponent
+    let name = ext.isEmpty ? "\(stem) (camera)" : "\(stem) (camera).\(ext)"
+    return url.deletingLastPathComponent().appendingPathComponent(name)
+}
+
+/// Payload sent by the page's `record-save-place:<json>` (mac-record.ts askSavePlace).
+struct ExportSaveRequest: Decodable {
+    let name: String
+    let reveal: Bool?
+    let cameraName: String?
+    let message: String?
+}
+
+/// One queued export destination waiting for the page's next blob MP4 download.
+struct ExportPlace: Equatable {
+    let name: String
+    let url: URL
+    let reveal: Bool
+    /// Files to highlight together in Finder when `reveal` is true.
+    let revealURLs: [URL]
+    /// True only for a path the user confirmed in NSSavePanel (safe to replace if present).
+    let replace: Bool
+}
+
+/// Queue of save destinations for one export (screen alone, or screen + collision-free companion camera beside it).
+func exportSaveQueue(screenName: String, url: URL, reveal: Bool, cameraName: String?) -> [ExportPlace] {
+    guard let cameraName else { return [ExportPlace(name: screenName, url: url, reveal: reveal, revealURLs: [url], replace: true)] }
+    let rawCam = companionCameraURL(for: url)
+    let camURL = uniqueURL(in: rawCam.deletingLastPathComponent(), named: rawCam.lastPathComponent)
+    return [
+        ExportPlace(name: screenName, url: url, reveal: false, revealURLs: [], replace: true),
+        ExportPlace(name: cameraName, url: camURL, reveal: reveal, revealURLs: [url, camURL], replace: false),
+    ]
+}
+
+/// Removes and returns the queued destination asked for under `name`; nil when none was (never another file's place).
+func takeExportPlace(named name: String, from queue: inout [ExportPlace]) -> ExportPlace? {
+    guard let i = queue.firstIndex(where: { $0.name == name }) else { return nil }
+    return queue.remove(at: i)
+}
+
+/// Chunked writer for screen recorder exports (`exportSave` handler, macExportSave): writes into a `.part` sibling on
+/// the same volume and atomically moves it into place on `close`, supporting >4 GiB files without WKDownload.
+final class ExportFileStore: @unchecked Sendable {
+    enum WriteError: LocalizedError {
+        case unknownHandle
+        case invalidData
+        case createFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .unknownHandle: return "Export save session was not found"
+            case .invalidData: return "Invalid export chunk data"
+            case .createFailed(let path): return "Could not create export file at \(path)"
+            }
+        }
+    }
+
+    private struct Entry {
+        let place: ExportPlace
+        let tempURL: URL
+        let handle: FileHandle
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func open(place: ExportPlace) throws -> String {
+        let fm = FileManager.default
+        let tempURL = alphaWorkFile(beside: place.url, ext: "part")
+        guard fm.createFile(atPath: tempURL.path, contents: nil) else {
+            throw WriteError.createFailed(tempURL.path)
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: tempURL)
+            let id = UUID().uuidString
+            lock.withLock { entries[id] = Entry(place: place, tempURL: tempURL, handle: handle) }
+            return id
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
+    func write(id: String, base64: String) throws {
+        guard let data = Data(base64Encoded: base64) else { throw WriteError.invalidData }
+        try write(id: id, data: data)
+    }
+
+    func write(id: String, data: Data) throws {
+        guard let entry = lock.withLock({ entries[id] }) else { throw WriteError.unknownHandle }
+        try entry.handle.write(contentsOf: data)
+    }
+
+    func close(id: String) throws -> ExportPlace {
+        guard let entry = lock.withLock({ entries.removeValue(forKey: id) }) else { throw WriteError.unknownHandle }
+        let fm = FileManager.default
+        do {
+            try entry.handle.close()
+            var dest = entry.place.url
+            if fm.fileExists(atPath: dest.path) {
+                if entry.place.replace {
+                    // confirmed in the Save panel: swapped in whole, so a failure keeps the old file
+                    _ = try fm.replaceItemAt(dest, withItemAt: entry.tempURL)
+                } else {
+                    // the camera's file: something appeared there while rendering, so it gets a name of its own
+                    dest = uniqueURL(in: dest.deletingLastPathComponent(), named: dest.lastPathComponent)
+                    try fm.moveItem(at: entry.tempURL, to: dest)
+                }
+            } else {
+                try fm.moveItem(at: entry.tempURL, to: dest)
+            }
+            let revealURLs = entry.place.revealURLs.map { $0 == entry.place.url ? dest : $0 }
+            return ExportPlace(name: entry.place.name, url: dest, reveal: entry.place.reveal, revealURLs: revealURLs, replace: entry.place.replace)
+        } catch {
+            try? entry.handle.close()
+            try? fm.removeItem(at: entry.tempURL)
+            throw error
+        }
+    }
+
+    func abort(id: String) {
+        guard let entry = lock.withLock({ entries.removeValue(forKey: id) }) else { return }
+        try? entry.handle.close()
+        try? FileManager.default.removeItem(at: entry.tempURL)
+    }
+
+    func abortAll() {
+        let all = lock.withLock {
+            let copy = Array(entries.values)
+            entries.removeAll()
+            return copy
+        }
+        for entry in all {
+            try? entry.handle.close()
+            try? FileManager.default.removeItem(at: entry.tempURL)
+        }
+    }
+}
+
 /// Whether the AI comes on by itself when the open server answers: only when it was on before and no runner runs yet.
 /// A first run is off (no pairing until the person presses Connect). Pure, so the tests check it without a window.
 func startsAIWhenReady(aiOn: Bool, running: Bool) -> Bool { aiOn && !running }

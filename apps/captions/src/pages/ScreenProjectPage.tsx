@@ -14,7 +14,19 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ScreenRecordingEditor, type EditorAction } from "@/components/ScreenRecordingEditor";
-import { askSavePlace, canAskSavePlace, canRecordScreen, savedOnMac, tellRecorder, throwAwayRecording, useLocalRecordings, type ShareDest } from "@/lib/mac-record";
+import {
+  askSavePlace,
+  canAskCompanionSave,
+  canAskSavePlace,
+  canRecordScreen,
+  canSaveExportChunked,
+  savedOnMac,
+  saveExportOnMac,
+  tellRecorder,
+  throwAwayRecording,
+  useLocalRecordings,
+  type ShareDest,
+} from "@/lib/mac-record";
 import { uploadReviewFile } from "@/lib/review";
 import type { FootageTarget } from "@contracts/editor";
 import type { LibrarySummary } from "@contracts/library";
@@ -75,7 +87,8 @@ export async function uploadScreenParts(
 
 /**
  * An Export dialog action that puts the made video into a Media Library. A library that reads files in place
- * (uploads off) gets it from a file: where it is saved is asked first, and it is added from there.
+ * (uploads off) gets it from a file: where it is saved is asked once upfront with an explanation, and (when Separate
+ * file is on) the camera file is saved beside it before both are indexed.
  */
 export function makeLibraryAction<T extends LibraryTarget>(cfg: {
   label: string;
@@ -83,9 +96,10 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
   errorTitle: string;
   step: string;
   recName?: string;
+  workspaceName?: string;
   resolve: (workspace?: string) => Promise<T>;
   saveMade: (blob: Blob, fileName: string, signal: AbortSignal) => Promise<string | void | null>;
-  saveCamera: (camera: Blob, signal: AbortSignal, reveal?: boolean) => Promise<string | undefined | false>;
+  saveCamera: (camera: Blob, fileName: string, signal: AbortSignal, reveal?: boolean) => Promise<string | undefined | false>;
   finish: (
     target: T,
     parts: ScreenPart[],
@@ -98,7 +112,7 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
   return {
     label: cfg.label,
     title: cfg.title,
-    before: async (name, _apart, ws) => {
+    before: async (name, apart, ws) => {
       const workspace = ws ?? currentWorkspace() ?? undefined;
       try {
         target = await cfg.resolve(workspace);
@@ -108,7 +122,17 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
         return false;
       }
       if (!saveFirst) return true;
-      if (canAskSavePlace()) return askSavePlace(`${name}.mp4`, false);
+      if (canAskSavePlace()) {
+        const where = cfg.workspaceName ? `“${cfg.workspaceName}”` : "This workspace";
+        const message = apart
+          ? `${where} keeps its Media Library files on this Mac. Choose where to save this video — the camera will be saved beside it with "(camera)" added, and both will be added to the library.`
+          : `${where} keeps its Media Library files on this Mac. Choose where to save this video so it can be added to the library.`;
+        return askSavePlace(`${name}.mp4`, {
+          reveal: false,
+          cameraName: apart ? `${cfg.recName ?? name} (camera).mp4` : undefined,
+          message,
+        });
+      }
       await alertDialog({ title: cfg.errorTitle, body: "This library adds files where they are on this Mac. Update the app to send a video made here, or Export it and add the file in the Media Library." });
       return false;
     },
@@ -117,14 +141,18 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
       const parts: ScreenPart[] = [{ blob, name: fileName }];
       if (saveFirst) {
         progress("Saving", 0);
-        parts[0].path = (await cfg.saveMade(blob, fileName, signal)) ?? undefined;
+        const path = (await cfg.saveMade(blob, fileName, signal)) ?? undefined;
+        parts[0].path = path;
+        if (path) parts[0].name = path.split("/").pop() || fileName;
       }
       if (camera) {
-        const part: ScreenPart = { blob: camera, name: `${cfg.recName ?? name} (camera).mp4` };
+        const camFileName = `${cfg.recName ?? name} (camera).mp4`;
+        const part: ScreenPart = { blob: camera, name: camFileName };
         if (saveFirst) {
-          const path = await cfg.saveCamera(camera, signal, false);
-          if (path === false) return;   // Cancel on where the camera goes: nothing is sent
+          const path = await cfg.saveCamera(camera, camFileName, signal, false);
+          if (path === false) return;   // Cancel on where the camera goes (an app before macExportSave): nothing is sent
           part.path = path;
+          if (path) part.name = path.split("/").pop() || camFileName;
         }
         parts.push(part);
       }
@@ -153,6 +181,18 @@ export function makeReviewAction(cfg: {
       else toast.success("Uploaded to Review", { action: { label: "Open", onClick: () => openInWorkspace(cfg.navigate, `/review/${asset.id}`, workspace) } });
     },
   };
+}
+
+/** Export's Separate file: an app with macExportSave queued the camera's place upfront; older apps ask once the first file is written. */
+export async function saveCompanionCamera(
+  camera: Blob,
+  fileName: string,
+  signal: AbortSignal,
+  saveMade: (blob: Blob, fileName: string, signal: AbortSignal) => Promise<string | void | null>,
+  reveal = true,
+): Promise<string | undefined | false> {
+  if (canAskSavePlace() && !canAskCompanionSave() && !(await askSavePlace(fileName, reveal))) return false;
+  return (await saveMade(camera, fileName, signal)) ?? undefined;
 }
 
 /**
@@ -211,30 +251,32 @@ export default function ScreenProjectPage() {
 
   if (!canRecordScreen()) return <Navigate to="/record" replace />;
 
-  const download = (blob: Blob, fileName: string) => {
+  const download = (blob: Blob, fileName: string, keepAlive?: Promise<unknown>) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = fileName;
+    a.style.display = "none";
+    document.body.appendChild(a);
     a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    a.remove();
+    const revoke = () => URL.revokeObjectURL(url);
+    if (keepAlive) keepAlive.then(revoke, revoke);
+    else window.setTimeout(revoke, 60_000);
   };
   /**
    * Saves a made video where the app asked (askSavePlace before), and resolves with its path once it is written; in a
    * plain browser it is a download and resolves with none.
    */
-  const saveMade = async (blob: Blob, fileName: string, signal: AbortSignal) => {
+  const saveMade = async (blob: Blob, fileName: string, signal: AbortSignal, onPct?: (pct: number) => void) => {
+    if (canSaveExportChunked()) return saveExportOnMac(blob, fileName, signal, onPct);
     if (!canAskSavePlace()) return download(blob, fileName);
     const saved = savedOnMac(fileName, signal);   // listening before the download starts
-    download(blob, fileName);
+    download(blob, fileName, saved);
     return saved;
   };
-  /** Export's Separate file: the camera's own file, its place asked once the first file is written. False: Cancel. */
-  const saveCamera = async (camera: Blob, signal: AbortSignal, reveal = true): Promise<string | undefined | false> => {
-    const fileName = `${rec?.name ?? "Recording"} (camera).mp4`;
-    if (canAskSavePlace() && !(await askSavePlace(fileName, reveal))) return false;
-    return (await saveMade(camera, fileName, signal)) ?? undefined;
-  };
+  const saveCamera = (camera: Blob, fileName: string, signal: AbortSignal, reveal = true, onPct?: (pct: number) => void) =>
+    saveCompanionCamera(camera, fileName, signal, (b, f, s) => saveMade(b, f, s, onPct), reveal);
   /**
    * Files the videos in the library, each as its own clip in the AI Editor's footage folder, then New edit opens with
    * them picked. `onPct`: how far the upload is (0–100). A part's `path` (where it is on this Mac) lets a library that
@@ -290,12 +332,16 @@ export default function ScreenProjectPage() {
       label: "Export",
       primary: true,
       title: "Asks where it goes, then makes the video with this look and saves it there",
-      // with the camera's file next, only that one shows in Finder: Finder in front would hide its save panel
-      before: (name, apart) => askSavePlace(`${name}.mp4`, !apart),
-      run: async ({ blob, name, camera }, _progress, signal) => {
-        // with the camera's own file next, the first one is written before its place is asked
-        await (camera ? saveMade(blob, `${name}.mp4`, signal) : download(blob, `${name}.mp4`));
-        if (camera) await saveCamera(camera, signal);
+      before: (name, apart) =>
+        askSavePlace(`${name}.mp4`, {
+          // on older apps, Finder in front would hide the second save panel; macExportSave apps save both and show them together
+          reveal: !apart || canAskCompanionSave(),
+          cameraName: apart ? `${rec?.name ?? name} (camera).mp4` : undefined,
+          message: apart ? 'The camera will be saved beside this file with "(camera)" added to the name.' : undefined,
+        }),
+      run: async ({ blob, name, camera }, progress, signal) => {
+        await saveMade(blob, `${name}.mp4`, signal, (pct) => progress("Saving", pct));
+        if (camera) await saveCamera(camera, `${rec?.name ?? name} (camera).mp4`, signal, true, (pct) => progress("Saving camera", pct));
       },
     },
     ...(canChange(me, "media")
@@ -306,6 +352,7 @@ export default function ScreenProjectPage() {
             errorTitle: "Could not send to the Media Library",
             step: "Sending to the Media Library",
             recName: rec?.name,
+            workspaceName: project?.name,
             saveMade,
             saveCamera,
             resolve: async (ws) => {
@@ -330,6 +377,7 @@ export default function ScreenProjectPage() {
             errorTitle: "Could not send to the Editor",
             step: "Sending to the Editor",
             recName: rec?.name,
+            workspaceName: project?.name,
             saveMade,
             saveCamera,
             resolve: footageTarget,

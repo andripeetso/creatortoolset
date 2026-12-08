@@ -110,10 +110,13 @@ final class Shell: NSObject, ObservableObject {
     /// Every other download, by where it goes: shown in Finder when it is there (owner, 2026-11-12: "Okay, downloaded,
     /// but it's like from where and what and how").
     private var plainDownloads: [WKDownload: URL] = [:]
-    /// The screen editor's export: the name the page asked with and where it goes, asked before it is made (askExportPlace)
-    private var exportPlace: (name: String, url: URL, reveal: Bool)?
+    /// The screen editor's queued export destinations (screen, plus companion camera when Separate file is on).
+    private var exportPlaces: [ExportPlace] = []
+    /// Active chunked native export writers (macExportSave), serialized onto `exportWriteQueue`.
+    private let exportFiles = ExportFileStore()
+    private let exportWriteQueue = DispatchQueue(label: "com.creatortoolset.export-save", qos: .userInitiated)
     /// Exports on their way to the place asked for, with the name the page asked with: it hears 'mac-saved' when each is there
-    private var exportDownloads: [WKDownload: (name: String, reveal: Bool)] = [:]
+    private var exportDownloads: [WKDownload: (name: String, reveal: Bool, revealURLs: [URL])] = [:]
     /// The see-through video being made; the page's Stop ends it ("record-alpha-stop").
     private var alphaTask: Task<Void, Never>?
     /// Recordings whose camera file is being searched for the face (findFaces).
@@ -366,6 +369,10 @@ final class Shell: NSObject, ObservableObject {
             guard let self else { return done(["state": "off"]) }
             self.account.publish(text, done: done)
         }
+        view.onExportSave = { [weak self] body, done in
+            guard let self else { return done(["error": "Export save is unavailable"]) }
+            self.handleExportSave(body, done: done)
+        }
         account.leaving = { [weak self] old, new in await self?.leaveAccount(oldToken: old, newToken: new) }
         account.signedIn = { [weak self] profile in
             self?.ownerProfile(profile)
@@ -428,6 +435,8 @@ final class Shell: NSObject, ObservableObject {
             MainActor.assumeIsolated {
                 self?.nativeEditor.terminateSynchronously()
                 self?.runners.stopAll()
+                // an export being saved leaves no half-written file (after the chunk being written now)
+                if let store = self?.exportFiles { self?.exportWriteQueue.sync { store.abortAll() } }
             }
         }
         // the location agents (LocationAgent.swift): one per server this Mac is paired with, AI on or off
@@ -865,25 +874,93 @@ final class Shell: NSObject, ObservableObject {
         case "alpha-stop": alphaTask?.cancel()   // the editor's Stop while its see-through video is made
         // the editor's Export, before it is made ("save-for": one the page goes on with, Send to Editor: not shown in Finder)
         case "save-as", "save-for": askExportPlace(parts.dropFirst().joined(separator: ":"), reveal: parts[0] == "save-as")
-        case "save-drop": exportPlace = nil   // that export stopped or failed before its download
+        case "save-place":
+            let raw = parts.dropFirst().joined(separator: ":")
+            if let req = try? JSONDecoder().decode(ExportSaveRequest.self, from: Data(raw.utf8)) {
+                askExportPlace(req.name, reveal: req.reveal ?? true, cameraName: req.cameraName, message: req.message)
+            } else {
+                webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: {ok: false}}))")
+            }
+        case "save-drop": dropExports()   // that export stopped or failed before its download
         default: break   // "state": only the answer
         }
         pushRecorderState()
     }
 
-    /// Where an export goes, asked when Export is pressed (the page's "record-save-as:<file name>"), not after minutes
-    /// of making it: the download of that name is then written there. The page hears 'mac-save-as' {ok}.
-    private func askExportPlace(_ name: String, reveal: Bool) {
+    /// Where an export goes, asked when Export is pressed (the page's "record-save-place:" or "record-save-as:"), not after minutes
+    /// of making it: the download(s) are then written there (with the camera file beside it when `cameraName` is set). The page hears 'mac-save-as' {ok}.
+    private func askExportPlace(_ name: String, reveal: Bool, cameraName: String? = nil, message: String? = nil) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = name
         panel.allowedContentTypes = [.mpeg4Movie]
+        if let message, !message.isEmpty { panel.message = message }
         let chosen = { [weak self] (response: NSApplication.ModalResponse) in
             guard let self else { return }
             let place = response == .OK ? panel.url : nil
-            self.exportPlace = place.map { (name, $0, reveal) }
+            self.exportPlaces = place.map { exportSaveQueue(screenName: name, url: $0, reveal: reveal, cameraName: cameraName) } ?? []
             self.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('mac-save-as', {detail: {ok: \(place != nil)}}))")
         }
         if let window = webView.window { panel.beginSheetModal(for: window, completionHandler: chosen) } else { panel.begin(completionHandler: chosen) }
+    }
+
+    /// Streams an export directly to the queued `NSSavePanel` destination (`exportSave` handler, macExportSave),
+    /// bypassing WKDownload's >4 GiB blob URL limit and 60s URL revocation timeout.
+    private func handleExportSave(_ body: [String: Any], done: @escaping @MainActor @Sendable ([String: Any]) -> Void) {
+        let store = exportFiles
+        let op = body["op"] as? String ?? ""
+        switch op {
+        case "open":
+            let name = body["name"] as? String ?? ""
+            guard let place = takeExportPlace(named: name, from: &exportPlaces) else {
+                return done(["error": "No save destination was chosen"])
+            }
+            exportWriteQueue.async {
+                let reply: [String: Any]
+                do {
+                    reply = ["id": try store.open(place: place)]
+                } catch {
+                    reply = ["error": error.localizedDescription]
+                }
+                Task { @MainActor in done(reply) }
+            }
+        case "write":
+            guard let id = body["id"] as? String, let data = body["data"] as? String else {
+                return done(["error": "Invalid export chunk"])
+            }
+            exportWriteQueue.async {
+                let reply: [String: Any]
+                do {
+                    try store.write(id: id, base64: data)
+                    reply = ["ok": true]
+                } catch {
+                    reply = ["error": error.localizedDescription]
+                }
+                Task { @MainActor in done(reply) }
+            }
+        case "close":
+            guard let id = body["id"] as? String else { return done(["error": "Missing export id"]) }
+            exportWriteQueue.async {
+                do {
+                    let saved = try store.close(id: id)
+                    let urls = saved.revealURLs.isEmpty ? [saved.url] : saved.revealURLs
+                    Task { @MainActor in
+                        if saved.reveal { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+                        done(["path": saved.url.path])
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    Task { @MainActor in done(["error": msg]) }
+                }
+            }
+        case "abort":
+            let id = body["id"] as? String
+            exportWriteQueue.async {
+                if let id { store.abort(id: id) } else { store.abortAll() }
+                Task { @MainActor in done(["ok": true]) }
+            }
+        default:
+            done(["error": "Unknown export save operation"])
+        }
     }
 
     /// An export asked for with "record-save-as:" is written (path) or failed (nil): 'mac-saved' {name, path}.
@@ -1368,11 +1445,20 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         (webView as? AppWebView)?.wheelPageChanged()
         MicTest.stop(notify: false)
+        dropExports()   // a new page (reload, another server): the old page's export went with it
+    }
+
+    /// The page's export is gone (stopped, failed, or its page left): no place waits for it and no half-written file stays.
+    private func dropExports() {
+        exportPlaces = []
+        let store = exportFiles
+        exportWriteQueue.async { store.abortAll() }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         (webView as? AppWebView)?.wheelPageChanged()
         MicTest.stop(notify: false)
+        dropExports()
         AppLog.write("the page's web process ended: reloading \(webView.url?.absoluteString ?? "")")
         if webView.url == nil { open("/") } else { webView.reload() }
     }
@@ -1449,13 +1535,13 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         }
         // the page's next blob video after the ask is that export (one at a time; WebKit may change the name it was asked with;
         // HTTP downloads from Review/Library on other pages must not steal this slot while the export renders in the background)
-        if let place = exportPlace,
+        if !exportPlaces.isEmpty,
            (download.originalRequest?.url?.scheme ?? response.url?.scheme) == "blob",
            suggestedFilename.lowercased().hasSuffix(".mp4") {
-            exportPlace = nil
-            try? FileManager.default.removeItem(at: place.url)   // the panel asked before replacing it
+            let place = exportPlaces.removeFirst()
+            if place.replace { try? FileManager.default.removeItem(at: place.url) }   // only paths confirmed in the Save panel
             plainDownloads[download] = place.url
-            exportDownloads[download] = (place.name, place.reveal)
+            exportDownloads[download] = (place.name, place.reveal, place.revealURLs)
             return completionHandler(place.url)
         }
         let folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
@@ -1478,7 +1564,10 @@ extension Shell: WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         if let file = plainDownloads.removeValue(forKey: download) {
             let export = exportDownloads.removeValue(forKey: download)
             if let export { pushSaved(export.name, file.path) }   // the page goes on with it
-            if export?.reveal ?? true { NSWorkspace.shared.activateFileViewerSelecting([file]) }   // the file, picked in its folder
+            if export?.reveal ?? true {
+                let urls = export.map { $0.revealURLs.isEmpty ? [file] : $0.revealURLs } ?? [file]
+                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            }   // the file(s), picked in their folder
             return
         }
         guard let alpha = alphaDownloads.removeValue(forKey: download) else { return }

@@ -94,4 +94,83 @@ final class LogicTests: XCTestCase {
         XCTAssertFalse(isSiteOrigin(scheme: "http", host: "127.0.0.1", port: 9999, site: localSite))
         XCTAssertFalse(isSiteOrigin(scheme: "https", host: "127.0.0.1", port: 4123, site: localSite))
     }
+
+    func testExportSaveQueueAndCompanionCameraURL() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ct-export-queue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let chosen = dir.appendingPathComponent("My Take.mp4")
+        let cam = dir.appendingPathComponent("My Take (camera).mp4")
+        XCTAssertEqual(companionCameraURL(for: chosen), cam)
+
+        let single = exportSaveQueue(screenName: "Demo.mp4", url: chosen, reveal: true, cameraName: nil)
+        XCTAssertEqual(single, [ExportPlace(name: "Demo.mp4", url: chosen, reveal: true, revealURLs: [chosen], replace: true)])
+
+        let pair = exportSaveQueue(screenName: "Demo.mp4", url: chosen, reveal: true, cameraName: "Demo (camera).mp4")
+        XCTAssertEqual(pair, [
+            ExportPlace(name: "Demo.mp4", url: chosen, reveal: false, revealURLs: [], replace: true),
+            ExportPlace(name: "Demo (camera).mp4", url: cam, reveal: true, revealURLs: [chosen, cam], replace: false),
+        ])
+
+        // If a companion camera file already exists, queue a non-colliding sibling instead of overwriting it.
+        try Data("old".utf8).write(to: cam)
+        let cam2 = dir.appendingPathComponent("My Take (camera) (2).mp4")
+        let colliding = exportSaveQueue(screenName: "Demo.mp4", url: chosen, reveal: true, cameraName: "Demo (camera).mp4")
+        XCTAssertEqual(colliding, [
+            ExportPlace(name: "Demo.mp4", url: chosen, reveal: false, revealURLs: [], replace: true),
+            ExportPlace(name: "Demo (camera).mp4", url: cam2, reveal: true, revealURLs: [chosen, cam2], replace: false),
+        ])
+
+        let json = #"{"name":"Demo.mp4","reveal":false,"cameraName":"Demo (camera).mp4","message":"Saves both"}"#
+        let req = try JSONDecoder().decode(ExportSaveRequest.self, from: Data(json.utf8))
+        XCTAssertEqual(req.name, "Demo.mp4")
+        XCTAssertEqual(req.reveal, false)
+        XCTAssertEqual(req.cameraName, "Demo (camera).mp4")
+        XCTAssertEqual(req.message, "Saves both")
+    }
+
+    func testExportFileStoreWritesAtomicallyReplacesAndCleansUpOnAbort() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ct-export-store-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = ExportFileStore()
+        let screenURL = dir.appendingPathComponent("Take (zoomed).mp4")
+        try Data("stale".utf8).write(to: screenURL)
+
+        var queue = exportSaveQueue(screenName: "Take (zoomed).mp4", url: screenURL, reveal: true, cameraName: "Take (camera).mp4")
+        // a name that was never asked for gets no place: never the screen's or the camera's
+        XCTAssertNil(takeExportPlace(named: "Other.mp4", from: &queue))
+        XCTAssertEqual(queue.count, 2)
+        let first = try XCTUnwrap(takeExportPlace(named: "Take (zoomed).mp4", from: &queue))
+        let id1 = try store.open(place: first)
+        try store.write(id: id1, base64: Data("hello ".utf8).base64EncodedString())
+        try store.write(id: id1, base64: Data("world".utf8).base64EncodedString())
+        // Destination still holds old data until close moves the .part file atomically
+        XCTAssertEqual(try Data(contentsOf: screenURL), Data("stale".utf8))
+        let saved1 = try store.close(id: id1)
+        XCTAssertEqual(saved1.url, screenURL)
+        XCTAssertEqual(try Data(contentsOf: screenURL), Data("hello world".utf8))
+
+        // Companion camera does not clobber a file that appeared while rendering
+        let second = try XCTUnwrap(takeExportPlace(named: "Take (camera).mp4", from: &queue))
+        try Data("existing-cam".utf8).write(to: second.url)
+        let id2 = try store.open(place: second)
+        try store.write(id: id2, base64: Data("new-cam".utf8).base64EncodedString())
+        let saved2 = try store.close(id: id2)
+        XCTAssertNotEqual(saved2.url, second.url)
+        XCTAssertEqual(try Data(contentsOf: second.url), Data("existing-cam".utf8))
+        XCTAssertEqual(try Data(contentsOf: saved2.url), Data("new-cam".utf8))
+        XCTAssertEqual(saved2.revealURLs, [screenURL, saved2.url])
+
+        // Abort removes the temporary .part file without creating the final file
+        let abortedURL = dir.appendingPathComponent("Aborted.mp4")
+        let id3 = try store.open(place: ExportPlace(name: "Aborted.mp4", url: abortedURL, reveal: true, revealURLs: [abortedURL], replace: true))
+        try store.write(id: id3, base64: Data("partial".utf8).base64EncodedString())
+        store.abort(id: id3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abortedURL.path))
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".part") }
+        XCTAssertTrue(leftover.isEmpty)
+    }
 }

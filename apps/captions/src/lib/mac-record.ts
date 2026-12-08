@@ -33,24 +33,114 @@ export function transparentVideoMade(onProgress: (part: number) => void, signal:
   });
 }
 
+export type SavePlaceOptions = {
+  /** Reveal saved file(s) in Finder when finished (default true). */
+  reveal?: boolean;
+  /** Companion camera export name: an app with macExportSave saves it beside the chosen file as "<base> (camera).mp4". */
+  cameraName?: string;
+  /** Explanatory text shown on the macOS Save panel. */
+  message?: string;
+};
+
 /**
- * Asks the app where an export of this file name goes, before it is made: the download of that name is then written
- * there. False when the person cancels. An app from before `save-as:` (no <html data-mac-save-as>) puts it in Downloads.
+ * Asks the app where an export of this file name goes, before it is made: the download(s) are then written there.
+ * False when the person cancels. An app from before `save-as:` (no <html data-mac-save-as>) puts it in Downloads.
  */
-export function askSavePlace(fileName: string, reveal = true): Promise<boolean> {
+export function askSavePlace(fileName: string, optionsOrReveal: boolean | SavePlaceOptions = true): Promise<boolean> {
   if (!canAskSavePlace()) return Promise.resolve(true);
+  const opts: SavePlaceOptions = typeof optionsOrReveal === "boolean" ? { reveal: optionsOrReveal } : optionsOrReveal;
+  const reveal = opts.reveal ?? true;
   return new Promise((done) => {
     const on = (e: Event) => {
       window.removeEventListener("mac-save-as", on);
       done(!!(e as CustomEvent<{ ok: boolean }>).detail?.ok);
     };
     window.addEventListener("mac-save-as", on);
-    tellRecorder(`${reveal ? "save-as" : "save-for"}:${fileName}`);
+    if (canAskCompanionSave()) {
+      tellRecorder(
+        `save-place:${JSON.stringify({
+          name: fileName,
+          reveal,
+          ...(opts.cameraName ? { cameraName: opts.cameraName } : {}),
+          ...(opts.message ? { message: opts.message } : {}),
+        })}`,
+      );
+    } else {
+      tellRecorder(`${reveal ? "save-as" : "save-for"}:${fileName}`);
+    }
   });
 }
 
-/** The app asks where an export goes, and says where it wrote it (`save-as:`, `mac-saved`). */
-export const canAskSavePlace = () => document.documentElement.dataset.macSaveAs === "1";
+/** The app asks where an export goes, and says where it wrote it (`save-as:` / `save-place:`, `mac-saved`). */
+export const canAskSavePlace = () => Number(document.documentElement.dataset.macSaveAs) >= 1;
+
+/**
+ * The app takes `save-place:` (the panel's message, the camera's file saved beside the chosen one) and writes exports
+ * itself over `exportSave`. Its own flag: pages from before it check `macSaveAs` for exactly "1", so that stays "1".
+ */
+export const canAskCompanionSave = () => document.documentElement.dataset.macExportSave === "1";
+
+/** Chunked native export writes (`exportSave`): no WKDownload, so no 4 GiB blob limit. Same app as canAskCompanionSave. */
+export const canSaveExportChunked = canAskCompanionSave;
+
+const EXPORT_SAVE_CHUNK_BYTES = 4 * 1024 * 1024;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const native = bytes as Uint8Array & { toBase64?: () => string };
+  if (typeof native.toBase64 === "function") return native.toBase64();
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.byteLength)));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Streams an exported Blob directly to the queued macOS save destination in 4 MiB chunks via the `exportSave`
+ * message handler (macExportSave), avoiding WebKit's `WKDownload` >4 GiB blob limit and 60s object-URL timeout.
+ */
+export async function saveExportOnMac(
+  blob: Blob,
+  fileName: string,
+  signal: AbortSignal,
+  onProgress?: (pct: number) => void,
+  chunkBytes = EXPORT_SAVE_CHUNK_BYTES,
+): Promise<string> {
+  const handler = (
+    window as unknown as {
+      webkit?: { messageHandlers?: { exportSave?: { postMessage: (body: Record<string, unknown>) => Promise<Record<string, unknown>> } } };
+    }
+  ).webkit?.messageHandlers?.exportSave;
+  if (!handler) throw new Error("The Mac app save bridge is unavailable");
+  if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
+
+  const opened = await handler.postMessage({ op: "open", name: fileName });
+  const id = typeof opened?.id === "string" ? opened.id : "";
+  if (!id) throw new Error(typeof opened?.error === "string" ? opened.error : "The video could not be saved");
+
+  try {
+    const total = blob.size;
+    onProgress?.(0);
+    for (let offset = 0; offset < total; offset += chunkBytes) {
+      if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
+      const end = Math.min(offset + chunkBytes, total);
+      const bytes = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+      if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
+      const res = await handler.postMessage({ op: "write", id, data: bytesToBase64(bytes) });
+      if (res?.ok !== true) throw new Error(typeof res?.error === "string" ? res.error : "The video could not be saved");
+      onProgress?.(Math.round((end / total) * 100));
+    }
+    if (signal.aborted) throw signal.reason ?? new Error("The export was cancelled");
+    const closed = await handler.postMessage({ op: "close", id });
+    if (typeof closed?.path !== "string" || !closed.path) {
+      throw new Error(typeof closed?.error === "string" ? closed.error : "The video could not be saved");
+    }
+    return closed.path;
+  } catch (err) {
+    await handler.postMessage({ op: "abort", id }).catch(() => {});
+    throw err;
+  }
+}
 
 /**
  * Where the app wrote the export asked for with askSavePlace (`fileName` as asked), once it is there. Listen before the
@@ -94,7 +184,8 @@ export type RecorderMessage =
   | `delete:${string}`
   | `trash:${string}`
   | `save-as:${string}`
-  | `save-for:${string}`;
+  | `save-for:${string}`
+  | `save-place:${string}`;
 
 /** Posts a raw message to the app (no-op outside it). */
 export function postToApp(message: string) {
