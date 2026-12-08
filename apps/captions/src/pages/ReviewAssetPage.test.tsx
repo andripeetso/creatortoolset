@@ -569,6 +569,34 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     await press(" ");
     expect(playSpy).toHaveBeenCalledTimes(2);
     expect(video.playbackRate).toBe(1);
+
+    // K (stop) ends a key speed too
+    await press("3");
+    expect(video.playbackRate).toBe(1.5);
+    await press("k");
+    expect(video.paused).toBe(true);
+    expect(video.playbackRate).toBe(1);
+    await press(" ");
+    expect(video.playbackRate).toBe(1);
+
+    // a speed picked from the menu stays across a pause
+    const trigger = [...host!.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.getAttribute("aria-haspopup") === "menu" && b.textContent?.trim() === "1×",
+    )!;
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent("pointerdown", { button: 0, ctrlKey: false, bubbles: true }));
+      trigger.click();
+    });
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === "1.5×")!;
+    await act(async () => {
+      item.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(video.playbackRate).toBe(1.5);
+    await press(" ");
+    expect(video.paused).toBe(true);
+    await press(" ");
+    expect(video.playbackRate).toBe(1.5);
   });
 
   it("defers playbackRate writes while seeking and coalesces rapid seeks until seeked", async () => {

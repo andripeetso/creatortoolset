@@ -381,6 +381,8 @@ function Review({
   const scrubbingRef = useRef(false);
   const scrubWasPlaying = useRef(false);
   const transientPauseRef = useRef(false);
+  // a speed from the 1/3 keys (they pass play) lasts until a pause; the speed menu's choice stays
+  const keySpeed = useRef(false);
   const pause = () => {
     const resumePending = scrubWasPlaying.current || transientPauseRef.current;
     scrubWasPlaying.current = false;
@@ -389,6 +391,12 @@ function Review({
     const el = video.current;
     if (el && !el.paused) el.pause();
     else if (resumePending) setPlaying(false);
+    if (keySpeed.current) {
+      keySpeed.current = false;
+      targetRateRef.current = 1;
+      setSpeed(1);
+      if (el) syncVideoRate(el, 1);
+    }
   };
   // a plug-in's preview (ReviewPlayPlan, lib/review-play.ts): the player skips, holds and follows it while it plays
   const plan = bridge.plan();
@@ -417,8 +425,6 @@ function Review({
     // Writing playbackRate mid-seek can wedge AVFoundation in WKWebView; onSeeked re-applies targetRateRef
     if (!el.seeking && Math.abs(el.playbackRate - next) > 1e-3) el.playbackRate = next;
   };
-  // a speed from the 1/3 keys (they pass play) lasts until a pause; the speed menu's choice stays
-  const keySpeed = useRef(false);
   const applySpeed = (next: number, opts?: { play?: boolean }) => {
     endHold();
     resumeSound();
@@ -451,8 +457,8 @@ function Review({
     } else {
       targetRateRef.current = speed;
       setShuttle(n < 0 ? Math.max(-8, n) : 0);
-      pause();
-      syncVideoRate(el, speed);
+      pause(); // may drop a key speed to 1
+      syncVideoRate(el, targetRateRef.current);
     }
   };
   const clockMeta = useRef({ duration, fps, plan, liveRange: rangeIn !== null && rangeOut === null });
@@ -506,7 +512,6 @@ function Review({
       void el.play().catch(() => {});
     } else {
       pause();
-      if (keySpeed.current) applySpeed(1);
     }
   };
 
