@@ -227,7 +227,7 @@ export function dropQueuedTasks(kind: string, prefix: string, keepRef?: string):
     keepRef === undefined
       ? db().prepare("DELETE FROM computer_tasks WHERE kind = ? AND state = 'queued' AND ref LIKE ? ESCAPE '\\'").run(kind, like)
       : db().prepare("DELETE FROM computer_tasks WHERE kind = ? AND state = 'queued' AND ref LIKE ? ESCAPE '\\' AND ref <> ?").run(kind, like, keepRef);
-  return r.changes;
+  return Number(r.changes);
 }
 
 function claimHere(id: number, now: number): TaskRow | undefined {

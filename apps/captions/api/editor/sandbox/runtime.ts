@@ -511,7 +511,9 @@ async function renderSandboxAudioBus(opts: {
     });
   }
 
-  filters.push(`${mixPads.join("")}amix=inputs=${mixPads.length}:duration=first:normalize=0,atrim=0:${opts.durationS.toFixed(4)},${MASTER_LIMITER_FILTER}[a]`);
+  filters.push(
+    `${mixPads.join("")}amix=inputs=${mixPads.length}:duration=first:normalize=0,${MASTER_LIMITER_FILTER},asetpts=PTS-STARTPTS,apad=whole_dur=${opts.durationS.toFixed(4)},atrim=0:${opts.durationS.toFixed(4)},asetpts=PTS-STARTPTS[a]`,
+  );
 
   await runScrubbedMediaTool(
     [
@@ -681,7 +683,7 @@ export async function executeSandboxRecipe(opts: {
       compFilters.push(`${curPad}${shiftedPad}overlay=eof_action=pass:format=auto:enable='between(t,${l.atS.toFixed(4)},${(l.atS + l.durS).toFixed(4)})'${nextPad}`);
       curPad = nextPad;
     }
-    compFilters.push(`${curPad}format=yuv420p[vout]`);
+    compFilters.push(`${curPad}tpad=stop_mode=clone:stop_duration=${recipe.durationS.toFixed(4)},trim=0:${recipe.durationS.toFixed(4)},setpts=PTS-STARTPTS,format=yuv420p[vout]`);
 
     await runScrubbedMediaTool(
       [
@@ -748,7 +750,6 @@ export async function executeSandboxRecipe(opts: {
         "-c:v", "copy",
         "-c:a", "aac",
         "-b:a", "192k",
-        "-shortest",
         "-movflags", "+faststart",
         masterPath,
       ],

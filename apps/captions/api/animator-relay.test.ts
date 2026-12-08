@@ -92,7 +92,7 @@ describe("animator relay persistence across restarts", () => {
     // Late Mac callbacks for the interrupted task return 409 (and unknown IDs still return 404)
     const lateAnswer = await animatorCliJob.answer(mac.device.id, id2, { output: "too late" });
     expect(lateAnswer).toMatchObject({ status: 409 });
-    const lateFile = await animatorCliJob.file!(mac.device.id, id2, projPath);
+    const lateFile = await animatorCliJob.file!(mac.device.id, id2, projPath, "proj.aep");
     expect(lateFile).toMatchObject({ status: 409 });
     expect(animatorCliJob.fail(mac.device.id, id2, "aborted")).toBe(true);
     const unknownAnswer = await animatorCliJob.answer(mac.device.id, 99999, { output: "nope" });

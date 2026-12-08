@@ -45,7 +45,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 describe("recheckAction host lookup across own and team workers", () => {
   it("resolves a missing own computer by hostname (case & .local insensitive)", async () => {
     const own = pairDevice("teammate", "Mate Mac").device;
-    noteMachine(own.id, { host: "Mate-Studio.local", os: "darwin", arch: "arm64", cores: 8, memGb: 16 });
+    noteMachine(own.id, { host: "Mate-Studio.local", os: "mac", cpus: 8, memGb: 16 });
     touchDevice(own.id);
 
     const card = actionCard({
@@ -69,7 +69,7 @@ describe("recheckAction host lookup across own and team workers", () => {
 
   it("resolves an authorized workspace-scoped team worker by hostname and clears once the folder is configured", async () => {
     const worker = pairDevice("owner", "Render Box").device;
-    noteMachine(worker.id, { host: "render-box.local", os: "linux", arch: "x64", cores: 16, memGb: 64 });
+    noteMachine(worker.id, { host: "render-box.local", os: "linux", cpus: 16, memGb: 64 });
     touchDevice(worker.id);
     updateDevicePool(worker.id, { scope: "workspace", workspaceIds: [teamId] });
 
@@ -99,6 +99,7 @@ describe("recheckAction host lookup across own and team workers", () => {
         workspace: teamId,
         origin: { host: worker.id, path: "/mnt/exports" },
         reach: {},
+        make: false,
         createdAt: Date.now(),
       });
     });
@@ -107,7 +108,7 @@ describe("recheckAction host lookup across own and team workers", () => {
 
   it("resolves a workspace-owned worker for an admin by hostname", async () => {
     const wsWorker = pairDevice("workspace", "Studio Worker").device;
-    noteMachine(wsWorker.id, { host: "studio-ai-box", os: "linux", arch: "x64", cores: 8, memGb: 32 });
+    noteMachine(wsWorker.id, { host: "studio-ai-box", os: "linux", cpus: 8, memGb: 32 });
     touchDevice(wsWorker.id);
 
     const card = actionCard({
@@ -129,11 +130,11 @@ describe("recheckAction host lookup across own and team workers", () => {
 
   it("does not resolve another user's personal device or an unauthorized workspace worker", async () => {
     const personal = pairDevice("stranger", "Stranger Laptop").device;
-    noteMachine(personal.id, { host: "stranger-laptop", os: "darwin", arch: "arm64", cores: 8, memGb: 16 });
+    noteMachine(personal.id, { host: "stranger-laptop", os: "mac", cpus: 8, memGb: 16 });
     touchDevice(personal.id);
 
     const otherWorker = pairDevice("stranger", "Other Pool").device;
-    noteMachine(otherWorker.id, { host: "other-pool-box", os: "linux", arch: "x64", cores: 8, memGb: 32 });
+    noteMachine(otherWorker.id, { host: "other-pool-box", os: "linux", cpus: 8, memGb: 32 });
     touchDevice(otherWorker.id);
     updateDevicePool(otherWorker.id, { scope: "workspace", workspaceIds: [otherTeamId] });
 

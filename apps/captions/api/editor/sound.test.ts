@@ -72,11 +72,10 @@ describe.skipIf(rootReplaced)("POST /api/editor/sound (Normalize's measuring)", 
     const makerMac = pairDevice("maker", "Maker Mac").device;
     noteMachine(makerMac.id, {
       host: "maker-mac",
-      os: "darwin",
-      arch: "arm64",
-      cores: 8,
+      os: "mac",
+      cpus: 8,
       memGb: 16,
-      disks: [{ name: "Footage", path: "/Volumes/Footage", freeGb: 100, totalGb: 1000, network: true, fs: "smbfs", server: "nas.local", share: "tiny-footage" }],
+      disks: [{ name: "Footage", path: "/Volumes/Footage", freeGb: 100, totalGb: 1000, network: true, fs: "smb", server: "nas.local", share: "tiny-footage" }],
     });
     await changeStorage("maker", (st) => {
       st.folders.push({
@@ -86,6 +85,7 @@ describe.skipIf(rootReplaced)("POST /api/editor/sound (Normalize's measuring)", 
         workspace: "maker",
         origin: { host: makerMac.id, path: "/Volumes/Footage" },
         reach: {},
+        make: false,
         createdAt: Date.now(),
       });
     });
@@ -95,13 +95,12 @@ describe.skipIf(rootReplaced)("POST /api/editor/sound (Normalize's measuring)", 
     const otherMac = pairDevice("other", "Teammate Mac").device;
     noteMachine(otherMac.id, {
       host: "teammate-mac",
-      os: "darwin",
-      arch: "arm64",
-      cores: 8,
+      os: "mac",
+      cpus: 8,
       memGb: 16,
-      disks: [{ name: "TeamNAS", path: "/Volumes/TeamNAS", freeGb: 100, totalGb: 1000, network: true, fs: "smbfs", server: "nas", share: "tiny-footage" }],
+      disks: [{ name: "TeamNAS", path: "/Volumes/TeamNAS", freeGb: 100, totalGb: 1000, network: true, fs: "smb", server: "nas", share: "tiny-footage" }],
     });
-    setDeviceWork(otherMac.id, { tasks: [LOUDNESS_TASK] });
+    setDeviceWork(otherMac.id, { v: 1, steps: [], tasks: [LOUDNESS_TASK] });
     touchDevice(otherMac.id);
 
     // Seed a clip kept on `makerMac` under `/Volumes/Footage/day1/clip.mp4`

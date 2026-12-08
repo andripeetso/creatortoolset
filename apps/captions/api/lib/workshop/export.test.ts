@@ -393,7 +393,7 @@ describe("per-account obsidian settings", () => {
       carousel: "change: {{date}}\ndetails: CAROUSEL\nstatus: {{status}}\nmedia: {{media}}",
       ad: "change: {{date}}\ndetails: AD-COPY\nstatus: {{status}}\nmedia: {{media}}",
     });
-    const migratedOverride = obsidianOverrideFrom(migrated.format)!;
+    const migratedOverride = obsidianOverrideFrom(migrated.format ?? null)!;
     const migratedPieces = obsidianPieces({ title: "Legacy", status: "ready" }, [reel, carousel, ad] as never, "2026-11-30", undefined, migratedOverride);
     expect(migratedPieces[0]!.frontmatter).toBe("---\nchange: 2026-11-30\ndetails:\nstatus: Ready\nmedia: reel\n---\n");
     expect(migratedPieces[1]!.frontmatter).toBe("---\nchange: 2026-11-30\ndetails: CAROUSEL\nstatus: Ready\nmedia: carousel\n---\n");

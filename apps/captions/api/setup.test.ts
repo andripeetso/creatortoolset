@@ -254,7 +254,7 @@ describe("haveFor distinguishes general deviceTranscripts from AI Editor Parakee
 
     // A Mac computer with Parakeet still gives deviceTranscripts for general use, NOT editorDeviceTranscripts
     const mac = pairDevice(u.username, "Studio Mac").device;
-    noteMachine(mac.id, { host: "studio-mac", os: "mac", arch: "arm64", cores: 8, memGb: 16 });
+    noteMachine(mac.id, { host: "studio-mac", os: "mac", cpus: 8, memGb: 16 });
     setDeviceKinds(mac.id, [TRANSCRIBE_KIND]);
     setDeviceStt(mac.id, { want: [EDITOR_COMPUTER_MODEL], held: [EDITOR_COMPUTER_MODEL], getting: [], claimed: true });
     try {
@@ -268,7 +268,7 @@ describe("haveFor distinguishes general deviceTranscripts from AI Editor Parakee
 
     // A Linux computer with Whisper (not Parakeet) gives deviceTranscripts, NOT editorDeviceTranscripts
     const whisperBox = pairDevice(u.username, "Whisper Box").device;
-    noteMachine(whisperBox.id, { host: "whisper-box", os: "linux", arch: "x64", cores: 8, memGb: 32 });
+    noteMachine(whisperBox.id, { host: "whisper-box", os: "linux", cpus: 8, memGb: 32 });
     setDeviceKinds(whisperBox.id, [TRANSCRIBE_KIND]);
     setDeviceStt(whisperBox.id, { want: ["whisper-large-v3-turbo"], held: ["whisper-large-v3-turbo"], getting: [], claimed: true });
     try {
@@ -281,7 +281,7 @@ describe("haveFor distinguishes general deviceTranscripts from AI Editor Parakee
 
     // A Linux computer with Parakeet gives BOTH deviceTranscripts and editorDeviceTranscripts
     const parakeetBox = pairDevice(u.username, "Parakeet Box").device;
-    noteMachine(parakeetBox.id, { host: "parakeet-box", os: "linux", arch: "x64", cores: 8, memGb: 32 });
+    noteMachine(parakeetBox.id, { host: "parakeet-box", os: "linux", cpus: 8, memGb: 32 });
     setDeviceKinds(parakeetBox.id, [TRANSCRIBE_KIND]);
     setDeviceStt(parakeetBox.id, { want: [EDITOR_COMPUTER_MODEL], held: [EDITOR_COMPUTER_MODEL], getting: [], claimed: true });
     try {
