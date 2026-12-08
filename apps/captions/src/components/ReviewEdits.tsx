@@ -131,7 +131,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   const [making, setMaking] = useState(false);
   const [aiRevising, setAiRevising] = useState(false);
   const ownEdit = useCachedLoad<Edit>(own ? `/api/editor/${own.edit}` : null, () => getEdit(own!.edit));
-  const ownJobs = own ? (ownEdit.data?.jobs ?? []).filter((j) => j.variant === own.name) : [];
+  const ownJobs = own ? (ownEdit.data?.jobs ?? []).filter((j) => (j.variant === own.name || j.variant === "") && j.kind !== "materialize") : [];
   const working = ownJobs.find((j) => j.state === "running") ?? ownJobs.find((j) => j.state === "queued");
   const failed = working ? undefined : ownJobs.find((j) => (j.state === "failed" || j.state === "needs_key") && j.error !== "Stopped");
   // a plug-in's AI edit whose plug-in makes such a cut (ReviewTimelineSlot.next): what its maker says while it is being
@@ -232,7 +232,7 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     return () => {
       gone = true;
     };
-  }, [api, version.n, version.timeline]);
+  }, [api, version.n, version.timeline, version.symbolic?.materialized]);
 
   // the audio lanes' waveforms: the voice on A1 and the rest of the sound on the others (the
   // version's stems), else compact precomputed /peaks JSON (falling back to the video's sound, capped at 30 MB)
@@ -359,9 +359,19 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   const setHole = (v: Placeholder | null) => change((p) => ({ ...p, hole: v }));
   const undo = () => setHist(histUndo);
   const redo = () => setHist(histRedo);
+  const activeVersion = useRef({ mounted: true, key: `${asset.id}:${version.n}` });
+  activeVersion.current.key = `${asset.id}:${version.n}`;
+  useEffect(() => {
+    activeVersion.current.mounted = true;
+    return () => {
+      activeVersion.current.mounted = false;
+    };
+  }, []);
   const makeNext = () => {
     if (isSymbolic) {
       if (!own) return;
+      const startKey = `${asset.id}:${version.n}`;
+      const isActive = () => activeVersion.current.mounted && activeVersion.current.key === startKey;
       setMaking(true);
       fetch(`/api/editor/${encodeURIComponent(own.edit)}/drafts/${encodeURIComponent(own.name)}/revise`, {
         method: "POST",
@@ -374,9 +384,10 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
           return out;
         })
         .then((e) => {
+          if (!isActive()) return;
           const hasJobs = e && Array.isArray(e.jobs);
           if (hasJobs) ownEdit.set(e);
-          const hasActiveJob = hasJobs && e.jobs.some((j) => j.variant === own.name && (j.state === "running" || j.state === "queued"));
+          const hasActiveJob = hasJobs && e.jobs.some((j) => (j.variant === own.name || j.variant === "") && j.kind !== "materialize" && (j.state === "running" || j.state === "queued"));
           setHist((h) => histChange(h, () => EMPTY_PENDING));
           setCrop(null);
           setWin(null);
@@ -399,10 +410,13 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
             toast.success("Sent edits to the AI Editor");
           }
         }, (e: Error) => {
+          if (!isActive()) return;
           setAiRevising(false);
           toast.error(e.message || "Could not apply edits with AI");
         })
-        .finally(() => setMaking(false));
+        .finally(() => {
+          if (isActive()) setMaking(false);
+        });
       return;
     }
     if (theirs && edit) {

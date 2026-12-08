@@ -109,6 +109,11 @@ enum Editors {
         do {
             file = try Self.file(for: ask, format: format)
             try await site.data("/api/editor/\(ask.edit)/drafts/\(ask.draft)/export?format=\(format)").write(to: file, options: .atomic)
+        } catch let error as SiteError {
+            if case .status(_, let message?) = error, !message.isEmpty {
+                return ["problem": message]
+            }
+            return ["problem": error.errorDescription ?? "Could not get the timeline"]
         } catch {
             return ["problem": "Could not get the timeline"]
         }

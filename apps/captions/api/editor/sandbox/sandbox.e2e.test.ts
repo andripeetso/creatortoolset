@@ -29,8 +29,8 @@ const { reviseStep } = await import("../revise");
 const { editDir, readDraft, readEdit, readStep } = await import("../store");
 const { draftManifestPath, readClosedManifest } = await import("../symbolic");
 const { sandboxTools } = await import("../../mcp-tools/sandbox");
-const { runRenderSandbox } = await import("./pipeline");
-const { normalizeSandboxRecipe } = await import("./runtime");
+const { buildSandboxSymbols, runRenderSandbox } = await import("./pipeline");
+const { normalizeSandboxRecipe, validateSandboxFilterComplex } = await import("./runtime");
 
 const fixturesDir = path.join(dir, "fixtures");
 let footageVerId = "ver_sb_footage";
@@ -557,4 +557,126 @@ describe("Wave D (GAP-15): Universal Cross-Provider Render Sandbox E2E", () => {
     expect(staged.audioQc.integratedLufs).not.toBeNull();
     expect(staged.audioQc.issues).toEqual([]);
   }, 60_000);
+
+  it("E2E-8: filter allowlist blocks stats_file=, log_path=, mo\\vie=, lut1d and allows curves=vintage and overlay=x=\\(W-w\\)/2", () => {
+    for (const bad of [
+      "[0:v]eq=stats_file=/tmp/out.log[v]",
+      "[0:v]eq=log_path=/tmp/out.log[v]",
+      "[0:v]mo\\vie=/etc/passwd[v]",
+      "[0:v]lut1d=/etc/passwd[v]",
+      "[0:v]drawtext=font\\file=/etc/passwd:text='hi'[v]",
+    ]) {
+      expect(() => validateSandboxFilterComplex(bad)).toThrow(/unsafe file\/network directive/i);
+    }
+
+    for (const good of [
+      "[0:v]curves=vintage[v]",
+      "[0:v][1:v]overlay=x=\\(W-w\\)/2:y=\\(H-h\\)/2[v]",
+      "[0:v]scale=360:640,drawtext=text='Hello':x=10:y=10[v]",
+    ]) {
+      expect(() => validateSandboxFilterComplex(good)).not.toThrow();
+    }
+  });
+
+  it("E2E-9: invalid variant names, unmounted foreign symbol src/bakedAssetRef, and MCP viewOnly users are rejected/sanitized", async () => {
+    for (const badVariant of ["hero", "v10", "../x"]) {
+      await expect(
+        runRenderSandbox({
+          actor: "maker",
+          variant: badVariant,
+          recipe: {
+            mode: SANDBOX_MODE_HTML,
+            width: 360,
+            height: 640,
+            fps: 10,
+            durationS: 0.6,
+            html: { html: KINETIC_HTML },
+          },
+          stageOnly: true,
+        }),
+      ).rejects.toThrow(/Invalid variant name/i);
+    }
+
+    const fakeMounted = {
+      context: { version: 1 as const, editId: "e1", variant: "v1", width: 360, height: 640, fps: 15, durationS: 1, assets: [], sfxCatalog: [] },
+      aliasPaths: { $ASSET_0: "/tmp/a.mp4", [footageVerId]: "/tmp/a.mp4" },
+      byAlias: {
+        $ASSET_0: { alias: "$ASSET_0", versionId: footageVerId, kind: "video" as const, title: "Clip", durS: 1, width: 360, height: 640, fps: 15, hasAudio: false, sandboxPath: "/tmp/a.mp4", relPath: "assets/ASSET_0.mp4" },
+        [footageVerId]: { alias: "$ASSET_0", versionId: footageVerId, kind: "video" as const, title: "Clip", durS: 1, width: 360, height: 640, fps: 15, hasAudio: false, sandboxPath: "/tmp/a.mp4", relPath: "assets/ASSET_0.mp4" },
+      },
+      entries: [],
+    };
+    const symbols = buildSandboxSymbols(
+      {
+        mode: SANDBOX_MODE_HTML,
+        width: 360,
+        height: 640,
+        fps: 15,
+        durationS: 1,
+        html: { html: KINETIC_HTML },
+        symbols: [
+          {
+            id: "foreign:1",
+            kind: "scene",
+            track: "V1",
+            label: "Stolen",
+            startFrame: 0,
+            durationFrames: 15,
+            src: "ver_foreign_workspace_secret",
+            bakedAssetRef: "../../../etc/passwd",
+          },
+        ],
+      },
+      fakeMounted,
+      [],
+      [],
+    );
+    expect(symbols[0]?.src).toBeUndefined();
+    expect(symbols[0]?.bakedAssetRef).toBeUndefined();
+
+    await expect(
+      sandboxTools.handlers.render_sandbox!(
+        {
+          width: 360,
+          height: 640,
+          fps: 10,
+          duration_s: 0.6,
+          stage_only: true,
+          recipe: { mode: SANDBOX_MODE_HTML, html: { html: KINETIC_HTML } },
+        },
+        { user: { username: "maker", role: "user", viewOnly: true, off: [], cloud: false }, origin: "http://localhost:3000" } as never,
+      ),
+    ).rejects.toThrow(/view-only/i);
+  });
+
+  it("E2E-10: hybrid mode preserves baseVideo voice when SFX is added and emits calibrated A1 + A3 symbols", async () => {
+    const filed = await runRenderSandbox({
+      actor: "maker",
+      title: "Hybrid Base Voice + SFX",
+      assets: [footageAudioVerId, sfxVerId],
+      recipe: {
+        mode: SANDBOX_MODE_HYBRID,
+        width: 360,
+        height: 640,
+        fps: 12,
+        durationS: 1.2,
+        baseVideo: { asset: "$ASSET_0", inS: 0, fit: "cover" },
+        layers: [{ name: "Live Badge", html: ALPHA_BADGE_HTML, transparent: true, atS: 0.1, durS: 0.8 }],
+        audio: [{ asset: "$ASSET_1", kind: "sfx", atS: 0.5, durS: 0.4, gainDb: -10 }],
+      },
+      stageOnly: false,
+      fileToReview: true,
+    });
+    expect(filed.audioQc.unchecked).toBeFalsy();
+    expect(filed.audioQc.integratedLufs).not.toBeNull();
+    expect(filed.audioQc.issues).toEqual([]);
+
+    const manifest = readClosedManifest(draftManifestPath(filed.editId!, filed.variant))!;
+    const a1 = manifest.symbols.find((s) => s.track === "A1");
+    const a3 = manifest.symbols.find((s) => s.track === "A3");
+    expect(a1?.src).toBe(footageAudioVerId);
+    expect(typeof a1?.gainDb).toBe("number");
+    expect(a3?.src).toBe(sfxVerId);
+    expect(a3?.gainDb).toBe(-10);
+  }, 90_000);
 });

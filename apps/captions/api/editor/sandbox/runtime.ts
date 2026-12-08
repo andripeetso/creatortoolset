@@ -1,5 +1,5 @@
 import { existsSync, statSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename } from "node:fs/promises";
 import path from "node:path";
 import {
   graphSpecOf,
@@ -29,6 +29,7 @@ import type { MountedSandboxContext } from "./context";
 export const SANDBOX_MAX_DURATION_S = 180;
 export const SANDBOX_MIN_DURATION_S = 0.5;
 export const SANDBOX_MAX_FRAMES = 5400;
+export const SANDBOX_MAX_TOTAL_LAYER_FRAMES = SANDBOX_MAX_FRAMES * 2;
 export const SANDBOX_MAX_LAYERS = 12;
 export const SANDBOX_MAX_AUDIO_CUES = 48;
 export const SANDBOX_MAX_GRAPH_INPUTS = 16;
@@ -47,10 +48,22 @@ export interface RenderedAlphaLayer {
   durS: number;
 }
 
+export interface ResolvedSandboxAudioCue {
+  kind: "voice" | "music" | "sfx";
+  alias: string;
+  srcId?: string;
+  label?: string;
+  atS: number;
+  inS: number;
+  durS: number;
+  gainDb: number;
+}
+
 export interface SandboxRuntimeResult {
   masterPath: string;
   hasAudio: boolean;
   layers: RenderedAlphaLayer[];
+  resolvedAudioCues: ResolvedSandboxAudioCue[];
   blockedRequests: string[];
   bytes: number;
 }
@@ -58,11 +71,153 @@ export interface SandboxRuntimeResult {
 const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
 
 const UNSAFE_ALIAS_RE = /(?:^|[\\/])\.\.(?:$|[\\/])|^[\\/]|^[a-zA-Z]:[\\/]|^(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|data):/i;
-// Block file-reading/network/command filters, protocol URLs, and filesystem path arguments inside filter_complex
-const FORBIDDEN_FILTER_RE =
-  /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lavfi|subtitles|ass|lut3d|haldclut|curves|afir|sofalizer|libplacebo|remap|opencl)\b|\b(?:textfile|fontfile|psfile|file|filename|preset|cmd|commands)\s*=|(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):|[=:]\s*['"]?(?:\/|\\|[a-zA-Z]:[\\/])/i;
 const SAFE_MAP_RE = /^(?:\[[a-zA-Z0-9_:]+\]|\d+:[va](?::\d+)?)$/;
 const HEX_COLOR_RE = /^#?[0-9a-fA-F]{6}$/;
+
+/** Strict allowlist of safe, pure-transform video/audio filters permitted in graph mode. */
+const ALLOWED_SANDBOX_FILTERS: ReadonlySet<string> = new Set([
+  "scale", "crop", "pad", "setsar", "setdar", "fps", "format",
+  "overlay", "blend", "xfade", "fade", "afade",
+  "eq", "hue", "curves", "colorbalance", "colortemperature", "vibrance",
+  "gblur", "boxblur", "unsharp", "vignette",
+  "transpose", "hflip", "vflip", "rotate", "zoompan",
+  "trim", "atrim", "setpts", "asetpts", "tpad", "split", "asplit", "concat", "null", "anull", "copy",
+  "drawbox", "drawgrid", "drawtext",
+  "chromakey", "colorkey", "alphamerge", "alphaextract", "premultiply", "unpremultiply",
+  "negate", "lutrgb", "lutyuv", "geq",
+  "volume", "adelay", "amix", "amerge", "aformat", "aresample",
+  "highpass", "lowpass", "acompressor", "alimiter", "loudnorm", "dynaudnorm",
+  "aecho", "atempo", "pan", "channelmap", "silencedetect",
+  "nullsrc", "color", "testsrc", "testsrc2", "anullsrc",
+]);
+
+const FORBIDDEN_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "stats_file", "log_path", "model", "textfile", "fontfile", "psfile",
+  "file", "filename", "preset", "cmd", "commands",
+]);
+const FORBIDDEN_OPTION_KEY_RE =
+  /(?<![a-z0-9])(?:stats_file|log_path|model|textfile|fontfile|psfile|file|filename|preset|cmd|commands)\s*=/i;
+const FORBIDDEN_PROTOCOL_RE = /(?:file|http|https|ftp|pipe|concat|tcp|udp|rtmp|rtsp|crypto|subfile):/i;
+const FS_PATH_VALUE_RE = /^['"]?(?:\/|[a-zA-Z]:[\\/])/;
+
+function splitFilterTokens(src: string, delimiters: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (!inSingle && ch === "\\") {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      cur += ch;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      cur += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble && delimiters.includes(ch)) {
+      out.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (inSingle || inDouble || escaped) {
+    throw new Error("Sandbox rejected unsafe file/network directive in filterComplex (unterminated quote or escape).");
+  }
+  out.push(cur);
+  return out;
+}
+
+/** Validates an FFmpeg `filter_complex` against a strict pure-transform filter allowlist and option-key denylist. */
+export function validateSandboxFilterComplex(filterComplex: string): void {
+  if (
+    filterComplex.includes("..") ||
+    FORBIDDEN_PROTOCOL_RE.test(filterComplex) ||
+    FORBIDDEN_OPTION_KEY_RE.test(filterComplex)
+  ) {
+    throw new Error("Sandbox rejected unsafe file/network directive in filterComplex.");
+  }
+
+  const filterSpecs = splitFilterTokens(filterComplex, ",;");
+  for (const rawSpec of filterSpecs) {
+    // Strip leading/trailing [pad] link labels
+    const stripped = rawSpec
+      .replace(/^(?:\s*\[[a-zA-Z0-9_:]+\]\s*)+/, "")
+      .replace(/(?:\s*\[[a-zA-Z0-9_:]+\]\s*)+$/, "")
+      .trim();
+    if (!stripped) continue;
+
+    // Split filter name from optional `=args` (respecting quotes)
+    let eqIdx = -1;
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < stripped.length; i++) {
+      const ch = stripped[i]!;
+      if (!inDouble && ch === "'") inSingle = !inSingle;
+      else if (!inSingle && ch === '"') inDouble = !inDouble;
+      else if (!inSingle && !inDouble && ch === "=") {
+        eqIdx = i;
+        break;
+      }
+    }
+    const rawName = (eqIdx >= 0 ? stripped.slice(0, eqIdx) : stripped).trim();
+    if (!rawName || rawName.includes("\\") || !/^[a-z0-9_]+(?:@[a-z0-9_]+)?$/i.test(rawName)) {
+      throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (invalid filter "${rawName}").`);
+    }
+    const baseName = rawName.split("@")[0]!.toLowerCase();
+    if (!ALLOWED_SANDBOX_FILTERS.has(baseName)) {
+      throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (filter "${baseName}" is not allowed).`);
+    }
+
+    if (eqIdx >= 0) {
+      const rawArgs = stripped.slice(eqIdx + 1);
+      const argTokens = splitFilterTokens(rawArgs, ":");
+      for (const tok of argTokens) {
+        const trimmed = tok.trim();
+        if (!trimmed) continue;
+        // Find first unquoted '=' to separate option key from option value
+        let optEq = -1;
+        let sQ = false;
+        let dQ = false;
+        for (let i = 0; i < trimmed.length; i++) {
+          const ch = trimmed[i]!;
+          if (!dQ && ch === "'") sQ = !sQ;
+          else if (!sQ && ch === '"') dQ = !dQ;
+          else if (!sQ && !dQ && ch === "=") {
+            optEq = i;
+            break;
+          }
+        }
+        if (optEq >= 0) {
+          const key = trimmed.slice(0, optEq).trim();
+          const val = trimmed.slice(optEq + 1).trim();
+          if (!key || key.includes("\\") || !/^[a-z0-9_]+$/i.test(key) || FORBIDDEN_OPTION_KEYS.has(key.toLowerCase())) {
+            throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (forbidden option "${key}").`);
+          }
+          if (FS_PATH_VALUE_RE.test(val)) {
+            throw new Error(`Sandbox rejected unsafe file/network directive in filterComplex (path argument on "${key}").`);
+          }
+        } else if (FS_PATH_VALUE_RE.test(trimmed)) {
+          throw new Error("Sandbox rejected unsafe file/network directive in filterComplex (path argument).");
+        }
+      }
+    }
+  }
+}
 
 /** Normalizes and validates recipe geometry, timing, and security constraints before execution. */
 export function normalizeSandboxRecipe(raw: SandboxRecipe): SandboxRecipe {
@@ -85,6 +240,17 @@ export function normalizeSandboxRecipe(raw: SandboxRecipe): SandboxRecipe {
   if (raw.layers && raw.layers.length > SANDBOX_MAX_LAYERS) {
     throw new Error(`Sandbox recipe exceeds ${SANDBOX_MAX_LAYERS} layer limit (got ${raw.layers.length}).`);
   }
+  if (raw.layers?.length) {
+    let totalLayerFrames = 0;
+    for (const layer of raw.layers) {
+      const atS = Math.max(0, Math.min(durationS - 0.05, Number(layer.atS) || 0));
+      const durS = Math.max(0.05, Math.min(durationS - atS, Number(layer.durS) || (durationS - atS)));
+      totalLayerFrames += Math.ceil(durS * fps);
+    }
+    if (totalLayerFrames > SANDBOX_MAX_TOTAL_LAYER_FRAMES) {
+      throw new Error(`Sandbox layers exceed cumulative ${SANDBOX_MAX_TOTAL_LAYER_FRAMES} frame cap (${totalLayerFrames} frames).`);
+    }
+  }
   if (raw.audio && raw.audio.length > SANDBOX_MAX_AUDIO_CUES) {
     throw new Error(`Sandbox recipe exceeds ${SANDBOX_MAX_AUDIO_CUES} audio cue limit (got ${raw.audio.length}).`);
   }
@@ -99,9 +265,7 @@ export function normalizeSandboxRecipe(raw: SandboxRecipe): SandboxRecipe {
     if (spec.inputs.length > SANDBOX_MAX_GRAPH_INPUTS) {
       throw new Error(`Sandbox graph exceeds ${SANDBOX_MAX_GRAPH_INPUTS} input limit (got ${spec.inputs.length}).`);
     }
-    if (FORBIDDEN_FILTER_RE.test(spec.filterComplex) || spec.filterComplex.includes("..")) {
-      throw new Error("Sandbox rejected unsafe file/network directive in filterComplex.");
-    }
+    validateSandboxFilterComplex(spec.filterComplex);
     if (spec.videoMap?.trim() && !SAFE_MAP_RE.test(spec.videoMap.trim())) {
       throw new Error(`Sandbox rejected invalid videoMap "${spec.videoMap}".`);
     }
@@ -167,7 +331,8 @@ async function measureCueLufs(
 /**
  * Renders and masters all declared `voice`, `music`, and `sfx` audio cues through the shared
  * `audio-bus.ts` contract (-16 LUFS voice calibration, ducked music, onset-aligned & RMS-normalized
- * SFX, and `MASTER_LIMITER_FILTER` true-peak ceiling) into a stereo 48 kHz WAV.
+ * SFX, and `MASTER_LIMITER_FILTER` true-peak ceiling) into a stereo 48 kHz WAV, returning the exact
+ * calibrated cue parameters applied so `ClosedManifest` preserves Pass-2 audio parity.
  */
 async function renderSandboxAudioBus(opts: {
   cues: SandboxAudioCue[];
@@ -177,21 +342,35 @@ async function renderSandboxAudioBus(opts: {
   outWavPath: string;
   remainingMs: () => number;
   signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<ResolvedSandboxAudioCue[]> {
   const hasVoice = opts.cues.some((c) => c.kind === "voice");
   const inputs: string[] = ["-f", "lavfi", "-t", opts.durationS.toFixed(4), "-i", "anullsrc=r=48000:cl=stereo"];
   const filters: string[] = [];
   const mixPads: string[] = ["[0:a]"];
+  const resolvedCues: ResolvedSandboxAudioCue[] = [];
 
   for (let i = 0; i < opts.cues.length; i++) {
     const cue = opts.cues[i]!;
+    const trimmedAlias = typeof cue.asset === "string" ? cue.asset.trim() : "";
     const filePath = resolveMountedAlias(opts.mounted, cue.asset);
-    const meta = opts.mounted.byAlias[cue.asset.trim()];
+    const meta = opts.mounted.byAlias[trimmedAlias];
+    if (!meta?.hasAudio) {
+      throw new Error(`Sandbox audio cue "${cue.asset}" references an asset with no audio stream.`);
+    }
+    if (cue.gainDb !== undefined && (typeof cue.gainDb !== "number" || !Number.isFinite(cue.gainDb))) {
+      throw new Error(`Sandbox audio cue "${cue.asset}" has a non-finite gainDb.`);
+    }
+    if (
+      cue.duckUnderVoiceDb !== undefined &&
+      (typeof cue.duckUnderVoiceDb !== "number" || !Number.isFinite(cue.duckUnderVoiceDb))
+    ) {
+      throw new Error(`Sandbox audio cue "${cue.asset}" has a non-finite duckUnderVoiceDb.`);
+    }
 
     let atS = Math.max(0, Number.isFinite(cue.atS) ? cue.atS : 0);
     let inS = Math.max(0, Number.isFinite(cue.inS) ? cue.inS! : 0);
     const maxRem = Math.max(0.05, opts.durationS - atS);
-    const durS = Math.max(0.05, Math.min(maxRem, Number.isFinite(cue.durS) && cue.durS! > 0 ? cue.durS! : meta?.durS || maxRem));
+    const durS = Math.max(0.05, Math.min(maxRem, Number.isFinite(cue.durS) && cue.durS! > 0 ? cue.durS! : meta.durS || maxRem));
 
     let gainDb = 0;
     if (cue.kind === "voice") {
@@ -202,7 +381,7 @@ async function renderSandboxAudioBus(opts: {
       const duck = hasVoice ? (typeof cue.duckUnderVoiceDb === "number" ? cue.duckUnderVoiceDb : -8) : 0;
       gainDb = base + duck;
     } else {
-      const onsetS = cue.align === "start" ? 0 : (meta?.onsetS ?? 0);
+      const onsetS = cue.align === "start" ? 0 : (meta.onsetS ?? 0);
       if (onsetS > 0.01) {
         if (atS >= onsetS) {
           atS = atS - onsetS;
@@ -212,7 +391,7 @@ async function renderSandboxAudioBus(opts: {
         }
       }
       const explicitGain = typeof cue.gainDb === "number" && Number.isFinite(cue.gainDb);
-      const normDb = cue.rawGain || explicitGain ? 0 : sfxNormalizationDb(meta?.activeRmsDbfs, meta?.peakDbfs);
+      const normDb = cue.rawGain || explicitGain ? 0 : sfxNormalizationDb(meta.activeRmsDbfs, meta.peakDbfs);
       gainDb = (explicitGain ? cue.gainDb! : -12) + normDb;
     }
 
@@ -225,10 +404,10 @@ async function renderSandboxAudioBus(opts: {
       "aformat=sample_fmts=fltp:channel_layouts=stereo",
       `volume=${clampedGain.toFixed(2)}dB`,
     ];
-    if (cue.fadeInS && cue.fadeInS > 0.01) {
+    if (cue.fadeInS && Number.isFinite(cue.fadeInS) && cue.fadeInS > 0.01) {
       chain.push(`afade=t=in:st=0:d=${Math.min(durS / 2, cue.fadeInS).toFixed(3)}`);
     }
-    if (cue.fadeOutS && cue.fadeOutS > 0.01) {
+    if (cue.fadeOutS && Number.isFinite(cue.fadeOutS) && cue.fadeOutS > 0.01) {
       const d = Math.min(durS / 2, cue.fadeOutS);
       chain.push(`afade=t=out:st=${Math.max(0, durS - d).toFixed(3)}:d=${d.toFixed(3)}`);
     }
@@ -238,6 +417,16 @@ async function renderSandboxAudioBus(opts: {
     const pad = `[ac${i}]`;
     filters.push(`[${idx}:a]${chain.join(",")}${pad}`);
     mixPads.push(pad);
+    resolvedCues.push({
+      kind: cue.kind,
+      alias: trimmedAlias,
+      srcId: meta.versionId,
+      label: meta.title || cue.kind,
+      atS,
+      inS,
+      durS,
+      gainDb: clampedGain,
+    });
   }
 
   filters.push(`${mixPads.join("")}amix=inputs=${mixPads.length}:duration=first:normalize=0,atrim=0:${opts.durationS.toFixed(4)},${MASTER_LIMITER_FILTER}[a]`);
@@ -256,11 +445,14 @@ async function renderSandboxAudioBus(opts: {
     ],
     { workdir: opts.workdir, timeoutMs: opts.remainingMs(), signal: opts.signal },
   );
+
+  return resolvedCues;
 }
 
 /**
  * Executes a normalized `SandboxRecipe` in `workdir`, returning the rendered `master.mp4`,
- * any transparent alpha `layers/*.webm` (in `hybrid` mode), and blocked-egress telemetry.
+ * any transparent alpha `layers/*.webm` (in `hybrid` mode), exact calibrated audio cues,
+ * and blocked-egress telemetry.
  */
 export async function executeSandboxRecipe(opts: {
   recipe: SandboxRecipe;
@@ -367,12 +559,27 @@ export async function executeSandboxRecipe(opts: {
     const base = recipe.baseVideo;
     if (base?.asset) {
       const basePath = resolveMountedAlias(opts.mounted, base.asset);
+      const baseEntry = opts.mounted.byAlias[base.asset.trim()];
       const inS = Math.max(0, Number(base.inS) || 0);
       const fit = base.fit === "contain"
         ? `scale=${recipe.width}:${recipe.height}:force_original_aspect_ratio=decrease,pad=${recipe.width}:${recipe.height}:(ow-iw)/2:(oh-ih)/2:color=black`
         : `scale=${recipe.width}:${recipe.height}:force_original_aspect_ratio=increase,crop=${recipe.width}:${recipe.height}`;
-      compInputs.push("-ss", inS.toFixed(4), "-t", recipe.durationS.toFixed(4), "-i", basePath);
-      compFilters.push(`[0:v]${fit},fps=${recipe.fps},setpts=PTS-STARTPTS,format=rgba[base0]`);
+      if (baseEntry?.kind === "image") {
+        compInputs.push("-loop", "1", "-t", recipe.durationS.toFixed(4), "-i", basePath);
+        compFilters.push(`[0:v]${fit},fps=${recipe.fps},setpts=PTS-STARTPTS,format=rgba[base0]`);
+      } else {
+        const requestedBaseDur =
+          base.durS !== undefined && Number.isFinite(base.durS) && base.durS > 0
+            ? Math.min(recipe.durationS, base.durS)
+            : recipe.durationS;
+        const availDur = baseEntry && baseEntry.durS > 0 ? Math.max(0, baseEntry.durS - inS) : requestedBaseDur;
+        const needsPad = requestedBaseDur < recipe.durationS - 0.02 || availDur < recipe.durationS - 0.02;
+        compInputs.push("-ss", inS.toFixed(4), "-t", requestedBaseDur.toFixed(4), "-i", basePath);
+        const padTail = needsPad
+          ? `,tpad=stop_mode=clone:stop_duration=${recipe.durationS.toFixed(4)},trim=0:${recipe.durationS.toFixed(4)}`
+          : "";
+        compFilters.push(`[0:v]${fit},fps=${recipe.fps},setpts=PTS-STARTPTS${padTail},format=rgba[base0]`);
+      }
     } else {
       const bgRaw = base?.background && HEX_COLOR_RE.test(base.background) ? base.background.replace(/^#/, "0x") : "0x111318";
       compInputs.push("-f", "lavfi", "-i", `color=c=${bgRaw}:s=${recipe.width}x${recipe.height}:r=${recipe.fps}:d=${recipe.durationS.toFixed(4)}`);
@@ -412,8 +619,11 @@ export async function executeSandboxRecipe(opts: {
     );
   }
 
+  const hasExplicitVoice = Boolean(recipe.audio?.some((c) => c.kind === "voice"));
+  const baseMuted = Boolean((recipe.baseVideo as { mute?: boolean } | undefined)?.mute);
   const implicitHybridBaseAudio: SandboxAudioCue[] =
-    !recipe.audio?.length &&
+    !hasExplicitVoice &&
+    !baseMuted &&
     recipe.mode === SANDBOX_MODE_HYBRID &&
     recipe.baseVideo?.asset &&
     opts.mounted.byAlias[recipe.baseVideo.asset.trim()]?.hasAudio
@@ -423,15 +633,19 @@ export async function executeSandboxRecipe(opts: {
             kind: "voice",
             atS: 0,
             inS: Math.max(0, Number(recipe.baseVideo.inS) || 0),
-            durS: recipe.durationS,
+            durS:
+              recipe.baseVideo.durS !== undefined && Number.isFinite(recipe.baseVideo.durS) && recipe.baseVideo.durS > 0
+                ? Math.min(recipe.durationS, recipe.baseVideo.durS)
+                : recipe.durationS,
           },
         ]
       : [];
-  const audioCues = recipe.audio?.length ? recipe.audio : implicitHybridBaseAudio;
+  const audioCues = [...implicitHybridBaseAudio, ...(recipe.audio ?? [])];
   const hasBusAudio = audioCues.length > 0;
+  let resolvedAudioCues: ResolvedSandboxAudioCue[] = [];
   if (hasBusAudio) {
     const audioWav = path.join(opts.workdir, "master-audio.wav");
-    await renderSandboxAudioBus({
+    resolvedAudioCues = await renderSandboxAudioBus({
       cues: audioCues,
       durationS: recipe.durationS,
       mounted: opts.mounted,
@@ -457,10 +671,7 @@ export async function executeSandboxRecipe(opts: {
       { workdir: opts.workdir, timeoutMs: remainingMs(), signal: opts.signal },
     );
   } else {
-    await runScrubbedMediaTool(
-      ["-y", "-i", videoOnlyPath, "-c", "copy", "-movflags", "+faststart", masterPath],
-      { workdir: opts.workdir, timeoutMs: remainingMs(), signal: opts.signal },
-    );
+    await rename(videoOnlyPath, masterPath);
   }
 
   if (!existsSync(masterPath)) {
@@ -475,6 +686,7 @@ export async function executeSandboxRecipe(opts: {
     masterPath,
     hasAudio: hasBusAudio || graphHasAudio,
     layers,
+    resolvedAudioCues,
     blockedRequests,
     bytes,
   };

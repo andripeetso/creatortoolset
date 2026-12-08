@@ -290,6 +290,7 @@ final class KitWebView: NSObject, WKNavigationDelegate {
 
     /// Ends the page's process. Each card's page has a process and a data store of its own, so nothing else lives in it.
     func end() {
+        webView.stopLoading()
         let pid = processID
         if Self.isPageProcess(pid) { kill(pid, SIGKILL) }
     }

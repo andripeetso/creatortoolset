@@ -329,11 +329,7 @@ export const animatorTools: ToolModule = {
         "POST",
         {
           ...(a.mode === "overlay" || a.mode === "cutaway" ? { mode: a.mode } : {}),
-          ...(typeof a.file_to_review === "boolean"
-            ? { fileToReview: a.file_to_review }
-            : a.mode === "cutaway"
-              ? { fileToReview: true }
-              : {}),
+          ...(typeof a.file_to_review === "boolean" ? { fileToReview: a.file_to_review } : {}),
         },
       );
       const item = res.item;

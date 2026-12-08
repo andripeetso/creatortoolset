@@ -15,6 +15,7 @@ import { generateClip, MAX_VISUAL_SECONDS, MIN_VISUAL_SECONDS, styleFor } from "
 import { markPasses, passesDone } from "../passes";
 import { previewSize } from "../preview";
 import { AI_NOTE, animationOf, editDir, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, saveDraft, seesEdit, viewOf } from "../store";
+import { isSymbolicUnmaterialized } from "../../../contracts/closed-manifest";
 import { sourceOf } from "../timeline";
 import { anchorOf, cardWindow, cutEndOf, isCardSource, placeAt } from "./place";
 import { parseScript } from "./prompts";
@@ -201,6 +202,9 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
     if (!e || e.trashedAt) return c.json(notFound, 404);
     const draft = readDraft(id, variant);
     if (!draft) return c.json(notFound, 404);
+    if (isSymbolicUnmaterialized(draft.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before editing cards", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     const tl = draft.timeline;
     if (hasLocalSources(tl)) return bad("Process and ingest local clips to Media Library before making cards", "conflict");
 
@@ -531,6 +535,9 @@ cardsApp.post("/:id/drafts/:variant/visual", async (c) => {
     if (!e || e.trashedAt) return c.json(notFound, 404);
     const draft = readDraft(id, variant);
     if (!draft) return c.json(notFound, 404);
+    if (isSymbolicUnmaterialized(draft.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before adding visualizers", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     const tl = draft.timeline;
     if (hasLocalSources(tl)) return bad("Process and ingest local clips to Media Library before generating visualizers", "conflict");
     if (busy(id, variant)) return bad("This version is still being made", "conflict");
@@ -677,7 +684,11 @@ cardsApp.post("/:id/cards/:variant/again", async (c) => {
   const user = c.get("user").username;
   return withVersionLock(`${id}:${variant}`, async () => {
     const e = readEdit(id);
-    if (!e || !(await editRole(user, e)) || !(await seesEdit(user, e)) || !animationOf(e) || !readDraft(id, variant)) return c.json(notFound, 404);
+    const draft = e ? readDraft(id, variant) : null;
+    if (!e || !(await editRole(user, e)) || !(await seesEdit(user, e)) || !animationOf(e) || !draft) return c.json(notFound, 404);
+    if (isSymbolicUnmaterialized(draft.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before remaking cards", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     const db = libraryDb();
     const vid = `${id}:${variant}`;
     if (busy(id, variant)) {

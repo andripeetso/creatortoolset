@@ -24,7 +24,8 @@ import { extractAudioEnvelope, renderCardsOnServer } from "../generate";
 import { measurable, safeEditFile } from "../media";
 import { notesPrompt, workspaceSetup } from "../plan";
 import { previewSize } from "../preview";
-import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readEdit, readStep, saveDraft } from "../store";
+import { AI_NOTE, animationOf, ownerOf, plainWhy, readDraft, readEdit, readStep, saveDraft, type DraftFile } from "../store";
+import { buildPlanClosedManifest, draftManifestPath, writeClosedManifest } from "../symbolic";
 import { sourceOf } from "../timeline";
 import { buildCardsDraw, macRejectedLongCard, scriptThrew } from "./device";
 import { anchorOf, cardWindow, clipSpeed, isCardSource, placeAt, placeCards, type CardClip } from "./place";
@@ -645,74 +646,72 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
       if (w) throw w;
       if (st.done) return st;
     }
-    // Run Vision QA (lookPrompt) over drawn cards (including direct custom scripts) before placing;
+    // Run Vision QA (lookPrompt) over drawn cards (including direct custom scripts and offline server-rendered cards) before placing;
     // review each distinct script group independently so rewriting one custom card never overwrites another.
-    if (on) {
-      const shown = pending.filter((c) => st.drawn.includes(c.id));
-      if (shown.length && !st.looked && st.draws < MAX_DRAWS) {
-        type LookGroup = { kind: "shared" | "custom"; cards: PlannedCard[]; script: string };
-        const groups: LookGroup[] = [];
-        const aiShown = shown.filter((c) => !c.customScript);
-        const customShown = shown.filter((c) => c.customScript === true);
-        if (aiShown.length) {
-          const shared = await readFile(scriptFile(edit.id, variant), "utf8").catch(() => "");
-          if (shared) groups.push({ kind: "shared", cards: aiShown, script: shared });
-        }
-        const customByScript = new Map<string, PlannedCard[]>();
-        for (const c of customShown) {
-          const sf = cardScriptFile(edit.id, variant, c.id);
-          const text = sf ? await readFile(sf, "utf8").catch(() => "") : "";
-          if (!text) continue;
-          const bucket = customByScript.get(text);
-          if (bucket) bucket.push(c);
-          else customByScript.set(text, [c]);
-        }
-        for (const [text, cards] of customByScript) {
-          groups.push({ kind: "custom", cards, script: text });
-        }
+    const shown = pending.filter((c) => st.drawn.includes(c.id));
+    if (shown.length && !st.looked && st.draws < MAX_DRAWS) {
+      type LookGroup = { kind: "shared" | "custom"; cards: PlannedCard[]; script: string };
+      const groups: LookGroup[] = [];
+      const aiShown = shown.filter((c) => !c.customScript);
+      const customShown = shown.filter((c) => c.customScript === true);
+      if (aiShown.length) {
+        const shared = await readFile(scriptFile(edit.id, variant), "utf8").catch(() => "");
+        if (shared) groups.push({ kind: "shared", cards: aiShown, script: shared });
+      }
+      const customByScript = new Map<string, PlannedCard[]>();
+      for (const c of customShown) {
+        const sf = cardScriptFile(edit.id, variant, c.id);
+        const text = sf ? await readFile(sf, "utf8").catch(() => "") : "";
+        if (!text) continue;
+        const bucket = customByScript.get(text);
+        if (bucket) bucket.push(c);
+        else customByScript.set(text, [c]);
+      }
+      for (const [text, cards] of customByScript) {
+        groups.push({ kind: "custom", cards, script: text });
+      }
 
-        const pictures = style ? await stylePictures(owner, style, LOOK_PICTURES) : { images: [], made: 0, inspirations: 0 };
-        let nextSharedScript = "";
-        const changedIds = new Set<string>();
-        for (const group of groups) {
-          const sheet = await lookSheet(actor, edit.id, variant, group.cards.map((c) => c.id), frame.width, frame.height).catch((e) => {
-            if (e instanceof Waiting) throw e;
-            return null;
-          });
-          if (!sheet) continue;
-          if (!(await spend())) break;
-          if (!st.looked) await save({ ...st, looked: true });
-          const fixed = await answer(
-            actor,
-            lookPrompt({ ...frame, cards: group.cards, script: group.script, columns: sheet.columns, pictures: pictures.images.length }),
-            [sheet.image, ...pictures.images],
-            parseLook,
-            signal,
-          );
-          if (fixed && fixed !== group.script) {
-            if (group.kind === "shared") {
-              nextSharedScript = fixed;
-            } else {
-              for (const c of group.cards) {
-                const sf = cardScriptFile(edit.id, variant, c.id);
-                if (sf) {
-                  await mkdir(path.dirname(sf), { recursive: true });
-                  await writeFile(sf, fixed);
-                }
+      const pictures = style ? await stylePictures(owner, style, LOOK_PICTURES) : { images: [], made: 0, inspirations: 0 };
+      let nextSharedScript = "";
+      const changedIds = new Set<string>();
+      for (const group of groups) {
+        const sheet = await lookSheet(actor, edit.id, variant, group.cards.map((c) => c.id), frame.width, frame.height).catch((e) => {
+          if (e instanceof Waiting && on) throw e;
+          return null;
+        });
+        if (!sheet) continue;
+        if (!(await spend())) break;
+        if (!st.looked) await save({ ...st, looked: true });
+        const fixed = await answer(
+          actor,
+          lookPrompt({ ...frame, cards: group.cards, script: group.script, columns: sheet.columns, pictures: pictures.images.length }),
+          [sheet.image, ...pictures.images],
+          parseLook,
+          signal,
+        );
+        if (fixed && fixed !== group.script) {
+          if (group.kind === "shared") {
+            nextSharedScript = fixed;
+          } else {
+            for (const c of group.cards) {
+              const sf = cardScriptFile(edit.id, variant, c.id);
+              if (sf) {
+                await mkdir(path.dirname(sf), { recursive: true });
+                await writeFile(sf, fixed);
               }
             }
-            for (const c of group.cards) changedIds.add(c.id);
           }
+          for (const c of group.cards) changedIds.add(c.id);
         }
-        if (changedIds.size > 0) {
-          const unchangedIds = shown.filter((c) => !changedIds.has(c.id)).map((c) => c.id);
-          if (unchangedIds.length > 0) {
-            await save({ ...st, kept: [...new Set([...(st.kept ?? []), ...unchangedIds])] });
-          }
-          const w = await runDraw(nextSharedScript);
-          if (w) throw w;
-          if (st.done) return st;
+      }
+      if (changedIds.size > 0) {
+        const unchangedIds = shown.filter((c) => !changedIds.has(c.id)).map((c) => c.id);
+        if (unchangedIds.length > 0) {
+          await save({ ...st, kept: [...new Set([...(st.kept ?? []), ...unchangedIds])] });
         }
+        const w = await runDraw(nextSharedScript);
+        if (w) throw w;
+        if (st.done) return st;
       }
     }
   } catch (e) {
@@ -720,6 +719,15 @@ async function make({ edit, job, variant, signal }: StepContext, tl: Timeline, f
     return end(reason(e));
   }
   return end();
+}
+
+/** Refreshes the closed manifest for a symbolic plan_render draft after cards mutate its timeline. */
+async function refreshPlanManifest(editId: string, variant: string, timeline: Timeline, symbolic?: DraftFile["symbolic"]): Promise<void> {
+  if (symbolic?.generator !== "plan_render" || symbolic.materialized) return;
+  const saved = readStep(editId, "shots")?.[variant];
+  if (!saved?.plan) return;
+  const manifest = buildPlanClosedManifest(timeline, saved.plan, { variant, recipeRef: "shots.json" });
+  await writeClosedManifest(draftManifestPath(editId, variant), manifest);
 }
 
 /** Lays the version's cards on its draft as it is now. Nothing to lay and nothing to take off: the draft is not touched. */
@@ -770,7 +778,13 @@ async function place(editId: string, variant: string, st: CardsState): Promise<v
     // preserve draft.due (or stamp due: 1 on a pre-Review cut) without triggering unsolicited critique on already-filed variants
     const due = draft.due ?? (readStep(editId, "review")?.[variant] ? undefined : 1);
     const ai = `${AI_NOTE} (cards)`;
-    await saveDraft(editId, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], ...(due ? { due } : {}) });
+    await saveDraft(editId, variant, {
+      timeline: laid.timeline,
+      notes: [...draft.notes.filter((n) => n !== ai), ai],
+      ...(due ? { due } : {}),
+      ...(draft.symbolic ? { symbolic: draft.symbolic } : {}),
+    });
+    await refreshPlanManifest(editId, variant, laid.timeline, draft.symbolic);
   }
   if (left.join("\n") !== (st.left ?? []).join("\n") || (placed ?? []).join(",") !== (st.placed ?? []).join(",")) {
     await saveCards(editId, variant, { ...st, left, ...(placed !== undefined ? { placed } : {}) });
@@ -1057,7 +1071,7 @@ function hasVisualFootage(tl: Timeline): boolean {
   if (tl.plan?.texts?.length) return true;
   for (const tid of trackIdsOf(tl.tracks, "V")) {
     const tr = tl.tracks[tid];
-    if (!tr || tr.mute) continue;
+    if (!tr || (tid !== "V1" && tr.hidden) || tr.mute) continue;
     for (const item of tr.items) {
       if (item.enabled === false) continue;
       const src = tl.sources[item.src];
@@ -1082,7 +1096,13 @@ export async function cardsStep(ctx: StepContext): Promise<void> {
     if (draft && Object.entries(draft.timeline?.sources ?? {}).some(([k, s]) => isCardSource(k, s))) {
       const laid = placeCards(draft.timeline, []);
       const ai = `${AI_NOTE} (cards)`;
-      await saveDraft(edit.id, variant, { timeline: laid.timeline, notes: [...draft.notes.filter((n) => n !== ai), ai], ...(draft.due ? { due: draft.due } : {}) });
+      await saveDraft(edit.id, variant, {
+        timeline: laid.timeline,
+        notes: [...draft.notes.filter((n) => n !== ai), ai],
+        ...(draft.due ? { due: draft.due } : {}),
+        ...(draft.symbolic ? { symbolic: draft.symbolic } : {}),
+      });
+      await refreshPlanManifest(edit.id, variant, laid.timeline, draft.symbolic);
       await clearCards(edit.id, variant);
     }
     return;

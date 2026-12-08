@@ -221,8 +221,8 @@ export async function probeShortAudioMetrics(file: string, durationS?: number): 
   if (typeof durationS === "number" && Number.isFinite(durationS) && (durationS <= 0 || durationS > MAX_ONSET_PROBE_S)) {
     return undefined;
   }
-  const sampleRate = 8000;
-  const windowSamples = 160; // 20 ms at 8000 Hz
+  const sampleRate = 48000;
+  const windowSamples = 960; // 20 ms at 48000 Hz
   const windowSec = windowSamples / sampleRate;
   try {
     const res = await runMediaTool(
@@ -237,6 +237,22 @@ export async function probeShortAudioMetrics(file: string, durationS?: number): 
     const totalWindows = Math.floor(totalSamples / windowSamples);
     if (totalWindows <= 0) return undefined;
 
+    // ITU-R BS.1770-4 K-weighting biquad coefficients at 48 kHz:
+    // Stage 1: pre-filter high-shelf (+4 dB @ ~1681 Hz)
+    const s1b0 = 1.53512485958697;
+    const s1b1 = -2.69169618940638;
+    const s1b2 = 1.19839281085285;
+    const s1a1 = -1.69065929318241;
+    const s1a2 = 0.73248077421585;
+    // Stage 2: RLB high-pass (~38.14 Hz)
+    const s2b0 = 1.0;
+    const s2b1 = -2.0;
+    const s2b2 = 1.0;
+    const s2a1 = -1.99004745483398;
+    const s2a2 = 0.99007225036621;
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    let z1 = 0, z2 = 0, w1 = 0, w2 = 0;
+
     const rms = new Float64Array(totalWindows);
     let maxRms = 0;
     let peak = 0;
@@ -249,7 +265,13 @@ export async function probeShortAudioMetrics(file: string, durationS?: number): 
         const s = buf.readInt16LE((base + i) * 2) / 32768;
         const abs = Math.abs(s);
         if (abs > peak) peak = abs;
-        sumSq += s * s;
+        // Stage 1 (high-shelf)
+        const u = s1b0 * s + s1b1 * x1 + s1b2 * x2 - s1a1 * y1 - s1a2 * y2;
+        x2 = x1; x1 = s; y2 = y1; y1 = u;
+        // Stage 2 (RLB high-pass)
+        const k = s2b0 * u + s2b1 * z1 + s2b2 * z2 - s2a1 * w1 - s2a2 * w2;
+        z2 = z1; z1 = u; w2 = w1; w1 = k;
+        sumSq += k * k;
       }
       const meanSq = sumSq / windowSamples;
       const val = Math.sqrt(meanSq);

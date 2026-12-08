@@ -2226,13 +2226,14 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
       });
       expect(req.status).toBe(200);
 
-      // Run worker step for nomac (zero online Macs, zero AI calls!)
+      // Run worker step for nomac (zero online Macs; Vision QA inspects server-rendered stills offline)
       let observedDraw: CardsDraw | null = null;
       const origRender = serverDraw.render;
       serverDraw.render = async (draw, outDir, signal) => {
         observedDraw = draw;
         return origRender(draw, outDir, signal);
       };
+      answers = ["OK"];
       try {
         only(id);
         await step();
@@ -2240,7 +2241,9 @@ describe.skipIf(rootReplaced)("transparent overlays, custom scripts, alpha capab
         serverDraw.render = origRender;
       }
 
-      expect(asked).toEqual([]);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]!.images).toHaveLength(1);
+      expect(asked[0]!.text).toContain(squiggleScript);
       expect(observedDraw).not.toBeNull();
       const audio = observedDraw!.cards[0]?.content.audio;
       expect(audio).toBeDefined();

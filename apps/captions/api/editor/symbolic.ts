@@ -8,7 +8,7 @@ import { writeJsonAtomic } from "../lib/write-json";
 import { runMediaTool } from "../library/media/run";
 import { fileTimelineView, reviewVersionDir } from "../review";
 import type { CardCue } from "./cards/state";
-import { editDir } from "./store";
+import { DRAFT, editDir } from "./store";
 
 /**
  * Closed-first retrospective map pass, manifest persistence, and TimelineView projection.
@@ -26,8 +26,10 @@ const DEFAULT_SCENE_TIMEOUT_MS = 15_000;
 const SFX_CUE_DEFAULT_SEC = 0.5;
 
 /** Path for a draft's symbolic manifest beside `drafts/<variant>.json`. */
-export const draftManifestPath = (editId: string, variant: string): string =>
-  path.join(editDir(editId), "drafts", `${variant}.manifest.json`);
+export const draftManifestPath = (editId: string, variant: string): string => {
+  if (!DRAFT.test(variant)) throw new Error(`Invalid draft name: ${variant}`);
+  return path.join(editDir(editId), "drafts", `${variant}.manifest.json`);
+};
 
 /** Path for a Review version's self-contained symbolic manifest (`v<n>/manifest.json`). */
 export const reviewManifestPath = (assetId: string, versionN: number): string =>
@@ -609,12 +611,6 @@ export function buildAnimatorClosedManifest(
   const durationFrames = Math.max(1, Math.round(meta.seconds * fps));
   const visibleLayers = (meta.layers ?? []).filter((l) => l.enabled !== false);
   const singleLayer = visibleLayers.length === 1 ? visibleLayers[0] : undefined;
-  const startFrame = singleLayer
-    ? Math.max(0, Math.min(durationFrames - 1, Math.round((singleLayer.inPoint ?? 0) * fps)))
-    : 0;
-  const endFrame = singleLayer
-    ? Math.max(startFrame + 1, Math.min(durationFrames, Math.round((singleLayer.outPoint ?? meta.seconds) * fps)))
-    : durationFrames;
   const isOverlay = meta.mode === "overlay";
   const layerSummary = visibleLayers.map((layer, idx) => ({
     index: layer.index ?? idx + 1,
@@ -630,8 +626,8 @@ export function buildAnimatorClosedManifest(
       kind: isOverlay ? "graphic" : "scene",
       track: isOverlay ? "V2" : "V1",
       label: singleLayer?.name || meta.name || "Animation",
-      startFrame,
-      durationFrames: endFrame - startFrame,
+      startFrame: 0,
+      durationFrames,
       requiresBake: true,
       ...(opts?.bakedAssetRef ? { bakedAssetRef: opts.bakedAssetRef } : {}),
       ...(layerSummary.length ? { meta: { layers: layerSummary } } : {}),

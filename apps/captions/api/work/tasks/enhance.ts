@@ -154,7 +154,24 @@ taskKind<BlendInput, null>("enhance-blend", {
  */
 export const STEMS_TASK = "editor-stems";
 /** One clip of a part, in seconds: at `at` on the cut, `dur` long, from `from` in input file `file`. */
-export type StemClip = { file: string; at: number; from: number; dur: number; speed?: number; gainDb?: number; fadeIn?: number; fadeOut?: number };
+export type StemClip = {
+  file: string;
+  at: number;
+  from: number;
+  dur: number;
+  speed?: number;
+  gainDb?: number;
+  /** Optional clip normalization offset (dB) combined with dynamic `gainKeys`. */
+  normDb?: number;
+  /** Optional dynamic gain_db keyframes (source frames) so music ducking survives Voice Enhancer stem mixes. */
+  gainKeys?: [number, number, string?][];
+  /** Source in-point frame for evaluating `gainKeys`. */
+  inFrame?: number;
+  /** Source frame rate for evaluating `gainKeys`. */
+  srcFps?: number;
+  fadeIn?: number;
+  fadeOut?: number;
+};
 export interface StemsInput {
   edit: string;
   variant: string;
@@ -177,7 +194,11 @@ taskKind<StemsInput, null>(STEMS_TASK, {
   async run(input, ctx) {
     const at: Record<string, string> = {};
     for (const name of new Set(input.parts.flatMap((p) => p.clips.map((c) => c.file)))) at[name] = await ctx.file(name);
-    const { atempo } = await import("../../editor/plan-render");
+    const [{ atempo }, { gainFilter }, { MASTER_LIMITER_FILTER }] = await Promise.all([
+      import("../../editor/plan-render"),
+      import("../../editor/preview"),
+      import("../../editor/audio-bus"),
+    ]);
     return withSignal(ctx.signal, async () => {
       for (const p of input.parts) {
         ctx.beat("Making the voice parts");
@@ -185,7 +206,25 @@ taskKind<StemsInput, null>(STEMS_TASK, {
           const spd = typeof c.speed === "number" && Number.isFinite(c.speed) && c.speed > 0 && c.speed !== 1 ? c.speed : 1;
           const tempo = spd !== 1 ? atempo(spd) : [];
           const speedFilter = tempo.length ? `${tempo.join(",")},atrim=0:${c.dur.toFixed(6)},` : "";
-          return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${c.gainDb ? `volume=${c.gainDb}dB,` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
+          const gainStage = c.gainKeys?.length
+            ? gainFilter(
+                {
+                  src: c.file,
+                  in: c.inFrame ?? 0,
+                  len: Math.max(1, Math.round(c.dur * (c.srcFps || 30))),
+                  rec: 0,
+                  ...(c.gainDb !== undefined ? { gainDb: c.gainDb } : {}),
+                  ...(c.normDb !== undefined ? { norm_db: c.normDb } : {}),
+                  keys: { gain_db: c.gainKeys.map(([f, v, e]) => [f, v, e ?? "ease"] as [number, number, "linear" | "ease" | "hold"]) },
+                },
+                c.inFrame ?? 0,
+                (c.srcFps || 30) * spd,
+                c.dur,
+              )
+            : c.gainDb
+              ? `volume=${c.gainDb}dB`
+              : "";
+          return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${gainStage ? `${gainStage},` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
         });
         await ffmpegTo(path.join(ctx.dir, p.name), [
           "-f", "lavfi", "-t", input.secs.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",
@@ -202,7 +241,7 @@ taskKind<StemsInput, null>(STEMS_TASK, {
       const ins = Object.entries(input.mix);
       await ffmpegTo(path.join(ctx.dir, "mix.m4a"), [
         ...ins.flatMap(([name]) => ["-i", path.join(ctx.dir, name)]),
-        "-filter_complex", `${ins.map(([, w], k) => `[${k}:a]volume=${w.toFixed(3)}[m${k}]`).join(";")};${ins.map((_, k) => `[m${k}]`).join("")}amix=inputs=${ins.length}:duration=longest:normalize=0,alimiter=limit=0.89[a]`,
+        "-filter_complex", `${ins.map(([, w], k) => `[${k}:a]volume=${w.toFixed(3)}[m${k}]`).join(";")};${ins.map((_, k) => `[m${k}]`).join("")}amix=inputs=${ins.length}:duration=longest:normalize=0,${MASTER_LIMITER_FILTER}[a]`,
         "-map", "[a]", ...AAC,
       ]);
       return { result: null, files: [...input.parts.map((p) => p.name), "mix.m4a"] };

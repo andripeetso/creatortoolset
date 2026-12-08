@@ -463,8 +463,8 @@ describe("clips added and takes swapped by hand", () => {
     expect(at(out, "A1")).toEqual([[0, 30, 100], [30, 15, 200], [45, 15, 230], [60, 30, 300]]);
     expect(out.tracks.A1.items[1]!.gainDb).toBeUndefined();
     expect(out.tracks.A1.items[2]!.gainDb).toBe(-6);
-    // A2:0 gain reset to 0 deletes gainDb; A3:10 gets -12 dB; added A3 with gain 0 omits gainDb
-    expect(out.tracks.A2.items[0]!.gainDb).toBeUndefined();
+    // A2:0 gain reset to 0 preserves explicit gainDb: 0 (avoids falling back to -18 dB bed default); A3:10 gets -12 dB; added A3 with gain 0 omits gainDb
+    expect(out.tracks.A2.items[0]!.gainDb).toBe(0);
     expect(out.tracks.A3.items.find((i) => i.rec === 10)!.gainDb).toBe(-12);
     expect(out.tracks.A3.items.find((i) => i.rec === 40)!.gainDb).toBeUndefined();
     // V2:40 switched off sets enabled = false

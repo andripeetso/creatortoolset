@@ -36,6 +36,7 @@ import { pluginReplaces, type ServerPlugin } from "./lib/plugin";
 import { offHere } from "./lib/plugin-workspaces";
 import { editorTools, hasStyle } from "./mcp-tools/editor";
 import { editorAgentTools } from "./mcp-tools/editor-agent";
+import { sandboxTools } from "./mcp-tools/sandbox";
 import { one } from "./mcp-tools/editor-styles";
 import type { AnimationStylesView, EditingStylesView } from "../contracts/editor-styles";
 import { finalsTools } from "./mcp-tools/finals";
@@ -481,6 +482,8 @@ const BUILT_IN_EDITOR = new Set([
   ...Object.keys(editorTools.handlers),
   ...editorAgentTools.defs.map((d) => d.name),
   ...Object.keys(editorAgentTools.handlers),
+  ...sandboxTools.defs.map((d) => d.name),
+  ...Object.keys(sandboxTools.handlers),
 ]);
 /**
  * The built-in Finals tools (mcp-tools/finals.ts) work on the pieces of the app's own library. In a workspace whose
@@ -1669,11 +1672,6 @@ const STEPS: Record<string, string> = {
   instagram_add_account: "Adding the Instagram account",
   instagram_comments: "Reading the comments",
   tools_enable: "Enabling tool domain",
-  timeline_reframe: "Reframing the timeline",
-  timeline_audio_mix: "Mixing timeline audio",
-  timeline_arrange: "Arranging timeline sections",
-  timeline_map_emit: "Writing symbolic timeline map",
-  render_sandbox: "Rendering in isolated sandbox",
 };
 const PAGES: Record<string, string> = { review: "Review", workshop: "the Workshop", editor: "the Editor", settings: "Settings", instagram: "the Analyzer", analyzer: "the Analyzer" };
 export const stepFor = (name: string, args: Args, plugged: Record<string, string> = {}): string =>

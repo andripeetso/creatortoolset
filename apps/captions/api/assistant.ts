@@ -49,7 +49,7 @@ import { RETRY, SOUNDS, type ActionNeeded, type Intake, type Sound } from "../co
 import { onActionDone, publicOrigin } from "./lib/action-done";
 import { onEvent } from "./lib/events";
 import { readCommentsSync, readMetaSync } from "./review";
-import { readDraft } from "./editor/store";
+import { draftNames, markDraft, readDraft, readStep } from "./editor/store";
 import { parseRefs, refMarks, REF_NOT_HERE, refsSaid, resolveRefs } from "./assistant-refs";
 import { checkWork, workChecks, type WorkCheck, type WorkEnd } from "./lib/work-checks";
 import type { AssistantAdd, AssistantApproval, AssistantChat, AssistantClip, AssistantContext, AssistantFile, AssistantFileUse, AssistantImage, AssistantMedia, AssistantMessage, AssistantPaste, AssistantProvider, AssistantRef, AssistantRefInput, AssistantView, AssistantWork, ChatCleanupView, CutState } from "../contracts/assistant";
@@ -329,7 +329,15 @@ interface Chat {
   pendingWake?: true;
   /** Compact working-memory trace persisted across turns and auto-resumes. */
   ledger?: ChatLedger;
+  /** Last known lightweight page context (path/timezone/mac) so auto-resumes and edit turns stay scoped. */
+  context?: AssistantContext;
 }
+
+const keptContext = (c?: AssistantContext): AssistantContext | undefined =>
+  c?.path ? { path: c.path, title: c.title ?? "", ...(c.timezone ? { timezone: c.timezone } : {}), ...(c.mac ? { mac: c.mac } : {}) } : undefined;
+
+const chatContextOf = (chat?: Pick<Chat, "context" | "edit" | "title"> | null): AssistantContext | undefined =>
+  keptContext(chat?.context) ?? (chat?.edit ? { path: `/editor/${encodeURIComponent(chat.edit)}`, title: chat.title ?? "" } : undefined);
 
 /** What a chat keeps besides its messages, on its way among the earlier chats and back to being the open one. */
 const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({
@@ -337,6 +345,7 @@ const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({
   pendingResume: c.pendingResume,
   pendingWake: c.pendingWake,
   ledger: c.ledger,
+  context: c.context,
 });
 
 interface Conv {
@@ -354,6 +363,7 @@ interface Conv {
   pendingResume?: string;
   pendingWake?: true;
   ledger?: ChatLedger;
+  context?: AssistantContext;
   messages: AssistantMessage[];
   /** One key asked for (ask_secret), account-wide; `turn` is the reply that asked (its chat shows the box). */
   pending?: { env: string; why: string; at: number; turn?: string };
@@ -372,7 +382,7 @@ interface Conv {
   resume?: Record<string, Resume>;
 }
 
-type Resume = Pick<Held, "url" | "admin" | "ai">;
+type Resume = Pick<Held, "url" | "admin" | "ai" | "context">;
 
 /** What a chat says by itself when a usage limit that stopped its reply has reset. */
 export const CONTINUE = "Continue where you left off.";
@@ -427,7 +437,7 @@ function archive(username: string, conv: Conv): void {
   // a page this chat asked for goes with it; one another chat asked for waits for that chat
   if (!conv.navigateChat || conv.navigateChat === conv.id) conv.navigate = conv.navigateChat = undefined;
   conv.id = randomUUID();
-  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = conv.ledger = undefined;
+  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = conv.ledger = conv.context = undefined;
   conv.messages = [];
 }
 
@@ -885,7 +895,7 @@ const stepped = (id: string, a: ActionNeeded): ActionNeeded => ({ ...a, actions:
 onActionDone((username, done, goOn) => {
   const conv = load(username);
   let changed = false;
-  for (const chat of [{ messages: conv.messages, ai: conv.ai }, ...(conv.past ?? [])]) {
+  for (const chat of chatsHere(conv)) {
     const list = chat.messages;
     list.forEach((m, i) => {
       if (!m.action || !done(m.action)) return;
@@ -897,7 +907,8 @@ onActionDone((username, done, goOn) => {
       const ask = asked && !asked.woke ? asked.text : "";
       // shortcut: a card whose reply is still being written is only cleared, its ask is not carried on; carry it from `later` if that bites
       if (!goOn || !ask || i !== list.length - 1 || m.status === "thinking") return;
-      carryOn(conv, list, { text: goOn.say(ask) }, { url: goOn.url, admin: goOn.admin, ...(chat.ai ? { ai: chat.ai } : {}) });
+      const context = chatContextOf(chat);
+      carryOn(conv, list, { text: goOn.say(ask) }, { url: goOn.url, admin: goOn.admin, ...(chat.ai ? { ai: chat.ai } : {}), ...(context ? { context } : {}) });
     });
   }
   if (!changed) return;
@@ -1161,10 +1172,12 @@ function wake(username: string, conv: Conv, list: AssistantMessage[]): boolean {
 /** The chat's own address and AI for a turn the app starts there (wake, resume). False when the tools can't be reached. */
 function carryFor(username: string, conv: Conv, list: AssistantMessage[], ask: Pick<AssistantMessage, "text" | "woke">): boolean {
   const admin = isAdminHere(username);
-  const ai = list === conv.messages ? conv.ai : conv.past?.find((c) => c.messages === list)?.ai;
+  const owner = chatForList(conv, list);
+  const ai = owner?.ai;
+  const context = chatContextOf(owner);
   const url = toolsUrl();
   if (!url || !routeOf(username, admin, ai)) return false;
-  carryOn(conv, list, ask, { url, admin, ...(ai ? { ai } : {}) });
+  carryOn(conv, list, ask, { url, admin, ...(ai ? { ai } : {}), ...(context ? { context } : {}) });
   return true;
 }
 
@@ -1584,7 +1597,7 @@ function workForCut(w: AssistantWork, editId: string, variant?: string): boolean
  * Computes live state (`replaced`, `updating`, `rejected`, `changes`, `approved`, `removed`) on every ready cut card
  * without mutating the stored chat messages. Reads Review metadata and edit_jobs lazily and memoizes per call.
  */
-export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
+export function enrichMessages(stored: AssistantMessage[], latestByAsset?: ReadonlyMap<string, number>): AssistantMessage[] {
   // a card's resume text is the chat's own (workEnded), never the page's
   const messages = stored.map((m) => (m.work?.some((w) => w.resume !== undefined) ? { ...m, work: m.work!.map(({ resume: _resume, ...w }) => w) } : m));
   if (!messages.some((m) => m.media?.some((v) => v.cut))) return messages;
@@ -1617,7 +1630,7 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
     return drafts.get(key) ?? null;
   };
   // highest version number seen in this chat per Review asset
-  const chatLatest = new Map<string, number>();
+  const chatLatest = new Map<string, number>(latestByAsset);
   for (const m of messages) {
     for (const v of m.media ?? []) {
       if (v.cut) chatLatest.set(v.cut.asset, Math.max(chatLatest.get(v.cut.asset) ?? 0, v.cut.n));
@@ -1645,8 +1658,9 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
       } else if (meta?.approval?.status === "rejected" || meta?.approval?.status === "changes" || meta?.approval?.status === "approved") {
         patch = { state: meta.approval.status as CutState };
       }
-      const reviewVersion = meta?.versions.find((x) => x.n === cut.n);
-      const liveDraft = ed?.editId && ed.variant ? draftOf(ed.editId, ed.variant) : null;
+      const isCurrent = !removed && !(latest > cut.n);
+      const reviewVersion = removed ? undefined : meta?.versions.find((x) => x.n === cut.n);
+      const liveDraft = isCurrent && ed?.editId && ed.variant ? draftOf(ed.editId, ed.variant) : null;
       let liveSymbolic = cut.symbolic;
       if (liveDraft) {
         liveSymbolic = liveDraft.symbolic;
@@ -1658,6 +1672,14 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
             }
           : undefined;
       }
+      const pendingSame =
+        liveSymbolic?.pendingRevision === cut.symbolic?.pendingRevision ||
+        (liveSymbolic?.pendingRevision !== undefined &&
+          cut.symbolic?.pendingRevision !== undefined &&
+          liveSymbolic.pendingRevision.assetId === cut.symbolic.pendingRevision.assetId &&
+          liveSymbolic.pendingRevision.queuedAt === cut.symbolic.pendingRevision.queuedAt &&
+          liveSymbolic.pendingRevision.fromVersion === cut.symbolic.pendingRevision.fromVersion &&
+          liveSymbolic.pendingRevision.commentIds.join(",") === cut.symbolic.pendingRevision.commentIds.join(","));
       const symbolicSame =
         liveSymbolic === cut.symbolic ||
         (liveSymbolic !== undefined &&
@@ -1667,7 +1689,8 @@ export function enrichMessages(stored: AssistantMessage[]): AssistantMessage[] {
           liveSymbolic.generator === cut.symbolic.generator &&
           liveSymbolic.manifestRef === cut.symbolic.manifestRef &&
           liveSymbolic.editId === cut.symbolic.editId &&
-          liveSymbolic.variant === cut.symbolic.variant);
+          liveSymbolic.variant === cut.symbolic.variant &&
+          pendingSame);
       const threads = removed ? [] : commentsOf(cut.asset).filter((c) => !c.parentId && c.version === cut.n);
       const commentPatch: Partial<Pick<Cut, "comments" | "openComments">> = threads.length
         ? { comments: threads.length, openComments: threads.filter((c) => !c.resolved).length }
@@ -1973,8 +1996,14 @@ export function promptFor(
   opts?: { ledger?: ChatLedger; hasReadTool?: boolean },
 ): string {
   const newest = input ? [...messages].reverse().find((m) => m.role === "user") : undefined;
-  const lines = enrichMessages(messages.filter((m) => m.status !== "thinking"))
-    .slice(-HISTORY)
+  const done = messages.filter((m) => m.status !== "thinking");
+  const chatLatest = new Map<string, number>();
+  for (const m of done) {
+    for (const v of m.media ?? []) {
+      if (v.cut) chatLatest.set(v.cut.asset, Math.max(chatLatest.get(v.cut.asset) ?? 0, v.cut.n));
+    }
+  }
+  const lines = enrichMessages(done.slice(-HISTORY), chatLatest)
     .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.error ? `[error: ${m.error}]` : "", m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
   const working = ledgerBlock(opts?.ledger);
   const facts = input ? newestFacts(input, newest?.id ?? "", opts?.hasReadTool ?? true) : [];
@@ -2229,6 +2258,25 @@ onAdopt("assistant", (open) => {
   }
 });
 
+/** Clears stranded draft.symbolic.pendingRevision when an edit-linked turn ends without filing v(N+1) or leaving an active job. */
+async function clearStrandedPendingRevisions(editId: string): Promise<void> {
+  const reviewStep = readStep(editId, "review");
+  for (const variant of draftNames(editId)) {
+    const d = readDraft(editId, variant);
+    const pending = d?.symbolic?.pendingRevision;
+    if (!d?.symbolic || !pending) continue;
+    if (editBusy(editId, variant)) continue;
+    const stepN = reviewStep?.[variant]?.assetId === pending.assetId ? reviewStep[variant]!.n : 0;
+    const meta = readMetaSync(pending.assetId);
+    const metaN = meta ? Math.max(0, ...meta.versions.filter((x) => !x.removed).map((x) => x.n)) : 0;
+    const currentReviewVersion = Math.max(stepN, metaN);
+    if (pending.fromVersion >= currentReviewVersion) {
+      const { pendingRevision: _pr, ...cleanSymbolic } = d.symbolic;
+      await markDraft(editId, variant, { ...d, symbolic: cleanSymbolic }).catch(() => {});
+    }
+  }
+}
+
 /** A reply being written: it fills in as its answer streams, then its status says how it ended. */
 async function runReply(username: string, replyId: string, answer: (run: { cancel: AbortSignal; onAsk: (ask: MacAsk) => MacAskStatus; onDelta: (text: string) => void }) => Promise<string>): Promise<void> {
   const stop = new AbortController();
@@ -2261,11 +2309,11 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     const m = messageOf(username, replyId);
     const now = Date.now();
     const waited = takeApprovalWaitMs(replyId, now);
+    const chat = chatWith(load(username), replyId);
     if (m) {
       expireApprovals(m, 0, now);
       m.took = Math.max(0, now - started - waited);
       // stopped by a usage limit: put away till it resets, when the person asked for that (Settings)
-      const chat = chatWith(load(username), replyId);
       if (chat && m.status === "done" && m.text) updateLedgerChecklists(chat, m.text);
       if (chat && m.limit?.until && m.limit.until > now && readWorkPrefs(username).snoozeLimited) chat.snooze = { until: m.limit.until, at: now };
     }
@@ -2275,6 +2323,15 @@ async function runReply(username: string, replyId: string, answer: (run: { cance
     pages.delete(replyId);
     pastedFor.delete(replyId);
     places.delete(replyId);
+    if (
+      chat?.edit &&
+      !chat.pendingResume &&
+      !chat.pendingWake &&
+      !m?.limit?.resume &&
+      !chat.messages.some((x) => x.id !== replyId && x.status === "thinking")
+    ) {
+      await clearStrandedPendingRevisions(chat.edit).catch(() => {});
+    }
     const pendingSave = getPendingSave();
     const t = pendingSave.get(username);
     if (t) clearTimeout(t);
@@ -2374,6 +2431,10 @@ function endHeld(username: string, m: AssistantMessage, how: "stopped" | "lost" 
   const finalText = how !== "stopped" && h?.sendErrors?.length ? [...new Set([...h.sendErrors, labeled(text)])].join("\n") : text;
   Object.assign(m, { status: how === "lost" || how === "removed" || how === "stalled" || how === "failed" ? "error" : "done", text: finalText, wait: undefined, at: Date.now() });
   sayLater(username, m.id);
+  const owner = chatWith(conv, m.id);
+  if (owner?.edit && !owner.pendingResume && !owner.pendingWake && !owner.messages.some((x) => x.status === "thinking")) {
+    void clearStrandedPendingRevisions(owner.edit).catch(() => {});
+  }
   save(username);
   tell(username);
   if (how !== "stopped") attend(username, m.id, "failed", finalText);
@@ -2541,7 +2602,8 @@ async function pumpOnce(username: string): Promise<void> {
     const asked: AssistantMessage = { id: randomUUID(), role: "user", text: CONTINUE, at: t };
     const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: t + 1, status: "thinking" };
     chat.messages.push(asked, reply);
-    (conv.held ??= {})[reply.id] = { ask: asked.id, files: [], pasted: [], ...r, at: t };
+    const context = r.context ?? chatContextOf(chat);
+    (conv.held ??= {})[reply.id] = { ask: asked.id, files: [], pasted: [], ...r, ...(context ? { context } : {}), at: t };
     changed = true;
   }
   for (const chat of chatsHere(conv)) {
@@ -2780,7 +2842,8 @@ function startHeld(
   void runTurn(username, reply.id, route, h.url, promptFor(username, chat, input, keeps, { ledger: ownerChat?.ledger, hasReadTool }), knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
     if (!messageOf(username, reply.id)?.limit?.until) return;
-    (load(username).resume ??= {})[reply.id] = { url: h.url, admin: h.admin, ...(h.ai ? { ai: h.ai } : {}) };
+    const ctx = keptContext(h.context);
+    (load(username).resume ??= {})[reply.id] = { url: h.url, admin: h.admin, ...(h.ai ? { ai: h.ai } : {}), ...(ctx ? { context: ctx } : {}) };
     save(username);
     void pump(username);
   });
@@ -3258,6 +3321,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     void nameChat(u.username, chat.id, { text: input.text, project: project?.name, page: input.context?.title, visible: input.context?.visible, quote: input.context?.selection, attachments }, chat.ai);
   }
   // every turn goes through the queue: one with nothing ahead and its videos in starts in this call (Stop counts on that)
+  if (input.context?.path) chat.context = keptContext(input.context);
   (conv.held ??= {})[reply.id] = {
     ask: asked.id,
     // its videos are the question's own: Retry sends only the words
@@ -3375,10 +3439,12 @@ export function startEditTurn(
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking" };
   chat.messages.push(asked, reply);
+  const context = chatContextOf(chat) ?? { path: `/editor/${encodeURIComponent(edit.id)}`, title: edit.name };
   (conv.held ??= {})[reply.id] = {
     ask: asked.id,
     files: fileIds,
     pasted,
+    context,
     url,
     admin,
     at: now,

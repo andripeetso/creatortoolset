@@ -50,7 +50,8 @@ import {
   reframeTimeline,
   type AudioMixPreset,
 } from "./intent";
-import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput } from "./revise";
+import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
+import { writeJsonAtomic } from "../lib/write-json";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
 import { soundSql } from "./sfx";
@@ -1382,6 +1383,9 @@ editorApp.post("/:id/drafts/:name/review", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before re-rendering to Review", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending to Review", code: "local_unprocessed" }, 409);
     if (hasBlockingJob(r.e.id, name)) {
       return c.json({ error: "This version is still being made", code: "conflict" }, 409);
@@ -1484,7 +1488,16 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
           return c.json({ ...viewFor(r, updatedEdit), chatId, revisedBy: "chat" as const, deltas });
         }
       }
-      // Worker path: reviseStep appends feedback from open Review comments; only write feedback here when there are no open comments (direct edits/note only).
+      // Worker path: persist direct Map-view edits/note so reviseStep merges them with open Review comments.
+      if (directEdits.length > 0 || note.length > 0) {
+        const reqPayload: SymbolicReviseRequest = {
+          ...(directEdits.length > 0 ? { edits: directEdits } : {}),
+          ...(note.length > 0 ? { note } : {}),
+          at: Date.now(),
+          by: r.user,
+        };
+        await writeJsonAtomic(reviseReqPath(r.e.id, name), reqPayload);
+      }
       if (openReview.length === 0) {
         await serialFor(r.e.id, () =>
           addFeedback(r.e.id, [{ at: Date.now(), from: "review", variant: name, text: promptBlock, by: r.user }]),
@@ -1708,6 +1721,9 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before rendering", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
@@ -2001,6 +2017,7 @@ async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<Return
     {
       timeline,
       notes: [...d.notes.filter((n) => !isCut(n) || --older < 0), `${by} ${what}`],
+      ...(d.due !== undefined ? { due: d.due } : {}),
       ...(d.symbolic ? { symbolic: d.symbolic } : {}),
     },
     expectedRev !== undefined ? { expectedRev } : undefined,
@@ -2323,6 +2340,7 @@ editorApp.post("/:id/drafts/:name/duplicate", async (c) => {
     const cur = readEdit(r.e.id);
     const d = cur && !cur.trashedAt ? readDraft(cur.id, name) : null;
     if (!cur || !d) return { kind: "missing" as const };
+    if (isSymbolicUnmaterialized(d.symbolic)) return { kind: "symbolic" as const };
     const taken = new Set(draftNames(cur.id));
     const to = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `v${n}`).find((n) => !taken.has(n));
     if (!to) return { kind: "conflict" as const };
@@ -2355,6 +2373,9 @@ editorApp.post("/:id/drafts/:name/duplicate", async (c) => {
     return { kind: "ok" as const, to };
   });
   if (outcome.kind === "missing") return notFound(c);
+  if (outcome.kind === "symbolic") {
+    return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before duplicating", code: "SYMBOLIC_DRAFT" }, 409);
+  }
   if (outcome.kind === "conflict") return c.json({ error: "An edit has nine versions at most: delete one for good first", code: "conflict" }, 409);
   return c.json({ name: outcome.to }, 201);
 });
@@ -2489,6 +2510,7 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
   let declaredSymbols: ClosedSymbol[] | undefined;
   if (b.symbols !== undefined) {
     if (!Array.isArray(b.symbols)) return c.json({ error: "symbols must be an array", code: "invalid" }, 400);
+    if (b.symbols.length > 500) return c.json({ error: "symbols may contain at most 500 entries", code: "invalid" }, 400);
     declaredSymbols = [];
     for (let i = 0; i < b.symbols.length; i++) {
       const s = b.symbols[i] as Record<string, unknown> | null;
@@ -2505,6 +2527,43 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
       if (typeof s.durationFrames !== "number" || !Number.isFinite(s.durationFrames) || s.durationFrames <= 0) {
         return c.json({ error: `symbols[${i}].durationFrames must be a positive number`, code: "invalid" }, 400);
       }
+      let cleanMeta: Record<string, unknown> | undefined;
+      if (s.meta && typeof s.meta === "object" && !Array.isArray(s.meta)) {
+        const rawMeta = { ...(s.meta as Record<string, unknown>) };
+        if ("zoom" in rawMeta) {
+          if (typeof rawMeta.zoom === "number" && Number.isFinite(rawMeta.zoom) && rawMeta.zoom > 0) {
+            rawMeta.zoom = Math.min(20, rawMeta.zoom);
+          } else {
+            delete rawMeta.zoom;
+          }
+        }
+        if ("pan" in rawMeta && (typeof rawMeta.pan !== "number" || !Number.isFinite(rawMeta.pan))) {
+          delete rawMeta.pan;
+        }
+        if ("tilt" in rawMeta && (typeof rawMeta.tilt !== "number" || !Number.isFinite(rawMeta.tilt))) {
+          delete rawMeta.tilt;
+        }
+        if ("focus" in rawMeta) {
+          const f = rawMeta.focus;
+          if (
+            f &&
+            typeof f === "object" &&
+            !Array.isArray(f) &&
+            typeof (f as Record<string, unknown>).x === "number" &&
+            Number.isFinite((f as Record<string, unknown>).x) &&
+            typeof (f as Record<string, unknown>).y === "number" &&
+            Number.isFinite((f as Record<string, unknown>).y)
+          ) {
+            rawMeta.focus = {
+              x: Math.max(0, Math.min(1, (f as Record<string, unknown>).x as number)),
+              y: Math.max(0, Math.min(1, (f as Record<string, unknown>).y as number)),
+            };
+          } else {
+            delete rawMeta.focus;
+          }
+        }
+        cleanMeta = rawMeta;
+      }
       declaredSymbols.push({
         id: typeof s.id === "string" ? s.id.trim() : "",
         kind: s.kind as ClosedSymbol["kind"],
@@ -2516,7 +2575,7 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
         ...(typeof s.src === "string" && s.src.trim() ? { src: s.src.trim() } : {}),
         ...(typeof s.inSec === "number" && Number.isFinite(s.inSec) && s.inSec >= 0 ? { inSec: s.inSec } : {}),
         ...(typeof s.gainDb === "number" && Number.isFinite(s.gainDb) ? { gainDb: s.gainDb } : {}),
-        ...(s.meta && typeof s.meta === "object" && !Array.isArray(s.meta) ? { meta: s.meta as Record<string, unknown> } : {}),
+        ...(cleanMeta ? { meta: cleanMeta } : {}),
       });
     }
   }
@@ -2537,6 +2596,21 @@ editorApp.post("/:id/drafts/:name/symbolic-map", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (declaredSymbols?.length) {
+      const srcIds = [
+        ...new Set(
+          declaredSymbols
+            .map((s) => s.src)
+            .filter((id): id is string => typeof id === "string" && id.length > 0 && !d.timeline.sources[id]?.file),
+        ),
+      ];
+      if (srcIds.length > 0) {
+        const allSrcIds = [...new Set([...r.e.sources, ...srcIds])];
+        if ((await editSources(r.user, allSrcIds)) !== r.e.workspaceId) {
+          return c.json({ error: "One or more symbol sources do not belong to this workspace", code: "forbidden" }, 403);
+        }
+      }
+    }
     cancelPendingMaterialize(r.e.id, name);
 
     const endFrames = Math.max(0, ...Object.values(d.timeline.tracks).flatMap((tr) => tr?.items.map((i) => i.rec + i.len) ?? []));
@@ -2815,6 +2889,9 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
   return withVersionLock(`${r.e.id}:${name}`, async () => {
     const d = readDraft(r.e.id, name);
     if (!d) return notFound(c);
+    if (isSymbolicUnmaterialized(d.symbolic)) {
+      return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before sending a timeline back", code: "SYMBOLIC_DRAFT" }, 409);
+    }
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before sending a timeline back", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");

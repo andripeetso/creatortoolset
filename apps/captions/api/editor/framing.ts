@@ -419,11 +419,12 @@ export function reframeTimeline(
     const src = tl.sources[it.src];
     if (!src?.w) return it;
     const inS = it.in / src.fps;
-    const lenS = it.len / tl.fps;
+    const spd = typeof it.speed === "number" && Number.isFinite(it.speed) && it.speed > 0 ? it.speed : 1;
+    const lenS = (it.len / tl.fps) * spd;
     const f = follow[it.src];
     for (const t of f?.turns ?? []) {
       const [s, e] = [Math.max(t.s, inS), Math.min(t.e, inS + lenS)];
-      if (e > s) speakers.push({ rec: it.rec + Math.round((s - inS) * tl.fps), len: Math.max(1, Math.round((e - s) * tl.fps)), speaker: t.speaker });
+      if (e > s) speakers.push({ rec: it.rec + Math.round(((s - inS) / spd) * tl.fps), len: Math.max(1, Math.round(((e - s) / spd) * tl.fps)), speaker: t.speaker });
     }
     const { tilt: _tilt, focus: _focus, path: _path, zoom: _zoom, frame: _frame, ...rest } = it;
     if (mode !== "fill") {

@@ -871,3 +871,212 @@ describe("a chat's own AI", () => {
     expect(((await (await app.request("/api/assistant", { headers: { cookie } })).json()) as View).ai).toBeUndefined();
   });
 });
+
+describe("enrichMessages symbolic guards & edit-turn pendingRevision cleanup", () => {
+  const emptyTimeline = {
+    name: "v1",
+    fps: 25,
+    width: 1080,
+    height: 1920,
+    sources: {},
+    tracks: {
+      V1: { name: "V1", items: [] },
+      A1: { name: "A1", items: [] },
+      V2: { name: "V2", items: [] },
+      A2: { name: "A2", items: [] },
+      A3: { name: "A3", items: [] },
+    },
+    markers: [],
+  };
+
+  it("keeps historical v1 and removed cut cards untouched while updating latest v2 and detecting pendingRevision changes", async () => {
+    const { enrichMessages } = await import("./assistant");
+    const { addVersion, fileTimelineView, trashAsset } = await import("./review");
+    const { createEdit, markDraft } = await import("./editor/store");
+
+    const edit = await createEdit("ana", { name: "Symbolic Cut" }, false, undefined, "ana");
+    expect(edit).toBeTruthy();
+
+    // Create a Review asset with v1 (symbolic unmaterialized) and v2 (symbolic materialized + pendingRevision)
+    const v1 = await addVersion(undefined, { owner: "ana", name: "sym-v1.mp4", mime: "video/mp4", bytes: 10 }, async () => {});
+    expect(v1).toBeTruthy();
+    const assetId = v1!.meta.id;
+    await fileTimelineView(assetId, 1, "v1.view.json", {
+      name: "v1",
+      fps: 25,
+      width: 1080,
+      height: 1920,
+      duration: 100,
+      tracks: [],
+      markers: [],
+      words: [],
+      flags: [],
+      symbolic: {
+        manifestRef: "drafts/v1.manifest.json",
+        generator: "render_sandbox",
+        materialized: false,
+        editId: edit!.id,
+        variant: "v1",
+      },
+    });
+    const v2 = await addVersion(assetId, { owner: "ana", name: "sym-v2.mp4", mime: "video/mp4", bytes: 10 }, async () => {});
+    expect(v2?.n).toBe(2);
+
+    // Live draft now has materialized=true and a pendingRevision
+    const livePending = { assetId, fromVersion: 2, commentIds: ["c1", "c2"], queuedAt: 1700000000000 };
+    await markDraft(edit!.id, "v1", {
+      notes: [],
+      timeline: emptyTimeline,
+      symbolic: {
+        manifestRef: "drafts/v1.manifest.json",
+        generator: "render_sandbox",
+        materialized: true,
+        editId: edit!.id,
+        variant: "v1",
+        pendingRevision: livePending,
+      },
+    });
+
+    // Also create a removed Review asset to verify removed cards skip draftOf
+    const rem = await addVersion(undefined, { owner: "ana", name: "removed.mp4", mime: "video/mp4", bytes: 10 }, async () => {});
+    await trashAsset(rem!.meta.id);
+
+    const href = `/editor/${edit!.id}/v1`;
+    const stored = [
+      {
+        id: "m1",
+        role: "assistant" as const,
+        text: "v1 ready",
+        at: 1,
+        media: [
+          {
+            id: "med-1",
+            kind: "video" as const,
+            title: "v1",
+            href,
+            src: "/v1.mp4",
+            cut: {
+              asset: assetId,
+              n: 1,
+              editor: href,
+              symbolic: { manifestRef: "drafts/v1.manifest.json", generator: "render_sandbox" as const, materialized: false, editId: edit!.id, variant: "v1" },
+            },
+          },
+        ],
+      },
+      {
+        id: "m2",
+        role: "assistant" as const,
+        text: "v2 ready",
+        at: 2,
+        media: [
+          {
+            id: "med-2",
+            kind: "video" as const,
+            title: "v2",
+            href,
+            src: "/v2.mp4",
+            cut: {
+              asset: assetId,
+              n: 2,
+              editor: href,
+              symbolic: { manifestRef: "drafts/v1.manifest.json", generator: "render_sandbox" as const, materialized: true, editId: edit!.id, variant: "v1" },
+            },
+          },
+        ],
+      },
+      {
+        id: "m3",
+        role: "assistant" as const,
+        text: "removed cut",
+        at: 3,
+        media: [
+          {
+            id: "med-3",
+            kind: "video" as const,
+            title: "removed",
+            href,
+            src: "/rem.mp4",
+            cut: {
+              asset: rem!.meta.id,
+              n: 1,
+              editor: href,
+              symbolic: { manifestRef: "drafts/v1.manifest.json", generator: "render_sandbox" as const, materialized: false, editId: edit!.id, variant: "v1" },
+            },
+          },
+        ],
+      },
+    ];
+
+    const out = enrichMessages(stored);
+    // Historical v1 card stays replaced with its own materialized: false (never overwritten by live draft)
+    expect(out[0]!.media![0]!.cut).toMatchObject({
+      state: "replaced",
+      latest: 2,
+      symbolic: { materialized: false },
+    });
+    expect(out[0]!.media![0]!.cut?.symbolic?.pendingRevision).toBeUndefined();
+
+    // Latest v2 card picks up pendingRevision change from live draft even though other symbolic fields match
+    expect(out[1]!.media![0]!.cut?.symbolic?.pendingRevision).toEqual(livePending);
+
+    // Removed cut card keeps its stored symbolic state (never overwritten by live draft)
+    expect(out[2]!.media![0]!.cut).toMatchObject({
+      state: "removed",
+      symbolic: { materialized: false },
+    });
+    expect(out[2]!.media![0]!.cut?.symbolic?.pendingRevision).toBeUndefined();
+  });
+
+  it("preserves editor page context on startEditTurn and clears stranded pendingRevision on failed/no-op edit turn", async () => {
+    const { pageOfTurn, startEditTurn } = await import("./assistant");
+    const { addVersion } = await import("./review");
+    const { createEdit, markDraft, readDraft } = await import("./editor/store");
+
+    const edit = await createEdit("ana", { name: "Stranded Pending Cut" }, false, undefined, "ana");
+    expect(edit).toBeTruthy();
+    const v1 = await addVersion(undefined, { owner: "ana", name: "strand-v1.mp4", mime: "video/mp4", bytes: 10 }, async () => {});
+    await markDraft(edit!.id, "v1", {
+      notes: [],
+      timeline: emptyTimeline,
+      symbolic: {
+        manifestRef: "drafts/v1.manifest.json",
+        generator: "render_sandbox",
+        materialized: false,
+        editId: edit!.id,
+        variant: "v1",
+        pendingRevision: {
+          assetId: v1!.meta.id,
+          fromVersion: 1,
+          commentIds: ["cmt-1"],
+          queuedAt: Date.now(),
+        },
+      },
+    });
+
+    vi.stubEnv("PUBLIC_ORIGIN", "http://localhost");
+    try {
+      const chatId = startEditTurn("ana", { id: edit!.id, name: edit!.name }, "Revise from comments", true);
+      expect(chatId).toBeTruthy();
+
+      const job = (await (await app.request("/api/devices/relay/wait", { method: "POST", ...json({}, { authorization: `Bearer ${mac.token}` }) })).json()) as {
+        id: string;
+        mcp?: { token: string };
+      };
+      const { jobTurn } = await import("./auth");
+      const turnId = jobTurn(`Bearer ${job.mcp!.token}`);
+      expect(pageOfTurn(turnId)?.path).toBe(`/editor/${encodeURIComponent(edit!.id)}`);
+
+      // AI finishes without filing v2 -> stranded pendingRevision is cleared
+      await app.request(`/api/devices/relay/${job.id}/done`, {
+        method: "POST",
+        ...json({ text: "Could not apply changes." }, { authorization: `Bearer ${mac.token}` }),
+      });
+      await vi.waitFor(() => {
+        expect(readDraft(edit!.id, "v1")?.symbolic?.pendingRevision).toBeUndefined();
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});

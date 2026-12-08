@@ -1183,17 +1183,19 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     });
 
     const after = readDraft(e.id, "v1")!;
-    expect(after.notes.some((n) => n.startsWith(AUDIO_QC_NOTE) && /SFX_SPIKE|CLIPPING/.test(n))).toBe(true);
-    expect(after.critique?.ok).toBe(false);
-    expect(after.critique?.fails.some((f) => f.n === 0 && /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why))).toBe(true);
-    // Filed Review version carries the audio QC failure instead of silently passing uninspected
+    // Direct non-due render auto-fixes SFX_SPIKE on A3, re-renders, and clears the issue before filing in Review
+    expect(after.timeline.tracks.A3.items[0]!.gainDb!).toBeLessThan(0);
+    expect(after.notes.some((n) => /Audio QC auto-fix/i.test(n))).toBe(true);
+    expect(after.notes.some((n) => n.startsWith(AUDIO_QC_NOTE) && /SFX_SPIKE|CLIPPING/.test(n))).toBe(false);
     const rev = readStep(e.id, "review")?.v1;
     expect(rev).toBeDefined();
-    const meta = await readMeta(rev!.assetId);
-    const v = meta?.versions.find((x) => x.n === rev!.n);
-    expect(v?.draft?.fails?.some((f) => /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why)) || after.critique?.fails.length).toBeTruthy();
 
-    // If a subsequent render cannot run audio QC (unchecked: true), prior Audio QC failure must NOT be wiped or marked ok
+    // Seed an unfixed prior Audio QC failure, then simulate a subsequent render where audio QC is unchecked:
+    // the prior failure must NOT be wiped or marked ok
+    await saveDraft(e.id, "v1", {
+      ...after,
+      critique: { ok: false, fails: [{ n: 0, why: "Audio QC (CLIPPING): True peak +0.5 dBTP exceeds ceiling" }], round: 1 },
+    });
     vi.mocked(audioQcMod.analyzeAudioQc).mockResolvedValueOnce({
       integratedLufs: null,
       truePeakDbtp: null,
@@ -1227,6 +1229,36 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(afterUnchecked.critique?.ok).toBe(false);
     expect(afterUnchecked.critique?.fails.some((f) => f.n === 0 && /Audio QC \((SFX_SPIKE|CLIPPING)\)/.test(f.why))).toBe(true);
   }, 60_000);
+
+  it("produces deterministic shotFilter output for frame: blur across repeated calls and respects pan/tilt", () => {
+    const tl: Timeline = {
+      name: "Blur Deterministic",
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      sources: {
+        land: { versionId: "land", name: "Landscape", fps: 30, tc: 0, dur: 90, w: 1920, h: 1080 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+    };
+    const centered = { src: "land", in: 0, len: 30, rec: 0, frame: "blur" as const };
+    const f1 = shotFilter(tl, centered);
+    const f2 = shotFilter(tl, centered);
+    expect(f1).toBe(f2);
+    expect(f1).toContain("overlay=x=0:y=");
+    expect(f1).not.toContain("(W-w)/2");
+
+    const shiftedDown = shotFilter(tl, { ...centered, pan: 50, tilt: -50 });
+    const shiftedUp = shotFilter(tl, { ...centered, pan: 50, tilt: 50 });
+    expect(shiftedDown).not.toBe(f1);
+    const yCentered = Number(/overlay=x=\d+:y=(\d+)/.exec(f1)?.[1]);
+    const yDown = Number(/overlay=x=\d+:y=(\d+)/.exec(shiftedDown)?.[1]);
+    const yUp = Number(/overlay=x=\d+:y=(\d+)/.exec(shiftedUp)?.[1]);
+    expect(Number.isFinite(yCentered)).toBe(true);
+    expect(yDown).toBeGreaterThan(yCentered);
+    expect(yUp).toBeLessThan(yCentered);
+  });
 
   it("renders frame: blur with non-black blurred cover bars (including batched chunks) and frame: letterbox with 2.39:1 black bars", async () => {
     const brightLandscape = path.join(dir, "bright-landscape.mp4");

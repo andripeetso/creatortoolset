@@ -28,16 +28,17 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
-import { masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
-import { atempo, renderPlanPreview, sfxMix, soundless } from "./plan-render";
+import { atempo, renderChunkedSfxMix, renderPlanPreview, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
 import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ownerOf, plainWhy, POST_UNFINISHED, postFiles, postUnfinished, readDraft, readEdit, readStep, saveDraft, saveFiled, saveStep } from "./store";
 import { nextPass, PASS_WORD } from "./passes";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
 import { emitEvent } from "../lib/events";
-import { draftManifestPath, fileSymbolicReviewMap, readClosedManifest } from "./symbolic";
+import { fileSymbolicReviewMap } from "./symbolic";
+import { resolveManifestForDraft } from "./materialize";
 import type { StepContext } from "./worker";
 
 /**
@@ -264,6 +265,7 @@ export function isOpaqueFullFrame(tl: Timeline, item: RenderItem): boolean {
   if (item.trans && item.trans.len >= 1) return false;
   const ks = item.keys;
   if (ks && (ks.zoom?.length || ks.pan?.length || ks.tilt?.length || ks.rot?.length || ks.opacity?.length)) return false;
+  if (item.frame === "blur" || item.frame === "letterbox") return true;
   const { w: PW, h: PH, k } = previewSize(tl);
   const f = fitted(src, tl.width, tl.height);
   const z = item.zoom ?? 1;
@@ -349,10 +351,9 @@ export function pathExpr(keys: { t: number; x: number }[], from = 0, speed = 1):
  * `clear` is true) to the preview's size, at the timeline's rate, then graded and opacity-adjusted.
  * Plain clips emit the exact compact `scale,crop,pad,setsar,fps,format` chain.
  */
-let blurSeq = 0;
 const LETTERBOX_RATIO = 2.39;
 
-export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1): string {
+export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: number, from = 0, clear = false, speed = 1, padPrefix = ""): string {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const f = fitted(src, tl.width, tl.height);
@@ -379,7 +380,7 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
 
   // a planned shot's crop where its picture moves (item.focus), in the window it shows through: the frame, or a
   // letterbox's band of height `band` (or standalone 2.39:1 letterbox when called directly by renderPreview)
-  const ownLetterboxBar = band === undefined && !clear && item.frame === "letterbox" ? Math.round((PH - PW / LETTERBOX_RATIO) / 2) : 0;
+  const ownLetterboxBar = band === undefined && !clear && item.frame === "letterbox" && sw >= PW ? Math.round((PH - PW / LETTERBOX_RATIO) / 2) : 0;
   const wh = band ?? (ownLetterboxBar > 0 ? PH - 2 * ownLetterboxBar : PH);
   const fx = item.path?.length && sw > PW ? item.path[0]!.x : item.focus && sw > PW ? item.focus.x : 0.5;
   const fy = item.focus && sh > wh ? item.focus.y : 0.5;
@@ -398,20 +399,20 @@ export function shotFilter(tl: Timeline, item: RenderItem, grade?: Cdl, band?: n
 
   // Blurred cover background behind fitted foreground (`reframeTimeline({ mode: "blur_bg" })`)
   if (item.frame === "blur" && !clear && !staticRot && !hasRotKeys && !ec) {
-    const id = ++blurSeq;
+    const p = padPrefix;
     const covK = Math.max(PW / src.w, PH / src.h);
     const covW = even(src.w * covK);
     const covH = even(src.h * covK);
     const covX = item.focus ? Math.round((covW - PW) * item.focus.x) : Math.round((covW - PW) / 2);
     const covY = item.focus ? Math.round((covH - PH) * item.focus.y) : Math.round((covH - PH) / 2);
     const sigma = Math.max(4, Math.round(PH / 18));
-    const premul = src.alpha ? ["format=rgba", "premultiply=inplace=1"] : [];
-    const bgChain = `scale=${covW}:${covH},crop=${PW}:${PH}:${covX}:${covY},gblur=sigma=${sigma},eq=brightness=-0.12`;
+    // Flatten only the blurred background when src has alpha so straight-alpha [pfg] is not double-premultiplied by overlay.
+    const bgPremul = src.alpha ? "format=rgba,premultiply=inplace=1,format=yuv420p," : "";
+    const bgChain = `${bgPremul}scale=${covW}:${covH},crop=${PW}:${PH}:${covX}:${covY},gblur=sigma=${sigma},eq=brightness=-0.12`;
     const fgChain = `scale=${sw}:${sh}`;
-    const blurGraph = `split[pa${id}][pb${id}];[pa${id}]${bgChain}[pbg${id}];[pb${id}]${fgChain}[pfg${id}];[pbg${id}][pfg${id}]overlay=x=(W-w)/2:y=(H-h)/2`;
+    const blurGraph = `split[${p}pa][${p}pb];[${p}pa]${bgChain}[${p}pbg];[${p}pb]${fgChain}[${p}pfg];[${p}pbg][${p}pfg]overlay=x=${x}:y=${y}`;
     return [
       ...flips,
-      ...premul,
       blurGraph,
       "setsar=1",
       `fps=${den}/${num}`,
@@ -1065,7 +1066,7 @@ export async function renderPreview(
             );
           } else {
             chains.push(
-              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed)},${tailHold},trim=end_frame=${effFrames},format=yuv420p[${baseTarget}]`,
+              `[${cInIdx}:v]${cPrep},${shotFilter(tl, c, undefined, undefined, cOff, false, cSpeed, `c${pi}_`)},${tailHold},trim=end_frame=${effFrames},format=yuv420p[${baseTarget}]`,
             );
           }
         } else if (vs.w > 0) {
@@ -1093,7 +1094,7 @@ export async function renderPreview(
             );
           } else {
             chains.push(
-              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed), tailHold, ...vFades, `trim=end_frame=${effFrames}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
+              `[${vInIdx}:v]${[vPrep, shotFilter(tl, v, grade, undefined, off, false, vSpeed, `v${pi}_`), tailHold, ...vFades, `trim=end_frame=${effFrames}`, "format=yuv420p"].join(",")}[${baseTarget}]`,
             );
           }
         } else {
@@ -1153,7 +1154,7 @@ export async function renderPreview(
               );
             } else {
               chains.push(
-                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed), tailHold, ...overFades, `trim=end_frame=${effFrames}`, "format=yuva420p"].join(",")}[${oLabel}]`,
+                `[${oInIdx}:v]${[overPrep, shotFilter(tl, over, undefined, undefined, overOff, true, overSpeed, `o${pi}_${oi}_`), tailHold, ...overFades, `trim=end_frame=${effFrames}`, "format=yuva420p"].join(",")}[${oLabel}]`,
               );
             }
             const isLast = oi === p.overs.length - 1;
@@ -1227,11 +1228,19 @@ export async function renderPreview(
     await writeFile(listFile, list.join("\n"));
     // Calibrate the concatenated A1 voice bus to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice.
     const voiceLufs = heard ? await measureConcatVoiceLufs(listFile) : null;
-    const voiceGainDb = voiceBusGainDb(voiceLufs);
+    const voiceGainDb = voiceBusGainDb(voiceLufs, undefined, { respectAttenuation: hasIntentionalVoiceAttenuation(tl) });
     const { bed, pre: voicePre } = voiceBusPreFilter(heard, voiceGainDb);
     const audioTracks = trackIdsOf(tl.tracks, "A");
-    const sfx = sfxMix(tl, files, 1, bed, audioTracks, (it) => !under.has(it as RenderItem) && !silent.has(it.src));
-    const postMixGainDb = !heard && sfx ? voiceBusGainDb(await measureMixedLufs(listFile, sfx)) : 0;
+    const sfx = await renderChunkedSfxMix(
+      tl,
+      files,
+      1,
+      bed,
+      audioTracks,
+      (it) => !under.has(it as RenderItem) && !silent.has(it.src),
+      { tempDir: parts, durationS: previewSeconds(tl), signal },
+    );
+    const postMixGainDb = !heard && sfx && hasActiveMusicBed(tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx)) : 0;
     const master = masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb });
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
@@ -1291,11 +1300,17 @@ export async function localFiles(tl: Timeline, editId?: string, proxies = false)
   return out;
 }
 
+const DRAFT_VARIANT = /^(v[1-9]|m[1-9]\d?)$/;
+const validVariant = (variant: string): string => {
+  if (!DRAFT_VARIANT.test(variant)) throw new Error(`Invalid draft variant: ${variant}`);
+  return variant;
+};
+
 /** Where a version's preview is rendered, before Review takes it. */
-export const previewFile = (editId: string, variant: string) => path.join(editDir(editId), "previews", `${variant}.mp4`);
+export const previewFile = (editId: string, variant: string) => path.join(editDir(editId), "previews", `${validVariant(variant)}.mp4`);
 
 /** Sibling signature file written atomically alongside `preview.mp4` (`<variant>.sig`). */
-export const previewSigPath = (editId: string, variant: string) => path.join(editDir(editId), "previews", `${variant}.sig`);
+export const previewSigPath = (editId: string, variant: string) => path.join(editDir(editId), "previews", `${validVariant(variant)}.sig`);
 
 const sigPathFor = (mp4Path: string): string => (/\.mp4$/i.test(mp4Path) ? mp4Path.replace(/\.mp4$/i, ".sig") : `${mp4Path}.sig`);
 
@@ -1543,8 +1558,29 @@ export async function previewStep({ edit, job, variant, signal }: StepContext): 
   await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: mixSig }));
   if (d.due || d.critiqueOnly) return;
   // Deterministic pre-file audio QC on all cuts that bypass critiqueStep (/cut, /render, /intent/*, PUT /timeline)
-  const audioQc = await analyzeAudioQc(out, { durationS: durS, hasAudioClips: timelineHasAudio(d.timeline), signal });
+  let audioQc = await analyzeAudioQc(out, { durationS: durS, hasAudioClips: timelineHasAudio(d.timeline), signal });
   if (signal.aborted) return;
+  if (!audioQc.unchecked && audioQc.issues.some((i) => i.code === "CLIPPING" || i.code === "SFX_SPIKE")) {
+    const { fixAudioIssues } = await import("./critique");
+    const fixed = fixAudioIssues(d.timeline, audioQc);
+    if (fixed.changed) {
+      await saveDraft(edit.id, variant, (d = { ...d, timeline: fixed.timeline, notes: [...d.notes, ...fixed.notes] }));
+      await renderPreview(d.timeline, { ...files, ...postFiles(edit.id, variant) }, out, signal, grade, { writeSig: false });
+      const nextStems = await stemsFor(edit, variant, d.timeline);
+      const nextMixSig = nextStems && nextStems.set.voice !== "off" ? { voice: nextStems.set.voice, key: nextStems.key } : null;
+      if (nextStems && nextStems.set.voice !== "off" && !signal.aborted) await withMix(out, nextStems.dir);
+      if (signal.aborted) return;
+      const nextDurS = previewSeconds(d.timeline);
+      const nextChecked = await checkRender(out, { duration: nextDurS, sound: true, rejectBlack: true });
+      if (!nextChecked.ok) {
+        await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
+        throw new Error(nextChecked.why);
+      }
+      await writeSigAtomic(sigPathFor(out), timelineSignature(d.timeline, { grade: grade ?? null, bundleGrade, mix: nextMixSig }));
+      audioQc = await analyzeAudioQc(out, { durationS: nextDurS, hasAudioClips: timelineHasAudio(d.timeline), signal });
+      if (signal.aborted) return;
+    }
+  }
   const prevNotes = d.notes.filter((n) => !n.startsWith(AUDIO_QC_NOTE));
   if (audioQc.unchecked) {
     const uncheckedNote = `${AUDIO_QC_NOTE}unchecked (${audioQc.error ?? "analysis unavailable"})`;
@@ -1735,23 +1771,8 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   }));
   const draft = readDraft(edit.id, variant);
   const baseView = draftView(timeline, words);
-  const resolveManifest = () => {
-    const direct = readClosedManifest(draftManifestPath(edit.id, variant));
-    if (direct) return direct;
-    const ref = draft?.symbolic?.manifestRef;
-    if (!ref || path.isAbsolute(ref)) return null;
-    for (const rootDir of [editDir(edit.id), env.dataDir]) {
-      const candidate = path.resolve(rootDir, ref);
-      const rel = path.relative(rootDir, candidate);
-      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-        const loaded = readClosedManifest(candidate);
-        if (loaded) return loaded;
-      }
-    }
-    return null;
-  };
   if (draft?.symbolic && !draft.symbolic.materialized) {
-    const manifest = resolveManifest();
+    const manifest = resolveManifestForDraft(edit.id, variant, draft);
     if (manifest) {
       await fileSymbolicReviewMap({
         assetId: added.meta.id,

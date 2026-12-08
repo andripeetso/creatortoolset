@@ -273,17 +273,22 @@ function formatIntentResult(ctx: ToolContext, a: Args, draft: string, made: Args
   const p = previews[draft] as { assetId?: string } | undefined;
   const directorOff = obj(made.flags).director === false;
   const staged = made.staged === true;
+  const stage = made.stage === true;
   const summary = typeof made.summary === "string" && made.summary ? made.summary : "Timeline updated.";
+  const where = stage
+    ? "Its next version is being rendered for round-1 critique/self-fix before filing in Review."
+    : "Its next version is being made and will be filed in Review.";
   return {
     ...pick(made, ["id", "name", "rev", "summary", ...statKeys]),
     draft,
     ...(staged ? { staged: true } : {}),
+    ...(stage ? { stage: true } : {}),
     ...(directorOff ? { director: false } : {}),
     note: staged
       ? `${summary} Changes staged without rendering; call editor_render when ready.`
       : directorOff
-        ? `${summary} Its next version is being made and will be filed in Review.`
-        : `${summary} Its next version is being made and will be filed in Review. The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
+        ? `${summary} ${where}`
+        : `${summary} ${where} The chat resumes automatically when it finishes — end your reply rather than waiting or polling.`,
     link: p?.assetId ? `${ctx.origin}/review/${p.assetId}` : `${ctx.origin}/editor/${String(made.id ?? a.edit)}`,
   };
 }
@@ -643,7 +648,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "sfx_add",
       description:
-        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, -30 to 30, default -12, final gain clamped to -40..6 dB), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}. Uses the Media Library's own sound for the words when there is one, else makes one. Optional render (default true; pass false to stage before editor_render).",
+        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, -40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}. Uses the Media Library's own sound for the words when there is one, else makes one. Optional render (default true; pass false to stage before editor_render).",
       inputSchema: {
         type: "object",
         properties: {
@@ -657,10 +662,10 @@ export const editorAgentTools: ToolModule = {
                 at: { type: "number" },
                 prompt: str,
                 seconds: { type: "number" },
-                gain: { type: "number", minimum: -30, maximum: 30, description: "Gain in dB (-30 to 30, default -12; final gain after normalization clamped to -40..6 dB)" },
+                gain: { type: "number", minimum: -40, maximum: 30, description: "Gain in dB (-40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true)" },
                 align: { type: "string", enum: ["onset", "start"], description: "Align sound onset (default) or clip start to `at`" },
                 normalize: { type: "boolean", description: "Force RMS/peak normalization even when explicit gain is supplied" },
-                raw_gain: { type: "boolean", description: "Bypass automatic RMS/peak normalization and apply gain directly" },
+                raw_gain: { type: "boolean", description: "Bypass automatic RMS/peak normalization and apply gain directly (-40..30 dB)" },
               },
               required: ["at", "prompt"],
             },
@@ -1168,8 +1173,8 @@ export const editorAgentTools: ToolModule = {
           throw new ToolError(`${n}: at ${s.at} s is not on the cut, which runs from 0 to ${cutS.toFixed(2)} s.`);
         }
         if (typeof s.prompt !== "string" || !s.prompt.trim()) throw new ToolError(`${n} needs a prompt: what the sound is.`);
-        if (s.gain != null && (typeof s.gain !== "number" || !Number.isFinite(s.gain) || !(s.gain >= -30 && s.gain <= 30))) {
-          throw new ToolError(`${n}: gain is in dB, from -30 to 30 (final gain clamped to -40..6 dB; -12 is the house level).`);
+        if (s.gain != null && (typeof s.gain !== "number" || !Number.isFinite(s.gain) || !(s.gain >= -40 && s.gain <= 30))) {
+          throw new ToolError(`${n}: gain is in dB, from -40 to 30 (clamped to -40..6 dB unless raw_gain is true; -12 is the house level).`);
         }
         if (s.seconds != null && (typeof s.seconds !== "number" || !Number.isFinite(s.seconds) || !(s.seconds >= 0.5 && s.seconds <= 30))) {
           throw new ToolError(`${n}: seconds must be between 0.5 and 30.`);
@@ -1289,9 +1294,11 @@ export const editorAgentTools: ToolModule = {
         const track = pickSfxTrack(rec, recLen);
         const explicitGain = typeof s.gain === "number" && Number.isFinite(s.gain);
         const baseGain = explicitGain ? (s.gain as number) : -12;
-        const shouldNorm = s.raw_gain !== true && (!explicitGain || s.normalize === true);
+        const rawGain = s.raw_gain === true;
+        const shouldNorm = !rawGain && (!explicitGain || s.normalize === true);
         const normDb = shouldNorm ? sfxNormalizationDb(clipMeta.activeRmsDbfs, clipMeta.peakDbfs) : 0;
-        const gain = Math.round(Math.max(-40, Math.min(6, baseGain + normDb)) * 10) / 10;
+        const maxGain = rawGain ? 30 : 6;
+        const gain = Math.round(Math.max(-40, Math.min(maxGain, baseGain + normDb)) * 10) / 10;
         edits.push({
           key: `${track}:new${edits.length + 1}`,
           label: title,

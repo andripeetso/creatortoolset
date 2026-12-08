@@ -741,7 +741,7 @@ export function NleDraftPage({ id, name }: { id: string; name: string }) {
     const s = tl.sources[src];
     if (!s) return null;
     if (typeof s.file === "string") {
-      const q = typeof s.rev === "number" && s.rev > 0 ? `?r=${encodeURIComponent(String(s.rev))}` : "";
+      const q = (typeof s.rev === "number" && s.rev > 0) || (typeof s.rev === "string" && s.rev.trim().length > 0) ? `?r=${encodeURIComponent(String(s.rev))}` : "";
       const cardMatch = /^cards\/(v[1-9]|m[1-9]\d?)\/(c(?:[1-9]|1\d|2[0-4]))\.(mp4|webm)$/.exec(s.file);
       if (cardMatch) {
         const base = `/api/editor/${encodeURIComponent(id)}/cards/${encodeURIComponent(cardMatch[1]!)}/${encodeURIComponent(cardMatch[2]!)}`;

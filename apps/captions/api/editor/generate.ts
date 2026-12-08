@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
-import { mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CardAudioSignal, CardsDraw } from "../../contracts/devices";
 import type { GenSpec } from "../../contracts/edit-plan";
+import { resolveFontsDir } from "../export";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { atomically, ffmpegSlot, writeJsonAtomic } from "../library/media/run";
+import { atomically, ffmpegSlot, heavyMediaSlot, writeJsonAtomic } from "../library/media/run";
 import { normalizeCardCues, type CardCue } from "./cards/state";
 
 /**
@@ -935,11 +936,124 @@ async function renderCardsWithCanvasFallback(
   return { arrived, engine: "canvas-fallback" };
 }
 
+// ——— Shared hardened headless Chromium launch & SIGKILL cleanup helpers ———
+
+function chromiumLaunchEnv(dir: string): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    TMPDIR: dir,
+    HOME: dir,
+    LANG: "C.UTF-8",
+    XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || path.join(dir, ".cache"),
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME || path.join(dir, ".config"),
+    XDG_DATA_HOME: process.env.XDG_DATA_HOME || path.join(dir, ".local"),
+  };
+}
+
+function chromiumLaunchArgs(extra: string[] = []): string[] {
+  const noSandbox =
+    process.getuid?.() === 0 ||
+    process.env.CT_CHROME_NO_SANDBOX === "1" ||
+    existsSync("/.dockerenv");
+  return [
+    ...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+    "--disable-dev-shm-usage",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+    "--host-resolver-rules=MAP * ~NOTFOUND",
+    ...extra,
+  ];
+}
+
+function killBrowser(browser: import("playwright-chromium").Browser | null): void {
+  try {
+    (browser as { process?: () => { kill: (sig: string) => void } | null } | null)?.process?.()?.kill("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+}
+
+async function closeSoon(close: () => Promise<void>, fallback?: () => void): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      close().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          fallback?.();
+          resolve();
+        }, 2_000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function raceTimeout<T>(
+  work: Promise<T>,
+  ms: number,
+  label: string,
+  onTimeout: () => Promise<void> | void,
+  signal?: AbortSignal,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          void onTimeout();
+          reject(new Error(`${label} timed out after ${ms}ms`));
+        }, Math.max(1, ms));
+        if (signal) {
+          onAbort = () => {
+            void onTimeout();
+            reject(signal.reason ?? new Error("aborted"));
+          };
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+const SANDBOX_ORIGIN = "http://sandbox.local";
+const SANDBOX_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".wav": "audio/wav",
+  ".mp3": "audio/mpeg",
+};
+
 /**
  * Renders a `CardsDraw` batch directly on the server when no paired Mac is online.
- * Prefers headless Playwright Chromium (executing `kitFrame(t, card)` in an offline-sandboxed page with
- * streaming PNG-to-ffmpeg encoding so even 300 s cards stay O(1) memory), and falls back cleanly to a pure Node
- * `@napi-rs/canvas` + ffmpeg renderer when the Playwright browser binary is not installed.
+ * Uses headless Playwright Chromium (executing `kitFrame(t, card)` in an offline-sandboxed page with
+ * streaming PNG-to-ffmpeg encoding so even 300 s cards stay O(1) memory). Never silently substitutes
+ * placeholder graphics when Chromium fails to launch.
  */
 export async function renderCardsOnServer(
   draw: CardsDraw,
@@ -956,7 +1070,6 @@ export async function renderCardsOnServer(
   const h = even(draw.height);
   const fps = Math.max(1, Math.min(60, Math.round(draw.fps || 30)));
 
-  const noSandbox = process.getuid?.() === 0 || process.env.CT_CHROME_NO_SANDBOX === "1";
   const frameTimeoutMs = Math.max(100, opts?.frameTimeoutMs ?? 5_000);
   const fixedCardTimeoutMs = opts?.cardTimeoutMs !== undefined ? Math.max(frameTimeoutMs, opts.cardTimeoutMs) : null;
 
@@ -965,62 +1078,19 @@ export async function renderCardsOnServer(
     const { chromium } = await import("playwright-chromium");
     browser = await chromium.launch({
       headless: true,
-      args: [...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []), "--disable-dev-shm-usage"],
+      env: chromiumLaunchEnv(outDir),
+      args: chromiumLaunchArgs(),
     });
-  } catch {
-    return renderCardsWithCanvasFallback(draw, outDir, signal);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      arrived: [],
+      engine: "playwright",
+      error: `Headless Chromium failed to launch: ${msg}`,
+    };
   }
 
-  const killBrowser = () => {
-    try {
-      (browser as { process?: () => { kill: (sig: string) => void } | null } | null)?.process?.()?.kill("SIGKILL");
-    } catch {
-      /* ignore */
-    }
-  };
-  const closeSoon = async (close: () => Promise<void>, fallback?: () => void) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        close().catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            fallback?.();
-            resolve();
-          }, 2_000);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  };
-  const raceTimeout = async <T>(work: Promise<T>, ms: number, label: string, onTimeout: () => Promise<void>): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    try {
-      return await Promise.race([
-        work,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            void onTimeout();
-            reject(new Error(`${label} timed out after ${ms}ms`));
-          }, ms);
-          if (signal) {
-            onAbort = () => {
-              void onTimeout();
-              reject(signal.reason ?? new Error("aborted"));
-            };
-            if (signal.aborted) onAbort();
-            else signal.addEventListener("abort", onAbort, { once: true });
-          }
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-    }
-  };
-
+  const kill = () => killBrowser(browser);
   const arrived: string[] = [];
   const cuesByCard: Record<string, CardCue[]> = {};
   try {
@@ -1039,7 +1109,7 @@ export async function renderCardsOnServer(
 
         const page = await context.newPage();
         page.setDefaultTimeout(frameTimeoutMs);
-        const killPage = () => closeSoon(() => page.close({ runBeforeUnload: false }), killBrowser);
+        const killPage = () => closeSoon(() => page.close({ runBeforeUnload: false }), kill);
 
         try {
           await page.route("**/*", (route) => route.abort());
@@ -1068,10 +1138,11 @@ export async function renderCardsOnServer(
             frameTimeoutMs,
             "page setup",
             killPage,
+            signal,
           );
 
           try {
-            await raceTimeout(page.addScriptTag({ content: script }), frameTimeoutMs, "script load", killPage);
+            await raceTimeout(page.addScriptTag({ content: script }), frameTimeoutMs, "script load", killPage, signal);
             const hasFn = await raceTimeout(
               page.evaluate((payload) => {
                 const g = globalThis as unknown as {
@@ -1089,6 +1160,7 @@ export async function renderCardsOnServer(
               frameTimeoutMs,
               "script check",
               killPage,
+              signal,
             );
             if (!hasFn) throw new Error("kitFrame is not defined");
           } catch (err) {
@@ -1128,6 +1200,7 @@ export async function renderCardsOnServer(
                   stepMs,
                   `frame ${frameIdx} evaluation`,
                   killPage,
+                  signal,
                 );
                 const shotRemaining = cardDeadline - Date.now();
                 if (shotRemaining <= 0) {
@@ -1139,6 +1212,7 @@ export async function renderCardsOnServer(
                   Math.max(100, Math.min(frameTimeoutMs, shotRemaining)),
                   `frame ${frameIdx} screenshot`,
                   killPage,
+                  signal,
                 );
               },
               signal,
@@ -1149,6 +1223,7 @@ export async function renderCardsOnServer(
               Math.max(100, Math.min(frameTimeoutMs, Math.max(1000, cardDeadline - Date.now()))),
               "cue read",
               killPage,
+              signal,
             ).catch(() => [] as unknown[]);
             const normalizedCues = normalizeCardCues(rawCues, card.seconds);
             await writeJsonAtomic(path.join(outDir, `${card.id}.cues.json`), normalizedCues).catch(() => {});
@@ -1179,18 +1254,19 @@ export async function renderCardsOnServer(
         }
       }
     } finally {
-      await closeSoon(() => context.close(), killBrowser);
+      await closeSoon(() => context.close(), kill);
     }
   } finally {
-    await closeSoon(() => browser.close(), killBrowser);
+    await closeSoon(() => browser.close(), kill);
   }
   return { arrived, engine: "playwright", ...(Object.keys(cuesByCard).length ? { cues: cuesByCard } : {}) };
 }
 
 /**
  * Isolated no-egress headless browser frame renderer for the Universal Render Sandbox (`GAP-15`).
- * Blocks all external network requests (allowing only `data:`, `blob:`, `about:`, and `file://`
- * strictly within `workdir` or bundled `public/fonts`), steps a deterministic virtual clock
+ * Serves the scene and authorized workdir/font assets strictly over a synthetic `http://sandbox.local/`
+ * origin with `realpathSync` containment checks (blocking `file://` natively under Same-Origin Policy
+ * and aborting all external requests), steps a deterministic virtual clock
  * (`window.__SANDBOX_FRAME__(frameIdx, timeS, durationS, fps)` or Web Animations API), and
  * streams PNG frames directly into FFmpeg stdin for O(1) memory encoding (H.264 MP4 or VP9+alpha WebM).
  */
@@ -1208,10 +1284,7 @@ export async function renderHtmlFramesToVideo(opts: {
   timeoutMs: number;
   signal?: AbortSignal;
 }): Promise<{ blockedRequests: string[] }> {
-  const { writeFile } = await import("node:fs/promises");
-  const { spawn } = await import("node:child_process");
-  const { ffmpegCommand } = await import("../ffmpeg-runtime");
-  const { heavyMediaSlot } = await import("../library/media/run");
+  if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
 
   const w = even(opts.width);
   const h = even(opts.height);
@@ -1224,50 +1297,102 @@ export async function renderHtmlFramesToVideo(opts: {
       : `${baseCss}${trimmed}`
     : `<!doctype html><html><head><meta charset="utf-8">${baseCss}</head><body>${trimmed}</body></html>`;
 
-  const htmlPath = path.join(opts.workdir, `scene-${Math.random().toString(36).slice(2, 8)}.html`);
-  await writeFile(htmlPath, doc, "utf8");
+  const fontsDir = resolveFontsDir();
+  const resolvedWorkdir = path.resolve(opts.workdir);
+  const realWorkdir = realpathSync(resolvedWorkdir);
+  const realFontsDir = fontsDir && existsSync(fontsDir) ? realpathSync(fontsDir) : null;
+  const mountedAssetsDir = path.resolve(resolvedWorkdir, "assets");
 
-  const fontCandidates = [
-    path.resolve(process.cwd(), "public", "fonts"),
-    path.resolve(import.meta.dirname, "public", "fonts"),
-    path.resolve(import.meta.dirname, "../public", "fonts"),
-    path.resolve(process.cwd(), "dist", "public", "fonts"),
-    "/app/dist/public/fonts",
-    "/app/public/fonts",
-  ];
-  const fontsDir = fontCandidates.find((c) => existsSync(c)) ?? fontCandidates[0]!;
   const within = (candidate: string, root: string): boolean => {
-    const rel = path.relative(path.resolve(root), path.resolve(candidate));
+    const rel = path.relative(root, candidate);
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   };
-  const scrubbedEnv: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-    TMPDIR: opts.workdir,
-    HOME: opts.workdir,
-    LANG: "C.UTF-8",
-    ...(process.env.XDG_CACHE_HOME ? { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME } : {}),
-  };
-  const blockedRequests: string[] = [];
-  const noSandbox =
-    process.getuid?.() === 0 ||
-    process.env.CT_CHROME_NO_SANDBOX === "1" ||
-    existsSync("/.dockerenv");
 
+  const resolveSandboxFile = (rawPathname: string): string | "blocked" | null => {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawPathname);
+    } catch {
+      return "blocked";
+    }
+    if (decoded.includes("\0") || decoded.includes("\\")) return "blocked";
+
+    // Bundled fonts under /fonts/... or /__fonts__/...
+    const fontMatch = /^\/(?:__fonts__|fonts)\/(.+)$/.exec(decoded);
+    if (fontMatch) {
+      if (!realFontsDir) return null;
+      const lexical = path.resolve(realFontsDir, fontMatch[1]!);
+      if (!within(lexical, realFontsDir)) return "blocked";
+      if (!existsSync(lexical)) return null;
+      try {
+        const real = realpathSync(lexical);
+        if (!within(real, realFontsDir)) return "blocked";
+        return statSync(real).isFile() ? real : null;
+      } catch {
+        return "blocked";
+      }
+    }
+
+    // Workdir files (including /__sandbox__/... prefix normalization and mounted /assets/* symlinks)
+    const stripped = decoded.replace(/^\/__sandbox__\//, "/").replace(/^\/+/, "");
+    if (!stripped) return null;
+    const lexical = path.resolve(resolvedWorkdir, stripped);
+    if (!within(lexical, resolvedWorkdir)) return "blocked";
+    if (!existsSync(lexical)) return null;
+    try {
+      const real = realpathSync(lexical);
+      if (within(real, realWorkdir)) {
+        return statSync(real).isFile() ? real : null;
+      }
+      // Allow ONLY direct symlinks created by buildSandboxContext inside <workdir>/assets/
+      if (
+        path.dirname(lexical) === mountedAssetsDir &&
+        lstatSync(lexical).isSymbolicLink() &&
+        statSync(real).isFile()
+      ) {
+        return real;
+      }
+      return "blocked";
+    } catch {
+      return "blocked";
+    }
+  };
+
+  const scrubbedEnv = chromiumLaunchEnv(opts.workdir);
+  const blockedRequests: string[] = [];
   const { chromium } = await import("playwright-chromium");
+
   await heavyMediaSlot(async () => {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+    const deadline = Date.now() + opts.timeoutMs;
+    const remainingMs = (): number => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`);
+      return left;
+    };
+
     const browser = await chromium.launch({
       headless: true,
       env: scrubbedEnv,
-      args: [
-        ...(noSandbox ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-        "--disable-dev-shm-usage",
-        "--disable-background-networking",
-        "--disable-component-update",
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-        "--enable-unsafe-swiftshader",
-      ],
+      args: chromiumLaunchArgs(),
     });
+    const kill = () => killBrowser(browser);
+    let activeChild: ReturnType<typeof spawn> | null = null;
+    const onAbort = () => {
+      kill();
+      try {
+        activeChild?.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        throw opts.signal.reason ?? new Error("aborted");
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     try {
       const context = await browser.newContext({
@@ -1277,19 +1402,40 @@ export async function renderHtmlFramesToVideo(opts: {
       });
       try {
         // Intercept ALL frames, popups, and workers in the context (not just the initial page)
-        await context.route("**/*", (route) => {
+        await context.route("**/*", async (route) => {
           const url = route.request().url();
           if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) {
             return route.continue();
           }
-          if (url.startsWith("file://")) {
+          if (url.startsWith(`${SANDBOX_ORIGIN}/`)) {
             try {
-              const fsPath = decodeURIComponent(new URL(url).pathname);
-              if (within(fsPath, opts.workdir) || (existsSync(fontsDir) && within(fsPath, fontsDir))) {
-                return route.continue();
+              const parsed = new URL(url);
+              if (parsed.origin === SANDBOX_ORIGIN) {
+                if (parsed.pathname === "/" || parsed.pathname === "/index.html" || parsed.pathname === "/__sandbox__/index.html") {
+                  return route.fulfill({
+                    status: 200,
+                    contentType: "text/html; charset=utf-8",
+                    body: doc,
+                  });
+                }
+                const target = resolveSandboxFile(parsed.pathname);
+                if (target === "blocked") {
+                  blockedRequests.push(url);
+                  return route.abort("blockedbyclient");
+                }
+                if (!target) {
+                  return route.fulfill({ status: 404, contentType: "text/plain", body: "Not found" });
+                }
+                const body = await readFile(target);
+                const ext = path.extname(target).toLowerCase();
+                return route.fulfill({
+                  status: 200,
+                  contentType: SANDBOX_MIME[ext] ?? "application/octet-stream",
+                  body,
+                });
               }
             } catch {
-              /* fall through */
+              /* fall through to block */
             }
           }
           blockedRequests.push(url);
@@ -1297,15 +1443,31 @@ export async function renderHtmlFramesToVideo(opts: {
         });
 
         const page = await context.newPage();
+        page.setDefaultTimeout(Math.min(15_000, opts.timeoutMs));
         await page.addInitScript((ctxPack) => {
           (globalThis as unknown as Record<string, unknown>).__SANDBOX_CONTEXT__ = ctxPack;
         }, opts.contextPack);
 
-        await page.goto(`file://${htmlPath}`, { waitUntil: "domcontentloaded", timeout: Math.min(15_000, opts.timeoutMs) });
-        await page.evaluate(() => {
-          const doc = (globalThis as unknown as { document?: { fonts?: { ready?: Promise<unknown> } } }).document;
-          return doc?.fonts?.ready?.catch(() => {});
-        });
+        await raceTimeout(
+          page.goto(`${SANDBOX_ORIGIN}/index.html`, {
+            waitUntil: "domcontentloaded",
+            timeout: Math.min(15_000, remainingMs()),
+          }),
+          Math.min(15_000, remainingMs()),
+          "sandbox page load",
+          kill,
+          opts.signal,
+        );
+        await raceTimeout(
+          page.evaluate(() => {
+            const docObj = (globalThis as unknown as { document?: { fonts?: { ready?: Promise<unknown> } } }).document;
+            return docObj?.fonts?.ready?.catch(() => {});
+          }),
+          Math.min(10_000, remainingMs()),
+          "sandbox font ready",
+          kill,
+          opts.signal,
+        );
 
         const encArgs = opts.transparent
           ? [
@@ -1342,13 +1504,16 @@ export async function renderHtmlFramesToVideo(opts: {
             env: scrubbedEnv,
             stdio: ["pipe", "ignore", "pipe"],
           });
+          activeChild = child;
           let stderr = "";
           let settled = false;
           const done = (err?: Error) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            if (activeChild === child) activeChild = null;
             if (err) {
+              kill();
               try {
                 child.kill("SIGKILL");
               } catch {
@@ -1359,7 +1524,10 @@ export async function renderHtmlFramesToVideo(opts: {
               resolve();
             }
           };
-          const timer = setTimeout(() => done(new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
+          const timer = setTimeout(
+            () => done(new Error(`Sandbox HTML frame render timed out after ${opts.timeoutMs}ms`)),
+            Math.max(1, deadline - Date.now()),
+          );
           child.stderr.on("data", (chunk: Buffer) => {
             stderr += chunk.toString("utf8");
             if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
@@ -1386,7 +1554,7 @@ export async function renderHtmlFramesToVideo(opts: {
                 child.stdin.off("close", onClose);
                 child.off("close", onClose);
                 child.off("error", onErr);
-                opts.signal?.removeEventListener("abort", onAbort);
+                opts.signal?.removeEventListener("abort", onPipeAbort);
               };
               const onDrain = () => {
                 cleanup();
@@ -1400,7 +1568,7 @@ export async function renderHtmlFramesToVideo(opts: {
                 cleanup();
                 rej(new Error("Sandbox encoder closed during frame write"));
               };
-              const onAbort = () => {
+              const onPipeAbort = () => {
                 cleanup();
                 rej(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("aborted"));
               };
@@ -1409,7 +1577,7 @@ export async function renderHtmlFramesToVideo(opts: {
               child.stdin.once("close", onClose);
               child.once("close", onClose);
               child.once("error", onErr);
-              opts.signal?.addEventListener("abort", onAbort, { once: true });
+              opts.signal?.addEventListener("abort", onPipeAbort, { once: true });
             });
           };
 
@@ -1419,28 +1587,42 @@ export async function renderHtmlFramesToVideo(opts: {
                 if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
                 if (settled) return;
                 const timeS = f / opts.fps;
-                await page.evaluate(
-                  ({ frameIdx, t, dur, fps }) => {
-                    const g = globalThis as unknown as {
-                      __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
-                      document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
-                    };
-                    if (typeof g.__SANDBOX_FRAME__ === "function") {
-                      g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
-                    } else if (typeof g.document?.getAnimations === "function") {
-                      for (const anim of g.document.getAnimations()) {
-                        anim.pause();
-                        anim.currentTime = t * 1000;
+                const stepMs = Math.min(10_000, remainingMs());
+                await raceTimeout(
+                  page.evaluate(
+                    ({ frameIdx, t, dur, fps }) => {
+                      const g = globalThis as unknown as {
+                        __SANDBOX_FRAME__?: (i: number, s: number, d: number, r: number) => void;
+                        document?: { getAnimations?: () => Array<{ pause: () => void; currentTime: number }> };
+                      };
+                      if (typeof g.__SANDBOX_FRAME__ === "function") {
+                        g.__SANDBOX_FRAME__(frameIdx, t, dur, fps);
+                      } else if (typeof g.document?.getAnimations === "function") {
+                        for (const anim of g.document.getAnimations()) {
+                          anim.pause();
+                          anim.currentTime = t * 1000;
+                        }
                       }
-                    }
-                  },
-                  { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
+                    },
+                    { frameIdx: f, t: timeS, dur: opts.durationS, fps: opts.fps },
+                  ),
+                  stepMs,
+                  `sandbox frame ${f} evaluation`,
+                  kill,
+                  opts.signal,
                 );
-                const png = await page.screenshot({
-                  type: "png",
-                  omitBackground: opts.transparent,
-                  animations: "allow",
-                });
+                const shotMs = Math.min(10_000, remainingMs());
+                const png = await raceTimeout(
+                  page.screenshot({
+                    type: "png",
+                    omitBackground: opts.transparent,
+                    animations: "allow",
+                  }),
+                  shotMs,
+                  `sandbox frame ${f} screenshot`,
+                  kill,
+                  opts.signal,
+                );
                 await writeFrame(png);
               }
               if (!settled && !child.stdin.destroyed) child.stdin.end();
@@ -1455,10 +1637,11 @@ export async function renderHtmlFramesToVideo(opts: {
           })();
         });
       } finally {
-        await context.close().catch(() => {});
+        await closeSoon(() => context.close(), kill);
       }
     } finally {
-      await browser.close().catch(() => {});
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+      await closeSoon(() => browser.close(), kill);
     }
   });
 

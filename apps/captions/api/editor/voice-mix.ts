@@ -318,11 +318,12 @@ export async function forgetFailed(editId: string): Promise<void> {
 }
 
 const evalGainKeyAt = (sorted: Key[], f: number): number => {
-  if (f <= sorted[0]![0]) return sorted[0]![1];
+  if (!sorted.length) return 0;
+  if (f < sorted[0]![0]) return sorted[0]![1];
   for (let idx = 0; idx < sorted.length - 1; idx++) {
     const [f0, v0, how] = sorted[idx]!;
     const [f1, v1] = sorted[idx + 1]!;
-    if (f <= f1) {
+    if (f < f1) {
       if (how === "hold" || f1 <= f0) return v0;
       const u = Math.max(0, Math.min(1, (f - f0) / (f1 - f0)));
       const curve = how === "linear" ? u : u * u * (3 - 2 * u);
@@ -332,24 +333,65 @@ const evalGainKeyAt = (sorted: Key[], f: number): number => {
   return sorted[sorted.length - 1]![1];
 };
 
-const meanKeyGainDb = (keys: Key[], startSf: number, endSf: number): number => {
-  const sorted = [...keys].sort((a, b) => a[0] - b[0]);
-  if (sorted.length === 1 || endSf <= startSf) return evalGainKeyAt(sorted, startSf);
-  const pts = [startSf, ...sorted.map((k) => k[0]).filter((f) => f > startSf && f < endSf), endSf];
+export const meanKeyGainDb = (keys: Key[], startSf: number, endSf: number): number => {
+  const sorted = keys.filter(([f, v]) => Number.isFinite(f) && Number.isFinite(v)).sort((a, b) => a[0] - b[0]);
+  if (!sorted.length) return 0;
+  if (sorted.length === 1 || !Number.isFinite(startSf) || !Number.isFinite(endSf) || endSf <= startSf) {
+    return evalGainKeyAt(sorted, Number.isFinite(startSf) ? startSf : sorted[0]![0]);
+  }
+  const pts = [startSf];
+  for (const [f] of sorted) {
+    if (f > startSf && f < endSf && f > pts[pts.length - 1]!) pts.push(f);
+  }
+  pts.push(endSf);
   let area = 0;
+  const firstF = sorted[0]![0];
+  const lastF = sorted[sorted.length - 1]![0];
   for (let idx = 0; idx < pts.length - 1; idx++) {
     const a = pts[idx]!;
     const b = pts[idx + 1]!;
-    const vA = evalGainKeyAt(sorted, a);
-    const vMid = evalGainKeyAt(sorted, (a + b) / 2);
-    const vB = evalGainKeyAt(sorted, b);
-    area += ((vA + 4 * vMid + vB) / 6) * (b - a);
+    const w = b - a;
+    if (a < firstF) {
+      area += sorted[0]![1] * w;
+      continue;
+    }
+    if (a >= lastF) {
+      area += sorted[sorted.length - 1]![1] * w;
+      continue;
+    }
+    // Active segment [f0, f1) containing [a, b): right-continuous at f0.
+    let segIdx = sorted.length - 2;
+    for (let j = 0; j < sorted.length - 1; j++) {
+      if (a < sorted[j + 1]![0]) {
+        segIdx = j;
+        break;
+      }
+    }
+    const [f0, v0, how] = sorted[segIdx]!;
+    const [f1, v1] = sorted[segIdx + 1]!;
+    if (how === "hold" || f1 <= f0) {
+      area += v0 * w;
+      continue;
+    }
+    const evalSeg = (t: number) => {
+      const u = Math.max(0, Math.min(1, (t - f0) / (f1 - f0)));
+      const curve = how === "linear" ? u : u * u * (3 - 2 * u);
+      return v0 + (v1 - v0) * curve;
+    };
+    area += ((evalSeg(a) + 4 * evalSeg((a + b) / 2) + evalSeg(b)) / 6) * w;
   }
   return area / (endSf - startSf);
 };
 
 /** A clip of a sound track as a part lays it: in seconds, from `file` (mapping offsets when `file` is range-trimmed). */
-const clipOf = (tl: Timeline, i: Item, file: string, ranges?: readonly SourceRange[], maxDurS?: number): StemClip => {
+const clipOf = (
+  tl: Timeline,
+  i: Item,
+  file: string,
+  ranges?: readonly SourceRange[],
+  maxDurS?: number,
+  opts?: { skipNormDb?: boolean; dynamicKeys?: boolean },
+): StemClip => {
   const spd = typeof i.speed === "number" && Number.isFinite(i.speed) && i.speed > 0 ? i.speed : 1;
   const srcFps = tl.sources[i.src]!.fps || tl.fps;
   let from = Math.max(0, mapSourceOffset(i.in / srcFps, ranges));
@@ -362,8 +404,24 @@ const clipOf = (tl: Timeline, i: Item, file: string, ranges?: readonly SourceRan
   const fadeIn = i.fade_in ? Math.min(i.fade_in / tl.fps, dur) : 0;
   const fadeOut = i.fade_out ? Math.min(i.fade_out / tl.fps, dur) : 0;
   const ext = i as Item & { gain_db?: number; norm_db?: number; keys?: Partial<Record<KeyProp, Key[]>> };
-  const normDb = typeof ext.norm_db === "number" && Number.isFinite(ext.norm_db) ? ext.norm_db : 0;
-  const gainKeys = ext.keys?.gain_db;
+  const normDb = opts?.skipNormDb ? 0 : typeof ext.norm_db === "number" && Number.isFinite(ext.norm_db) ? ext.norm_db : 0;
+  const gainKeys = ext.keys?.gain_db?.filter(([f, v]) => Number.isFinite(f) && Number.isFinite(v));
+  if (opts?.dynamicKeys && gainKeys?.length) {
+    const roundedNorm = Math.round(normDb * 1e4) / 1e4;
+    return {
+      file,
+      at: i.rec / tl.fps,
+      from,
+      dur,
+      ...(spd !== 1 ? { speed: spd } : {}),
+      ...(Math.abs(roundedNorm) > 1e-4 ? { normDb: roundedNorm } : {}),
+      gainKeys,
+      inFrame: i.in,
+      srcFps,
+      ...(fadeIn > 0 ? { fadeIn } : {}),
+      ...(fadeOut > 0 ? { fadeOut } : {}),
+    };
+  }
   const baseDb = gainKeys?.length
     ? meanKeyGainDb(gainKeys, i.in, i.in + dur * spd * srcFps)
     : typeof i.gainDb === "number" && Number.isFinite(i.gainDb)
@@ -432,7 +490,8 @@ export async function stemsPlan(edit: EditMeta, variant: string, tl: Timeline, g
       const file = chosen?.enhanced ?? original;
       const ranges = chosen ? chosen.ranges : origEntry.ranges;
       const maxDurS = await durationOf(file, ranges);
-      parts.push({ name: `${key}.${f}.m4a`, clips: items.map((i) => clipOf(tl, i, name(file), ranges, maxDurS)) });
+      // Both `source.m4a` and `enhanced.m4a` from the Audio Enhancer are already normalized to -15 LUFS, so skip raw-mic `norm_db`.
+      parts.push({ name: `${key}.${f}.m4a`, clips: items.map((i) => clipOf(tl, i, name(file), ranges, maxDurS, { skipNormDb: true })) });
     }
     mix[`${key}.original.m4a`] = 1 - shareOf(edit.voice, src);
     if (voice !== "off") mix[`${key}.${voice}.m4a`] = shareOf(edit.voice, src);
@@ -444,7 +503,7 @@ export async function stemsPlan(edit: EditMeta, variant: string, tl: Timeline, g
     ...audioOverlays.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => (tl.tracks[t]?.items ?? []).filter(on)),
   ];
   const local = rest.length ? await localFiles({ ...tl, sources: Object.fromEntries(rest.map((i) => [i.src, tl.sources[i.src]!])) }, edit.id, true) : {};
-  parts.push({ name: "rest.m4a", clips: rest.map((i) => clipOf(tl, i, name(local[i.src]!))) });
+  parts.push({ name: "rest.m4a", clips: rest.map((i) => clipOf(tl, i, name(local[i.src]!), undefined, undefined, { dynamicKeys: true })) });
   mix["rest.m4a"] = 1;
   const secs = cutEnd(tl) / tl.fps;
   // shortcut: the mix stays at the Enhancer's -15 LUFS (with a limiter), not the -14 every other preview is levelled to, so

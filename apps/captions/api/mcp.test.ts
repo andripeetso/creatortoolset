@@ -583,5 +583,63 @@ describe("Creator Toolset as a remote MCP server", () => {
       expect(def!.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
     }
   });
+
+  it("exposes sfx_add align, normalize, raw_gain, and reconciled gain bounds (-40..30) in tools/list", async () => {
+    const list = (await (await rpc("tools/list")).json()) as {
+      result: { tools: Array<{ name: string; inputSchema: { properties: { sounds?: { items?: { properties?: Record<string, unknown> } } } } }> };
+    };
+    const sfx = list.result.tools.find((t) => t.name === "sfx_add");
+    expect(sfx).toBeDefined();
+    const soundProps = sfx!.inputSchema.properties.sounds?.items?.properties ?? {};
+    expect(soundProps.align).toMatchObject({ type: "string", enum: ["onset", "start"] });
+    expect(soundProps.normalize).toMatchObject({ type: "boolean" });
+    expect(soundProps.raw_gain).toMatchObject({ type: "boolean" });
+    expect(soundProps.gain).toMatchObject({ type: "number", minimum: -40, maximum: 30 });
+  });
+
+  it("builds render_sandbox work cards across Review-filed, staged, unfiled, and empty branches and resolves step labels from MODULE_STEPS", async () => {
+    const { stepFor } = await import("./mcp");
+    expect(stepFor("render_sandbox", {})).toBe("Rendering in isolated sandbox");
+    expect(stepFor("timeline_reframe", {})).toBe("Reframing the timeline");
+
+    // 1. Review-filed branch
+    expect(workFor("render_sandbox", { title: "Hero cut", variant: "v2" }, { assetId: "ast-1", versionN: 3, editId: "ed-1", variant: "v2" })).toEqual({
+      card: {
+        id: "review:ast-1",
+        kind: "review",
+        title: "Hero cut",
+        href: "/review/ast-1?v=3",
+        status: "done",
+        detail: "Filed v3 in Review",
+      },
+    });
+
+    // 2. Staged branch
+    expect(workFor("render_sandbox", { variant: "v1" }, { editId: "ed-2", variant: "v1", staged: true })).toEqual({
+      card: {
+        id: "edit:ed-2:sandbox:v1",
+        kind: "edit",
+        title: "Sandbox render (v1)",
+        href: "/editor/ed-2",
+        status: "done",
+        detail: "Staged for visual inspection",
+      },
+    });
+
+    // 3. Unfiled edit branch
+    expect(workFor("render_sandbox", { title: "Draft cut" }, { editId: "ed-3", variant: "v1", staged: false })).toEqual({
+      card: {
+        id: "edit:ed-3:sandbox:v1",
+        kind: "edit",
+        title: "Draft cut",
+        href: "/editor/ed-3",
+        status: "done",
+        detail: "Sandbox render ready",
+      },
+    });
+
+    // Neither assetId nor editId -> null
+    expect(workFor("render_sandbox", {}, {})).toBeNull();
+  });
 });
 

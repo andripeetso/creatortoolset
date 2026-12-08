@@ -222,7 +222,7 @@ export async function buildSandboxContext(opts: {
            JOIN assets a ON a.id = v.asset_id
            JOIN collection_items ci ON ci.asset_id = a.id
            JOIN collections c ON c.id = ci.collection_id
-           WHERE a.library_id = ? AND a.kind = 'audio' AND a.trashed_at IS NULL AND c.name = ?
+           WHERE a.library_id = ? AND a.kind = 'audio' AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND c.name = ?
            ORDER BY v.created_at DESC
            LIMIT 24`,
         )

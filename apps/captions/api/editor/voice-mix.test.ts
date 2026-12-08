@@ -17,6 +17,7 @@ const { emptyTracks } = await import("./timeline");
 const {
   extractUsedAudioRanges,
   mapSourceOffset,
+  meanKeyGainDb,
   pickOf,
   RANGE_PAD_S,
   rangesCover,
@@ -277,5 +278,35 @@ describe("the sound step: a voice made through the Audio Enhancer, in parts for 
     const enhPart = plan.parts.find((p) => p.name.endsWith(".nvidia.m4a"))!;
     expect(enhPart.clips[0]!.from).toBe(8);
     expect(enhPart.clips[0]!.dur).toBe(2);
+  });
+
+  it("integrates meanKeyGainDb exactly across hold keyframes and ignores NaN entries", () => {
+    expect(
+      meanKeyGainDb(
+        [
+          [0, -20, "hold"],
+          [50, 0, "hold"],
+          [100, 0, "hold"],
+        ],
+        0,
+        100,
+      ),
+    ).toBeCloseTo(-10, 6);
+
+    // Non-finite keyframe values are skipped; all-NaN returns 0
+    expect(
+      meanKeyGainDb(
+        [
+          [0, -20, "hold"],
+          [Number.NaN, -50, "linear"],
+          [25, Number.NaN, "hold"],
+          [50, 0, "hold"],
+          [100, 0, "hold"],
+        ],
+        0,
+        100,
+      ),
+    ).toBeCloseTo(-10, 6);
+    expect(meanKeyGainDb([[Number.NaN, Number.NaN, "hold"]], 0, 100)).toBe(0);
   });
 });

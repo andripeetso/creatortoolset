@@ -544,5 +544,25 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
     vi.unstubAllGlobals();
     vi.stubEnv("ANTHROPIC_EFFORT", "");
   });
+
+  it("apiDefaultEffort normalizes casing/whitespace and falls back to high for invalid or recommended values", async () => {
+    const { apiDefaultEffort, anthropicParams } = await import("./ai-complete");
+    try {
+      vi.stubEnv("ANTHROPIC_EFFORT", "HIGH");
+      expect(apiDefaultEffort()).toBe("high");
+      vi.stubEnv("ANTHROPIC_EFFORT", " low ");
+      expect(apiDefaultEffort()).toBe("low");
+      expect(anthropicParams()).toMatchObject({ output_config: { effort: "low" } });
+      vi.stubEnv("ANTHROPIC_EFFORT", " high ");
+      expect(apiDefaultEffort()).toBe("high");
+      vi.stubEnv("ANTHROPIC_EFFORT", "minimal");
+      expect(apiDefaultEffort()).toBe("high");
+      expect(anthropicParams()).toMatchObject({ output_config: { effort: "high" } });
+      vi.stubEnv("ANTHROPIC_EFFORT", "RECOMMENDED");
+      expect(apiDefaultEffort()).toBe("high");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 

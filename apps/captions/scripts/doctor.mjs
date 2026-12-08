@@ -7,7 +7,7 @@
 // Reads .env in this folder, then the environment. It never prints a key or a secret.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -182,6 +182,33 @@ async function checkKeys() {
   add("skip", "AI on a Mac", "not checked here: see Settings → AI providers, which shows each paired Mac and its tools");
 }
 
+function findHeadlessShell(exePath) {
+  const roots = [
+    env.PLAYWRIGHT_BROWSERS_PATH,
+    exePath ? path.resolve(exePath, "../../..") : null,
+    "/ms-playwright",
+    path.join(homedir(), ".cache/ms-playwright"),
+    path.join(homedir(), "Library/Caches/ms-playwright"),
+  ].filter(Boolean);
+  for (const root of new Set(roots)) {
+    let entries;
+    try { entries = readdirSync(root); } catch { continue; }
+    for (const dir of entries) {
+      if (!dir.startsWith("chromium_headless_shell-")) continue;
+      const base = path.join(root, dir);
+      let subs;
+      try { subs = readdirSync(base); } catch { continue; }
+      for (const sub of subs) {
+        for (const bin of ["headless_shell", "chrome-headless-shell"]) {
+          const candidate = path.join(base, sub, bin);
+          if (existsSync(candidate)) return candidate;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 async function checkFontsAndChromium() {
   const fontCandidates = [
     path.resolve("public/fonts"),
@@ -196,8 +223,9 @@ async function checkFontsAndChromium() {
   try {
     const { chromium } = await import("playwright-chromium");
     const exe = chromium.executablePath();
-    if (exe && existsSync(exe)) {
-      add("ok", "chromium", `Playwright Chromium ready at ${exe}`);
+    const found = (exe && existsSync(exe) ? exe : null) ?? findHeadlessShell(exe);
+    if (found) {
+      add("ok", "chromium", `Playwright Chromium ready at ${found}`);
     } else {
       add("warn", "chromium", `Playwright Chromium binary not found${exe ? ` (${exe})` : ""}. Run: pnpm --filter @creator-toolset/captions exec playwright install chromium-headless-shell`);
     }

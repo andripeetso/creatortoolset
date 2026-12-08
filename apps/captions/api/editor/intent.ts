@@ -154,7 +154,13 @@ export function reframeTimeline(tl: Timeline, opts: ReframeTimelineOptions): Ref
     });
   }
 
-  const timeline: Timeline = { ...tl, tracks };
+  const clearReframe = opts.mode !== "fill" && targetIds.includes("V1") && tl.reframe !== undefined;
+  const timeline: Timeline = clearReframe
+    ? (() => {
+        const { reframe: _r, ...restTl } = tl;
+        return { ...restTl, tracks };
+      })()
+    : { ...tl, tracks };
   const trackList = targetIds.length ? targetIds.join(", ") : requested.join(", ");
   const summary = `Reframed ${updated} clip${updated === 1 ? "" : "s"} to "${opts.mode}" on ${trackList}${skipped ? ` (${skipped} skipped)` : ""}.`;
   return { timeline, updated, skipped, summary };
@@ -249,12 +255,19 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
 
   // 2. Anti-stack identical-lane SFX collisions (< 0.25s apart) by rerouting to free A3..A9 lanes (or nudging if all full)
   if (normalize || cleanTracks) {
+    const cutEndFrames = Math.max(
+      0,
+      ...timelineTrackIds(tracks as Record<string, Track | undefined>).flatMap((t) =>
+        (tracks[t]?.items ?? []).map((i) => i.rec + i.len),
+      ),
+    );
     for (const tid of SFX_TRACKS) {
       const tr = tracks[tid];
       if (!tr || tr.items.length < 2) continue;
       tr.items.sort((a, b) => a.rec - b.rec);
       const kept: Item[] = [];
-      for (const item of tr.items) {
+      for (let idx = 0; idx < tr.items.length; idx++) {
+        const item = tr.items[idx]!;
         const prev = kept.at(-1);
         if (prev && item.rec - prev.rec < minGapFrames) {
           const alt = pickSfxLane(item, tid);
@@ -263,8 +276,19 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
             sfxRerouted++;
             continue;
           }
-          // All SFX lanes busy within minGapFrames: nudge start forward to guarantee >= 0.25s spacing
-          item.rec = prev.rec + minGapFrames;
+          // All SFX lanes busy within minGapFrames: nudge start forward without overlapping the next clip or exceeding cutEnd
+          const nextItem = tr.items[idx + 1];
+          const maxEnd = Math.min(
+            cutEndFrames > 0 ? cutEndFrames : Number.POSITIVE_INFINITY,
+            nextItem ? nextItem.rec : Number.POSITIVE_INFINITY,
+          );
+          const nudged = prev.rec + minGapFrames;
+          if (nudged < maxEnd) {
+            item.rec = nudged;
+            if (item.rec + item.len > maxEnd) item.len = Math.max(1, maxEnd - item.rec);
+          } else if (maxEnd > item.rec) {
+            item.len = Math.min(item.len, Math.max(1, maxEnd - item.rec));
+          }
         }
         kept.push(item);
       }
@@ -352,24 +376,19 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
           };
         }
       }
-      if (!duckMusic) {
-        const cleanedKeys = item.keys
-          ? (() => {
-              const { gain_db: _g, ...otherKeys } = item.keys;
-              return Object.keys(otherKeys).length ? otherKeys : undefined;
-            })()
-          : undefined;
-        const { keys: _prevKeys, ...withoutKeys } = item;
-        const base = cleanedKeys ? { ...withoutKeys, keys: cleanedKeys } : withoutKeys;
-        if (normalize) {
-          return { ...base, gainDb: preset.musicDb, gain_db: preset.musicDb };
-        }
-        return base;
-      }
+      // Strip stale gain_db ducking keyframes when ducking is disabled or no speech spans cover this clip.
+      const cleanedKeys = item.keys
+        ? (() => {
+            const { gain_db: _g, ...otherKeys } = item.keys;
+            return Object.keys(otherKeys).length ? otherKeys : undefined;
+          })()
+        : undefined;
+      const { keys: _prevKeys, ...withoutKeys } = item;
+      const base = cleanedKeys ? { ...withoutKeys, keys: cleanedKeys } : withoutKeys;
       if (normalize) {
-        return { ...item, gainDb: preset.musicDb, gain_db: preset.musicDb };
+        return { ...base, gainDb: preset.musicDb, gain_db: preset.musicDb };
       }
-      return item;
+      return base;
     });
   }
 

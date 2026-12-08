@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import type { Item, Timeline } from "../../contracts/editor";
 import { runMediaTool } from "../library/media/run";
 import { parseEbur128Output } from "./audio-qc";
 
@@ -27,13 +28,45 @@ export const MASTER_LIMITER_FILTER = "alimiter=limit=0.841:attack=5:release=50:l
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
+/** Whether A2 has at least one unmuted, enabled music clip (distinguishes music-bed cuts from SFX-only A3..A9 cuts). */
+export function hasActiveMusicBed(tl: Timeline): boolean {
+  if (tl.tracks.A2?.mute) return false;
+  return (tl.tracks.A2?.items ?? []).some((it) => it.enabled !== false && it.len > 0);
+}
+
+/**
+ * True when every audible A1 clip carries an explicit negative gainDb (< -0.05 dB), e.g. after
+ * `fixAudioIssues` attenuated A1 for TOO_LOUD or the user intentionally lowered dialogue.
+ * Prevents `measureConcatVoiceLufs` from boosting A1 right back up on the next render.
+ */
+export function hasIntentionalVoiceAttenuation(tl: Timeline): boolean {
+  if (tl.tracks.A1?.mute) return false;
+  const active = (tl.tracks.A1?.items ?? []).filter((it) => it.enabled !== false && it.len > 0);
+  if (!active.length) return false;
+  return active.every((it) => {
+    const ext = it as Item & { gain_db?: number };
+    const g =
+      typeof it.gainDb === "number" && Number.isFinite(it.gainDb)
+        ? it.gainDb
+        : typeof ext.gain_db === "number" && Number.isFinite(ext.gain_db)
+          ? ext.gain_db
+          : 0;
+    return g < -0.05;
+  });
+}
+
 /** Computes the static linear gain (in dB) needed to bring measured A1 voice loudness to `targetLufs`. */
-export function voiceBusGainDb(measuredLufs: number | null, targetLufs = VOICE_TARGET_LUFS): number {
+export function voiceBusGainDb(
+  measuredLufs: number | null,
+  targetLufs = VOICE_TARGET_LUFS,
+  opts?: { respectAttenuation?: boolean },
+): number {
   if (measuredLufs === null || !Number.isFinite(measuredLufs) || measuredLufs <= SILENCE_FLOOR_LUFS) {
     return 0;
   }
   const raw = targetLufs - measuredLufs;
-  return round2(Math.max(VOICE_GAIN_MIN_DB, Math.min(VOICE_GAIN_MAX_DB, raw)));
+  const maxBoost = opts?.respectAttenuation ? 0 : VOICE_GAIN_MAX_DB;
+  return round2(Math.max(VOICE_GAIN_MIN_DB, Math.min(maxBoost, raw)));
 }
 
 /**

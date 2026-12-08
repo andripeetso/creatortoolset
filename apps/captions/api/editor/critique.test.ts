@@ -870,12 +870,66 @@ describe("the look's parts", () => {
 
     answers = [{ ok: true, fails: [] }];
     await critiqueStep({ edit: e, job: fakeCritiqueJob(e), variant: "v1", signal: new AbortController().signal });
-    // Kept in private staging: NOT filed in Review yet, round 2 scheduled via draft
+    // Kept in private staging: NOT filed in Review yet; audio-only fast path attenuates tracks directly without invoking fixPlannedCut LLM
     expect(readStep(e.id, "review")).toBeNull();
-    expect(readStep(e.id, "shots")!.v1!.round).toBe(2);
-    expect(fixes).toHaveLength(1);
-    expect(fixes[0]).toMatch(/Audio QC \[(CLIPPING|TOO_LOUD)\]/);
+    expect(fixes).toHaveLength(0);
+    const fixedDraft = readDraft(e.id, "v1")!;
+    expect(fixedDraft.due).toBe(2);
+    expect(fixedDraft.notes.some((n) => /Audio QC auto-fix/i.test(n))).toBe(true);
+    expect(fixedDraft.timeline.tracks.A1.items.some((i) => (i.gainDb ?? 0) < 0)).toBe(true);
   }, 120_000);
+
+  it("shifts keys.gain_db on ducked A2 music clips when fixAudioIssues attenuates or boosts music", async () => {
+    const { fixAudioIssues } = await import("./critique");
+    const tl: Timeline = {
+      name: "Ducked A2",
+      fps: 30,
+      width: 160,
+      height: 90,
+      sources: {
+        song: { versionId: "song", name: "Song", fps: 30, tc: 0, dur: 180, w: 0, h: 0 },
+      },
+      tracks: {
+        ...emptyTracks(),
+        A2: {
+          name: "A2",
+          items: [
+            {
+              src: "song",
+              in: 0,
+              len: 180,
+              rec: 0,
+              gainDb: -12,
+              keys: {
+                gain_db: [
+                  [0, -12, "linear"],
+                  [30, -24, "linear"],
+                  [90, -24, "linear"],
+                  [120, -12, "linear"],
+                ],
+              },
+            } as unknown as Timeline["tracks"]["A2"]["items"][number],
+          ],
+        },
+      },
+      markers: [],
+    };
+    const res = fixAudioIssues(tl, {
+      integratedLufs: -12,
+      truePeakDbtp: 2.0,
+      maxShortTermLufs: -11,
+      maxMomentaryLufs: -10,
+      lraLu: 4,
+      sampled: false,
+      issues: [{ code: "CLIPPING", detail: "True peak +2.0 dBTP" }],
+    });
+    expect(res.changed).toBe(true);
+    const a2 = res.timeline.tracks.A2.items[0] as Timeline["tracks"]["A2"]["items"][number] & {
+      keys?: { gain_db?: [number, number, string?][] };
+    };
+    expect(a2.gainDb).toBeCloseTo(-17, 1);
+    expect(a2.keys?.gain_db?.map(([, db]) => db)).toEqual([-17, -29, -29, -17]);
+  });
 
   it("holds a talking-cut round-1 draft with SFX_SPIKE before Review, attenuates offending A3 clip, and queues round-2 preview (REM-08)", async () => {
     const e = (await createEdit("mem-a", { name: "Talking SFX Spike", sources: ["ver_a"] }))!;

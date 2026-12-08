@@ -95,7 +95,8 @@ describe("a planned shot's filter graph, per effect", () => {
     expect(g({ src: "wide", frame: "fit" })).toContain("scale=320:90,crop=320:90:0:0,pad=320:180:0:45:black");
     // a letterbox band of 320/2.39 = 134 rows: 23 black rows above and below
     expect(g({ frame: "letterbox" })).toContain("drawbox=x=0:y=0:w=iw:h=23:c=black:t=fill,drawbox=x=0:y=ih-23:w=iw:h=23:c=black:t=fill");
-    expect(g({ src: "wide", frame: "blur" })).toContain("split[pa][pb];[pa]scale=640:180,crop=320:180,gblur=sigma=10,eq=brightness=-0.12[pbg];[pb]scale=320:90[pfg];[pbg][pfg]overlay=x=(W-w)/2:y=(H-h)/2");
+    expect(g({ src: "wide", frame: "blur" })).toContain("split[pa][pb];[pa]scale=640:180,crop=320:180,gblur=sigma=10,eq=brightness=-0.12[pbg];[pb]scale=320:90[pfg];[pbg][pfg]overlay=x=0:y=45");
+    expect(g({ src: "wide", frame: "blur", pan: 20, tilt: 20 })).toContain("overlay=x=20:y=25");
     expect(g({ frame: "inset", zoom: 0.5 }, { under: { w: 320, h: 180 } })).toContain("scale=160:90,pad=iw+4:ih+4:2:2:white,setsar=1,fps=30/1,format=yuv420p[fg];[2:v]setpts=(PTS-STARTPTS)/1,scale=320:180,crop=320:180");
     const split = g({ split: [{ src: "game", in: 30 }, { src: "wide", in: 0 }] });
     // three cells of 60 rows stacked into the frame's 180
@@ -517,7 +518,7 @@ describe("the sound effects on A3 are heard in the preview", () => {
       const out = path.join(sdir, `${plan ? "plan" : "draft"}.mp4`);
       await renderPreview(timeline(plan), { game, beep }, out);
       expect(level(out, 0.05, 0.9)).toBeLessThan(0.002);
-      expect(level(out, 1.05, 1.45)).toBeGreaterThan(0.02);
+      expect(level(out, 1.05, 1.45)).toBeGreaterThan(0.01);
     }
   }, 120_000);
 

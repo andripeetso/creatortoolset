@@ -25,7 +25,7 @@ import { passesDone } from "./passes";
 import { syncReviewMaterializingFlag } from "./materialize";
 import { editLeaves, markStart } from "./preview";
 import { draining } from "../server-update";
-import { draftNames, editRole, markDraft, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
+import { DRAFT, draftNames, editRole, editSources, markDraftSync, ownerOf, purgeEdits, queueVersion, readDraft, readEdit, saveStep, sourcesWorkspace, spending, unreadNote, type EditMeta, seesEdit } from "./store";
 
 export type { StepContext } from "./engine";
 
@@ -90,9 +90,10 @@ export function cancelPendingMaterialize(editId: string, variant?: string): void
   }
   const names = variant ? [variant] : draftNames(editId);
   for (const name of names) {
+    if (!DRAFT.test(name)) continue;
     const d = readDraft(editId, name);
     if (d?.symbolic && !d.symbolic.materialized && d.symbolic.materializing) {
-      void markDraft(editId, name, { ...d, symbolic: { ...d.symbolic, materializing: false } }).catch(() => {});
+      markDraftSync(editId, name, { ...d, symbolic: { ...d.symbolic, materializing: false } });
       void syncReviewMaterializingFlag(editId, name, false).catch(() => {});
     }
   }
@@ -104,10 +105,17 @@ export function stopEdit(editId: string): void {
   libraryDb().prepare(`UPDATE ${T} SET state = 'failed', lease_until = NULL, error = 'Stopped' WHERE edit_id = ? AND state IN ('queued', 'running')`).run(editId);
   for (const r of running.values()) if (r.edit === editId) r.ctl.abort();
   for (const name of draftNames(editId)) {
+    if (!DRAFT.test(name)) continue;
     const d = readDraft(editId, name);
-    if (d?.critiqueOnly || d?.due) {
+    if (!d) continue;
+    const hasPendingRev = Boolean(d.symbolic?.pendingRevision);
+    if (d.critiqueOnly || d.due || hasPendingRev) {
       const { critiqueOnly: _co, due: _due, ...rest } = d;
-      void markDraft(editId, name, rest).catch(() => {});
+      if (hasPendingRev && rest.symbolic) {
+        const { pendingRevision: _pr, ...cleanSymbolic } = rest.symbolic;
+        rest.symbolic = cleanSymbolic;
+      }
+      markDraftSync(editId, name, rest);
     }
   }
   editStopped(editId);
@@ -137,10 +145,33 @@ function queueNext(db: DatabaseSync, job: JobRow, edit: EditMeta, variant: strin
   const actor = job.actor || edit.createdBy;
   if (variant || job.kind !== "draft") {
     for (const kind of nextFor(job.kind, edit, NEXT, passesDone(edit.id, variant), due, hasCards, { actor, draft })) {
-      enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
-      if (kind === "materialize" && draft?.symbolic && !draft.symbolic.materialized && !draft.symbolic.materializing) {
-        void markDraft(edit.id, variant, { ...draft, symbolic: { ...draft.symbolic, materializing: true } }).catch(() => {});
+      if (kind === "materialize") {
+        if (!DRAFT.test(variant)) continue;
+        const versionId = job.version_id ?? `${edit.id}:${variant}`;
+        const existingMat = db
+          .prepare(`SELECT 1 FROM ${T} WHERE version_id = ? AND kind = 'materialize' AND state IN ('queued', 'running') LIMIT 1`)
+          .get(versionId);
+        if (existingMat) continue;
+        const fresh = readDraft(edit.id, variant);
+        if (!fresh?.symbolic || fresh.symbolic.materialized) continue;
+        const markedHere = !fresh.symbolic.materializing;
+        if (markedHere) {
+          markDraftSync(edit.id, variant, { ...fresh, symbolic: { ...fresh.symbolic, materializing: true } });
+        }
+        try {
+          enqueueJob(db, edit.workspaceId, versionId, kind, job.actor, true, T);
+        } catch (err) {
+          if (markedHere) {
+            const cur = readDraft(edit.id, variant);
+            if (cur?.symbolic && !cur.symbolic.materialized && cur.symbolic.materializing) {
+              markDraftSync(edit.id, variant, { ...cur, symbolic: { ...cur.symbolic, materializing: false } });
+            }
+          }
+          throw err;
+        }
         void syncReviewMaterializingFlag(edit.id, variant, true).catch(() => {});
+      } else {
+        enqueueJob(db, edit.workspaceId, job.version_id ?? "", kind, job.actor, true, T);
       }
     }
   }
@@ -251,8 +282,27 @@ export async function tick(now = Date.now()): Promise<boolean> {
  * The edit's footage is all still in its workspace, and `actor` (who asked for the step) still sees the edit there
  * (store.ts editRole) and every clip it uses (store.ts seesEdit: a teammate refused one by a library policy is stopped).
  */
-const stillReadable = async (actor: string, edit: EditMeta) =>
-  (!edit.sources.length || sourcesWorkspace(ownerOf(edit), edit.sources) === edit.workspaceId) && !!(await editRole(actor, edit)) && (await seesEdit(actor, edit));
+const stillReadable = async (actor: string, edit: EditMeta, variant?: string) => {
+  if (edit.sources.length && sourcesWorkspace(ownerOf(edit), edit.sources) !== edit.workspaceId) return false;
+  if (!(await editRole(actor, edit)) || !(await seesEdit(actor, edit))) return false;
+  if (variant && DRAFT.test(variant)) {
+    const draft = readDraft(edit.id, variant);
+    const draftClips = draft
+      ? [
+          ...new Set(
+            Object.values(draft.timeline.sources)
+              .filter((s) => s.versionId && !s.file && !s.local)
+              .map((s) => s.versionId),
+          ),
+        ]
+      : [];
+    if (draftClips.length) {
+      const allClips = [...new Set([...edit.sources, ...draftClips])];
+      if ((await editSources(ownerOf(edit), allClips)) !== edit.workspaceId) return false;
+    }
+  }
+  return true;
+};
 
 async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortController): Promise<boolean> {
   const started = Date.now();
@@ -266,7 +316,7 @@ async function runStep(db: DatabaseSync, job: JobRow, now: number, ctl: AbortCon
   }
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), true;
   // read again at every step: footage trashed since the edit was made, or the asker no longer in its workspace
-  if (!(await stillReadable(job.actor, edit))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), true;
+  if (!(await stillReadable(job.actor, edit, variant || undefined))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), true;
   if (ctl.signal.aborted) return true;
   const step = STEPS[job.kind] ?? BACKGROUND_STEPS[job.kind];
   if (!step) return fail(db, job, `No ${job.kind} step yet`), true;
@@ -352,7 +402,7 @@ export async function claimForDevice(
   const { editId, variant } = splitVersion(job);
   const edit = readEdit(editId);
   if (!edit || edit.trashedAt) return fail(db, job, "Edit not found"), null;
-  if (!(await stillReadable(job.actor ?? "", edit))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), null;
+  if (!(await stillReadable(job.actor ?? "", edit, variant || undefined))) return fail(db, job, "Some footage was deleted or cannot be read by this account"), null;
   return { id: job.id, kind: job.kind, editId, variant };
 }
 
@@ -390,7 +440,7 @@ export async function claimForComputer(d: Device, now = Date.now()): Promise<{ j
     // only the files the step names, and every one still in the edit's workspace (the draft's B-roll too)
     // (an edit with no footage yet, an empty timeline, has none to check)
     const files = jobFiles(job).map((f) => f.id);
-    if (!(await stillReadable(job.actor ?? "", edit)) || (files.length > 0 && sourcesWorkspace(ownerOf(edit), files) !== edit.workspaceId)) {
+    if (!(await stillReadable(job.actor ?? "", edit, variant || undefined)) || (files.length > 0 && sourcesWorkspace(ownerOf(edit), files) !== edit.workspaceId)) {
       fail(db, job, "Some footage was deleted or cannot be read by this account");
       continue;
     }

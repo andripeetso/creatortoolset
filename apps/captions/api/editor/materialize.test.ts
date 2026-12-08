@@ -840,7 +840,49 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(putNleBlocked.status).toBe(409);
     expect(await putNleBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
 
-    // 2) POST /duplicate on unmaterialized symbolic draft preserves d.symbolic and copies manifest.json (no post job)
+    // 2) Unmaterialized symbolic drafts return 409 SYMBOLIC_DRAFT on /duplicate, /render, /review, /sent-back, /visual
+    const dupBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/duplicate`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    expect(dupBlocked.status).toBe(409);
+    expect(await dupBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const renderBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/render`, {
+      method: "POST",
+      ...jsonReq({}, cookie),
+    });
+    expect(renderBlocked.status).toBe(409);
+    expect(await renderBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const reviewBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/review`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    expect(reviewBlocked.status).toBe(409);
+    expect(await reviewBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const sentBackBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/sent-back`, {
+      method: "POST",
+      ...jsonReq({ file: "edit.edl", text: "TITLE: Test\n001  AX       V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n" }, cookie),
+    });
+    expect(sentBackBlocked.status).toBe(409);
+    expect(await sentBackBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    const visualBlocked = await app.request(`/api/editor/${edit.id}/drafts/v1/visual`, {
+      method: "POST",
+      ...jsonReq({ style: "waveform", from_s: 0, to_s: 2, render: false }, cookie),
+    });
+    expect(visualBlocked.status).toBe(409);
+    expect(await visualBlocked.json()).toMatchObject({ code: "SYMBOLIC_DRAFT" });
+
+    // 3) Materialize v1, verify /duplicate succeeds once materialized, and verify /cut on v1 succeeds during background materialize on v3
+    await enqueueMaterialize(edit, "v1", "mira");
+    while (await tick()) {
+      if (readDraft(edit.id, "v1")?.symbolic?.materialized) break;
+    }
+    expect(readDraft(edit.id, "v1")?.symbolic?.materialized).toBe(true);
+
     const dupRes = await app.request(`/api/editor/${edit.id}/drafts/v1/duplicate`, {
       method: "POST",
       headers: { cookie },
@@ -851,21 +893,19 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     const dupDraft = readDraft(edit.id, dupName)!;
     expect(dupDraft.symbolic).toMatchObject({
       generator: "unified_canvas",
-      materialized: false,
+      materialized: true,
       variant: "v2",
       manifestRef: "drafts/v2.manifest.json",
     });
-    expect(readClosedManifest(draftManifestPath(edit.id, "v2"))?.durationFrames).toBe(100);
 
-    // 3) Materialize v1, then enqueue background materialize on v2 -> /cut on v1 MUST succeed AND preserve d.symbolic
-    await enqueueMaterialize(edit, "v1", "mira");
-    while (await tick()) {
-      if (readDraft(edit.id, "v1")?.symbolic?.materialized) break;
-    }
-    expect(readDraft(edit.id, "v1")?.symbolic?.materialized).toBe(true);
-
-    // Queue background materialize on v2 (leave it queued)
-    await enqueueMaterialize(edit, "v2", "mira");
+    // Seed an unmaterialized v3 and queue background materialize on v3 (leave it queued)
+    await writeClosedManifest(draftManifestPath(edit.id, "v3"), manifest);
+    await saveDraft(edit.id, "v3", {
+      timeline: baseTimeline("Symbolic v3"),
+      notes: [],
+      symbolic: { generator: "unified_canvas", materialized: false, manifestRef: "drafts/v3.manifest.json", editId: edit.id, variant: "v3" },
+    });
+    await enqueueMaterialize(edit, "v3", "mira");
     const { draftView } = await import("./edits");
     const v1Draft = readDraft(edit.id, "v1")!;
     const v1ViewItem = draftView(v1Draft.timeline).tracks.find((t) => t.id === "V1")!.items[0]!;
@@ -1113,6 +1153,126 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
     expect(matV1.tilt).toBe(25);
     expect(matV1.focus).toEqual({ x: 0.6, y: 0.4 });
     expect(matV1.frame).toBe("fit");
+  });
+
+  it("enforces DRAFT regex in saveDraft, markDraft, markDraftSync, and draftManifestPath", async () => {
+    const { markDraft, markDraftSync } = await import("./store");
+    const edit = (await createEdit("mira", { name: "Draft Name Guard" }, false, undefined, homeOf("mira")))!;
+    const tl = baseTimeline("Guard");
+    for (const bad of ["../../../users", "hero", "v0", "v10", "../v1"]) {
+      await expect(saveDraft(edit.id, bad, { timeline: tl, notes: [] })).rejects.toThrow(/Invalid draft name/i);
+      await expect(markDraft(edit.id, bad, { timeline: tl, notes: [] })).rejects.toThrow(/Invalid draft name/i);
+      expect(() => markDraftSync(edit.id, bad, { timeline: tl, notes: [] })).toThrow(/Invalid draft name/i);
+      expect(() => draftManifestPath(edit.id, bad)).toThrow(/Invalid draft name/i);
+    }
+  });
+
+  it("rejects cross-workspace symbols[].src in POST /symbolic-map with 403", async () => {
+    const cookie = await cookieOf("mira");
+    const edit = (await createEdit("mira", { name: "Cross WS Guard" }, false, undefined, homeOf("mira")))!;
+    await saveDraft(edit.id, "v1", { timeline: baseTimeline("Cross WS Guard"), notes: [] });
+
+    libraryDb().exec(`
+      INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at)
+      VALUES ('lib_alex_ws', '${homeOf("alex")}', 'Alex Private', 'local', '{"upload":"all"}', 0);
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at)
+      VALUES ('ast_alex_1', 'lib_alex_ws', 'video', 'Private Clip', 'alex', 0, NULL);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at)
+      VALUES ('ver_alex_secret', 'ast_alex_1', 1, 'k_alex', 100, 'sha_alex', 'ready', 'alex', 0);
+    `);
+
+    const res = await app.request(`/api/editor/${edit.id}/drafts/v1/symbolic-map`, {
+      method: "POST",
+      ...jsonReq(
+        {
+          generator: "unified_canvas",
+          durationFrames: 100,
+          symbols: [
+            {
+              id: "scene:foreign",
+              kind: "scene",
+              track: "V1",
+              label: "Foreign Clip",
+              startFrame: 0,
+              durationFrames: 100,
+              src: "ver_alex_secret",
+            },
+          ],
+        },
+        cookie,
+      ),
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ code: "forbidden" });
+  });
+
+  it("deduplicates baked filenames on disk when distinct symbol IDs normalize to the same stem (fx:1 vs fx_1)", async () => {
+    const edit = (await createEdit("mira", { name: "Bake Collision" }, false, undefined, homeOf("mira")))!;
+    const manifest: ClosedManifest = {
+      version: 1,
+      generator: "unified_canvas",
+      masterPath: MASTER_VIDEO_ONLY,
+      width: 160,
+      height: 284,
+      fps: 25,
+      durationFrames: 100,
+      recipeRef: "recipes/collision.json",
+      createdAt: Date.now(),
+      symbols: [
+        { id: "fx:1", kind: "scene", track: "V1", label: "FX Colon", startFrame: 0, durationFrames: 50, requiresBake: true },
+        { id: "fx_1", kind: "scene", track: "V1", label: "FX Underscore", startFrame: 50, durationFrames: 50, requiresBake: true },
+      ],
+    };
+
+    const mat = await decomposeManifestToTimeline(manifest, {
+      editId: edit.id,
+      variant: "v1",
+      workspaceId: edit.workspaceId,
+    });
+    const v1Items = mat.timeline.tracks.V1.items;
+    expect(v1Items).toHaveLength(2);
+    const fileA = mat.timeline.sources[v1Items[0]!.src]?.file;
+    const fileB = mat.timeline.sources[v1Items[1]!.src]?.file;
+    expect(fileA).toBeTruthy();
+    expect(fileB).toBeTruthy();
+    expect(fileA).not.toBe(fileB);
+    expect(existsSync(path.join(editDir(edit.id), fileA!))).toBe(true);
+    expect(existsSync(path.join(editDir(edit.id), fileB!))).toBe(true);
+  });
+
+  it("buildAnimatorClosedManifest emits full comp duration for single-layer comp shorter than meta.seconds and passes verifyMaterializeParity", async () => {
+    const { buildAnimatorClosedManifest } = await import("./symbolic");
+    const manifest = buildAnimatorClosedManifest(
+      {
+        id: "anim_short_layer",
+        name: "Short Layer Title",
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        seconds: 3,
+        mode: "cutaway",
+        layers: [{ index: 1, name: "Title", type: "text", inPoint: 0.5, outPoint: 2.0, enabled: true }],
+      },
+      { masterPath: "previews/v1.mp4" },
+    );
+
+    expect(manifest.durationFrames).toBe(90);
+    expect(manifest.symbols).toHaveLength(1);
+    expect(manifest.symbols[0]!.startFrame).toBe(0);
+    expect(manifest.symbols[0]!.durationFrames).toBe(90);
+    expect(manifest.symbols[0]!.meta?.layers).toEqual([
+      expect.objectContaining({ name: "Title", inPoint: 0.5, outPoint: 2.0 }),
+    ]);
+
+    const mat = await decomposeManifestToTimeline(manifest, {
+      bakeClip: async (sym) => ({ file: `baked/v1/${sym.id.replace(/:/g, "_")}.mp4`, fps: 30, dur: sym.durationFrames }),
+    });
+    expect(mat.durationFrames).toBe(90);
+    const parity = await verifyMaterializeParity({
+      expectedFrames: manifest.durationFrames,
+      actualFrames: mat.durationFrames,
+    });
+    expect(parity.ok).toBe(true);
   });
 });
 

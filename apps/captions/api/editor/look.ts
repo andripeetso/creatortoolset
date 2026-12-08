@@ -144,7 +144,11 @@ export function lookNotes(
   const active: string[] = [];
   const hasFraming = items.some((it) => itemNeedsFraming(it));
   const hasUncompositedFx = items.some(
-    (it) => (Array.isArray(it.split) && it.split.length > 0) || (Array.isArray(it.fx) && it.fx.length > 0),
+    (it) =>
+      it.frame === "blur" ||
+      it.frame === "letterbox" ||
+      (Array.isArray(it.split) && it.split.length > 0) ||
+      (Array.isArray(it.fx) && it.fx.length > 0),
   );
   if ((opts?.uncompositedFraming !== false && hasFraming) || hasUncompositedFx) {
     active.push("zoom/reframe/crop");
@@ -764,7 +768,9 @@ export async function lookAt(
           if (baseFramed) uncompositedFraming = true;
         }
       } else if (target.src && baseFramed) {
-        // Local source clip with active framing: apply zoom/pan/tilt/crop/fit via FFmpeg filtergraph
+        // Local source clip with active framing: apply zoom/pan/tilt/crop/fit via FFmpeg filtergraph.
+        // Note: framingFilter renders plain black bars instead of blurred backdrop or 2.39:1 cinema bars, so disclose it.
+        if (v.item.frame === "blur" || v.item.frame === "letterbox") uncompositedFraming = true;
         try {
           const vf = framingFilter(tl, v.item, v.elapsedS, { tile: TILE, clear: false });
           jpg = await extractLocalFrame(target.src, v.inS, vf, { still: target.still, format: "jpeg", signal: opts.signal, deadline });

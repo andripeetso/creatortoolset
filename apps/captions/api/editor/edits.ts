@@ -118,8 +118,33 @@ function applyItemMods(item: RichItem, e: ItemEdit | undefined, src: TimelineSou
   }
   if (audio) {
     const g = e.gain !== undefined ? e.gain : e.gainDb;
-    if (g !== undefined) {
-      if (g === 0) delete item.gainDb;
+    if (g !== undefined && Number.isFinite(g)) {
+      const keyed = item as RichItem & { gain_db?: number; keys?: { gain_db?: [number, number, string?][] } };
+      const gainKeys = keyed.keys?.gain_db;
+      if (Array.isArray(gainKeys) && gainKeys.length > 0) {
+        const finiteKeyVals = gainKeys.map((k) => k[1]).filter((v) => typeof v === "number" && Number.isFinite(v));
+        const prevBase =
+          typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
+            ? item.gainDb
+            : typeof keyed.gain_db === "number" && Number.isFinite(keyed.gain_db)
+              ? keyed.gain_db
+              : finiteKeyVals.length
+                ? Math.max(...finiteKeyVals)
+                : 0;
+        const delta = g - prevBase;
+        if (Math.abs(delta) > 1e-6) {
+          keyed.keys = {
+            ...keyed.keys,
+            gain_db: gainKeys.map(([f, v, ease]) => [
+              f,
+              Math.round(clampAudioGain((Number.isFinite(v) ? v : 0) + delta) * 100) / 100,
+              ...(ease !== undefined ? [ease] : []),
+            ] as [number, number, string?]),
+          };
+        }
+      }
+      delete keyed.gain_db;
+      if (g === 0 && track !== "A2") delete item.gainDb;
       else item.gainDb = g;
     }
   }
@@ -163,7 +188,8 @@ export function draftView(tl: Timeline, words: Record<string, TimedWord[]> = {})
   const windowIn = (i: Item, s: Timeline["sources"][string], sfps: number): TimelineItem["window"] => {
     const r = tl.reframe?.[i.src];
     if ((!i.path?.length && !r) || !s?.w) return undefined;
-    const [inS, lenS] = [i.in / sfps, i.len / tl.fps];
+    const spd = typeof i.speed === "number" && Number.isFinite(i.speed) && i.speed > 0 ? i.speed : 1;
+    const [inS, lenS] = [i.in / sfps, (i.len / tl.fps) * spd];
     const follow = Object.fromEntries([["0", r?.auto], ...Object.entries(r?.speakers ?? {})].filter((e): e is [string, PathKey[]] => !!e[1]?.length).map(([k, keys]) => [k, pathIn(keys, inS, lenS)]));
     const w = Math.round(windowOf(s, tl.width, tl.height, i.zoom ?? fillZoom(s, tl.width, tl.height)) * 1e4) / 1e4;
     const winCrop = i.crop && !Array.isArray(i.crop) ? i.crop : undefined;

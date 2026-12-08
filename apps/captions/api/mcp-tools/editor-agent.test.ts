@@ -203,7 +203,7 @@ describe("the sound effects, the cut's card, the new clips", () => {
     await expect(call({ at: -1, prompt: "door" })).rejects.toThrow(/not on the cut/);
     await expect(call({ at: 10, prompt: "door" })).rejects.toThrow(/not on the cut/); // the cut is 10 s
     await expect(call({ at: 1, prompt: " " })).rejects.toThrow(/needs a prompt/);
-    await expect(call({ at: 1, prompt: "door", gain: 40 })).rejects.toThrow(/gain is in dB, from -30 to 30/);
+    await expect(call({ at: 1, prompt: "door", gain: 40 })).rejects.toThrow(/gain is in dB, from -40 to 30/);
     expect(calls.some((c) => c.path.endsWith("/sfx"))).toBe(false);
   });
 
@@ -1299,6 +1299,80 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
         ],
       },
     });
+  });
+
+  it("sfx_add honors raw_gain: true up to +30 dB and clamps default mode to [-40, 6] dB", async () => {
+    const sfxEdit = { id: EDIT, name: "Tiny", drafts: ["v1"], previews: { v1: { assetId: "ast", n: 1 } } };
+    const patches: Args[] = [];
+    const { ctx } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}` && method === "GET") return sfxEdit;
+      if (path === `/api/editor/${EDIT}/drafts/v1` && method === "GET") return { notes: [], view, timeline: { tracks: {}, sources: {} } };
+      if (path === `/api/review/assets/ast/v/1/timeline` && method === "GET") return view;
+      if (path === `/api/editor/${EDIT}/sfx` && method === "POST") {
+        const b = body as { prompt: string };
+        return { versionId: `sfx-${b.prompt}`, title: b.prompt };
+      }
+      if (path.startsWith(`/api/editor/${EDIT}/clips/`)) {
+        return { source: { fps: 25, dur: 25 }, activeRmsDbfs: -24, peakDbfs: -12 };
+      }
+      if (path === `/api/editor/${EDIT}/drafts/v1/cut` && method === "POST") {
+        patches.push(body as Args);
+        return { id: EDIT, name: "Tiny", changed: ["added"] };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    // Rejects below -40 dB and above +30 dB
+    await expect(handler("sfx_add")({ edit: EDIT, version: "v1", sounds: [{ at: 1, prompt: "low", gain: -41 }] }, ctx)).rejects.toThrow(/-40 to 30/);
+    await expect(handler("sfx_add")({ edit: EDIT, version: "v1", sounds: [{ at: 1, prompt: "high", gain: 31 }] }, ctx)).rejects.toThrow(/-40 to 30/);
+
+    // Accepts -38 dB, clamps default +18 dB to +6 dB, and preserves raw_gain: true +18 dB
+    await handler("sfx_add")(
+      {
+        edit: EDIT,
+        version: "v1",
+        render: false,
+        sounds: [
+          { at: 1, prompt: "quiet", gain: -38 },
+          { at: 2, prompt: "clamped", gain: 18 },
+          { at: 3, prompt: "boosted", gain: 18, raw_gain: true },
+        ],
+      },
+      ctx,
+    );
+
+    expect(patches).toHaveLength(1);
+    const edits = patches[0]!.edits as Array<{ label: string; gain: number }>;
+    expect(edits.find((e) => e.label === "quiet")?.gain).toBe(-38);
+    expect(edits.find((e) => e.label === "clamped")?.gain).toBe(6);
+    expect(edits.find((e) => e.label === "boosted")?.gain).toBe(18);
+  });
+
+  it("formatIntentResult propagates stage: true with round-1 critique staging note", async () => {
+    const { ctx } = fakeCtx((path, method, body) => {
+      if (path === `/api/editor/${EDIT}/drafts/v1/intent/reframe` && method === "POST") {
+        const b = body as Args;
+        return {
+          id: EDIT,
+          name: "Tiny",
+          rev: 4,
+          summary: "Reframed 2 clips.",
+          updated: 2,
+          skipped: 0,
+          ...(b.stage === true ? { stage: true } : {}),
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const staged = (await handler("timeline_reframe")({ edit: EDIT, version: "v1", mode: "fill", stage: true }, ctx)) as Record<string, unknown>;
+    expect(staged.stage).toBe(true);
+    expect(String(staged.note)).toContain("round-1 critique/self-fix before filing in Review");
+    expect(String(staged.note)).not.toContain("will be filed in Review");
+
+    const normal = (await handler("timeline_reframe")({ edit: EDIT, version: "v1", mode: "fill" }, ctx)) as Record<string, unknown>;
+    expect(normal.stage).toBeUndefined();
+    expect(String(normal.note)).toContain("will be filed in Review");
   });
 });
 

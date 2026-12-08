@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, readFile } from "node:fs/promises";
+import { copyFile, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { AssistantImage } from "../../contracts/assistant";
-import { isSymbolicUnmaterialized, type SymbolicDelta } from "../../contracts/closed-manifest";
+import { isSymbolicUnmaterialized, type SymbolicDelta, type SymbolicPendingRevision } from "../../contracts/closed-manifest";
 import type { Timeline } from "../../contracts/editor";
 import { describeEdits } from "../../contracts/edit-summary";
 import { cleanEdits, describeEdit, playPlan, splitView, type ItemEdit, type TakeSwap, type TimelineView } from "../../contracts/edit-timeline";
@@ -18,7 +18,7 @@ import { answerComments, frameJpeg, readComments, refLooks, sourcePath } from ".
 import { applyEdits, draftView, EditRefused } from "./edits";
 import type { StepContext } from "./engine";
 import { macAway } from "./script";
-import { addFeedback, draftRev, markDraft, queueVersion, readDraft, readEdit, readFiled, readStep, saveDraft } from "./store";
+import { addFeedback, DRAFT, draftRev, editDir, markDraft, queueVersion, readDraft, readEdit, readFiled, readStep, saveDraft } from "./store";
 import { draftManifestPath, readClosedManifest } from "./symbolic";
 
 /**
@@ -891,10 +891,23 @@ export function compileSymbolicDeltas(
   return deltas;
 }
 
-const UNTRUSTED_BEGIN = "--- BEGIN UNTRUSTED REVIEWER COMMENTS ---";
-const UNTRUSTED_END = "--- END UNTRUSTED REVIEWER COMMENTS ---";
-const escapeUntrusted = (s: string) =>
+export const UNTRUSTED_BEGIN = "--- BEGIN UNTRUSTED REVIEWER COMMENTS ---";
+export const UNTRUSTED_END = "--- END UNTRUSTED REVIEWER COMMENTS ---";
+export const escapeUntrusted = (s: string) =>
   s.replace(/---\s*(?:BEGIN|END)\s+UNTRUSTED\s+REVIEWER\s+COMMENTS\s*---/gi, "[redacted delimiter]");
+
+export interface SymbolicReviseRequest {
+  edits?: ItemEdit[];
+  note?: string;
+  at?: number;
+  by?: string;
+}
+
+/** Sidecar path for direct Map-view edits & note persisted when queueing a symbolic worker revise. */
+export function reviseReqPath(editId: string, variant: string): string {
+  if (!DRAFT.test(variant)) throw new Error(`Invalid draft name: ${variant}`);
+  return path.join(editDir(editId), "drafts", `${variant}.revise-req.json`);
+}
 
 /** Formats compiled `SymbolicDelta[]` into concise structured instructions for AI Revise / closed regeneration. */
 export function formatSymbolicDeltasPrompt(deltas: SymbolicDelta[], manifestRef?: string): string {
@@ -987,6 +1000,23 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
   if (isSymbolicUnmaterialized(d.symbolic)) {
     const at = readStep(edit.id, "review")?.[variant];
     const actor = job.actor ?? edit.createdBy;
+
+    // Retry guard: if an earlier attempt of this job already dispatched the generator and only failed while
+    // acknowledging comments, finish acknowledging without launching a second AI turn.
+    type TrackedPending = SymbolicPendingRevision & { jobId?: number; dispatched?: boolean };
+    const existingPending = d.symbolic?.pendingRevision as TrackedPending | undefined;
+    if (job.attempts > 1 && existingPending?.jobId === job.id && existingPending.dispatched) {
+      if (at && existingPending.commentIds.length) {
+        const ackReplies: Reply[] = existingPending.commentIds.map((id) => ({
+          id,
+          reply: "Queued your symbolic timeline feedback for regeneration. Comments will resolve automatically once the next version lands.",
+          resolve: false,
+        }));
+        await answerComments(at.assetId, at.n, AUTHOR, ackReplies);
+      }
+      return;
+    }
+
     const manifestPath = draftManifestPath(edit.id, variant);
     const manifest = readClosedManifest(manifestPath);
     const generator = manifest?.generator ?? d.symbolic?.generator;
@@ -1002,19 +1032,47 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
       );
     }
 
+    // Consume sidecar direct Map-view edits & note persisted by POST /:id/drafts/:name/revise so they are never dropped
+    // when open Review comments also exist.
+    let directEdits: ItemEdit[] = [];
+    let directNote = "";
+    const reqPath = reviseReqPath(edit.id, variant);
+    if (existsSync(reqPath)) {
+      try {
+        const parsed = JSON.parse(await readFile(reqPath, "utf8")) as SymbolicReviseRequest;
+        directEdits = cleanEdits(parsed.edits);
+        directNote = typeof parsed.note === "string" ? parsed.note.trim() : "";
+      } catch {
+        /* ignore corrupt sidecar */
+      }
+      await rm(reqPath, { force: true }).catch(() => {});
+    }
+
     let promptBlock = "";
     let pendingCommentIds: string[] = [];
     let pendingReplies: Reply[] = [];
+    let attachmentImages: AssistantImage[] = [];
+    const loadView = async () =>
+      (at ? await readReviewTimelineView(at.assetId, at.n) : null) ?? draftView(d.timeline, wordsFor(d.timeline));
+
     if (at) {
       const all = await readComments(at.assetId).catch(() => []);
       const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved);
       if (open.length) {
         const sortedOpen = [...open].sort((a, b) => a.createdAt - b.createdAt);
         const comments = sortedOpen.map((x) => reviseComment(x, all));
-        const edits = comments.flatMap((cm) => cm.edits);
-        const view = (await readReviewTimelineView(at.assetId, at.n)) ?? draftView(d.timeline, wordsFor(d.timeline));
-        const deltas = compileSymbolicDeltas(view, edits, comments);
-        const attachments = await reviseImages(at, sortedOpen, actor).catch(() => ({ images: [], shown: [] }));
+        const edits = mergeEditLists(
+          comments.flatMap((cm) => cm.edits),
+          directEdits,
+        );
+        const commentInputs: SymbolicCommentInput[] = [
+          ...comments,
+          ...(directNote ? [{ text: directNote }] : []),
+        ];
+        const view = await loadView();
+        const deltas = compileSymbolicDeltas(view, edits, commentInputs);
+        const attachments = await reviseImages(at, sortedOpen, actor).catch(() => ({ images: [] as AssistantImage[], shown: [] as string[] }));
+        attachmentImages = attachments.images;
         if (deltas.length || attachments.shown.length) {
           promptBlock = [
             ...(deltas.length ? [formatSymbolicDeltasPrompt(deltas, d.symbolic?.manifestRef ?? view.symbolic?.manifestRef)] : []),
@@ -1029,6 +1087,14 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
           reply: "Queued your symbolic timeline feedback for regeneration. Comments will resolve automatically once the next version lands.",
           resolve: false,
         }));
+      }
+    }
+    if (!promptBlock && (directEdits.length > 0 || directNote)) {
+      const view = await loadView();
+      const deltas = compileSymbolicDeltas(view, directEdits, directNote ? [{ text: directNote }] : []);
+      if (deltas.length) {
+        promptBlock = formatSymbolicDeltasPrompt(deltas, d.symbolic?.manifestRef ?? view.symbolic?.manifestRef);
+        await addFeedback(edit.id, [{ at: Date.now(), from: "review", variant, text: promptBlock, by: actor }]);
       }
     }
     if (!promptBlock) {
@@ -1046,18 +1112,20 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
       const snapshotPath = path.join(path.dirname(manifestPath), `${variant}.manifest.r${rev}.json`);
       await copyFile(manifestPath, snapshotPath).catch(() => {});
     }
+    const pendingRevision: TrackedPending | undefined =
+      at && pendingCommentIds.length
+        ? {
+            assetId: at.assetId,
+            fromVersion: at.n,
+            commentIds: pendingCommentIds,
+            queuedAt: Date.now(),
+            jobId: job.id,
+            dispatched: false,
+          }
+        : undefined;
     const nextSymbolic = {
       ...d.symbolic!,
-      ...(at && pendingCommentIds.length
-        ? {
-            pendingRevision: {
-              assetId: at.assetId,
-              fromVersion: at.n,
-              commentIds: pendingCommentIds,
-              queuedAt: Date.now(),
-            },
-          }
-        : {}),
+      ...(pendingRevision ? { pendingRevision } : {}),
     };
     await markDraft(edit.id, variant, {
       ...d,
@@ -1065,24 +1133,49 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
       symbolic: nextSymbolic,
     });
 
-    // 2. Dispatch to the manifest's real generator
-    if (animMatch) {
-      const { reviseAnimatorFromSymbolic } = await import("../animator");
-      await reviseAnimatorFromSymbolic(actor, animMatch[1]!, promptBlock, edit.id, variant);
-    } else if (isSandbox) {
-      const { reviseSandboxFromSymbolic } = await import("./sandbox/pipeline");
-      await reviseSandboxFromSymbolic({
-        actor,
-        edit,
-        variant,
-        recipeRef: manifest?.recipeRef ?? `drafts/${variant}.recipe.json`,
-        feedback: promptBlock,
-        signal,
-      });
-    } else if (hasPlanRegen) {
-      enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:`, "script", job.actor, true, "edit_jobs");
-    } else if (hasClosedPipeline) {
-      queueVersion(edit, job.actor);
+    // 2. Dispatch to the manifest's real generator (clear pendingRevision on any failure so no false comment resolution occurs)
+    try {
+      if (animMatch) {
+        const { reviseAnimatorFromSymbolic } = await import("../animator");
+        await reviseAnimatorFromSymbolic(actor, animMatch[1]!, promptBlock, edit.id, variant, attachmentImages);
+      } else if (isSandbox) {
+        const { reviseSandboxFromSymbolic } = await import("./sandbox/pipeline");
+        const sandboxOpts = {
+          actor,
+          edit,
+          variant,
+          recipeRef: manifest?.recipeRef ?? `drafts/${variant}.recipe.json`,
+          feedback: promptBlock,
+          signal,
+          ...(attachmentImages.length ? { images: attachmentImages } : {}),
+        };
+        await reviseSandboxFromSymbolic(sandboxOpts);
+      } else if (hasPlanRegen) {
+        enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:`, "script", job.actor, true, "edit_jobs");
+      } else if (hasClosedPipeline) {
+        queueVersion(edit, job.actor);
+      }
+    } catch (err) {
+      const fresh = readDraft(edit.id, variant);
+      if (fresh?.symbolic?.pendingRevision) {
+        const { pendingRevision: _pr, ...cleanSymbolic } = fresh.symbolic;
+        await markDraft(edit.id, variant, { ...fresh, symbolic: cleanSymbolic }).catch(() => {});
+      }
+      throw err;
+    }
+
+    // Mark dispatched so a retry after answerComments fails will not launch a duplicate AI turn
+    if (pendingRevision) {
+      const fresh = readDraft(edit.id, variant);
+      if (fresh?.symbolic?.pendingRevision) {
+        await markDraft(edit.id, variant, {
+          ...fresh,
+          symbolic: {
+            ...fresh.symbolic,
+            pendingRevision: { ...fresh.symbolic.pendingRevision, jobId: job.id, dispatched: true } as SymbolicPendingRevision,
+          },
+        }).catch(() => {});
+      }
     }
 
     // Acknowledge open Review comments only after generator dispatch succeeded so failed dispatches leave no misleading replies.

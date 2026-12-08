@@ -3,7 +3,7 @@ import { existsSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Critique, EditPlan, IndexShot } from "../../contracts/edit-plan";
-import { isStillSource, resolveEditPolicy, timelineTrackIds, trackIdsOf, type AnyTrackId, type EditFeedback, type EditPolicy, type Item, type Timeline } from "../../contracts/editor";
+import { isStillSource, resolveEditPolicy, timelineTrackIds, trackIdsOf, type AnyTrackId, type EditFeedback, type EditPolicy, type Item, type Key, type KeyProp, type Timeline } from "../../contracts/editor";
 import { isLimitLine } from "../../contracts/plans";
 import { AiProviderError, aiFor } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
@@ -25,12 +25,14 @@ import type { StepContext } from "./engine";
 import { knownShots } from "./index";
 import { noteLines, sourceSpan, workspaceSetup } from "./plan";
 import { fixPlannedCut } from "./plan-fix";
-import { fileInReview, previewFile, saidOf } from "./preview";
+import { fileInReview, isOpaqueFullFrame, previewFile, saidOf, type RenderItem } from "./preview";
 import { saidUnder } from "./broll";
 import { macAway } from "./script";
 import { editDir, markDraft, plainWhy, readDraft, readStep, saveDraft, saveStep, type DraftFile, type EditMeta } from "./store";
 import { styleBlock } from "./styles";
 import { isAnimatedGraphicSource, rhythmReport } from "./rhythm";
+import { buildPlanClosedManifest, draftManifestPath, writeClosedManifest } from "./symbolic";
+import { soundDue } from "./voice-mix";
 
 /**
  * The look at a planned cut before the person sees it (tasks/flywheel/PLAN.md stage 4). Two frames of every shot, from
@@ -135,8 +137,12 @@ export function selectCritiqueShots(
 /** Two frames of each shot of the cut (frame numbers): a little after it starts and a little before it ends, always increasing. */
 export const shotFrames = (plan: { fps: number; shots: { at: number; dur: number }[] }): number[] => sampleShotFrames(plan, 0).frames;
 
-/** Minimum shot duration (seconds) that receives extra interior frames beyond the default start/end pair. */
+/** Minimum non-card shot duration (seconds) that receives extra interior frames beyond the default start/end pair. */
 const DENSE_SHOT_MIN_S = 4.5;
+/** Minimum animated card duration (seconds) that receives dense interior frames. */
+const DENSE_CARD_MIN_S = 2.0;
+/** Reserved interior tiles for animated cards >= 2.0s even when a cut reaches 32 shots (spare === 0). */
+const CARD_RESERVED_TILES = 12;
 /** Target spacing (seconds) between sampled frames inside a long shot or multi-beat animated card. */
 const DENSE_SHOT_STEP_S = 2.0;
 /** Per-shot cap when sampling densely so one long clip cannot crowd out sibling shots. */
@@ -151,12 +157,13 @@ export interface ShotFrameSample {
 
 /**
  * Dense multi-frame sampling inside `maxTiles` total tiles:
- * - Short shots (<= 4.5 s) keep the classic 2 frames (start + end, or 1 for a 1-frame shot).
- * - Long shots (> 4.5 s, e.g. 9–15 s multi-beat animated cards) receive evenly-spaced interior frames (~every 2 s,
- *   starting ~0.25 s after onset so blank intros are caught) using spare tile budget inside `maxTiles`.
+ * - Short non-card shots (<= 4.5 s) keep the classic 2 frames (start + end, or 1 for a 1-frame shot).
+ * - Animated cards (>= 2.0 s) and long shots (> 4.5 s) receive evenly-spaced interior frames (~every 2 s,
+ *   starting ~0.25 s after onset so blank intros are caught) inside `maxTiles`, reserving up to 12 tiles
+ *   for animated cards even when 32 shots fill the base budget.
  */
 export function sampleShotFrames(
-  plan: { fps: number; shots: { at: number; dur: number }[] },
+  plan: { fps: number; shots: { at: number; dur: number; animated?: boolean }[] },
   maxTiles = MAX_VISION_SHEETS * COLS * ROWS,
 ): ShotFrameSample {
   const { fps, shots } = plan;
@@ -168,26 +175,65 @@ export function sampleShotFrames(
     return len === 1 ? 1 : 2;
   });
   const baseTotal = baseCounts.reduce((acc, c) => acc + c, 0);
+  const denseEnabled = !Number.isFinite(maxTiles) || maxTiles > 0;
   const finiteBudget = Number.isFinite(maxTiles) ? Math.max(baseTotal, Math.floor(maxTiles)) : Infinity;
-  const spare = Number.isFinite(finiteBudget) ? Math.max(0, finiteBudget - baseTotal) : Infinity;
+  let spare = !denseEnabled ? 0 : Number.isFinite(finiteBudget) ? Math.max(0, finiteBudget - baseTotal) : Infinity;
 
   const wantedExtra = shots.map((s, i) => {
-    if (baseCounts[i]! < 2 || s.dur <= DENSE_SHOT_MIN_S) return 0;
+    if (!denseEnabled || baseCounts[i]! < 2) return 0;
+    const minS = s.animated ? DENSE_CARD_MIN_S : DENSE_SHOT_MIN_S;
+    if (s.animated ? s.dur < minS : s.dur <= minS) return 0;
     const totalWanted = Math.min(DENSE_SHOT_MAX_TILES, Math.max(3, Math.ceil(s.dur / DENSE_SHOT_STEP_S) + 1));
     return totalWanted - 2;
   });
-  const totalWantedExtra = wantedExtra.reduce((acc, e) => acc + e, 0);
 
-  const counts = baseCounts.map((base, i) => {
-    const want = wantedExtra[i]!;
-    if (!want || spare <= 0) return base;
-    if (!Number.isFinite(spare) || totalWantedExtra <= spare) return base + want;
-    const share = Math.max(1, Math.floor((want * spare) / totalWantedExtra));
-    return base + Math.min(want, share);
-  });
+  // Reserve interior tiles for animated cards >= 2.0s even when shots >= 32 (spare === 0) by trimming middle non-card shots from 2 -> 1.
+  const cardWantedExtra = wantedExtra.reduce((acc, e, i) => acc + (shots[i]?.animated ? e : 0), 0);
+  const cardReserve = Math.min(CARD_RESERVED_TILES, cardWantedExtra);
+  if (denseEnabled && Number.isFinite(spare) && cardReserve > spare) {
+    let need = cardReserve - spare;
+    // Trim interior non-card multi-frame shots first, preserving opening/closing 3 shots when possible.
+    const trimOrder: number[] = [];
+    for (let i = 3; i < shots.length - 3; i++) if (!shots[i]?.animated && baseCounts[i]! > 1) trimOrder.push(i);
+    for (let i = 0; i < Math.min(3, shots.length); i++) if (!shots[i]?.animated && baseCounts[i]! > 1) trimOrder.push(i);
+    for (let i = Math.max(3, shots.length - 3); i < shots.length; i++) if (!shots[i]?.animated && baseCounts[i]! > 1) trimOrder.push(i);
+    for (const idx of trimOrder) {
+      if (need <= 0) break;
+      baseCounts[idx] = 1;
+      spare++;
+      need--;
+    }
+  }
+
+  const counts: number[] = [...baseCounts];
+  // Allocate spare tiles to animated cards first so they are never starved, then share remaining spare with long non-card shots.
+  const allocate = (indices: number[]) => {
+    if (!indices.length || spare <= 0) return;
+    const totalWant = indices.reduce((acc, i) => acc + wantedExtra[i]!, 0);
+    if (!totalWant) return;
+    let used = 0;
+    for (const i of indices) {
+      const want = wantedExtra[i]!;
+      const add = !Number.isFinite(spare) || totalWant <= spare ? want : Math.min(want, Math.max(1, Math.floor((want * spare) / totalWant)));
+      counts[i] = counts[i]! + add;
+      used += add;
+    }
+    if (Number.isFinite(spare)) spare = Math.max(0, spare - used);
+  };
+  allocate(shots.map((_, i) => i).filter((i) => shots[i]?.animated && wantedExtra[i]! > 0));
+  allocate(shots.map((_, i) => i).filter((i) => !shots[i]?.animated && wantedExtra[i]! > 0));
 
   if (Number.isFinite(finiteBudget)) {
     let over = counts.reduce((acc, c) => acc + c, 0) - finiteBudget;
+    for (let i = counts.length - 1; over > 0 && i >= 0; i--) {
+      if (shots[i]?.animated) continue;
+      const canDrop = counts[i]! - baseCounts[i]!;
+      if (canDrop > 0) {
+        const drop = Math.min(canDrop, over);
+        counts[i] = counts[i]! - drop;
+        over -= drop;
+      }
+    }
     for (let i = counts.length - 1; over > 0 && i >= 0; i--) {
       const canDrop = counts[i]! - baseCounts[i]!;
       if (canDrop > 0) {
@@ -515,12 +561,34 @@ export function fixAudioIssues(
     let count = 0;
     for (const { tid, idx } of targets) {
       ensureCloned(tid);
-      const item = tracks[tid]!.items[idx] as (Item & { gain_db?: number }) | undefined;
+      const item = tracks[tid]!.items[idx] as (Item & { gain_db?: number; keys?: Partial<Record<KeyProp, Key[]>> }) | undefined;
       if (!item) continue;
+      const gainKeys = item.keys?.gain_db;
+      if (Array.isArray(gainKeys) && gainKeys.length > 0) {
+        let keyChanged = false;
+        const nextKeys: Key[] = gainKeys.map(([f, v, ease]) => {
+          const baseV = typeof v === "number" && Number.isFinite(v) ? v : 0;
+          const nextV = clampGain(baseV + deltaDb);
+          if (nextV !== baseV) keyChanged = true;
+          return (ease !== undefined ? [f, nextV, ease] : [f, nextV]) as Key;
+        });
+        const rawGain = item.gainDb ?? item.gain_db;
+        const cur = typeof rawGain === "number" && Number.isFinite(rawGain) ? rawGain : undefined;
+        const nextStatic = cur !== undefined ? clampGain(cur + deltaDb) : undefined;
+        const staticChanged = cur !== undefined && nextStatic !== cur;
+        if (keyChanged || staticChanged) {
+          item.keys = { ...item.keys, gain_db: nextKeys };
+          if (nextStatic !== undefined) item.gainDb = nextStatic;
+          delete item.gain_db;
+          count++;
+          changed = true;
+        }
+        continue;
+      }
       const rawGain = item.gainDb ?? item.gain_db;
       const cur = typeof rawGain === "number" && Number.isFinite(rawGain) ? rawGain : 0;
       const next = clampGain(cur + deltaDb);
-      if (next !== cur || item.gain_db !== undefined) {
+      if (next !== cur) {
         item.gainDb = next;
         delete item.gain_db;
         count++;
@@ -647,9 +715,11 @@ export function pictureShots(tl: Timeline): PictureShot[] {
     if (!tr || tr.hidden) return [];
     return tr.items.filter((i) => i.enabled !== false && hasPicture(i.src));
   });
+  const opaqueOverlays = overlays.filter((i) => !tl.sources[i.src] || isOpaqueFullFrame(tl, i as RenderItem));
+  const partialOverlays = overlays.filter((i) => tl.sources[i.src] && !isOpaqueFullFrame(tl, i as RenderItem));
   const overlaySet = new Set(overlays);
   const v1 = tl.tracks.V1.items.filter((i) => i.enabled !== false && hasPicture(i.src));
-  const top = [...overlays, ...v1];
+  const top = [...opaqueOverlays, ...v1, ...partialOverlays];
   const edges = [...new Set(top.flatMap((i) => [i.rec, i.rec + i.len]))].sort((a, b) => a - b);
   const out: (PictureShot & { item: object })[] = [];
   for (let k = 0; k + 1 < edges.length; k++) {
@@ -792,7 +862,7 @@ export function critiquePrompt(i: CritiqueInput): { system: string; user: string
     ? `${i.totalShots} shots (showing ${i.shotNumbers!.length} stratified shots: opening, closing, anomalies, and evenly spaced checkpoints)`
     : `${i.shots.length} shots`;
   parts.push(`The cut: ${i.seconds.toFixed(1)} s, ${countLabel}, ${i.song ? "cut to a song" : "with the footage's own sound"}. Its shots, by number:\n${i.shots.join("\n")}`);
-  const dense = Boolean(i.tileCounts?.length === i.shots.length && i.tileCounts.some((c) => c > 2));
+  const dense = Boolean(i.tileCounts?.length === i.shots.length && i.tileCounts.some((c) => c !== 2));
   if (dense) {
     const tilesPerSheet = COLS * ROWS;
     const flat: { shotNum: number; timeS?: number }[] = [];
@@ -875,7 +945,7 @@ export function parseCritique(text: string, shots: number | { at: number; dur: n
 interface LookCut {
   fps: number;
   landscape: boolean;
-  shots: { at: number; dur: number }[];
+  shots: { at: number; dur: number; animated?: boolean }[];
   lines: string[];
   song: boolean;
   shown?: (IndexShot | undefined)[];
@@ -935,7 +1005,7 @@ async function look(
     const sampled = sampleShotFrames({ fps: cut.fps, shots: sampledShots }, MAX_VISION_SHEETS * COLS * ROWS);
     const sheets = await cutSheets(videoFile, sampled.frames, cut.landscape, dir, MAX_VISION_SHEETS);
     const images = await Promise.all(sheets.map(async (f) => ({ jpegBase64: (await readFile(f)).toString("base64") })));
-    const dense = sampled.counts.some((c) => c > 2);
+    const dense = sampled.counts.some((c) => c !== 2);
     const { system, user } = critiquePrompt({
       brief: edit.brief,
       workspace: await workspaceSetup(edit, 6000),
@@ -1096,7 +1166,11 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
       notes: [...baseNotes, ...audioFixed.notes],
       due: 2,
     });
-    enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, "preview", job.actor, true, "edit_jobs");
+    if (cleanDraft.symbolic?.generator === "plan_render" && !cleanDraft.symbolic.materialized && saved?.plan) {
+      const manifest = buildPlanClosedManifest(audioFixed.timeline, saved.plan, { variant, recipeRef: "shots.json" });
+      await writeClosedManifest(draftManifestPath(edit.id, variant), manifest);
+    }
+    enqueueJob(libraryDb(), edit.workspaceId, `${edit.id}:${variant}`, soundDue(edit) ? "sound" : "preview", job.actor, true, "edit_jobs");
     return true;
   };
   const checked = (c: Critique | undefined) => (found.length ? withFound(c ?? { ok: true, fails: [], round }, found, cut.shots, cut.fps) : c);
@@ -1126,6 +1200,8 @@ export async function critiqueStep({ edit, job, variant, signal }: StepContext):
   }
   const verdict = checked(c);
   if (!critiqueOnly && round === 1 && verdict && !verdict.ok && saved && saved.round !== 2) {
+    // Visuals passed and only deterministic audio QC failed: fix audio directly without re-running plan-fix LLM.
+    if (c.ok && (await tryAudioFix(d.timeline, d.notes))) return;
     let fixed: { plan: EditPlan; notes: string[] } | null;
     try {
       fixed = await fixPlannedCut(edit, job.actor!, variant, saved, verdict, signal);

@@ -31,6 +31,7 @@ import { nleBridgeApp } from "./editor/nle-bridge";
 import { editStepsApp } from "./editor/steps";
 import { foldersApp } from "./folders";
 import { editorStepsAtRisk, releaseRunningSteps, startEditorWorker } from "./editor/worker";
+import { sandboxRendersAtRisk } from "./editor/sandbox/pipeline";
 import { serverWorkApp } from "./work/server-work-routes";
 import { serverUpdateApp } from "./server-update";
 import { migrateOwnerChoices, settleServerWork } from "./work/server-work";
@@ -377,7 +378,7 @@ app.get("/api/health", (c) =>
     // assistant's go on over a restart: lib/mac-claude.ts), and renders, voice enhances, caption jobs, and the
     // library's and the AI Editor's jobs running here (a restart would start them again from the beginning)
     answering: answersAtRisk(),
-    working: exportsAtRisk() + enhancesAtRisk() + captionJobsAtRisk() + libraryJobsAtRisk() + editorStepsAtRisk() + animatorWritesAtRisk(),
+    working: exportsAtRisk() + enhancesAtRisk() + captionJobsAtRisk() + libraryJobsAtRisk() + editorStepsAtRisk() + animatorWritesAtRisk() + sandboxRendersAtRisk(),
     rssMb: Math.round(process.memoryUsage().rss / 1048576),
   }),
 );

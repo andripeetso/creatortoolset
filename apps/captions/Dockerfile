@@ -70,6 +70,8 @@ ENV PORT=3000
 ENV DATA_DIR=/data
 # fontconfig/libass cache must land somewhere writable when the root fs is read-only
 ENV XDG_CACHE_HOME=/tmp/.cache
+ENV XDG_CONFIG_HOME=/tmp/.config
+ENV XDG_DATA_HOME=/tmp/.local/share
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ENV CT_CHROME_NO_SANDBOX=1
 RUN mkdir -p /data && chown node:node /data

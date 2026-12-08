@@ -1,5 +1,10 @@
 import { SANDBOX_MODES, SANDBOX_TOOL_DESCRIPTION, type SandboxRecipe } from "../../contracts/sandbox";
 import { runRenderSandbox } from "../editor/sandbox/pipeline";
+import { readEdit } from "../editor/store";
+import { currentWorkspaceId } from "../lib/workspace-scope";
+import { workspacePermissionsOf } from "../lib/workspaces";
+import { homeOf } from "../library/access";
+import { mayChange, mayUse, type SessionUser } from "../users";
 import { ToolError, type ToolModule } from "./types";
 
 /**
@@ -45,6 +50,32 @@ export const sandboxTools: ToolModule = {
   ],
   handlers: {
     render_sandbox: async (a, ctx) => {
+      const rawUser = ctx.user;
+      if (!rawUser || rawUser.role === "visitor" || rawUser.viewOnly) {
+        throw new ToolError("Forbidden (403): view-only sessions cannot run render_sandbox.");
+      }
+      const user: SessionUser = {
+        ...rawUser,
+        cloud: rawUser.cloud ?? false,
+        off: rawUser.off ?? [],
+      };
+      const editId = typeof a.edit_id === "string" && a.edit_id.trim() ? a.edit_id.trim() : undefined;
+      const stageOnly = a.stage_only === true;
+      const fileToReview = !stageOnly && a.file_to_review !== false;
+      const existingEdit = editId ? readEdit(editId) : null;
+      const wsId =
+        existingEdit?.projectId ??
+        existingEdit?.workspaceId ??
+        (await currentWorkspaceId(user).catch(() => undefined)) ??
+        homeOf(user.username);
+      const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
+      if (!mayUse(user, "editor", wsPerms) || !mayChange(user, "editor", wsPerms)) {
+        throw new ToolError("Forbidden (403): you do not have permission to edit in the AI Editor for this workspace.");
+      }
+      if (fileToReview && !mayChange(user, "review", wsPerms)) {
+        throw new ToolError("Forbidden (403): you do not have permission to file renders into Review for this workspace.");
+      }
+
       const rawRecipe = a.recipe;
       if (!rawRecipe || typeof rawRecipe !== "object" || Array.isArray(rawRecipe)) {
         throw new ToolError("Pass a `recipe` object specifying `mode` and render inputs.");
@@ -67,14 +98,14 @@ export const sandboxTools: ToolModule = {
       const assets = Array.isArray(a.assets) ? a.assets.filter((x): x is string => typeof x === "string") : undefined;
       try {
         const res = await runRenderSandbox({
-          actor: ctx.user.username,
-          ...(typeof a.edit_id === "string" && a.edit_id.trim() ? { editId: a.edit_id.trim() } : {}),
+          actor: user.username,
+          ...(editId ? { editId } : {}),
           ...(typeof a.variant === "string" && a.variant.trim() ? { variant: a.variant.trim() } : {}),
           ...(typeof a.title === "string" && a.title.trim() ? { title: a.title.trim() } : {}),
           ...(assets?.length ? { assets } : {}),
           recipe,
-          stageOnly: a.stage_only === true,
-          fileToReview: a.file_to_review !== false,
+          stageOnly,
+          fileToReview,
         });
         return {
           staged: res.staged,

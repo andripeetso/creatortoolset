@@ -393,7 +393,7 @@ const cardButton = "inline-flex h-8 min-w-0 items-center justify-center gap-1.5 
 type Act = { label: string; icon?: typeof Copy; on: () => void; off?: boolean; title?: string; red?: boolean };
 const acts = (...a: (Act | false | null | undefined)[]) => a.filter((x): x is Act => !!x);
 type MenuLine = ComponentType<{ disabled?: boolean; title?: string; onSelect?: () => void; className?: string; children?: ReactNode }>;
-const EXPORT_LABEL = { otio: "Timeline (.otio)", fcpxml: "Final Cut (.fcpxml)", edl: "Any editor (.edl)", zip: "All of them (.zip)" } as const;
+const EXPORT_LABEL = { otio: "Timeline (.otio)", fcpxml: "Final Cut (.fcpxml)", xml: "Premiere (.xml)", edl: "Any editor (.edl)", zip: "All of them (.zip)" } as const;
 
 function PreviewVideo({ pv, onDuration }: { pv: ReviewPreview; onDuration?: (seconds: number) => void }) {
   const server = `/api/review/assets/${pv.assetId}/v/${pv.n}/play`;
@@ -544,6 +544,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
     }
   };
   const review = () => run(async () => onEdit(await reviewDraft(e.id, n)));
+  const symbolicTrackWhy = "Open in Editor to materialize editable tracks first";
   const groups = [
     acts(
       !!pv && editable && { label: "Revise from comments", icon: MessageSquareText, off: !idle || hasLocals, on: () => void revise(),
@@ -551,16 +552,16 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
       !!pv && editable && { label: "Send to Review again", icon: Send, off: !idle || nothing || hasLocals, on: () => void review(), title: hasLocals ? localWhy : undefined },
       // a run or a revise took the place of a cut the person made by hand: that cut is kept, and comes back here
       !!d?.handCut && editable && { label: "Restore your cut", icon: RotateCcw, off: !!job, on: () => void run(async () => onEdit(await restoreCut(e.id, n))), title: "The cut made by hand, in place of this one made after it" },
-      e.animation !== null && !!(e.animation || e.style?.animation) && editable && { label: "Make the cards again", off: !!job, on: () => void run(async () => onEdit(await makeCardsAgain(e.id, n))) },
+      e.animation !== null && !!(e.animation || e.style?.animation) && editable && { label: "Make the cards again", off: !!job || isSymbolic, on: () => { if (!isSymbolic) void run(async () => onEdit(await makeCardsAgain(e.id, n))); }, title: isSymbolic ? symbolicTrackWhy : undefined },
     ),
     acts(
       !!editor && { label: `Open in ${editor.name}`, icon: MonitorPlay, off: postHeld || hasLocals || !d || opening, on: openIn, title: hasLocals ? localWhy : isSymbolic ? symbolicWhy : undefined },
-      editor?.id === "resolve-studio" && editable && { label: "Take back from Resolve", icon: Upload, off: !idle, on: () => void takeBack(), title: "The timeline Open in Resolve made, as you left it in Resolve: its cuts become the next version" },
-      editable && { label: "Import a changed timeline…", icon: Upload, off: !idle, on: () => sentBack.current?.click(),
-        title: "A timeline you changed in Resolve, Premiere or Final Cut, exported as OTIO, FCPXML, XML or EDL: its cuts become the next version" },
+      editor?.id === "resolve-studio" && editable && { label: "Take back from Resolve", icon: Upload, off: !idle || isSymbolic, on: () => { if (!isSymbolic) void takeBack(); }, title: isSymbolic ? symbolicTrackWhy : "The timeline Open in Resolve made, as you left it in Resolve: its cuts become the next version" },
+      editable && { label: "Import a changed timeline…", icon: Upload, off: !idle || isSymbolic, on: () => { if (!isSymbolic) sentBack.current?.click(); },
+        title: isSymbolic ? symbolicTrackWhy : "A timeline you changed in Resolve, Premiere or Final Cut, exported as OTIO, FCPXML, XML or EDL: its cuts become the next version" },
     ),
     acts(
-      editable && { label: "Duplicate", icon: Copy, off: !d, on: () => void duplicate() },
+      editable && { label: "Duplicate", icon: Copy, off: !d || isSymbolic, on: () => { if (!isSymbolic) void duplicate(); }, title: isSymbolic ? symbolicTrackWhy : undefined },
       editable && { label: "Rename", icon: Pencil, on: () => void rename() },
       editable && { label: "Delete", icon: Trash2, red: true, on: () => void remove() },
     ),
@@ -679,7 +680,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {pv && <DropdownMenuItem asChild><a href={`/api/review/assets/${pv.assetId}/v/${pv.n}/download`} download>Video (.mp4)</a></DropdownMenuItem>}
-              {(["otio", "fcpxml", "edl", "zip"] as const).map((f) => {
+              {(["otio", "fcpxml", "xml", "edl", "zip"] as const).map((f) => {
                 const blocked = postHeld || hasLocals;
                 if (isSymbolic && !blocked) {
                   return (
@@ -698,7 +699,7 @@ function VersionCard({ e, n, d, state, editor, editable, panelFailedJobId, heade
                 return (
                   <DropdownMenuItem key={f} disabled={blocked} asChild={!blocked} title={hasLocals ? localWhy : undefined}>
                     {blocked ? <span>{EXPORT_LABEL[f]}</span> : (
-                      <a href={exportUrl(e.id, n, f)} download title={(f === "otio" ? gapsLine(d?.exportGaps, "resolve") : f === "fcpxml" ? gapsLine(d?.exportGaps, "final-cut") : f === "edl" ? "Cuts and timecodes for any editor, with the speaker's voice: no framing, effects or music" : null) ?? undefined}>{EXPORT_LABEL[f]}</a>
+                      <a href={exportUrl(e.id, n, f)} download title={(f === "otio" ? gapsLine(d?.exportGaps, "resolve") : f === "fcpxml" ? gapsLine(d?.exportGaps, "final-cut") : f === "xml" ? gapsLine(d?.exportGaps, "premiere") : f === "edl" ? "Cuts and timecodes for any editor, with the speaker's voice: no framing, effects or music" : null) ?? undefined}>{EXPORT_LABEL[f]}</a>
                     )}
                   </DropdownMenuItem>
                 );

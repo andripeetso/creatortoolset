@@ -577,6 +577,51 @@ describe("arrangeTimelineSections", () => {
     expect(movedSecondHalf.path![0]).toMatchObject({ t: 0, x: 0.5 });
     expect(movedSecondHalf.path!.some((p) => Math.abs(p.t - 3) < 0.01 && Math.abs(p.x - 0.9) < 0.01)).toBe(true);
   });
+
+  it("clears stale A2 keys.gain_db when speechSpans is empty and clears tl.reframe when switching V1 away from fill", () => {
+    const tl = makeTimeline({
+      reframe: { mode: "speaker", aspect: "9:16" } as unknown as Timeline["reframe"],
+      sources: {
+        cam: { versionId: "cam", name: "Camera", fps: 30, tc: 0, dur: 600, w: 1920, h: 1080 },
+        song: { versionId: "song", name: "Music", fps: 30, tc: 0, dur: 600, w: 0, h: 0 },
+      },
+      tracks: {
+        V1: { name: "V1", items: [{ src: "cam", in: 0, len: 180, rec: 0, frame: "fill" }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "A1", items: [] },
+        A2: {
+          name: "A2",
+          items: [
+            {
+              src: "song",
+              in: 0,
+              len: 180,
+              rec: 0,
+              gainDb: -12,
+              keys: {
+                gain_db: [
+                  [0, -12, "linear"],
+                  [60, -24, "linear"],
+                  [120, -12, "linear"],
+                ],
+              },
+            } as unknown as Item,
+          ],
+        },
+        A3: { name: "A3", items: [] },
+      },
+    });
+
+    // No A1 speech spans -> stale ducking keyframes on A2 must be stripped
+    const mixed = mixTimelineAudio(tl, { preset: "voice_first", duckMusic: true });
+    const a2Item = mixed.timeline.tracks.A2.items[0] as Item & { keys?: { gain_db?: unknown } };
+    expect(a2Item.keys?.gain_db).toBeUndefined();
+
+    // Switching V1 away from "fill" to "fit" -> stale tl.reframe metadata must be cleared
+    const reframed = reframeTimeline(tl, { mode: "fit", tracks: ["V1"] });
+    expect(reframed.timeline.tracks.V1.items[0]!.frame).toBe("fit");
+    expect(reframed.timeline.reframe).toBeUndefined();
+  });
 });
 
 describe("MCP intent tool registration and work-prefs schema", () => {

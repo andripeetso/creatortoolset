@@ -7,6 +7,7 @@ export function resolveFontsDir(): string | null {
     path.resolve(process.cwd(), "public/fonts"),
     path.resolve(import.meta.dirname, "public/fonts"),
     path.resolve(import.meta.dirname, "../public/fonts"),
+    path.resolve(process.cwd(), "dist/public/fonts"),
     "/app/dist/public/fonts",
     "/app/public/fonts",
   ];

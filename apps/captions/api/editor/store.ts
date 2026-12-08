@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { copyFile, link, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { isLanguage } from "../../contracts/voice";
@@ -303,7 +303,7 @@ export interface DraftFile {
 }
 
 /** A draft's name: a version (v1…) or a moment of a long recording (m1…m20, moments.ts). Nothing else is a file name here. */
-const DRAFT = /^(v[1-9]|m[1-9]\d?)$/;
+export const DRAFT = /^(v[1-9]|m[1-9]\d?)$/;
 
 export const draftRev = (id: string, name: string): number => (DRAFT.test(name) ? rawFileRev(path.join(editDir(id), "drafts", `${name}.json`)) : 0);
 
@@ -331,6 +331,7 @@ const MAX_HISTORY_FILED = 20;
  * When `opts.expectedRev` is provided, throws `VersionConflictError(currentRev)` if the draft on disk has moved on.
  */
 export async function saveDraft(id: string, name: string, d: DraftFile, opts?: { expectedRev?: number }): Promise<void> {
+  if (!DRAFT.test(name)) throw new Error(`Invalid draft name: ${name}`);
   const dir = path.join(editDir(id), "drafts");
   await mkdir(dir, { recursive: true });
   const cur = path.join(dir, `${name}.json`);
@@ -404,11 +405,32 @@ export async function restoreRevision(id: string, name: string, n: number, opts?
 }
 
 /** Writes what a step learned about a draft into it, with no new revision: the cut is the same (critique.ts). */
-export const markDraft = (id: string, name: string, d: DraftFile) => {
+export const markDraft = async (id: string, name: string, d: DraftFile) => {
+  if (!DRAFT.test(name)) throw new Error(`Invalid draft name: ${name}`);
   const cur = path.join(editDir(id), "drafts", `${name}.json`);
   const currentRev = rawFileRev(cur);
-  return writeJsonAtomic(cur, { ...d, rev: currentRev });
+  await writeJsonAtomic(cur, { ...d, rev: currentRev });
 };
+
+/** Synchronous atomic `markDraft` for non-async callers (e.g. `cancelPendingMaterialize`, `stopEdit`) to prevent blind async overwrite races. */
+export function markDraftSync(id: string, name: string, d: DraftFile): void {
+  if (!DRAFT.test(name)) throw new Error(`Invalid draft name: ${name}`);
+  const cur = path.join(editDir(id), "drafts", `${name}.json`);
+  const currentRev = rawFileRev(cur);
+  mkdirSync(path.dirname(cur), { recursive: true });
+  const tmp = `${cur}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ ...d, rev: currentRev }));
+    renameSync(tmp, cur);
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore cleanup error */
+    }
+    throw e;
+  }
+}
 
 /**
  * The timeline a Review version was rendered from (filed/<video>.<n>.json): what that version's timeline in Review

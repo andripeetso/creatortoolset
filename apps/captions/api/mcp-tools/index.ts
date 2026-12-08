@@ -326,7 +326,7 @@ export const UNIFIED_DEF_OVERRIDES: Readonly<Record<string, Partial<ToolDef>>> =
   },
   sfx_add: {
     description:
-      "Unified sound-effects tool: (1) Place SFX on an edit version by passing edit, version (or draft), and sounds: [{at, prompt, seconds?, gain?}] (reuses matching library sounds or generates new ones; pass render: false to stage before editor_render); OR (2) Find and import free CC0 sound effects into the Media Library's Sound effects folder by passing type, words, and count (without edit/sounds, or with mode: 'find').",
+      "Unified sound-effects tool: (1) Place SFX on an edit version by passing edit, version (or draft), and sounds: [{at, prompt, seconds?, gain? (dB, -40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}] (reuses matching library sounds or generates new ones; pass render: false to stage before editor_render); OR (2) Find and import free CC0 sound effects into the Media Library's Sound effects folder by passing type, words, and count (without edit/sounds, or with mode: 'find').",
     inputSchema: {
       type: "object",
       properties: {
@@ -334,14 +334,17 @@ export const UNIFIED_DEF_OVERRIDES: Readonly<Record<string, Partial<ToolDef>>> =
         version: { type: "string", description: "Version/draft name when placing SFX (e.g. v1; aliases: draft, variant)" },
         sounds: {
           type: "array",
-          description: "Timeline SFX placements: [{at (seconds on cut), prompt, seconds?, gain? (dB, default -12)}]",
+          description: "Timeline SFX placements: [{at (seconds on cut), prompt, seconds?, gain? (dB, -40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true), align?, normalize?, raw_gain?}]",
           items: {
             type: "object",
             properties: {
               at: { type: "number" },
               prompt: { type: "string" },
               seconds: { type: "number" },
-              gain: { type: "number" },
+              gain: { type: "number", minimum: -40, maximum: 30, description: "Gain in dB (-40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true)" },
+              align: { type: "string", enum: ["onset", "start"], description: "Align sound onset (default) or clip start to `at`" },
+              normalize: { type: "boolean", description: "Force RMS/peak normalization even when explicit gain is supplied" },
+              raw_gain: { type: "boolean", description: "Bypass automatic RMS/peak normalization and apply gain directly (-40..30 dB)" },
             },
             required: ["at", "prompt"],
           },

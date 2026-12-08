@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import { copyFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -21,7 +21,6 @@ import {
   type Track,
 } from "../../contracts/editor";
 import type { FramingMode } from "../../contracts/editor-policy";
-import { env } from "../lib/env";
 import { announce } from "../lib/sync";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
@@ -41,10 +40,12 @@ import { localFiles } from "./preview";
 import { wordsFor } from "./revise";
 import { SFX_DB, SFX_TRACKS, type SfxTrackId } from "./sfx";
 import {
+  DRAFT,
   draftRev,
   editDir,
   markDraft,
   readDraft,
+  readEdit,
   readStep,
   saveDraft,
   saveFiled,
@@ -103,8 +104,12 @@ export interface BakedClipOutput {
   fps?: number;
 }
 
-function fileContentRev(absPath: string): string {
-  return createHash("sha256").update(readFileSync(absPath)).digest("hex").slice(0, 12);
+async function fileContentRev(absPath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(absPath)) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex").slice(0, 12);
 }
 
 /**
@@ -147,10 +152,13 @@ function splicePlateIntoV1(
 export interface DecomposeManifestOptions {
   editId?: string;
   variant?: string;
+  workspaceId?: string;
   existingTimeline?: Timeline;
   framingMode?: FramingMode;
   manifestRef?: string;
   signal?: AbortSignal;
+  /** Optional callback tracking newly written baked files so callers can clean them up on abort/failure. */
+  onCreatedFile?: (absPath: string) => void;
   /** Optional custom clip baker (used by tests or external renderers); returns relative file path under the edit dir. */
   bakeClip?: (sym: ClosedSymbol, manifest: ClosedManifest) => Promise<BakedClipOutput>;
   /** Optional library source resolver override (used by tests without a seeded SQLite library). */
@@ -292,15 +300,24 @@ function resolveLibrarySource(
     if (custom) return { ...custom };
   }
 
-  try {
-    const row = libraryDb()
-      .prepare("SELECT a.title, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
-      .get(srcId) as { title: string; probe: string | null } | undefined;
-    if (row?.probe) {
-      return sourceOf(srcId, row.title, JSON.parse(row.probe) as ProbeSummary);
+  const workspaceId = opts?.workspaceId ?? (opts?.editId ? readEdit(opts.editId)?.workspaceId : undefined);
+  if (workspaceId) {
+    try {
+      const row = libraryDb()
+        .prepare(
+          `SELECT a.title, v.probe
+           FROM asset_versions v
+           JOIN assets a ON a.id = v.asset_id
+           JOIN libraries l ON l.id = a.library_id
+           WHERE v.id = ? AND l.workspace_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+        )
+        .get(srcId, workspaceId) as { title: string; probe: string | null } | undefined;
+      if (row?.probe) {
+        return sourceOf(srcId, row.title, JSON.parse(row.probe) as ProbeSummary);
+      }
+    } catch {
+      /* library db may be unavailable in pure unit tests */
     }
-  } catch {
-    /* library db may be unavailable in pure unit tests */
   }
 
   const isAudio = AUDIO_KINDS.has(sym.kind);
@@ -318,24 +335,23 @@ function resolveLibrarySource(
 
 /**
  * Resolves the `ClosedManifest` for a draft: first checks `drafts/<variant>.manifest.json`, then falls back
- * to `draft.symbolic.manifestRef` confined to the edit directory or `$DATA_DIR`.
+ * to `draft.symbolic.manifestRef` confined strictly to `editDir(editId)`.
  */
 export function resolveManifestForDraft(
   editId: string,
   variant: string,
   draft: Pick<DraftFile, "symbolic"> | null = readDraft(editId, variant),
 ): ClosedManifest | null {
+  if (!DRAFT.test(variant)) return null;
   const direct = readClosedManifest(draftManifestPath(editId, variant));
   if (direct) return direct;
   const ref = draft?.symbolic?.manifestRef;
   if (!ref || path.isAbsolute(ref)) return null;
-  for (const rootDir of [editDir(editId), env.dataDir]) {
-    const candidate = path.resolve(rootDir, ref);
-    const rel = path.relative(rootDir, candidate);
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      const loaded = readClosedManifest(candidate);
-      if (loaded) return loaded;
-    }
+  const rootDir = editDir(editId);
+  const candidate = path.resolve(rootDir, ref);
+  const rel = path.relative(rootDir, candidate);
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return readClosedManifest(candidate);
   }
   return null;
 }
@@ -398,6 +414,9 @@ export async function decomposeManifestToTimeline(
   );
   const sfxOccupied = new Map<SfxTrackId, Array<[number, number]>>(SFX_TRACKS.map((lane) => [lane, []]));
   const usedSourceKeys = new Set<string>();
+  const usedBakedPaths = new Set<string>();
+  const createdBakedFiles = new Set<string>();
+  const bakedPrefix = `baked/${variant}/`;
 
   const claimSourceKey = (base: string): string => {
     let key = base;
@@ -409,11 +428,23 @@ export async function decomposeManifestToTimeline(
     return key;
   };
 
+  const claimBakedRel = (baseStem: string, ext: string): string => {
+    const normalizedExt = ext.startsWith(".") ? ext : `.${ext}`;
+    const cleanBase = safeFileStem(baseStem);
+    let rel = `${bakedPrefix}${cleanBase}${normalizedExt}`;
+    let i = 2;
+    while (usedBakedPaths.has(rel)) {
+      rel = `${bakedPrefix}${cleanBase}-${i++}${normalizedExt}`;
+    }
+    usedBakedPaths.add(rel);
+    return rel;
+  };
+
   const bakeSymbol = async (
     sym: ClosedSymbol,
     startFrame: number,
     durationFrames: number,
-  ): Promise<{ srcKey: string; source: TimelineSource; inFrames: number }> => {
+  ): Promise<{ srcKey: string; source: TimelineSource; inFrames: number; durationFrames: number }> => {
     const isAudio = AUDIO_KINDS.has(sym.kind);
     const stem = safeFileStem(sym.id);
     const srcKey = claimSourceKey(`baked-${stem}`);
@@ -424,7 +455,7 @@ export async function decomposeManifestToTimeline(
       if (rev === undefined && opts.editId && baked.file) {
         try {
           const abs = safeEditFile(opts.editId, baked.file);
-          if (existsSync(abs) && statSync(abs).size > 0) rev = fileContentRev(abs);
+          if (existsSync(abs) && statSync(abs).size > 0) rev = await fileContentRev(abs);
         } catch {
           /* ignore non-local virtual test path */
         }
@@ -442,72 +473,84 @@ export async function decomposeManifestToTimeline(
         ...(rev !== undefined ? { rev } : {}),
       };
       sources[srcKey] = source;
-      return { srcKey, source, inFrames: 0 };
+      return { srcKey, source, inFrames: 0, durationFrames };
     }
 
     // Reuse pre-baked edit-relative layer asset (e.g. VP9+alpha WebM emitted by render_sandbox or animator)
     // Copy into baked/<variant>/<safeName> so both Web NLE and Mac Native Editor serve it via GET /:id/baked/:variant/:file
     if (opts?.editId && typeof sym.bakedAssetRef === "string" && sym.bakedAssetRef.trim()) {
       const rel = sym.bakedAssetRef.trim();
+      let abs: string | null = null;
       try {
-        const abs = safeEditFile(opts.editId, rel);
-        if (existsSync(abs) && statSync(abs).size > 0) {
-          const normRel = rel.replace(/\\/g, "/").replace(/^\.\//, "");
-          const bakedPrefix = `baked/${variant}/`;
-          let targetRel: string;
-          let targetAbs: string;
-          if (
-            normRel.startsWith(bakedPrefix) &&
-            !normRel.slice(bakedPrefix.length).includes("/") &&
-            /^[a-zA-Z0-9._-]+\.(mp4|webm|wav)$/.test(normRel.slice(bakedPrefix.length))
-          ) {
-            targetRel = normRel;
-            targetAbs = abs;
-          } else {
-            const rawExt = path.extname(normRel).toLowerCase();
-            const ext =
-              rawExt === ".webm" || rawExt === ".mp4" || rawExt === ".wav"
-                ? rawExt
-                : isAudio
-                  ? ".wav"
-                  : ".mp4";
-            const safeName = `${safeFileStem(srcKey.replace(/^baked-/, "")) || stem}${ext}`;
-            targetRel = `${bakedPrefix}${safeName}`;
-            targetAbs = path.join(editDir(opts.editId), targetRel);
-            await mkdir(path.dirname(targetAbs), { recursive: true });
-            await copyFile(abs, targetAbs);
-          }
-
-          const probed = await probe(targetAbs).catch(() => null);
-          const probedFps = probed?.fps && Number.isFinite(probed.fps) && probed.fps > 0 ? probed.fps : fps;
-          const probedW = isAudio ? 0 : (probed?.width && probed.width > 0 ? probed.width : width);
-          const probedH = isAudio ? 0 : (probed?.height && probed.height > 0 ? probed.height : height);
-          const inFrames =
-            typeof sym.inSec === "number" && Number.isFinite(sym.inSec) && sym.inSec > 0
-              ? Math.max(0, Math.round(sym.inSec * probedFps))
-              : 0;
-          const probedDur =
-            probed?.duration && Number.isFinite(probed.duration) && probed.duration > 0
-              ? Math.max(1, Math.round(probed.duration * probedFps))
-              : Math.max(1, durationFrames);
-          const isWebmAlpha = !isAudio && targetRel.toLowerCase().endsWith(".webm");
-          const source: TimelineSource = {
-            versionId: srcKey,
-            name: sym.label || sym.id,
-            fps: probedFps,
-            tc: 0,
-            dur: Math.max(probedDur, inFrames + durationFrames, 1),
-            w: probedW,
-            h: probedH,
-            file: targetRel,
-            ...(isWebmAlpha ? { alpha: true } : {}),
-            rev: fileContentRev(targetAbs),
-          };
-          sources[srcKey] = source;
-          return { srcKey, source, inFrames };
-        }
+        const candidate = safeEditFile(opts.editId, rel);
+        if (existsSync(candidate) && statSync(candidate).size > 0) abs = candidate;
       } catch {
         /* ignore unsafe path and fall through to master slice */
+      }
+      if (abs) {
+        const normRel = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+        let targetRel: string;
+        let targetAbs: string;
+        if (
+          normRel.startsWith(bakedPrefix) &&
+          !normRel.slice(bakedPrefix.length).includes("/") &&
+          /^[a-zA-Z0-9._-]+\.(mp4|webm|wav)$/.test(normRel.slice(bakedPrefix.length))
+        ) {
+          usedBakedPaths.add(normRel);
+          targetRel = normRel;
+          targetAbs = abs;
+        } else {
+          const rawExt = path.extname(normRel).toLowerCase();
+          const ext =
+            rawExt === ".webm" || rawExt === ".mp4" || rawExt === ".wav"
+              ? rawExt
+              : isAudio
+                ? ".wav"
+                : ".mp4";
+          targetRel = claimBakedRel(srcKey.replace(/^baked-/, "") || stem, ext);
+          targetAbs = path.join(editDir(opts.editId), targetRel);
+          await mkdir(path.dirname(targetAbs), { recursive: true });
+          await copyFile(abs, targetAbs);
+          createdBakedFiles.add(targetAbs);
+          opts.onCreatedFile?.(targetAbs);
+        }
+
+        const probed = await probe(targetAbs).catch(() => null);
+        const probedFps = probed?.fps && Number.isFinite(probed.fps) && probed.fps > 0 ? probed.fps : fps;
+        const probedW = isAudio ? 0 : (probed?.width && probed.width > 0 ? probed.width : width);
+        const probedH = isAudio ? 0 : (probed?.height && probed.height > 0 ? probed.height : height);
+        const rawInFrames =
+          typeof sym.inSec === "number" && Number.isFinite(sym.inSec) && sym.inSec > 0
+            ? Math.max(0, Math.round(sym.inSec * probedFps))
+            : 0;
+        const probedDur =
+          probed?.duration && Number.isFinite(probed.duration) && probed.duration > 0
+            ? Math.max(1, Math.round(probed.duration * probedFps))
+            : Math.max(1, Math.round((durationFrames * probedFps) / fps));
+        const inFrames = Math.min(rawInFrames, Math.max(0, probedDur - 1));
+        const availableSourceFrames = Math.max(1, probedDur - inFrames);
+        const maxTimelineFrames = Math.max(1, Math.floor((availableSourceFrames * fps) / probedFps));
+        const effectiveLen = Math.min(durationFrames, maxTimelineFrames);
+        if (inFrames !== rawInFrames || effectiveLen < durationFrames) {
+          warnings.push(
+            `Clamped baked layer "${sym.label || sym.id}" to probed asset duration (${probedDur} source frames @ ${probedFps}fps)`,
+          );
+        }
+        const isWebmAlpha = !isAudio && targetRel.toLowerCase().endsWith(".webm");
+        const source: TimelineSource = {
+          versionId: srcKey,
+          name: sym.label || sym.id,
+          fps: probedFps,
+          tc: 0,
+          dur: probedDur,
+          w: probedW,
+          h: probedH,
+          file: targetRel,
+          ...(isWebmAlpha ? { alpha: true } : {}),
+          rev: await fileContentRev(targetAbs),
+        };
+        sources[srcKey] = source;
+        return { srcKey, source, inFrames, durationFrames: effectiveLen };
       }
     }
 
@@ -520,9 +563,11 @@ export async function decomposeManifestToTimeline(
     }
 
     const sliceExt = isAudio ? "wav" : "mp4";
-    const sliceRel = `baked/${variant}/${stem}.${sliceExt}`;
+    const sliceRel = claimBakedRel(srcKey.replace(/^baked-/, "") || stem, sliceExt);
     const absOut = path.join(editDir(opts.editId), sliceRel);
     await mkdir(path.dirname(absOut), { recursive: true });
+    createdBakedFiles.add(absOut);
+    opts.onCreatedFile?.(absOut);
     let sliced = false;
     try {
       sliced = await runFfmpegSlice(
@@ -537,6 +582,7 @@ export async function decomposeManifestToTimeline(
       sliced = false;
     }
     if (!sliced || !existsSync(absOut) || statSync(absOut).size === 0) {
+      await rm(absOut, { force: true }).catch(() => {});
       const err = new Error(
         `Materialization failed: could not slice ${sym.id} from master (${resolvedMasterPath})`,
       ) as Error & { terminal?: boolean };
@@ -553,16 +599,16 @@ export async function decomposeManifestToTimeline(
       w: isAudio ? 0 : width,
       h: isAudio ? 0 : height,
       file: sliceRel,
-      rev: fileContentRev(absOut),
+      rev: await fileContentRev(absOut),
     };
     sources[srcKey] = source;
-    return { srcKey, source, inFrames: 0 };
+    return { srcKey, source, inFrames: 0, durationFrames };
   };
 
-  const tryExistingCardFile = (
+  const tryExistingCardFile = async (
     sym: ClosedSymbol,
     durationFrames: number,
-  ): { srcKey: string; source: TimelineSource } | null => {
+  ): Promise<{ srcKey: string; source: TimelineSource } | null> => {
     if (!opts?.editId || typeof sym.meta?.cardId !== "string") return null;
     const cardId = sym.meta.cardId.trim();
     if (!cardId || !/^[a-zA-Z0-9_-]+$/.test(cardId)) return null;
@@ -582,7 +628,7 @@ export async function decomposeManifestToTimeline(
             h: height,
             file: rel,
             ...(ext === "webm" ? { alpha: true } : {}),
-            rev: fileContentRev(abs),
+            rev: await fileContentRev(abs),
           };
           usedSourceKeys.add(srcKey);
         }
@@ -598,332 +644,355 @@ export async function decomposeManifestToTimeline(
   const opaqueV1Plates: MaterializedItem[] = [];
   let hasVoiceSymbol = false;
 
-  for (const sym of sortedSymbols) {
-    if (opts?.signal?.aborted) break;
-    const rawStart = Math.max(0, Math.round(sym.startFrame));
-    if (rawStart >= manifestDur) {
-      warnings.push(`Skipped out-of-range symbol ${sym.id} starting at frame ${rawStart} (>= ${manifestDur})`);
-      continue;
-    }
-    const startFrame = rawStart;
-    const rawEnd = startFrame + Math.max(1, Math.round(sym.durationFrames));
-    const endFrame = Math.min(manifestDur, rawEnd);
-    const durationFrames = Math.max(1, endFrame - startFrame);
-    if (rawEnd > manifestDur) {
-      warnings.push(`Clamped symbol ${sym.id} end frame from ${rawEnd} to ${manifestDur}`);
-    }
+  try {
+    for (const sym of sortedSymbols) {
+      if (opts?.signal?.aborted) break;
+      const rawStart = Math.max(0, Math.round(sym.startFrame));
+      if (rawStart >= manifestDur) {
+        warnings.push(`Skipped out-of-range symbol ${sym.id} starting at frame ${rawStart} (>= ${manifestDur})`);
+        continue;
+      }
+      const startFrame = rawStart;
+      const rawEnd = startFrame + Math.max(1, Math.round(sym.durationFrames));
+      const endFrame = Math.min(manifestDur, rawEnd);
+      const durationFrames = Math.max(1, endFrame - startFrame);
+      if (rawEnd > manifestDur) {
+        warnings.push(`Clamped symbol ${sym.id} end frame from ${rawEnd} to ${manifestDur}`);
+      }
 
-    // 1. Primary video base layer (V1): scene / cut
-    if (sym.kind === "scene" || sym.kind === "cut") {
-      if (sym.src && !sym.requiresBake) {
-        const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
-        sources[source.versionId] = source;
-        usedSourceKeys.add(source.versionId);
-        const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
-        const framing = frameForMode(source, width, height, framingMode);
-        const metaFraming: Partial<Pick<Item, "zoom" | "pan" | "tilt" | "focus" | "frame">> = {};
-        if (sym.meta) {
-          if (typeof sym.meta.zoom === "number" && Number.isFinite(sym.meta.zoom)) metaFraming.zoom = sym.meta.zoom;
-          if (typeof sym.meta.pan === "number" && Number.isFinite(sym.meta.pan)) metaFraming.pan = sym.meta.pan;
-          if (typeof sym.meta.tilt === "number" && Number.isFinite(sym.meta.tilt)) metaFraming.tilt = sym.meta.tilt;
-          if (sym.meta.focus && typeof sym.meta.focus === "object") metaFraming.focus = sym.meta.focus as Item["focus"];
-          if (
-            sym.meta.frame === "fill" ||
-            sym.meta.frame === "fit" ||
-            sym.meta.frame === "blur" ||
-            sym.meta.frame === "inset" ||
-            sym.meta.frame === "letterbox"
-          ) {
-            metaFraming.frame = sym.meta.frame;
+      // 1. Primary video base layer (V1): scene / cut
+      if (sym.kind === "scene" || sym.kind === "cut") {
+        if (sym.src && !sym.requiresBake) {
+          const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
+          sources[source.versionId] = source;
+          usedSourceKeys.add(source.versionId);
+          const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
+          const framing = frameForMode(source, width, height, framingMode);
+          const metaFraming: Partial<Pick<Item, "zoom" | "pan" | "tilt" | "focus" | "frame">> = {};
+          if (sym.meta) {
+            if (typeof sym.meta.zoom === "number" && Number.isFinite(sym.meta.zoom) && sym.meta.zoom > 0) {
+              metaFraming.zoom = Math.min(20, sym.meta.zoom);
+            }
+            if (typeof sym.meta.pan === "number" && Number.isFinite(sym.meta.pan)) {
+              metaFraming.pan = sym.meta.pan;
+            }
+            if (typeof sym.meta.tilt === "number" && Number.isFinite(sym.meta.tilt)) {
+              metaFraming.tilt = sym.meta.tilt;
+            }
+            if (sym.meta.focus && typeof sym.meta.focus === "object" && !Array.isArray(sym.meta.focus)) {
+              const fx = (sym.meta.focus as Record<string, unknown>).x;
+              const fy = (sym.meta.focus as Record<string, unknown>).y;
+              if (typeof fx === "number" && Number.isFinite(fx) && typeof fy === "number" && Number.isFinite(fy)) {
+                metaFraming.focus = {
+                  x: Math.max(0, Math.min(1, fx)),
+                  y: Math.max(0, Math.min(1, fy)),
+                };
+              }
+            }
+            if (
+              sym.meta.frame === "fill" ||
+              sym.meta.frame === "fit" ||
+              sym.meta.frame === "blur" ||
+              sym.meta.frame === "inset" ||
+              sym.meta.frame === "letterbox"
+            ) {
+              metaFraming.frame = sym.meta.frame;
+            }
           }
+          const item: MaterializedItem = {
+            src: source.versionId,
+            in: inFrames,
+            len: durationFrames,
+            rec: startFrame,
+            ...framing,
+            ...metaFraming,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, "V1").items.push(item);
+          nativeCount++;
+        } else {
+          const { srcKey, inFrames, durationFrames: bakedLen } = await bakeSymbol(sym, startFrame, durationFrames);
+          const item: MaterializedItem = {
+            src: srcKey,
+            in: inFrames,
+            len: bakedLen,
+            rec: startFrame,
+            baked: true,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, "V1").items.push(item);
+          bakedCount++;
         }
-        const item: MaterializedItem = {
-          src: source.versionId,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          ...framing,
-          ...metaFraming,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, "V1").items.push(item);
-        nativeCount++;
-      } else {
-        const { srcKey, inFrames } = await bakeSymbol(sym, startFrame, durationFrames);
+        continue;
+      }
+
+      // 2. Video overlays (V2..V9 for true alpha / native B-roll; V1 baked_plate for opaque flattened slices)
+      if (sym.kind === "broll" || sym.kind === "graphic" || sym.kind === "effect") {
+        // Reuse pre-rendered alpha card webm on disk when graphic/effect declares a cardId
+        const reusedCard =
+          (sym.kind === "graphic" || sym.kind === "effect") && !sym.requiresBake
+            ? await tryExistingCardFile(sym, durationFrames)
+            : null;
+        if (reusedCard && reusedCard.source.alpha) {
+          const lane = allocateLane<OverlayVideoTrackId>(
+            isOverlayVideoTrack(sym.track) ? sym.track : "V2",
+            OVERLAY_VIDEO_TRACKS,
+            videoOccupied,
+            startFrame,
+            endFrame,
+          );
+          const item: MaterializedItem = {
+            src: reusedCard.srcKey,
+            in: 0,
+            len: durationFrames,
+            rec: startFrame,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, lane).items.push(item);
+          nativeCount++;
+          continue;
+        }
+
+        // Native B-roll or native graphic with source
+        if ((sym.kind === "broll" || sym.kind === "graphic") && sym.src && !sym.requiresBake) {
+          const lane = allocateLane<OverlayVideoTrackId>(
+            isOverlayVideoTrack(sym.track) ? sym.track : "V2",
+            OVERLAY_VIDEO_TRACKS,
+            videoOccupied,
+            startFrame,
+            endFrame,
+          );
+          const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
+          sources[source.versionId] = source;
+          usedSourceKeys.add(source.versionId);
+          const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
+          const framing = sym.kind === "broll" ? frameForMode(source, width, height, framingMode) : {};
+          const item: MaterializedItem = {
+            src: source.versionId,
+            in: inFrames,
+            len: durationFrames,
+            rec: startFrame,
+            ...framing,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, lane).items.push(item);
+          nativeCount++;
+          continue;
+        }
+
+        // Bake fallback: true alpha overlays sit on V2..V9; opaque flattened master slices splice honestly onto V1 as baked_plate
+        const { srcKey, source, inFrames, durationFrames: bakedLen } = await bakeSymbol(sym, startFrame, durationFrames);
+        const bakedEnd = startFrame + bakedLen;
         const item: MaterializedItem = {
           src: srcKey,
           in: inFrames,
-          len: durationFrames,
+          len: bakedLen,
           rec: startFrame,
           baked: true,
           symbolId: sym.id,
           manifestRef,
         };
-        ensureTrack(tracks, "V1").items.push(item);
+        if (source.alpha) {
+          const lane = allocateLane<OverlayVideoTrackId>(
+            isOverlayVideoTrack(sym.track) ? sym.track : "V2",
+            OVERLAY_VIDEO_TRACKS,
+            videoOccupied,
+            startFrame,
+            bakedEnd,
+          );
+          ensureTrack(tracks, lane).items.push(item);
+        } else {
+          source.name = `${sym.label || sym.id} (baked_plate)`;
+          opaqueV1Plates.push(item);
+          warnings.push(
+            `Placed opaque baked layer "${sym.label || sym.id}" on V1 as baked_plate [${startFrame}..${bakedEnd}) (no alpha layer available)`,
+          );
+        }
         bakedCount++;
+        continue;
       }
-      continue;
-    }
 
-    // 2. Video overlays (V2..V9 for true alpha / native B-roll; V1 baked_plate for opaque flattened slices)
-    if (sym.kind === "broll" || sym.kind === "graphic" || sym.kind === "effect") {
-      // Reuse pre-rendered alpha card webm on disk when graphic/effect declares a cardId
-      const reusedCard =
-        (sym.kind === "graphic" || sym.kind === "effect") && !sym.requiresBake
-          ? tryExistingCardFile(sym, durationFrames)
-          : null;
-      if (reusedCard && reusedCard.source.alpha) {
-        const lane = allocateLane<OverlayVideoTrackId>(
-          isOverlayVideoTrack(sym.track) ? sym.track : "V2",
-          OVERLAY_VIDEO_TRACKS,
-          videoOccupied,
+      // 3. Voice (A1)
+      if (sym.kind === "voice") {
+        hasVoiceSymbol = true;
+        const gainDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : undefined;
+        if (sym.src && !sym.requiresBake) {
+          const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
+          sources[source.versionId] = source;
+          usedSourceKeys.add(source.versionId);
+          const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
+          const item: MaterializedItem = {
+            src: source.versionId,
+            in: inFrames,
+            len: durationFrames,
+            rec: startFrame,
+            ...(gainDb !== undefined ? { gainDb } : {}),
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, "A1").items.push(item);
+          nativeCount++;
+        } else {
+          const { srcKey, inFrames, durationFrames: bakedLen } = await bakeSymbol(sym, startFrame, durationFrames);
+          const item: MaterializedItem = {
+            src: srcKey,
+            in: inFrames,
+            len: bakedLen,
+            rec: startFrame,
+            ...(gainDb !== undefined ? { gainDb } : {}),
+            baked: true,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, "A1").items.push(item);
+          bakedCount++;
+        }
+        continue;
+      }
+
+      // 4. Music Bed (A2) — ducking keyframes applied after A1 speech spans are finalized
+      if (sym.kind === "music") {
+        const baseDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : BED_BASE_DB;
+        if (sym.src && !sym.requiresBake) {
+          const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
+          sources[source.versionId] = source;
+          usedSourceKeys.add(source.versionId);
+          const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
+          const item: MaterializedItem = {
+            src: source.versionId,
+            in: inFrames,
+            len: durationFrames,
+            rec: startFrame,
+            gainDb: baseDb,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, "A2").items.push(item);
+          musicEntries.push({ item, srcFps: source.fps || fps });
+          nativeCount++;
+        } else {
+          const { srcKey, source, inFrames, durationFrames: bakedLen } = await bakeSymbol(sym, startFrame, durationFrames);
+          const item: MaterializedItem = {
+            src: srcKey,
+            in: inFrames,
+            len: bakedLen,
+            rec: startFrame,
+            gainDb: baseDb,
+            baked: true,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, "A2").items.push(item);
+          musicEntries.push({ item, srcFps: source.fps || fps });
+          bakedCount++;
+        }
+        continue;
+      }
+
+      // 5. SFX (strictly A3..A9, NEVER A2)
+      if (sym.kind === "sfx") {
+        const lane = allocateLane<SfxTrackId>(
+          isSfxTrack(sym.track) ? sym.track : "A3",
+          SFX_TRACKS,
+          sfxOccupied,
           startFrame,
           endFrame,
         );
+        const gainDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : SFX_DB;
+        if (sym.src && !sym.requiresBake) {
+          const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
+          sources[source.versionId] = source;
+          usedSourceKeys.add(source.versionId);
+          const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
+          const item: MaterializedItem = {
+            src: source.versionId,
+            in: inFrames,
+            len: durationFrames,
+            rec: startFrame,
+            gainDb,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, lane).items.push(item);
+          nativeCount++;
+        } else {
+          const { srcKey, inFrames, durationFrames: bakedLen } = await bakeSymbol(sym, startFrame, durationFrames);
+          const item: MaterializedItem = {
+            src: srcKey,
+            in: inFrames,
+            len: bakedLen,
+            rec: startFrame,
+            gainDb,
+            baked: true,
+            symbolId: sym.id,
+            manifestRef,
+          };
+          ensureTrack(tracks, lane).items.push(item);
+          bakedCount++;
+        }
+      }
+    }
+
+    // Splice opaque flattened baked plates honestly onto V1 (never occluding V1 from V2..V9)
+    if (opaqueV1Plates.length > 0) {
+      opaqueV1Plates.sort((a, b) => a.rec - b.rec);
+      const v1Track = ensureTrack(tracks, "V1");
+      let items = v1Track.items as MaterializedItem[];
+      for (const plate of opaqueV1Plates) {
+        items = splicePlateIntoV1(items, plate, sources, fps);
+      }
+      v1Track.items = items;
+    }
+
+    // Preserve existing A1 voice items when manifest declared no voice symbol of its own
+    if (!hasVoiceSymbol && opts?.existingTimeline?.tracks.A1?.items.length) {
+      for (const existingItem of opts.existingTimeline.tracks.A1.items) {
+        const src = opts.existingTimeline.sources[existingItem.src];
+        if (src) sources[existingItem.src] = { ...src };
+        ensureTrack(tracks, "A1").items.push({ ...existingItem });
+      }
+    }
+
+    // If no audio tracks were populated at all but masterPath carries a real audio stream, bake it onto A1
+    // so closed-first masters with audio never materialize silent and fail audio parity.
+    const hasAnyAudioItems = Object.entries(tracks).some(
+      ([tid, tr]) => tid.startsWith("A") && (tr?.items.length ?? 0) > 0,
+    );
+    if (!hasAnyAudioItems && resolvedMasterPath && existsSync(resolvedMasterPath) && opts?.editId && !opts?.signal?.aborted) {
+      const probed = await probe(resolvedMasterPath).catch(() => null);
+      if (probed?.acodec) {
+        const masterAudioSym: ClosedSymbol = {
+          id: "voice:master",
+          kind: "voice",
+          track: "A1",
+          label: "Master Audio",
+          startFrame: 0,
+          durationFrames: manifestDur,
+          requiresBake: true,
+        };
+        const { srcKey, durationFrames: bakedLen } = await bakeSymbol(masterAudioSym, 0, manifestDur);
         const item: MaterializedItem = {
-          src: reusedCard.srcKey,
+          src: srcKey,
           in: 0,
-          len: durationFrames,
-          rec: startFrame,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, lane).items.push(item);
-        nativeCount++;
-        continue;
-      }
-
-      // Native B-roll or native graphic with source
-      if ((sym.kind === "broll" || sym.kind === "graphic") && sym.src && !sym.requiresBake) {
-        const lane = allocateLane<OverlayVideoTrackId>(
-          isOverlayVideoTrack(sym.track) ? sym.track : "V2",
-          OVERLAY_VIDEO_TRACKS,
-          videoOccupied,
-          startFrame,
-          endFrame,
-        );
-        const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
-        sources[source.versionId] = source;
-        usedSourceKeys.add(source.versionId);
-        const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
-        const framing = sym.kind === "broll" ? frameForMode(source, width, height, framingMode) : {};
-        const item: MaterializedItem = {
-          src: source.versionId,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          ...framing,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, lane).items.push(item);
-        nativeCount++;
-        continue;
-      }
-
-      // Bake fallback: true alpha overlays sit on V2..V9; opaque flattened master slices splice honestly onto V1 as baked_plate
-      const { srcKey, source, inFrames } = await bakeSymbol(sym, startFrame, durationFrames);
-      const item: MaterializedItem = {
-        src: srcKey,
-        in: inFrames,
-        len: durationFrames,
-        rec: startFrame,
-        baked: true,
-        symbolId: sym.id,
-        manifestRef,
-      };
-      if (source.alpha) {
-        const lane = allocateLane<OverlayVideoTrackId>(
-          isOverlayVideoTrack(sym.track) ? sym.track : "V2",
-          OVERLAY_VIDEO_TRACKS,
-          videoOccupied,
-          startFrame,
-          endFrame,
-        );
-        ensureTrack(tracks, lane).items.push(item);
-      } else {
-        source.name = `${sym.label || sym.id} (baked_plate)`;
-        opaqueV1Plates.push(item);
-        warnings.push(
-          `Placed opaque baked layer "${sym.label || sym.id}" on V1 as baked_plate [${startFrame}..${endFrame}) (no alpha layer available)`,
-        );
-      }
-      bakedCount++;
-      continue;
-    }
-
-    // 3. Voice (A1)
-    if (sym.kind === "voice") {
-      hasVoiceSymbol = true;
-      const gainDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : undefined;
-      if (sym.src && !sym.requiresBake) {
-        const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
-        sources[source.versionId] = source;
-        usedSourceKeys.add(source.versionId);
-        const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
-        const item: MaterializedItem = {
-          src: source.versionId,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          ...(gainDb !== undefined ? { gainDb } : {}),
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, "A1").items.push(item);
-        nativeCount++;
-      } else {
-        const { srcKey, inFrames } = await bakeSymbol(sym, startFrame, durationFrames);
-        const item: MaterializedItem = {
-          src: srcKey,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          ...(gainDb !== undefined ? { gainDb } : {}),
+          len: bakedLen,
+          rec: 0,
           baked: true,
-          symbolId: sym.id,
+          symbolId: masterAudioSym.id,
           manifestRef,
         };
         ensureTrack(tracks, "A1").items.push(item);
         bakedCount++;
       }
-      continue;
     }
-
-    // 4. Music Bed (A2) — ducking keyframes applied after A1 speech spans are finalized
-    if (sym.kind === "music") {
-      const baseDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : BED_BASE_DB;
-      if (sym.src && !sym.requiresBake) {
-        const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
-        sources[source.versionId] = source;
-        usedSourceKeys.add(source.versionId);
-        const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
-        const item: MaterializedItem = {
-          src: source.versionId,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          gainDb: baseDb,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, "A2").items.push(item);
-        musicEntries.push({ item, srcFps: source.fps || fps });
-        nativeCount++;
-      } else {
-        const { srcKey, source, inFrames } = await bakeSymbol(sym, startFrame, durationFrames);
-        const item: MaterializedItem = {
-          src: srcKey,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          gainDb: baseDb,
-          baked: true,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, "A2").items.push(item);
-        musicEntries.push({ item, srcFps: source.fps || fps });
-        bakedCount++;
-      }
-      continue;
+  } catch (err) {
+    for (const absPath of createdBakedFiles) {
+      await rm(absPath, { force: true }).catch(() => {});
     }
-
-    // 5. SFX (strictly A3..A9, NEVER A2)
-    if (sym.kind === "sfx") {
-      const lane = allocateLane<SfxTrackId>(
-        isSfxTrack(sym.track) ? sym.track : "A3",
-        SFX_TRACKS,
-        sfxOccupied,
-        startFrame,
-        endFrame,
-      );
-      const gainDb = typeof sym.gainDb === "number" && Number.isFinite(sym.gainDb) ? sym.gainDb : SFX_DB;
-      if (sym.src && !sym.requiresBake) {
-        const source = resolveLibrarySource(sym.src, sym, { width, height, fps }, opts);
-        sources[source.versionId] = source;
-        usedSourceKeys.add(source.versionId);
-        const inFrames = Math.max(0, Math.round((sym.inSec ?? 0) * source.fps));
-        const item: MaterializedItem = {
-          src: source.versionId,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          gainDb,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, lane).items.push(item);
-        nativeCount++;
-      } else {
-        const { srcKey, inFrames } = await bakeSymbol(sym, startFrame, durationFrames);
-        const item: MaterializedItem = {
-          src: srcKey,
-          in: inFrames,
-          len: durationFrames,
-          rec: startFrame,
-          gainDb,
-          baked: true,
-          symbolId: sym.id,
-          manifestRef,
-        };
-        ensureTrack(tracks, lane).items.push(item);
-        bakedCount++;
-      }
-    }
-  }
-
-  // Splice opaque flattened baked plates honestly onto V1 (never occluding V1 from V2..V9)
-  if (opaqueV1Plates.length > 0) {
-    opaqueV1Plates.sort((a, b) => a.rec - b.rec);
-    const v1Track = ensureTrack(tracks, "V1");
-    let items = v1Track.items as MaterializedItem[];
-    for (const plate of opaqueV1Plates) {
-      items = splicePlateIntoV1(items, plate, sources, fps);
-    }
-    v1Track.items = items;
-  }
-
-  // Preserve existing A1 voice items when manifest declared no voice symbol of its own
-  if (!hasVoiceSymbol && opts?.existingTimeline?.tracks.A1?.items.length) {
-    for (const existingItem of opts.existingTimeline.tracks.A1.items) {
-      const src = opts.existingTimeline.sources[existingItem.src];
-      if (src) sources[existingItem.src] = { ...src };
-      ensureTrack(tracks, "A1").items.push({ ...existingItem });
-    }
-  }
-
-  // If no audio tracks were populated at all but masterPath carries a real audio stream, bake it onto A1
-  // so closed-first masters with audio never materialize silent and fail audio parity.
-  const hasAnyAudioItems = Object.entries(tracks).some(
-    ([tid, tr]) => tid.startsWith("A") && (tr?.items.length ?? 0) > 0,
-  );
-  if (!hasAnyAudioItems && resolvedMasterPath && existsSync(resolvedMasterPath) && opts?.editId && !opts?.signal?.aborted) {
-    const probed = await probe(resolvedMasterPath).catch(() => null);
-    if (probed?.acodec) {
-      const masterAudioSym: ClosedSymbol = {
-        id: "voice:master",
-        kind: "voice",
-        track: "A1",
-        label: "Master Audio",
-        startFrame: 0,
-        durationFrames: manifestDur,
-        requiresBake: true,
-      };
-      const { srcKey } = await bakeSymbol(masterAudioSym, 0, manifestDur);
-      const item: MaterializedItem = {
-        src: srcKey,
-        in: 0,
-        len: manifestDur,
-        rec: 0,
-        baked: true,
-        symbolId: masterAudioSym.id,
-        manifestRef,
-      };
-      ensureTrack(tracks, "A1").items.push(item);
-      bakedCount++;
-    }
+    throw err;
   }
 
   for (const track of Object.values(tracks)) {
@@ -1040,6 +1109,27 @@ export async function enqueueMaterialize(
     }
 
     const db = libraryDb();
+    const preExisting = db
+      .prepare("SELECT id, state FROM edit_jobs WHERE version_id = ? AND kind = 'materialize' ORDER BY id DESC LIMIT 1")
+      .get(versionId) as { id: number; state: string } | undefined;
+    if (preExisting && (preExisting.state === "queued" || preExisting.state === "running")) {
+      return {
+        status: "running",
+        jobId: preExisting.id,
+        editId: edit.id,
+        variant,
+        editorHref,
+      };
+    }
+
+    const markedHere = !draft.symbolic!.materializing;
+    if (markedHere) {
+      await markDraft(edit.id, variant, {
+        ...draft,
+        symbolic: { ...draft.symbolic!, materializing: true },
+      });
+    }
+
     let jobId = 0;
     let inserted = false;
     db.exec("BEGIN IMMEDIATE");
@@ -1062,14 +1152,19 @@ export async function enqueueMaterialize(
       db.exec("COMMIT");
     } catch (err) {
       db.exec("ROLLBACK");
+      if (markedHere) {
+        const cur = readDraft(edit.id, variant);
+        if (cur?.symbolic && !cur.symbolic.materialized && cur.symbolic.materializing) {
+          await markDraft(edit.id, variant, {
+            ...cur,
+            symbolic: { ...cur.symbolic, materializing: false },
+          }).catch(() => {});
+        }
+      }
       throw err;
     }
 
     if (inserted) {
-      await markDraft(edit.id, variant, {
-        ...draft,
-        symbolic: { ...draft.symbolic!, materializing: true },
-      });
       await syncReviewMaterializingFlag(edit.id, variant, true);
     }
 
@@ -1248,62 +1343,81 @@ export async function verifyMaterializeParity(opts: {
 
   if (!existsSync(master)) return { ok: true };
 
-  const masterQc = await analyzeAudioQc(master, { signal: opts.signal });
-  if (masterQc.unchecked) {
-    return {
-      ok: false,
-      error: `Materialization audio parity failed: could not analyze master (${masterQc.error ?? "unknown error"})`,
-    };
-  }
-  if (masterQc.integratedLufs === null || masterQc.integratedLufs <= -60) {
-    return { ok: true, masterLufs: masterQc.integratedLufs, audioParity: "no_audio" };
-  }
-  const masterLufs = masterQc.integratedLufs;
-
-  // Measure materialized audio: explicit audio path if provided, otherwise real multi-track A1..A9 mixdown
+  // Measure master QC and materialized audio mixdown+QC in parallel (masterQc is still checked first)
   let tempWav: string | null = null;
   try {
-    let audioPathToMeasure: string | null =
-      opts.materializedAudioPath && existsSync(opts.materializedAudioPath) ? opts.materializedAudioPath : null;
+    const measureMaterialized = async (): Promise<
+      | { kind: "ok"; qc: Awaited<ReturnType<typeof analyzeAudioQc>> }
+      | { kind: "no_mix" }
+      | { kind: "no_audio_provided" }
+      | { kind: "mix_failed"; error: string }
+    > => {
+      let audioPathToMeasure: string | null =
+        opts.materializedAudioPath && existsSync(opts.materializedAudioPath) ? opts.materializedAudioPath : null;
 
-    if (!audioPathToMeasure && opts.timeline) {
-      const audioTracks = trackIdsOf(opts.timeline.tracks, "A");
-      const files = await resolveTimelineAudioFiles(opts.timeline, opts.editId, opts.resolveAudioFile);
-      const mix = sfxMix(
-        opts.timeline,
-        files,
-        1,
-        "[0:a]",
-        audioTracks,
-        (it) => Boolean(files[it.src] && existsSync(files[it.src]!) && opts.timeline!.sources[it.src]?.sound !== false),
-      );
-      if (!mix) {
-        return {
-          ok: false,
-          error: `Materialization audio loudness parity check failed: master has audio (${masterLufs.toFixed(1)} LUFS) but materialized timeline has no playable audio tracks`,
-        };
+      if (!audioPathToMeasure && opts.timeline) {
+        const audioTracks = trackIdsOf(opts.timeline.tracks, "A");
+        const files = await resolveTimelineAudioFiles(opts.timeline, opts.editId, opts.resolveAudioFile);
+        const mix = sfxMix(
+          opts.timeline,
+          files,
+          1,
+          "[0:a]",
+          audioTracks,
+          (it) => Boolean(files[it.src] && existsSync(files[it.src]!) && opts.timeline!.sources[it.src]?.sound !== false),
+        );
+        if (!mix) return { kind: "no_mix" };
+        const fps = Number.isFinite(opts.timeline.fps) && opts.timeline.fps > 0 ? opts.timeline.fps : 25;
+        const durationS = Math.max(opts.actualFrames, opts.expectedFrames, 1) / fps;
+        tempWav = path.join(tmpdir(), `ct-mat-parity-${randomUUID()}.wav`);
+        const mixed = await renderAudioMixdown({ durationS, mix, outWavPath: tempWav, signal: opts.signal });
+        if (!mixed.ok) {
+          return { kind: "mix_failed", error: mixed.error ?? "unknown error" };
+        }
+        audioPathToMeasure = tempWav;
       }
-      const fps = Number.isFinite(opts.timeline.fps) && opts.timeline.fps > 0 ? opts.timeline.fps : 25;
-      const durationS = Math.max(opts.actualFrames, opts.expectedFrames, 1) / fps;
-      tempWav = path.join(tmpdir(), `ct-mat-parity-${randomUUID()}.wav`);
-      const mixed = await renderAudioMixdown({ durationS, mix, outWavPath: tempWav, signal: opts.signal });
-      if (!mixed.ok) {
-        return {
-          ok: false,
-          error: `Materialization audio parity mixdown failed: ${mixed.error}`,
-        };
-      }
-      audioPathToMeasure = tempWav;
+
+      if (!audioPathToMeasure) return { kind: "no_audio_provided" };
+      const qc = await analyzeAudioQc(audioPathToMeasure, { signal: opts.signal });
+      return { kind: "ok", qc };
+    };
+
+    const [masterQc, matResult] = await Promise.all([
+      analyzeAudioQc(master, { signal: opts.signal }),
+      measureMaterialized(),
+    ]);
+
+    if (masterQc.unchecked) {
+      return {
+        ok: false,
+        error: `Materialization audio parity failed: could not analyze master (${masterQc.error ?? "unknown error"})`,
+      };
     }
+    if (masterQc.integratedLufs === null || masterQc.integratedLufs <= -60) {
+      return { ok: true, masterLufs: masterQc.integratedLufs, audioParity: "no_audio" };
+    }
+    const masterLufs = masterQc.integratedLufs;
 
-    if (!audioPathToMeasure) {
+    if (matResult.kind === "no_mix") {
+      return {
+        ok: false,
+        error: `Materialization audio loudness parity check failed: master has audio (${masterLufs.toFixed(1)} LUFS) but materialized timeline has no playable audio tracks`,
+      };
+    }
+    if (matResult.kind === "mix_failed") {
+      return {
+        ok: false,
+        error: `Materialization audio parity mixdown failed: ${matResult.error}`,
+      };
+    }
+    if (matResult.kind === "no_audio_provided") {
       return {
         ok: false,
         error: `Materialization audio loudness parity check failed: master has audio (${masterLufs.toFixed(1)} LUFS) but no materialized audio was provided`,
       };
     }
 
-    const matQc = await analyzeAudioQc(audioPathToMeasure, { signal: opts.signal });
+    const matQc = matResult.qc;
     if (matQc.unchecked) {
       return {
         ok: false,
@@ -1364,17 +1478,28 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
     await syncReviewMaterializingFlag(editId, variant, true);
   }
 
+  const createdBakedFiles = new Set<string>();
+  const cleanupCreatedFiles = async () => {
+    for (const absPath of createdBakedFiles) {
+      await rm(absPath, { force: true }).catch(() => {});
+    }
+    createdBakedFiles.clear();
+  };
+
   try {
     const result = await decomposeManifestToTimeline(manifest, {
       editId,
       variant,
+      workspaceId: ctx.edit.workspaceId,
       existingTimeline: draft.timeline,
       framingMode: ctx.edit.policy?.framingMode ?? "fill",
       manifestRef: draft.symbolic?.manifestRef,
       signal: ctx.signal,
+      onCreatedFile: (absPath) => createdBakedFiles.add(absPath),
     });
 
     if (ctx.signal.aborted) {
+      await cleanupCreatedFiles();
       await clearMaterializingFlag(editId, variant);
       return;
     }
@@ -1394,58 +1519,75 @@ export async function materializeStep(editId: string, variant: string, ctx: Step
       throw err;
     }
 
-    const latest = readDraft(editId, variant) ?? draft;
-    const nextSymbolic: SymbolicMeta = {
-      generator: latest.symbolic?.generator ?? manifest.generator,
-      materialized: true,
-      manifestRef: latest.symbolic?.manifestRef ?? `drafts/${variant}.manifest.json`,
-      editId,
-      variant,
-      materializing: false,
-    };
-    const summaryNote = `Materialized from ${nextSymbolic.generator} (${result.nativeCount} native, ${result.bakedCount} baked)`;
-    const notes = [...latest.notes, summaryNote, ...result.warnings];
+    const committed = await withVersionLock(`${editId}:${variant}`, async () => {
+      const latest = readDraft(editId, variant);
+      if (
+        ctx.signal.aborted ||
+        !latest ||
+        !isSymbolicUnmaterialized(latest.symbolic) ||
+        latest.symbolic?.pendingRevision
+      ) {
+        await cleanupCreatedFiles();
+        await clearMaterializingFlag(editId, variant);
+        return false;
+      }
 
-    try {
-      await saveDraft(
+      const nextSymbolic: SymbolicMeta = {
+        generator: latest.symbolic?.generator ?? manifest.generator,
+        materialized: true,
+        manifestRef: latest.symbolic?.manifestRef ?? `drafts/${variant}.manifest.json`,
         editId,
         variant,
-        {
-          ...latest,
+        materializing: false,
+      };
+      const summaryNote = `Materialized from ${nextSymbolic.generator} (${result.nativeCount} native, ${result.bakedCount} baked)`;
+      const notes = [...latest.notes, summaryNote, ...result.warnings];
+
+      try {
+        await saveDraft(
+          editId,
+          variant,
+          {
+            ...latest,
+            timeline: result.timeline,
+            notes,
+            symbolic: nextSymbolic,
+          },
+          { expectedRev: startRev },
+        );
+      } catch (saveErr) {
+        if (saveErr instanceof VersionConflictError) {
+          const conflict = new Error(
+            `Materialization aborted: draft ${variant} was modified concurrently (expected rev ${startRev}, found rev ${saveErr.currentRev})`,
+          ) as Error & { terminal?: boolean };
+          conflict.terminal = true;
+          throw conflict;
+        }
+        throw saveErr;
+      }
+
+      const rev = readStep(editId, "review")?.[variant];
+      if (rev) {
+        await saveFiled(editId, rev.assetId, rev.n, {
+          variant,
           timeline: result.timeline,
           notes,
+        });
+        const words = wordsFor(result.timeline);
+        const view = {
+          ...draftView(result.timeline, words),
           symbolic: nextSymbolic,
-        },
-        { expectedRev: startRev },
-      );
-    } catch (saveErr) {
-      if (saveErr instanceof VersionConflictError) {
-        const conflict = new Error(
-          `Materialization aborted: draft ${variant} was modified concurrently (expected rev ${startRev}, found rev ${saveErr.currentRev})`,
-        ) as Error & { terminal?: boolean };
-        conflict.terminal = true;
-        throw conflict;
+        };
+        await fileTimelineView(rev.assetId, rev.n, `${variant}-${rev.n}.view.json`, view);
       }
-      throw saveErr;
-    }
+      return true;
+    });
 
-    const rev = readStep(editId, "review")?.[variant];
-    if (rev) {
-      await saveFiled(editId, rev.assetId, rev.n, {
-        variant,
-        timeline: result.timeline,
-        notes,
-      });
-      const words = wordsFor(result.timeline);
-      const view = {
-        ...draftView(result.timeline, words),
-        symbolic: nextSymbolic,
-      };
-      await fileTimelineView(rev.assetId, rev.n, `${variant}-${rev.n}.view.json`, view);
+    if (committed) {
+      announceMaterialize(actor, ctx.edit.createdBy);
     }
-
-    announceMaterialize(actor, ctx.edit.createdBy);
   } catch (err) {
+    await cleanupCreatedFiles();
     await clearMaterializingFlag(editId, variant);
     announceMaterialize(actor, ctx.edit.createdBy);
     throw err;

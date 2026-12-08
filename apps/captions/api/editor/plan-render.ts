@@ -6,7 +6,7 @@ import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } 
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo } from "../library/media/run";
-import { masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
@@ -105,21 +105,29 @@ function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: 
     const cells = pics.map((p, j) => `${j ? p.at : ""}${cover(p.src, PW, h[j]!, p.focus)},${premul(p.src)}${tidy}[c${j}]`);
     return [...head, `${cells.join(";")};${pics.map((_, j) => `[c${j}]`).join("")}vstack=inputs=${pics.length}`, ...end];
   }
+  const z = typeof item.zoom === "number" && Number.isFinite(item.zoom) && item.zoom > 0 ? item.zoom : 1;
+  const sw = even(f.w * k * z);
+  const sh = even(f.h * k * z);
   if (item.frame === "blur") {
-    return [...head, ...(src.alpha ? ["format=rgba", "premultiply=inplace=1"] : []), `split[pa][pb];[pa]${cover(src, PW, PH)},gblur=sigma=${Math.max(4, Math.round(PH / 18))},eq=brightness=-0.12[pbg];[pb]scale=${even(f.w * k)}:${even(f.h * k)}[pfg];[pbg][pfg]overlay=x=(W-w)/2:y=(H-h)/2`, ...end];
+    const fx = item.focus?.x ?? 0.5;
+    const fy = item.focus?.y ?? 0.5;
+    const ox = Math.round((sw > PW ? -(sw - PW) * fx : (PW - sw) / 2) + (item.pan ?? 0) * k);
+    const oy = Math.round((sh > PH ? -(sh - PH) * fy : (PH - sh) / 2) - (item.tilt ?? 0) * k);
+    const bgPremul = src.alpha ? "format=rgba,premultiply=inplace=1,format=yuv420p," : "";
+    return [...head, `split[pa][pb];[pa]${bgPremul}${cover(src, PW, PH, item.focus)},gblur=sigma=${Math.max(4, Math.round(PH / 18))},eq=brightness=-0.12[pbg];[pb]scale=${sw}:${sh}[pfg];[pbg][pfg]overlay=x=${ox}:y=${oy}`, ...end];
   }
   if (item.frame === "inset" && o.under) {
-    const z = item.zoom ?? 1;
     const b = Math.max(2, Math.round(PH / 160));
     return [
       ...head,
-      `${premul(src)}scale=${even(f.w * k * z)}:${even(f.h * k * z)},pad=iw+${2 * b}:ih+${2 * b}:${b}:${b}:white,${tidy}[fg];[2:v]${speed},${premul(o.under)}${cover(o.under, PW, PH)},${tidy},eq=brightness=-0.08[bg];[bg][fg]overlay=x=(W-w)/2:y=(H-h)/2`,
+      `${premul(src)}scale=${sw}:${sh},pad=iw+${2 * b}:ih+${2 * b}:${b}:${b}:white,${tidy}[fg];[2:v]${speed},${premul(o.under)}${cover(o.under, PW, PH)},${tidy},eq=brightness=-0.08[bg];[bg][fg]overlay=x=(W-w)/2:y=(H-h)/2`,
       ...end,
     ];
   }
   const bar = Math.round((PH - PW / LETTERBOX) / 2);
-  const base = [...head, shotFilter(tl, item, o.grade, item.frame === "letterbox" && bar > 0 ? PH - 2 * bar : undefined)];
-  if (item.frame === "letterbox" && bar > 0) base.push(`drawbox=x=0:y=0:w=iw:h=${bar}:c=black:t=fill`, `drawbox=x=0:y=ih-${bar}:w=iw:h=${bar}:c=black:t=fill`);
+  const addBars = item.frame === "letterbox" && bar > 0 && sw >= PW;
+  const base = [...head, shotFilter(tl, item, o.grade, addBars ? PH - 2 * bar : undefined)];
+  if (addBars) base.push(`drawbox=x=0:y=0:w=iw:h=${bar}:c=black:t=fill`, `drawbox=x=0:y=ih-${bar}:w=iw:h=${bar}:c=black:t=fill`);
   return base;
 }
 
@@ -260,10 +268,9 @@ export function atempo(k: number): string[] {
  * is heard. `files`: source key → file. `only`: which of the tracks' clips (a draft's render leaves out the voice it has
  * put under its shot, and a clip of a file with no sound).
  */
-export function sfxMix(tl: Timeline, files: Record<string, string>, first: number, bed: string, tracks: AnyTrackId[] = ["A3"], only: (it: Item) => boolean = () => true): { inputs: string[]; filter: string } | null {
-  // a muted track and a clip switched off are not heard
-  const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false && only(it));
-  if (!items.length) return null;
+export const SFX_MIX_CHUNK_SIZE = 24;
+
+function sfxItemsMix(tl: Timeline, items: Item[], files: Record<string, string>, first: number, bed: string): { inputs: string[]; filter: string } {
   const inputs: string[] = [];
   const chains: string[] = [];
   items.forEach((it, k) => {
@@ -280,6 +287,56 @@ export function sfxMix(tl: Timeline, files: Record<string, string>, first: numbe
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
   return { inputs, filter: chains.join(";") };
+}
+
+export function sfxMix(tl: Timeline, files: Record<string, string>, first: number, bed: string, tracks: AnyTrackId[] = ["A3"], only: (it: Item) => boolean = () => true): { inputs: string[]; filter: string } | null {
+  // a muted track and a clip switched off are not heard
+  const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false && only(it));
+  if (!items.length) return null;
+  return sfxItemsMix(tl, items, files, first, bed);
+}
+
+/**
+ * Like `sfxMix`, but when more than `SFX_MIX_CHUNK_SIZE` (24) audio cues are active, pre-mixes them in
+ * batches of 24 into temporary stereo 48 kHz WAV submixes under `tempDir` so a single FFmpeg process
+ * never hits `EMFILE` (`ulimit -n 256`) on long-form timelines with 200+ SFX cues.
+ */
+export async function renderChunkedSfxMix(
+  tl: Timeline,
+  files: Record<string, string>,
+  first: number,
+  bed: string,
+  tracks: AnyTrackId[],
+  only: (it: Item) => boolean,
+  opts: { tempDir: string; durationS: number; chunkSize?: number; signal?: AbortSignal },
+): Promise<{ inputs: string[]; filter: string } | null> {
+  const items = tracks.filter((t) => !tl.tracks[t]?.mute).flatMap((t) => tl.tracks[t]?.items ?? []).filter((it) => it.enabled !== false && only(it));
+  if (!items.length) return null;
+  const chunkSize = Math.max(2, opts.chunkSize ?? SFX_MIX_CHUNK_SIZE);
+  if (items.length <= chunkSize) {
+    return sfxItemsMix(tl, items, files, first, bed);
+  }
+  const dur = Math.max(0.1, Number.isFinite(opts.durationS) ? opts.durationS : 0.1);
+  const submixPaths: string[] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    if (opts.signal?.aborted) throw new Error("Aborted");
+    const chunk = items.slice(i, i + chunkSize);
+    const sub = sfxItemsMix(tl, chunk, files, 1, "[0:a]");
+    const outWav = path.join(opts.tempDir, `sfx-submix-${submixPaths.length}.wav`);
+    await ffmpeg([
+      "-f", "lavfi", "-t", dur.toFixed(6), "-i", "anullsrc=r=48000:cl=stereo",
+      ...sub.inputs,
+      "-filter_complex", sub.filter,
+      "-map", "[sfxm]",
+      "-vn",
+      "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+      outWav,
+    ]);
+    submixPaths.push(outWav);
+  }
+  const inputs = submixPaths.flatMap((p) => ["-i", p]);
+  const filter = `${bed}${submixPaths.map((_, k) => `[${first + k}:a]`).join("")}amix=inputs=${submixPaths.length + 1}:duration=first:normalize=0[sfxm]`;
+  return { inputs, filter };
 }
 
 /**
@@ -333,7 +390,7 @@ export function v2OverlayFilter(tl: Timeline, files: Record<string, string>, fir
       const fadeStr = fades.length ? `,${fades.join(",")}` : "";
       const ptsShift = blendMode ? ",setpts=PTS-STARTPTS" : `,setpts=PTS-STARTPTS+round(${secs(it.rec)}/TB)`;
       chains.push(
-        `[${first + k}:v]${head}${shotFilter(tl, it, undefined, undefined, 0, clear, spd)}${fadeStr},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")}${ptsShift}[v2_${k}]`,
+        `[${first + k}:v]${head}${shotFilter(tl, it, undefined, undefined, 0, clear, spd, `v2_${k}_`)}${fadeStr},trim=end_frame=${it.len},${tailOf(clear ? "yuva420p" : "yuv420p")}${ptsShift}[v2_${k}]`,
       );
     }
 
@@ -481,11 +538,19 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     };
     // Calibrate the concatenated A1 voice bus to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice.
     const voiceLufs = heard ? await measureConcatVoiceLufs(listFile, signal) : null;
-    const voiceGainDb = voiceBusGainDb(voiceLufs);
+    const voiceGainDb = voiceBusGainDb(voiceLufs, undefined, { respectAttenuation: hasIntentionalVoiceAttenuation(tl) });
     const { bed, pre: voicePre } = voiceBusPreFilter(heard, voiceGainDb);
     const audioOverlays = trackIdsOf(a2Tl.tracks, "A", true);
-    const sfx = sfxMix(a2Tl, files, 1, bed, audioOverlays, (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src));
-    const postMixGainDb = !heard && sfx ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
+    const sfx = await renderChunkedSfxMix(
+      a2Tl,
+      files,
+      1,
+      bed,
+      audioOverlays,
+      (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src),
+      { tempDir: parts, durationS: total, signal },
+    );
+    const postMixGainDb = !heard && sfx && hasActiveMusicBed(a2Tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
     const mix = masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb }).filter;
     // the B-roll's inputs come after the joined shots (0) and the mixed sound (A2 + A3)
     const v2First = 1 + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);

@@ -5,7 +5,7 @@ import {
   isOutOfCredits,
   outOfCreditsMessage,
 } from "./credits";
-import { DRIVERS, type Effort, type JobId, type ProviderInstance, type Selection } from "../contracts/providers";
+import { DRIVERS, EFFORTS, type Effort, type JobId, type ProviderInstance, type Selection } from "../contracts/providers";
 import type { WorkAiReq } from "../contracts/work";
 import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKind, type MacOpts, type MacUsage } from "./lib/mac-claude";
 import { recordService } from "./lib/service-usage";
@@ -351,9 +351,11 @@ function reserveAnthropicBudget(opts: ProviderOpts, system: string, user: string
   return res.reservation;
 }
 
-function apiDefaultEffort(): Exclude<Effort, "recommended"> {
-  const raw = process.env.ANTHROPIC_EFFORT;
-  return raw && raw !== "recommended" ? (raw as Exclude<Effort, "recommended">) : "high";
+export function apiDefaultEffort(): Exclude<Effort, "recommended"> {
+  const raw = process.env.ANTHROPIC_EFFORT?.trim().toLowerCase();
+  return raw && raw !== "recommended" && (EFFORTS as readonly string[]).includes(raw)
+    ? (raw as Exclude<Effort, "recommended">)
+    : "high";
 }
 
 function apiCap(maxEffort: Effort): Exclude<Effort, "recommended"> {

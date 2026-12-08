@@ -466,7 +466,7 @@ export function placeSfx(
     const rec = Math.max(0, targetRec - onsetFrames);
     const trimInTl = Math.max(0, onsetFrames - targetRec);
     const trimInSrc = trimInTl > 0 ? Math.round((trimInTl * pick.src.fps) / fps) : 0;
-    const availFrames = Math.round((Math.max(0, pick.src.dur - trimInSrc) / pick.src.fps) * fps);
+    const availFrames = Math.floor((Math.max(0, pick.src.dur - trimInSrc) / pick.src.fps) * fps);
     const maxS = cueMaxS(m);
     const len = Math.min(availFrames, Math.round(maxS * fps), endFrames - rec);
     if (len <= 0) continue;
