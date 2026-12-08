@@ -64,7 +64,7 @@ export const provesProxies = (sender: Pick<Device, "work"> | undefined | null): 
  * Where bytes go: a library, the collection they are sent into, or the version they belong to. `blurredOf`: a new file a
  * computer declares a blurred render of the original with that full SHA-256 (asset_versions.blurred_of).
  */
-export type ReceiveInto = { id: string; collectionId?: string | null; versionId?: string; blurredOf?: string | null; blur?: Blur };
+export type ReceiveInto = { id: string; collectionId?: string | null; versionId?: string; blurredOf?: string | null; blur?: Blur; finals?: boolean };
 
 /** The setting a file sent into `library` follows: a final the Finals one, anything else the library's Upload. */
 export function uploadFor(library: ReceiveInto): LibraryUpload {
@@ -79,7 +79,7 @@ export function uploadFor(library: ReceiveInto): LibraryUpload {
       .get(library.id, library.blurredOf, library.blurredOf) as { upload: string | null } | undefined;
     if (row?.upload === "no") return "none";
   }
-  const final = !!library.collectionId && isFinalsCollection(library.collectionId);
+  const final = library.finals || (!!library.collectionId && isFinalsCollection(library.collectionId));
   return final ? finalsUpload(library.id) : libraryUpload(library.id);
 }
 
@@ -107,8 +107,8 @@ export const proxyTooBig = (bytes: number, original: number | undefined): boolea
  * The blur answer a new file of `libraryId` is stored with (contracts Blur): `asked` false (or a final nobody answered
  * for) is kept as filmed ("no"); true is "yes"; null follows the library's Blur faces switch.
  */
-export function blurAtIntake(_username: string, _libraryId: string, asked: unknown, collectionId?: string | null): Blur | null {
-  const no = asked === false || (asked == null && !!collectionId && isFinalsCollection(collectionId));
+export function blurAtIntake(_username: string, _libraryId: string, asked: unknown, collectionId?: string | null, finals = false): Blur | null {
+  const no = asked === false || (asked == null && (finals || (!!collectionId && isFinalsCollection(collectionId))));
   if (no) return "no";
   return asked === true ? "yes" : null;
 }

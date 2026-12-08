@@ -433,12 +433,12 @@ const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
  * A file the Mac app knows the place of, added where it is (api/library/routes.ts in-place): asked again while the
  * server is still reading it. null when this server or library cannot take it in place: it is uploaded instead.
  */
-async function addInPlace(libraryId: string, where: string, size: number, collectionId?: string, asFilmed = false, askBlur = false, proxy?: "yes" | "no"): Promise<UploadResult | null> {
+async function addInPlace(libraryId: string, where: string, size: number, collectionId?: string, asFilmed = false, askBlur = false, proxy?: "yes" | "no", finals = false): Promise<UploadResult | null> {
   for (let again = false; ; again = true) {
     const r = await fetch(`/api/library/${libraryId}/in-place`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ path: where, size, collectionId, again, ...blurAsked(asFilmed, askBlur, proxy) }),
+      body: JSON.stringify({ path: where, size, collectionId, ...(!collectionId && finals ? { finals: true } : {}), again, ...blurAsked(asFilmed, askBlur, proxy) }),
     });
     if (r.status === 202) continue;
     if (r.status === 400 || r.status === 403) return null;
@@ -463,7 +463,7 @@ export async function uploadFinal(
   if (copied && finalsUpload === "none") {
     return addFromMac(libraryId, { url: macMediaUrl(copied), name: copied.split("/").pop() ?? file.name, size: file.size, quick: await quickPrint(file) }, copied, collectionId, "none");
   }
-  return uploadFile(libraryId, file, onProgress, collectionId, copied ?? undefined, { signal });
+  return uploadFile(libraryId, file, onProgress, collectionId, copied ?? undefined, { signal, finals: true });
 }
 
 /**
@@ -561,7 +561,7 @@ export async function uploadFile(
    * no byte of it is sent; with no known path it is refused, never uploaded. `blur`: the library has Blur faces on;
    * `asFilmed`: the person unticked Blur faces for this import, the file's blur answer is no (contracts Blur).
    */
-  opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no" } = {},
+  opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no"; finals?: boolean } = {},
 ): Promise<UploadResult> {
   const { signal, onMac } = opts;
   const where = knownPath ?? (await pathOnMac(file));
@@ -574,7 +574,7 @@ export async function uploadFile(
     };
     // camera RAW is always indexed on the Mac (server's /in-place and /uploads refuse it with RAW_FROM_COMPUTER)
     if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload, onIndexProgress);
-    const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy);
+    const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy, opts.finals);
     if (kept) return kept;
     if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload, onIndexProgress);
     onProgress(0, false);
@@ -593,6 +593,7 @@ export async function uploadFile(
       filename: file.name,
       size: file.size,
       collectionId,
+      ...(!collectionId && opts.finals ? { finals: true } : {}),
       modified: file.lastModified, // Date filmed's fallback when the file says nothing of when it was filmed
       ...(where ? { fromPath: where } : {}),
       ...(fromDevice ? { fromDevice } : {}),

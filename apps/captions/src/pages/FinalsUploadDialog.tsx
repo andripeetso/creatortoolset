@@ -287,7 +287,7 @@ export function FinalsUploadDialog({
               (bytes) => updateRow(row.id, { pct: pctOf(row.file, bytes) }),
               destCollectionId,
               undefined,
-              { signal },
+              { signal, finals: true },
             );
             if (signal.aborted) return;
             const assetId = up.assetId ?? up.duplicateOf;

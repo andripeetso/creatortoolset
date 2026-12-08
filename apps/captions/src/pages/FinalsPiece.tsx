@@ -193,7 +193,7 @@ async function uploadVersion(
   opts?: { signal?: AbortSignal; onAdding?: () => void },
 ): Promise<string> {
   onProgress(f, 0);
-  const up = await uploadFile(libraryId, f, (sent) => onProgress(f, sent), piece.collectionId ?? undefined, undefined, { signal: opts?.signal });
+  const up = await uploadFile(libraryId, f, (sent) => onProgress(f, sent), piece.collectionId ?? undefined, undefined, { signal: opts?.signal, finals: true });
   opts?.signal?.throwIfAborted();
   const assetId = up.assetId ?? up.duplicateOf;
   if (!assetId) throw new Error(`Could not upload ${f.name}`);

@@ -259,6 +259,25 @@ describe("uploadFile from the Mac app on its own server", () => {
     expect(urls).toEqual(["/api/library/lib_1/on-mac"]);
   });
 
+  it("uploadFile sends finals: true to /in-place and /uploads when collectionId is absent, and omits it when collectionId is given", async () => {
+    mac({ ...picked, device: "dev_1" });
+    vi.stubGlobal("document", { documentElement: { dataset: { macReveal: "1" } } });
+    const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      bodies.push({ url, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+      if (url.endsWith("/in-place")) return new Response("{}", { status: 403 });
+      return Response.json({ assetId: "a_fin", sent: true });
+    });
+    await uploadFile("lib_1", clip(), () => {}, undefined, "/Volumes/Card/Final.MP4", { finals: true });
+    expect(bodies).toEqual([
+      { url: "/api/library/lib_1/in-place", body: expect.objectContaining({ finals: true }) },
+      { url: "/api/library/lib_1/uploads", body: expect.objectContaining({ finals: true, send: true }) },
+    ]);
+    bodies.length = 0;
+    await uploadFile("lib_1", clip(), () => {}, "finals_1", "/Volumes/Card/Final.MP4", { finals: true });
+    expect(bodies.map((b) => b.body.finals)).toEqual([undefined, undefined]);
+  });
+
   it("routes camera RAW files with a Mac path straight to /on-mac even when onMac is false", async () => {
     mac(picked);
     const raw = new File([new Uint8Array(64)], "shot.CR3", { lastModified: 1_700_000_000_000 });

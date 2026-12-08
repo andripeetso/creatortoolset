@@ -204,7 +204,7 @@ describe("FinalsUploadDialog", () => {
     });
 
     expect(createCollection).not.toHaveBeenCalled();
-    expect(uploadFile).toHaveBeenCalledWith("lib_1", f1, expect.any(Function), undefined, undefined, { signal: expect.any(AbortSignal) });
+    expect(uploadFile).toHaveBeenCalledWith("lib_1", f1, expect.any(Function), undefined, undefined, { signal: expect.any(AbortSignal), finals: true });
     expect(createPiece).toHaveBeenCalledWith("lib_1", {
       label: "Spring_v1",
       finals: true,
@@ -354,7 +354,7 @@ describe("FinalsUploadDialog", () => {
       await Promise.resolve();
     });
 
-    expect(uploadFile).toHaveBeenCalledWith("lib_1", f1, expect.any(Function), "col_f", undefined, { signal: expect.any(AbortSignal) });
+    expect(uploadFile).toHaveBeenCalledWith("lib_1", f1, expect.any(Function), "col_f", undefined, { signal: expect.any(AbortSignal), finals: true });
     expect(addPieceItem).toHaveBeenCalledWith("lib_1", "pce_existing", "ver_ex");
     expect(onUploaded).toHaveBeenCalledTimes(1);
 

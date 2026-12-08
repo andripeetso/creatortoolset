@@ -181,8 +181,8 @@ export function sendLater(
 }
 
 /** Whether a file of this name, sent to `libraryId` (into `collectionId`), goes the computer's way (sendLater) rather than as its original. */
-export const sendsFromComputer = (libraryId: string, filename: string, collectionId?: string | null, blur?: Blur | null): boolean => {
-  const upload = uploadFor({ id: libraryId, collectionId, ...(blur ? { blur } : {}) });
+export const sendsFromComputer = (libraryId: string, filename: string, collectionId?: string | null, blur?: Blur | null, finals = false): boolean => {
+  const upload = uploadFor({ id: libraryId, collectionId, ...(blur ? { blur } : {}), ...(finals ? { finals: true } : {}) });
   const kind = kindOf(filename);
   if (kind === "video" || kind === "audio") return hostsOriginals(upload) || hostsProxies(upload);
   return kind === "image" && hostsOriginals(upload);

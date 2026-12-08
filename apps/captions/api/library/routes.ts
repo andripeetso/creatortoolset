@@ -23,7 +23,7 @@ import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { playCopy, pushPlayCopy } from "../lib/play-copies";
-import { isFinal } from "./finals";
+import { finalsCollectionId, isFinal } from "./finals";
 import { type Blur, cantFind, LIBRARY_WORDS, flagsOf, HOSTED_DEFAULT, hostedSettings, type ActionNeeded, hostsNone, hostsOriginals, hostsProxies, kindOf, PICTURE_FILE, RAW_FILE, RAW_FROM_COMPUTER, LIBRARY_UPLOADS, LOOK_LEVELS, lookLevelOf, MADE_KINDS, PROXY_QUALITIES, proxyQualityOf, SOUNDS, WATCH_MODELS, watchModelOf, type AssetCard, type LibrarySettings, type LibrarySummary, type LibraryUpload, type Sound, type WhereAnswer } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
 import { enqueueJob, prepareFirst } from "./jobs";
@@ -755,7 +755,7 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
   // with a workspace named, only that workspace's libraries (a cross-brand id is refused); with none, as before
   if (!(await mayAdd(user, libraryId)) || !(await inAskedWorkspace(user, libraryId))) return c.json({ error: "Not found", code: "not_found" }, 404);
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
-  const collectionOf = typeof body?.collectionId === "string" ? body.collectionId : null;
+  const collectionOf = typeof body?.collectionId === "string" && body.collectionId ? body.collectionId : null;
   const size = Number(body?.size);
   if (!Number.isSafeInteger(size) || size <= 0) return c.json({ error: "Invalid size", code: "invalid" }, 400);
   // the largest upload holds only where an upload is the only way in: on the person's own computer the disk is the limit.
@@ -773,8 +773,9 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
     if (!target || !(await mayWrite(user.username, libraryId, replaces, target.current_version_id))) return c.json({ error: "Not found", code: "not_found" }, 404);
     if (inReview(replaces)) return c.json(IN_REVIEW, 409);
   }
+  const asFinal = !collectionOf && !replaces && body?.finals === true;
   // the file's blur answer (contracts Blur): kept as filmed only on the owner's or an admin's word; a new version keeps its clip's
-  const blur = replaces ? (db().prepare(`SELECT ${BLUR_SQL} AS b FROM assets a WHERE a.id = ?`).get(replaces) as { b: Blur }).b : blurAtIntake(user.username, libraryId, body?.blur, collectionOf);
+  const blur = replaces ? (db().prepare(`SELECT ${BLUR_SQL} AS b FROM assets a WHERE a.id = ?`).get(replaces) as { b: Blur }).b : blurAtIntake(user.username, libraryId, body?.blur, collectionOf, asFinal);
   const collection = collectionOf;
   if (collection) {
     const col = db().prepare("SELECT kind FROM collections WHERE id = ? AND library_id = ?").get(collection, libraryId) as { kind: string } | undefined;
@@ -791,10 +792,11 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
   if (from && (await leftOut(user.username, libraryId, from, fromDevice))) return c.json({ error: LIBRARY_WORDS.notFootage, code: "invalid" }, 400);
   if (
     body?.send === true && from && !replaces && sender?.owner === user.username && (sender.work?.v ?? 0) >= WORK_MIN &&
-    typeof body.quick === "string" && /^[0-9a-f]{64}$/.test(body.quick) && sendsFromComputer(libraryId, filename, collection, blur)
+    typeof body.quick === "string" && /^[0-9a-f]{64}$/.test(body.quick) && sendsFromComputer(libraryId, filename, collection, blur, asFinal)
   ) {
-    const r = sendLater(libraryId, user.username, { filename, size, fromPath: from, device: sender.id, quick: body.quick, collectionId: collection, blur, proxy: proxyAsked(body.proxy) });
-    return c.json("versionId" in r ? { ...r, sent: true } : await fileDuplicate(libraryId, user.username, r.duplicateOf, null, collection));
+    const target = collection ?? (asFinal ? finalsCollectionId(libraryId) : null);
+    const r = sendLater(libraryId, user.username, { filename, size, fromPath: from, device: sender.id, quick: body.quick, collectionId: target, blur, proxy: proxyAsked(body.proxy) });
+    return c.json("versionId" in r ? { ...r, sent: true } : await fileDuplicate(libraryId, user.username, r.duplicateOf, null, target));
   }
   // what the phone made of the file itself (derived.ts Made): only to a library this server files it for
   const made = await parseMade(body);
@@ -805,13 +807,13 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
   const computer = deviceForToken(c.req.header("authorization"));
   // and only the library's own account's computer: a member's computer is not where the originals are kept
   const blurredOf = from && computer && computer.id === fromDevice && computer.owner === user.username && computer.owner === libraryAccount(libraryId) && typeof body?.blurredOf === "string" && /^[0-9a-f]{64}$/.test(body.blurredOf) ? body.blurredOf : null;
-  const into = { id: libraryId, collectionId: collection, blurredOf, ...(blur ? { blur } : {}) };
+  const into = { id: libraryId, collectionId: collection, blurredOf, ...(blur ? { blur } : {}), ...(asFinal ? { finals: true } : {}) };
   // the iPhone app's own send (UploadEngine.swift): the person's file to their computers, taken under Upload none too
   // the header only names the phone's file: the session must be the iPhone app's own (auth.ts isPhoneSession), never a browser's or a Mac's
   const phone = !from && c.req.header("x-ct-origin") === "phone" && isPhoneSession(c, user.username);
   const origin: ReceiveOrigin = from ? "computer" : phone ? "phone" : "person";
   // a member's add is an upload, taken only where Hosted media takes it (UNIFIED-PRD §4.3, the §3.2 line under Off)
-  if (!libraryRole(user.username, libraryId) && hostsNone(uploadFor({ id: libraryId, collectionId: collection }))) {
+  if (!libraryRole(user.username, libraryId) && hostsNone(uploadFor({ id: libraryId, collectionId: collection, ...(asFinal ? { finals: true } : {}) }))) {
     return c.json({ error: REFUSED_COMPUTER_OFF, code: "upload_refused", message: REFUSED_COMPUTER_OFF }, 409);
   }
   const gate = made?.proxy
@@ -832,6 +834,8 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
     }
     await writeFile(staging, "");
   }
+  // create the Finals collection only once the upload is actually accepted and staged
+  const targetCollection = collection ?? (asFinal ? finalsCollectionId(libraryId) : null);
   db()
     .prepare(
       `INSERT INTO uploads (id, library_id, created_by, filename, size, received, staging_path, replaces_asset_id, collection_id, expires_at, state, direct_upload_id, from_path, from_device, made, origin, blurred_of, blur, modified_at, proxy)
@@ -845,7 +849,7 @@ async function startUpload(c: Context<{ Variables: AuthVars }>, libraryId: strin
       size,
       started ? "" : staging,
       replaces,
-      collection,
+      targetCollection,
       Date.now() + STAGE_DAYS * 86_400_000,
       started?.uploadId ?? null,
       from,
@@ -878,7 +882,7 @@ libraryApp.post("/:id/in-place", async (c) => {
   const libraryId = c.req.param("id");
   if (!libraryRole(user.username, libraryId) || !(await inAskedWorkspace(user, libraryId))) return c.json({ error: "Not found", code: "not_found" }, 404);
   if (!watchAllowed(user.username)) return c.json({ error: "This server is not on your computer: upload the file", code: "forbidden" }, 403);
-  const body = ((await c.req.json().catch(() => null)) ?? {}) as { path?: unknown; size?: unknown; collectionId?: unknown; again?: unknown; blur?: unknown; proxy?: unknown };
+  const body = ((await c.req.json().catch(() => null)) ?? {}) as { path?: unknown; size?: unknown; collectionId?: unknown; finals?: unknown; again?: unknown; blur?: unknown; proxy?: unknown };
   const given = typeof body.path === "string" ? body.path : "";
   const refuse = (error: string) => c.json({ error, code: "invalid" }, 400);
   if (!path.isAbsolute(given)) return refuse("Not a full path");
@@ -900,7 +904,7 @@ libraryApp.post("/:id/in-place", async (c) => {
   if ((db().prepare("SELECT storage_kind FROM libraries WHERE id = ?").get(libraryId) as { storage_kind: string }).storage_kind !== "local") {
     return refuse("This library keeps its files in a bucket");
   }
-  const collectionId = typeof body.collectionId === "string" && body.collectionId ? body.collectionId : undefined;
+  const collectionId = typeof body.collectionId === "string" && body.collectionId ? body.collectionId : body.finals === true ? finalsCollectionId(libraryId) : undefined;
   if (collectionId && !db().prepare("SELECT 1 FROM collections WHERE id = ? AND library_id = ? AND kind = 'manual'").get(collectionId, libraryId)) {
     return c.json({ error: "Not found", code: "not_found" }, 404);
   }
@@ -1197,6 +1201,7 @@ export const settingsOf = (json: string): LibrarySettings => {
     // without it the page took every library for one never set up, and setup's Done changed nothing on screen
     ...(typeof s.setupAt === "string" ? { setupAt: s.setupAt } : {}),
     ...(typeof s.defaultFolders === "boolean" ? { defaultFolders: s.defaultFolders } : {}),
+    ...(s.copyImports === true ? { copyImports: true } : {}),
     upload: uploadOf(s.upload),
     ...(s.blurFaces === true ? { blurFaces: true } : {}),
     finalsUpload: s.finalsUpload === undefined || s.finalsUpload === null ? "all" : uploadOf(s.finalsUpload),
@@ -1343,6 +1348,7 @@ async function patchLibrary(c: Context<{ Variables: AuthVars }>, libraryId: stri
   // off: the files held for their blur have none to wait for (held.ts)
   if (flips && s.blurFaces === false) await settleHeldIn(libraryId);
   if (typeof s.defaultFolders === "boolean") put("defaultFolders", s.defaultFolders);
+  if (typeof s.copyImports === "boolean") put("copyImports", s.copyImports);
   if (PROXY_QUALITIES.some((q) => q.value === s.proxyQuality)) put("proxyQuality", s.proxyQuality);
   // the setup dialog's last answer (UNIFIED-PRD §4.8): the owner's, once; a setup done is never undone here
   if (typeof s.setupAt === "string" && s.setupAt.length < 40 && Number.isFinite(Date.parse(s.setupAt))) {

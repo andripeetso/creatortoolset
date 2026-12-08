@@ -157,6 +157,58 @@ describe("mayReceive: original bytes only where somebody chose to send them", ()
       delete process.env.CT_LOCAL;
     }
   });
+
+  it("finals: true lets a first-ever Final upload pass under footage upload none and creates the Finals collection only when accepted", async () => {
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_first_fin', 'tinyacrobatics', 'FF', 'local', '{"upload":"none"}', 0)`).run();
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_fin_off', 'tinyacrobatics', 'FO', 'local', '{"upload":"none","finalsUpload":"none"}', 0)`).run();
+    d.prepare(`INSERT INTO collections (id, library_id, parent_id, name, kind, created_at) VALUES ('col_other', 'lib_first_fin', NULL, 'B-roll', 'manual', 0)`).run();
+
+    // finalsUpload none: refused and no empty Finals collection is created
+    const refused = await app.request("/api/library/lib_fin_off/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ filename: "Final.mp4", size: 4, finals: true }),
+    });
+    expect(refused.status).toBe(409);
+    expect(d.prepare("SELECT 1 FROM collections WHERE library_id = 'lib_fin_off' AND name = 'Finals'").get()).toBeUndefined();
+
+    // explicit non-Finals collectionId cannot bypass footage upload off with finals: true
+    const bypass = await app.request("/api/library/lib_first_fin/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ filename: "Clip.mp4", size: 4, collectionId: "col_other", finals: true }),
+    });
+    expect(bypass.status).toBe(409);
+
+    // footage upload none + default finalsUpload all + no Finals collection yet: accepted into the newly created Finals collection (empty collectionId treated as absent)
+    const ok = await app.request("/api/library/lib_first_fin/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ filename: "Final.mp4", size: 4, collectionId: "", finals: true }),
+    });
+    expect(ok.status).toBe(201);
+    const { id } = (await ok.json()) as { id: string };
+    const finalsCol = d.prepare("SELECT id FROM collections WHERE library_id = 'lib_first_fin' AND name = 'Finals'").get() as { id: string } | undefined;
+    expect(finalsCol?.id).toBeTruthy();
+    const row = d.prepare("SELECT collection_id, blur FROM uploads WHERE id = ?").get(id) as { collection_id: string | null; blur: string | null };
+    expect(row).toEqual({ collection_id: finalsCol!.id, blur: "no" });
+
+    // Mac app remote send: true + finals: true under footage upload none creates Finals and files the new asset there
+    d.prepare(`INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_mac_fin', 'tinyacrobatics', 'MF', 'local', '{"upload":"none"}', 0)`).run();
+    const { device } = pairDevice("tinyacrobatics", "Finals Mac");
+    setDeviceWork(device.id, { v: 2, caps: ["library"], proof: true });
+    const macSend = await app.request("/api/library/lib_mac_fin/uploads", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ filename: "Cut.mp4", size: 4, fromPath: "/Volumes/Work/Cut.mp4", fromDevice: device.id, quick: "c".repeat(64), send: true, finals: true }),
+    });
+    expect(macSend.status).toBe(200);
+    const sent = (await macSend.json()) as { assetId: string; sent: true };
+    expect(sent.sent).toBe(true);
+    const macFinals = d.prepare("SELECT id FROM collections WHERE library_id = 'lib_mac_fin' AND name = 'Finals'").get() as { id: string } | undefined;
+    expect(macFinals?.id).toBeTruthy();
+    expect(d.prepare("SELECT 1 FROM collection_items WHERE collection_id = ? AND asset_id = ?").get(macFinals!.id, sent.assetId)).toBeTruthy();
+  });
 });
 
 describe("the library upload routes ask it", () => {
