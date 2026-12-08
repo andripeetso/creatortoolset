@@ -856,6 +856,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             grow.current = { y0: e.clientY, h0: laneH };
+            setHeights({}); // every lane follows the edge, the ones sized by hand too
           }}
           onPointerMove={(e) => {
             const g = grow.current;
@@ -863,7 +864,8 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
             if (g) keepLaneH(Math.round(Math.min(LANE_MAX, Math.max(28, g.h0 + (g.y0 - e.clientY) / Math.max(1, lanes.length)))));
           }}
           onPointerUp={() => (grow.current = null)}
-          className="absolute inset-x-0 -top-1 z-10 h-2 cursor-row-resize rounded-t-lg hover:bg-violet-500/50" />
+          onPointerCancel={() => (grow.current = null)}
+          className="absolute inset-x-0 -top-1 z-10 h-2 touch-none cursor-row-resize rounded-t-lg hover:bg-violet-500/50" />
         <span className="font-mono text-zinc-300">{clock(time)}.{String(Math.floor((time % 1) * fps)).padStart(2, "0")}</span>
         <span className="truncate">{view.name}</span>
         {edit && history && (
@@ -1065,7 +1067,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                     }}
                     onPointerMove={(e) => {
                       const r = resize.current;
-                      if (r) setHeights((h) => ({ ...h, [r.lane]: Math.round(Math.min(Math.max(160, laneH), Math.max(28, r.h0 + e.clientY - r.y0))) }));
+                      if (r) setHeights((h) => ({ ...h, [r.lane]: Math.round(Math.min(160, Math.max(28, r.h0 + e.clientY - r.y0))) }));
                     }}
                     onPointerUp={() => (resize.current = null)}
                     className="absolute inset-x-0 bottom-0 z-10 h-1.5 cursor-row-resize hover:bg-violet-500/50" />
