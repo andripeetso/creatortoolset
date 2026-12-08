@@ -14,6 +14,8 @@ export interface ScreenExportJob {
   step: string;
   /** 0 to 100. */
   pct: number;
+  /** Workspace this export was started in, if any. */
+  workspace?: string | null;
 }
 
 interface ScreenExportState {
@@ -29,7 +31,7 @@ let active: AbortController | null = null;
  * Runs a screen recording export in the background. Returns false if another export is already running.
  */
 export function startScreenExport(
-  meta: { href: string; title: string },
+  meta: { href: string; title: string; workspace?: string | null },
   work: (progress: (step: string, pct: number) => void, signal: AbortSignal) => Promise<void>,
 ): boolean {
   if (active || useScreenExport.getState().job) return false;

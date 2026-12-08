@@ -230,6 +230,7 @@ async function call<T>(url: string, init?: RequestInit): Promise<T> {
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       "x-review-key": reviewerKey(),
+      ...(init?.headers as Record<string, string> | undefined),
     },
   });
   const j = await res.json().catch(() => null);
@@ -260,12 +261,13 @@ export const saveScreenLook = (assetId: string, n: number, look: ScreenLook) =>
 export async function uploadReviewFile(
   file: File,
   onProgress: (pct: number) => void,
-  to: { assetId?: string; projectId?: string; signal?: AbortSignal } = {},
+  to: { assetId?: string; projectId?: string; signal?: AbortSignal; workspace?: string } = {},
   timeline?: File,
   signal?: AbortSignal,
 ): Promise<ReviewAsset> {
   const sig = signal ?? to.signal;
   sig?.throwIfAborted();
+  const wsHeaders = to.workspace ? { "X-CT-Workspace": to.workspace } : undefined;
   const target: Record<string, string> = to.assetId
     ? { assetId: to.assetId }
     : to.projectId
@@ -273,17 +275,17 @@ export async function uploadReviewFile(
       : {};
   const fields = { name: file.name, mime: file.type || "video/mp4", ...target };
   // the server picks the relay (api/uploads/relay): parts through this server, or straight to its bucket
-  const relay = await fetch("/api/uploads/relay", { signal: sig }).then((r) => json<UploadRelayView>(r));
+  const relay = await fetch("/api/uploads/relay", { headers: wsHeaders, signal: sig }).then((r) => json<UploadRelayView>(r));
   const plugged = relay.active !== "direct" && relay.active !== "chunked";
   const asset =
     relay.active === "direct"
-      ? await directUpload<ReviewAsset>(file, fields, onProgress, sig)
-      : (plugged ? await tusRelayUpload<ReviewAsset>(file, fields, onProgress, sig) : null) ??
-        (await chunkedUpload<ReviewAsset>("/api/uploads/relay", "/api/uploads/relay", file, fields, onProgress, undefined, sig));
+      ? await directUpload<ReviewAsset>(file, fields, onProgress, sig, wsHeaders)
+      : (plugged ? await tusRelayUpload<ReviewAsset>(file, fields, onProgress, sig, wsHeaders) : null) ??
+        (await chunkedUpload<ReviewAsset>("/api/uploads/relay", "/api/uploads/relay", file, fields, onProgress, undefined, sig, undefined, wsHeaders));
   if (!timeline) return asset;
   sig?.throwIfAborted();
   const n = Math.max(...asset.versions.map((v) => v.n));
-  return attachTimeline(asset.id, n, timeline, sig).catch((e) => {
+  return attachTimeline(asset.id, n, timeline, sig, to.workspace).catch((e) => {
     if (sig?.aborted) throw e;
     return asset;
   });
@@ -323,6 +325,7 @@ async function tusRelayUpload<T>(
   fields: Record<string, string>,
   onProgress: (pct: number) => void,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ): Promise<T | null> {
   if (!isVideoFile(file)) return null;
   signal?.throwIfAborted();
@@ -344,7 +347,7 @@ async function tusRelayUpload<T>(
   if (!s || offset === null) {
     const init = await fetch("/api/uploads/relay?relay=tus", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({ ...fields, size: file.size }),
       signal,
     }).then((r) => json<{ id: string; tus?: UploadRelayTus }>(r));
@@ -402,7 +405,7 @@ async function tusRelayUpload<T>(
   // the bytes are at the relay: from here on only finish, never start over
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
-    const res = await fetch(`/api/uploads/relay/${saved.id}/complete`, { method: "POST", signal }).catch((e) => {
+    const res = await fetch(`/api/uploads/relay/${saved.id}/complete`, { method: "POST", headers, signal }).catch((e) => {
       if (signal?.aborted) throw e;
       return null;
     });
@@ -426,11 +429,12 @@ async function directUpload<T>(
   fields: Record<string, string>,
   onProgress: (pct: number) => void,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ): Promise<T> {
   signal?.throwIfAborted();
   const init = await fetch("/api/uploads/relay", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ ...fields, size: file.size }),
     signal,
   }).then((r) => json<{ id: string; partSize: number; urls?: string[] }>(r));
@@ -444,7 +448,7 @@ async function directUpload<T>(
   signal?.throwIfAborted();
   const done = await fetch(`/api/uploads/relay/${init.id}/complete`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ parts }),
     signal,
   }).then((r) => json<T>(r));
@@ -453,9 +457,10 @@ async function directUpload<T>(
 }
 
 /** Its timeline from the editing app (OTIO, FCP 7 XML, FCPXML, EDL), shown under the player. */
-export const attachTimeline = (assetId: string, n: number, file: File, signal?: AbortSignal) =>
+export const attachTimeline = (assetId: string, n: number, file: File, signal?: AbortSignal, workspace?: string) =>
   call<ReviewAsset>(`/api/review/assets/${assetId}/v/${n}/timeline?name=${encodeURIComponent(file.name)}`, {
     method: "PUT",
+    headers: workspace ? { "X-CT-Workspace": workspace } : undefined,
     body: file,
     signal,
   });

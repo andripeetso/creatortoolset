@@ -3,6 +3,7 @@ import { Navigate, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ChevronDown, Clapperboard, FolderOpen, Layers, Loader2, Send, Trash2 } from "lucide-react";
 import { AppBar } from "@/components/AppBar";
+import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -19,6 +20,8 @@ import type { FootageTarget } from "@contracts/editor";
 import type { LibrarySummary } from "@contracts/library";
 import { canChange, canUse, useMe } from "@/lib/auth";
 import { currentWorkspace } from "@/lib/current-workspace";
+import { openInWorkspace } from "@/lib/page-workspace";
+import { currentProject, useWorkspace } from "@/lib/workspace";
 import { alertDialog } from "@/lib/dialogs";
 import { footageTarget } from "@/lib/editor";
 import { addRefused, changeFolderItems, getAsset, listLibraries, macIndexOnly, uploadFile } from "@/lib/library";
@@ -80,7 +83,7 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
   errorTitle: string;
   step: string;
   recName?: string;
-  resolve: () => Promise<T>;
+  resolve: (workspace?: string) => Promise<T>;
   saveMade: (blob: Blob, fileName: string, signal: AbortSignal) => Promise<string | void | null>;
   saveCamera: (camera: Blob, signal: AbortSignal, reveal?: boolean) => Promise<string | undefined | false>;
   finish: (
@@ -92,14 +95,13 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
 }): EditorAction {
   let target: T;
   let saveFirst = false;
-  let workspace: string | undefined;
   return {
     label: cfg.label,
     title: cfg.title,
-    before: async (name) => {
+    before: async (name, _apart, ws) => {
+      const workspace = ws ?? currentWorkspace() ?? undefined;
       try {
-        workspace = currentWorkspace() ?? undefined;
-        target = await cfg.resolve();
+        target = await cfg.resolve(workspace);
         saveFirst = await macIndexOnly(target.library ?? target.libraryId, workspace);
       } catch (e) {
         await alertDialog({ title: cfg.errorTitle, body: e instanceof Error ? e.message : String(e) });
@@ -110,7 +112,7 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
       await alertDialog({ title: cfg.errorTitle, body: "This library adds files where they are on this Mac. Update the app to send a video made here, or Export it and add the file in the Media Library." });
       return false;
     },
-    run: async ({ blob, name, camera }, progress, signal) => {
+    run: async ({ blob, name, camera, workspace }, progress, signal) => {
       const fileName = `${name}.mp4`;
       const parts: ScreenPart[] = [{ blob, name: fileName }];
       if (saveFirst) {
@@ -131,6 +133,28 @@ export function makeLibraryAction<T extends LibraryTarget>(cfg: {
   };
 }
 
+/** The Export dialog's Upload to Review: into the workspace the export started in, and Open there once the window moved on. */
+export function makeReviewAction(cfg: {
+  recId?: string;
+  recName?: string;
+  navigate: ReturnType<typeof useNavigate>;
+}): EditorAction {
+  return {
+    label: "Upload to Review",
+    title: "Makes the video with this look and uploads it to Review as a new video",
+    run: async ({ blob, name, camera, workspace }, progress, signal) => {
+      const asset = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct), { workspace, signal });
+      signal.throwIfAborted();
+      if (camera) {
+        await uploadReviewFile(new File([camera], `${cfg.recName ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct), { workspace, signal });
+        signal.throwIfAborted();
+      }
+      if (window.location.pathname === `/record/${cfg.recId}` && (!workspace || currentWorkspace() === workspace)) cfg.navigate(`/review/${asset.id}`);
+      else toast.success("Uploaded to Review", { action: { label: "Open", onClick: () => openInWorkspace(cfg.navigate, `/review/${asset.id}`, workspace) } });
+    },
+  };
+}
+
 /**
  * One recording on this Mac (`/record/<id>`, app only): its editor on the local file. Export saves the edited video,
  * sends it to the Media Library or Editor, or uploads it to Review (with no background: saves a see-through video,
@@ -141,6 +165,8 @@ export default function ScreenProjectPage() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
   const list = useLocalRecordings();
+  const projects = useWorkspace((s) => s.projects);
+  const project = useWorkspace(currentProject);
   const rec = list?.find((r) => r.id === id);
   // The recording made ready: at once in an app whose local files take requests at once; in an older app its video is
   // read whole first (lib/local-files.ts). Opened once per recording: the list is pushed again on every change.
@@ -219,7 +245,7 @@ export default function ScreenProjectPage() {
     onPct: (pct: number) => void,
     opts: { target?: FootageTarget; onMac?: boolean; workspace?: string; signal?: AbortSignal } = {},
   ) => {
-    const target = opts.target ?? (await footageTarget());
+    const target = opts.target ?? (await footageTarget(opts.workspace));
     const ids = await uploadScreenParts(target.libraryId, parts, onPct, {
       collectionId: target.collectionId,
       onMac: opts.onMac,
@@ -228,14 +254,19 @@ export default function ScreenProjectPage() {
     });
     const pick: Picked[] = [];
     for (const assetId of ids) {
-      await changeFolderItems(target.libraryId, target.collectionId, [assetId], true);
-      const asset = await getAsset(target.libraryId, assetId);
+      await changeFolderItems(target.libraryId, target.collectionId, [assetId], true, opts.workspace);
+      const asset = await getAsset(target.libraryId, assetId, opts.workspace);
       pick.push({ versionId: asset.versionId, title: asset.title });
     }
     opts.signal?.throwIfAborted();   // Stop while it was filed: the person stays here
     const editorUrl = `/editor?new=1&name=${encodeURIComponent(rec?.name ?? "")}`;
-    if (window.location.pathname === `/record/${rec?.id}`) navigate(editorUrl, { state: { pick } });
-    else toast.success("Ready for the AI Editor", { action: { label: "Open", onClick: () => navigate(editorUrl, { state: { pick } }) } });
+    if (window.location.pathname === `/record/${rec?.id}` && (!opts.workspace || currentWorkspace() === opts.workspace)) {
+      navigate(editorUrl, { state: { pick } });
+    } else {
+      toast.success("Ready for the AI Editor", {
+        action: { label: "Open", onClick: () => openInWorkspace(navigate, editorUrl, opts.workspace, { state: { pick } }) },
+      });
+    }
   };
   /** The menu's Send to Editor: the recording as it was made, the screen (with the voice) and the camera as two clips. */
   const sendToEditor = async () => {
@@ -277,16 +308,16 @@ export default function ScreenProjectPage() {
             recName: rec?.name,
             saveMade,
             saveCamera,
-            resolve: async () => {
-              const library = targetLibrary(await listLibraries());
+            resolve: async (ws) => {
+              const library = targetLibrary(await listLibraries(ws));
               return { libraryId: library.id, library };
             },
             finish: async ({ libraryId }, parts, onPct, { onMac, workspace, signal }) => {
               const ids = await uploadScreenParts(libraryId, parts, onPct, { onMac, workspace, signal });
               signal.throwIfAborted();
               const url = clipHref(libraryId, ids[0]);
-              if (window.location.pathname === `/record/${rec?.id}`) navigate(url);
-              else toast.success("Sent to the Media Library", { action: { label: "Open", onClick: () => navigate(url) } });
+              if (window.location.pathname === `/record/${rec?.id}` && (!workspace || currentWorkspace() === workspace)) navigate(url);
+              else toast.success("Sent to the Media Library", { action: { label: "Open", onClick: () => openInWorkspace(navigate, url, workspace) } });
             },
           }),
         ]
@@ -306,23 +337,13 @@ export default function ScreenProjectPage() {
           }),
         ]
       : []),
-    {
-      label: "Upload to Review",
-      title: "Makes the video with this look and uploads it to Review as a new video",
-      run: async ({ blob, name, camera }, progress, signal) => {
-        const asset = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct), { signal });
-        signal.throwIfAborted();
-        if (camera) await uploadReviewFile(new File([camera], `${rec?.name ?? name} (camera).mp4`, { type: "video/mp4" }), (pct) => progress("Uploading camera", pct), { signal });
-        signal.throwIfAborted();
-        if (window.location.pathname === `/record/${rec?.id}`) navigate(`/review/${asset.id}`);
-        else toast.success("Uploaded to Review", { action: { label: "Open", onClick: () => navigate(`/review/${asset.id}`) } });
-      },
-    },
+    makeReviewAction({ recId: rec?.id, recName: rec?.name, navigate }),
   ];
 
   return (
     <div data-fills-window className="flex h-dvh flex-col bg-zinc-950 text-zinc-100">
       <AppBar tool="Screen Recorder" to="/record" trail={rec?.name}>
+        <ProjectSwitcher />
         <div ref={setSlot} className="flex items-center gap-2" />
       </AppBar>
       {!rec || !source ? (
@@ -341,6 +362,7 @@ export default function ScreenProjectPage() {
           download={download}
           cameraApart
           href={`/record/${rec.id}`}
+          destination={projects.length > 1 ? project?.name : undefined}
           extra={
             <>
             <Button

@@ -147,6 +147,7 @@ export function ExportDialog({
   whole,
   clear,
   ways,
+  destination,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -164,6 +165,8 @@ export function ExportDialog({
   whole: number;
   clear: boolean;
   ways: Way[];
+  /** Workspace name targeted by Send/Upload actions (shown when the account has multiple workspaces). */
+  destination?: string;
 }) {
   const custom = !clear && settings.size !== null;
   const separate = hasCamera && cameraApart && !clear && settings.cameraFile;
@@ -323,6 +326,11 @@ export function ExportDialog({
         </section>
 
         <p className="text-[11px] tabular-nums text-zinc-500">{summary.join(" · ")}</p>
+        {destination && !clear && sorted.length > 1 && (
+          <p className="text-xs text-zinc-400">
+            Send &amp; Upload go to <span className="font-medium text-zinc-200">{destination}</span>
+          </p>
+        )}
 
         <DialogFooter className="gap-2 sm:flex-wrap sm:justify-end">
           {sorted.map((w) => (

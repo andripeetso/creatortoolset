@@ -223,8 +223,8 @@ export const listCollections = (libraryId: string) =>
 export const createCollection = (libraryId: string, input: { name: string; kind?: "manual" | "smart"; query?: SearchQuery; parentId?: string; rule?: string }) =>
   send<Collection>(`/api/library/${libraryId}/collections`, "POST", input);
 
-export const changeFolderItems = (libraryId: string, collectionId: string, assetIds: string[], add: boolean) =>
-  send<{ added?: number; removed?: number }>(`/api/library/${libraryId}/collections/${collectionId}/items`, add ? "POST" : "DELETE", { assetIds });
+export const changeFolderItems = (libraryId: string, collectionId: string, assetIds: string[], add: boolean, workspace?: string) =>
+  send<{ added?: number; removed?: number }>(`/api/library/${libraryId}/collections/${collectionId}/items`, add ? "POST" : "DELETE", { assetIds }, workspace);
 
 export const renameCollection = (libraryId: string, collectionId: string, name: string) =>
   send<Collection>(`/api/library/${libraryId}/collections/${collectionId}`, "PATCH", { name });
@@ -307,9 +307,9 @@ export function getWhere(libraryId: string, versions: string[]): Promise<WhereAn
 }
 
 /** One clip, seen from this Mac: with its id the server gives the path of this Mac's own copy (Show in Finder, Copy path). */
-export function getAsset(libraryId: string, assetId: string) {
+export function getAsset(libraryId: string, assetId: string, workspace?: string) {
   const device = thisMacDevice();
-  return send<AssetDetail>(`/api/library/${libraryId}/assets/${assetId}${device ? `?device=${encodeURIComponent(device)}` : ""}`, "GET");
+  return send<AssetDetail>(`/api/library/${libraryId}/assets/${assetId}${device ? `?device=${encodeURIComponent(device)}` : ""}`, "GET", undefined, workspace);
 }
 
 /** Queue a job again (a transcript that needed a key), as the caller. */
@@ -483,6 +483,7 @@ async function patchChunk(
   chunk: Blob,
   onChunkBytes: (loaded: number) => void,
   signal?: AbortSignal,
+  workspace?: string,
 ): Promise<number> {
   const parseNext = (raw: string | null): number => {
     const next = raw !== null && raw.trim() !== "" ? Number(raw) : NaN;
@@ -492,7 +493,7 @@ async function patchChunk(
   if (typeof XMLHttpRequest !== "function") {
     const r = await fetch(url, {
       method: "PATCH",
-      headers: { "upload-offset": String(offset) },
+      headers: { "upload-offset": String(offset), ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
       body: chunk,
       signal,
     });
@@ -513,6 +514,7 @@ async function patchChunk(
     };
     xhr.open("PATCH", url);
     xhr.setRequestHeader("upload-offset", String(offset));
+    if (workspace) xhr.setRequestHeader("X-CT-Workspace", workspace);
     xhr.upload.onprogress = (e) => {
       if (e.loaded <= 0) return;
       clearTimeout(stallTimer);
@@ -565,6 +567,7 @@ export async function uploadFile(
   opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no"; finals?: boolean; workspace?: string } = {},
 ): Promise<UploadResult> {
   const { signal, onMac } = opts;
+  const wsHeader = opts.workspace ? { "X-CT-Workspace": opts.workspace } : undefined;
   const where = knownPath ?? (await pathOnMac(file));
   if (where) {
     onProgress(0, true);
@@ -589,7 +592,7 @@ export async function uploadFile(
   const quick = where && fromDevice ? await quickPrint(file) : undefined;
   const init = await fetch(`/api/library/${libraryId}/uploads`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...(opts.workspace ? { "X-CT-Workspace": opts.workspace } : {}) },
+    headers: { "content-type": "application/json", ...wsHeader },
     body: JSON.stringify({
       filename: file.name,
       size: file.size,
@@ -612,7 +615,7 @@ export async function uploadFile(
   // writing answers 409 until its connection has ended, so the drop is asked again for a few seconds
   const drop = async () => {
     for (let tries = 0; tries < 10; tries++) {
-      const r = await fetch(url, { method: "DELETE" }).catch(() => null);
+      const r = await fetch(url, { method: "DELETE", headers: wsHeader }).catch(() => null);
       if (r && r.status !== 409) return;
       await pause(300);
     }
@@ -623,7 +626,7 @@ export async function uploadFile(
       // a bucket library: the parts go straight to the bucket, then the server joins them from their ETags
       const parts = await putDirect(file, init.direct, onProgress, signal);
       return json<UploadResult>(
-        await fetch(`${url}/finish`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ parts }), signal }),
+        await fetch(`${url}/finish`, { method: "POST", headers: { "content-type": "application/json", ...wsHeader }, body: JSON.stringify({ parts }), signal }),
       );
     }
     let offset = init.offset;
@@ -632,17 +635,17 @@ export async function uploadFile(
       const baseOffset = offset;
       const chunk = file.slice(baseOffset, Math.min(file.size, baseOffset + init.chunkSize));
       try {
-        offset = await patchChunk(url, baseOffset, chunk, (loaded) => onProgress(Math.min(file.size, baseOffset + loaded)), signal);
+        offset = await patchChunk(url, baseOffset, chunk, (loaded) => onProgress(Math.min(file.size, baseOffset + loaded)), signal, opts.workspace);
         failures = 0;
       } catch (e) {
         if (signal?.aborted || ++failures > 5) throw e;
         await pause(1000 * failures);
-        const held = (await fetch(url, { method: "HEAD", signal })).headers.get("upload-offset");
+        const held = (await fetch(url, { method: "HEAD", headers: wsHeader, signal })).headers.get("upload-offset");
         if (held !== null) offset = Number(held);
       }
       onProgress(offset);
     }
-    return json<UploadResult>(await fetch(`${url}/finish`, { method: "POST", signal }));
+    return json<UploadResult>(await fetch(`${url}/finish`, { method: "POST", headers: wsHeader, signal }));
   } finally {
     signal?.removeEventListener("abort", drop);
   }

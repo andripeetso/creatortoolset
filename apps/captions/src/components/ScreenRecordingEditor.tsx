@@ -26,6 +26,7 @@ import {
 } from "@/lib/screen-recording";
 import { exportBitrate, releaseExportBlob, renderScreenVideo } from "@/lib/screen-export";
 import { clearScreenExportError, startScreenExport, stopScreenExport, useScreenExport } from "@/lib/screen-export-jobs";
+import { currentWorkspace } from "@/lib/current-workspace";
 import { canSaveTransparent, tellRecorder, transparentVideoMade } from "@/lib/mac-record";
 import type { ScreenSource } from "@/lib/screen-source";
 import { Inspector, type InspectorTab } from "@/components/screen-editor/Inspector";
@@ -44,9 +45,9 @@ export type EditorAction = {
   title?: string;
   primary?: boolean;
   /** asked before the video is made (`name` with no extension; `apart`: the camera comes as its own file too); false stops there */
-  before?: (name: string, apart: boolean) => Promise<boolean>;
+  before?: (name: string, apart: boolean, workspace?: string) => Promise<boolean>;
   /** `signal`: the person pressed Stop; nothing should go on after it */
-  run: (out: { blob: Blob; name: string; camera?: Blob }, progress: (step: string, pct: number) => void, signal: AbortSignal) => Promise<void>;
+  run: (out: { blob: Blob; name: string; camera?: Blob; workspace?: string }, progress: (step: string, pct: number) => void, signal: AbortSignal) => Promise<void>;
 };
 
 const SIZE_KEY = "screen-editor-size";
@@ -119,6 +120,7 @@ export function ScreenRecordingEditor({
   barSlot,
   cameraApart = false,
   href,
+  destination,
 }: {
   source: ScreenSource;
   meta: { name: string; duration: number; width: number; height: number };
@@ -131,6 +133,8 @@ export function ScreenRecordingEditor({
   cameraApart?: boolean;
   /** Route back to this recording (e.g. `/record/<id>`), used by Activity and to reconnect progress on return. */
   href: string;
+  /** Workspace name targeted by Send/Upload actions in ExportDialog. */
+  destination?: string;
 }) {
   const [events, setEvents] = useState<ScreenEvents | null>(null);
   const [saved, setLook] = useState<ScreenLook | null>(null);
@@ -417,6 +421,7 @@ export function ScreenRecordingEditor({
   /** Makes the video and hands it to `a`; null: the see-through video (1080p), handed to the app as a download, which writes it. */
   const run = async (a: EditorAction | null) => {
     if (!look || !events || useScreenExport.getState().job) return;
+    const workspace = currentWorkspace() ?? undefined;
     setExporting(false);
     player.pause();
     const name = `${base} (zoomed)`;
@@ -428,7 +433,7 @@ export function ScreenRecordingEditor({
     if (a?.before) {
       if (asking.current) return;   // a second click while the save panel is on its way
       asking.current = true;
-      const go = await a.before(name, apart).finally(() => (asking.current = false));
+      const go = await a.before(name, apart, workspace).finally(() => (asking.current = false));
       if (!go) return;
     }
     const out = a ? exportSize(settings, look.shape, width, height) : outputSize(look.shape, width, height, 1080);
@@ -442,7 +447,7 @@ export function ScreenRecordingEditor({
     const curDownload = download;
     setError("");
     clearScreenExportError(href);
-    const started = startScreenExport({ href, title: meta.name }, async (progress, signal) => {
+    const started = startScreenExport({ href, title: meta.name, ...(workspace ? { workspace } : {}) }, async (progress, signal) => {
       let handed = false;
       let runStarted = false;
       let blob: Blob | undefined;
@@ -482,7 +487,7 @@ export function ScreenRecordingEditor({
           return await made;
         }
         runStarted = true;
-        await a.run({ blob, name, camera }, (step, pct) => progress(step, pct), signal);
+        await a.run({ blob, name, camera, workspace }, (step, pct) => progress(step, pct), signal);
         handed = true;
       } finally {
         // stopped or failed before its video went: the place the app asked for waits for no other download
@@ -564,6 +569,7 @@ export function ScreenRecordingEditor({
               length={kept.end - kept.start}
               whole={duration}
               clear={clear}
+              destination={destination}
               ways={
                 clear
                   ? [{ label: "Export transparent video…", primary: true, title: "Makes a .mov with a transparent background (ProRes 4444) where you choose, to lay over other video", run: () => void run(null) }]

@@ -1,7 +1,7 @@
 import { useCachedLoad } from "@/lib/local-cache";
 import { useState } from "react";
 import { toast } from "sonner";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { CircleAlert, Eye, Hourglass, Inbox, KeyRound, Loader2, MessageSquare, Monitor, Pause, X, type LucideIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Progress } from "@/components/ui/progress";
@@ -10,7 +10,8 @@ import type { EditSummary } from "@contracts/editor";
 import type { ActivityChoice, ActivityRow } from "@contracts/activity";
 import { listEdits } from "@/lib/editor";
 import { byProject } from "@/lib/by-project";
-import { useWorkspace } from "@/lib/workspace";
+import { openInWorkspace } from "@/lib/page-workspace";
+import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 import { assetTitle, listReviewAssets, reviewApi, waitsOnYou, type ReviewAsset } from "@/lib/review";
 import { undoable } from "@/lib/undo";
 import { useSessionSummaries, type SessionSummary } from "@/lib/workshop-summary";
@@ -126,6 +127,8 @@ export interface Line {
   asset?: string;
   /** what can be done about it (a key out of credit: Top up, …) */
   choices?: LineChoice[];
+  /** the workspace an in-window job runs in, so the row names it and opens there */
+  workspace?: string;
 }
 
 /**
@@ -169,6 +172,7 @@ export function activityLines(
         detail: `${screenExport.step} ${screenExport.pct}%`,
         icon: "running",
         progress: screenExport.pct / 100,
+        ...(screenExport.workspace ? { workspace: screenExport.workspace } : {}),
         choices: [{ label: "Stop", run: stopScreenExport }],
       }]
     : [];
@@ -215,8 +219,14 @@ const lineOf = (href: string) => TILE.find(([p]) => href === p || href.startsWit
  * ("until 5pm"); the other tools how many things run there and one word ("2 editing", "1 reading"), two kinds of work at
  * one tool "2 working"; the Workshop how many replies are being written. The hover lists what runs. Pure.
  */
-export function runningByTile(server: ActivityRow[], writing: number, screenExport?: ScreenExportJob | null): Record<string, Chip> {
-  const all = screenExport
+export function runningByTile(
+  server: ActivityRow[],
+  writing: number,
+  screenExport?: ScreenExportJob | null,
+  currentWorkspace?: string | null,
+): Record<string, Chip> {
+  const sameWorkspace = !screenExport?.workspace || currentWorkspace === undefined || screenExport.workspace === currentWorkspace;
+  const all = screenExport && sameWorkspace
     ? [...server, { id: `screen-export:${screenExport.href}`, title: screenExport.title, detail: `${screenExport.step} ${screenExport.pct}%`, state: "working" as const, href: screenExport.href, progress: screenExport.pct / 100 }]
     : server;
   const out: Record<string, Chip> = {};
@@ -258,7 +268,8 @@ export function useRunning(me: Me | null): Record<string, Chip> {
   const server = useActivityRows(me).data ?? [];
   const writing = (useSessionSummaries() ?? []).filter((s) => s.working).length;
   const screenExport = useScreenExport((s) => s.job);
-  return runningByTile(server, canUse(me, "workshop") ? writing : 0, screenExport);
+  const ws = useWorkspace((s) => s.currentProjectId);
+  return runningByTile(server, canUse(me, "workshop") ? writing : 0, screenExport, ws);
 }
 
 /** Home's Activity list: an icon that turns while something runs and counts what waits on you, opening the two parts. */
@@ -340,6 +351,8 @@ function ActivityButton({ me }: { me: Me }) {
  */
 function Part({ label, lines, onClear, onChoice }: { label: string; lines: Line[]; onClear?: (assets: string[]) => void; onChoice?: (c: LineChoice) => void }) {
   const [sure, setSure] = useState(false);
+  const projects = useWorkspace((s) => s.projects);
+  const navigate = useNavigate();
   if (!lines.length) return null;
   const clearable = onClear ? lines.flatMap((l) => l.asset ?? []) : [];
   return (
@@ -362,16 +375,31 @@ function Part({ label, lines, onClear, onChoice }: { label: string; lines: Line[
       </div>
       {lines.map((l) => {
         const Icon = l.reason && !l.mark ? Pause : ICON[l.icon];
+        const ws = l.workspace ? projects.find((p) => p.id === l.workspace) : undefined;
         return (
           <div key={l.key}>
             <div className="flex items-stretch hover:bg-accent">
-              <Link to={l.to} className="flex min-w-0 flex-1 items-start gap-2 px-3 py-2 text-xs">
+              <Link
+                to={l.to}
+                onClick={(e) => {
+                  if (!l.workspace || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                  e.preventDefault();
+                  openInWorkspace(navigate, l.to, l.workspace);
+                }}
+                className="flex min-w-0 flex-1 items-start gap-2 px-3 py-2 text-xs"
+              >
                 <Icon className={`mt-px h-3.5 w-3.5 shrink-0 ${TONE[l.icon]} ${l.icon === "running" && !l.reason ? "motion-safe:animate-spin" : ""}`} />
                 <span className="flex min-w-0 flex-1 flex-col gap-1">
                   <span className="line-clamp-3 min-w-0 break-words">
                     {l.title}
                     {l.detail && <span className="text-muted-foreground">{` ${l.detail}`}</span>}
                   </span>
+                  {ws && (
+                    <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${PROJECT_COLORS[projectColor(ws, projects)].dot}`} />
+                      <span className="truncate">{ws.name}</span>
+                    </span>
+                  )}
                   {l.progress !== undefined && !l.reason && <Progress value={l.progress * 100} className="h-1" />}
                   {l.reason && <span className={REASON_TONE(l.mark)}>{l.reason}</span>}
                 </span>

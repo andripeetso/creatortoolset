@@ -103,6 +103,8 @@ import { ReviewCompare } from "./ReviewCompare";
 import { VoiceMix } from "@/components/VoiceMix";
 import { saveVoiceMix } from "@/lib/editor";
 import { ScreenRecordingEditor } from "@/components/ScreenRecordingEditor";
+import { currentWorkspace } from "@/lib/current-workspace";
+import { openInWorkspace } from "@/lib/page-workspace";
 import { reviewSource } from "@/lib/screen-source";
 import { reviewSlotsFor, reviewTimelineOf, type ReviewActionEntry } from "@/lib/plugin";
 import { ReviewActionButtons, ReviewPanelSlots, type ReviewBaseContext, type ReviewBind } from "@/components/ReviewSlots";
@@ -1173,16 +1175,21 @@ function Review({
               label: "Make the next version",
               primary: true,
               title: "Renders it on this computer and adds it to this video as the next version",
-              run: async ({ blob, name }, progress) => {
-                const made = await uploadReviewFile(new File([blob], `${name}.mp4`, { type: "video/mp4" }), (pct) => progress("Uploading", pct), { assetId: asset.id });
+              run: async ({ blob, name, workspace }, progress, signal) => {
+                const made = await uploadReviewFile(
+                  new File([blob], `${name}.mp4`, { type: "video/mp4" }),
+                  (pct) => progress("Uploading", pct),
+                  { assetId: asset.id, workspace, signal },
+                );
+                signal.throwIfAborted();
                 const top = made.versions.at(-1);
-                if (mounted.current && window.location.pathname === `/review/${asset.id}`) {
+                if (mounted.current && window.location.pathname === `/review/${asset.id}` && (!workspace || currentWorkspace() === workspace)) {
                   setScreenEditor(false);
                   void reload().then(() => top && pickVersion(top.n));
                 } else {
-                  void reload();
+                  if (!workspace || currentWorkspace() === workspace) void reload();
                   toast.success("New version uploaded to Review", {
-                    action: { label: "Open", onClick: () => navigate(`/review/${asset.id}${top ? `?v=${top.n}` : ""}`) },
+                    action: { label: "Open", onClick: () => openInWorkspace(navigate, `/review/${asset.id}${top ? `?v=${top.n}` : ""}`, workspace) },
                   });
                 }
               },

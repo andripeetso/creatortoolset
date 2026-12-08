@@ -1,12 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LibrarySummary } from "@contracts/library";
 
-const { askSavePlaceMock, canAskSavePlaceMock, alertDialogMock, macIndexOnlyMock, uploadFileMock } = vi.hoisted(() => ({
+const {
+  askSavePlaceMock,
+  canAskSavePlaceMock,
+  alertDialogMock,
+  macIndexOnlyMock,
+  uploadFileMock,
+  uploadReviewFileMock,
+  toastSuccessMock,
+  openInWorkspaceMock,
+} = vi.hoisted(() => ({
   askSavePlaceMock: vi.fn(),
   canAskSavePlaceMock: vi.fn(),
   alertDialogMock: vi.fn(),
   macIndexOnlyMock: vi.fn(),
   uploadFileMock: vi.fn(),
+  uploadReviewFileMock: vi.fn(),
+  toastSuccessMock: vi.fn(),
+  openInWorkspaceMock: vi.fn(),
 }));
 
 vi.mock("@/lib/mac-record", async (actual) => ({
@@ -20,9 +32,15 @@ vi.mock("@/lib/library", async (actual) => ({
   macIndexOnly: macIndexOnlyMock,
   uploadFile: uploadFileMock,
 }));
+vi.mock("@/lib/review", () => ({ uploadReviewFile: uploadReviewFileMock }));
+vi.mock("sonner", () => ({ toast: { success: toastSuccessMock } }));
+vi.mock("@/lib/page-workspace", async (actual) => ({
+  ...(await actual<typeof import("@/lib/page-workspace")>()),
+  openInWorkspace: openInWorkspaceMock,
+}));
 
 import { setCurrentWorkspace } from "@/lib/current-workspace";
-import { makeLibraryAction, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
+import { makeLibraryAction, makeReviewAction, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
 
 const lib = (id: string, upload: string, extra?: Partial<LibrarySummary>) =>
   ({ id, settings: { upload }, ...extra }) as unknown as LibrarySummary;
@@ -82,7 +100,7 @@ describe("makeLibraryAction + uploadScreenParts", () => {
 
     // Switching workspace while rendering must not affect the export's workspace or macIndexOnly choice
     setCurrentWorkspace("ws_other");
-    await action.run({ blob: video, name: "Demo", camera: cam }, vi.fn(), signal);
+    await action.run({ blob: video, name: "Demo", camera: cam, workspace: "ws_start" }, vi.fn(), signal);
 
     expect(saveMade).toHaveBeenCalledWith(video, "Demo.mp4", signal);
     expect(saveCamera).toHaveBeenCalledWith(cam, signal, false);
@@ -118,7 +136,7 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     expect(askSavePlaceMock).not.toHaveBeenCalled();
 
     setCurrentWorkspace("ws_other");
-    await action.run({ blob: video, name: "Demo" }, vi.fn(), signal);
+    await action.run({ blob: video, name: "Demo", workspace: "ws_start" }, vi.fn(), signal);
 
     expect(saveMade).not.toHaveBeenCalled();
     expect(saveCamera).not.toHaveBeenCalled();
@@ -147,11 +165,38 @@ describe("makeLibraryAction + uploadScreenParts", () => {
     });
 
     expect(await action.before!("Demo", true)).toBe(true);
-    await action.run({ blob: video, name: "Demo", camera: cam }, vi.fn(), signal);
+    await action.run({ blob: video, name: "Demo", camera: cam, workspace: "ws_start" }, vi.fn(), signal);
 
     expect(saveMade).toHaveBeenCalledTimes(1);
     expect(saveCamera).toHaveBeenCalledTimes(1);
     expect(finish).not.toHaveBeenCalled();
     expect(uploadFileMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("makeReviewAction", () => {
+  it("uploads to the workspace the export started in, and offers Open there once the window has switched away", async () => {
+    uploadReviewFileMock.mockReset().mockResolvedValue({ id: "asset-1" });
+    toastSuccessMock.mockReset();
+    openInWorkspaceMock.mockReset();
+    const navigate = vi.fn();
+    vi.stubGlobal("window", { location: { pathname: "/record/rec-1" } });
+    setCurrentWorkspace("ws-b");   // switched while it rendered, still on the recording's page
+    try {
+      const action = makeReviewAction({ recId: "rec-1", recName: "Demo", navigate: navigate as never });
+      await action.run({ blob: new Blob(["v"]), name: "Demo (zoomed)", workspace: "ws-a" }, vi.fn(), new AbortController().signal);
+      expect(uploadReviewFileMock).toHaveBeenCalledWith(expect.any(File), expect.any(Function), expect.objectContaining({ workspace: "ws-a" }));
+      expect(navigate).not.toHaveBeenCalled();
+      toastSuccessMock.mock.calls[0][1].action.onClick();
+      expect(openInWorkspaceMock).toHaveBeenCalledWith(navigate, "/review/asset-1", "ws-a");
+
+      // still in its workspace: goes straight to the new video
+      setCurrentWorkspace("ws-a");
+      await action.run({ blob: new Blob(["v"]), name: "Demo (zoomed)", workspace: "ws-a" }, vi.fn(), new AbortController().signal);
+      expect(navigate).toHaveBeenCalledWith("/review/asset-1");
+    } finally {
+      setCurrentWorkspace(null);
+      vi.unstubAllGlobals();
+    }
   });
 });

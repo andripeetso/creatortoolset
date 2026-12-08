@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useLocation, useNavigate } from "react-router";
+import { useLocation, useNavigate, type NavigateFunction, type NavigateOptions } from "react-router";
 import type { WorkspacePage } from "./plugin";
 import { useWorkspace } from "./workspace";
 
@@ -13,8 +13,8 @@ import { useWorkspace } from "./workspace";
  * it was opened in, so Back to another workspace's thing leaves it as well.
  */
 
-/** The tools whose pages hold a workspace's things, by their address. */
-const TOOLS = /^\/(review|workshop|editor|finals|library|design|animator|enhance|record|clips|video-notes|documents|guides|instagram|analyzer|captions|stories)(?=\/|$)/;
+/** The tools whose pages hold a workspace's things, by their address. Local Mac recordings (/record/:id) stay across switches. */
+const TOOLS = /^\/(review|workshop|editor|finals|library|design|animator|enhance|clips|video-notes|documents|guides|instagram|analyzer|captions|stories)(?=\/|$)/;
 /** Share links under those tools: what someone shared, in none of the person's workspaces. */
 const SHARED = /^\/(clips\/f|library\/s)\//;
 
@@ -42,6 +42,19 @@ export const pageWorkspace = (): string | null | undefined => opened.get(entry()
 
 /** A move made here, not a link followed: chat mode does not bring a hidden page back for it (AssistantDock). */
 export const leftForWorkspace = (state: unknown): boolean => (state as { leftForWorkspace?: boolean } | null)?.leftForWorkspace === true;
+
+/** Navigate to `to` in `workspace`, switching the window's workspace with the move so `usePageFollowsWorkspace` keeps `to`. */
+export function openInWorkspace(navigate: NavigateFunction, to: string, workspace?: string | null, opts?: NavigateOptions): void {
+  const nextOpts = workspace
+    ? { ...opts, state: { ...(typeof opts?.state === "object" && opts.state ? opts.state : {}), workspace } }
+    : opts;
+  navigate(to, nextOpts);
+  if (!workspace) return;
+  const s = useWorkspace.getState();
+  if (workspace !== s.currentProjectId && s.projects.some((p) => p.id === workspace)) {
+    void s.select(workspace);
+  }
+}
 
 const NO_PAGES: readonly WorkspacePage[] = [];
 

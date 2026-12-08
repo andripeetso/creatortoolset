@@ -90,6 +90,7 @@ const postClipPart = (
   total: number,
   onProgress: (loaded: number) => void,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ) =>
   xhrSend(
     "POST",
@@ -98,6 +99,7 @@ const postClipPart = (
       "Upload-Part-Size": String(partSize),
       "Upload-Length": String(total),
       "Content-Type": "application/octet-stream",
+      ...headers,
     },
     chunk,
     onProgress,
@@ -156,7 +158,7 @@ export async function putDirect(
 
 /** An earlier try at this exact upload the server still holds parts of
  *  (GET <base>/<id>/parts, where the route exists). */
-async function resumable(base: string, key: string, signal?: AbortSignal): Promise<{ id: string; partSize: number; parts: number[] } | null> {
+async function resumable(base: string, key: string, signal?: AbortSignal, headers?: Record<string, string>): Promise<{ id: string; partSize: number; parts: number[] } | null> {
   let id: string | null = null;
   try {
     id = localStorage.getItem(key);
@@ -164,7 +166,7 @@ async function resumable(base: string, key: string, signal?: AbortSignal): Promi
     return null;
   }
   if (!id) return null;
-  const res = await fetch(`${base}/${id}/parts`, { signal }).catch((e) => {
+  const res = await fetch(`${base}/${id}/parts`, { headers, signal }).catch((e) => {
     if (signal?.aborted) throw e;
     return null;
   });
@@ -271,15 +273,16 @@ export async function chunkedUpload<T>(
   signal?: AbortSignal,
   /** Parallel part workers (default 6; lower when streaming chunks over the Mac bridge). */
   concurrency = PARALLEL_WORKERS,
+  headers?: Record<string, string>,
 ): Promise<T> {
   signal?.throwIfAborted();
   const key = `upload:${initUrl}:${file.size}:${file instanceof File ? file.lastModified : ""}:${JSON.stringify(fields)}`;
-  const resumed = await resumable(base, key, signal);
+  const resumed = await resumable(base, key, signal, headers);
   const init: { id: string; partSize: number } =
     resumed ??
     (await fetch(initUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({ ...fields, size: file.size }),
       signal,
     }).then((r) => json<{ id: string; partSize: number }>(r)));
@@ -319,6 +322,7 @@ export async function chunkedUpload<T>(
               updateProgress();
             },
             signal,
+            headers,
           );
           progress.set(partNumber, chunk.size);
           updateProgress();
@@ -342,6 +346,7 @@ export async function chunkedUpload<T>(
   onProgress(99);
   const done = await fetch(`${base}/${init.id}/complete`, {
     method: "POST",
+    headers,
     signal,
   }).then((r) => json<T>(r));
   remember(key, null);

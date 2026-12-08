@@ -16,9 +16,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useMe } from "@/lib/auth";
 import { isPhoneHub, toolsetHomePath } from "@/lib/mobile";
+import { openInWorkspace } from "@/lib/page-workspace";
 import { useScreenExport } from "@/lib/screen-export-jobs";
 import { toolLayout, useOpenTool } from "@/lib/tools";
 import { cn } from "@/lib/utils";
+import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 
 /**
  * The bar on top of every tool and Home: the logo home, the tool (a menu of every tool; its own entry goes back to its
@@ -103,18 +105,29 @@ export function AppBar({
 /** A screen recording export going on while the person is on another tool page (Home shows it in Activity, its own page in the editor bar). */
 function ScreenExportIndicator() {
   const job = useScreenExport((s) => s.job);
+  const currentWs = useWorkspace((s) => s.currentProjectId);
+  const projects = useWorkspace((s) => s.projects);
   const { pathname } = useLocation();
   const navigate = useNavigate();
   if (!job || pathname === "/" || pathname === job.href) return null;
+  const sameWorkspace = !job.workspace || job.workspace === currentWs;
+  const ws = job.workspace ? projects.find((p) => p.id === job.workspace) : undefined;
   return (
     <button
       type="button"
       role="status"
-      onClick={() => navigate(job.href)}
+      onClick={() => openInWorkspace(navigate, job.href, job.workspace)}
       className="hidden max-w-[18rem] items-center gap-1.5 truncate rounded-full border px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
-      title={`${job.title} — ${job.step} ${job.pct}%`}
+      title={`${job.title}${ws ? ` (${ws.name})` : ""} — ${job.step} ${job.pct}%`}
     >
       <Loader2 className="size-3 shrink-0 animate-spin" />
+      {ws && !sameWorkspace && (
+        <>
+          <span className={`size-1.5 shrink-0 rounded-full ${PROJECT_COLORS[projectColor(ws, projects)].dot}`} />
+          <span className="max-w-[6rem] truncate">{ws.name}</span>
+          <span aria-hidden>·</span>
+        </>
+      )}
       <span className="truncate">{job.step} {job.pct}%</span>
     </button>
   );

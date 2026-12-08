@@ -15,14 +15,14 @@ describe("screen-export-jobs", () => {
     let updates = 0;
     const unsub = useScreenExport.subscribe(() => { updates++; });
     try {
-      const started = startScreenExport({ href: "/record/r1", title: "Demo" }, (progress) => {
+      const started = startScreenExport({ href: "/record/r1", title: "Demo", workspace: "ws-1" }, (progress) => {
         report = progress;
         return new Promise<void>((resolve) => {
           finish = resolve;
         });
       });
       expect(started).toBe(true);
-      expect(useScreenExport.getState().job).toEqual({ href: "/record/r1", title: "Demo", step: "Exporting", pct: 0 });
+      expect(useScreenExport.getState().job).toEqual({ href: "/record/r1", title: "Demo", workspace: "ws-1", step: "Exporting", pct: 0 });
 
       // second export rejected while one is running
       expect(startScreenExport({ href: "/record/r2", title: "Other" }, async () => {})).toBe(false);
@@ -33,11 +33,11 @@ describe("screen-export-jobs", () => {
       expect(updates).toBe(before);
 
       report("Exporting camera", 42.6);
-      expect(useScreenExport.getState().job).toMatchObject({ step: "Exporting camera", pct: 43 });
+      expect(useScreenExport.getState().job).toMatchObject({ step: "Exporting camera", pct: 43, workspace: "ws-1" });
       expect(updates).toBe(before + 1);
 
       report("Writing", 150);
-      expect(useScreenExport.getState().job).toMatchObject({ step: "Writing", pct: 100 });
+      expect(useScreenExport.getState().job).toMatchObject({ step: "Writing", pct: 100, workspace: "ws-1" });
 
       finish();
       await flush();

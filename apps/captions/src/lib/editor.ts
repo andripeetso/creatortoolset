@@ -31,7 +31,7 @@ export const timelineOf = (e: EditSummary) => e.newest && `/editor/${e.id}/${e.n
 /** Where an edit opens from a list: a timeline cut by hand, with one version, as that timeline; any other edit, and
  *  every edit for someone who only looks (`editable` false), on its page: the versions to watch. */
 export const openOf = (e: EditSummary, editable = true) => (editable && e.handMade && e.versionCount === 1 && timelineOf(e)) || `/editor/${e.id}`;
-export const footageTarget = () => send<FootageTarget>("/api/editor/footage-target", "GET");
+export const footageTarget = (workspace?: string) => send<FootageTarget>("/api/editor/footage-target", "GET", undefined, workspace);
 export const createEdit = (e: NewEdit) => send<{ id: string }>("/api/editor", "POST", e);
 /** The voices of the person's ElevenLabs account, and a voice made from text: saved in the Media Library as a take. */
 export const listVoices = () => send<VoicesView>("/api/editor/voice");
