@@ -33,7 +33,7 @@ describe("referencedPictures", () => {
               {
                 id: "s1",
                 type: "shape",
-                kind: "rect",
+                shape: "rect",
                 fill: "#000000",
                 fills: [{ type: "image", picture: "shape-fill.png", mode: "fill", hidden: true }],
                 x: 0,
