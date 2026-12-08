@@ -11,7 +11,8 @@ import { pluginTimelinePages } from "../lib/plugin";
 import { announce } from "../lib/sync";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { workspaceOf, workspacePermissionsOf } from "../lib/workspaces";
-import { mayChange } from "../users";
+import { mayChange, mayUse, type SessionUser, type WorkspacePermissions } from "../users";
+import { editRole, editWorkspacePerms, readEdit, type EditMeta } from "./store";
 
 // The chat's editor commands (mcp-tools/nle.ts) run on the page, never here: the timeline being edited is the one open in
 // the window the chat's message came from, with its unsaved edits, and Save stays the person's. A tool call queues a
@@ -51,11 +52,12 @@ type Ask = {
   resolvedSources?: Record<string, unknown>;
   audioContext?: Record<string, unknown>;
 };
+type MemAsk = { ask: Ask; createdAt: number; expiresAt: number };
 type BridgeReply = { result?: unknown; error?: string };
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-/** Fallback in-memory queue when no disk DB is available (e.g. unit tests without DATA_DIR). */
-const memQueued = new Map<string, Ask[]>();
+/** Fallback in-memory queue when no disk DB is available or transiently busy. */
+const memQueued = new Map<string, MemAsk[]>();
 /** request id → its caller in this process, while it waits */
 const waiting = new Map<string, { username: string; done: (r: BridgeReply) => void }>();
 
@@ -161,50 +163,57 @@ export function resetNleBridgeForTest(): void {
 function enqueueAsk(username: string, client: string, ask: Ask, now: number, expiresAt: number): DatabaseSync | null {
   const d = openBridgeDb(now);
   if (d) {
-    try {
-      d.prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)").run(
-        ask.id,
-        username,
-        client,
-        JSON.stringify(ask),
-        now,
-        expiresAt,
-      );
-      return d;
-    } catch (e) {
-      if (!isSqliteBusy(e)) throw e;
-      console.error("[nle-bridge] enqueue fell back to in-memory queue:", e instanceof Error ? e.message : e);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        d.prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)").run(
+          ask.id,
+          username,
+          client,
+          JSON.stringify(ask),
+          now,
+          expiresAt,
+        );
+        return d;
+      } catch (e) {
+        if (!isSqliteBusy(e)) throw e;
+        if (attempt < 2) {
+          sleepSync(25 * (attempt + 1));
+          continue;
+        }
+        console.error("[nle-bridge] enqueue fell back to in-memory queue:", e instanceof Error ? e.message : e);
+      }
     }
   }
   const key = `${username}\0${client}`;
-  memQueued.set(key, [...(memQueued.get(key) ?? []), ask]);
+  memQueued.set(key, [...(memQueued.get(key) ?? []), { ask, createdAt: now, expiresAt }]);
   return null;
 }
 
 function cleanupAsk(d: DatabaseSync | null, username: string, client: string, id: string): void {
-  if (d) {
+  const db = d ?? openBridgeDb();
+  if (db) {
     try {
-      d.prepare("DELETE FROM nle_asks WHERE id = ?").run(id);
+      db.prepare("DELETE FROM nle_asks WHERE id = ?").run(id);
     } catch {
       /* ignore */
     }
   }
   const key = `${username}\0${client}`;
-  const left = (memQueued.get(key) ?? []).filter((a) => a.id !== id);
+  const left = (memQueued.get(key) ?? []).filter((a) => a.ask.id !== id);
   if (left.length) memQueued.set(key, left);
   else memQueued.delete(key);
 }
 
-function drainMemAsks(username: string, client: string): Ask[] {
+function drainMemAsks(username: string, client: string, now: number): MemAsk[] {
   const key = `${username}\0${client}`;
-  const asks = memQueued.get(key) ?? [];
-  if (asks.length) memQueued.delete(key);
-  return asks;
+  const items = memQueued.get(key) ?? [];
+  if (items.length) memQueued.delete(key);
+  return items.filter((item) => item.expiresAt > now);
 }
 
 function claimPendingAsks(username: string, client: string, now = Date.now()): Ask[] {
   const d = openBridgeDb(now);
-  if (!d) return drainMemAsks(username, client);
+  if (!d) return drainMemAsks(username, client, now).map((m) => m.ask);
   try {
     d.exec("BEGIN IMMEDIATE");
     try {
@@ -222,8 +231,19 @@ function claimPendingAsks(username: string, client: string, now = Date.now()): A
           /* ignore malformed row */
         }
       }
+      const memItems = drainMemAsks(username, client, now);
+      if (memItems.length) {
+        const persistMemStmt = d.prepare(`
+          INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at)
+          VALUES (?, ?, ?, ?, 'claimed', ?, ?)
+          ON CONFLICT(id) DO UPDATE SET state = 'claimed'
+        `);
+        for (const item of memItems) {
+          persistMemStmt.run(item.ask.id, username, client, JSON.stringify(item.ask), item.createdAt, item.expiresAt);
+        }
+      }
       d.exec("COMMIT");
-      return [...drainMemAsks(username, client), ...dbAsks];
+      return [...memItems.map((m) => m.ask), ...dbAsks];
     } catch (e) {
       try {
         d.exec("ROLLBACK");
@@ -235,7 +255,7 @@ function claimPendingAsks(username: string, client: string, now = Date.now()): A
   } catch (e) {
     if (!isSqliteBusy(e)) throw e;
     console.error("[nle-bridge] claim fell back to in-memory queue:", e instanceof Error ? e.message : e);
-    return drainMemAsks(username, client);
+    return drainMemAsks(username, client, now).map((m) => m.ask);
   }
 }
 
@@ -250,6 +270,23 @@ function readPersistedReply(d: DatabaseSync, id: string): BridgeReply | null {
   } catch {
     return null;
   }
+}
+
+async function resolveBridgeEditPerms(
+  user: SessionUser,
+  editId: string,
+  turnWorkspace: string | undefined,
+): Promise<{ notFound: true } | { notFound: false; edit: EditMeta | null; wsId?: string; perms: WorkspacePermissions | null }> {
+  const edit = readEdit(editId);
+  if (edit) {
+    const role = await editRole(user.username, edit);
+    if (!role) return { notFound: true };
+    const { wsId, perms } = await editWorkspacePerms(user.username, edit);
+    return { notFound: false, edit, wsId, perms };
+  }
+  const wsId = turnWorkspace ?? (await currentWorkspaceId(user)) ?? (hasTeam() ? workspaceOf(user.username)?.id : undefined);
+  const perms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
+  return { notFound: false, edit: null, wsId, perms };
 }
 
 /** The turn's timeline page and window, or null. */
@@ -270,12 +307,15 @@ nleBridgeApp.get("/page", async (c) => {
   if (!p) return c.json({ error: NOT_THERE }, 409);
   const user = c.get("user");
   const workspace = await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")));
-  const wsId = workspace ?? (await currentWorkspaceId(user)) ?? (hasTeam() ? workspaceOf(user.username)?.id : undefined);
-  const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
+  const auth = await resolveBridgeEditPerms(user, p.edit, workspace);
+  if (auth.notFound) return c.json({ error: "Edit not found", code: "not_found" }, 404);
+  if (!mayUse(user, "editor", auth.perms)) {
+    return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
+  }
   return c.json({
     edit: p.edit,
     draft: p.draft,
-    canEdit: mayChange(user, "editor", wsPerms),
+    canEdit: mayChange(user, "editor", auth.perms),
     ...(workspace ? { workspace } : {}),
   });
 });
@@ -292,19 +332,20 @@ nleBridgeApp.post("/wait", async (c) => {
     audioContext?: unknown;
   };
   if (b.kind !== "state" && b.kind !== "look" && b.kind !== "run") return c.json({ error: "kind is state, look or run" }, 400);
+  const user = c.get("user");
+  const workspace = await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")));
+  const auth = await resolveBridgeEditPerms(user, p.edit, workspace);
+  if (auth.notFound) return c.json({ error: "Edit not found", code: "not_found" }, 404);
+  if (!mayUse(user, "editor", auth.perms)) {
+    return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
+  }
   if (b.kind === "run") {
-    const user = c.get("user");
-    const wsId =
-      (await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")))) ??
-      (await currentWorkspaceId(user)) ??
-      (hasTeam() ? workspaceOf(user.username)?.id : undefined);
-    const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
-    if (!mayChange(user, "editor", wsPerms)) {
+    if (!mayChange(user, "editor", auth.perms)) {
       return c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403);
     }
     if (!Array.isArray(b.commands) || !b.commands.length || b.commands.length > 50) return c.json({ error: "Give 1 to 50 commands." }, 400);
   }
-  const username = c.get("user").username;
+  const username = user.username;
   const ask: Ask = {
     id: randomUUID(),
     edit: p.edit,
@@ -330,9 +371,11 @@ nleBridgeApp.post("/wait", async (c) => {
     };
     const timer = setTimeout(() => finish(null), waitMs);
     waiting.set(ask.id, { username, done: finish });
-    if (d) {
+    if (!(process.env.VITEST && !process.env.DATA_DIR)) {
       poll = setInterval(() => {
-        const persisted = readPersistedReply(d, ask.id);
+        const db = d ?? openBridgeDb();
+        if (!db) return;
+        const persisted = readPersistedReply(db, ask.id);
         if (persisted) finish(persisted);
       }, CROSS_PROCESS_POLL_MS);
       poll.unref?.();
@@ -355,7 +398,7 @@ nleBridgeApp.get("/pending", (c) => {
 /** The page's answer to a request: { id, result } or { id, error }. One for a request no longer waited for is dropped. */
 nleBridgeApp.post("/reply", async (c) => {
   const b = (await c.req.json().catch(() => ({}))) as { id?: unknown; result?: unknown; error?: unknown };
-  if (typeof b.id !== "string" || !b.id) return c.body(null, 204);
+  if (typeof b.id !== "string" || !b.id || b.id.length > 128) return c.body(null, 204);
   const username = c.get("user").username;
   const reply: BridgeReply = typeof b.error === "string" ? { error: b.error.slice(0, 500) } : { result: b.result };
   const w = waiting.get(b.id);
@@ -368,13 +411,23 @@ nleBridgeApp.post("/reply", async (c) => {
   const d = openBridgeDb(now);
   if (d) {
     try {
-      d.prepare(
-        "UPDATE nle_asks SET state = 'replied', reply_json = ?, reply_error = ? WHERE id = ? AND username = ? AND state IN ('queued', 'claimed') AND expires_at > ?",
-      ).run(
-        reply.error === undefined && reply.result !== undefined ? JSON.stringify(reply.result) : null,
-        reply.error ?? null,
+      d.prepare(`
+        INSERT INTO nle_asks (id, username, client, payload, state, reply_json, reply_error, created_at, expires_at)
+        VALUES (?, ?, '', '{}', 'replied', ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          state = 'replied',
+          reply_json = excluded.reply_json,
+          reply_error = excluded.reply_error
+        WHERE nle_asks.username = excluded.username
+          AND nle_asks.state IN ('queued', 'claimed')
+          AND nle_asks.expires_at > ?
+      `).run(
         b.id,
         username,
+        reply.error === undefined && reply.result !== undefined ? JSON.stringify(reply.result) : null,
+        reply.error ?? null,
+        now,
+        now + NLE_WAIT_MS_BY_KIND.run,
         now,
       );
     } catch {

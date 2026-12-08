@@ -17,6 +17,19 @@ export const withSignal = <T>(signal: AbortSignal, work: () => Promise<T>): Prom
 const alive = new Set<ChildProcess>();
 const KILL_AFTER_MS = 5000;
 
+/** Registers a spawned child process in `alive` until its `'close'` event fires (or `'error'` if spawn failed before `p.pid`). */
+export function trackProcess<T extends ChildProcess>(p: T): T {
+  alive.add(p);
+  const untrack = () => {
+    alive.delete(p);
+  };
+  p.once("close", untrack);
+  p.once("error", () => {
+    if (!p.pid) untrack();
+  });
+  return p;
+}
+
 /**
  * spawn() for a media process: when the job's signal (withSignal) aborts, it gets SIGTERM, then SIGKILL after 5 s.
  * Throws at once when the signal already aborted, so a job taken back between two steps starts no next one.
@@ -24,19 +37,22 @@ const KILL_AFTER_MS = 5000;
 export function spawnKillable(cmd: string, args: string[]): ChildProcessWithoutNullStreams {
   const signal = jobSignalStore.getStore();
   signal?.throwIfAborted();
-  const p = spawn(cmd, args);
-  alive.add(p);
+  const p = trackProcess(spawn(cmd, args));
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
   const kill = () => {
     p.kill("SIGTERM");
-    setTimeout(() => p.exitCode === null && p.signalCode === null && p.kill("SIGKILL"), KILL_AFTER_MS).unref();
+    killTimer = setTimeout(() => p.exitCode === null && p.signalCode === null && p.kill("SIGKILL"), KILL_AFTER_MS);
+    killTimer.unref();
   };
   const done = () => {
-    alive.delete(p);
+    if (killTimer) clearTimeout(killTimer);
     signal?.removeEventListener("abort", kill);
   };
   signal?.addEventListener("abort", kill, { once: true });
   p.once("close", done);
-  p.once("error", done);
+  p.once("error", () => {
+    if (!p.pid) done();
+  });
   return p;
 }
 
@@ -261,19 +277,15 @@ export function runMediaTool(
         }
         let p: ChildProcess;
         try {
-          p = spawn(ffmpegCommand(), args, {
-            stdio: ["ignore", opts?.captureStdout ? "pipe" : "ignore", "pipe"],
-          });
+          p = trackProcess(
+            spawn(ffmpegCommand(), args, {
+              stdio: ["ignore", opts?.captureStdout ? "pipe" : "ignore", "pipe"],
+            }),
+          );
         } catch (err) {
           reject(err);
           return;
         }
-        alive.add(p);
-        const untrack = () => {
-          alive.delete(p);
-        };
-        p.once("close", untrack);
-        p.once("error", untrack);
 
         const out: Buffer[] = [];
         let stderr = "";
@@ -339,7 +351,7 @@ export function runMediaTool(
           opts?.onStderrChunk?.(text);
         });
         p.on("error", (err) => {
-          if (settled) return;
+          if (p.pid || settled) return;
           settled = true;
           cleanup();
           reject(err);
@@ -385,42 +397,61 @@ export async function runScrubbedMediaTool(
           reject(opts.signal.reason ?? new Error("aborted"));
           return;
         }
-        const child = spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...args], {
-          cwd: opts.workdir,
-          env,
-          stdio: ["ignore", "ignore", "pipe"],
-        });
+        const child = trackProcess(
+          spawn(ffmpegCommand(), ["-nostdin", "-hide_banner", ...args], {
+            cwd: opts.workdir,
+            env,
+            stdio: ["ignore", "ignore", "pipe"],
+          }),
+        );
         let stderr = "";
         let settled = false;
+        let termReason: Error | null = null;
+        let killTimer: ReturnType<typeof setTimeout> | null = null;
         const finish = (err?: Error) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          if (killTimer) clearTimeout(killTimer);
           opts.signal?.removeEventListener("abort", onAbort);
           if (err) reject(err);
           else resolve({ stderr });
         };
         const killChild = (reason: Error) => {
+          if (!termReason) termReason = reason;
+          if (killTimer) return;
           try {
             child.kill("SIGTERM");
-            setTimeout(() => child.exitCode === null && child.kill("SIGKILL"), 2000).unref();
+            killTimer = setTimeout(() => {
+              if (child.exitCode === null && child.signalCode === null) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  /* ignore */
+                }
+              }
+            }, 2000);
+            killTimer.unref();
           } catch {
             /* ignore */
           }
-          finish(reason);
         };
         const onAbort = () =>
           killChild(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("Sandbox media process aborted"));
         opts.signal?.addEventListener("abort", onAbort, { once: true });
         const timer = setTimeout(() => killChild(new Error(`Sandbox media process timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs);
+        timer.unref?.();
 
         child.stderr.on("data", (chunk: Buffer) => {
           stderr += chunk.toString("utf8");
           if (stderr.length > 32_000) stderr = stderr.slice(-16_000);
         });
-        child.on("error", (err) => finish(err));
+        child.on("error", (err) => {
+          if (!child.pid) finish(termReason ?? err);
+        });
         child.on("close", (code) => {
-          if (code === 0) finish();
+          if (termReason) finish(termReason);
+          else if (code === 0) finish();
           else {
             const tail = stderr.trim().split(/\r?\n/).slice(-4).join(" | ");
             finish(new Error(`Sandbox media process exited ${code}: ${tail || "unknown error"}`));

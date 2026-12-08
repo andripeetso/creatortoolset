@@ -505,4 +505,25 @@ describe("two servers on one database (the no-downtime swap)", () => {
     expect(c.isSqliteBusy({ message: "database is locked" })).toBe(true);
     expect(c.isSqliteBusy(null)).toBe(false);
   });
+
+  it("withBusyRetry retries transient SQLITE_BUSY errors and immediately rethrows non-busy errors", () => {
+    let busyCalls = 0;
+    const result = c.withBusyRetry(() => {
+      busyCalls++;
+      if (busyCalls < 3) throw Object.assign(new Error("database is locked"), { errcode: 5 });
+      return "ok";
+    });
+    expect(result).toBe("ok");
+    expect(busyCalls).toBe(3);
+
+    let constraintCalls = 0;
+    expect(() =>
+      c.withBusyRetry(() => {
+        constraintCalls++;
+        throw Object.assign(new Error("UNIQUE constraint failed"), { errcode: 19 });
+      }),
+    ).toThrow("UNIQUE constraint failed");
+    expect(constraintCalls).toBe(1);
+  });
 });
+

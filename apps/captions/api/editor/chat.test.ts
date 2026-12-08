@@ -142,4 +142,43 @@ describe("AI Editor chat", () => {
     expect(demoPrompt).toContain("screen_demo");
     expect(demoPrompt).toMatch(/UI never cropped/i);
   });
+
+  it("enforces per-edit workspace RBAC on GET, POST, and DELETE /api/editor/chat regardless of active workspace", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { addMember, createWorkspace, setMemberWorkspaceRole, workspaceOf } = await import("../lib/workspaces");
+    const { setCurrentProjectId } = await import("../lib/workshop/workspace");
+    const { findUser } = await import("../users");
+
+    createUser("ed-member", "password1");
+    const memberCookie = await login("ed-member");
+    const projectsDir = path.join(process.env.DATA_DIR!, "workshop", "projects");
+    mkdirSync(projectsDir, { recursive: true });
+    const wsViewer = "33333333-0000-4000-8000-000000000001";
+    const wsEditor = "33333333-0000-4000-8000-000000000002";
+    writeFileSync(path.join(projectsDir, `${wsViewer}.json`), JSON.stringify({ id: wsViewer, owner: "ed-chat", name: "Tiny Acrobatics Viewer Brand", createdAt: 1, updatedAt: 1 }));
+    writeFileSync(path.join(projectsDir, `${wsEditor}.json`), JSON.stringify({ id: wsEditor, owner: "ed-chat", name: "Tiny Acrobatics Editor Brand", createdAt: 1, updatedAt: 1 }));
+
+    const team = workspaceOf("ed-chat") ?? createWorkspace("ed-chat", "Tiny Acrobatics Team");
+    addMember(team, "ed-member", { workspaces: [wsViewer, wsEditor] });
+    setMemberWorkspaceRole(team, "ed-member", "owner", wsViewer, { role: "viewer" });
+    setMemberWorkspaceRole(team, "ed-member", "owner", wsEditor, { role: "editor" });
+    const memberMac = pairDevice("ed-member", "Tiny Acrobatics Member Mac");
+    await saveSettings({ ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: memberMac.device.id }] }, "ed-member");
+
+    const viewerEdit = ((await (await app.request("/api/editor/empty", json("POST", { name: "Viewer Cut", projectId: wsViewer }, cookie))).json()) as { id: string }).id;
+    const editorEdit = ((await (await app.request("/api/editor/empty", json("POST", { name: "Editor Cut", projectId: wsEditor }, cookie))).json()) as { id: string }).id;
+
+    // Active workspace is wsViewer (viewer), yet POST /api/editor/chat on editorEdit (wsEditor) succeeds!
+    await setCurrentProjectId(findUser("ed-member")!, wsViewer);
+    expect((await get(`/api/editor/chat?edit=${viewerEdit}`, memberCookie)).status).toBe(200);
+    expect((await app.request("/api/editor/chat", json("POST", { text: "Try write", edit: viewerEdit }, memberCookie))).status).toBe(403);
+    expect((await app.request(`/api/editor/chat?edit=${viewerEdit}`, { method: "DELETE", headers: { cookie: memberCookie } })).status).toBe(403);
+    expect((await app.request("/api/editor/chat", json("POST", { text: "Allowed write", edit: editorEdit }, memberCookie))).status).toBe(202);
+
+    // Switch active workspace to wsEditor (editor): viewerEdit MUST still be 403 READ_ONLY on POST/DELETE!
+    await setCurrentProjectId(findUser("ed-member")!, wsEditor);
+    const blocked = await app.request("/api/editor/chat", json("POST", { text: "Cross-ws write", edit: viewerEdit }, memberCookie));
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toMatchObject({ code: "READ_ONLY" });
+  });
 });

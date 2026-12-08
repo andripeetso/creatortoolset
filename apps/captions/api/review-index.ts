@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { env } from "./lib/env";
@@ -73,12 +73,15 @@ const SCHEMA_SQL = `
   );
 `;
 
+const dbReviewRoots = new WeakMap<DatabaseSync, string>();
+
 export function openReviewIndexDb(dbPath = path.join(env.dataDir, "review", "review-index.db")): DatabaseSync {
   if (dbPath !== ":memory:") {
     mkdirSync(path.dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
   if (dbPath !== ":memory:") {
+    dbReviewRoots.set(db, path.dirname(dbPath));
     try {
       chmodSync(dbPath, 0o600);
     } catch {
@@ -308,6 +311,7 @@ export function markReviewIndexBootstrapped(db: DatabaseSync = reviewIndexDb()):
 export async function rebuildReviewIndexIfEmpty(
   scanFn: () => Iterable<IndexedReviewMeta> | Promise<Iterable<IndexedReviewMeta>>,
   db: DatabaseSync = reviewIndexDb(),
+  opts?: { reviewRoot?: string },
 ): Promise<number> {
   if (isReviewIndexBootstrapped(db)) return 0;
 
@@ -317,6 +321,7 @@ export async function rebuildReviewIndexIfEmpty(
   const task = (async (): Promise<number> => {
     if (isReviewIndexBootstrapped(db)) return 0;
     const items = await scanFn();
+    const root = opts?.reviewRoot ?? dbReviewRoots.get(db);
     const stmt = db.prepare(`
       INSERT INTO review_assets_index (
         id, owner, project_id, workspace_id, share_token, status, trashed_at, updated_at, meta_json
@@ -326,10 +331,17 @@ export async function rebuildReviewIndexIfEmpty(
     `);
 
     let count = 0;
-    db.exec("BEGIN");
+    db.exec("BEGIN IMMEDIATE");
     try {
       for (const meta of items) {
         const row = normalizeReviewRow(meta);
+        if (root) {
+          const expectedMeta =
+            row.trashedAt !== null
+              ? path.join(root, "trash", row.id, "meta.json")
+              : path.join(root, row.id, "meta.json");
+          if (!existsSync(expectedMeta)) continue;
+        }
         const res = stmt.run(
           row.id,
           row.owner,

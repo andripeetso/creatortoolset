@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import type { AuthVars } from "./auth";
 import type { PackOrigin } from "../contracts/packs";
 import { env } from "./lib/env";
-import { ensureDefaults, unseenDefaultPresets } from "./lib/packs";
+import { DEFAULT_PACKS, ensureDefaults, unseenDefaultPresets } from "./lib/packs";
 
 /**
  * Custom style presets, file-based like users.json:
@@ -68,9 +68,24 @@ export const presetsApp = new Hono<{ Variables: AuthVars }>();
 /** Presets visible to the caller: all global ones + their own + any unseen default pack presets (read-only). */
 presetsApp.get("/", async (c) => {
   const user = c.get("user")!;
-  const visible = presets.filter(
-    (p) => p.scope === "global" || p.owner === user.username
+  const globalKeys = new Set(
+    presets
+      .filter((p) => p.scope === "global")
+      .map((p) => `${p.kind}:${p.name.toLowerCase()}`),
   );
+  const visible = presets.filter((p) => {
+    if (p.scope === "global") return true;
+    if (p.owner !== user.username) return false;
+    // A global preset shadows untouched starter pack copies materialized before the override existed.
+    if (
+      p.from?.pack &&
+      DEFAULT_PACKS.includes(p.from.pack) &&
+      globalKeys.has(`${p.kind}:${p.name.toLowerCase()}`)
+    ) {
+      return false;
+    }
+    return true;
+  });
   if (user.role === "visitor") return c.json(visible);
   const defaults = await unseenDefaultPresets(user.username);
   if (!defaults.length) return c.json(visible);
@@ -105,14 +120,14 @@ presetsApp.post("/", async (c) => {
       (p) =>
         p.kind === kind &&
         p.name.toLowerCase() === name.toLowerCase() &&
-        (p.scope === "global"
-          ? user.role === "admin"
-          : p.owner === user.username)
+        (scope === "global"
+          ? p.scope === "global"
+          : p.scope !== "global" && p.owner === user.username)
     );
 
   // same name + kind within the caller's write scope → overwrite
   let existing = findExisting();
-  if (!existing) {
+  if (!existing && scope !== "global") {
     const matchDefault = (await unseenDefaultPresets(user.username)).find(
       (p) => p.kind === kind && p.name.toLowerCase() === name.toLowerCase()
     );

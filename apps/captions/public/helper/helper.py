@@ -1229,9 +1229,10 @@ class Folder:
                     return release_excl
                 except FileExistsError:
                     try:
-                        fresh = time.time() - os.stat(claim).st_mtime < LOCK_STALE_S
+                        st = os.stat(claim)
                     except FileNotFoundError:
                         continue
+                    fresh = time.time() - st.st_mtime < LOCK_STALE_S
                     if fresh or attempt > 0:
                         raise RuntimeError("Another computer is writing to this folder now") from None
                     stale = f"{claim}.stale.{self.device}.{os.getpid()}"
@@ -1239,6 +1240,35 @@ class Folder:
                         os.rename(claim, stale)
                     except FileNotFoundError:
                         continue
+                    try:
+                        st2 = os.stat(stale)
+                    except OSError:
+                        st2 = None
+                    same_stale = (
+                        st2 is not None
+                        and (st2.st_ino, st2.st_mtime_ns) == (st.st_ino, st.st_mtime_ns)
+                        and (time.time() - st2.st_mtime) >= LOCK_STALE_S
+                    )
+                    if not same_stale:
+                        restored = False
+                        try:
+                            os.link(stale, claim)
+                            restored = True
+                        except FileExistsError:
+                            restored = True
+                        except OSError:
+                            try:
+                                if not os.path.exists(claim):
+                                    os.rename(stale, claim)
+                                    stale = None
+                            except OSError:
+                                pass
+                        if stale is not None and (restored or os.path.exists(claim)):
+                            try:
+                                os.unlink(stale)
+                            except OSError:
+                                pass
+                        raise RuntimeError("Another computer is writing to this folder now") from None
                     try:
                         os.unlink(stale)
                     except OSError:

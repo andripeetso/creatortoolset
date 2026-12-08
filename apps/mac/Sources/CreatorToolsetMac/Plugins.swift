@@ -282,6 +282,7 @@ final class PluginFolderWatcher: @unchecked Sendable {
     private static let queueKey = DispatchSpecificKey<Void>()
 
     let root: URL
+    private let onRootChanged: (() -> Void)?
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "creatortoolset.plugins.fsevents", qos: .utility)
     private var stream: FSEventStreamRef?
@@ -297,8 +298,9 @@ final class PluginFolderWatcher: @unchecked Sendable {
     var isRunning: Bool { lock.withLock { running } }
     var scanCount: Int { lock.withLock { scans } }
 
-    init(root: URL) {
+    init(root: URL, onRootChanged: (() -> Void)? = nil) {
         self.root = root
+        self.onRootChanged = onRootChanged
         queue.setSpecific(key: Self.queueKey, value: ())
     }
 
@@ -313,11 +315,17 @@ final class PluginFolderWatcher: @unchecked Sendable {
     }
 
     private func teardown(_ s: FSEventStreamRef) {
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            queue.async {
+                FSEventStreamStop(s)
+                FSEventStreamInvalidate(s)
+                FSEventStreamRelease(s)
+            }
+            return
+        }
         FSEventStreamStop(s)
         FSEventStreamInvalidate(s)
-        if DispatchQueue.getSpecific(key: Self.queueKey) == nil {
-            queue.sync {}
-        }
+        queue.sync {}
         FSEventStreamRelease(s)
     }
 
@@ -348,7 +356,12 @@ final class PluginFolderWatcher: @unchecked Sendable {
             },
             copyDescription: nil
         )
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes |
+            kFSEventStreamCreateFlagFileEvents |
+            kFSEventStreamCreateFlagNoDefer |
+            kFSEventStreamCreateFlagWatchRoot
+        )
         let paths = [resolved] as CFArray
         let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, eventFlags, _ in
             guard let info else { return }
@@ -358,20 +371,29 @@ final class PluginFolderWatcher: @unchecked Sendable {
             var changed: [String] = []
             changed.reserveCapacity(numEvents)
             var mustRescanAll = false
+            var rootChanged = false
+            let rootChangedFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)
             let rescanMask = FSEventStreamEventFlags(
                 kFSEventStreamEventFlagMustScanSubDirs |
                 kFSEventStreamEventFlagUserDropped |
                 kFSEventStreamEventFlagKernelDropped |
-                kFSEventStreamEventFlagRootChanged |
                 kFSEventStreamEventFlagMount |
                 kFSEventStreamEventFlagUnmount
             )
             for i in 0..<numEvents {
-                if (eventFlags[i] & rescanMask) != 0 {
-                    mustRescanAll = true
+                if (eventFlags[i] & rootChangedFlag) != 0 {
+                    rootChanged = true
                     break
                 }
-                if let p = cfPaths[i] as? String { changed.append(p) }
+                if (eventFlags[i] & rescanMask) != 0 {
+                    mustRescanAll = true
+                } else if let p = cfPaths[i] as? String {
+                    changed.append(p)
+                }
+            }
+            if rootChanged {
+                watcher.handleRootChanged()
+                return
             }
             watcher.handleEvents(paths: changed, mustRescanAll: mustRescanAll, rootPath: box.rootPath)
         }
@@ -414,6 +436,11 @@ final class PluginFolderWatcher: @unchecked Sendable {
         }
         guard let toStop else { return }
         teardown(toStop)
+    }
+
+    func handleRootChanged() {
+        stop()
+        onRootChanged?()
     }
 
     func invalidate(folder: String) {
@@ -534,6 +561,10 @@ func serverBusyHere(active: Int, recording: Bool, runsPrograms: Bool) -> Bool {
     active > 0 || recording || runsPrograms
 }
 
+private final class WeakPluginWatcher: @unchecked Sendable {
+    weak var watcher: PluginFolderWatcher?
+}
+
 /// What the watcher remembers between looks (Shell.pluginLook). Nothing here decides what runs: that is the record.
 @MainActor
 final class PluginWatch {
@@ -552,16 +583,39 @@ final class PluginWatch {
     var looking = false
     /// The page the window was on when the server was restarted, to go back to when it answers.
     var returnTo: URL?
-    /// FSEvents watcher for `pluginsFolder`, started lazily when the plugins folder exists.
-    private var folderWatcher: PluginFolderWatcher?
+    /// Active FSEvents watchers keyed by standardized plugins root path, evicted when a root is moved or deleted.
+    private(set) var watchers: [String: PluginFolderWatcher] = [:]
 
     func stamp(for folderName: String, in root: URL) -> String? {
-        if folderWatcher?.root.path != root.path {
-            folderWatcher?.stop()
-            folderWatcher = PluginFolderWatcher(root: root)
+        let key = root.standardizedFileURL.path
+        if let existing = watchers[key], !existing.isRunning {
+            existing.stop()
+            watchers.removeValue(forKey: key)
         }
-        if let watcher = folderWatcher, !watcher.isRunning { _ = watcher.start() }
-        return folderWatcher?.stamp(for: folderName) ?? pluginFolderStamp(root.appendingPathComponent(folderName))
+        let watcher: PluginFolderWatcher
+        if let existing = watchers[key] {
+            watcher = existing
+        } else {
+            let ref = WeakPluginWatcher()
+            let created = PluginFolderWatcher(root: root) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let target = ref.watcher {
+                        if self.watchers[key] === target {
+                            self.watchers.removeValue(forKey: key)
+                        }
+                    } else if let current = self.watchers[key], !current.isRunning {
+                        self.watchers.removeValue(forKey: key)
+                    }
+                }
+            }
+            ref.watcher = created
+            if created.start() {
+                watchers[key] = created
+            }
+            watcher = created
+        }
+        return watcher.stamp(for: folderName)
     }
 
     func forget(_ id: String) {
@@ -571,7 +625,7 @@ final class PluginWatch {
         waiting[id] = nil
         takeUps[id] = nil
         refused[id] = nil
-        folderWatcher?.invalidateAll()
+        watchers.values.forEach { $0.invalidateAll() }
     }
 }
 

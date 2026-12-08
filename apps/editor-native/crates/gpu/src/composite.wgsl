@@ -10,7 +10,7 @@
 struct U {
     m0: vec4<f32>,   // a b c d
     m1: vec4<f32>,   // e f out_w out_h
-    src: vec4<f32>,  // src_w src_h chroma_w chroma_h
+    src: vec4<f32>,  // src_w src_h chroma_w chroma_h (fractional on odd Y'CbCr sizes)
     p0: vec4<f32>,   // opacity, kind (0 rgba8 srgb straight, 1 rgba16f premul linear, 2 yuv), taps, transfer (0 srgb, 1 linear, 2 pq, 3 hlg)
     p1: vec4<f32>,   // y_off y_scale c_off c_scale (code units)
     p2: vec4<f32>,   // kr kb code_scale footprint
@@ -187,9 +187,9 @@ fn sample(p: vec2<f32>) -> vec4<f32> {
     }
     let cs = u.p2.z;
     let yc = load4_rect(tex0, p, lo, sz).r * cs;
-    let cp = p * u.src.zw / u.src.xy;
+    let cp = p * (u.src.zw / u.src.xy);
     let clo = vec2<i32>(u.crop.zw);
-    let csz = vec2<i32>(u.src.zw);
+    let csz = vec2<i32>(ceil(u.src.zw));
     let cb = load4_rect(tex1, cp, clo, csz).r * cs;
     let cr = load4_rect(tex2, cp, clo, csz).r * cs;
     let y = (yc - u.p1.x) / u.p1.y;

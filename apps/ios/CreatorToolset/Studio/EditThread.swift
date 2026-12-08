@@ -536,6 +536,7 @@ struct EditThreadView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         case .cut(let draft):
             CutCard(editId: id, draft: draft, api: model.api, pool: playerPool) { await model.sendToReview(draft) }
+                .id(draft.name)
         case .said(_, let text):
             UserBubble(text: text)
         case .reply(_, let text, let steps, let failed):
@@ -627,6 +628,7 @@ struct EditThreadView: View {
                 }
             }
             CutCard(editId: id, draft: draft, api: model.api, pool: playerPool) { await model.sendToReview(draft) }
+                .id(draft.name)
             if let ref = draft.review, status != .approved, model.running == nil, model.queued.isEmpty {
                 HStack(spacing: 10) {
                     WideButton(title: ReviewAsset.approveTitle(model.review?.latest?.next), systemImage: "checkmark") {

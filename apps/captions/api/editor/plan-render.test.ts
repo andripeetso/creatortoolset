@@ -18,7 +18,7 @@ const dir = mkdtempSync(path.join(scratch, "editor-plan-render-"));
 process.env.DATA_DIR = dir;
 
 const { ffmpeg: ffmpegSpy } = await import("../library/media/run");
-const { atempo, dissolveJoinFilter, renderPlanPreview, safeStretchSpeed, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
+const { atempo, dissolveInFilter, renderPlanPreview, safeStretchSpeed, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
 const { renderPreview, rendersOf } = await import("./preview");
 const { emptyTracks } = await import("./timeline");
 const { handCheck, NOT_RENDERED } = await import("../../src/lib/nle/check");
@@ -674,24 +674,22 @@ describe("the sound effects on A3 are heard in the preview", () => {
     expect(injected).not.toContain("geq=0");
   });
 
-  it("joins dissolve shots with real xfade + acrossfade instead of dip-to-black while preserving exact frame count", async () => {
-    const { dissolveJoinFilter, stretchFilter } = await import("./plan-render");
+  it("joins dissolve shots with real xfade + afade instead of dip-to-black while preserving exact frame count, including speed-ramped shots", async () => {
+    const { dissolveInFilter: dIn, stretchFilter: sf } = await import("./plan-render");
     const t = timeline(false);
     const itDissolve: Item = { src: "game", in: 0, len: 30, rec: 30, enter: "dissolve" };
     // Standalone/opening dissolve keeps fade-in; crossfade-joined shot omits dip-to-black
-    expect(stretchFilter(t, itDissolve, { off: 0, frames: 30, speed: 1 }, 1)).toContain("fade=t=in:st=0:d=0.3");
-    expect(stretchFilter(t, itDissolve, { off: 0, frames: 30, speed: 1 }, 1, { crossfade: true })).not.toContain("fade=t=in");
+    expect(sf(t, itDissolve, { off: 0, frames: 30, speed: 1 }, 1)).toContain("fade=t=in:st=0:d=0.3");
+    expect(sf(t, itDissolve, { off: 0, frames: 30, speed: 1 }, 1, { crossfade: true })).not.toContain("fade=t=in");
 
-    const j = dissolveJoinFilter({ prevFrames: 15, nextFrames: 15, fps: 30, dissolveFrames: 6 })!;
+    const j = dIn({ nextFrames: 15, fps: 30, dissolveFrames: 6 })!;
     expect(j.dissolveFrames).toBe(6);
-    expect(j.totalFrames).toBe(30);
-    expect(j.filter).toContain("tpad=stop_mode=clone:stop=6");
-    expect(j.filter).toContain("xfade=transition=fade:duration=0.200000:offset=0.500000");
-    expect(j.filter).toContain("acrossfade=d=0.200000:c1=qsin:c2=qsin");
+    expect(j.filter).toContain("loop=loop=6:size=1:start=0");
+    expect(j.filter).toContain("xfade=transition=fade:duration=0.200000:offset=0");
+    expect(j.filter).toContain("afade=t=in:st=0:d=0.200000:curve=qsin");
 
-    // End-to-end render: white shot (15f) -> grey shot (15f) with enter: "dissolve"
-    // A true cross-dissolve blends smoothly between white (~235) and grey (~128) at the seam;
-    // a dip-to-black would plunge to black (~16) at frame 15!
+    // End-to-end render: white shot (15f) -> speed-ramped grey shot (30f, ramp 0.8 -> 1.4 so stretches.length > 1) with enter: "dissolve"
+    // Without whole-shot concat, dissolveInFilter would clamp to the first 0.1s stretch (2f) instead of full 0.3s (9f)!
     const white = path.join(sdir, "xfade-white.mp4");
     const grey = path.join(sdir, "xfade-grey.mp4");
     ff("-f", "lavfi", "-i", "color=c=white:s=320x180:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", white);
@@ -711,34 +709,38 @@ describe("the sound effects on A3 are heard in the preview", () => {
     };
     xtl.tracks.V1.items = [
       { src: "white", in: 0, len: 15, rec: 0 },
-      { src: "grey", in: 0, len: 15, rec: 15, enter: "dissolve" },
+      { src: "grey", in: 0, len: 30, rec: 15, enter: "dissolve", ramp: [{ t: 0, speed: 0.8 }, { t: 1, speed: 1.4 }] },
     ];
     const out = path.join(sdir, "xfade-real.mp4");
     await renderPlanPreview(xtl, { white, grey }, out);
     const nFrames = Number(
       execFileSync(ffmpegCommand().replace(/ffmpeg$/, "ffprobe"), ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", out], { encoding: "utf8" }).trim(),
     );
-    expect(nFrames).toBe(30);
+    expect(nFrames).toBe(45);
     const luma = (n: number) => {
       const b = execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]);
       return b.reduce((a, c) => a + c, 0) / b.length;
     };
-    // Frame 10 is white (~235); frame 15..18 dissolves smoothly from white to grey (~128) — never dips to black (< 90)!
+    // Frame 10 is white (~235); frame 15..21 dissolves smoothly across stretch boundaries (stretch 0 ends at frame 17!)
     expect(luma(10)).toBeGreaterThan(220);
     expect(luma(15)).toBeGreaterThan(150);
-    expect(luma(18)).toBeGreaterThan(120);
-    expect(luma(18)).toBeLessThan(luma(15));
-    expect(luma(26)).toBeGreaterThan(110);
-    expect(luma(26)).toBeLessThan(150);
+    // Past the first 3-frame stretch boundary (frame 19), a full 9-frame dissolve is still mid-blend (> 145), whereas a 2-frame clamped dissolve would already be flat grey (~128)!
+    expect(luma(19)).toBeGreaterThan(145);
+    expect(luma(19)).toBeLessThan(luma(15));
+    expect(luma(35)).toBeGreaterThan(110);
+    expect(luma(35)).toBeLessThan(145);
   }, 60_000);
 
-  it("guards stretchFilter against zero speed and returns null from dissolveJoinFilter when dissolveFrames < 1", () => {
+  it("guards stretchFilter against zero speed, clamps negative sfxMix adelay to 0, and returns null from dissolveInFilter when dissolveFrames < 1", () => {
     const tl: Timeline = {
-      name: "Guard Test",
+      name: "Tiny Acrobatics Guard Test",
       fps: 30,
       width: 1080,
       height: 1920,
-      sources: { a: { versionId: "a", name: "A", fps: 30, tc: 0, dur: 90, w: 1080, h: 1920 } },
+      sources: {
+        a: { versionId: "a", name: "A", fps: 30, tc: 0, dur: 90, w: 1080, h: 1920 },
+        sfx: { versionId: "sfx", name: "Whoosh", fps: 30, tc: 0, dur: 30, w: 0, h: 0 },
+      },
       tracks: emptyTracks(),
       markers: [],
     };
@@ -747,9 +749,14 @@ describe("the sound effects on A3 are heard in the preview", () => {
     expect(f).toContain("setpts=(PTS-STARTPTS)/0.05");
     expect(f).not.toContain("/0,");
 
-    expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: 0 })).toBeNull();
-    expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: -3 })).toBeNull();
-    expect(dissolveJoinFilter({ prevFrames: 30, nextFrames: 30, fps: 30, dissolveFrames: 1 })?.dissolveFrames).toBe(1);
+    tl.tracks.A3.items = [{ src: "sfx", in: 0, len: 15, rec: -9 }];
+    const mix = sfxMix(tl, { sfx: "/tmp/whoosh.wav" }, 1, "[bed]")!;
+    expect(mix.filter).toContain("adelay=0:all=1");
+    expect(mix.filter).not.toContain("adelay=-");
+
+    expect(dissolveInFilter({ nextFrames: 30, fps: 30, dissolveFrames: 0 })).toBeNull();
+    expect(dissolveInFilter({ nextFrames: 30, fps: 30, dissolveFrames: -3 })).toBeNull();
+    expect(dissolveInFilter({ nextFrames: 30, fps: 30, dissolveFrames: 1 })?.dissolveFrames).toBe(1);
   });
 
   it("clamps tiny and extreme speeds consistently in sfxMix and v2OverlayFilter", () => {

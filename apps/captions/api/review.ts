@@ -80,8 +80,10 @@ async function writeJson(file: string, data: unknown): Promise<void> {
     } catch {
       /* index is an acceleration layer; disk JSON remains authoritative */
     }
+    const id = String((data as { id: string }).id);
+    const live = file === metaPath(id) && !Boolean((data as { deletedAt?: unknown }).deletedAt);
     try {
-      setHasReview(String((data as { id: string }).id), true);
+      setHasReview(id, live);
     } catch {
       /* library db may not contain this asset yet */
     }
@@ -1337,16 +1339,25 @@ function enqueue(id: string, n: number): void {
     });
 }
 
+const inFlightRelayPlaces = new Set<Promise<unknown>>();
+const completingRelayUploads = new Map<string, { versionDir: string; total: number }>();
+
 /** Every processing job queued so far has ended. For what must not pull the data folder from under a job (tests). */
 export async function reviewJobsDone(): Promise<void> {
-  while (assetProcessChain.size > 0 || transcodePool.size > 0) {
-    await Promise.all([...assetProcessChain.values(), transcodePool.drain()]);
+  while (inFlightRelayPlaces.size > 0 || assetProcessChain.size > 0 || transcodePool.size > 0) {
+    await Promise.all([...inFlightRelayPlaces, ...assetProcessChain.values(), transcodePool.drain()]);
   }
 }
 
 /** A relay's file is placed in the background: processing starts when it is in; a failure marks the version. */
-function placeInBackground(id: string, n: number, placed: Promise<void>, onPlaced?: () => void): void {
-  placed
+function placeInBackground(
+  id: string,
+  n: number,
+  placed: Promise<void>,
+  onPlaced?: () => void,
+  onSettled?: () => void | Promise<void>,
+): void {
+  const task = placed
     .then(
       () => {
         enqueue(id, n);
@@ -1358,7 +1369,12 @@ function placeInBackground(id: string, n: number, placed: Promise<void>, onPlace
         return jobVersion(id, n, { status: "error", error: "Could not get the uploaded file. Upload it again." });
       },
     )
-    .catch((e) => console.error(`[review] relay ${id}/${n}:`, e));
+    .catch((e) => console.error(`[review] relay ${id}/${n}:`, e))
+    .finally(async () => {
+      inFlightRelayPlaces.delete(task);
+      if (onSettled) await Promise.resolve(onSettled()).catch(() => {});
+    });
+  inFlightRelayPlaces.add(task);
 }
 
 /** A restart while a relay's file was being copied: copy it again, unless the copy had already landed. */
@@ -1504,9 +1520,9 @@ async function mirror(id: string): Promise<void> {
     d.prepare(
       // a Review video is finished work (query.ts FINISHED): not footage, so the library's own pages leave it out
       `INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, trashed_at, filed_roll, blur, has_review)
-       VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none', ?, 1)
-       ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL, blur = excluded.blur, has_review = 1`,
-    ).run(id, libraryId, m.name, m.owner, m.createdAt, live ? null : (m.deletedAt ?? Date.now()), blur);
+       VALUES (?, ?, 'video', ?, NULL, ?, ?, ?, 'none', ?, ?)
+       ON CONFLICT (id) DO UPDATE SET title = excluded.title, trashed_at = excluded.trashed_at, filed_roll = 'none', roll = NULL, blur = excluded.blur, has_review = excluded.has_review`,
+    ).run(id, libraryId, m.name, m.owner, m.createdAt, live ? null : (m.deletedAt ?? Date.now()), blur, live ? 1 : 0);
     // out of the way first: a version's number changes with order, stack and unstack, and (asset, n) is unique
     d.prepare("UPDATE asset_versions SET n = -rowid WHERE asset_id = ?").run(id);
     for (const a of added) {
@@ -1999,17 +2015,34 @@ async function parseUploadInit(c: Context<{ Variables: AuthVars }>): Promise<Res
   };
 }
 
+async function landedRelayBytes(): Promise<number> {
+  if (!completingRelayUploads.size) return 0;
+  let landed = 0;
+  for (const { versionDir: dir, total } of completingRelayUploads.values()) {
+    if (!dir) continue;
+    const names = await readdir(dir).catch(() => [] as string[]);
+    let written = 0;
+    for (const name of names) {
+      const st = await stat(path.join(dir, name)).catch(() => null);
+      if (st?.isFile()) written += st.size;
+    }
+    landed += Math.min(total, written);
+  }
+  return landed;
+}
+
 async function reserveUploadHeadroom(
   c: Context<{ Variables: AuthVars }>,
   bytes: number,
 ): Promise<Response | { release: () => void }> {
-  const [avail, reviewPending, assistantPending, clipsPending] = await Promise.all([
+  const [avail, reviewPending, relayLanded, assistantPending, clipsPending] = await Promise.all([
     freeBytes(env.dataDir),
     pendingUploadBytes(path.join(ROOT, "uploads")),
+    landedRelayBytes(),
     pendingUploadBytes(path.join(env.dataDir, "assistant", "files")),
     pendingUploadBytes(path.join(env.dataDir, "clips")),
   ]);
-  const pending = reviewPending + assistantPending + clipsPending;
+  const pending = Math.max(0, reviewPending - relayLanded) + assistantPending + clipsPending;
   const reserve = reserveUpload({ diskKey: env.dataDir, bytes, freeBytes: Math.max(0, avail - pending) });
   if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   return { release: reserve.release };
@@ -2082,7 +2115,7 @@ export async function addVersion(
   assetId: string | undefined,
   v: { owner: string; name: string; mime: string; bytes: number; projectId?: string; workspace?: string; edit?: { project: string; draft: string; fails?: Critique["fails"] }; draft?: { edit: string; name: string; by?: string; fails?: Critique["fails"] }; source?: VersionSource; local?: string | true; localDeviceId?: string; notBlurred?: boolean; blurred?: boolean; asFilmed?: boolean; next?: string },
   place: (dest: string) => Promise<void>,
-  options: { relay?: { id: string; vid: string } } = {},
+  options: { relay?: { id: string; vid: string; onStart?: (versionDir: string) => void; onSettled?: () => void | Promise<void> } } = {},
 ): Promise<{ meta: Meta; n: number } | null> {
   const id = assetId ?? randomUUID();
   const now = Date.now();
@@ -2125,7 +2158,7 @@ export async function addVersion(
       height: 0,
       status: "processing",
       progress: 0.02,
-      ...(options.relay ? { relay: { ...options.relay, bytes: v.bytes } } : {}),
+      ...(options.relay ? { relay: { id: options.relay.id, vid: options.relay.vid, bytes: v.bytes } } : {}),
       ...(v.edit ? { edit: v.edit } : {}),
       ...(v.draft ? { draft: v.draft } : {}),
       ...(v.source ? { source: v.source } : {}),
@@ -2155,8 +2188,10 @@ export async function addVersion(
   try {
     await mkdir(versionDir(id, n), { recursive: true });
     // A relay's file arrives later: it is placed in the background, and processing and the added event follow it in.
-    if (options.relay) placeInBackground(id, n, place(sourcePath(id, n)), emitAdded);
-    else await place(sourcePath(id, n));
+    if (options.relay) {
+      options.relay.onStart?.(versionDir(id, n));
+      placeInBackground(id, n, place(sourcePath(id, n)), emitAdded, options.relay.onSettled);
+    } else await place(sourcePath(id, n));
   } catch (e) {
     stopped.delete(`${id}/${n}`); // no run follows to clear a Stop
     if ((e as { status?: number })?.status === 507) {
@@ -2205,7 +2240,7 @@ export async function finishUpload(
   c: Context<{ Variables: AuthVars }>,
   state: UploadInit,
   place: (dest: string) => Promise<void>,
-  options: { relay?: { id: string; vid: string } } = {},
+  options: { relay?: { id: string; vid: string; onStart?: (versionDir: string) => void; onSettled?: () => void | Promise<void> } } = {},
 ) {
   const user = c.get("user");
   if (state.owner !== user.username && user.role !== "admin") {
@@ -2286,24 +2321,36 @@ uploadRelayApp.post("/", async (c) => {
   }
   const reserve = await withUploadInitLock(env.dataDir, () => reserveUploadHeadroom(c, init.total));
   if (reserve instanceof Response) return reserve;
+  let released = false;
+  const releaseReserve = () => {
+    if (released) return;
+    released = true;
+    reserve.release();
+  };
   try {
     if (plugged) {
       const started = await plugged.start({ name: init.name, mime: init.mime, total: init.total }).catch(() => null);
       if (!started) return c.json({ error: "Could not reach the upload service" }, 502);
-      await startUpload<UploadInit>(uploadDir(uid), { ...init, relay: { id: plugged.id, vid: started.vid } });
+      await withUploadInitLock(env.dataDir, async () => {
+        await startUpload<UploadInit>(uploadDir(uid), { ...init, relay: { id: plugged.id, vid: started.vid } });
+        releaseReserve();
+      });
       return c.json({ id: uid, relay: plugged.id, partSize: started.tus.partSize, tus: started.tus });
     }
     const key = `review-uploads/${uid}/source`;
     const started = await store!.direct!.start(key, init.total, { contentType: init.mime });
     try {
-      await startUpload<UploadInit>(uploadDir(uid), { ...init, partSize: started.partSize, direct: { key, uploadId: started.uploadId } });
+      await withUploadInitLock(env.dataDir, async () => {
+        await startUpload<UploadInit>(uploadDir(uid), { ...init, partSize: started.partSize, direct: { key, uploadId: started.uploadId } });
+        releaseReserve();
+      });
     } catch (e) {
       await store!.direct!.abort(key, started.uploadId).catch(() => {});
       throw e;
     }
     return c.json({ id: uid, relay: "direct", partSize: started.partSize, urls: started.urls });
   } finally {
-    reserve.release();
+    releaseReserve();
   }
 });
 
@@ -2317,6 +2364,7 @@ export async function abandonRelayUpload(uid: string, state?: UploadInit | null)
 
 uploadRelayApp.delete("/:uid", async (c) => {
   const uid = c.req.param("uid");
+  if (completingRelayUploads.has(uid)) return c.json({ error: "Not found" }, 404);
   const user = c.get("user");
   const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
   if (!state || (state.owner !== user.username && user.role !== "admin")) {
@@ -2352,12 +2400,35 @@ uploadRelayApp.post("/:uid/complete", async (c) => {
   const direct = state.direct;
   if (!direct) {
     if (state.relay) {
+      if (completingRelayUploads.has(uid)) return c.json({ error: "No upload in progress" }, 409);
       const { id: relayId, vid } = state.relay;
       const plugged = pluginRelay(relayId);
       if (!plugged) return c.json({ error: "The upload service is not set up" }, 409);
-      const res = await finishUpload(c, state, (dest) => plugged.place(vid, dest, state.total), { relay: { id: relayId, vid } });
-      if (res.status === 200) await rm(uploadDir(uid), { recursive: true, force: true }).catch(() => {});
-      return res;
+      let backgroundStarted = false;
+      completingRelayUploads.set(uid, { versionDir: "", total: state.total });
+      try {
+        return await finishUpload(
+          c,
+          state,
+          (dest) => plugged.place(vid, dest, state.total),
+          {
+            relay: {
+              id: relayId,
+              vid,
+              onStart: (dir) => {
+                backgroundStarted = true;
+                completingRelayUploads.set(uid, { versionDir: dir, total: state.total });
+              },
+              onSettled: async () => {
+                completingRelayUploads.delete(uid);
+                await rm(uploadDir(uid), { recursive: true, force: true }).catch(() => {});
+              },
+            },
+          },
+        );
+      } finally {
+        if (!backgroundStarted) completingRelayUploads.delete(uid);
+      }
     }
     return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state, env.dataDir));
   }
@@ -2994,6 +3065,7 @@ export async function purgeStaleUploads(now = Date.now()): Promise<number> {
   const stale = now - UPLOAD_DAYS * 86_400_000;
   let removed = 0;
   for (const uid of await readdir(path.join(ROOT, "uploads")).catch(() => [] as string[])) {
+    if (completingRelayUploads.has(uid)) continue;
     const st = await stat(uploadDir(uid)).catch(() => null);
     if (UUID.test(uid) && st && st.mtimeMs < stale) {
       await abandonRelayUpload(uid);

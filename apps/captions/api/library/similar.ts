@@ -8,6 +8,7 @@ import { homeOf, libraryRole } from "./access";
 import { libraryDb } from "./db";
 import type { Fingerprint } from "./fingerprint";
 import type { TimedWord } from "./transcribe";
+import { ensureBlobSigFn } from "./vector-store";
 
 /**
  * The duplicate check (tasks/media-library-plan.md, section 10): which videos in the caller's libraries share
@@ -62,6 +63,8 @@ interface IndexedVersion {
   title: string;
   fRowid: number;
   inlineLen: number;
+  inlineSig?: string;
+  jobDoneAt?: number;
   hi: Uint32Array;
   lo: Uint32Array;
 }
@@ -105,7 +108,19 @@ export class PhashIndex {
     }
   }
 
-  upsert(meta: { versionId: string; assetId: string; libraryId: string; title: string; fRowid: number; inlineLen: number }, phashes: string[]): void {
+  upsert(
+    meta: {
+      versionId: string;
+      assetId: string;
+      libraryId: string;
+      title: string;
+      fRowid: number;
+      inlineLen: number;
+      inlineSig?: string;
+      jobDoneAt?: number;
+    },
+    phashes: string[],
+  ): void {
     this.remove(meta.versionId);
     // Deduplicate identical pHashes within a version: overlapOf checks existence of any second within MAX_BITS.
     const seen = new Set<string>();
@@ -214,37 +229,80 @@ export class PhashIndex {
   }
 }
 
-const workspaceIndices = new WeakMap<DatabaseSync, Map<string, PhashIndex>>();
+interface WorkspaceCache {
+  dataVersion: number;
+  indices: Map<string, PhashIndex>;
+}
+
+const workspaceIndices = new WeakMap<DatabaseSync, WorkspaceCache>();
+
+function readDataVersion(d: DatabaseSync): number {
+  return (d.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined)?.data_version ?? 0;
+}
+
+/** Invalidates cached pHash index entries for `versionId` (or all workspaces) on `d`. */
+export function invalidatePhashIndex(d: DatabaseSync, versionId?: string): void {
+  const state = workspaceIndices.get(d);
+  if (!state) return;
+  if (!versionId) {
+    state.indices.clear();
+    return;
+  }
+  for (const idx of state.indices.values()) idx.remove(versionId);
+}
 
 function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
-  let byWs = workspaceIndices.get(d);
-  if (!byWs) {
-    byWs = new Map();
-    workspaceIndices.set(d, byWs);
+  ensureBlobSigFn(d);
+  const dv = readDataVersion(d);
+  let state = workspaceIndices.get(d);
+  if (!state) {
+    state = { dataVersion: dv, indices: new Map() };
+    workspaceIndices.set(d, state);
+  } else if (state.dataVersion !== dv) {
+    state.dataVersion = dv;
+    state.indices.clear();
   }
-  let index = byWs.get(workspaceId);
+  let index = state.indices.get(workspaceId);
   if (!index) {
     index = new PhashIndex();
-    byWs.set(workspaceId, index);
+    state.indices.set(workspaceId, index);
   }
 
   const meta = d
     .prepare(
-      `SELECT a.id AS asset_id, a.library_id, a.title, v.id AS version_id, f.rowid AS f_rowid, length(f.inline) AS inline_len
+      `SELECT a.id AS asset_id, a.library_id, a.title, v.id AS version_id,
+              f.rowid AS f_rowid, length(f.inline) AS inline_len, ct_blob_sig(f.inline) AS inline_sig,
+              IFNULL(j.done_at, 0) AS job_done_at
        FROM assets a
        JOIN libraries l ON l.id = a.library_id
        JOIN asset_versions v ON v.id = a.current_version_id
        JOIN derivatives f ON f.version_id = v.id AND f.kind = 'fingerprint'
+       LEFT JOIN jobs j ON j.version_id = v.id AND j.kind = 'fingerprint'
        WHERE l.workspace_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND a.kind = 'video' AND v.state = 'ready' AND f.inline IS NOT NULL`,
     )
-    .all(workspaceId) as { asset_id: string; library_id: string; title: string; version_id: string; f_rowid: number; inline_len: number }[];
+    .all(workspaceId) as {
+    asset_id: string;
+    library_id: string;
+    title: string;
+    version_id: string;
+    f_rowid: number;
+    inline_len: number;
+    inline_sig: string;
+    job_done_at: number;
+  }[];
 
   const activeIds = new Set<string>();
   const stale: typeof meta = [];
   for (const r of meta) {
     activeIds.add(r.version_id);
     const cur = index.get(r.version_id);
-    if (!cur || cur.fRowid !== r.f_rowid || cur.inlineLen !== r.inline_len) {
+    if (
+      !cur ||
+      cur.fRowid !== r.f_rowid ||
+      cur.inlineLen !== r.inline_len ||
+      cur.inlineSig !== r.inline_sig ||
+      cur.jobDoneAt !== r.job_done_at
+    ) {
       stale.push(r);
     } else {
       cur.assetId = r.asset_id;
@@ -276,6 +334,8 @@ function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
             title: m.title,
             fRowid: m.f_rowid,
             inlineLen: m.inline_len,
+            inlineSig: m.inline_sig,
+            jobDoneAt: m.job_done_at,
           },
           theirs,
         );

@@ -69,9 +69,13 @@ struct HostSwitches {
         guard let host = url.host?.lowercased(), !host.isEmpty else { return "" }
         let scheme = url.scheme?.lowercased()
         let defaultPort = scheme == "https" ? 443 : scheme == "http" ? 80 : nil
-        if let port = url.port, port != defaultPort { return "\(host):\(port)" }
+        if let port = url.port, port != defaultPort {
+            return host.contains(":") && !host.hasPrefix("[") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        }
         return host
     }
+
+    static func hostKey(for url: URL) -> String { environmentKey(for: url) }
 
     /// Per-environment `aiOn` lookup with fallback to legacy bare-host preference and frozen global default.
     func aiOn(for url: URL) -> Bool {
@@ -98,6 +102,196 @@ struct HostSwitches {
     mutating func clearPairFailed(for url: URL) {
         pairFailed.remove(Self.environmentKey(for: url))
         if let host = url.host?.lowercased() { pairFailed.remove(host) }
+    }
+}
+
+/// Resolves the `host:port`-scoped runners that should be active for `listed` server URLs.
+func wantedRunnerURLs(
+    listed urls: [URL],
+    switches: HostSwitches,
+    localURL: URL?,
+    localRunning: Bool,
+    token: (URL) -> String?
+) -> [String: URL] {
+    let localKey = localURL.map { HostSwitches.hostKey(for: $0) }
+    var wanted: [String: URL] = [:]
+    for url in urls {
+        let hostKey = HostSwitches.hostKey(for: url)
+        guard !hostKey.isEmpty, wanted[hostKey] == nil else { continue }
+        guard switches.runs(for: url), token(url) != nil else { continue }
+        if hostKey == localKey && !localRunning { continue }
+        wanted[hostKey] = url
+    }
+    return wanted
+}
+
+/// Whether `hostKey` identifies This Mac's own bundled local server (`localURL`), matching both host and port so an
+/// SSH-tunneled remote server on another `127.0.0.1` port is never treated as `thisMac`.
+func isLocalServerHostKey(_ hostKey: String, localURL: URL?) -> Bool {
+    guard !hostKey.isEmpty, let localURL else { return false }
+    return HostSwitches.hostKey(for: localURL) == hostKey
+}
+
+extension DeviceVault {
+    /// True when `url` is the sole server environment (`hostKey`) on its hostname in `servers` (or `servers` is empty),
+    /// so a legacy bare-host token/deviceID from before `host:port` scoping belongs unambiguously to `url`.
+    static func allowsLegacyBareHost(for url: URL, among servers: [URL] = []) -> Bool {
+        guard !servers.isEmpty, let bare = url.host?.lowercased(), !bare.isEmpty else { return true }
+        var keys = Set<String>()
+        let own = HostSwitches.hostKey(for: url)
+        if !own.isEmpty { keys.insert(own) }
+        for other in servers where other.host?.lowercased() == bare {
+            let k = HostSwitches.hostKey(for: other)
+            if !k.isEmpty { keys.insert(k) }
+        }
+        return keys.count <= 1
+    }
+
+    /// Promotes legacy bare-host token and deviceID entries to `host:port` for single-environment non-default-port
+    /// servers so adding another port on the same host later keeps both environments isolated.
+    static func migrateUnambiguousLegacyHosts(
+        for servers: [URL],
+        service: String = DeviceVault.service,
+        defaults: UserDefaults = .standard
+    ) {
+        for url in servers {
+            let key = HostSwitches.hostKey(for: url)
+            guard !key.isEmpty,
+                  let bare = url.host?.lowercased(), bare != key,
+                  allowsLegacyBareHost(for: url, among: servers) else { continue }
+            let candidates = Array(NSOrderedSet(array: [bare, url.host ?? bare])) as? [String] ?? [bare]
+            if token(for: key, service: service) == nil {
+                for old in candidates {
+                    if let legacy = token(for: old, service: service), save(legacy, for: key, service: service) {
+                        for c in candidates { remove(for: c, service: service) }
+                        break
+                    }
+                }
+            }
+            if defaults.string(forKey: "deviceID.\(key)") == nil {
+                for old in candidates {
+                    if let legacyID = defaults.string(forKey: "deviceID.\(old)") {
+                        defaults.set(legacyID, forKey: "deviceID.\(key)")
+                        for c in candidates { defaults.removeObject(forKey: "deviceID.\(c)") }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    static func token(
+        for url: URL,
+        among servers: [URL] = [],
+        allowLegacyHostFallback: Bool = true,
+        service: String = DeviceVault.service
+    ) -> String? {
+        let key = HostSwitches.hostKey(for: url)
+        guard !key.isEmpty else { return nil }
+        if let hit = token(for: key, service: service) { return hit }
+        let bare = url.host?.lowercased() ?? ""
+        if bare == key {
+            if let raw = url.host, raw != key, let hit = token(for: raw, service: service) { return hit }
+            return nil
+        }
+        guard allowLegacyHostFallback, allowsLegacyBareHost(for: url, among: servers) else { return nil }
+        if !bare.isEmpty, let hit = token(for: bare, service: service) { return hit }
+        if let raw = url.host, raw != bare, let hit = token(for: raw, service: service) { return hit }
+        return nil
+    }
+
+    @discardableResult
+    static func save(_ token: String, for url: URL, service: String = DeviceVault.service) -> Bool {
+        let key = HostSwitches.hostKey(for: url)
+        guard !key.isEmpty else { return false }
+        return save(token, for: key, service: service)
+    }
+
+    static func remove(
+        for url: URL,
+        among servers: [URL] = [],
+        allowLegacyHostFallback: Bool = true,
+        service: String = DeviceVault.service
+    ) {
+        let key = HostSwitches.hostKey(for: url)
+        guard !key.isEmpty else { return }
+        let hadScoped = token(for: key, service: service) != nil
+        remove(for: key, service: service)
+        let bare = url.host?.lowercased() ?? ""
+        if bare == key {
+            if let raw = url.host, raw != key { remove(for: raw, service: service) }
+            return
+        }
+        if !hadScoped, allowLegacyHostFallback, allowsLegacyBareHost(for: url, among: servers) {
+            if !bare.isEmpty { remove(for: bare, service: service) }
+            if let raw = url.host, raw != bare { remove(for: raw, service: service) }
+        }
+    }
+
+    static func deviceID(
+        for url: URL,
+        among servers: [URL] = [],
+        allowLegacyHostFallback: Bool = true,
+        defaults: UserDefaults = .standard
+    ) -> String? {
+        let key = HostSwitches.hostKey(for: url)
+        guard !key.isEmpty else { return nil }
+        if let hit = defaults.string(forKey: "deviceID.\(key)") { return hit }
+        let bare = url.host?.lowercased() ?? ""
+        if bare == key {
+            if let raw = url.host, raw != key, let hit = defaults.string(forKey: "deviceID.\(raw)") { return hit }
+            return nil
+        }
+        guard allowLegacyHostFallback, allowsLegacyBareHost(for: url, among: servers) else { return nil }
+        if !bare.isEmpty, let hit = defaults.string(forKey: "deviceID.\(bare)") { return hit }
+        if let raw = url.host, raw != bare, let hit = defaults.string(forKey: "deviceID.\(raw)") { return hit }
+        return nil
+    }
+
+    static func setDeviceID(
+        _ id: String?,
+        for url: URL,
+        among servers: [URL] = [],
+        allowLegacyHostFallback: Bool = true,
+        defaults: UserDefaults = .standard
+    ) {
+        let key = HostSwitches.hostKey(for: url)
+        guard !key.isEmpty else { return }
+        if let id {
+            defaults.set(id, forKey: "deviceID.\(key)")
+            return
+        }
+        let hadScoped = defaults.string(forKey: "deviceID.\(key)") != nil
+        defaults.removeObject(forKey: "deviceID.\(key)")
+        let bare = url.host?.lowercased() ?? ""
+        if bare == key {
+            if let raw = url.host, raw != key { defaults.removeObject(forKey: "deviceID.\(raw)") }
+            return
+        }
+        if !hadScoped, allowLegacyHostFallback, allowsLegacyBareHost(for: url, among: servers) {
+            if !bare.isEmpty { defaults.removeObject(forKey: "deviceID.\(bare)") }
+            if let raw = url.host, raw != bare { defaults.removeObject(forKey: "deviceID.\(raw)") }
+        }
+    }
+
+    /// Checks whether `hostKey` has a token in `service` (falling back to a legacy bare-host token only when
+    /// `servers` is provided and `hostKey` is the sole environment on that hostname).
+    static func hasToken(
+        forHostKey hostKey: String,
+        among servers: [URL] = [],
+        service: String = DeviceVault.service
+    ) -> Bool {
+        guard !hostKey.isEmpty else { return false }
+        if token(for: hostKey, service: service) != nil { return true }
+        if !servers.isEmpty,
+           let url = URL(string: "http://\(hostKey)"),
+           url.port != nil,
+           allowsLegacyBareHost(for: url, among: servers),
+           let bare = url.host?.lowercased(),
+           bare != hostKey {
+            return token(for: bare, service: service) != nil
+        }
+        return false
     }
 }
 

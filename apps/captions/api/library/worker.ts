@@ -10,6 +10,7 @@ import { DESCRIBE_LABEL, describeFromLines, describeSlot, describeVersion, works
 import { canEmbed, embedRoute, embedVersion, startEmbedCatchUp } from "./embed";
 import { paceMetricKey, recordEstimateSample } from "./estimate";
 import { fingerprint } from "./fingerprint";
+import { invalidatePhashIndex } from "./similar";
 import { claimJob, defer, enqueueJob, extendLease, finishJob, firstClips, graceHeld, isAwayLine, parkJob, requeueExpired, NOT_TRASHED, takingClips, wakeBudgetStops, WAITS_FOR_COMPUTER, WAITS_FOR_SERVER, type JobRow } from "./jobs";
 import { ModelNotReady } from "../lib/device-transcribe";
 import { ComputerOff } from "../lib/computer-transcribe";
@@ -1033,6 +1034,7 @@ async function run(job: JobRow): Promise<void> {
       // and decode many times faster: 0.3 to 2 s a 4K clip, where its original took 1.4 to 91 s
       const f = JSON.stringify(await fingerprint(await lighter()));
       db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, f, Buffer.byteLength(f));
+      invalidatePhashIndex(db, v.id);
     } else if (job.kind === "embed") {
       await embedVersion(db, v.id, job.actor);
     } else if (job.kind === "look") {

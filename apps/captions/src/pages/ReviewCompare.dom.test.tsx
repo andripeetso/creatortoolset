@@ -209,4 +209,74 @@ describe("ReviewCompare", () => {
     });
     expect(b!.playbackRate).toBe(1);
   });
+
+  it("resumes a shorter ended follower video when seeking back within its duration while master is playing", async () => {
+    let nextId = 1;
+    const active = new Map<number, FrameRequestCallback>();
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextId++;
+      active.set(id, cb);
+      return id;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      active.delete(id);
+    });
+
+    const longLeft = { ...v1, duration: 20 };
+    const shortRight = { ...v2, duration: 10 };
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <ReviewCompare versions={[longLeft, shortRight]} media={(n) => `/api/review/assets/a1/v/${n}/play`} n={2} start={0} onClose={() => {}} />
+        </MemoryRouter>,
+      );
+    });
+
+    const [a, b] = Array.from(host!.querySelectorAll("video"));
+    Object.defineProperty(a!, "duration", { configurable: true, value: 20 });
+    Object.defineProperty(b!, "duration", { configurable: true, value: 10 });
+    let aPaused = false;
+    let bPaused = true; // shorter follower hit ended at 10s while master kept playing at 14s
+    Object.defineProperty(a!, "paused", { configurable: true, get: () => aPaused });
+    Object.defineProperty(b!, "paused", { configurable: true, get: () => bPaused });
+    const bPlay = vi.spyOn(b!, "play").mockImplementation(async () => {
+      bPaused = false;
+    });
+
+    await act(async () => {
+      a!.dispatchEvent(new Event("loadedmetadata"));
+      a!.currentTime = 14;
+      b!.currentTime = 10;
+      a!.dispatchEvent(new Event("play"));
+    });
+
+    const slider = host!.querySelector<HTMLInputElement>('input[aria-label="Seek"]')!;
+    const setRange = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+
+    // Seeking to 15s (still past b.duration = 10s) leaves b paused
+    await act(async () => {
+      setRange.call(slider, "15");
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      slider.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(bPlay).not.toHaveBeenCalled();
+
+    // Seeking back to 3s (< b.duration) immediately resumes follower playback
+    await act(async () => {
+      setRange.call(slider, "3");
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      slider.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(a!.currentTime).toBeCloseTo(3, 2);
+    expect(b!.currentTime).toBeCloseTo(3, 2);
+    expect(bPlay).toHaveBeenCalledTimes(1);
+
+    // If an external seek moves master back into [0, b.duration) while b is paused, rAF tick also resumes b
+    bPaused = true;
+    a!.currentTime = 4;
+    const tick = [...active.values()][0]!;
+    await act(async () => tick(100));
+    expect(bPlay).toHaveBeenCalledTimes(2);
+    aPaused = true;
+  });
 });

@@ -189,6 +189,48 @@ describe("workshop_sources", () => {
     expect((await tool(key, "workshop_sources", { session: randomUUID() })).error).toBe("Not found, or not this account's.");
     expect((await tool(key, "workshop_sources", {})).error).toBe("Give the project's id.");
   });
+
+  it("resolves shelved posts and non-shortcode share URLs when adding and removing sources", async () => {
+    const shelvedId = randomUUID();
+    const shelvedUrl = "https://www.instagram.com/p/TINYSHELVED7/";
+    mkdirSync(path.join(dataDir, "instagram", shelvedId), { recursive: true });
+    writeFileSync(
+      path.join(dataDir, "instagram", shelvedId, "meta.json"),
+      JSON.stringify({
+        id: shelvedId, owner: "ana", status: "ready", progress: 1, input: shelvedUrl, url: shelvedUrl,
+        shortcode: "TINYSHELVED7", mediaId: "7", kind: "post", accountId: randomUUID(),
+        creator: { id: "1", username: "tinyacrobatics" }, takenAt: 1, caption: "Shelved handstand drill",
+        shelvedAt: Date.now(),
+        counts: { likes: 1, comments: 0, fetchedAt: 1 }, comments: { status: "skipped", count: 0, replies: 0 }, bytes: 0, createdAt: 1, updatedAt: 1,
+        recipe: { preset: "watch", jobs: ["info"] }, jobs: [{ type: "info", status: "done" }],
+        slides: [{ index: 0, kind: "image", file: "", mime: "", width: 10, height: 10, bytes: 0, transcript: { status: "skipped" }, vision: { status: "skipped" } }],
+        tags: [],
+      }),
+    );
+
+    const shareId = randomUUID();
+    const shareUrl = "https://www.instagram.com/share/reel/BAFTINYSHARE1/";
+    mkdirSync(path.join(dataDir, "instagram", shareId), { recursive: true });
+    writeFileSync(
+      path.join(dataDir, "instagram", shareId, "meta.json"),
+      JSON.stringify({
+        id: shareId, owner: "ana", status: "ready", progress: 1, input: shareUrl, url: shareUrl,
+        shortcode: "", mediaId: "8", kind: "reel", accountId: randomUUID(),
+        creator: { id: "1", username: "tinyacrobatics" }, takenAt: 1, caption: "Share-link cartwheel",
+        counts: { likes: 1, comments: 0, fetchedAt: 1 }, comments: { status: "skipped", count: 0, replies: 0 }, bytes: 0, createdAt: 1, updatedAt: 1,
+        recipe: { preset: "watch", jobs: ["info"] }, jobs: [{ type: "info", status: "done" }],
+        slides: [{ index: 0, kind: "image", file: "", mime: "", width: 10, height: 10, bytes: 0, transcript: { status: "skipped" }, vision: { status: "skipped" } }],
+        tags: [],
+      }),
+    );
+
+    const id = String((await tool(key, "workshop_new_session", { title: "Shelved & share sources" })).value!.id);
+    const added = (await tool(key, "workshop_sources", { session: id, add: [shelvedUrl, shareUrl] })).value!;
+    expect((added.sources as Row[]).map((s) => s.id)).toEqual([shelvedId, shareId]);
+
+    const afterRemove = (await tool(key, "workshop_sources", { session: id, remove: [shelvedUrl, shareUrl] })).value!;
+    expect(afterRemove.sources).toEqual([]);
+  });
 });
 
 describe("workshop_set_project", () => {

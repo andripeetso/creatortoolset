@@ -11,6 +11,7 @@ import { emitEvent } from "../lib/events";
 import { countryOf, type ProbeSummary } from "./media/probe";
 import { noteStrip } from "./media/sprite";
 import { kindOf, recordVersion } from "./routes";
+import { invalidatePhashIndex } from "./similar";
 import { afterProbe, dropOriginal, markReady } from "./worker";
 
 /**
@@ -83,7 +84,10 @@ export async function recordDerived(versionId: string, x: Derived, actor: string
   if (!x.keepSource && v.source_key.startsWith("mac:") && x.files.proxy && !noProxy) {
     db.prepare("UPDATE asset_versions SET source_key = ? WHERE id = ?").run(`${base}/${NAMES.proxy}`, v.id);
   }
-  if (x.fingerprint) db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, x.fingerprint, Buffer.byteLength(x.fingerprint));
+  if (x.fingerprint) {
+    db.prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline, bytes) VALUES (?, 'fingerprint', ?, ?)").run(v.id, x.fingerprint, Buffer.byteLength(x.fingerprint));
+    invalidatePhashIndex(db, v.id);
+  }
   if (x.sha256) db.prepare("UPDATE asset_versions SET sha256 = ? WHERE id = ?").run(x.sha256, v.id);
   if (x.quick) db.prepare("UPDATE asset_versions SET quick = ? WHERE id = ?").run(x.quick, v.id);
   let p = JSON.parse(v.probe ?? "null") as ProbeSummary | null;

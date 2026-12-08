@@ -557,7 +557,8 @@ export function glStage(opts?: { shownGamma?: number }): GlStage | null {
     const [cx, cy] = [fw / 2, fh / 2];
     const m: M = [sx * c, sy * s, -sx * s, sy * c, w / 2 - (sx * c * cx - sx * s * cy), h / 2 - (sy * s * cx + sy * c * cy)];
     gl.disable(gl.BLEND);
-    picture({ fb, tex, w, h, used: gen }, { tex: inTex!, w: fw, h: fh, srgb: false }, m, 0, 0, fw, fh, 0, 0, fw, fh, 1, false, null);
+    const srgb = typeof ImageBitmap !== "undefined" && frame instanceof ImageBitmap;
+    picture({ fb, tex, w, h, used: gen }, { tex: inTex!, w: fw, h: fh, srgb }, m, 0, 0, fw, fh, 0, 0, fw, fh, 1, false, null);
     gl.enable(gl.BLEND);
     gl.deleteFramebuffer(fb);
     return { kept: true, tex, w, h, free: () => gl.deleteTexture(tex) };

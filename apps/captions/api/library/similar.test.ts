@@ -169,5 +169,36 @@ describe("similar", () => {
     libraryDb().prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'inc1'").run();
     expect(similarTo("owner-a", [otherHash]).matches).toEqual([]);
   });
+
+  it("refreshes PhashIndex on DELETE + INSERT reusing MAX(rowid) with identical JSON length and across SQLite connections", async () => {
+    const { openLibraryDb } = await import("./db");
+    const d = libraryDb();
+    const h1 = "1234567890abcdef";
+    const h2 = "fedcba0987654321";
+    const h3 = "aaaa5555aaaa5555";
+    add("rowid_tail", "Tiny Acrobatics balance hold", [h1]);
+
+    const r1 = (d.prepare("SELECT rowid, length(inline) AS len FROM derivatives WHERE version_id = 'v-rowid_tail' AND kind = 'fingerprint'").get() as { rowid: number; len: number });
+    expect(similarTo("owner-a", [h1]).matches.map((m) => m.assetId)).toEqual(["rowid_tail"]);
+
+    // DELETE + INSERT on the newest row reuses exact MAX(rowid) and identical inline JSON byte length
+    d.prepare("DELETE FROM derivatives WHERE version_id = 'v-rowid_tail' AND kind = 'fingerprint'").run();
+    d.prepare("INSERT INTO derivatives (version_id, kind, inline) VALUES ('v-rowid_tail', 'fingerprint', ?)").run(JSON.stringify({ phash: [h2] }));
+    const r2 = (d.prepare("SELECT rowid, length(inline) AS len FROM derivatives WHERE version_id = 'v-rowid_tail' AND kind = 'fingerprint'").get() as { rowid: number; len: number });
+    expect(r2).toEqual(r1);
+
+    expect(similarTo("owner-a", [h1]).matches).toEqual([]);
+    expect(similarTo("owner-a", [h2]).matches.map((m) => m.assetId)).toEqual(["rowid_tail"]);
+
+    // Separate SQLite connection modifying the fingerprint bumps PRAGMA data_version and refreshes cached index
+    const external = openLibraryDb(path.join(dir, "library", "library.db"));
+    try {
+      external.prepare("UPDATE derivatives SET inline = ? WHERE version_id = 'v-rowid_tail' AND kind = 'fingerprint'").run(JSON.stringify({ phash: [h3] }));
+    } finally {
+      external.close();
+    }
+    expect(similarTo("owner-a", [h2]).matches).toEqual([]);
+    expect(similarTo("owner-a", [h3]).matches.map((m) => m.assetId)).toEqual(["rowid_tail"]);
+  });
 });
 

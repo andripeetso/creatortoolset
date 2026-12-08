@@ -202,7 +202,7 @@ final class PhoneMadeTests: XCTestCase {
         }
         try await writeNoise(to: wide, width: 2560, height: 1080, frames: 24, bitrate: 10_000_000, monoAudio48kHz: true)
 
-        for delayMs in [0, 10, 30] {
+        for delayMs in [0, 2, 5, 12, 25] {
             try? FileManager.default.removeItem(at: out)
             let started = Date()
             let task = Task {

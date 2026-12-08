@@ -1045,4 +1045,112 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     expect(fbPlan.shots[1]!.ramp).toEqual([{ t: 0, speed: 0.5 }, { t: 4, speed: 1.5 }]);
     expect(fbNotes.some((n) => n.includes("slowed down"))).toBe(false);
   });
+
+  it("shifts kept shots into trimmed source bounds and pre-reserves their shifted range, fits replacement clips at their own natural speed, and snaps beat fx on post-shortening times", async () => {
+    const { refitKeptShot } = await import("./plan");
+
+    // 1. Source clip trimmed shorter (12s -> 6s) while kept shot's slot dur (2s) is unchanged:
+    // shifts inS into [0, 3.999] at 1x speed (no 0.05x crush), and repairPlan pre-reserves [3.999, 5.999] so non-kept shots don't overlap it
+    const trimmedSrc: IndexSource = {
+      id: "ver_trim",
+      title: "Tiny Acrobatics Trimmed",
+      dur: 6,
+      fps: 30,
+      w: 1080,
+      h: 1920,
+      speech: false,
+      sound: true,
+      shots: [{ a: 0, b: 6, motion: 0.6 }],
+    };
+    const sameDurRefit = refitKeptShot(
+      { at: 2, dur: 2, src: { source: "ver_trim", inS: 8 }, speed: 1 },
+      2,
+      2,
+      trimmedSrc,
+    );
+    expect(sameDurRefit.speed ?? 1).toBe(1);
+    expect("source" in sameDurRefit.src && sameDurRefit.src.inS).toBeCloseTo(3.999, 3);
+
+    const { plan: noOverlapPlan } = repairPlan(
+      {
+        lead: "sources",
+        shots: [
+          { src: "ver_trim", in: 4.0, dur: 2, speed: 1 },
+          { keep: 1 },
+        ],
+      },
+      ctx({
+        index: { sources: [trimmedSrc] },
+        song: undefined,
+        last: {
+          kind: "hard edit",
+          w: 1080,
+          h: 1920,
+          fps: 30,
+          lead: { type: "sources" },
+          shots: [{ at: 2, dur: 2, src: { source: "ver_trim", inS: 8 }, speed: 1 }],
+        },
+      }),
+    );
+    expect(noOverlapPlan.shots).toHaveLength(2);
+    const s0In = "source" in noOverlapPlan.shots[0]!.src ? noOverlapPlan.shots[0]!.src.inS : -1;
+    const s1In = "source" in noOverlapPlan.shots[1]!.src ? noOverlapPlan.shots[1]!.src.inS : -1;
+    expect(s1In).toBeCloseTo(3.999, 3);
+    // Shot 0 wanted in=4.0, which collides with refitted kept shot [3.999, 5.999], so shot 0 MUST move earlier (< 2.0)
+    expect(s0In + noOverlapPlan.shots[0]!.dur).toBeLessThanOrEqual(s1In + 1e-3);
+
+    // 2. Exhausted tiny clip (0.1s -> 0.05x) falls back to medium replacement clip (1.5s) for a 2.0s shot:
+    // replacement clip gets its own natural ~0.75x speed rather than carrying tiny clip's 0.05x speed!
+    const medIdx: FootageIndex = {
+      sources: [
+        { id: "ver_tiny", title: "Tiny Acrobatics Blip", dur: 0.1, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 0.1, motion: 0.7 }] },
+        { id: "ver_med", title: "Tiny Acrobatics Vault", dur: 1.5, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 1.5, motion: 0.7 }] },
+      ],
+    };
+    const { plan: medPlan } = repairPlan(
+      {
+        lead: "sources",
+        shots: [
+          { src: "ver_tiny", in: 0, dur: 2, speed: 1 },
+          { src: "ver_tiny", in: 0, dur: 2, speed: 1 },
+        ],
+      },
+      ctx({ index: medIdx, song: undefined }),
+    );
+    const medShot = medPlan.shots.find((s) => "source" in s.src && s.src.source === "ver_med")!;
+    expect(medShot).toBeDefined();
+    expect(medShot.speed).toBeGreaterThan(0.7);
+    expect(medShot.speed).toBeLessThan(0.76);
+
+    // 3. Beat fx snapping after an omitted earlier shot:
+    // Shot 0 (planned [0, 2s]) is an unconfigured generated clip -> omitted, so Shot 1 moves from [2s, 4s] to [0s, 2s].
+    // With a beat at 0.50s (and NO beat near 2.48s), Shot 1's punch at 0.48s snaps to 0.50s on its finalized [0, 2s] slot!
+    const beatIdx: FootageIndex = {
+      sources: [
+        { id: "ver_act", title: "Tiny Acrobatics Flip", dur: 10, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 10, motion: 0.8 }] },
+      ],
+      song: {
+        source: "ver_song",
+        startS: 0,
+        bpm: 120,
+        beats: [0, 0.5, 2.0, 4.0],
+        downbeats: [0, 2.0, 4.0],
+        strong: [0, 2.0, 4.0],
+        sections: [{ a: 0, b: 6, energy: 0.8 }],
+      },
+    };
+    const { plan: beatPlan } = repairPlan(
+      {
+        lead: "song",
+        shots: [
+          { generate: { prompt: "Tiny Acrobatics intro", seconds: 2 }, dur: 2 },
+          { src: "ver_act", in: 0, dur: 2, fx: [{ type: "punch", at: 0.48, amount: 1.2 }] },
+        ],
+      },
+      ctx({ index: beatIdx, song: { id: "ver_song", dur: 6 }, gen: [], targetS: 4 }),
+    );
+    expect(beatPlan.shots).toHaveLength(1);
+    expect(beatPlan.shots[0]!.at).toBe(0);
+    expect(beatPlan.shots[0]!.fx?.[0]).toMatchObject({ type: "punch", at: 0.5 });
+  });
 });

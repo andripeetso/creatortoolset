@@ -24,8 +24,28 @@ struct SpeechLink {
     /// something at once (then it claims again, so the server sees it).
     var answered: (_ sent: [String: Any], _ wanted: [String]) -> Bool
     /// The words in 16 kHz mono samples, heard by `model` (a model this Mac has) among `languages` (none: any). `soon`:
-    /// someone waits on it (the mic), so only a model already loaded hears it.
-    var transcribe: (_ model: String, _ languages: [String], _ samples: [Float], _ soon: Bool) throws -> (words: [HeardWord], language: String?)
+    /// someone waits on it (the mic), so only a model already loaded hears it. `halt` turns true when the job stops.
+    var transcribe: (_ model: String, _ languages: [String], _ samples: [Float], _ soon: Bool, _ halt: @escaping @Sendable () -> Bool) throws -> (words: [HeardWord], language: String?)
+
+    init(
+        claim: @escaping () -> [String: Any],
+        answered: @escaping (_ sent: [String: Any], _ wanted: [String]) -> Bool,
+        transcribe: @escaping (_ model: String, _ languages: [String], _ samples: [Float], _ soon: Bool, _ halt: @escaping @Sendable () -> Bool) throws -> (words: [HeardWord], language: String?)
+    ) {
+        self.claim = claim
+        self.answered = answered
+        self.transcribe = transcribe
+    }
+
+    init(
+        claim: @escaping () -> [String: Any],
+        answered: @escaping (_ sent: [String: Any], _ wanted: [String]) -> Bool,
+        transcribe: @escaping (_ model: String, _ languages: [String], _ samples: [Float], _ soon: Bool) throws -> (words: [HeardWord], language: String?)
+    ) {
+        self.init(claim: claim, answered: answered) { model, languages, samples, soon, _ in
+            try transcribe(model, languages, samples, soon)
+        }
+    }
 }
 
 /// Why a transcript can't be made, in words for the person.
@@ -60,7 +80,7 @@ struct TranscribeJob {
     func run() -> (end: CardJob.End, more: Bool) {
         let base = "/api/devices/relay/transcribe/\(step.id)"
         let lease = Lease()
-        Thread { [api, base, beatEvery] in Self.keep(lease, api: api, base: base, every: beatEvery) }.start()
+        Thread { [api, base, beatEvery, stopped] in Self.keep(lease, api: api, base: base, every: beatEvery, stopped: stopped) }.start()
         defer { lease.end() }
         let halt: @Sendable () -> Bool = { [stopped] in lease.isLost || stopped() || Task.isCancelled }
         let why: String
@@ -78,7 +98,7 @@ struct TranscribeJob {
                 samples = try WAVReader.samples(audio.data)
             }
             if halt() { return (.gone, false) }
-            let heard = try speech.transcribe(step.model ?? "", step.languages, samples, step.soon)
+            let heard = try speech.transcribe(step.model ?? "", step.languages, samples, step.soon, halt)
             if halt() { return (.gone, false) }
             let reply = try api.call("POST", base, Self.body(heard.words, language: heard.language), tries: 3, timeout: 300)
             if reply.status == 200 { return (.done, RelayRunner.editorWaits(reply.data)) }
@@ -87,9 +107,12 @@ struct TranscribeJob {
             throw TranscribeRefused(why: "The server refused the words (HTTP \(reply.status)).")
         } catch is TranscribeGone {
             return (.gone, false)
+        } catch is CancellationError where halt() {
+            return (.gone, false)
         } catch let refused as TranscribeRefused {
             why = refused.why
         } catch {
+            if halt() { return (.gone, false) }
             why = "This Mac could not transcribe it: \(error.localizedDescription)."
         }
         if halt() { return (.gone, false) }
@@ -100,20 +123,28 @@ struct TranscribeJob {
     /// Keeps this Mac online and the step's lease alive every `beatEvery` seconds (mirroring `CardJob.keep`).
     /// Tries `<base>/beat` first; on HTTP 404 falls back to `fallbackBeatPath` for the rest of the job.
     /// A network blip is not a lost step; only 401 or `<base>/beat` answering `{"ok": false}` loses the lease.
-    static func keep(_ lease: Lease, api: DeviceAPI, base: String, every beatEvery: TimeInterval = 15) {
+    static func keep(
+        _ lease: Lease,
+        api: DeviceAPI,
+        base: String,
+        every beatEvery: TimeInterval = 15,
+        stopped: @Sendable () -> Bool = { false }
+    ) {
         let step = min(0.2, max(0.01, beatEvery / 4))
         var since = 0.0
         var useFallback = false
-        while !lease.isOver {
+        while !lease.isOver && !stopped() {
             Thread.sleep(forTimeInterval: step)
             since += step
-            guard since >= beatEvery, !lease.isOver else { continue }
+            guard !lease.isOver, !stopped() else { break }
+            guard since >= beatEvery else { continue }
             since = 0
             let path = useFallback ? fallbackBeatPath : "\(base)/beat"
             guard let reply = try? api.call("POST", path, tries: 1, timeout: 10) else { continue }
+            guard !lease.isOver, !stopped() else { break }
             if !useFallback && reply.status == 404 {
                 useFallback = true
-                guard !lease.isOver, let fallback = try? api.call("POST", fallbackBeatPath, tries: 1, timeout: 10) else { continue }
+                guard !lease.isOver, !stopped(), let fallback = try? api.call("POST", fallbackBeatPath, tries: 1, timeout: 10) else { continue }
                 if fallback.status == 401 { lease.lose() }
                 continue
             }
@@ -126,6 +157,26 @@ struct TranscribeJob {
                 if reply.status == 200 && held == false { lease.lose() }
             }
         }
+    }
+
+    /// Parses an HTTP `Content-Range: bytes <start>-<end>/<total|*>` response header.
+    static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64?)? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("bytes ") else { return nil }
+        let rest = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let slashParts = rest.split(separator: "/", omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+        let rangeParts = slashParts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard rangeParts.count == 2,
+              let start = Int64(rangeParts[0]),
+              let end = Int64(rangeParts[1]),
+              start >= 0, end >= start else { return nil }
+        let totalSpec = String(slashParts[1])
+        if totalSpec == "*" {
+            return (start, end, nil)
+        }
+        guard let total = Int64(totalSpec), total > end else { return nil }
+        return (start, end, total)
     }
 
     /// The Media Library file to cut the sound from, in the order the worker reads files (api/work/files.ts): the file
@@ -145,16 +196,23 @@ struct TranscribeJob {
             return matched
         }
         if halt() { throw TranscribeGone() }
-        guard let proxies, let want = Int64(o["proxy"] ?? "") else { return nil }
+        guard let proxies, let want = Int64(o["proxy"] ?? ""), want >= 0 else { return nil }
         let cached = proxies.appendingPathComponent("\(version).mp4")
-        if let have = Self.size(cached.path), want == 0 || have == want { return cached }
+        if let have = Self.size(cached.path) {
+            if have > 0 && (want == 0 || have == want) { return cached }
+            try? FileManager.default.removeItem(at: cached)
+        }
         try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
         let part = proxies.appendingPathComponent("\(version).mp4.part")
-        let status = try downloadProxy("\(base)/proxy", to: part, expectedBytes: want, halt: halt)
-        if status == 401 || status == 404 { throw TranscribeGone() }
-        guard status == 200 || status == 206, want == 0 || Self.size(part.path) == want else {
+        let downloaded = try downloadProxy("\(base)/proxy", to: part, expectedBytes: want, halt: halt)
+        if downloaded.status == 401 || downloaded.status == 404 { throw TranscribeGone() }
+        let gotBytes = Self.size(part.path) ?? 0
+        let expectedTotal = want > 0 ? want : downloaded.totalBytes
+        guard (downloaded.status == 200 || downloaded.status == 206),
+              gotBytes > 0,
+              expectedTotal == nil || gotBytes == expectedTotal else {
             try? FileManager.default.removeItem(at: part)
-            throw TranscribeRefused(why: "The proxy could not be downloaded from the server (HTTP \(status)).")
+            throw TranscribeRefused(why: "The proxy could not be downloaded from the server (HTTP \(downloaded.status)).")
         }
         try? FileManager.default.removeItem(at: cached)
         try FileManager.default.moveItem(at: part, to: cached)
@@ -221,12 +279,17 @@ struct TranscribeJob {
 
     /// Downloads `path` into `part` using HTTP Range resume when a partial file already exists on disk.
     /// Preserves `part` on cancellation or transient transport errors so the next attempt can resume.
-    private func downloadProxy(_ path: String, to part: URL, expectedBytes want: Int64, halt: @escaping @Sendable () -> Bool) throws -> Int {
+    private func downloadProxy(
+        _ path: String,
+        to part: URL,
+        expectedBytes want: Int64,
+        halt: @escaping @Sendable () -> Bool
+    ) throws -> (status: Int, totalBytes: Int64?) {
         guard let url = LibraryCopyJob.serverURL(path, base: api.base) else {
             throw TranscribeRefused(why: "The server sent a proxy URL this Mac won't download from.")
         }
         var existing = Self.size(part.path) ?? 0
-        if want > 0 && existing == want { return 200 }
+        if want > 0 && existing == want { return (200, want) }
         if want > 0 && existing > want {
             try? FileManager.default.removeItem(at: part)
             existing = 0
@@ -239,7 +302,13 @@ struct TranscribeJob {
                 existing = 0
             }
             let handle = try FileHandle(forUpdating: part)
-            defer { try? handle.close() }
+            var closed = false
+            func closeHandle() {
+                guard !closed else { return }
+                closed = true
+                try? handle.close()
+            }
+            defer { closeHandle() }
             if existing > 0 { try handle.seekToEnd() } else { try handle.truncate(atOffset: 0) }
 
             var request = URLRequest(url: url)
@@ -250,20 +319,40 @@ struct TranscribeJob {
 
             let stream = ProxyDownloadStream(handle: handle, offset: existing, halt: halt, base: api.base)
             let session = URLSession(configuration: .ephemeral, delegate: stream, delegateQueue: nil)
-            session.dataTask(with: request).resume()
-            stream.done.wait()
-            session.finishTasksAndInvalidate()
+            let task = session.dataTask(with: request)
+            task.resume()
+            var haltedWait = false
+            while stream.done.wait(timeout: .now() + 0.05) == .timedOut {
+                if halt() {
+                    haltedWait = true
+                    stream.markCancelled()
+                    task.cancel()
+                    _ = stream.done.wait(timeout: .now() + 2)
+                    break
+                }
+            }
+            if haltedWait || stream.isCancelled {
+                session.invalidateAndCancel()
+            } else {
+                session.finishTasksAndInvalidate()
+            }
 
-            if stream.cancelled || halt() { throw TranscribeGone() }
-            if stream.status == 416 && existing > 0 && attempts == 0 {
+            if haltedWait || stream.isCancelled || halt() { throw TranscribeGone() }
+            if (stream.status == 416 || stream.badRange) && existing > 0 && attempts == 0 {
                 attempts += 1
+                closeHandle()
                 try? FileManager.default.removeItem(at: part)
                 existing = 0
                 continue
             }
+            if stream.badRange {
+                closeHandle()
+                try? FileManager.default.removeItem(at: part)
+                throw TranscribeRefused(why: "The server sent an invalid byte range for the proxy.")
+            }
             if let error = stream.error { throw error }
             try? handle.synchronize()
-            return stream.status
+            return (stream.status, stream.expectedTotalBytes)
         }
     }
 
@@ -347,8 +436,13 @@ private final class ProxyDownloadStream: NSObject, URLSessionDataDelegate, @unch
     let halt: @Sendable () -> Bool
     let base: URL
     let done = DispatchSemaphore(value: 0)
+    private let stateLock = NSLock()
+    private var cancelledFlag = false
     var status = 0
-    var cancelled = false
+    var badRange = false
+    var expectedResponseBytes: Int64?
+    var expectedTotalBytes: Int64?
+    var receivedBytes: Int64 = 0
     var error: Error?
 
     init(handle: FileHandle, offset: Int64, halt: @escaping @Sendable () -> Bool, base: URL) {
@@ -358,6 +452,9 @@ private final class ProxyDownloadStream: NSObject, URLSessionDataDelegate, @unch
         self.base = base
     }
 
+    var isCancelled: Bool { stateLock.withLock { cancelledFlag } }
+    func markCancelled() { stateLock.withLock { cancelledFlag = true } }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(LibraryCopyJob.redirected(request, base: base))
@@ -365,33 +462,58 @@ private final class ProxyDownloadStream: NSObject, URLSessionDataDelegate, @unch
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if halt() {
-            cancelled = true
+        let http = response as? HTTPURLResponse
+        status = http?.statusCode ?? 0
+        if halt() || isCancelled {
+            markCancelled()
             completionHandler(.cancel)
             return
         }
-        // Server ignored Range and sent the full body: truncate partial to 0 and overwrite cleanly.
-        if status == 200, offset > 0 {
-            do {
-                try handle.truncate(atOffset: 0)
-                try handle.seek(toOffset: 0)
-            } catch {
-                self.error = error
+        let headerLength = http?.value(forHTTPHeaderField: "Content-Length")
+            .flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
+            .flatMap { $0 >= 0 ? $0 : nil }
+        let responseLength = headerLength ?? (response.expectedContentLength >= 0 ? response.expectedContentLength : nil)
+        if status == 206 {
+            guard let range = TranscribeJob.parseContentRange(http?.value(forHTTPHeaderField: "Content-Range")),
+                  range.start == offset else {
+                badRange = true
+                completionHandler(.cancel)
+                return
             }
+            let sliceBytes = range.end - range.start + 1
+            if let responseLength, responseLength != sliceBytes {
+                badRange = true
+                completionHandler(.cancel)
+                return
+            }
+            expectedResponseBytes = sliceBytes
+            expectedTotalBytes = range.total ?? (offset + sliceBytes)
+        } else if status == 200 {
+            // Server ignored Range and sent the full body: truncate partial to 0 and overwrite cleanly.
+            if offset > 0 {
+                do {
+                    try handle.truncate(atOffset: 0)
+                    try handle.seek(toOffset: 0)
+                } catch {
+                    self.error = error
+                }
+            }
+            expectedResponseBytes = responseLength
+            expectedTotalBytes = responseLength
         }
         completionHandler((status == 200 || status == 206) && error == nil ? .allow : .cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard error == nil, !cancelled else { return }
+        guard error == nil, !badRange, !isCancelled else { return }
         if halt() {
-            cancelled = true
+            markCancelled()
             dataTask.cancel()
             return
         }
         do {
             try handle.write(contentsOf: data)
+            receivedBytes += Int64(data.count)
         } catch {
             self.error = error
             dataTask.cancel()
@@ -399,8 +521,12 @@ private final class ProxyDownloadStream: NSObject, URLSessionDataDelegate, @unch
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if !cancelled, self.error == nil, let error, status == 0 || status == 200 || status == 206 {
-            self.error = error
+        if !isCancelled, !badRange, self.error == nil {
+            if let error, status == 0 || status == 200 || status == 206 {
+                self.error = error
+            } else if (status == 200 || status == 206), let expected = expectedResponseBytes, receivedBytes != expected {
+                self.error = URLError(.networkConnectionLost)
+            }
         }
         done.signal()
     }

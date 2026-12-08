@@ -1733,7 +1733,7 @@ async function ensureAccountForCreatorUnlocked(
       igUserId: igUserId || username,
       username: username || "instagram",
       fullName: meta.creator.fullName,
-      owner: user.username,
+      owner: meta.owner ?? "",
       ...(meta.projectId ? { projectId: meta.projectId } : {}),
       tags: [],
       counts: { fetchedAt: 0 },
@@ -3532,22 +3532,10 @@ instagramApp.get("/", async (c) => {
         scope.postIn(m) &&
         postInProject(m, projectId, { focus: focus && { ...focus, mine: isMine(focus, scope.links) }, mine: scope.mine }),
     );
-    for (const m of loaded) {
-      if (!m.accountId && (m.creator.id || m.creator.username)) {
-        await ensureAccountForCreator(m, user);
-        await persist(m);
-      }
-    }
     return c.json(loaded.map(publicMeta));
   }
 
   const metas = await metasInProject(user, projectId, focus, shelf);
-  for (const m of metas) {
-    if (!m.accountId && (m.creator.id || m.creator.username)) {
-      await ensureAccountForCreator(m, user);
-      await persist(m);
-    }
-  }
   let out = metas;
   if (account && !focus) {
     out = out.filter(

@@ -1460,4 +1460,133 @@ final class AssistantTests: XCTestCase {
         }
         await outbox.settled()
     }
+
+    func testRapidLeaveCoalescesWithoutCancellingInFlightPreallocation() async {
+        final class Seen {
+            var beginCalls = 0
+            var beginCancelled = false
+            var handed: [[String]] = []
+        }
+        let seen = Seen()
+        let beginGate = Gate()
+        let sendGate = Gate()
+        let outbox = AssistantOutbox()
+        outbox.add(QueuedMessage(text: "Tiny Acrobatics reel", videos: [up("Reel.mov", "r1")]))
+
+        outbox.upload(.init(begin: { video in
+            seen.beginCalls += 1
+            await beginGate.pass()
+            if Task.isCancelled { seen.beginCancelled = true }
+            return "id-" + video.copy
+        }, send: { video, _, _ in
+            await sendGate.pass()
+            return video.file ?? ""
+        }, handOver: { @MainActor videos in
+            seen.handed.append(videos.compactMap(\.file))
+        }), moved: {})
+
+        // Simulate willResignActive followed ~50ms later by didEnterBackground while begin() is still in flight
+        outbox.leave()
+        while beginGate.waiting == nil { await Task.yield() }
+        try? await Task.sleep(for: .milliseconds(50))
+        outbox.leave()
+
+        XCTAssertFalse(seen.beginCancelled)
+        beginGate.open()
+        await outbox.leaveSettled()
+
+        XCTAssertFalse(seen.beginCancelled)
+        XCTAssertEqual(seen.beginCalls, 1)
+        XCTAssertEqual(seen.handed.last, ["id-r1"])
+
+        while sendGate.waiting == nil { await Task.yield() }
+        sendGate.open()
+        await outbox.settled()
+    }
+
+    func testDeliverDistinguishesAlreadyAssembledFromSweptUploadOn409() async throws {
+        // Case 1: 409 during uploadParts because the last part already assembled the file (complete succeeds).
+        var events: [String] = []
+        let assembledId = try await AssistantUpload.deliver(
+            total: 200,
+            resuming: "f-assembled",
+            parts: { id in
+                events.append("parts:\(id)")
+                return .init(partSize: 100, parts: [1])
+            },
+            begin: {
+                events.append("begin")
+                return .init(id: "f-unexpected", partSize: 100)
+            },
+            rebind: { old, new in
+                events.append("rebind:\(old)->\(new)")
+            },
+            uploadPart: { id, _, n, _ in
+                events.append("part:\(id):\(n)")
+                throw ToolsetAPI.Failure(status: 409, message: "No upload in progress")
+            },
+            complete: { id in
+                events.append("complete:\(id)")
+            },
+            cancelTransfers: { id in
+                events.append("cancel:\(id)")
+            },
+            begun: { id in
+                events.append("begun:\(id)")
+            },
+            progress: { _ in }
+        )
+        XCTAssertEqual(assembledId, "f-assembled")
+        XCTAssertEqual(events, ["parts:f-assembled", "part:f-assembled:2", "complete:f-assembled"])
+
+        // Case 2: 409 during uploadParts because server sweep() deleted an idle >1h parts/ directory (complete also 409s).
+        events.removeAll()
+        let sweptId = try await AssistantUpload.deliver(
+            total: 200,
+            resuming: "f-swept",
+            parts: { id in
+                events.append("parts:\(id)")
+                return .init(partSize: 100, parts: [1])
+            },
+            begin: {
+                events.append("begin")
+                return .init(id: "f-restarted", partSize: 100)
+            },
+            rebind: { old, new in
+                events.append("rebind:\(old)->\(new)")
+            },
+            uploadPart: { id, _, n, sent in
+                events.append("part:\(id):\(n)")
+                if id == "f-swept" {
+                    throw ToolsetAPI.Failure(status: 409, message: "No upload in progress")
+                }
+                sent(100)
+            },
+            complete: { id in
+                events.append("complete:\(id)")
+                if id == "f-swept" {
+                    throw ToolsetAPI.Failure(status: 409, message: "No upload in progress")
+                }
+            },
+            cancelTransfers: { id in
+                events.append("cancel:\(id)")
+            },
+            begun: { id in
+                events.append("begun:\(id)")
+            },
+            progress: { _ in }
+        )
+        XCTAssertEqual(sweptId, "f-restarted")
+        XCTAssertEqual(events.prefix(6), [
+            "parts:f-swept",
+            "part:f-swept:2",
+            "complete:f-swept",
+            "cancel:f-swept",
+            "begin",
+            "rebind:f-swept->f-restarted",
+        ])
+        XCTAssertEqual(events[6], "begun:f-restarted")
+        XCTAssertEqual(Set(events[7...8]), Set(["part:f-restarted:1", "part:f-restarted:2"]))
+        XCTAssertEqual(events.last, "complete:f-restarted")
+    }
 }

@@ -95,19 +95,25 @@ final class ProjectTests: XCTestCase {
 
     func testCreateMarkReadyOpenRoundTrip() throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
-        var project = try LocalProject.create(in: root, at: date)
+        var project = try LocalProject.create(in: root, at: date, workspace: "ws-client")
         XCTAssertEqual(project.state, "recording")
+        XCTAssertEqual(project.workspace, "ws-client")
         XCTAssertTrue(project.folder.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}\.ctrec$"#,
                                                              options: .regularExpression) != nil)
         XCTAssertTrue(ProjectStore.isValidID(project.id))
         XCTAssertTrue(ProjectStore.list(root: root).isEmpty, "a recording still in progress is not listed")
 
         try project.markReady(durationMs: 12_000, width: 3024, height: 1964, tracks: ["mic", "system"], camera: false)
-        let reopened = try LocalProject.open(folder: project.folder)
+        var reopened = try LocalProject.open(folder: project.folder)
         XCTAssertEqual(reopened.id, project.id)
         XCTAssertEqual(reopened.state, "ready")
         XCTAssertEqual(reopened.durationMs, 12_000)
         XCTAssertEqual(reopened.tracks, ["mic", "system"])
+        XCTAssertEqual(reopened.workspace, "ws-client")
+        XCTAssertEqual(reopened.listing["workspace"] as? String, "ws-client")
+
+        try reopened.setWorkspace("ws-other")
+        XCTAssertEqual(try LocalProject.open(folder: project.folder).workspace, "ws-other")
         // the temp folder is /var/… while the store resolves it to /private/var/…: compare resolved paths
         XCTAssertEqual(ProjectStore.project(id: project.id, root: root)?.folder.resolvingSymlinksInPath(), project.folder.resolvingSymlinksInPath())
         XCTAssertEqual(ProjectStore.list(root: root).map(\.id), [project.id])
@@ -383,6 +389,116 @@ final class ProjectTests: XCTestCase {
         try foundAfterMove?.delete()
         XCTAssertNil(ProjectStore.project(id: project.id, root: root))
     }
+
+    @MainActor
+    func testAsyncGateRechecksMainActorStateAfterAwaitWhenInvalidatedMidFlight() throws {
+        let proxyDir = root.appendingPathComponent("ProxyCacheAccount", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+        let clip = proxyDir.appendingPathComponent("A001.MOV")
+        try Data("0123456789abcdef".utf8).write(to: clip)
+        let folder = root!
+        let url = MediaFiles.url(path: clip.path)
+
+        let scheme = ProjectScheme(root: { folder }, granted: { _, _ in [] })
+        scheme.gateKept = 60
+
+        // 1. Direct `serve(..., ask:)` without `refreshAfterAsk`: if gate generation bumps while `ask()` is awaiting
+        //    (e.g. account switch or folder revocation), the stale `ask()` reply is rejected with 403 and not cached.
+        let entered1 = expectation(description: "ask-entered-1")
+        var releaseAsk1: (() -> Void)?
+        let inFlight1 = WrittenTask(url, expectation(description: "in-flight-1"), range: "bytes=0-3")
+        scheme.live[ObjectIdentifier(inFlight1)] = inFlight1
+        let startGen1 = ProjectScheme.currentGateGeneration
+        let key = "local||\(url.path)"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            scheme.serve(
+                url,
+                method: "GET",
+                range: "bytes=0-3",
+                root: folder,
+                granted: [],
+                cache: nil,
+                ask: {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        Task { @MainActor in
+                            releaseAsk1 = { cont.resume() }
+                            entered1.fulfill()
+                        }
+                    }
+                    // Stale server check returns `proxyDir.path` after the account/gate changed.
+                    return proxyDir.path
+                },
+                key: key,
+                gen: startGen1,
+                task: inFlight1
+            )
+        }
+
+        wait(for: [entered1], timeout: 5)
+        scheme.invalidateGateCache()
+        releaseAsk1?()
+        wait(for: [inFlight1.done], timeout: 5)
+        XCTAssertEqual(inFlight1.status, 403, "invalidated generation during async ask must reply 403")
+
+        // 2. With `@MainActor` `refreshAfterAsk` (as `webView(_:start:)` wires it): server navigation (`nil`) or
+        //    signed-out `cache: nil` observed on `@MainActor` after `await` overrides the stale `ask()` result.
+        let entered2 = expectation(description: "ask-entered-2")
+        var releaseAsk2: (() -> Void)?
+        var currentServerMatches = true
+        var liveCache: String? = proxyDir.path
+        let inFlight2 = WrittenTask(url, expectation(description: "in-flight-2"), range: "bytes=0-3")
+        scheme.live[ObjectIdentifier(inFlight2)] = inFlight2
+        let startGen2 = ProjectScheme.currentGateGeneration
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            scheme.serve(
+                url,
+                method: "GET",
+                range: "bytes=0-3",
+                root: folder,
+                granted: [],
+                cache: nil,
+                ask: {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        Task { @MainActor in
+                            releaseAsk2 = { cont.resume() }
+                            entered2.fulfill()
+                        }
+                    }
+                    return proxyDir.path
+                },
+                refreshAfterAsk: {
+                    guard currentServerMatches else { return nil }
+                    return ProjectScheme.RefreshedGate(
+                        root: folder,
+                        granted: [],
+                        cache: liveCache,
+                        gen: ProjectScheme.currentGateGeneration
+                    )
+                },
+                key: key,
+                gen: startGen2,
+                task: inFlight2
+            )
+        }
+
+        wait(for: [entered2], timeout: 5)
+        // Simulate window navigating to another server while `ask()` was awaiting.
+        currentServerMatches = false
+        liveCache = nil
+        releaseAsk2?()
+        wait(for: [inFlight2.done], timeout: 5)
+        XCTAssertEqual(inFlight2.status, 403, "origin mismatch on @MainActor after await must reply 403")
+
+        // Verify nothing was cached in `passed` from either rejected in-flight check.
+        let web = WKWebView(frame: .zero)
+        let followUp = WrittenTask(url, expectation(description: "follow-up"), range: "bytes=0-3")
+        scheme.webView(web, start: followUp)
+        wait(for: [followUp.done], timeout: 5)
+        XCTAssertEqual(followUp.status, 403)
+    }
+
     /// Closed-range video requests larger than `burstBytes` (16 MB) deliver all bytes in 4 MB chunks on the main thread
     /// and cancel cleanly mid-stream when WebKit stops an obsolete seek.
     @MainActor
@@ -418,4 +534,6 @@ final class ProjectTests: XCTestCase {
         XCTAssertLessThanOrEqual(cancelled.bytes, 16 << 20, "stopping during pacing must prevent delivering the remaining chunks")
     }
 }
+
+
 

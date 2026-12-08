@@ -132,7 +132,12 @@ assistantFilesApp.post("/:id/parts/:partNumber", async (c) => {
   const user = c.get("user").username;
   const r = await receivePart(c, path.join(dirOf(user, id), "parts"), c.get("user"), false, env.dataDir);
   // the last part joins the file: a phone locked before it can say /complete still gets its video in
-  if (r.status === 200 && (await allPartsIn(user, id))) void finishUpload(user, id);
+  if (r.status === 200 && (await allPartsIn(user, id))) {
+    const done = await finishUpload(user, id);
+    if ("error" in done) {
+      return c.json({ error: done.error, ...(done.code ? { code: done.code } : {}) }, done.status);
+    }
+  }
   return r;
 });
 

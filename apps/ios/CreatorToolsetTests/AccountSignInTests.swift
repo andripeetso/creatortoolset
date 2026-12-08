@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import CreatorToolset
 
@@ -260,6 +261,74 @@ final class AccountSignInTests: XCTestCase {
         let elapsed = ContinuousClock.now - startedAt
         XCTAssertEqual(secondCode, "second-ok")
         XCTAssertEqual(events.prefix(3), ["start:/first", "dismissed:first", "start:/second"])
+        XCTAssertLessThan(elapsed, .milliseconds(400))
+    }
+
+    @MainActor func testWaitForWindowDismissalResumesWhenCoordinatorRejectsAlongsideAnimation() async {
+        final class RejectingCoordinator: NSObject, UIViewControllerTransitionCoordinator {
+            var animateCalls = 0
+            var isAnimated: Bool { false }
+            var presentationStyle: UIModalPresentationStyle { .pageSheet }
+            var initiallyInteractive: Bool { false }
+            var isInterruptible: Bool { false }
+            var isInteractive: Bool { false }
+            var isCancelled: Bool { false }
+            var transitionDuration: TimeInterval { 0 }
+            var percentComplete: CGFloat { 1 }
+            var completionVelocity: CGFloat { 1 }
+            var completionCurve: UIView.AnimationCurve { .easeInOut }
+            var containerView: UIView { UIView() }
+            var targetTransform: CGAffineTransform { .identity }
+
+            func animate(
+                alongsideTransition animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
+                completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)? = nil
+            ) -> Bool {
+                animateCalls += 1
+                // UIKit does not invoke `completion` when returning false.
+                return false
+            }
+
+            func animateAlongsideTransition(
+                in view: UIView?,
+                animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
+                completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)? = nil
+            ) -> Bool {
+                false
+            }
+
+            func notifyWhenInteractionEnds(_ handler: @escaping (any UIViewControllerTransitionCoordinatorContext) -> Void) {}
+            func notifyWhenInteractionChanges(_ handler: @escaping (any UIViewControllerTransitionCoordinatorContext) -> Void) {}
+            func viewController(forKey key: UITransitionContextViewControllerKey) -> UIViewController? { nil }
+            func view(forKey key: UITransitionContextViewKey) -> UIView? { nil }
+        }
+
+        final class StubController: UIViewController {
+            var stubCoordinator: UIViewControllerTransitionCoordinator?
+            var stubDismissing = false
+            override var transitionCoordinator: (any UIViewControllerTransitionCoordinator)? { stubCoordinator }
+            override var isBeingDismissed: Bool { stubDismissing }
+        }
+
+        let coordinator = RejectingCoordinator()
+        let root = StubController()
+        root.stubCoordinator = coordinator
+        root.stubDismissing = true
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = root
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(25))
+            root.stubCoordinator = nil
+            root.stubDismissing = false
+        }
+
+        let started = ContinuousClock.now
+        await WebSheet.waitForWindowDismissal(window)
+        let elapsed = ContinuousClock.now - started
+
+        XCTAssertGreaterThanOrEqual(coordinator.animateCalls, 1)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(20))
         XCTAssertLessThan(elapsed, .milliseconds(400))
     }
 }

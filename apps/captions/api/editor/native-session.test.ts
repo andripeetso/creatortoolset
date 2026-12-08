@@ -317,5 +317,22 @@ describe.skipIf(rootReplaced)("GET /api/editor/:id/drafts/:name/native-bundle", 
     } finally {
       setRead(maker, []);
     }
+
+    // Per-workspace RBAC: workspace viewer gets readOnly: true, and workspace off: ["editor"] gets 403 TOOL_ACCESS
+    const { setMemberWorkspaceRole, workspaceById } = await import("../lib/workspaces");
+    const team = workspaceById("maker")!;
+    setMemberWorkspaceRole(team, "teammate", "owner", PROJECT_ID, { role: "viewer" });
+    try {
+      const viewerRes = await call("teammate", "GET", `/api/editor/${id}/drafts/v1/native-bundle`);
+      expect(viewerRes.status).toBe(200);
+      expect((await json<NativeEditorBundle>(viewerRes)).readOnly).toBe(true);
+
+      setMemberWorkspaceRole(team, "teammate", "owner", PROJECT_ID, { role: "editor", off: ["editor"] });
+      const offRes = await call("teammate", "GET", `/api/editor/${id}/drafts/v1/native-bundle`);
+      expect(offRes.status).toBe(403);
+      expect(await json(offRes)).toMatchObject({ code: "TOOL_ACCESS" });
+    } finally {
+      setMemberWorkspaceRole(team, "teammate", "owner", PROJECT_ID, { role: "editor" });
+    }
   });
 });

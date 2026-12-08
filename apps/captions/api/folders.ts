@@ -53,6 +53,20 @@ let shareIndexDbHandle: DatabaseSync | null = null;
 let shareIndexDbPath: string | null = null;
 const dirtyTools = new Set<FolderTool>();
 const dirtyToolGen = new Map<FolderTool, number>();
+const dirtyToolUsers = new Map<FolderTool, Set<string>>();
+const shareRecoveryTimers = new Map<FolderTool, ReturnType<typeof setTimeout>>();
+
+export function scheduleToolShareIndexRecovery(tool: FolderTool): void {
+  if (shareRecoveryTimers.has(tool)) return;
+  const targetDataDir = env.dataDir;
+  const timer = setTimeout(() => {
+    shareRecoveryTimers.delete(tool);
+    if (!dirtyTools.has(tool) || env.dataDir !== targetDataDir) return;
+    void backfillToolShareIndex(tool).catch(() => {});
+  }, 50);
+  timer.unref?.();
+  shareRecoveryTimers.set(tool, timer);
+}
 
 function shareIndexDb(): DatabaseSync {
   const target = path.join(env.dataDir, "folders", "share-index.db");
@@ -77,7 +91,10 @@ function shareIndexDb(): DatabaseSync {
 
 /** Closes the cached share-index handle (used in tests simulating cold restarts or DATA_DIR changes). */
 export function closeFolderShareIndex(): void {
+  for (const timer of shareRecoveryTimers.values()) clearTimeout(timer);
+  shareRecoveryTimers.clear();
   dirtyTools.clear();
+  dirtyToolUsers.clear();
   if (shareIndexDbHandle) {
     try {
       shareIndexDbHandle.close();
@@ -132,16 +149,23 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
 
   const task = (async () => {
     const gen = dirtyToolGen.get(tool) ?? 0;
+    const forcedUsers = new Set(dirtyToolUsers.get(tool) ?? []);
     const db = shareIndexDb();
     const dir = path.join(env.dataDir, "folders", tool);
     const files = await readdir(dir).catch(() => [] as string[]);
+    const seenOnDisk = new Set<string>();
     const updated: { username: string; data: ToolFolders }[] = [];
+    let unreadableForced = false;
     for (const file of files) {
       const username = file.endsWith(".json") ? file.slice(0, -5) : "";
       if (!USER.test(username)) continue;
+      seenOnDisk.add(username);
       // one person's unreadable file must not hide everyone else's shared folders
       const data = await read(tool, username).catch(() => null);
-      if (!data) continue;
+      if (!data) {
+        if (forcedUsers.has(username)) unreadableForced = true;
+        continue;
+      }
       updated.push({ username, data });
     }
 
@@ -149,17 +173,25 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
     try {
       const hasFile = db.prepare("SELECT 1 FROM folder_index_files WHERE tool = ? AND username = ?");
       const delShares = db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?");
+      const delFile = db.prepare("DELETE FROM folder_index_files WHERE tool = ? AND username = ?");
       const insShare = db.prepare(`
-        INSERT OR IGNORE INTO folder_shares (tool, token, username, folder_id)
+        INSERT INTO folder_shares (tool, token, username, folder_id)
         VALUES (?, ?, ?, ?)
+        ON CONFLICT(tool, token) DO UPDATE SET username = excluded.username, folder_id = excluded.folder_id
       `);
       const insFile = db.prepare(`
         INSERT OR IGNORE INTO folder_index_files (tool, username, mtime_ms, size)
         VALUES (?, ?, 0, 0)
       `);
+      for (const u of forcedUsers) {
+        if (!seenOnDisk.has(u)) {
+          delShares.run(tool, u);
+          delFile.run(tool, u);
+        }
+      }
       for (const item of updated) {
-        // Skip users already written live via replaceUserSharesInIndex so concurrent creates/deletes aren't clobbered.
-        if (hasFile.get(tool, item.username)) continue;
+        // Skip users already written live via replaceUserSharesInIndex unless marked dirty from an earlier failed write.
+        if (!forcedUsers.has(item.username) && hasFile.get(tool, item.username)) continue;
         delShares.run(tool, item.username);
         for (const f of item.data.folders) {
           if (typeof f.share === "string" && SHARE_TOKEN.test(f.share)) {
@@ -168,11 +200,23 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
         }
         insFile.run(tool, item.username);
       }
-      db.prepare(
-        "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
-      ).run(`bootstrapped:${tool}`);
+      const clean = !unreadableForced && (dirtyToolGen.get(tool) ?? 0) === gen;
+      if (clean) {
+        db.prepare(
+          "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+        ).run(`bootstrapped:${tool}`);
+      }
       db.exec("COMMIT");
-      if ((dirtyToolGen.get(tool) ?? 0) === gen) dirtyTools.delete(tool);
+      if (clean) {
+        const pending = dirtyToolUsers.get(tool);
+        if (pending) {
+          for (const u of forcedUsers) pending.delete(u);
+          if (pending.size === 0) dirtyToolUsers.delete(tool);
+        }
+        dirtyTools.delete(tool);
+      } else if (dirtyTools.has(tool)) {
+        scheduleToolShareIndexRecovery(tool);
+      }
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -223,9 +267,17 @@ async function save(tool: FolderTool, username: string, data: ToolFolders) {
   if (SHAREABLE_TOOLS.includes(tool)) {
     try {
       replaceUserSharesInIndex(tool, username, data);
+      dirtyToolUsers.get(tool)?.delete(username);
+      if (dirtyTools.has(tool)) scheduleToolShareIndexRecovery(tool);
     } catch (err) {
       dirtyTools.add(tool);
       dirtyToolGen.set(tool, (dirtyToolGen.get(tool) ?? 0) + 1);
+      let users = dirtyToolUsers.get(tool);
+      if (!users) {
+        users = new Set();
+        dirtyToolUsers.set(tool, users);
+      }
+      users.add(username);
       try {
         const db = shareIndexDb();
         db.prepare("DELETE FROM folder_index_meta WHERE key = ?").run(`bootstrapped:${tool}`);
@@ -233,6 +285,7 @@ async function save(tool: FolderTool, username: string, data: ToolFolders) {
       } catch {
         /* best effort: dirtyTools keeps lookups falling back to disk */
       }
+      scheduleToolShareIndexRecovery(tool);
       console.warn(`[folders] failed to update share index for ${tool}/${username}: ${(err as Error).message}`);
     }
   }
@@ -460,6 +513,8 @@ export async function sharedFolder(tool: FolderTool, token: string): Promise<{ u
     } catch {
       /* fall through to read-only disk scan if index is unreadable or schema not ready */
     }
+  } else {
+    scheduleToolShareIndexRecovery(tool);
   }
   return await scanSharedFolderFromDisk(tool, token);
 }

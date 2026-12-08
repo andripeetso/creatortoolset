@@ -100,7 +100,7 @@ final class Shell: NSObject, ObservableObject {
     private let pageBeforeUpdateKey = "pageBeforeUpdate"
     private var updateWatch: AnyCancellable?
     /// The window's server's runner.
-    var runner: RelayRunner? { runners.relay(for: base.host) as? RelayRunner }
+    var runner: RelayRunner? { runners.relay(for: HostSwitches.hostKey(for: base)) as? RelayRunner }
     private let museLogin = MuseLogin()
     private let antigravityLogin = AntigravityLogin()
 
@@ -152,8 +152,14 @@ final class Shell: NSObject, ObservableObject {
         runsHere = picked == thisMacID
         base = Self.url(of: picked, in: all, local: server)
         // the servers paired before the switch was per server keep the old switch's value (LocationAgents' list)
-        let paired = ([server?.url] + list.map { siteURL(from: $0.url) }).compactMap { $0?.host }
-        switches = HostSwitches(paired: paired.filter { DeviceVault.token(for: $0) != nil })
+        let initURLs = ([server?.url] + all.map { siteURL(from: $0.url) }).compactMap { $0 }
+        DeviceVault.migrateUnambiguousLegacyHosts(for: initURLs)
+        let paired = initURLs.compactMap { url -> String? in
+            let key = HostSwitches.hostKey(for: url)
+            guard !key.isEmpty, DeviceVault.token(for: url, among: initURLs) != nil else { return nil }
+            return key
+        }
+        switches = HostSwitches(paired: paired)
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -175,7 +181,7 @@ final class Shell: NSObject, ObservableObject {
         // the menu's rows and counts follow every server's runner and worker
         runners.onChange = { [weak self] in self?.objectWillChange.send() }
         runners.make = { [unowned self] host, url, token, id in self.startRunner(host: host, url: url, token: token, id: id) }
-        runners.windowHost = current == nil ? nil : base.host
+        runners.windowHost = current == nil ? nil : HostSwitches.hostKey(for: base)
         // only the window's server may ask this Mac anything (Consent.swift)
         Consent.show(current == nil ? nil : Consent.key(for: base))
         recorderWatch = recorder.$phase.sink { [weak self] phase in
@@ -187,8 +193,8 @@ final class Shell: NSObject, ObservableObject {
             site.workspace = workspace
             if workspace == nil { site.workspace = await self.pageWorkspace() }   // the /record page's Share: the window's workspace
             let page = try await site.uploadRecording(project, to: destination, progress: progress)
-            // picked on the panel: the page opens in that workspace (src/lib/workspace.ts openedIn), so a guide made there lands there too
-            guard let workspace, let ws = workspace.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-_"))) else { return page }
+            // keep the uploaded workspace on the opened page (src/lib/workspace.ts openedIn), whether picked on the panel or from the window
+            guard let target = site.workspace, let ws = target.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-_"))) else { return page }
             return page + (page.contains("?") ? "&" : "?") + "ws=\(ws)"
         }
         recorder.workspaces = { [weak self] in
@@ -208,6 +214,9 @@ final class Shell: NSObject, ObservableObject {
         Dictation.shared.site = { [weak self] in self?.hasServer == true ? await self?.client() : nil }
         // this Mac's dictation models are its speech models on the Voice page: a change here is claimed at once
         SpeechModels.shared.onChange = { [weak self] in self?.runners.forEach { $0.modelsChanged() } }
+        SpeechModels.shared.signedIn = { [weak self] hostKey in
+            self?.isSignedInHostKey(hostKey) ?? DeviceVault.hasToken(forHostKey: hostKey)
+        }
         Dictation.shared.start()
         recorder.openPage = { [weak self] in self?.showWindow(href: $0) }
         nativeEditor.getSite = { [weak self] in
@@ -216,6 +225,7 @@ final class Shell: NSObject, ObservableObject {
         }
         nativeEditor.getWorkspace = { [weak self] in await self?.pageWorkspace() }
         nativeEditor.getBaseURL = { [weak self] in self?.base ?? Self.noServer }
+        nativeEditor.deviceIdForServer = { [weak self] url in self?.deviceID(for: url) ?? DeviceVault.deviceID(for: url) }
         nativeEditor.extraAllowedPaths = { [weak self, weak view] in
             ((self?.pickedFiles ?? []) + (view?.droppedPlaces ?? [])).map(\.path)
         }
@@ -251,7 +261,7 @@ final class Shell: NSObject, ObservableObject {
                 // a Settings → Folders folder: only one the window's server lists as this Mac's
                 if let path = folderRevealAsk(ask) {
                     var hosts: Set<String> = self.runsHere ? ["this-computer"] : []
-                    if let id = DeviceVault.deviceID(for: self.base.host ?? "") { hosts.insert(id) }
+                    if let id = self.deviceID(for: self.base) { hosts.insert(id) }
                     Task { done(await Reveal.answerFolder(path, listed: Reveal.ownFolders(await self.client().listedFolders(), hosts: hosts))) }
                     return
                 }
@@ -264,7 +274,7 @@ final class Shell: NSObject, ObservableObject {
                 let clip = revealAsk(ask), review = reviewRevealAsk(ask)
                 guard clip != nil || review != nil else { return done(["problem": Reveal.problem]) }
                 let here = self.runsHere && self.server != nil
-                let device = DeviceVault.deviceID(for: self.base.host ?? "")
+                let device = self.deviceID(for: self.base)
                 Task {
                     let path = if let review { await self.client().reviewPath(asset: review.asset, n: review.n) }
                                else { await self.client().clipPath(library: clip!.library, asset: clip!.asset, version: clip!.version, device: device) }
@@ -276,7 +286,7 @@ final class Shell: NSObject, ObservableObject {
             if isPlacesAsk(ask) {
                 switch placesAsk(ask) {
                 case .check(let library, let versions)?:
-                    let device = DeviceVault.deviceID(for: self.base.host ?? "")
+                    let device = self.deviceID(for: self.base)
                     // the proxy cache is a server elsewhere's (no worker runs for This Mac)
                     let cache = !self.runsHere
                     // what the page may play: this server's folders allowed on this Mac too, not only the open-panel picks
@@ -287,7 +297,7 @@ final class Shell: NSObject, ObservableObject {
                     let server = [self.base.host, self.base.port.map(String.init)].compactMap { $0 }.joined(separator: ":")
                     Task { done(await Places.shared.connect(root: root, server: server)) }
                 case .search(let library)?:
-                    let device = DeviceVault.deviceID(for: self.base.host ?? "")
+                    let device = self.deviceID(for: self.base)
                     Task { done(PlacesSearch.shared.start(library: library, site: await self.client(), device: device, pressed: true)) }
                 case .searchState?:
                     done(PlacesSearch.shared.state)
@@ -440,7 +450,7 @@ final class Shell: NSObject, ObservableObject {
             }
         }
         // the location agents (LocationAgent.swift): one per server this Mac is paired with, AI on or off
-        LocationAgents.shared.start(servers: { [unowned self] in (self.server.map { [$0.url] } ?? []) + self.servers.compactMap { URL(string: $0.url) } },
+        LocationAgents.shared.start(servers: { [unowned self] in self.knownServerURLs },
                                     local: { [unowned self] in self.server?.url })
         // back at the app (maybe after installing claude in Terminal): this Mac reports its coding tools again
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -465,6 +475,26 @@ final class Shell: NSObject, ObservableObject {
     }
 
     var hasServer: Bool { current != nil }
+
+    var knownServerURLs: [URL] {
+        listed.map { Self.url(of: $0.id, in: listed, local: server) }.filter { $0 != Self.noServer }
+    }
+
+    func deviceToken(for url: URL) -> String? {
+        DeviceVault.token(for: url, among: knownServerURLs)
+    }
+
+    func deviceID(for url: URL) -> String? {
+        DeviceVault.deviceID(for: url, among: knownServerURLs)
+    }
+
+    func isSignedInHostKey(_ hostKey: String) -> Bool {
+        let urls = knownServerURLs
+        if let match = urls.first(where: { HostSwitches.hostKey(for: $0) == hostKey }) {
+            return DeviceVault.token(for: match, among: urls) != nil
+        }
+        return DeviceVault.hasToken(forHostKey: hostKey)
+    }
 
     // MARK: servers (Servers.swift)
 
@@ -542,7 +572,7 @@ final class Shell: NSObject, ObservableObject {
     /// This Mac is a Settings section in the page (Settings → This Mac, ThisMacBridge.swift); the window keeps the rest.
     /// The page learns this Mac's device id on the open server (html data-mac-device), for its AI line.
     private func markDevice() {
-        (webView as? AppWebView)?.macDevice = hasServer ? DeviceVault.deviceID(for: base.host ?? "") : nil
+        (webView as? AppWebView)?.macDevice = hasServer ? deviceID(for: base) : nil
     }
 
     /// The guide's two network checks for https://<domain>: HTTPS valid, the app answers (GET /api/health).
@@ -740,7 +770,7 @@ final class Shell: NSObject, ObservableObject {
     /// Move… : the window shows a message while the server is stopped; the runner restarts on the new folder.
     func moveData(to dest: URL) async -> String? {
         guard let server else { return nil }
-        runners.stop(host: server.url.host ?? "")
+        runners.stop(host: HostSwitches.hostKey(for: server.url))
         webView.loadHTMLString(splashPage("Moving your data…"), baseURL: nil)
         let problem = await server.move(to: dest)
         // another server was opened during the move: the one here stays stopped, and the window stays on that server
@@ -751,11 +781,13 @@ final class Shell: NSObject, ObservableObject {
 
     func useDataFolder(_ url: URL) {
         // this Mac's device token belongs to the old folder's server: pair afresh once the new one answers
-        let host = server?.url.host ?? base.host ?? ""
-        runners.stop(host: host)
-        DeviceVault.remove(for: host)
-        DeviceVault.setDeviceID(nil, for: host)
+        let target = server?.url ?? base
+        runners.stop(host: HostSwitches.hostKey(for: target))
+        let urls = knownServerURLs
+        DeviceVault.remove(for: target, among: urls)
+        DeviceVault.setDeviceID(nil, for: target, among: urls)
         markDevice()
+        LocationAgents.shared.poke()
         Task { await server?.useFolder(url) }
     }
 
@@ -789,11 +821,34 @@ final class Shell: NSObject, ObservableObject {
 
     func setServerPort(_ port: Int) {
         guard let server, port != server.port else { return }
+        let oldURL = server.url
+        let oldKey = HostSwitches.hostKey(for: oldURL)
+        let hadExplicitSwitch = switches.on[oldKey]
+        let oldToken = deviceToken(for: oldURL)
+        let oldDeviceID = deviceID(for: oldURL)
         Task {
+            runners.stop(host: oldKey)
             await server.stop()
             server.port = port
-            guard runsHere else { return }
-            switchTo(server.url)
+            let newURL = server.url
+            let urls = knownServerURLs
+            if let oldToken {
+                _ = DeviceVault.save(oldToken, for: newURL)
+                DeviceVault.remove(for: oldURL, among: urls, allowLegacyHostFallback: false)
+            }
+            if let oldDeviceID {
+                DeviceVault.setDeviceID(oldDeviceID, for: newURL, among: urls)
+                DeviceVault.setDeviceID(nil, for: oldURL, among: urls, allowLegacyHostFallback: false)
+            }
+            if let hadExplicitSwitch {
+                switches.set(for: newURL, hadExplicitSwitch)
+            }
+            LocationAgents.shared.poke()
+            guard runsHere else {
+                syncRunners()
+                return
+            }
+            switchTo(newURL)
             startServer()
         }
     }
@@ -829,7 +884,7 @@ final class Shell: NSObject, ObservableObject {
     }
 
     /// The Mac's device is known for this site (paired once); "Remove this Mac from the account" needs it.
-    var pairedHere: Bool { DeviceVault.deviceID(for: base.host ?? "") != nil }
+    var pairedHere: Bool { hasServer && deviceID(for: base) != nil }
 
     // MARK: window and site
 
@@ -1086,8 +1141,7 @@ final class Shell: NSObject, ObservableObject {
         base = url
         markDevice()
         Task { await refresh() }
-        let host = url.host ?? ""
-        runners.windowHost = hasServer ? host : nil
+        runners.windowHost = hasServer ? HostSwitches.hostKey(for: url) : nil
         Consent.show(hasServer ? Consent.key(for: url) : nil)
         // shown again: a pairing that failed is tried again (the didSet syncs the runners and sets aiOn)
         switches.clearPairFailed(for: url)
@@ -1178,7 +1232,7 @@ final class Shell: NSObject, ObservableObject {
             defer { pairing[site] = nil }
             // another server opened meanwhile: its own task pairs and starts the runner there
             guard hasServer, base == site else { return false }
-            if DeviceVault.token(for: site.host ?? "") == nil {
+            if deviceToken(for: site) == nil {
                 do {
                     try await pairThisMac()
                 } catch {
@@ -1189,7 +1243,7 @@ final class Shell: NSObject, ObservableObject {
                 guard aiOn, base == site else { return false }
             }
             syncRunners()
-            return runners.relay(for: site.host) != nil
+            return runners.relay(for: HostSwitches.hostKey(for: site)) != nil
         }
         pairing[site] = task
         return task
@@ -1199,7 +1253,7 @@ final class Shell: NSObject, ObservableObject {
     func confirmStart(then: @escaping (Bool) -> Void) {
         guard let window = webView.window else { return then(false) }
         let site = self.base
-        let name = site.host == "127.0.0.1" ? "This Mac" : MediaFiles.serverKey(site)
+        let name = isLocalServerHostKey(HostSwitches.hostKey(for: site), localURL: server?.url) ? "This Mac" : MediaFiles.serverKey(site)
         let alert = pluginAlert(message: "Turn on this Mac's AI for \(name)?", detail: "This Mac pairs with \(name) and takes its AI work.", agree: "Turn On")
         alert.beginSheetModal(for: window) { [weak self] response in
             then(response == .alertSecondButtonReturn && self?.base == site)
@@ -1221,12 +1275,12 @@ final class Shell: NSObject, ObservableObject {
     /// POST /api/devices with the window's cookies: the site makes the device and returns its token once.
     private func pairThisMac() async throws {
         let client = await client()
-        let host = client.base.host ?? ""   // the site the device is made on, whatever is open when it answers
+        let siteURL = client.base   // the site the device is made on, whatever is open when it answers
         let name = Host.current().localizedName ?? macHostName()
         let data = try await client.postData("/api/devices", ["name": name, "version": appVersion, "machineId": MachineID.value])
         let pair = try JSONDecoder().decode(PairReply.self, from: data)
-        guard DeviceVault.save(pair.token, for: host) else { throw SiteError.keychain }
-        DeviceVault.setDeviceID(pair.device.id, for: host)
+        guard DeviceVault.save(pair.token, for: siteURL) else { throw SiteError.keychain }
+        DeviceVault.setDeviceID(pair.device.id, for: siteURL, among: knownServerURLs)
         markDevice()
         LocationAgents.shared.poke()
     }
@@ -1240,27 +1294,31 @@ final class Shell: NSObject, ObservableObject {
     /// The servers whose runner should run now, and those runners started or stopped to match (Runners.swift).
     /// `localRunning`: whether This Mac's own server runs (passed while its state is changing).
     func syncRunners(localRunning: Bool? = nil) {
-        let urls = listed.map { Self.url(of: $0.id, in: listed, local: server) }.filter { $0 != Self.noServer }
+        let urls = knownServerURLs
         let localUp = localRunning ?? (server?.state == .running)
-        let localURL = server?.url
-        var wanted: [String: URL] = [:]
-        for url in urls {
-            guard let host = url.host, wanted[host] == nil else { continue }
-            guard switches.runs(for: url), DeviceVault.token(for: host) != nil else { continue }
-            if url == localURL && !localUp { continue }
-            wanted[host] = url
-        }
+        let wanted = wantedRunnerURLs(
+            listed: urls,
+            switches: switches,
+            localURL: server?.url,
+            localRunning: localUp,
+            token: { DeviceVault.token(for: $0, among: urls) }
+        )
         // once a launch, before any worker starts: the caches go to the Download location (its default the first time)
         if lastLocation == nil {
             lastLocation = .some(DownloadLocation.path())
             DownloadLocation.settleInBackground { [weak self] in self?.locationMoved() }
         }
-        runners.sync(wanted, token: { DeviceVault.token(for: $0) })
+        runners.sync(wanted, token: { hostKey in
+            guard let url = wanted[hostKey] ?? urls.first(where: { HostSwitches.hostKey(for: $0) == hostKey }) else {
+                return DeviceVault.token(for: hostKey)
+            }
+            return DeviceVault.token(for: url, among: urls)
+        })
     }
 
     /// One server's runner and worker (Runners.sync starts it). Its callbacks act only while it is that server's current one.
     private func startRunner(host: String, url: URL, token: String, id: UUID) -> (HostRelay, Worker) {
-        let local = host == server?.url.host
+        let local = isLocalServerHostKey(host, localURL: server?.url)
         let work = relayFolder(for: url, localData: local ? server?.dataDir : nil)
         let worker = Worker(folder: LocalServer.folder)
         worker.onNeedsUpdate = { UpdateWhenIdle.shared.neededByServer() }
@@ -1293,11 +1351,13 @@ final class Shell: NSObject, ObservableObject {
     /// A server no longer knows this Mac (its token was refused): only when that token is still the one in the vault and
     /// in that server's runner, drop it, stop that server's runner and say so. A late refusal from a replaced runner only syncs.
     private func revoked(host: String, url: URL, token: String) {
-        guard runners.refused(host: host, token: token, vault: DeviceVault.token(for: host)) else { return syncRunners() }
-        DeviceVault.remove(for: host)
-        DeviceVault.setDeviceID(nil, for: host)
+        let urls = knownServerURLs
+        guard runners.refused(host: host, token: token, vault: DeviceVault.token(for: url, among: urls)) else { return syncRunners() }
+        DeviceVault.remove(for: url, among: urls)
+        DeviceVault.setDeviceID(nil, for: url, among: urls)
         markDevice()
         runners.stop(host: host)
+        LocationAgents.shared.poke()
         setAIOff(url: url, removedNotice(serverName(host)))
     }
 
@@ -1314,19 +1374,20 @@ final class Shell: NSObject, ObservableObject {
     }
 
     /// The name the Servers list gives a host, else the host.
-    private func serverName(_ host: String) -> String {
-        listed.first { Self.url(of: $0.id, in: listed, local: server).host == host }?.name ?? host
+    private func serverName(_ hostKey: String) -> String {
+        listed.first { HostSwitches.hostKey(for: Self.url(of: $0.id, in: listed, local: server)) == hostKey }?.name ?? hostKey
     }
 
     /// "Remove this Mac from the account": stops it, drops its token here and asks the site to remove the device.
     func forgetThisMac() {
         let siteBase = self.base
-        let host = siteBase.host ?? ""
-        let id = DeviceVault.deviceID(for: host)
+        let urls = knownServerURLs
+        let id = DeviceVault.deviceID(for: siteBase, among: urls)
         setAIOff(url: siteBase, nil)
-        DeviceVault.remove(for: host)
-        DeviceVault.setDeviceID(nil, for: host)
+        DeviceVault.remove(for: siteBase, among: urls)
+        DeviceVault.setDeviceID(nil, for: siteBase, among: urls)
         markDevice()
+        LocationAgents.shared.poke()
         guard let id else { return }
         Task {
             let client = await client(for: siteBase)

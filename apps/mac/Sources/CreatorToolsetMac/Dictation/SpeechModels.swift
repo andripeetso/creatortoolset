@@ -26,7 +26,7 @@ final class SpeechModels {
     /// still keeps its models (the first server to answer would otherwise remove the others').
     private static let wantsKey = "dictation.wants"
     /// Whether a server still counts: this Mac is signed in to it. Tests set it.
-    var signedIn: (String) -> Bool = { DeviceVault.token(for: $0) != nil }
+    var signedIn: (String) -> Bool = { DeviceVault.hasToken(forHostKey: $0) }
     nonisolated private static let asideKey = "dictation.setAside"
 
     func changed() { onChange?() }
@@ -179,7 +179,9 @@ final class SpeechModels {
                     }
                 }
             },
-            transcribe: { model, languages, samples, soon in try transcript(model: model, languages: languages, samples: samples, soon: soon) }
+            transcribe: { model, languages, samples, soon, halt in
+                try transcript(model: model, languages: languages, samples: samples, soon: soon, halt: halt)
+            }
         )
     }
 
@@ -190,34 +192,61 @@ final class SpeechModels {
     /// responsive; otherwise a dedicated copy is loaded (unloaded promptly on memory pressure or completion).
     /// `soon` (the mic: the server waits 15 s): heard by dictation's model when it is this one and loaded, at once; else
     /// refused at once, so the server goes on another way now. Loading a model for it takes longer than the wait.
-    nonisolated static func transcript(model id: String, languages: [String], samples: [Float], soon: Bool = false) throws -> (words: [HeardWord], language: String?) {
+    nonisolated static func transcript(
+        model id: String,
+        languages: [String],
+        samples: [Float],
+        soon: Bool = false,
+        halt: @escaping @Sendable () -> Bool = { false }
+    ) throws -> (words: [HeardWord], language: String?) {
         guard let m = ModelRegistry.find(id), m.onDisk else {
             throw TranscribeRefused(why: "This Mac does not have \(ModelRegistry.find(id)?.displayName ?? id).")
         }
         guard !samples.isEmpty else { return ([], nil) }
+        return try runCancellableTranscript(halt: halt) {
+            try await runTranscript(
+                model: m,
+                languages: languages,
+                samples: samples,
+                soon: soon,
+                loadedTranscriber: { await Dictation.shared.loadedTranscriber(m.id) },
+                makeDedicated: {
+                    if m.parakeet != nil { return ParakeetTranscriber(model: m) }
+                    return WhisperKitTranscriber(model: m, tuning: .words)
+                }
+            )
+        }
+    }
+
+    /// Bridges an async transcription onto the caller's synchronous relay thread while propagating `halt()` into
+    /// Swift concurrency `Task` cancellation (`task.cancel()`) so stopping a runner aborts active inference promptly.
+    nonisolated static func runCancellableTranscript(
+        halt: @escaping @Sendable () -> Bool,
+        work: @escaping @Sendable () async throws -> (words: [HeardWord], language: String?)
+    ) throws -> (words: [HeardWord], language: String?) {
+        if halt() { throw CancellationError() }
         let done = DispatchSemaphore(value: 0)
         let answer = Heard()
-        Task.detached {
+        let task = Task.detached {
             do {
-                let result = try await runTranscript(
-                    model: m,
-                    languages: languages,
-                    samples: samples,
-                    soon: soon,
-                    loadedTranscriber: { await Dictation.shared.loadedTranscriber(m.id) },
-                    makeDedicated: {
-                        if m.parakeet != nil { return ParakeetTranscriber(model: m) }
-                        return WhisperKitTranscriber(model: m, tuning: .words)
-                    }
-                )
-                answer.result = .success(result)
+                let result = try await work()
+                answer.set(.success(result))
             } catch {
-                answer.result = .failure(error)
+                answer.set(.failure(error))
             }
             done.signal()
         }
-        done.wait()
-        return try answer.result!.get()
+        while done.wait(timeout: .now() + 0.05) == .timedOut {
+            if halt() {
+                task.cancel()
+                if done.wait(timeout: .now() + 2.0) == .timedOut {
+                    throw CancellationError()
+                }
+                break
+            }
+        }
+        if halt() { throw CancellationError() }
+        return try answer.get()
     }
 
     /// Target chunk size (60 s at 16 kHz) when sharing dictation's loaded pipeline for a long server transcript.
@@ -329,6 +358,7 @@ final class SpeechModels {
             guard let warm = await loadedTranscriber() else {
                 throw TranscribeRefused(why: "\(model.displayName) isn't loaded on this Mac yet.")
             }
+            try Task.checkCancellation()
             return try await heard(by: warm, samples: samples, languages: languages)
         }
         let share = shouldShare ?? shouldSharePipeline(
@@ -336,10 +366,12 @@ final class SpeechModels {
             underMemoryPressure: pressureMonitor.underPressure
         )
         if share, let warm = await loadedTranscriber() {
+            try Task.checkCancellation()
             return try await transcribeShared(samples: samples, languages: languages, chunkSamples: chunkSamples) { chunk, langs in
                 try await heard(by: warm, samples: chunk, languages: langs)
             }
         }
+        try Task.checkCancellation()
         let engine = makeDedicated()
         let listenerID = pressureMonitor.onPressure {
             Task { await engine.unload() }
@@ -457,5 +489,15 @@ private func heard(by t: LoadingTranscriber, samples: [Float], languages: [Strin
 }
 
 private final class Heard: @unchecked Sendable {
-    var result: Result<(words: [HeardWord], language: String?), Error>?
+    private let lock = NSLock()
+    private var result: Result<(words: [HeardWord], language: String?), Error>?
+
+    func set(_ value: Result<(words: [HeardWord], language: String?), Error>) {
+        lock.withLock { result = value }
+    }
+
+    func get() throws -> (words: [HeardWord], language: String?) {
+        guard let value = lock.withLock({ result }) else { throw CancellationError() }
+        return try value.get()
+    }
 }

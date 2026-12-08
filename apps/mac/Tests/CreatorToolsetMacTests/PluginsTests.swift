@@ -298,5 +298,53 @@ final class PluginsTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testPluginWatchInvalidatesAndEvictsWatcherWhenRootMovesOrDeletes() async throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("plugins-rootwatch-\(UUID().uuidString)", isDirectory: true)
+        let root = parent.appendingPathComponent("plugins", isDirectory: true)
+        let moved = parent.appendingPathComponent("plugins-moved", isDirectory: true)
+        let alpha = root.appendingPathComponent("alpha", isDirectory: true)
+        try FileManager.default.createDirectory(at: alpha, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        let beforeWrite = FSEventsGetCurrentEventId()
+        try Data("v1".utf8).write(to: alpha.appendingPathComponent("plugin.json"))
+        let settleDeadline = Date().addingTimeInterval(2.0)
+        while FSEventsGetCurrentEventId() == beforeWrite && Date() < settleDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        let watch = PluginWatch()
+        let key = root.standardizedFileURL.path
+        let stamp1 = watch.stamp(for: "alpha", in: root)
+        XCTAssertNotNil(stamp1)
+        let firstWatcher = try XCTUnwrap(watch.watchers[key])
+        XCTAssertTrue(firstWatcher.isRunning)
+
+        // Rename the watched root folder: kFSEventStreamCreateFlagWatchRoot emits kFSEventStreamEventFlagRootChanged,
+        // which must stop the watcher and evict it from `watch.watchers`.
+        try FileManager.default.moveItem(at: root, to: moved)
+        let evictDeadline = Date().addingTimeInterval(3.0)
+        while (firstWatcher.isRunning || watch.watchers[key] != nil) && Date() < evictDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(firstWatcher.isRunning, "root move must stop FSEvents watcher via kFSEventStreamEventFlagRootChanged")
+        XCTAssertNil(watch.watchers[key], "invalidated watcher must be removed from PluginWatch.watchers")
+
+        // Recreate `root` at the original path with new contents: PluginWatch starts and caches a fresh watcher.
+        let recreatedAlpha = root.appendingPathComponent("alpha", isDirectory: true)
+        try FileManager.default.createDirectory(at: recreatedAlpha, withIntermediateDirectories: true)
+        try Data("version-2-recreated".utf8).write(to: recreatedAlpha.appendingPathComponent("plugin.json"))
+        let stamp2 = watch.stamp(for: "alpha", in: root)
+        XCTAssertNotNil(stamp2)
+        XCTAssertNotEqual(stamp2, stamp1)
+        let secondWatcher = try XCTUnwrap(watch.watchers[key])
+        XCTAssertTrue(secondWatcher !== firstWatcher)
+        XCTAssertTrue(secondWatcher.isRunning)
+        secondWatcher.stop()
+    }
 }
+
 

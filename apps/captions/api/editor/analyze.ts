@@ -102,7 +102,7 @@ export async function dropVersionAnalysis(versionIds: string | readonly string[]
  */
 export async function readEnergy(src: string, signal?: AbortSignal): Promise<Float32Array> {
   const channel = await voiceChannel(src, signal);
-  const mono = channel === null ? ["-ac", "1"] : ["-af", `pan=mono|c0=c${channel}`];
+  const mono = channel === 0 || channel === 1 ? ["-af", `pan=mono|c0=c${channel}`] : ["-ac", "1"];
   return ffmpegSlot(
     () =>
       new Promise((resolve, reject) => {

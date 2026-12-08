@@ -275,7 +275,26 @@ describe("folders in the tools with none of their own", () => {
       triggerDb.close();
     }
 
-    // Simulated restart runs backfill and indexes the share token
+    // Without restarting, reading while dirty schedules automatic background recovery back to O(1) indexed mode
+    expect((await sharedFolder("notes", token))?.folder.id).toBe(folder.id);
+    const waitRecovered = async () => {
+      for (let i = 0; i < 40; i++) {
+        const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const flag = checkDb.prepare("SELECT value FROM folder_index_meta WHERE key = 'bootstrapped:notes'").get() as
+            | { value: string }
+            | undefined;
+          if (flag?.value === "1") return true;
+        } finally {
+          checkDb.close();
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    };
+    expect(await waitRecovered()).toBe(true);
+
+    // Simulated restart also sees bootstrapped=1 and the indexed share token
     closeFolderShareIndex();
     await initFolderShareIndexes();
     const ro = new DatabaseSync(dbPath, { readOnly: true });
@@ -291,4 +310,5 @@ describe("folders in the tools with none of their own", () => {
     expect((await sharedFolder("notes", token))?.folder.id).toBe(folder.id);
   });
 });
+
 

@@ -121,7 +121,7 @@ describe("OTIO Transition.1 schema conformance", () => {
     expect(tr.out_offset.value).toBe(9);
   });
 
-  it("clamps Transition.1 offsets to adjacent clip durations so short clips never emit invalid offsets", () => {
+  it("clamps Transition.1 offsets to adjacent clip durations and prevents back-to-back dissolves from overlapping on short clips", () => {
     const tl = makeTimeline(30, [
       { src: "camA", in: 0, len: 2, rec: 0 },
       { src: "camB", in: 0, len: 1, rec: 2, enter: "dissolve" },
@@ -133,6 +133,28 @@ describe("OTIO Transition.1 schema conformance", () => {
     expect(tr.in_offset.value).toBeLessThanOrEqual(2);
     expect(tr.out_offset.value).toBeLessThanOrEqual(1);
     expect(tr.in_offset.value + tr.out_offset.value).toBeGreaterThan(0);
+
+    // Three clips with back-to-back dissolves where middle clip len=6 < 2 * half (half=5 at 30fps):
+    // tr1 consumes out_offset=5 from middle clip, leaving at most 1 frame for tr2.in_offset
+    const chainTl = makeTimeline(30, [
+      { src: "camA", in: 0, len: 30, rec: 0 },
+      { src: "camB", in: 0, len: 6, rec: 30, enter: "dissolve" },
+      { src: "camA", in: 30, len: 30, rec: 36, enter: "dissolve" },
+    ]);
+    const chainDoc = toOtio(chainTl, files) as OtioTimeline;
+    const chainV1 = chainDoc.tracks.children.find((t) => t.kind === "Video")!;
+    expect(chainV1.children.map((c) => c.OTIO_SCHEMA)).toEqual([
+      "Clip.2",
+      "Transition.1",
+      "Clip.2",
+      "Transition.1",
+      "Clip.2",
+    ]);
+    const tr1 = chainV1.children[1] as unknown as OtioTransition;
+    const tr2 = chainV1.children[3] as unknown as OtioTransition;
+    assertValidTransition1(tr1, 30);
+    assertValidTransition1(tr2, 30);
+    expect(tr1.out_offset.value + tr2.in_offset.value).toBeLessThanOrEqual(6);
   });
 
   it("never emits Transition.1 on audio tracks", () => {

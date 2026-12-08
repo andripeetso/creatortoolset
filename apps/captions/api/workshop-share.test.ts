@@ -200,7 +200,7 @@ describe("Workshop share progress and uploads", () => {
           async pull(ctrl) {
             started();
             await gate;
-            ctrl.enqueue(new TextEncoder().encode("x"));
+            ctrl.enqueue(new TextEncoder().encode("x".repeat(length)));
             ctrl.close();
           },
         },
@@ -243,6 +243,69 @@ describe("Workshop share progress and uploads", () => {
       firstBytes.release();
       expect((await firstBytes.req).status).toBe(200);
     } finally {
+      delete process.env.LIBRARY_DISK_RESERVE_GB;
+    }
+  });
+
+  it("rejects mismatched delivery Content-Length streams and subtracts pending multipart uploads from disk reserve", async () => {
+    const { freeBytes, PART_SIZE, startUpload } = await import("./lib/uploads");
+    const token = await makeAll();
+    const shares = JSON.parse(readFileSync(sharesFile, "utf8")) as Shares;
+    shares[token]!.deliveries = [];
+    writeFileSync(sharesFile, JSON.stringify(shares));
+
+    const pendingDir = path.join(dataDir, "clips", "clip-pending-share", "upload.parts");
+    process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    try {
+      const badNeg = await app.request(`/api/workshop-share/${token}/deliveries?name=neg.bin`, {
+        method: "POST",
+        headers: { "Content-Length": "-5" },
+        body: "x",
+      });
+      expect(badNeg.status).toBe(400);
+
+      const overBody = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(20));
+          ctrl.close();
+        },
+      });
+      const overRes = await app.request(`/api/workshop-share/${token}/deliveries?name=over.bin`, {
+        method: "POST",
+        headers: { "Content-Length": "8" },
+        body: overBody,
+        duplex: "half",
+      } as RequestInit);
+      expect(overRes.status).toBe(413);
+
+      const shortBody = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(4));
+          ctrl.close();
+        },
+      });
+      const shortRes = await app.request(`/api/workshop-share/${token}/deliveries?name=short.bin`, {
+        method: "POST",
+        headers: { "Content-Length": "8" },
+        body: shortBody,
+        duplex: "half",
+      } as RequestInit);
+      expect(shortRes.status).toBe(400);
+
+      const chunk = 8 * 1024 * 1024;
+      await startUpload(pendingDir, { total: chunk, partSize: PART_SIZE, name: "tiny-pending.webm", mime: "video/webm", owner: "test" });
+      const freeNow = await freeBytes(dataDir);
+      // 10 MiB headroom: fits 4 MiB alone, but not once 8 MiB is pending in clips
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - 10 * 1024 * 1024) / 1024 ** 3).toFixed(6);
+      const blocked = await app.request(`/api/workshop-share/${token}/deliveries?name=tiny-final.mp4`, {
+        method: "POST",
+        headers: { "Content-Length": String(4 * 1024 * 1024) },
+        body: new Uint8Array(64),
+      });
+      expect(blocked.status).toBe(507);
+    } finally {
+      const { rmSync } = await import("node:fs");
+      rmSync(path.dirname(pendingDir), { recursive: true, force: true });
       delete process.env.LIBRARY_DISK_RESERVE_GB;
     }
   });

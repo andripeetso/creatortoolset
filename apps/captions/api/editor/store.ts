@@ -25,6 +25,7 @@ import { accountOf, canReferenceLibraryFromWorkspace, givenLibrary, homeOf, libr
 import {
   deleteEditIndex,
   deleteReviewVideoIndex,
+  editsIndexDb,
   findReviewVideoIndexEntries,
   listEditsFromIndex,
   rebuildEditsIndexIfEmpty,
@@ -36,9 +37,9 @@ import {
 } from "./store-index";
 import { readerOf } from "../library/reader";
 import { assetRef, canSee } from "../library/sources";
-import { sharedTo, type SharedWorkspaceAccess } from "../lib/project-of";
+import { projectOf, sharedTo, type SharedWorkspaceAccess } from "../lib/project-of";
 import { ownedProjects, sharedProjects } from "../lib/workshop/workspace";
-import { ownedTeamWithMembers } from "../lib/workspaces";
+import { ownedTeamWithMembers, workspacePermissionsOf, workspacesOf } from "../lib/workspaces";
 import { libraryDb } from "../library/db";
 import { enqueueJob } from "../library/jobs";
 import { writeJsonAtomic } from "../library/media/run";
@@ -46,7 +47,7 @@ import { libraryHasSounds } from "../library/sfx";
 import { pluginsOffIn } from "../lib/plugin-workspaces";
 import { currentWorkspaceId } from "../lib/workspace-scope";
 import { readMetaSync } from "../review";
-import { findUser, pictureOf, shownName, type SessionUser } from "../users";
+import { findUser, pictureOf, shownName, type SessionUser, type WorkspacePermissions } from "../users";
 import { tallyInto, type Tally } from "../lib/mac-claude";
 import type { Selection } from "../../contracts/providers";
 import { aiScope } from "../ai-complete";
@@ -149,6 +150,19 @@ export function readEdit(id: string): EditMeta | null {
 
 export const editRev = (id: string): number => (ID.test(id) ? rawFileRev(fileOf(id)) : 0);
 
+let editsIndexDirty = false;
+
+export function markEditsIndexDirty(): void {
+  editsIndexDirty = true;
+  try {
+    editsIndexDb()
+      .prepare("INSERT INTO edits_index_meta (key, value) VALUES ('dirty', '1') ON CONFLICT(key) DO UPDATE SET value = '1'")
+      .run();
+  } catch {
+    /* SQLite still locked/unavailable; in-memory editsIndexDirty triggers rebuild once accessible */
+  }
+}
+
 export async function saveEdit(e: EditMeta, opts?: { expectedRev?: number }): Promise<void> {
   const file = fileOf(e.id);
   const currentRev = rawFileRev(file);
@@ -160,7 +174,8 @@ export async function saveEdit(e: EditMeta, opts?: { expectedRev?: number }): Pr
   try {
     upsertEditIndex(next as unknown as Parameters<typeof upsertEditIndex>[0]);
   } catch {
-    /* index is an acceleration layer; disk JSON remains authoritative */
+    /* index is an acceleration layer; disk JSON remains authoritative and next allEdits() repairs index */
+    markEditsIndexDirty();
   }
 }
 
@@ -553,22 +568,18 @@ function timelineDurationS(tl: Timeline | undefined): number {
   return Math.round((end / tl.fps) * 100) / 100;
 }
 
-export interface DraftHistoryFiledCursor {
-  /** 1 when the asset matched the variant's current Review asset at page creation time, 0 otherwise. */
-  c: 0 | 1;
-  n: number;
-  a: string;
-}
-
 export interface DraftHistoryCursor {
-  /** Exclusive upper bound for revision numbers (`rev < r`), or 0 when revisions are exhausted. */
-  r: number;
-  /** Exclusive keyset cursor for Review-filed snapshots, or null when Review snapshots are exhausted. */
-  f: DraftHistoryFiledCursor | null;
+  /** Entry timestamp (`mtimeMs`, rounded integer). */
+  at: number;
+  /** Stream kind: `"r"` for archived draft revision, `"f"` for Review-filed snapshot. */
+  k: "r" | "f";
+  /** Revision number (`"<rev>"`) when `k === "r"`, or `"<assetId>.<reviewVersion>"` when `k === "f"`. */
+  id: string;
 }
 
 export interface DraftHistoryPageOptions {
   cursor?: string;
+  limit?: number;
   revLimit?: number;
   filedLimit?: number;
 }
@@ -583,35 +594,146 @@ function encodeHistoryCursor(cursor: DraftHistoryCursor): string {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 
+const REV_CURSOR_ID = /^[1-9]\d*$/;
+const FILED_CURSOR_ID = /^([\w-]{1,64})\.([1-9]\d*)$/;
+
 /** Validates and decodes an opaque cursor returned by `listDraftHistoryPage`. Returns null if malformed. */
 export function parseHistoryCursor(raw: string): DraftHistoryCursor | null {
   if (!raw || typeof raw !== "string") return null;
   try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { r?: unknown; f?: unknown };
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    if (typeof parsed.r !== "number" || !Number.isInteger(parsed.r) || parsed.r < 0) return null;
-    if (parsed.f === null) return { r: parsed.r, f: null };
-    if (!parsed.f || typeof parsed.f !== "object" || Array.isArray(parsed.f)) return null;
-    const f = parsed.f as { c?: unknown; n?: unknown; a?: unknown };
-    if ((f.c !== 0 && f.c !== 1) || typeof f.n !== "number" || !Number.isInteger(f.n) || f.n < 1 || typeof f.a !== "string" || !FILED_ASSET.test(f.a)) {
-      return null;
+    if (Object.keys(parsed).some((key) => key !== "at" && key !== "k" && key !== "id")) return null;
+    if (typeof parsed.at !== "number" || !Number.isInteger(parsed.at) || parsed.at < 0) return null;
+    if (typeof parsed.id !== "string") return null;
+    if (parsed.k === "r") {
+      if (!REV_CURSOR_ID.test(parsed.id) || !Number.isSafeInteger(Number(parsed.id))) return null;
+      return { at: parsed.at, k: "r", id: parsed.id };
     }
-    return { r: parsed.r, f: { c: f.c, n: f.n, a: f.a } };
+    if (parsed.k === "f") {
+      const m = FILED_CURSOR_ID.exec(parsed.id);
+      if (!m || !FILED_ASSET.test(m[1]!) || !Number.isSafeInteger(Number(m[2]))) return null;
+      return { at: parsed.at, k: "f", id: parsed.id };
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-function filedAfterCursor(item: { isCurrent: 0 | 1; n: number; assetId: string }, cur: DraftHistoryFiledCursor): boolean {
-  if (item.isCurrent !== cur.c) return item.isCurrent < cur.c;
-  if (item.n !== cur.n) return item.n < cur.n;
-  return item.assetId > cur.a;
+interface HistorySortKey {
+  at: number;
+  kind: "revision" | "review";
+  rev?: number;
+  reviewVersion?: number;
+  assetId?: string;
+}
+
+function compareHistoryKeys(a: HistorySortKey, b: HistorySortKey): number {
+  if (a.at !== b.at) return b.at - a.at;
+  const ak = a.kind === "revision" ? 1 : 0;
+  const bk = b.kind === "revision" ? 1 : 0;
+  if (ak !== bk) return bk - ak;
+  if (a.kind === "revision") return (b.rev ?? 0) - (a.rev ?? 0);
+  if ((a.reviewVersion ?? 0) !== (b.reviewVersion ?? 0)) return (b.reviewVersion ?? 0) - (a.reviewVersion ?? 0);
+  const aa = a.assetId ?? "";
+  const ba = b.assetId ?? "";
+  return aa < ba ? -1 : aa > ba ? 1 : 0;
+}
+
+function cursorSortKey(cur: DraftHistoryCursor): HistorySortKey {
+  if (cur.k === "r") return { at: cur.at, kind: "revision", rev: Number(cur.id) };
+  const dot = cur.id.lastIndexOf(".");
+  return {
+    at: cur.at,
+    kind: "review",
+    assetId: cur.id.slice(0, dot),
+    reviewVersion: Number(cur.id.slice(dot + 1)),
+  };
+}
+
+function cursorFromEntry(e: DraftHistoryEntry): DraftHistoryCursor {
+  return e.kind === "revision"
+    ? { at: e.at, k: "r", id: String(e.rev!) }
+    : { at: e.at, k: "f", id: `${e.assetId!}.${e.reviewVersion!}` };
+}
+
+function readAllDraftHistoryStreams(id: string, variant: string): { revs: DraftHistoryEntry[]; filed: DraftHistoryEntry[] } {
+  const revs: DraftHistoryEntry[] = [];
+  const draftsDir = path.join(editDir(id), "drafts");
+  const revRe = new RegExp(`^${variant}\\.r(\\d+)\\.json$`);
+  try {
+    const revFiles = readdirSync(draftsDir)
+      .flatMap((f) => {
+        const m = revRe.exec(f);
+        const rev = m ? Number(m[1]) : 0;
+        return Number.isInteger(rev) && rev >= 1 ? [{ f, rev }] : [];
+      })
+      .sort((a, b) => b.rev - a.rev);
+    for (const { f, rev } of revFiles) {
+      const filePath = path.join(draftsDir, f);
+      try {
+        const at = Math.round(statSync(filePath).mtimeMs);
+        const d = JSON.parse(readFileSync(filePath, "utf8")) as DraftFile;
+        revs.push({
+          kind: "revision",
+          rev,
+          at,
+          durationS: timelineDurationS(d.timeline),
+          notes: Array.isArray(d.notes) ? d.notes : [],
+          handCut: cutByHand(d),
+        });
+      } catch {
+        /* skip unreadable or mid-write revision */
+      }
+    }
+  } catch {
+    /* no drafts directory yet */
+  }
+
+  const filed: DraftHistoryEntry[] = [];
+  const filedDir = path.join(editDir(id), "filed");
+  const currentAssetId = readStep(id, "review")?.[variant]?.assetId;
+  try {
+    const filedFiles = readdirSync(filedDir)
+      .flatMap((f) => {
+        const m = FILED_FILE.exec(f);
+        const n = m ? Number(m[2]) : 0;
+        if (!m || !Number.isInteger(n) || n < 1) return [];
+        const assetId = m[1]!;
+        const isCurrent: 0 | 1 = assetId === currentAssetId ? 1 : 0;
+        return [{ f, assetId, n, isCurrent }];
+      })
+      .sort((a, b) => b.isCurrent - a.isCurrent || b.n - a.n || (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0));
+    for (const { f, assetId, n } of filedFiles) {
+      const filePath = path.join(filedDir, f);
+      try {
+        const at = Math.round(statSync(filePath).mtimeMs);
+        const cut = JSON.parse(readFileSync(filePath, "utf8")) as FiledCut;
+        if (cut.variant !== variant) continue;
+        filed.push({
+          kind: "review",
+          assetId,
+          reviewVersion: n,
+          at,
+          durationS: timelineDurationS(cut.timeline),
+          notes: Array.isArray(cut.notes) ? cut.notes : [],
+        });
+      } catch {
+        /* skip unreadable filed snapshot */
+      }
+    }
+  } catch {
+    /* no filed directory yet */
+  }
+
+  return { revs, filed };
 }
 
 /**
  * Lists one page of restorable historical points for `variant`: archived draft revisions (`drafts/<variant>.r<k>.json`)
- * and Review-filed timeline snapshots (`filed/<assetId>.<n>.json` for `variant`), sorted newest first (`b.at - a.at`).
- * Pass `nextCursor` from the previous page to walk past `MAX_HISTORY_REVS` / `MAX_HISTORY_FILED` without duplicates.
+ * and Review-filed timeline snapshots (`filed/<assetId>.<n>.json` for `variant`), merged into a single total chronological
+ * order (`at DESC` with deterministic tie-breakers) and sliced after a single merged cursor (`{ at, k, id }`).
  */
 export function listDraftHistoryPage(id: string, variant: string, opts: DraftHistoryPageOptions = {}): DraftHistoryPage {
   if (!DRAFT.test(variant)) return { entries: [], nextCursor: null, hasMore: false };
@@ -620,117 +742,38 @@ export function listDraftHistoryPage(id: string, variant: string, opts: DraftHis
     return { entries: [], nextCursor: null, hasMore: false };
   }
 
-  const revLimit = typeof opts.revLimit === "number" && Number.isFinite(opts.revLimit) && opts.revLimit >= 1 ? Math.floor(opts.revLimit) : MAX_HISTORY_REVS;
-  const filedLimit = typeof opts.filedLimit === "number" && Number.isFinite(opts.filedLimit) && opts.filedLimit >= 1 ? Math.floor(opts.filedLimit) : MAX_HISTORY_FILED;
+  const revCap = typeof opts.revLimit === "number" && Number.isFinite(opts.revLimit) && opts.revLimit >= 1 ? Math.floor(opts.revLimit) : MAX_HISTORY_REVS;
+  const filedCap = typeof opts.filedLimit === "number" && Number.isFinite(opts.filedLimit) && opts.filedLimit >= 1 ? Math.floor(opts.filedLimit) : MAX_HISTORY_FILED;
+  const pageLimit =
+    typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit >= 1
+      ? Math.floor(opts.limit)
+      : revCap + filedCap;
 
-  const entries: DraftHistoryEntry[] = [];
-  let hasMoreRevs = false;
-  let lastRev = 0;
+  const { revs, filed } = readAllDraftHistoryStreams(id, variant);
+  const merged = [...revs, ...filed].sort(compareHistoryKeys);
+  const curKey = parsedCursor ? cursorSortKey(parsedCursor) : null;
+  const afterCursor = curKey ? merged.filter((entry) => compareHistoryKeys(entry, curKey) > 0) : merged;
 
-  // Revisions stream (skip when cursor already exhausted revisions with r === 0)
-  if (!parsedCursor || parsedCursor.r > 0) {
-    const draftsDir = path.join(editDir(id), "drafts");
-    const revRe = new RegExp(`^${variant}\\.r(\\d+)\\.json$`);
-    try {
-      const revFiles = readdirSync(draftsDir)
-        .flatMap((f) => {
-          const m = revRe.exec(f);
-          const rev = m ? Number(m[1]) : 0;
-          return Number.isInteger(rev) && rev >= 1 ? [{ f, rev }] : [];
-        })
-        .filter(({ rev }) => !parsedCursor || rev < parsedCursor.r)
-        .sort((a, b) => b.rev - a.rev);
-      let revCount = 0;
-      for (const { f, rev } of revFiles) {
-        const filePath = path.join(draftsDir, f);
-        try {
-          const at = Math.round(statSync(filePath).mtimeMs);
-          const d = JSON.parse(readFileSync(filePath, "utf8")) as DraftFile;
-          if (revCount >= revLimit) {
-            hasMoreRevs = true;
-            break;
-          }
-          entries.push({
-            kind: "revision",
-            rev,
-            at,
-            durationS: timelineDurationS(d.timeline),
-            notes: Array.isArray(d.notes) ? d.notes : [],
-            handCut: cutByHand(d),
-          });
-          lastRev = rev;
-          revCount++;
-        } catch {
-          /* skip unreadable or mid-write revision */
-        }
-      }
-    } catch {
-      /* no drafts directory yet */
-    }
-  }
-
-  let hasMoreFiled = false;
-  let lastFiled: DraftHistoryFiledCursor | null = null;
-
-  // Review snapshots stream (skip when cursor already exhausted filed snapshots with f === null)
-  if (!parsedCursor || parsedCursor.f !== null) {
-    const filedDir = path.join(editDir(id), "filed");
-    const currentAssetId = readStep(id, "review")?.[variant]?.assetId;
-    try {
-      const filedFiles = readdirSync(filedDir)
-        .flatMap((f) => {
-          const m = FILED_FILE.exec(f);
-          const n = m ? Number(m[2]) : 0;
-          if (!m || !Number.isInteger(n) || n < 1) return [];
-          const assetId = m[1]!;
-          const isCurrent: 0 | 1 = assetId === currentAssetId ? 1 : 0;
-          return [{ f, assetId, n, isCurrent }];
-        })
-        .filter((item) => !parsedCursor?.f || filedAfterCursor(item, parsedCursor.f))
-        .sort((a, b) => b.isCurrent - a.isCurrent || b.n - a.n || (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0));
-      let filedCount = 0;
-      for (const { f, assetId, n, isCurrent } of filedFiles) {
-        const filePath = path.join(filedDir, f);
-        try {
-          const at = Math.round(statSync(filePath).mtimeMs);
-          const filed = JSON.parse(readFileSync(filePath, "utf8")) as FiledCut;
-          if (filed.variant !== variant) continue;
-          if (filedCount >= filedLimit) {
-            hasMoreFiled = true;
-            break;
-          }
-          entries.push({
-            kind: "review",
-            assetId,
-            reviewVersion: n,
-            at,
-            durationS: timelineDurationS(filed.timeline),
-            notes: Array.isArray(filed.notes) ? filed.notes : [],
-          });
-          lastFiled = { c: isCurrent, n, a: assetId };
-          filedCount++;
-        } catch {
-          /* skip unreadable filed snapshot */
-        }
-      }
-    } catch {
-      /* no filed directory yet */
-    }
-  }
-
-  entries.sort((a, b) => b.at - a.at || (b.rev ?? 0) - (a.rev ?? 0) || (b.reviewVersion ?? 0) - (a.reviewVersion ?? 0));
-  const hasMore = hasMoreRevs || hasMoreFiled;
-  const nextCursor = hasMore ? encodeHistoryCursor({ r: hasMoreRevs ? lastRev : 0, f: hasMoreFiled ? lastFiled : null }) : null;
+  const hasMore = afterCursor.length > pageLimit;
+  const entries = afterCursor.slice(0, pageLimit);
+  const nextCursor = hasMore && entries.length > 0 ? encodeHistoryCursor(cursorFromEntry(entries[entries.length - 1]!)) : null;
   return { entries, nextCursor, hasMore };
 }
 
 /**
  * Lists restorable historical points for `variant`: newest archived draft revisions (`drafts/<variant>.r<k>.json`)
  * and Review-filed timeline snapshots (`filed/<assetId>.<n>.json` for `variant`), sorted newest first (`b.at - a.at`).
- * Preserves default page sizes (`MAX_HISTORY_REVS` / `MAX_HISTORY_FILED`); use `listDraftHistoryPage` to paginate further.
+ * Preserves default per-stream caps (`MAX_HISTORY_REVS` / `MAX_HISTORY_FILED`) when unpaginated; use `listDraftHistoryPage` to paginate further.
  */
 export function listDraftHistory(id: string, variant: string, opts?: DraftHistoryPageOptions): DraftHistoryEntry[] {
-  return listDraftHistoryPage(id, variant, opts).entries;
+  if (!DRAFT.test(variant)) return [];
+  if (opts?.cursor !== undefined || opts?.limit !== undefined) {
+    return listDraftHistoryPage(id, variant, opts).entries;
+  }
+  const revCap = typeof opts?.revLimit === "number" && Number.isFinite(opts.revLimit) && opts.revLimit >= 1 ? Math.floor(opts.revLimit) : MAX_HISTORY_REVS;
+  const filedCap = typeof opts?.filedLimit === "number" && Number.isFinite(opts.filedLimit) && opts.filedLimit >= 1 ? Math.floor(opts.filedLimit) : MAX_HISTORY_FILED;
+  const { revs, filed } = readAllDraftHistoryStreams(id, variant);
+  return [...revs.slice(0, revCap), ...filed.slice(0, filedCap)].sort(compareHistoryKeys);
 }
 
 /**
@@ -820,9 +863,36 @@ function scanEditsFromDisk(): EditMeta[] {
   return ids.map(readEdit).filter((e): e is EditMeta => !!e);
 }
 
+function rebuildDirtyEditsIndex(): void {
+  const db = editsIndexDb();
+  const persistedDirty =
+    (db.prepare("SELECT value FROM edits_index_meta WHERE key = 'dirty'").get() as { value: string } | undefined)?.value === "1";
+  if (!editsIndexDirty && !persistedDirty) return;
+  const items = scanEditsFromDisk() as unknown as Parameters<typeof upsertEditIndex>[0][];
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM edits_index").run();
+    for (const item of items) upsertEditIndex(item, db);
+    db.prepare(
+      "INSERT INTO edits_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+    ).run();
+    db.prepare("DELETE FROM edits_index_meta WHERE key = 'dirty'").run();
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+  editsIndexDirty = false;
+}
+
 /** Every edit on the server, trashed ones too (served from SQLite `edits_index` with O(1) lookup). */
 export function allEdits(): EditMeta[] {
   try {
+    rebuildDirtyEditsIndex();
     rebuildEditsIndexIfEmpty(() => scanEditsFromDisk() as unknown as Parameters<typeof upsertEditIndex>[0][]);
     const rows = listEditsFromIndex({ includeTrashed: true }) as unknown as EditMeta[];
     return rows.map(normalizeEditMeta);
@@ -942,6 +1012,34 @@ export const mayRename = (username: string, e: EditMeta, role: Awaited<ReturnTyp
  */
 export const ownerOf = (e: Pick<EditMeta, "createdBy"> & { workspaceId?: string }): string =>
   !e.workspaceId || homeOf(e.createdBy) === e.workspaceId ? e.createdBy : (accountOf(e.workspaceId) ?? e.workspaceId);
+
+/**
+ * Authoritative per-edit workspace RBAC (`role`, `off`, `read`) for `username` on edit `e`,
+ * derived from the edit's own brand (`projectId`) and workspace (`workspaceId`), never from request headers.
+ */
+export async function editWorkspacePerms(
+  username: string,
+  e: Pick<EditMeta, "createdBy" | "workspaceId" | "projectId">,
+): Promise<{ wsId?: string; perms: WorkspacePermissions | null }> {
+  const owner = ownerOf(e);
+  const brandId =
+    e.workspaceId === homeOf(username)
+      ? e.projectId
+      : (await projectOf({ username: owner } as SessionUser))?.(e.projectId) || e.projectId;
+  if (brandId) {
+    const brandPerms = workspacePermissionsOf(username, brandId);
+    if (brandPerms) return { wsId: brandId, perms: brandPerms };
+  }
+  if (e.workspaceId) {
+    const wsPerms = workspacePermissionsOf(username, e.workspaceId);
+    if (wsPerms) return { wsId: brandId || e.workspaceId, perms: wsPerms };
+  }
+  const ownerTeam = workspacesOf(username).find((w) => w.members.some((m) => m.username === owner && m.role === "owner"));
+  if (ownerTeam) {
+    return { wsId: brandId || ownerTeam.id, perms: workspacePermissionsOf(username, ownerTeam.id) };
+  }
+  return { wsId: brandId || e.workspaceId || undefined, perms: null };
+}
 
 /** A version's library, asset and workspace, while its asset is out of the trash. */
 const libraryOf = (versionId: string) =>
@@ -1571,6 +1669,7 @@ export async function purgeEdit(id: string): Promise<void> {
   try {
     deleteEditIndex(id);
   } catch {
-    /* ignore index cleanup errors */
+    reviewIndexDirty = true;
+    markEditsIndexDirty();
   }
 }

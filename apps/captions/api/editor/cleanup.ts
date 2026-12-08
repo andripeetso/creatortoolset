@@ -8,9 +8,10 @@ import { emitEvent } from "../lib/events";
 import { inProjectOf, projectOf } from "../lib/project-of";
 import { announce } from "../lib/sync";
 import { currentWorkspaceId } from "../lib/workspace-scope";
+import { workspacePermissionsOf } from "../lib/workspaces";
 import { purgeReviewAsset, readMetaSync, trashAsset } from "../review";
-import type { SessionUser } from "../users";
-import { allEdits, draftNames, editDir, editRole, jobsOf, mayRename, ownerOf, purgeEdit, readEdit, readStep, saveEdit, type EditMeta } from "./store";
+import { mayChange, mayUse, type SessionUser } from "../users";
+import { allEdits, draftNames, editDir, editRole, editWorkspacePerms, jobsOf, mayRename, ownerOf, purgeEdit, readEdit, readStep, saveEdit, type EditMeta } from "./store";
 import { stopEdit, trashDays } from "./worker";
 
 /**
@@ -31,7 +32,10 @@ type WorkspaceScope = { kind: "all" } | { kind: "none" } | { kind: "one"; id: st
 
 const notFound = (c: C) => c.json({ error: "Not found", code: "not_found" }, 404);
 const NOT_YOURS = { error: "Only the edit's maker or the workspace's owner renames it or moves it to the trash", code: "forbidden" } as const;
+const TOOL_OFF = { error: "This app isn't switched on for your account", code: "TOOL_ACCESS" } as const;
+const READ_ONLY_ERR = { error: "AI Editor is read-only for your account", code: "READ_ONLY" } as const;
 const MAX_BATCH = 500;
+const safeUser = (u: SessionUser): SessionUser => (Array.isArray(u.off) ? u : { ...u, off: [] });
 
 const REASON_ORDER: Record<CleanupReason, number> = {
   rejected: 0,
@@ -95,11 +99,10 @@ function classifyEdit(edit: EditMeta, metas: ReviewMeta[]): { reason: CleanupRea
   return { reason: hasDraft ? "draft" : "no_draft", running };
 }
 
-/** Trashed edits the caller may delete in the requested workspace scope. */
-async function trashedEditsFor(c: C): Promise<EditMeta[]> {
-  const scope = await resolveWorkspaceScope(c);
+/** Trashed edits the caller may view/delete in the requested workspace scope. */
+async function trashedEditsFor(c: C, scope: WorkspaceScope, requireWrite: boolean): Promise<EditMeta[]> {
   if (scope.kind === "none") return [];
-  const user = c.get("user");
+  const user = safeUser(c.get("user"));
   const mapProject = scope.kind === "one" ? await projectMapper() : null;
   const out: EditMeta[] = [];
 
@@ -108,6 +111,9 @@ async function trashedEditsFor(c: C): Promise<EditMeta[]> {
     const role = await editRole(user.username, { ...e, trashedAt: undefined });
     if (!role || !mayRename(user.username, e, role)) continue;
     if (scope.kind === "one" && (await mapProject!(e)) !== scope.id) continue;
+    const { perms } = await editWorkspacePerms(user.username, e);
+    if (!mayUse(user, "editor", perms)) continue;
+    if (requireWrite && !mayChange(user, "editor", perms)) continue;
     out.push(e);
   }
   return out;
@@ -153,15 +159,18 @@ async function inspectLiveEdit(user: SessionUser, e: EditMeta): Promise<{ item: 
 
 /** Inspect specific live edits the caller may trash (used by chat delete cleanup preview). */
 export async function inspectEditsForCleanup(
-  user: SessionUser,
+  rawUser: SessionUser,
   ids: readonly string[],
 ): Promise<Array<CleanupEdit & { shared?: true }>> {
+  const user = safeUser(rawUser);
   const items: Array<CleanupEdit & { shared?: true }> = [];
   for (const id of new Set(ids)) {
     const e = readEdit(id);
     if (!e || e.trashedAt) continue;
     const role = await editRole(user.username, e);
     if (!role || !mayRename(user.username, e, role)) continue;
+    const { perms } = await editWorkspacePerms(user.username, e);
+    if (!mayUse(user, "editor", perms) || !mayChange(user, "editor", perms)) continue;
     const { item, shared } = await inspectLiveEdit(user, e);
     items.push(shared ? { ...item, shared: true } : item);
   }
@@ -169,13 +178,17 @@ export async function inspectEditsForCleanup(
 }
 
 editorCleanupApp.get("/cleanup", async (c) => {
+  const user = safeUser(c.get("user"));
   const scope = await resolveWorkspaceScope(c);
+  if (scope.kind === "one") {
+    const scopePerms = workspacePermissionsOf(user.username, scope.id);
+    if (!mayUse(user, "editor", scopePerms)) return c.json(TOOL_OFF, 403);
+  }
   if (scope.kind === "none") {
     const empty: CleanupView = { items: [], trash: { count: 0, bytes: 0 } };
     return c.json(empty);
   }
 
-  const user = c.get("user");
   const mapProject = scope.kind === "one" ? await projectMapper() : null;
   const items: CleanupEdit[] = [];
   let trashCount = 0;
@@ -186,6 +199,8 @@ editorCleanupApp.get("/cleanup", async (c) => {
     const role = await editRole(user.username, e.trashedAt ? { ...e, trashedAt: undefined } : e);
     if (!role || !mayRename(user.username, e, role)) continue;
     if (scope.kind === "one" && (await mapProject!(e)) !== scope.id) continue;
+    const { perms } = await editWorkspacePerms(user.username, e);
+    if (!mayUse(user, "editor", perms) || !mayChange(user, "editor", perms)) continue;
 
     if (e.trashedAt) {
       trashCount++;
@@ -201,7 +216,7 @@ editorCleanupApp.get("/cleanup", async (c) => {
 });
 
 editorCleanupApp.post("/cleanup", async (c) => {
-  const user = c.get("user");
+  const user = safeUser(c.get("user"));
   const b = await body(c);
   if (!Array.isArray(b.ids) || b.ids.length === 0 || b.ids.length > MAX_BATCH || !b.ids.every((x) => typeof x === "string")) {
     return c.json({ error: "Select at least one edit to clear", code: "invalid" }, 400);
@@ -210,18 +225,26 @@ editorCleanupApp.post("/cleanup", async (c) => {
   const permanent = b.permanent === true;
   const ids = [...new Set(b.ids as string[])];
 
+  // Validate per-edit workspace RBAC up front so read-only / switched-off members receive 403 without mutating anything.
+  const authorized: EditMeta[] = [];
+  for (const id of ids) {
+    const e = readEdit(id);
+    if (!e || e.trashedAt) continue;
+    const role = await editRole(user.username, e);
+    if (!role || !mayRename(user.username, e, role)) continue;
+    const { perms } = await editWorkspacePerms(user.username, e);
+    if (!mayUse(user, "editor", perms)) return c.json(TOOL_OFF, 403);
+    if (!mayChange(user, "editor", perms)) return c.json(READ_ONLY_ERR, 403);
+    authorized.push(e);
+  }
+
   let removed = 0;
   let reviewRemoved = 0;
   const trashedEditIds: string[] = [];
   const trashedReviewIds: string[] = [];
   const reviewOwners = new Set<string>();
 
-  for (const id of ids) {
-    const e = readEdit(id);
-    if (!e || e.trashedAt) continue;
-    const role = await editRole(user.username, e);
-    if (!role || !mayRename(user.username, e, role)) continue;
-
+  for (const e of authorized) {
     const reviewIds = withReview ? filedAssetsOf(e.id) : [];
     stopEdit(e.id);
     if (permanent) {
@@ -256,7 +279,13 @@ editorCleanupApp.post("/cleanup", async (c) => {
 });
 
 editorCleanupApp.get("/trash", async (c) => {
-  const trashed = await trashedEditsFor(c);
+  const user = safeUser(c.get("user"));
+  const scope = await resolveWorkspaceScope(c);
+  if (scope.kind === "one") {
+    const scopePerms = workspacePermissionsOf(user.username, scope.id);
+    if (!mayUse(user, "editor", scopePerms)) return c.json(TOOL_OFF, 403);
+  }
+  const trashed = await trashedEditsFor(c, scope, false);
   const items: TrashedEdit[] = [];
 
   for (const e of trashed) {
@@ -276,20 +305,30 @@ editorCleanupApp.get("/trash", async (c) => {
 });
 
 editorCleanupApp.delete("/trash", async (c) => {
-  const trashed = await trashedEditsFor(c);
-  for (const e of trashed) {
+  const user = safeUser(c.get("user"));
+  const scope = await resolveWorkspaceScope(c);
+  if (scope.kind === "one") {
+    const scopePerms = workspacePermissionsOf(user.username, scope.id);
+    if (!mayUse(user, "editor", scopePerms)) return c.json(TOOL_OFF, 403);
+    if (!mayChange(user, "editor", scopePerms)) return c.json(READ_ONLY_ERR, 403);
+  }
+  const candidates = await trashedEditsFor(c, scope, true);
+  for (const e of candidates) {
     stopEdit(e.id);
     await purgeEdit(e.id);
   }
-  return c.json({ ok: true, purged: trashed.length });
+  return c.json({ ok: true, purged: candidates.length });
 });
 
 editorCleanupApp.delete("/trash/:id", async (c) => {
-  const user = c.get("user").username;
+  const user = safeUser(c.get("user"));
   const e = readEdit(c.req.param("id"));
-  const role = e?.trashedAt ? await editRole(user, { ...e, trashedAt: undefined }) : null;
+  const role = e?.trashedAt ? await editRole(user.username, { ...e, trashedAt: undefined }) : null;
   if (!e || !role) return notFound(c);
-  if (!mayRename(user, e, role)) return c.json(NOT_YOURS, 403);
+  const { perms } = await editWorkspacePerms(user.username, e);
+  if (!mayUse(user, "editor", perms)) return c.json(TOOL_OFF, 403);
+  if (!mayChange(user, "editor", perms)) return c.json(READ_ONLY_ERR, 403);
+  if (!mayRename(user.username, e, role)) return c.json(NOT_YOURS, 403);
   stopEdit(e.id);
   await purgeEdit(e.id);
   return c.json({ ok: true });
@@ -297,11 +336,14 @@ editorCleanupApp.delete("/trash/:id", async (c) => {
 
 /** Discard a cut from chat: trashes the edit if it has no other active or running versions, else hides only that variant. */
 editorCleanupApp.post("/:id/discard", async (c) => {
-  const user = c.get("user").username;
+  const user = safeUser(c.get("user"));
   const e = readEdit(c.req.param("id"));
-  const role = await editRole(user, e);
+  const role = await editRole(user.username, e);
   if (!e || !role) return notFound(c);
-  if (!mayRename(user, e, role)) return c.json(NOT_YOURS, 403);
+  const { perms } = await editWorkspacePerms(user.username, e);
+  if (!mayUse(user, "editor", perms)) return c.json(TOOL_OFF, 403);
+  if (!mayChange(user, "editor", perms)) return c.json(READ_ONLY_ERR, 403);
+  if (!mayRename(user.username, e, role)) return c.json(NOT_YOURS, 403);
   const b = await body(c);
   const variant = typeof b.variant === "string" ? b.variant.trim() : "";
   const active = draftNames(e.id).filter((n) => !e.marks?.[n]?.trashedAt);

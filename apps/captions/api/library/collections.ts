@@ -8,12 +8,11 @@ import type { AssetKind, Collection, Piece, PieceItem, Posting, SearchQuery } fr
 import { PIECE_KINDS } from "../../contracts/library";
 import type { LibraryViewer } from "../../contracts/library-source";
 import { env } from "../lib/env";
-import { sendFile } from "../lib/send-file";
 import { removeWhenDone, storedZip } from "../lib/workshop/deliveries";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { finalsCollectionId, isFinal } from "./finals";
-import { pushFinalCopy } from "./routes";
+import { pushFinalCopy, serveBlob } from "./routes";
 import { libraryRole, mayWrite } from "./access";
 import { readerOf } from "./reader";
 import { mayServe, type Received } from "./upload-gate";
@@ -1358,10 +1357,5 @@ collectionApp.get("/:id/pieces/:pid/cover", async (c) => {
     .prepare("SELECT a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL")
     .get(row.cover_version_id) as { asset_id: string } | undefined;
   if (!v || !(await canSee(viewer, assetRef(libraryId, v.asset_id, row.cover_version_id)))) return notFound(c);
-  try {
-    const at = await blobs.locate(row.cover_key, 900, { contentType: "image/jpeg" });
-    return at.kind === "url" ? c.redirect(at.url, 302) : await sendFile(c, at.path, "image/jpeg");
-  } catch {
-    return c.json({ error: "Not ready", code: "conflict" }, 409);
-  }
+  return serveBlob(c, row.cover_key, "image/jpeg");
 });

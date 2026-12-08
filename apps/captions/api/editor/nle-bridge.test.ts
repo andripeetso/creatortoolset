@@ -625,4 +625,114 @@ describe("SQLite-backed NLE bridge queue", () => {
       resetNleBridgeForTest();
     }
   });
+
+  it("enforces per-edit workspace RBAC on /nle/wait and resolves POST /wait when another process writes the reply to SQLite", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { addMember, createWorkspace, setMemberWorkspaceRole, workspaceOf } = await import("../lib/workspaces");
+    const { setCurrentProjectId } = await import("../lib/workshop/workspace");
+    const { findUser } = await import("../users");
+
+    // 1. Cross-process SQLite reply: another process updates nle_asks directly on disk without touching in-memory waiters
+    const crossTok = await turnFrom("/editor/edit-cross-proc/v1");
+    const waitCross = Promise.resolve(
+      app.request("/api/editor/nle/wait", json({ kind: "state" }, { cookie, authorization: crossTok })),
+    );
+    const reqs = await pending();
+    expect(reqs).toHaveLength(1);
+    const dbPath = path.join(process.env.DATA_DIR!, "editor", "nle-bridge.db");
+    const extDb = new DatabaseSync(dbPath);
+    try {
+      extDb
+        .prepare("UPDATE nle_asks SET state = 'replied', reply_json = ? WHERE id = ?")
+        .run(JSON.stringify({ fps: 30, length: 42, playhead: 0, tracks: {} }), reqs[0]!.id);
+    } finally {
+      extDb.close();
+    }
+    const crossDone = await waitCross;
+    expect(crossDone.status).toBe(200);
+    expect(await crossDone.json()).toMatchObject({ status: "done", result: { length: 42 } });
+
+    // 2. Per-edit workspace RBAC: member is viewer on wsViewer and editor on wsEditor
+    createUser("nle-member", "password1");
+    const memberCookie = (
+      await app.request("/api/auth/login", json({ username: "nle-member", password: "password1" }))
+    ).headers
+      .get("set-cookie")!
+      .split(";")[0]!;
+    const memberMac = pairDevice("nle-member", "Tiny Acrobatics Member Mac");
+    await saveSettings(
+      { ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: memberMac.device.id }] },
+      "nle-member",
+    );
+    const wsViewer = ((await (await app.request("/api/workshop/projects", json({ name: "Tiny Acrobatics Viewer" }, { cookie }))).json()) as { id: string }).id;
+    const wsEditor = ((await (await app.request("/api/workshop/projects", json({ name: "Tiny Acrobatics Editor" }, { cookie }))).json()) as { id: string }).id;
+    expect(wsViewer).toBeTruthy();
+    expect(wsEditor).toBeTruthy();
+
+    const team = workspaceOf("nle-ana") ?? createWorkspace("nle-ana", "Tiny Acrobatics NLE Team");
+    addMember(team, "nle-member", { workspaces: [wsViewer, wsEditor] });
+    setMemberWorkspaceRole(team, "nle-member", "owner", wsViewer, { role: "viewer" });
+    setMemberWorkspaceRole(team, "nle-member", "owner", wsEditor, { role: "editor" });
+
+    const viewerEdit = (
+      (await (await app.request("/api/editor/empty", json({ name: "Viewer NLE", projectId: wsViewer }, { cookie }))).json()) as { id: string }
+    ).id;
+    const editorEdit = (
+      (await (await app.request("/api/editor/empty", json({ name: "Editor NLE", projectId: wsEditor }, { cookie }))).json()) as { id: string }
+    ).id;
+    expect(viewerEdit).toBeTruthy();
+    expect(editorEdit).toBeTruthy();
+
+    const activeReplies: string[] = [];
+    const memberTurn = async (page: string) => {
+      const { id } = (await (await app.request("/api/assistant/chats", { method: "POST", headers: { cookie: memberCookie } })).json()) as { id: string };
+      const sent = await app.request(
+        `/api/assistant/chats/${id}/turn`,
+        json({ text: "Cut it", context: { path: page, title: "Editor", client: CLIENT } }, { cookie: memberCookie }),
+      );
+      expect(sent.status).toBe(202);
+      const chat = (await (await app.request(`/api/assistant/chats/${id}`, { headers: { cookie: memberCookie } })).json()) as {
+        messages: Array<{ id: string }>;
+      };
+      const replyId = chat.messages.at(-1)!.id;
+      activeReplies.push(replyId);
+      return `Bearer ${mintJobToken("nle-member", replyId)}`;
+    };
+
+    try {
+      // Active workspace = wsEditor (editor), yet kind: "run" on viewerEdit (wsViewer) is refused with 403 READ_ONLY!
+      await setCurrentProjectId(findUser("nle-member")!, wsEditor);
+      const viewerTok = await memberTurn(`/editor/${viewerEdit}/v1`);
+      const blockedRun = await app.request("/api/editor/nle/wait", json({ kind: "run", commands: [{ op: "marker_add", at: 0, text: "Tiny" }] }, { cookie: memberCookie, authorization: viewerTok }));
+      const blockedBody = await blockedRun.json();
+      expect(blockedRun.status, JSON.stringify(blockedBody)).toBe(403);
+      expect(blockedBody).toMatchObject({ code: "READ_ONLY" });
+
+      // Active workspace = wsViewer (viewer), yet kind: "run" on editorEdit (wsEditor) is allowed and reaches pending!
+      await setCurrentProjectId(findUser("nle-member")!, wsViewer);
+      const editorTok = await memberTurn(`/editor/${editorEdit}/v1`);
+      const allowedWait = Promise.resolve(
+        app.request("/api/editor/nle/wait", json({ kind: "run", commands: [{ op: "marker_add", at: 0, text: "Tiny" }] }, { cookie: memberCookie, authorization: editorTok })),
+      );
+      let memberReqs: Array<{ id: string; edit: string; kind: string }> = [];
+      for (let i = 0; i < 100 && !memberReqs.length; i++) {
+        const r = (await (
+          await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie: memberCookie } })
+        ).json()) as { requests: Array<{ id: string; edit: string; kind: string }> };
+        memberReqs = r.requests;
+        if (!memberReqs.length) await new Promise((ok) => setTimeout(ok, 10));
+      }
+      expect(memberReqs[0]).toMatchObject({ edit: editorEdit, kind: "run" });
+      await app.request(
+        "/api/editor/nle/reply",
+        json({ id: memberReqs[0]!.id, result: { ok: true } }, { cookie: memberCookie }),
+      );
+      expect((await allowedWait).status).toBe(200);
+    } finally {
+      for (const reply of activeReplies) {
+        await app.request("/api/assistant/stop", json({ reply }, { cookie: memberCookie }));
+      }
+    }
+  });
 });

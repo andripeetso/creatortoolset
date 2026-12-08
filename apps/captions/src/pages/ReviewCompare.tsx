@@ -110,6 +110,9 @@ export function ReviewCompare({
           const adj = syncFollower(x.currentTime, y.currentTime, y.duration);
           if (adj.seek !== undefined) y.currentTime = adj.seek;
           if (y.playbackRate !== adj.rate) y.playbackRate = adj.rate;
+          if (!x.paused && y.paused && x.currentTime < (y.duration || Infinity) - SYNC_DEADBAND_S) {
+            void y.play()?.catch?.(() => {});
+          }
         }
       }
       raf = requestAnimationFrame(tick);
@@ -135,11 +138,16 @@ export function ReviewCompare({
   };
   const seek = (t: number) => {
     const clamped = Math.max(0, Math.min(t, (duration || 0) - 0.001));
-    for (const el of [a.current, b.current]) {
+    const x = a.current;
+    const y = b.current;
+    for (const el of [x, y]) {
       if (el) {
         el.currentTime = clamped;
         if (el.playbackRate !== 1) el.playbackRate = 1;
       }
+    }
+    if (x && y && !x.paused && y.paused && clamped < (y.duration || Infinity)) {
+      void y.play()?.catch?.(() => {});
     }
     setTime(clamped);
   };

@@ -8,7 +8,7 @@ import type { InferenceSession } from "onnxruntime-node";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { cutModel, cutsFromModel, modelWindows, TH, TW } from "./cuts";
 import { parseJsonObject } from "../lib/instagram/vision";
-import { ffmpegSlot, ffmpegTo, jobSignal, runMediaTool } from "./media/run";
+import { ffmpegSlot, ffmpegTo, jobSignal, runMediaTool, trackProcess } from "./media/run";
 
 /**
  * Reading footage's picture so an AI can be shown it without watching it: every frame read small and grey
@@ -186,30 +186,60 @@ export async function readPicture(src: string, fps: number, signal?: AbortSignal
 }
 
 function readFrames(src: string, rate: number, L: number, size: number, model: InferenceSession | null, signal?: AbortSignal, span?: { a: number; b: number }): Promise<PictureRead> {
+  const abortReason = () => signal?.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
   if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+    return Promise.reject(abortReason());
   }
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+      reject(abortReason());
       return;
     }
     const sharp = `scale='if(gte(iw,ih),${SHARP_W},-2)':'if(gte(iw,ih),-2,${SHARP_W})':flags=area,format=gray`;
     const toModel = model ? `;[d]scale=${TW}:${TH},format=rgb24[o4]` : "";
-    const p = spawn(
-      ffmpegCommand(),
-      [
-        ...["-hide_banner", "-loglevel", "error", "-nostdin", ...(span ? ["-ss", String(span.a), "-t", String(Math.max(0.1, span.b - span.a))] : []), "-i", src, "-an", "-sn"],
-        ...["-filter_complex", `[0:v]fps=${rate},split=${model ? 4 : 3}[a][b][c]${model ? "[d]" : ""};[a]scale=${FW}:${FH}:flags=area,format=rgb24[o1];[b]scale=${SW}:${SH}:flags=area,format=gray[o2];[c]fps=${SHARP_FPS},${sharp}[o3]${toModel}`],
-        ...["-map", "[o1]", "-f", "rawvideo", "pipe:1", "-map", "[o2]", "-f", "rawvideo", "pipe:3", "-map", "[o3]", "-c:v", "pgm", "-f", "image2pipe", "pipe:4"],
-        ...(model ? ["-map", "[o4]", "-f", "rawvideo", "pipe:5"] : []),
-      ],
-      { signal, stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(model ? (["pipe"] as const) : [])] },
+    const p = trackProcess(
+      spawn(
+        ffmpegCommand(),
+        [
+          ...["-hide_banner", "-loglevel", "error", "-nostdin", ...(span ? ["-ss", String(span.a), "-t", String(Math.max(0.1, span.b - span.a))] : []), "-i", src, "-an", "-sn"],
+          ...["-filter_complex", `[0:v]fps=${rate},split=${model ? 4 : 3}[a][b][c]${model ? "[d]" : ""};[a]scale=${FW}:${FH}:flags=area,format=rgb24[o1];[b]scale=${SW}:${SH}:flags=area,format=gray[o2];[c]fps=${SHARP_FPS},${sharp}[o3]${toModel}`],
+          ...["-map", "[o1]", "-f", "rawvideo", "pipe:1", "-map", "[o2]", "-f", "rawvideo", "pipe:3", "-map", "[o3]", "-c:v", "pgm", "-f", "image2pipe", "pipe:4"],
+          ...(model ? ["-map", "[o4]", "-f", "rawvideo", "pipe:5"] : []),
+        ],
+        { stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(model ? (["pipe"] as const) : [])] },
+      ),
     );
     // the cut model's frames, run as they come (a window each 50 frames)
     const windows = model ? modelWindows(model) : null;
     let settled = false;
     let stopping = false;
+    let aborted = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => {
+      aborted = true;
+      stopping = true;
+      if (killTimer) return;
+      try {
+        p.kill("SIGTERM");
+      } catch {
+        /* already exited */
+      }
+      killTimer = setTimeout(() => {
+        if (p.exitCode === null && p.signalCode === null) {
+          try {
+            p.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+        }
+      }, 2000);
+      killTimer.unref();
+    };
+    const cleanup = () => {
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     let tiny: Buffer = Buffer.alloc(0);
     if (windows)
       ((p.stdio as readonly unknown[])[5] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
@@ -316,16 +346,22 @@ function readFrames(src: string, rate: number, L: number, size: number, model: I
     });
     p.stderr!.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
     p.on("error", async (e) => {
-      if (settled) return;
+      if (p.pid || settled) return;
       settled = true;
       stopping = true;
+      cleanup();
       await windows?.drain().catch(() => {});
-      reject(e);
+      reject(aborted ? abortReason() : e);
     });
     p.on("close", async (code) => {
       if (settled) return;
       settled = true;
       stopping = true;
+      cleanup();
+      if (aborted || signal?.aborted) {
+        await windows?.drain().catch(() => {});
+        return reject(abortReason());
+      }
       if (code !== 0) {
         // drain any in-flight inference so model.release() never runs mid-session.run()
         await windows?.drain().catch(() => {});
@@ -963,12 +999,12 @@ async function decodeSelectedSequential(src: string, filterScript: string, outPa
   return pts;
 }
 
-function closestExtractedFrame(extracted: readonly { file: string; pts: number }[], target: number): string {
+export function closestExtractedFrame(extracted: readonly { file: string; pts: number }[], target: number): string {
   let lo = 0;
   let hi = extracted.length - 1;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (extracted[mid]!.pts < target - 0.02) lo = mid + 1;
+    if (extracted[mid]!.pts < target) lo = mid + 1;
     else hi = mid;
   }
   const cand = extracted[lo]!;

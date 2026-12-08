@@ -10,7 +10,7 @@ import { inSlideOrder, type Delivery } from "./lib/workshop/deliveries";
 import { createWorkshopShareApp, readShares, SHARES_FILE } from "./workshop-share";
 import path from "node:path";
 import { sessionOf, type AuthVars } from "./auth";
-import { AiProviderError, aiFor as route, aiScope, completeWithFallback, macLabelOf, streamWithFallback, type ProviderOpts, type StreamHooks } from "./ai-complete";
+import { AiProviderError, aiFor as route, aiScope, completeWithFallback, macCandidateDevices, macLabelOf, streamWithFallback, type ProviderOpts, type StreamHooks } from "./ai-complete";
 import { DRIVERS, type Selection } from "../contracts/providers";
 import { CONTEXT_CAPACITY_CHARS } from "../contracts/knowledge";
 import { limitResetAt } from "../contracts/plans";
@@ -128,6 +128,16 @@ const aiOn = (user: SessionUser) => !workshopAi(user).off;
 const providerKey = (user: SessionUser, own?: Selection) => {
   const p = workshopAi(user, own).mac?.provider;
   return p ? `${p.scope ?? "workspace"}:${p.instance}:${p.model}` : "";
+};
+const macPoolContext = (ai: ProviderOpts) => {
+  const scope = ai.mac?.provider?.scope;
+  const workspaceId = ai.workspaceId ?? (scope?.startsWith("ws:") ? scope.slice(3) : undefined);
+  return {
+    deviceId: ai.mac?.provider?.device,
+    fixed: ai.fixed,
+    candidateDeviceIds: macCandidateDevices(ai),
+    ...(workspaceId ? { workspaceId } : {}),
+  };
 };
 
 /** A Mac error's kind (a stop, a limit, gone…), wherever it was wrapped. */
@@ -446,9 +456,8 @@ async function fileSourceOnce(user: SessionUser, id: string, signal: AbortSignal
     const lines = lineCount(text);
     const sourceForMac = encodeSourceForMac(text, {
       owner: user.username,
-      deviceId: ai.mac?.provider?.device,
+      ...macPoolContext(ai),
       filePath: sourceTextPath(id),
-      fixed: ai.fixed,
     });
     const filing = await completeWithFallback(READ_SYSTEM, readPrompt(s.name, lines), signal, (t) => parseReading(t, lines), {
       ...ai,
@@ -1237,7 +1246,7 @@ async function turnFolder(
   project: Project | null,
   sources: Array<{ id: string; handle: string }>,
   own: Awaited<ReturnType<typeof ownPostsForWorkshop>>,
-  macTarget?: { deviceId?: string; fixed?: boolean },
+  macTarget?: { deviceId?: string; fixed?: boolean; workspaceId?: string; candidateDeviceIds?: string[] },
 ): Promise<Folder> {
   const files: Folder = {};
   const account = await ownAccountContextFor(user, projectAccount(project));
@@ -1261,6 +1270,8 @@ async function turnFolder(
       owner: user.username,
       deviceId: macTarget?.deviceId,
       fixed: macTarget?.fixed,
+      workspaceId: macTarget?.workspaceId,
+      candidateDeviceIds: macTarget?.candidateDeviceIds,
       filePaths: sourcePaths,
     }),
   );
@@ -1536,10 +1547,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         await transcribeMissing(untranscribed);
       }
       const t = Date.now();
-      folder = await turnFolder(session, user, project, index, own, {
-        deviceId: macAi.mac?.provider?.device,
-        fixed: macAi.fixed,
-      }).catch((e: unknown) => {
+      folder = await turnFolder(session, user, project, index, own, macPoolContext(macAi)).catch((e: unknown) => {
         console.warn(`[workshop] folder not made, packed prompt instead: ${errorMessage(e)}`);
         return null;
       });
@@ -1710,8 +1718,9 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         const macTurn = async (resume?: ClaudeSession) => {
           const prompt = await build(resume);
           const got: { session?: MacSession } = {};
+          const picked = workshopAi(user, session.ai);
           const mac: MacOpts = {
-            ...workshopAi(user, session.ai).mac,
+            ...picked.mac,
             label: "Workshop",
             // no folder: the pictures still go as files the provider reads
             files: folder ?? (attachments.length ? Object.fromEntries(attachments.map((f) => [f.file, `base64:${f.data}`])) : undefined),
@@ -1720,7 +1729,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
             ...(folder ? { session: { key: session.id, resume: resume?.id }, onSession: (s: MacSession) => (got.session = s) } : {}),
           };
           macStarted = !!folder;
-          return { ...(await streamWithFallback(prompt.system, prompt.user, signal, parseTurn, hooks, { only: ["mac"], mac })), prompt, session: got.session };
+          return { ...(await streamWithFallback(prompt.system, prompt.user, signal, parseTurn, hooks, { ...picked, only: ["mac"], mac })), prompt, session: got.session };
         };
         // nothing else takes the turn (the rule: a provider that is off or failed is reported, never swapped silently)
         const missed = (e: unknown): never => {

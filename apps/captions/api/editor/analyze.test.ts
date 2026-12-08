@@ -412,4 +412,30 @@ describe("AI Editor analyze", () => {
     expect(visualAnalysis.visualSources).toHaveLength(2);
     d.prepare("DELETE FROM edit_jobs").run();
   });
+
+  it("downmixes stereo files cleanly when voiceChannel is 'stereo' as well as isolating channel 0 or 1", async () => {
+    const { voiceChannel } = await import("./sync");
+    const makeWav = (name: string, expr: string) => {
+      const f = path.join(dir, name);
+      execFileSync(ffmpegCommand(), ["-v", "error", "-f", "lavfi", "-i", `aevalsrc=${expr}:s=16000:d=1.5`, "-y", f]);
+      return f;
+    };
+    const leftWav = makeWav("tiny-acrobatics-left.wav", "0.6*sin(2*PI*440*t)|0");
+    const rightWav = makeWav("tiny-acrobatics-right.wav", "0|0.6*sin(2*PI*440*t)");
+    const dualWav = makeWav("tiny-acrobatics-dual.wav", "0.6*sin(2*PI*330*t)|0.6*sin(2*PI*550*t)");
+
+    expect(await voiceChannel(leftWav)).toBe(0);
+    expect(await voiceChannel(rightWav)).toBe(1);
+    expect(await voiceChannel(dualWav)).toBe("stereo");
+
+    const left = await readEnergy(leftWav);
+    const right = await readEnergy(rightWav);
+    const dual = await readEnergy(dualWav);
+    expect(left.length).toBeGreaterThanOrEqual(ENERGY_PER_SECOND);
+    expect(right.length).toBeGreaterThanOrEqual(ENERGY_PER_SECOND);
+    expect(dual.length).toBeGreaterThanOrEqual(ENERGY_PER_SECOND);
+    expect(left[50]!).toBeGreaterThan(0.35);
+    expect(right[50]!).toBeGreaterThan(0.35);
+    expect(dual[50]!).toBeGreaterThan(0.2);
+  });
 });

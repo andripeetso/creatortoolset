@@ -1113,7 +1113,21 @@ export function refitKeptShot(
 ): PlanShot {
   const nextAt = r3(at);
   const origNextDur = r3(dur);
-  if (!(kept.dur > 0) || Math.abs(origNextDur - kept.dur) <= 1e-3) {
+  const checkSpan = kept.dur > 0 ? sourceSpan(origNextDur, kept.speed ?? 1, kept.ramp) : 0;
+  const srcOverrun =
+    kept.dur > 0 &&
+    (("source" in kept.src &&
+      !!source &&
+      !isStill(source) &&
+      source.dur > 0 &&
+      kept.src.inS + checkSpan > source.dur - 0.001 + 1e-6) ||
+      (!!kept.split?.length &&
+        !!sourceById &&
+        kept.split.some((p) => {
+          const splitSrc = sourceById(p.source);
+          return !!splitSrc && !isStill(splitSrc) && splitSrc.dur > 0 && p.inS + checkSpan > splitSrc.dur - 0.001 + 1e-6;
+        })));
+  if (!(kept.dur > 0) || (Math.abs(origNextDur - kept.dur) <= 1e-3 && !srcOverrun)) {
     return { ...kept, at: nextAt, dur: origNextDur };
   }
   let nextDur = origNextDur;
@@ -1145,8 +1159,11 @@ export function refitKeptShot(
   if ("generate" in src) {
     src = { generate: { ...src.generate, seconds: nextDur } };
   } else if (source && !isStill(source) && source.dur > 0) {
-    const avail = Math.max(0, source.dur - src.inS - 0.001);
     let span = sourceSpan(nextDur, speed ?? 1, ramp);
+    if ((Math.abs(origNextDur - kept.dur) <= 1e-3 || src.inS >= source.dur - 0.001) && span > source.dur - src.inS - 0.001) {
+      src = { ...src, inS: r3(Math.max(0, source.dur - Math.min(span, source.dur) - 0.001)) };
+    }
+    const avail = Math.max(0, source.dur - src.inS - 0.001);
     if (span > avail) {
       const k2 = (avail / span) * 0.999;
       if (ramp) ramp = ramp.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * k2)) }));
@@ -1309,6 +1326,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
 
   const out: PlanShot[] = [];
   const lens: number[] = [];
+  const planIdx: number[] = [];
   let slowed = 0;
   // every stretch of a source the edit shows so far: no moment is shown twice
   const used = new Map<string, Array<[number, number]>>();
@@ -1316,14 +1334,40 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
   // the pictures the cut shows so far (shot descriptions' hashes): the same picture is shown once (PLAN.md D9)
   const shown: string[] = [];
   const byId = (id: string) => c.index.sources.find((x) => x.id === id);
-  // the shots a revise keeps are in the cut already: the new ones go around them
-  for (const s of shots.slice(0, n)) {
-    if (!s.kept || !("source" in s.kept.src)) continue;
-    const span = sourceSpan(s.kept.dur, s.kept.speed, s.kept.ramp);
-    take(s.kept.src.source, s.kept.src.inS, span);
-    for (const p of s.kept.split ?? []) take(p.source, p.inS, span);
-    const from = byId(s.kept.src.source);
-    if (from) shown.push(...picturesAt(from, s.kept.src.inS, span));
+  // the shots a revise keeps are in the cut already: refit and reserve their actual post-refit ranges so new shots go around them
+  const keptFitted = new Map<number, { shot: PlanShot; shotFrames: number }>();
+  for (let k = 0; k < n; k++) {
+    const s = shots[k]!;
+    if (!s.kept) continue;
+    const a = frames[k]! / fps;
+    let shotFrames = frames[k + 1]! - frames[k]!;
+    const dur = r3(r3(frames[k + 1]! / fps) - r3(frames[k]! / fps));
+    const keptSource = "source" in s.kept.src ? byId(s.kept.src.source) : undefined;
+    let refitted = refitKeptShot(s.kept, a, dur, keptSource, byId);
+    if (refitted.dur < dur - 1e-3) {
+      let fitFrames = Math.max(1, Math.min(shotFrames, Math.floor(refitted.dur * fps)));
+      while (
+        keptSource &&
+        !isStill(keptSource) &&
+        keptSource.dur > 0 &&
+        fitFrames > 1 &&
+        sourceSpan(r3(fitFrames / fps), refitted.speed ?? 1, refitted.ramp) > keptSource.dur + 1e-6
+      ) {
+        fitFrames--;
+      }
+      shotFrames = fitFrames;
+      const frameDur = r3(shotFrames / fps);
+      if (Math.abs(frameDur - refitted.dur) > 1e-3) {
+        refitted = refitKeptShot(s.kept, a, frameDur, keptSource, byId);
+      }
+    }
+    keptFitted.set(k, { shot: refitted, shotFrames });
+    if ("source" in refitted.src) {
+      const span = sourceSpan(refitted.dur, refitted.speed, refitted.ramp);
+      take(refitted.src.source, refitted.src.inS, span);
+      for (const p of refitted.split ?? []) take(p.source, p.inS, span);
+      if (keptSource) shown.push(...picturesAt(keptSource, refitted.src.inS, span));
+    }
   }
   const keptAt = new Set<number>();
   let repeats = 0;
@@ -1338,27 +1382,11 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     let shotFrames = frames[k + 1]! - frames[k]!;
     let dur = r3(r3(frames[k + 1]! / fps) - r3(frames[k]! / fps));
     if (s.kept) {
+      const fitted = keptFitted.get(k)!;
       keptAt.add(out.length);
-      const keptSource = "source" in s.kept.src ? byId(s.kept.src.source) : undefined;
-      const refitted = refitKeptShot(s.kept, a, dur, keptSource, byId);
-      if (refitted.dur < dur - 1e-3) {
-        let fitFrames = Math.max(1, Math.min(shotFrames, Math.floor(refitted.dur * fps)));
-        while (
-          keptSource &&
-          !isStill(keptSource) &&
-          keptSource.dur > 0 &&
-          fitFrames > 1 &&
-          sourceSpan(r3(fitFrames / fps), refitted.speed ?? 1, refitted.ramp) > keptSource.dur + 1e-6
-        ) {
-          fitFrames--;
-        }
-        shotFrames = fitFrames;
-        const frameDur = r3(shotFrames / fps);
-        out.push(Math.abs(frameDur - refitted.dur) > 1e-3 ? refitKeptShot(s.kept, a, frameDur, keptSource, byId) : refitted);
-      } else {
-        out.push(refitted);
-      }
-      lens.push(shotFrames);
+      out.push(fitted.shot);
+      lens.push(fitted.shotFrames);
+      planIdx.push(k);
       continue;
     }
     let speed = s.speed ?? 1;
@@ -1390,6 +1418,8 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
         take(source.id, inR, dur);
         src = { source: source.id, inS: inR };
       } else {
+        const origShotFrames = shotFrames;
+        const origDur = dur;
         const origSourceId = source.id;
         const origSpeed = speed;
         const origRamp = ramp;
@@ -1413,8 +1443,73 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
           junked++;
         }
         const after = out.reduce((t, p) => ("source" in p.src && p.src.source === source.id ? Math.max(t, p.src.inS) : t), -Infinity);
-        const before = shots.slice(k + 1, n).reduce((t, p) => (p.kept && "source" in p.kept.src && p.kept.src.source === source.id ? Math.min(t, p.kept.src.inS) : t), Infinity);
+        const before = Array.from({ length: Math.max(0, n - k - 1) }, (_, off) => keptFitted.get(k + 1 + off)?.shot).reduce(
+          (t, p) => (p && "source" in p.src && p.src.source === source.id ? Math.min(t, p.src.inS) : t),
+          Infinity,
+        );
         const near = { id: source.id, inS, after, before };
+        const fitOtherSpeed = (cand: { source: IndexSource; inS: number }): { source: IndexSource; inS: number } => {
+          if (isStill(cand.source)) {
+            speed = 1;
+            ramp = undefined;
+            span = dur;
+            slowedThisShot = false;
+            return cand;
+          }
+          if (!slowedThisShot || cand.source.id === origSourceId) return cand;
+          const usedRanges = used.get(cand.source.id) ?? [];
+          const gap = logged(cand.source) ? 0 : APART_S;
+          const baseSpan = sourceSpan(dur, origSpeed, origRamp);
+          const tryScale = (scale: number): number | undefined => {
+            const cs = scale >= 1 ? origSpeed : Math.max(0.05, r3(origSpeed * scale));
+            const cr = scale >= 1 ? origRamp : origRamp?.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * scale)) }));
+            const cSpan = sourceSpan(dur, cs, cr);
+            if (cSpan > cand.source.dur) return undefined;
+            const cIn = clamp(cand.inS, 0, Math.max(0, cand.source.dur - cSpan - 0.001));
+            const cFree = freeIn(usedRanges, cSpan, cIn, cand.source.dur, gap);
+            return cFree !== undefined && !junkAt(cand.source, cFree, cSpan, c.policy) ? cFree : undefined;
+          };
+          const fitsOrig = tryScale(1);
+          if (fitsOrig !== undefined) {
+            speed = origSpeed;
+            ramp = origRamp;
+            span = baseSpan;
+            slowedThisShot = false;
+            return { source: cand.source, inS: fitsOrig };
+          }
+          const maxScale = baseSpan > 0 && cand.source.dur > 0 ? Math.min(1, (cand.source.dur / baseSpan) * 0.999) : 1;
+          const fitsMax = tryScale(maxScale);
+          if (fitsMax !== undefined) {
+            speed = Math.max(0.05, r3(origSpeed * maxScale));
+            ramp = origRamp?.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * maxScale)) }));
+            span = sourceSpan(dur, speed, ramp);
+            slowedThisShot = true;
+            return { source: cand.source, inS: fitsMax };
+          }
+          let lo = baseSpan > 0 ? Math.min(maxScale, span / baseSpan) : 0.05;
+          let hi = maxScale;
+          let bestScale: number | undefined;
+          let bestIn: number | undefined;
+          for (let iter = 0; iter < 8; iter++) {
+            const mid = (lo + hi) / 2;
+            const hit = tryScale(mid);
+            if (hit !== undefined) {
+              bestScale = mid;
+              bestIn = hit;
+              lo = mid;
+            } else {
+              hi = mid;
+            }
+          }
+          if (bestScale !== undefined && bestIn !== undefined) {
+            speed = Math.max(0.05, r3(origSpeed * bestScale));
+            ramp = origRamp?.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * bestScale)) }));
+            span = sourceSpan(dur, speed, ramp);
+            slowedThisShot = true;
+            return { source: cand.source, inS: bestIn };
+          }
+          return cand;
+        };
         const findOther = (preferLogged: boolean): { source: IndexSource; inS: number } | undefined => {
           const pick = (wantSpan: number) =>
             preferLogged
@@ -1437,30 +1532,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
             }
           }
           const atSlowed = pick(span);
-          if (atSlowed) {
-            if (isStill(atSlowed.source)) {
-              speed = 1;
-              ramp = undefined;
-              span = dur;
-              slowedThisShot = false;
-            } else if (slowedThisShot && atSlowed.source.id !== origSourceId) {
-              const fitsOrig = freeIn(
-                used.get(atSlowed.source.id) ?? [],
-                origSpan,
-                atSlowed.inS,
-                atSlowed.source.dur,
-                logged(atSlowed.source) ? 0 : APART_S,
-              );
-              if (fitsOrig !== undefined && !junkAt(atSlowed.source, fitsOrig, origSpan, c.policy)) {
-                speed = origSpeed;
-                ramp = origRamp;
-                span = origSpan;
-                slowedThisShot = false;
-                return { source: atSlowed.source, inS: fitsOrig };
-              }
-            }
-          }
-          return atSlowed;
+          return atSlowed ? fitOtherSpeed(atSlowed) : undefined;
         };
         // when flooring speed at 0.05 still leaves span > source.dur and no longer source fits, cap dur to fit source.dur / 0.05
         const capShortSource = (): boolean => {
@@ -1482,13 +1554,27 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
             ? nextBest(c.index, used, shown, span, { ...near, inS: cappedIn }, c.policy)
             : spare(c.index, used, span, shown, { ...near, inS: cappedIn }, false, c.policy);
           if (retry) {
-            ({ source, inS } = retry);
-            if (isStill(source)) {
+            if (isStill(retry.source)) {
+              ({ source, inS } = retry);
+              shotFrames = origShotFrames;
+              dur = origDur;
               speed = 1;
               ramp = undefined;
+              span = dur;
               sound = "off";
               slowedThisShot = false;
-            } else if (source.sound === false) sound = "off";
+            } else if (retry.source.id !== origSourceId && retry.source.dur > 0) {
+              let retryFrames = Math.min(origShotFrames, Math.max(1, Math.floor((retry.source.dur / 0.05) * fps)));
+              while (retryFrames > 1 && sourceSpan(r3(retryFrames / fps), 0.05) > retry.source.dur + 1e-6) retryFrames--;
+              shotFrames = retryFrames;
+              dur = r3(shotFrames / fps);
+              const fitted = fitOtherSpeed(retry);
+              ({ source, inS } = fitted);
+              if (source.sound === false) sound = "off";
+            } else {
+              ({ source, inS } = retry);
+              if (source.sound === false) sound = "off";
+            }
             return true;
           }
           if (!out.length) {
@@ -1554,27 +1640,11 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
       }
       src = { generate: g };
     }
-    let fx = cleanFx(s.fx, dur);
-    if (song && beats.length) {
-      // the hits land on the beat nearest them, when one is that close and inside the shot
-      fx = fx.map((f) => {
-        if (f.type !== "punch" && f.type !== "flash" && f.type !== "shake") return f;
-        // an entry flash at the cut stays on frame 0 so pre-lap cuts don't leave a 1-frame un-flashed orphan frame
-        if (f.type === "flash" && (f.at ?? 0) === 0) return f;
-        const t = a + (f.at ?? 0);
-        const b = beats.find((x) => Math.abs(x - t) <= FX_SNAP_S && x >= a && x < a + dur);
-        return b === undefined ? f : { ...f, at: r3(b - a) };
-      });
-    }
-    if (dense) {
-      const hit = strong.find((b) => b >= a && b < a + dur - 0.05);
-      const more = denser(fx, k, dur, hit === undefined ? undefined : hit - a);
-      if (more.length > fx.length) added++;
-      fx = more;
-    }
+    const fx = cleanFx(s.fx, dur);
     // an inset sits over the shot before it: the first shot has none
     const frame = split || (s.frame === "inset" && !out.length) ? undefined : s.frame;
     lens.push(shotFrames);
+    planIdx.push(k);
     out.push({
       at: r3(a),
       dur: r3(dur),
@@ -1590,6 +1660,43 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
       ...(s.why ? { why: s.why } : {}),
     });
   }
+  // a shot that went or shortened leaves no gap: the ones after it move up, counted in whole frames, before beat fx snap
+  const exactStarts: number[] = [];
+  let f0 = 0;
+  out.forEach((s, idx) => {
+    exactStarts.push(f0 / fps);
+    const a0 = r3(f0 / fps);
+    f0 += lens[idx]!;
+    const a1 = r3(f0 / fps);
+    s.at = a0;
+    s.dur = r3(a1 - a0);
+  });
+  const length = f0 / fps;
+  out.forEach((shot, idx) => {
+    if (keptAt.has(idx)) return;
+    const a = exactStarts[idx]!;
+    const dur = shot.dur;
+    let fx = cleanFx(shot.fx, dur);
+    if (song && beats.length) {
+      // the hits land on the beat nearest them, when one is that close and inside the finalized shot
+      fx = fx.map((f) => {
+        if (f.type !== "punch" && f.type !== "flash" && f.type !== "shake") return f;
+        // an entry flash at the cut stays on frame 0 so pre-lap cuts don't leave a 1-frame un-flashed orphan frame
+        if (f.type === "flash" && (f.at ?? 0) === 0) return f;
+        const t = a + (f.at ?? 0);
+        const b = beats.find((x) => Math.abs(x - t) <= FX_SNAP_S && x >= a && x < a + dur);
+        return b === undefined ? f : { ...f, at: r3(b - a) };
+      });
+    }
+    if (dense) {
+      const hit = strong.find((b) => b >= a && b < a + dur - 0.05);
+      const more = denser(fx, planIdx[idx]!, dur, hit === undefined ? undefined : hit - a);
+      if (more.length > fx.length) added++;
+      fx = more;
+    }
+    if (fx.length) shot.fx = fx;
+    else delete shot.fx;
+  });
   if (moved) notes.push(`${moved} ${moved === 1 ? "shot showed a moment" : "shots showed moments"} already in the edit: moved to footage not shown yet`);
   if (repeats) notes.push(`${repeats} ${repeats === 1 ? "shot showed a picture" : "shots showed pictures"} already in the edit: the next best footage not shown yet is in ${repeats === 1 ? "its" : "their"} place`);
   if (junked) notes.push(`${junked} ${junked === 1 ? "shot was" : "shots were"} on a map, a menu, a loading screen or a dark stretch: moved to action`);
@@ -1610,16 +1717,6 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
     if (changed) notes.push(`${changed} ${changed === 1 ? "shot is" : "shots are"} framed differently: an overdone edit uses at least three sizes`);
   }
   if (slowed) notes.push(`${slowed} ${slowed === 1 ? "shot was" : "shots were"} slowed down to fit ${slowed === 1 ? "its" : "their"} source`);
-  // a shot that went leaves no gap: the ones after it move up, counted in whole frames
-  let f0 = 0;
-  out.forEach((s, k) => {
-    const a0 = r3(f0 / fps);
-    f0 += lens[k]!;
-    const a1 = r3(f0 / fps);
-    s.at = a0;
-    s.dur = r3(a1 - a0);
-  });
-  const length = f0 / fps;
 
   const texts: PlanText[] = (Array.isArray(raw.texts) ? raw.texts : []).filter(obj).flatMap((x) => {
     const text = str(x.text, 120);

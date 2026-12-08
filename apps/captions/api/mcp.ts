@@ -2069,8 +2069,12 @@ export function buildUploadCommand(
   }
   const shQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
   const file = shQuote(filePath);
-  const urlBase = shQuote(uploadUrlBase);
-  const command = `(for n in $(seq 1 ${safeParts}); do dd if=${file} bs=${safePartSize} skip=$((n-1)) count=1 2>/dev/null | curl -fsS -X PUT --data-binary @- ${urlBase}/"$n" >/dev/null || exit 1; done)`;
+  const urlPrefix = shQuote(`${uploadUrlBase}/`);
+  const ddSpan =
+    safePartSize % 65536 === 0
+      ? `bs=65536 skip=$(((n-1)*${safePartSize / 65536})) count=${safePartSize / 65536}`
+      : `bs=${safePartSize} skip=$((n-1)) count=1`;
+  const command = `(for n in $(seq 1 ${safeParts}); do dd if=${file} ${ddSpan} 2>/dev/null | curl -fsS -X PUT --data-binary @- ${urlPrefix}"$n" >/dev/null || exit 1; done)`;
   return { shell: "sh", command };
 }
 

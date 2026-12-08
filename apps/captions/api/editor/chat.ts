@@ -1,16 +1,21 @@
 import { Hono, type Context } from "hono";
+import { HTTPException } from "hono/http-exception";
 import type { TimelineView } from "../../contracts/edit-timeline";
 import type { EditorChatView } from "../../contracts/editor";
 import { resolveEditPolicy, type EditPolicy } from "../../contracts/editor-policy";
 import { editChat, forgetEditChat, isAdminHere, newEditChat, sendEditTurn, startEditTurn } from "../assistant";
 import type { AuthVars } from "../auth";
+import { hasTeam } from "../lib/env";
+import { currentWorkspaceId } from "../lib/workspace-scope";
+import { workspaceOf, workspacePermissionsOf } from "../lib/workspaces";
 import { libraryDb } from "../library/db";
 import { wordsOf } from "../library/transcribe";
+import { mayChange, mayUse, type SessionUser } from "../users";
 import { readCards } from "./cards/state";
 import { directorChecklistFor, houseRulesFor } from "./house";
 import { escapeUntrusted, reviseText, UNTRUSTED_BEGIN, UNTRUSTED_END, type ReviseComment } from "./revise";
 import { formatRhythmForPrompt, rhythmReport } from "./rhythm";
-import { animationOf, editRole, readDraft, readEdit, saveEdit, serial, type EditMeta } from "./store";
+import { animationOf, editRole, editWorkspacePerms, readDraft, readEdit, saveEdit, serial, type EditMeta } from "./store";
 
 /**
  * The AI Editor's chat (contracts EditorChatView): an edit's chat is one of the person's chats with the assistant, so the
@@ -20,12 +25,33 @@ import { animationOf, editRole, readDraft, readEdit, saveEdit, serial, type Edit
 export const editorChatApp = new Hono<{ Variables: AuthVars }>();
 type C = Context<{ Variables: AuthVars }>;
 
-/** The edit asked about, when the caller may open it ("" = none asked); null: not found or not theirs. */
-async function editOf(c: C, raw: unknown): Promise<{ id: string; name: string; projectId?: string } | "" | null> {
+const safeUser = (u: SessionUser): SessionUser => (Array.isArray(u.off) ? u : { ...u, off: [] });
+
+/** The edit asked about, when the caller may open/change it ("" = none asked); null: not found or not theirs. */
+async function editOf(c: C, raw: unknown, write = false): Promise<{ id: string; name: string; projectId?: string } | "" | null> {
+  const user = safeUser(c.get("user"));
   const id = typeof raw === "string" ? raw : "";
-  if (!id) return "";
+  if (!id) {
+    const wsId = (await currentWorkspaceId(user)) ?? (hasTeam() ? workspaceOf(user.username)?.id : undefined);
+    const perms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
+    if (!mayUse(user, "editor", perms)) {
+      throw new HTTPException(403, { res: c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403) });
+    }
+    if (write && !mayChange(user, "editor", perms)) {
+      throw new HTTPException(403, { res: c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403) });
+    }
+    return "";
+  }
   const e = readEdit(id);
-  return e && (await editRole(c.get("user").username, e)) ? e : null;
+  if (!e || !(await editRole(user.username, e))) return null;
+  const { perms } = await editWorkspacePerms(user.username, e);
+  if (!mayUse(user, "editor", perms)) {
+    throw new HTTPException(403, { res: c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403) });
+  }
+  if (write && !mayChange(user, "editor", perms)) {
+    throw new HTTPException(403, { res: c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403) });
+  }
+  return e;
 }
 
 export function chatView(username: string, edit: string): EditorChatView {
@@ -52,14 +78,14 @@ export function chatView(username: string, edit: string): EditorChatView {
 const NOT_FOUND = { error: "Edit not found", code: "not_found" } as const;
 
 editorChatApp.get("/", async (c) => {
-  const e = await editOf(c, c.req.query("edit"));
+  const e = await editOf(c, c.req.query("edit"), false);
   return e === null ? c.json(NOT_FOUND, 404) : c.json(chatView(c.get("user").username, e ? e.id : ""));
 });
 
 /** { text, edit? }: a message to the edit's chat (made on the first one, in the edit's workspace), as the assistant's turn. */
 editorChatApp.post("/", async (c) => {
   const b = (await c.req.json().catch(() => null)) as { edit?: unknown } | null;
-  const e = await editOf(c, b?.edit);
+  const e = await editOf(c, b?.edit, true);
   if (e === null) return c.json(NOT_FOUND, 404);
   const user = c.get("user").username;
   const key = e ? e.id : "";
@@ -73,7 +99,7 @@ editorChatApp.post("/", async (c) => {
 
 /** A new conversation about the edit: the old chat stays among the person's chats. */
 editorChatApp.delete("/", async (c) => {
-  const e = await editOf(c, c.req.query("edit"));
+  const e = await editOf(c, c.req.query("edit"), true);
   if (e === null) return c.json(NOT_FOUND, 404);
   const user = c.get("user").username;
   forgetEditChat(user, e ? e.id : "");

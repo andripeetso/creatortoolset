@@ -332,6 +332,16 @@ export const READ_POSTS: readonly RegExp[] = [
   /^\/api\/editor\/nle\/(?:wait|reply)$/,
 ];
 
+/**
+ * `/api/editor` routes that authorize against the target edit's own workspace (`editWorkspacePerms`)
+ * or target `projectId` inside their handlers instead of trusting the caller's `X-CT-Workspace` header.
+ * Account-level `off` / `read` / `viewOnly` gates still run at mount with `wsPerms = null`.
+ */
+export const PER_EDIT_EDITOR_ROUTE = new RegExp(
+  `^/api/editor(?:/empty|/${PUBLIC_UUID}(?:/.*)?|/trash(?:/${PUBLIC_UUID})?|/cleanup|/chat|/nle/(?:page|wait|pending|reply))?$`,
+  "i",
+);
+
 /** True when `method` + `p` is a read request: GET, HEAD, or a POST explicitly listed in `readPosts`. */
 export const isReadRequest = (method: string, p: string, readPosts: readonly RegExp[] = READ_POSTS): boolean =>
   method === "GET" || method === "HEAD" || (method === "POST" && readPosts.some((r) => r.test(p)));
@@ -544,7 +554,8 @@ app.use("/api/*", async (c, next) => {
   const writeGate = isReadRequest(c.req.method, c.req.path)
     ? undefined
     : WRITE_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
-  const wsPerms = gate || writeGate ? await activeWorkspacePerms(user) : null;
+  const wsPerms =
+    (gate || writeGate) && !PER_EDIT_EDITOR_ROUTE.test(c.req.path) ? await activeWorkspacePerms(user) : null;
   if (gate && !gate[1].some((t) => mayUse(user, t, wsPerms))) {
     return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
   }

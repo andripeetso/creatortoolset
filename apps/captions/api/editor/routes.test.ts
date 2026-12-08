@@ -1701,8 +1701,110 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     expect(seen).toEqual([6, 5, 4, 3, 2, 1]);
     expect(cursor).toBeNull();
   });
+
+  it("enforces per-edit workspace RBAC across mixed workspaces, keeps GET /:id/clips/:clip side-effect free, and applies merged limit on GET /history", async () => {
+    const { setMemberWorkspaceRole, workspaceById } = await import("../lib/workspaces");
+    const { setCurrentProjectId } = await import("../lib/workshop/workspace");
+
+    if (!cookies["teammate"]) await login("teammate");
+    const wsEditor = "22222222-0000-4000-8000-000000000099";
+    writeFileSync(
+      path.join(dir, "workshop", "projects", `${wsEditor}.json`),
+      JSON.stringify({ id: wsEditor, owner: "maker", name: "Tiny Acrobatics Editable Brand", createdAt: 1, updatedAt: 1 }),
+    );
+    const team = workspaceById("maker")!;
+    // teammate is viewer on SHARED_PROJECT_ID and editor (with media read-only) on wsEditor
+    setMemberWorkspaceRole(team, "teammate", "owner", SHARED_PROJECT_ID, { role: "viewer" });
+    setMemberWorkspaceRole(team, "teammate", "owner", wsEditor, { role: "editor", read: ["media"] });
+
+    libraryDb().exec(`
+      INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES
+        ('lib_shared_v', 'maker', 'Shared Viewer Lib', 'local', '{"upload":"all","projectId":"${SHARED_PROJECT_ID}"}', 0),
+        ('lib_shared_e', 'maker', 'Shared Editor Lib', 'local', '{"upload":"all","projectId":"${wsEditor}"}', 0);
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES
+        ('ast_sv1', 'lib_shared_v', 'video', 'Tiny Acrobatics Viewer Clip', 'maker', 0, NULL),
+        ('ast_se1', 'lib_shared_e', 'video', 'Tiny Acrobatics Editor Clip', 'maker', 0, NULL),
+        ('ast_sfx_ro', 'lib_shared_e', 'audio', 'Tiny Acrobatics Pop', 'maker', 0, NULL);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES
+        ('ver_sv1', 'ast_sv1', 1, 'k_sv1', 1, 'x_sv1', 'ready', '{"duration":4,"width":1080,"height":1920,"fps":30,"acodec":"aac","vcodec":"h264"}', 'maker', 0),
+        ('ver_se1', 'ast_se1', 1, 'k_se1', 1, 'x_se1', 'ready', '{"duration":4,"width":1080,"height":1920,"fps":30,"acodec":"aac","vcodec":"h264"}', 'maker', 0),
+        ('ver_sfx_ro', 'ast_sfx_ro', 1, 'k_sfx_ro', 1, 'x_sfx_ro', 'ready', '{"duration":1.2,"width":0,"height":0,"fps":0,"acodec":"aac","vcodec":"","onsetS":0.04,"activeRmsDbfs":-16.5}', 'maker', 0);
+    `);
+
+    const viewerEdit = (await json<{ id: string }>(create("maker", ["ver_sv1"], { projectId: SHARED_PROJECT_ID }))).id;
+    const editorEdit = (await json<{ id: string }>(create("maker", ["ver_se1"], { projectId: wsEditor }))).id;
+    settle(viewerEdit);
+    settle(editorEdit);
+    await saveDraft(viewerEdit, "v1", { timeline: sampleTl(90), notes: [] });
+    await saveDraft(editorEdit, "v1", { timeline: sampleTl(90), notes: [] });
+    await saveStep(viewerEdit, "review", { v1: { assetId: "rev_viewer", n: 1 } });
+
+    // 1. Active workspace = SHARED_PROJECT_ID (viewer): editing editorEdit (wsEditor) and POST /empty in wsEditor still SUCCEED!
+    await setCurrentProjectId(findUser("teammate")!, SHARED_PROJECT_ID);
+    const cutEditorOk = await call("teammate", "POST", `/api/editor/${editorEdit}/drafts/v1/cut`, {
+      render: false,
+      edits: [{ key: "V1:0", tail: -15 }],
+    });
+    expect(cutEditorOk.status).toBe(200);
+    const emptyInEditorWs = await call("teammate", "POST", "/api/editor/empty", { name: "Tiny Acrobatics Empty", projectId: wsEditor });
+    expect(emptyInEditorWs.status).toBe(201);
+
+    // Media is read-only for teammate in wsEditor -> POST /:id/sfx returns 403 READ_ONLY
+    const sfxBlocked = await call("teammate", "POST", `/api/editor/${editorEdit}/sfx`, { prompt: "whoosh" });
+    expect(sfxBlocked.status).toBe(403);
+    expect(await json(sfxBlocked)).toMatchObject({ code: "READ_ONLY" });
+
+    // 2. Active workspace = wsEditor (editor): mutating viewerEdit (SHARED_PROJECT_ID) is STILL blocked with 403 READ_ONLY!
+    await setCurrentProjectId(findUser("teammate")!, wsEditor);
+    const cutViewerBlocked = await call("teammate", "POST", `/api/editor/${viewerEdit}/drafts/v1/cut`, {
+      render: false,
+      edits: [{ key: "V1:0", tail: -15 }],
+    });
+    expect(cutViewerBlocked.status).toBe(403);
+    expect(await json(cutViewerBlocked)).toMatchObject({ code: "READ_ONLY" });
+
+    const answersViewerBlocked = await call("teammate", "POST", `/api/editor/${viewerEdit}/drafts/v1/answers`, {
+      answers: [{ id: "c1", reply: "Fixed" }],
+    });
+    expect(answersViewerBlocked.status).toBe(403);
+    expect(await json(answersViewerBlocked)).toMatchObject({ code: "READ_ONLY" });
+
+    // Trashed edit in viewer workspace cannot be restored when owner/member lacks write access on that workspace
+    const memberViewerTrash = await json<{ id: string; draft: string }>(
+      call("maker", "POST", "/api/editor/empty", { name: "Tiny Acrobatics Trashed", projectId: SHARED_PROJECT_ID }),
+    );
+    expect((await call("maker", "DELETE", `/api/editor/${memberViewerTrash.id}`)).status).toBe(200);
+    const restoreViewerBlocked = await call("teammate", "POST", `/api/editor/${memberViewerTrash.id}/restore`);
+    expect(restoreViewerBlocked.status).toBe(403);
+    expect(await json(restoreViewerBlocked)).toMatchObject({ code: "READ_ONLY" });
+
+    // 3. GET /:id/clips/:clip returns stored audio metrics and never mutates asset_versions.probe when metrics are absent
+    const rawUnmeasured = '{"duration":1.5,"width":0,"height":0,"fps":0,"acodec":"aac","vcodec":""}';
+    libraryDb().exec(`
+      INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at, trashed_at) VALUES
+        ('ast_sfx_plain', 'lib_shared_e', 'audio', 'Tiny Acrobatics Click', 'maker', 0, NULL);
+      INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, probe, created_by, created_at) VALUES
+        ('ver_sfx_plain', 'ast_sfx_plain', 1, 'k_missing_file', 1, 'x_sfx_plain', 'ready', '${rawUnmeasured}', 'maker', 0);
+    `);
+    const measuredClip = await call("teammate", "GET", `/api/editor/${editorEdit}/clips/ver_sfx_ro`);
+    expect(measuredClip.status).toBe(200);
+    expect(await json(measuredClip)).toMatchObject({ onsetS: 0.04, activeRmsDbfs: -16.5 });
+
+    const plainClip = await call("teammate", "GET", `/api/editor/${editorEdit}/clips/ver_sfx_plain`);
+    expect(plainClip.status).toBe(200);
+    const probeAfter = (libraryDb().prepare("SELECT probe FROM asset_versions WHERE id = 'ver_sfx_plain'").get() as { probe: string }).probe;
+    expect(probeAfter).toBe(rawUnmeasured);
+
+    // 4. GET /:id/drafts/:name/history?limit=3 returns 3 merged entries (not 6) when both revisions and Review snapshots exist
+    for (let i = 1; i <= 4; i++) {
+      await saveDraft(editorEdit, "v1", { timeline: sampleTl(30 * i), notes: [`Merged rev ${i}`] });
+      await saveFiled(editorEdit, "ast_hist_merge", i, { variant: "v1", timeline: sampleTl(30 * i), notes: [`Merged filed ${i}`] });
+    }
+    const mergedPage = await call("maker", "GET", `/api/editor/${editorEdit}/drafts/v1/history?limit=3`);
+    expect(mergedPage.status).toBe(200);
+    const mergedBody = await json<{ history: unknown[]; hasMore: boolean; nextCursor: string | null }>(mergedPage);
+    expect(mergedBody.history).toHaveLength(3);
+    expect(mergedBody.hasMore).toBe(true);
+    expect(typeof mergedBody.nextCursor).toBe("string");
+  });
 });
-
-
-
-

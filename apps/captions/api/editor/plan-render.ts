@@ -254,40 +254,6 @@ export function stretchFilter(tl: Timeline, item: Item, s: Stretch, at: number, 
 }
 
 /**
- * Builds a single FFmpeg filter graph joining two adjacent rendered segments (`[0:v][0:a]` and `[1:v][1:a]`)
- * via video `xfade=transition=fade` and audio `acrossfade=c1=qsin:c2=qsin`, padding the outgoing segment's tail
- * by the dissolve duration so the combined frame count stays exactly `prevFrames + nextFrames`.
- */
-export function dissolveJoinFilter(opts: {
-  prevFrames: number;
-  nextFrames: number;
-  fps: number;
-  dissolveFrames?: number;
-}): { filter: string; dissolveFrames: number; totalFrames: number } | null {
-  const { prevFrames, nextFrames, fps } = opts;
-  if (prevFrames < 1 || nextFrames < 2 || !Number.isFinite(fps) || fps <= 0) return null;
-  if (opts.dissolveFrames !== undefined && !(opts.dissolveFrames >= 1)) return null;
-  const want = opts.dissolveFrames ?? Math.round(0.3 * fps);
-  const dFrames = Math.max(1, Math.min(want, prevFrames, nextFrames - 1));
-  const [num, den] = frameDuration(fps);
-  const secs = (frames: number) => (frames * num) / den;
-  const prevS = secs(prevFrames);
-  const nextS = secs(nextFrames);
-  const dS = secs(dFrames);
-  const totalFrames = prevFrames + nextFrames;
-  const totalS = prevS + nextS;
-  const filter = [
-    `[0:v]tpad=stop_mode=clone:stop=${dFrames},fps=${den}/${num},settb=${num}/${den},fps=${den}/${num},format=yuv420p[dv0]`,
-    `[1:v]fps=${den}/${num},settb=${num}/${den},fps=${den}/${num},format=yuv420p[dv1]`,
-    `[dv0][dv1]xfade=transition=fade:duration=${dS.toFixed(6)}:offset=${prevS.toFixed(6)},fps=${den}/${num},trim=end_frame=${totalFrames},${TAIL}[v]`,
-    `[0:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur=${(prevS + dS).toFixed(6)},atrim=0:${(prevS + dS).toFixed(6)},asetpts=PTS-STARTPTS[da0]`,
-    `[1:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur=${nextS.toFixed(6)},atrim=0:${nextS.toFixed(6)},asetpts=PTS-STARTPTS[da1]`,
-    `[da0][da1]acrossfade=d=${dS.toFixed(6)}:c1=qsin:c2=qsin,apad=whole_dur=${totalS.toFixed(6)},atrim=0:${totalS.toFixed(6)},asetpts=PTS-STARTPTS[a]`,
-  ].join(";");
-  return { filter, dissolveFrames: dFrames, totalFrames };
-}
-
-/**
  * Builds an FFmpeg filter graph that cross-dissolves the final frame of an outgoing segment (`[0:v]`)
  * into an incoming rendered segment (`[1:v][1:a]`) over `dissolveFrames`, keeping the outgoing segment
  * untouched (O(1) per dissolve, no generational re-encoding) while preserving `nextFrames` exactly.
@@ -352,7 +318,7 @@ function sfxItemsMix(tl: Timeline, items: Item[], files: Record<string, string>,
     const speed = tempo.length ? `${tempo.join(",")},` : "";
     const gain = gainFilter(it as RenderItem, it.in, src.fps * spd, it.len / tl.fps);
     chains.push(
-      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(it.len / tl.fps).toFixed(6)},${gain ? `${gain},` : ""}${fades}adelay=${Math.round((it.rec / tl.fps) * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
+      `[${first + k}:a]asetpts=PTS-STARTPTS,${speed}atrim=0:${(it.len / tl.fps).toFixed(6)},${gain ? `${gain},` : ""}${fades}adelay=${Math.max(0, Math.round((it.rec / tl.fps) * 1000))}:all=1,aresample=48000,aformat=channel_layouts=stereo[f${k}]`,
     );
   });
   chains.push(`${bed}${items.map((_, k) => `[f${k}]`).join("")}amix=inputs=${items.length + 1}:duration=first:normalize=0[sfxm]`);
@@ -530,8 +496,11 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       const prev = v.frame === "inset" ? shots[j - 1] : undefined;
       const under = prev && tl.sources[prev.src]!.w ? tl.sources[prev.src]! : undefined;
       const underFrom = prev && under ? Math.max(0, Math.min(prev.in / under.fps + sourceSpan(prev.len / tl.fps, prev.speed, prev.ramp), under.dur / under.fps - (v.len / tl.fps) * 4)) : 0;
+      const stretches = stretchesOf(v, tl.fps);
+      const multiDissolve = v.enter === "dissolve" && stretches.length > 1;
+      const shotSegs: Array<{ file: string; frames: number }> = [];
       let srcOff = 0;
-      for (const s of stretchesOf(v, tl.fps)) {
+      for (const s of stretches) {
         if (signal?.aborted) throw new Error("Stopped");
         const safeSpeed = safeStretchSpeed(s.speed);
         const safeStretch: Stretch = safeSpeed === s.speed ? s : { ...s, speed: safeSpeed };
@@ -568,7 +537,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "asetpts=PTS-STARTPTS",
         ];
         const stillPrep = vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : "";
-        const prevSeg = v.enter === "dissolve" && s.off === 0 && segs.length > 0 && segs[segs.length - 1]!.frames >= 1 ? segs[segs.length - 1] : undefined;
+        const prevSeg = !multiDissolve && v.enter === "dissolve" && s.off === 0 && segs.length > 0 && segs[segs.length - 1]!.frames >= 1 ? segs[segs.length - 1] : undefined;
         const dissolveIn = prevSeg
           ? dissolveInFilter({
               nextFrames: s.frames,
@@ -580,7 +549,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           ...picture,
           ...sound,
           ...more,
-          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, safeStretch, at, { grade, texts, font, ...(under ? { under } : {}), crossfade: !!dissolveIn })}` : "format=yuv420p"}[v]`,
+          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, safeStretch, at, { grade, texts, font, ...(under ? { under } : {}), crossfade: multiDissolve || !!dissolveIn })}` : "format=yuv420p"}[v]`,
           "-map", "[v]", "-map", "1:a:0",
           "-af", af.join(","),
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
@@ -593,7 +562,9 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "-c:a", "pcm_s16le",
           seg,
         ]);
-        if (dissolveIn && prevSeg) {
+        if (multiDissolve) {
+          shotSegs.push({ file: seg, frames: s.frames });
+        } else if (dissolveIn && prevSeg) {
           const dissolved = path.join(parts, `${String(segSeq++).padStart(4, "0")}-xfade.mov`);
           const tailSeek = Math.max(0, secs(Math.max(0, prevSeg.frames - 3))).toFixed(6);
           await ffmpeg([
@@ -617,6 +588,57 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         }
         srcOff += secs(s.frames) * safeSpeed;
         total += secs(s.frames);
+      }
+      if (multiDissolve && shotSegs.length) {
+        const shotFrames = shotSegs.reduce((sum, x) => sum + x.frames, 0);
+        const shotList = path.join(parts, `${String(segSeq).padStart(4, "0")}-shot.txt`);
+        const shotWhole = path.join(parts, `${String(segSeq++).padStart(4, "0")}-shot.mov`);
+        await writeFile(shotList, shotSegs.map((x) => `file '${x.file.replace(/'/g, "'\\''")}'`).join("\n"));
+        await ffmpeg(["-f", "concat", "-safe", "0", "-i", shotList, "-c", "copy", shotWhole]);
+        const prevSeg = segs.length > 0 && segs[segs.length - 1]!.frames >= 1 ? segs[segs.length - 1] : undefined;
+        const dissolveIn = prevSeg
+          ? dissolveInFilter({
+              nextFrames: shotFrames,
+              fps: tl.fps,
+              dissolveFrames: Math.max(1, Math.min(Math.round(0.3 * tl.fps), Math.floor(shotFrames / 2))),
+            })
+          : null;
+        const dissolved = path.join(parts, `${String(segSeq++).padStart(4, "0")}-xfade.mov`);
+        if (dissolveIn && prevSeg) {
+          const tailSeek = Math.max(0, secs(Math.max(0, prevSeg.frames - 3))).toFixed(6);
+          await ffmpeg([
+            "-ss", tailSeek, "-i", prevSeg.file,
+            "-i", shotWhole,
+            "-filter_complex", dissolveIn.filter,
+            "-map", "[v]", "-map", "[a]",
+            "-frames:v", String(shotFrames), "-t", secs(shotFrames).toFixed(6),
+            "-fps_mode", "cfr", "-video_track_timescale", "90000",
+            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "23",
+            "-maxrate", "6M", "-bufsize", "12M",
+            "-g", String(gop),
+            "-keyint_min", String(gop),
+            "-sc_threshold", "0",
+            "-c:a", "pcm_s16le",
+            dissolved,
+          ]);
+          segs.push({ file: dissolved, frames: shotFrames });
+        } else {
+          const fadeDur = n4(Math.min(0.3, shotFrames / tl.fps / 2));
+          await ffmpeg([
+            "-i", shotWhole,
+            "-vf", `fade=t=in:st=0:d=${fadeDur},${TAIL}`,
+            "-frames:v", String(shotFrames), "-t", secs(shotFrames).toFixed(6),
+            "-fps_mode", "cfr", "-video_track_timescale", "90000",
+            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "23",
+            "-maxrate", "6M", "-bufsize", "12M",
+            "-g", String(gop),
+            "-keyint_min", String(gop),
+            "-sc_threshold", "0",
+            "-c:a", "copy",
+            dissolved,
+          ]);
+          segs.push({ file: dissolved, frames: shotFrames });
+        }
       }
     }
     if (!segs.length) throw new Error("The plan has no shots");

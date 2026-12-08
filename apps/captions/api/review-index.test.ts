@@ -59,4 +59,36 @@ describe("review-index bootstrap", () => {
       db.close();
     }
   });
+
+  it("skips assets deleted or moved on disk while async scanFn is in flight (no ghost resurrection)", async () => {
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+
+    const reviewRoot = mkdtempSync(path.join(tmpdir(), "review-index-toctou-"));
+    const db = openReviewIndexDb(path.join(reviewRoot, "review-index.db"));
+    try {
+      mkdirSync(path.join(reviewRoot, "tiny-kept"), { recursive: true });
+      writeFileSync(path.join(reviewRoot, "tiny-kept", "meta.json"), JSON.stringify({ id: "tiny-kept" }));
+      mkdirSync(path.join(reviewRoot, "tiny-purged"), { recursive: true });
+      writeFileSync(path.join(reviewRoot, "tiny-purged", "meta.json"), JSON.stringify({ id: "tiny-purged" }));
+
+      const inserted = await rebuildReviewIndexIfEmpty(async () => {
+        // Simulate concurrent permanent purge deleting tiny-purged from disk after scanFn read it
+        const snapshot = [
+          { id: "tiny-kept", name: "Tiny Acrobatics Kept", owner: "tinyacrobatics", updatedAt: 100 },
+          { id: "tiny-purged", name: "Tiny Acrobatics Purged", owner: "tinyacrobatics", updatedAt: 200 },
+        ];
+        rmSync(path.join(reviewRoot, "tiny-purged"), { recursive: true, force: true });
+        return snapshot;
+      }, db);
+
+      expect(inserted).toBe(1);
+      expect(listReviewFromIndex({ includeTrashed: true }, db).map((m) => m.id)).toEqual(["tiny-kept"]);
+    } finally {
+      db.close();
+      rmSync(reviewRoot, { recursive: true, force: true });
+    }
+  });
 });
+

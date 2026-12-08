@@ -215,6 +215,18 @@ let fwIndexDbHandle: DatabaseSync | null = null;
 let fwIndexDbPath: string | null = null;
 let frameworkIndexDirty = false;
 let frameworkDirtyGen = 0;
+let frameworkRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleFrameworkIndexRecovery(): void {
+  if (frameworkRecoveryTimer) return;
+  const targetDataDir = env.dataDir;
+  frameworkRecoveryTimer = setTimeout(() => {
+    frameworkRecoveryTimer = null;
+    if (!frameworkIndexDirty || env.dataDir !== targetDataDir) return;
+    void backfillFrameworkOwnerIndex().catch(() => {});
+  }, 50);
+  frameworkRecoveryTimer.unref?.();
+}
 
 function fwIndexDb(): DatabaseSync {
   const target = path.join(ROOT(), "framework-owner-index.db");
@@ -239,6 +251,10 @@ function fwIndexDb(): DatabaseSync {
 
 /** Closes the cached framework-owner index DB handle (used in tests simulating cold restarts). */
 export function closeFrameworkOwnerIndex(): void {
+  if (frameworkRecoveryTimer) {
+    clearTimeout(frameworkRecoveryTimer);
+    frameworkRecoveryTimer = null;
+  }
   frameworkIndexDirty = false;
   if (fwIndexDbHandle) {
     try {
@@ -259,6 +275,7 @@ function markFrameworkIndexDirty(): void {
   } catch {
     /* best effort: frameworkIndexDirty keeps reads falling back to disk */
   }
+  scheduleFrameworkIndexRecovery();
 }
 
 export async function indexFrameworkWrite(id: string, owner: string): Promise<void> {
@@ -270,6 +287,7 @@ export async function indexFrameworkWrite(id: string, owner: string): Promise<vo
         ON CONFLICT(id) DO UPDATE SET owner = excluded.owner
       `)
       .run(id, owner);
+    if (frameworkIndexDirty) scheduleFrameworkIndexRecovery();
   } catch {
     markFrameworkIndexDirty();
     /* index is an acceleration layer; disk JSON remains authoritative */
@@ -281,6 +299,7 @@ export function indexFrameworkDelete(id: string): void {
     const target = path.join(ROOT(), "framework-owner-index.db");
     if (!fwIndexDbHandle && !existsSync(target)) return;
     fwIndexDb().prepare("DELETE FROM framework_owners WHERE id = ?").run(id);
+    if (frameworkIndexDirty) scheduleFrameworkIndexRecovery();
   } catch {
     markFrameworkIndexDirty();
     /* index is an acceleration layer; disk JSON remains authoritative */
@@ -310,19 +329,29 @@ async function backfillFrameworkOwnerIndex(): Promise<void> {
     }
     db.exec("BEGIN IMMEDIATE");
     try {
+      const existingRows = db.prepare("SELECT id FROM framework_owners").all() as { id: string }[];
+      const del = db.prepare("DELETE FROM framework_owners WHERE id = ?");
+      for (const existingRow of existingRows) {
+        if (!existsSync(frameworkFile(existingRow.id))) del.run(existingRow.id);
+      }
       const ins = db.prepare(`
-        INSERT OR IGNORE INTO framework_owners (id, owner, mtime_ms, size)
+        INSERT INTO framework_owners (id, owner, mtime_ms, size)
         VALUES (?, ?, 0, 0)
+        ON CONFLICT(id) DO UPDATE SET owner = excluded.owner
       `);
       for (const row of rows) {
         if (!existsSync(frameworkFile(row.id))) continue;
         ins.run(row.id, row.owner);
       }
-      db.prepare(
-        "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
-      ).run();
+      const clean = frameworkDirtyGen === gen;
+      if (clean) {
+        db.prepare(
+          "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+        ).run();
+      }
       db.exec("COMMIT");
-      if (frameworkDirtyGen === gen) frameworkIndexDirty = false;
+      if (clean) frameworkIndexDirty = false;
+      else if (frameworkIndexDirty) scheduleFrameworkIndexRecovery();
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -408,6 +437,8 @@ export async function ownFrameworks(username: string): Promise<Framework[]> {
     } catch {
       /* fall through to read-only disk scan if index is unreadable or schema not ready */
     }
+  } else {
+    scheduleFrameworkIndexRecovery();
   }
   return await scanOwnFrameworksFromDisk(username);
 }

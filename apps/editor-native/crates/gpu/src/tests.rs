@@ -15,7 +15,7 @@ fn yuv_code_range_uniforms() {
                 code_scale: if bits == 8 { 255.0 } else { levels },
                 code_levels: levels,
                 alpha: 0.0,
-                chroma: (1, 1),
+                chroma: (1.0, 1.0),
                 size: (1, 1),
                 crop_origin: (0, 0, 0, 0),
                 color: filmcraft_color::ColorInfo { range, ..filmcraft_color::ColorInfo::REC709 },
@@ -1063,6 +1063,133 @@ fn gpu_clean_aperture_crop_and_rotation_match_cpu_fallback() {
                 );
                 assert!(max_vs_cpu <= 3, "{name} turns={turns} {scale_name}: GPU deferred differs from CPU oracle by {max_vs_cpu}");
             }
+        }
+    }
+}
+
+/// Odd-width / odd-height clean-aperture (`clap`) crops and odd-sized Y'CbCr frames keep the true
+/// 1 / (1 << shift) chroma subsampling ratio (0.5, not `ceil(W/2) / W`) while still clamping to
+/// `ceil(W / 2)` valid chroma texels without bleeding overscan pixels.
+#[test]
+fn gpu_odd_clean_aperture_and_odd_frame_chroma_subsampling_match_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+
+    // 1. Sharp interior chroma edge on an odd clean-aperture crop (51x35 inside 80x56) with hostile
+    // overscan outside the crop: columns rx = 0..47 (cx = 0..23) are green (Cb=64, Cr=64) and
+    // rx = 48..50 (cx = 24..25) are magenta (Cb=240, Cr=240). At rx = 46 (two luma columns before
+    // the chroma edge), true 0.5 subsampling samples only green texels (cx = 22..23), whereas
+    // ceil(51/2)/51 = 26/51 shifts cp.x past 23.5 and bleeds magenta across the edge.
+    let (fw, fh) = (80u32, 56u32);
+    let crop = Region { x: 12, y: 8, w: 51, h: 35 };
+    let (cw, ch) = ((fw / 2) as usize, (fh / 2) as usize);
+    let mut y_plane = vec![235u8; (fw * fh) as usize];
+    let mut cb = vec![16u8; cw * ch];
+    let mut cr = vec![240u8; cw * ch];
+    for ry in 0..crop.h {
+        for rx in 0..crop.w {
+            y_plane[(crop.y + ry) * fw as usize + (crop.x + rx)] = 128;
+        }
+    }
+    for rcy in 0..crop.h.div_ceil(2) {
+        for rcx in 0..crop.w.div_ceil(2) {
+            let idx = (crop.y / 2 + rcy) * cw + (crop.x / 2 + rcx);
+            let (u_val, v_val) = if rcx < 24 { (64u8, 64u8) } else { (240u8, 240u8) };
+            cb[idx] = u_val;
+            cr[idx] = v_val;
+        }
+    }
+    let sharp_420 = Arc::new(VideoFrame {
+        width: fw,
+        height: fh,
+        data: PixelData::Yuv8 { planes: [Arc::new(y_plane), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C420, alpha: None },
+        color: filmcraft_color::ColorInfo::REC709,
+        par: (1, 1),
+        pts: Default::default(),
+    });
+
+    // Verify src_info emits exact 0.5 subsampling ratios in uniforms for odd crop dimensions.
+    let key = c.upload(&sharp_420, None);
+    let info = c.src_info(&sharp_420, key, Some(crop)).expect("src_info");
+    assert_eq!(info.size, (51, 35));
+    assert_eq!(info.chroma, (25.5, 17.5));
+    let u = GpuCompositor::uniforms(&info, &Affine::IDENTITY, 1.0, Blend::Normal, (51, 35));
+    assert_eq!((u[10] / u[8], u[11] / u[9]), (0.5, 0.5));
+
+    let sharp_plan = FramePlan::Layers {
+        width: crop.w,
+        height: crop.h,
+        layers: vec![PlanLayer { crop: Some(crop), ..PlanLayer::new(sharp_420, Affine::IDENTITY, 1.0, Blend::Normal) }],
+    };
+    c.composite(&sharp_plan);
+    let (_, _, gpu_px) = c.read_output().expect("sharp odd crop readback");
+    let cpu_px = execute_cpu(&sharp_plan).over_black_rgba8();
+    // Check rx = 0..46 across all rows ry = 0..35 (including last odd row ry = 34 for overscan safety)
+    // and the last odd column rx = 50 (pure magenta without overscan bleed from cx = crop.x/2 + 26).
+    for ry in 0..crop.h {
+        for rx in (0..=46).chain([49, 50]) {
+            let i = (ry * crop.w + rx) * 4;
+            for ch_i in 0..4 {
+                let diff = gpu_px[i + ch_i].abs_diff(cpu_px[i + ch_i]);
+                assert!(
+                    diff <= 2,
+                    "odd clap sharp edge mismatch at ({rx}, {ry}) ch {ch_i}: gpu={} cpu={} (diff={diff})",
+                    gpu_px[i + ch_i],
+                    cpu_px[i + ch_i]
+                );
+            }
+        }
+    }
+
+    // 2. Uncropped odd-dimension frames (51x35) in 4:2:0 and 10-bit 4:2:2 match CPU oracle across turns.
+    let (ow, oh) = (51u32, 35u32);
+    let (ocw, och420) = (ow.div_ceil(2) as usize, oh.div_ceil(2) as usize);
+    let odd_420 = Arc::new(VideoFrame {
+        width: ow,
+        height: oh,
+        data: PixelData::Yuv8 {
+            planes: [
+                Arc::new((0..(ow * oh) as usize).map(|i| (40 + (i % ow as usize) * 140 / ow as usize) as u8).collect()),
+                Arc::new((0..ocw * och420).map(|i| (90 + (i % ocw) * 60 / ocw) as u8).collect()),
+                Arc::new((0..ocw * och420).map(|i| (100 + (i / ocw) * 50 / och420) as u8).collect()),
+            ],
+            chroma: Chroma::C420,
+            alpha: None,
+        },
+        color: filmcraft_color::ColorInfo::REC709,
+        par: (1, 1),
+        pts: Default::default(),
+    });
+    let odd_422 = Arc::new(VideoFrame {
+        width: ow,
+        height: oh,
+        data: PixelData::Yuv16 {
+            planes: [
+                Arc::new((0..(ow * oh) as usize).map(|i| (160 + (i % ow as usize) * 560 / ow as usize) as u16).collect()),
+                Arc::new((0..ocw * oh as usize).map(|i| (360 + (i % ocw) * 240 / ocw) as u16).collect()),
+                Arc::new((0..ocw * oh as usize).map(|i| (400 + (i / ocw) * 200 / oh as usize) as u16).collect()),
+            ],
+            chroma: Chroma::C422,
+            bits: 10,
+            alpha: None,
+        },
+        color: filmcraft_color::ColorInfo::REC709,
+        par: (1, 1),
+        pts: Default::default(),
+    });
+    for (name, frame) in [("odd_yuv8_420", odd_420), ("odd_yuv16_422", odd_422)] {
+        for turns in 0..4u8 {
+            let (tw, th) = if turns % 2 == 1 { (oh as usize, ow as usize) } else { (ow as usize, oh as usize) };
+            let m = filmcraft_render::plan::quarter_turns(turns, ow as f64, oh as f64);
+            let plan = FramePlan::Layers { width: tw, height: th, layers: vec![PlanLayer::new(frame.clone(), m, 1.0, Blend::Normal)] };
+            c.composite(&plan);
+            let (_, _, gpu_out) = c.read_output().expect("odd frame readback");
+            let cpu_out = execute_cpu(&plan).over_black_rgba8();
+            let max_diff = gpu_out.iter().zip(&cpu_out).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(max_diff <= 3, "{name} turns={turns}: GPU differs from CPU oracle by {max_diff}");
         }
     }
 }

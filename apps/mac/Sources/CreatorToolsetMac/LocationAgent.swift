@@ -53,11 +53,21 @@ enum MachineID {
 @MainActor
 final class LocationAgents {
     static let shared = LocationAgents()
-    private var agents: [String: LocationAgent] = [:]
+    private(set) var agents: [String: LocationAgent] = [:]
     private var servers: () -> [URL] = { [] }
     /// This Mac's own server, if it runs one: its folders are scanned there, so no agent watches them.
     private var local: () -> URL? = { nil }
     private var started = false
+
+    func configureForTesting(servers: @escaping () -> [URL], local: @escaping () -> URL? = { nil }) {
+        self.servers = servers
+        self.local = local
+    }
+
+    func stopAll() {
+        for agent in agents.values { agent.stop() }
+        agents.removeAll()
+    }
 
     func start(servers: @escaping () -> [URL], local: @escaping () -> URL? = { nil }) {
         self.servers = servers
@@ -75,12 +85,14 @@ final class LocationAgents {
     }
 
     /// Starts an agent for each server that has a token now, stops those whose token went, and has each look again.
-    func poke() {
+    func poke(tokenForURL: ((URL, [URL]) -> String?)? = nil) {
         var next: [String: LocationAgent] = [:]
-        let own = MediaFiles.serverKey(local())
-        for url in servers() {
-            let key = MediaFiles.serverKey(url)
-            guard let host = url.host, let token = DeviceVault.token(for: host), next[key] == nil else { continue }
+        let all = servers()
+        let own = local().map { HostSwitches.hostKey(for: $0) } ?? ""
+        let resolveToken = tokenForURL ?? { url, urls in DeviceVault.token(for: url, among: urls) }
+        for url in all {
+            let key = HostSwitches.hostKey(for: url)
+            guard !key.isEmpty, let token = resolveToken(url, all), next[key] == nil else { continue }
             let agent = agents[key].flatMap { $0.token == token && !$0.isStopped ? $0 : nil } ?? LocationAgent(base: url, token: token)
             agent.watching = key != own
             next[key] = agent

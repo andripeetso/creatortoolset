@@ -106,8 +106,8 @@ final class AlphaVideoTests: XCTestCase {
         XCTAssertThrowsError(try joinAlpha(packed(frameW: 8, frameH: 4, stacked: true), into: buffer(8, 8) { _, _ in (0, 0, 0, 0) }, stacked: true))
     }
 
-    /// A packed H.264 file like the page's: `frames` pictures at 30 a second, and one second of silence as AAC.
-    private func writePacked(to file: URL, frameW: Int, frameH: Int, stacked: Bool, frames: Int) async throws {
+    /// A packed H.264 file like the page's: `frames` pictures at 30 a second, and one second of silence per audio track.
+    private func writePacked(to file: URL, frameW: Int, frameH: Int, stacked: Bool, frames: Int, audioChannelCounts: [Int] = [1]) async throws {
         let (w, h) = (stacked ? frameW : frameW * 2, stacked ? frameH * 2 : frameH)
         let writer = try AVAssetWriter(outputURL: file, fileType: .mp4)
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -121,11 +121,13 @@ final class AlphaVideoTests: XCTestCase {
             ],
         ])
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: nil)
-        let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64_000,
-        ])
+        let sounds = audioChannelCounts.map { channels in
+            AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: channels, AVEncoderBitRateKey: 64_000 * channels,
+            ])
+        }
         writer.add(video)
-        writer.add(sound)
+        for sound in sounds { writer.add(sound) }
         XCTAssertTrue(writer.startWriting())
         writer.startSession(atSourceTime: .zero)
         let picture = packed(frameW: frameW, frameH: frameH, stacked: stacked)
@@ -134,19 +136,24 @@ final class AlphaVideoTests: XCTestCase {
             XCTAssertTrue(adaptor.append(picture, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: 30)))
         }
         video.markAsFinished()
-        var format = AudioStreamBasicDescription(
-            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
-        var description: CMAudioFormatDescription?
-        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &format, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &description)
-        var block: CMBlockBuffer?
-        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: 96_000, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: 96_000, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
-        CMBlockBufferFillDataBytes(with: 0, blockBuffer: block!, offsetIntoDestination: 0, dataLength: 96_000)
-        var silence: CMSampleBuffer?
-        CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block!, formatDescription: description!, sampleCount: 48_000, presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &silence)
-        while !sound.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 2_000_000) }
-        XCTAssertTrue(sound.append(silence!))
-        sound.markAsFinished()
+        for (index, sound) in sounds.enumerated() {
+            let channels = UInt32(audioChannelCounts[index])
+            let bytesPerFrame = 2 * Int(channels)
+            let totalBytes = 48_000 * bytesPerFrame
+            var format = AudioStreamBasicDescription(
+                mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: UInt32(bytesPerFrame), mFramesPerPacket: 1, mBytesPerFrame: UInt32(bytesPerFrame), mChannelsPerFrame: channels, mBitsPerChannel: 16, mReserved: 0)
+            var description: CMAudioFormatDescription?
+            CMAudioFormatDescriptionCreate(allocator: nil, asbd: &format, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &description)
+            var block: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: totalBytes, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: totalBytes, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+            CMBlockBufferFillDataBytes(with: 0, blockBuffer: block!, offsetIntoDestination: 0, dataLength: totalBytes)
+            var silence: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block!, formatDescription: description!, sampleCount: 48_000, presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &silence)
+            while !sound.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(sound.append(silence!))
+            sound.markAsFinished()
+        }
         await writer.finishWriting()
         XCTAssertEqual(writer.status, .completed, "\(String(describing: writer.error))")
     }
@@ -270,5 +277,29 @@ final class AlphaVideoTests: XCTestCase {
         XCTAssertEqual(alphaVideoBytes(width: 1920, height: 1080, frames: 1e30, measuredFrameBytes: 1_000_000), Int64.max)
         XCTAssertEqual(alphaVideoBytes(width: Int.max, height: Int.max, frames: 1), Int64.max)
     }
+
+    func testPackedVideoWithMultipleAudioTracksPreservesAllAudioTracks() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let from = folder.appendingPathComponent("multi-audio.mp4")
+        try await writePacked(to: from, frameW: 128, frameH: 128, stacked: true, frames: 30, audioChannelCounts: [1, 2])
+        let made = folder.appendingPathComponent("MultiAudio.mov")
+        try await makeAlphaVideo(packed: from, stacked: true, to: made)
+
+        let asset = AVURLAsset(url: made)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 2)
+        var channels: [UInt32] = []
+        for track in audioTracks {
+            let desc = try await track.load(.formatDescriptions).first
+            channels.append(desc?.audioStreamBasicDescription?.mChannelsPerFrame ?? 0)
+            let range = try await track.load(.timeRange)
+            XCTAssertEqual(range.duration.seconds, 1.0, accuracy: 0.15)
+        }
+        XCTAssertEqual(channels, [1, 2])
+    }
 }
+
 

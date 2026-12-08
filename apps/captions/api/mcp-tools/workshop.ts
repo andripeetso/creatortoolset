@@ -7,7 +7,7 @@ import { type Args, pick, str, ToolError, type ToolContext, type ToolModule } fr
 // own settings.
 
 type Source = { postId: string; addedAt: number; note?: string };
-type Post = Args & { id: string; shortcode?: string };
+type Post = Args & { id: string; shortcode?: string; url?: string; input?: string };
 
 const refs = (v: unknown): string[] => (Array.isArray(v) ? v : v == null ? [] : [v]).map((x) => String(x).trim()).filter(Boolean);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -66,28 +66,34 @@ async function sources(a: Args, ctx: ToolContext) {
   const add = refs(a.add);
   const remove = refs(a.remove);
   if (add.length || remove.length) {
+    const byLink = new Map<string, string | undefined>();
+    const lookupByLink = async (ref: string): Promise<string | undefined> => {
+      const key = codeOf(ref) || ref;
+      if (!byLink.has(key)) {
+        const [hit] = await ctx.json<Post[]>(`/api/instagram?shelf=all&link=${encodeURIComponent(ref)}`);
+        byLink.set(key, hit?.id);
+      }
+      return byLink.get(key);
+    };
     const out = new Set<string>();
     for (const ref of remove) {
-      const code = UUID.test(ref) ? "" : codeOf(ref);
-      const id = code ? session.posts.find((p) => p.shortcode === code)?.id : ref;
+      let id: string | undefined;
+      if (UUID.test(ref)) {
+        id = ref;
+      } else {
+        const code = codeOf(ref);
+        id =
+          session.posts.find((p) => (code && p.shortcode === code) || p.url === ref || p.input === ref)?.id ??
+          (await lookupByLink(ref));
+      }
       if (!id || !session.sources.some((s) => s.postId === id)) throw new ToolError(`${ref} is not one of this project's sources.`);
       out.add(id);
     }
-    const byLink = new Map<string, string | undefined>();
     const kept = session.sources.filter((s) => !out.has(s.postId));
     for (const ref of add) {
-      let id: string | undefined;
-      if (UUID.test(ref)) id = await ctx.api(`/api/instagram/${ref}`).then(() => ref, () => undefined);
-      else {
-        const code = codeOf(ref);
-        if (code) {
-          if (!byLink.has(code)) {
-            const [hit] = await ctx.json<Post[]>(`/api/instagram?link=${encodeURIComponent(ref)}`);
-            byLink.set(code, hit?.id);
-          }
-          id = byLink.get(code);
-        }
-      }
+      const id = UUID.test(ref)
+        ? await ctx.api(`/api/instagram/${ref}`).then(() => ref, () => undefined)
+        : await lookupByLink(ref);
       if (!id) throw notSaved(ref);
       // the order the page keeps: what is there stays where it is, with its note; a new one goes to the end
       if (!kept.some((s) => s.postId === id)) kept.push({ postId: id, addedAt: Date.now() });

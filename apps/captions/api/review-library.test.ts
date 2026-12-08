@@ -108,10 +108,16 @@ describe("Review in the Media Library", () => {
     const lib = row(a.id)!.library_id;
     expect((await app.request(`/api/library/${lib}/assets/${a.id}`, { method: "DELETE" })).status).toBe(409);
 
+    const hasReview = (id: string) =>
+      (libraryDb().prepare("SELECT has_review FROM assets WHERE id = ?").get(id) as { has_review: number } | undefined)?.has_review;
+
+    expect(hasReview(a.id)).toBe(1);
     await app.request(`/assets/${a.id}`, { method: "DELETE" });
     expect(row(a.id)!.trashed_at).toBeGreaterThan(0);
+    expect(hasReview(a.id)).toBe(0);
     await app.request(`/trash/${a.id}/restore`, { method: "POST" });
     expect(row(a.id)!.trashed_at).toBeNull();
+    expect(hasReview(a.id)).toBe(1);
     await app.request(`/assets/${a.id}`, { method: "DELETE" });
     await app.request(`/trash/${a.id}`, { method: "DELETE" });
     expect(row(a.id)).toBeUndefined();

@@ -85,6 +85,25 @@ func normalizedPointer(_ location: CGPoint, display: CGRect, mainHeight: CGFloat
     return (round((location.x - display.minX) / display.width), round((mainHeight - location.y - display.minY) / display.height))
 }
 
+/// Samples normalized pointer coordinates per event, re-querying `mainHeight` dynamically so display reconfiguration
+/// or main-display scaling changes mid-recording never leave AppKit→Quartz Y inversion using a stale height.
+func makePointerSampler(
+    rect: CGRect,
+    tracker: WindowBoundsTracker? = nil,
+    mainHeight: @escaping () -> CGFloat = { CGDisplayBounds(CGMainDisplayID()).height },
+    onWidthChange: @escaping (CGFloat) -> Void = { _ in }
+) -> (_ location: CGPoint, _ timestamp: TimeInterval, _ force: Bool) -> (x: Double, y: Double) {
+    var lastWidth = rect.width
+    return { location, timestamp, force in
+        let activeRect = tracker?.currentRect(at: timestamp, force: force) ?? rect
+        if activeRect.width != lastWidth {
+            lastWidth = activeRect.width
+            onWidthChange(lastWidth)
+        }
+        return normalizedPointer(location, display: activeRect, mainHeight: mainHeight())
+    }
+}
+
 /// Tracks a recorded window's live screen bounds in global top-left Quartz coordinates so moving or resizing the window
 /// during recording keeps normalized pointer coordinates aligned. Throttles WindowServer queries and falls back to the
 /// last known frame if the lookup returns nil.
@@ -773,7 +792,7 @@ final class Recorder: ObservableObject {
             guard let size = feed?.size ?? sending else { throw RecorderError.noDevice }
 
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let project = try LocalProject.create(in: folder, at: Date())
+            let project = try LocalProject.create(in: folder, at: Date(), workspace: setup.workspace)
             made.project = project
             let capture = try Capture(file: project.screenURL, width: size.width, height: size.height,
                                       mic: micDevice != nil, system: setup.systemAudio, soundName: source.isDevice ? "device" : "system")
@@ -887,18 +906,17 @@ final class Recorder: ObservableObject {
 
     private func watchPointer(_ capture: AnyObject, rect: CGRect, windowID: CGWindowID? = nil, folder: URL) {
         guard #available(macOS 15.0, *), let capture = capture as? Capture else { return }
-        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
-        var lastWidth = rect.width
-        capture.setPointScale(pointsWide: lastWidth)
+        capture.setPointScale(pointsWide: rect.width)
         let tracker = windowID.map { WindowBoundsTracker(windowID: $0, initial: rect) }
         let cursors = CursorLog(folder: folder)
+        let sample = makePointerSampler(
+            rect: rect,
+            tracker: tracker,
+            mainHeight: { CGDisplayBounds(CGMainDisplayID()).height },
+            onWidthChange: { capture.setPointScale(pointsWide: $0) }
+        )
         let handle = { [weak self] (event: NSEvent) in
-            let activeRect = tracker?.currentRect(at: event.timestamp, force: event.type != .mouseMoved) ?? rect
-            if activeRect.width != lastWidth {
-                lastWidth = activeRect.width
-                capture.setPointScale(pointsWide: lastWidth)
-            }
-            let p = normalizedPointer(NSEvent.mouseLocation, display: activeRect, mainHeight: mainHeight)
+            let p = sample(NSEvent.mouseLocation, event.timestamp, event.type != .mouseMoved)
             let own = self?.ownWindows() ?? []
             capture.note(x: p.x, y: p.y, click: logsClick(event.type, on: event.window, own: own),
                          release: logsRelease(event.type, on: event.window, own: own), at: event.timestamp)
@@ -909,7 +927,7 @@ final class Recorder: ObservableObject {
                                            .leftMouseUp, .rightMouseUp]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handle) { monitors.append(global) }
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { handle($0); return $0 }) { monitors.append(local) }
-        let start = normalizedPointer(NSEvent.mouseLocation, display: rect, mainHeight: mainHeight)
+        let start = normalizedPointer(NSEvent.mouseLocation, display: rect, mainHeight: CGDisplayBounds(CGMainDisplayID()).height)
         capture.note(x: start.x, y: start.y, click: false)   // where it starts
     }
 
@@ -975,6 +993,7 @@ final class Recorder: ObservableObject {
                 }
                 try project.writeEvents(JSONEncoder().encode(events))
                 let duration = try await AVURLAsset(url: project.screenURL).load(.duration)
+                if project.workspace == nil { project.workspace = setup.workspace }
                 try project.markReady(durationMs: Int(duration.seconds * 1000), width: events.width, height: events.height,
                                       tracks: events.audio, camera: hasCamera)
                 try? await project.writeThumb(from: project.screenURL)
@@ -1033,9 +1052,16 @@ final class Recorder: ObservableObject {
     // MARK: after the recording
 
     private func showPreview(_ project: LocalProject, on screen: NSScreen, near recorded: CGRect?) {
+        var current = project
+        let keepWorkspace = { [weak self] (workspace: String?) in
+            guard let workspace, workspace != current.workspace else { return }
+            try? current.setWorkspace(workspace)
+            self?.onRecordingsChanged?()
+        }
         RecordingPreview.show(project, on: screen, near: recorded, actions: .init(
             edit: { [weak self] workspace in
                 RecordingPreview.close()
+                keepWorkspace(workspace)
                 // the editor opens in the picked workspace, so its Share sends there (src/lib/workspace.ts openedIn)
                 let ws = workspace?.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "-_")))
                 self?.openPage?("/record/\(project.id)" + (ws.map { "?ws=\($0)" } ?? ""))
@@ -1045,7 +1071,10 @@ final class Recorder: ObservableObject {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.writeObjects([project.screenURL as NSURL])
             },
-            share: { [weak self] destination, workspace in Task { await self?.share(project, to: destination, in: workspace) } },
+            share: { [weak self] destination, workspace in
+                keepWorkspace(workspace)
+                Task { await self?.share(project, to: destination, in: workspace) }
+            },
             reveal: { NSWorkspace.shared.activateFileViewerSelecting([project.screenURL]) },
             discard: { [weak self] in self?.delete(project) }))
         // the toolbar's pick, shown again; asked afresh only when the toolbar never got the list

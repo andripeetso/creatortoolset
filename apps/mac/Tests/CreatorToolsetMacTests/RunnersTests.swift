@@ -1,3 +1,4 @@
+import CreatorToolsetShared
 import Foundation
 import XCTest
 @testable import CreatorToolsetMac
@@ -266,5 +267,82 @@ final class RunnersTests: XCTestCase {
         XCTAssertFalse(sw.aiOn(for: stagingPort))
         XCTAssertTrue(sw.aiOn("staging.example.com"))
     }
+
+    func testHostPortScopingIsolatesDeviceVaultLocationAgentsAndWantedRunners() throws {
+        let suite = "com.creatortoolset.mac.tests.hostport.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let service = "com.creatortoolset.mac.tests.vault.\(UUID().uuidString)"
+        let local = try XCTUnwrap(URL(string: "http://127.0.0.1:43128"))
+        let tunnel = try XCTUnwrap(URL(string: "http://127.0.0.1:8080"))
+        let extraLocalPort = try XCTUnwrap(URL(string: "http://127.0.0.1:9090"))
+        let singlePort = try XCTUnwrap(URL(string: "https://tinyacrobatics.example:8443"))
+        defer {
+            isolatedDefaults.removePersistentDomain(forName: suite)
+            for key in ["127.0.0.1", "127.0.0.1:43128", "127.0.0.1:8080", "127.0.0.1:9090", "tinyacrobatics.example", "tinyacrobatics.example:8443"] {
+                DeviceVault.remove(for: key, service: service)
+            }
+        }
+
+        // 1. Separate tokens and device IDs for two servers on the same host with different ports.
+        let multiHostList = [local, tunnel, extraLocalPort]
+        XCTAssertTrue(DeviceVault.save("tok-local", for: local, service: service))
+        XCTAssertTrue(DeviceVault.save("tok-tunnel", for: tunnel, service: service))
+        XCTAssertTrue(DeviceVault.save("tok-legacy-bare", for: "127.0.0.1", service: service))
+        DeviceVault.setDeviceID("dev-local", for: local, among: multiHostList, defaults: isolatedDefaults)
+        DeviceVault.setDeviceID("dev-tunnel", for: tunnel, among: multiHostList, defaults: isolatedDefaults)
+        isolatedDefaults.set("dev-legacy-bare", forKey: "deviceID.127.0.0.1")
+
+        XCTAssertEqual(DeviceVault.token(for: local, among: multiHostList, service: service), "tok-local")
+        XCTAssertEqual(DeviceVault.token(for: tunnel, among: multiHostList, service: service), "tok-tunnel")
+        XCTAssertNil(DeviceVault.token(for: extraLocalPort, among: multiHostList, service: service),
+                     "ambiguous multi-port host must not inherit bare-host token")
+        XCTAssertEqual(DeviceVault.deviceID(for: local, among: multiHostList, defaults: isolatedDefaults), "dev-local")
+        XCTAssertEqual(DeviceVault.deviceID(for: tunnel, among: multiHostList, defaults: isolatedDefaults), "dev-tunnel")
+        XCTAssertNil(DeviceVault.deviceID(for: extraLocalPort, among: multiHostList, defaults: isolatedDefaults))
+        XCTAssertTrue(DeviceVault.hasToken(forHostKey: "127.0.0.1:8080", service: service))
+        XCTAssertFalse(DeviceVault.hasToken(forHostKey: "127.0.0.1:9090", service: service))
+
+        // 2. Unambiguous single-port legacy bare-host entries migrate cleanly to host:port.
+        XCTAssertTrue(DeviceVault.save("tok-single", for: "tinyacrobatics.example", service: service))
+        isolatedDefaults.set("dev-single", forKey: "deviceID.tinyacrobatics.example")
+        DeviceVault.migrateUnambiguousLegacyHosts(for: [singlePort], service: service, defaults: isolatedDefaults)
+        XCTAssertNil(DeviceVault.token(for: "tinyacrobatics.example", service: service))
+        XCTAssertEqual(DeviceVault.token(for: "tinyacrobatics.example:8443", service: service), "tok-single")
+        XCTAssertNil(isolatedDefaults.string(forKey: "deviceID.tinyacrobatics.example"))
+        XCTAssertEqual(isolatedDefaults.string(forKey: "deviceID.tinyacrobatics.example:8443"), "dev-single")
+
+        // 3. `isLocalServerHostKey` and `wantedRunnerURLs` distinguish bundled local server from tunneled port on 127.0.0.1.
+        XCTAssertTrue(isLocalServerHostKey("127.0.0.1:43128", localURL: local))
+        XCTAssertFalse(isLocalServerHostKey("127.0.0.1:8080", localURL: local))
+        var sw = HostSwitches(defaults: isolatedDefaults, paired: [])
+        sw.set(for: local, true)
+        sw.set(for: tunnel, true)
+        let whileLocalStopped = wantedRunnerURLs(
+            listed: [local, tunnel],
+            switches: sw,
+            localURL: local,
+            localRunning: false,
+            token: { DeviceVault.token(for: $0, among: [local, tunnel], service: service) }
+        )
+        XCTAssertEqual(Set(whileLocalStopped.keys), ["127.0.0.1:8080"])
+        let whileLocalRunning = wantedRunnerURLs(
+            listed: [local, tunnel],
+            switches: sw,
+            localURL: local,
+            localRunning: true,
+            token: { DeviceVault.token(for: $0, among: [local, tunnel], service: service) }
+        )
+        XCTAssertEqual(Set(whileLocalRunning.keys), ["127.0.0.1:43128", "127.0.0.1:8080"])
+
+        // 4. `LocationAgents` keys agents by host:port and only disables watching on the bundled local server's exact host:port.
+        let agents = LocationAgents()
+        defer { agents.stopAll() }
+        agents.configureForTesting(servers: { [local, tunnel] }, local: { local })
+        agents.poke { url, all in DeviceVault.token(for: url, among: all, service: service) }
+        XCTAssertEqual(Set(agents.agents.keys), ["127.0.0.1:43128", "127.0.0.1:8080"])
+        XCTAssertEqual(agents.agents["127.0.0.1:43128"]?.watching, false)
+        XCTAssertEqual(agents.agents["127.0.0.1:8080"]?.watching, true)
+    }
 }
+
 

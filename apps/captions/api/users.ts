@@ -479,15 +479,17 @@ export interface AiKey {
 const OAUTH_KEY_MS = 90 * 24 * 3600_000;
 
 /** A new Full key for one AI app (`name` is what the page lists, e.g. "Claude Code"); shown once, stored hashed. */
-export function newAiKey(user: UserRecord, name: string, oauth = false): { id: string; key: string } {
+export function newAiKey(user: UserRecord, name: string, oauth = false, replaceKeyId?: string): { id: string; key: string } {
   const key = `ctk_${randomBytes(24).toString("hex")}`;
   const id = randomBytes(6).toString("hex");
   const norm = name.trim().slice(0, 60).trim() || "AI app";
-  const same = (k: AiKey) => k.name === norm && !!k.oauth === oauth;
-  // Install: a key of the same name that was never used is one whose command was not run (asked for twice), it goes.
-  // A sign-in: connecting the app again replaces its key, so no old one stays working out of sight.
-  const kept = (user.aiKeys ?? []).filter((k) => !same(k) || (!oauth && k.usedAt));
   const now = Date.now();
+  const same = (k: AiKey) => k.name === norm && !!k.oauth === oauth;
+  // Install / sign-in: an unused (or expired) key of the same name goes; active used keys on other devices stay unless rotated by replaceKeyId.
+  const kept =
+    replaceKeyId !== undefined
+      ? (user.aiKeys ?? []).filter((k) => k.id !== replaceKeyId)
+      : (user.aiKeys ?? []).filter((k) => !same(k) || (Boolean(k.usedAt) && (!k.expires || k.expires > now)));
   user.aiKeys = [...kept, { id, name: norm, hash: sha256(key), at: now, last4: key.slice(-4), ...(oauth ? { oauth: true as const, expires: now + OAUTH_KEY_MS } : {}) }];
   persist();
   return { id, key };

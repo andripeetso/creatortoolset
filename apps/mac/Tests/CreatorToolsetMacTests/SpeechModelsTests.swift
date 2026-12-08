@@ -565,6 +565,105 @@ final class SpeechModelsTests: XCTestCase {
         let dedicatedUnloaded = await dedicated.unloaded
         XCTAssertTrue(dedicatedUnloaded, "dedicated transcriber is unloaded on pressure and completion")
     }
+
+    func testProxyCacheRejectsZeroByteFilesInvalid206ContentRangeAndTruncatedBodiesAndCancelsTranscript() async throws {
+        let dir = testFolder("speech-proxy-guards")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let proxies = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
+
+        let payload = Data((0..<2048).map { UInt8(($0 * 7) & 0xFF) })
+        let speech = SpeechLink(claim: { [:] }, answered: { _, _ in false }, transcribe: { _, _, _, _ in ([], nil) })
+
+        // 1. A 0-byte cached proxy file when expected size is unknown (`proxy: "0"`) is evicted and re-downloaded.
+        let zeroCached = proxies.appendingPathComponent("v_zero.mp4")
+        try Data().write(to: zeroCached)
+        let goodSite = FakeSite()
+        goodSite.answer = { _ in (200, "") }
+        goodSite.bytes = { _ in payload }
+        let zeroJob = TranscribeJob(
+            api: DeviceAPI(base: goodSite.url, token: "ctd_test"),
+            step: EditorJob(id: 21, kind: transcribeKind, options: ["version": "v_zero", "proxy": "0"]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        let refreshedURL = try XCTUnwrap(zeroJob.ownCopy("/api/devices/relay/transcribe/21"))
+        XCTAssertEqual(try Data(contentsOf: refreshedURL), payload)
+        XCTAssertEqual(goodSite.requests.count, 1)
+
+        // 2. HTTP 206 with missing or mismatched Content-Range discards .part and retries from byte 0 without Range;
+        //    if a 206 still lacks a valid Content-Range at offset 0, the download fails rather than caching corrupt bytes.
+        let mismatchRetrySite = FakeSite()
+        mismatchRetrySite.answer = { req in
+            req.headers["range"] != nil ? (206, "") : (200, "")
+        }
+        mismatchRetrySite.responseHeaders = { req in
+            req.headers["range"] != nil ? ["Content-Range": "bytes 0-\(payload.count - 1)/\(payload.count)"] : [:]
+        }
+        mismatchRetrySite.bytes = { _ in payload }
+        try Data(payload[..<512]).write(to: proxies.appendingPathComponent("v_mismatch_retry.mp4.part"))
+        let retryJob = TranscribeJob(
+            api: DeviceAPI(base: mismatchRetrySite.url, token: "ctd_test"),
+            step: EditorJob(id: 22, kind: transcribeKind, options: ["version": "v_mismatch_retry", "proxy": String(payload.count)]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        let retriedURL = try XCTUnwrap(retryJob.ownCopy("/api/devices/relay/transcribe/22"))
+        XCTAssertEqual(try Data(contentsOf: retriedURL), payload)
+        XCTAssertEqual(mismatchRetrySite.requests.count, 2)
+        XCTAssertNotNil(mismatchRetrySite.requests.first?.headers["range"])
+        XCTAssertNil(mismatchRetrySite.requests.last?.headers["range"])
+
+        let alwaysBad206 = FakeSite()
+        alwaysBad206.answer = { _ in (206, "") }
+        alwaysBad206.bytes = { _ in Data(payload[..<512]) }
+        let bad206Job = TranscribeJob(
+            api: DeviceAPI(base: alwaysBad206.url, token: "ctd_test"),
+            step: EditorJob(id: 23, kind: transcribeKind, options: ["version": "v_bad206", "proxy": "0"]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        XCTAssertThrowsError(try bad206Job.ownCopy("/api/devices/relay/transcribe/23"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: proxies.appendingPathComponent("v_bad206.mp4").path))
+
+        // 3. Unknown proxy size (`proxy: "0"`) rejects truncated responses shorter than Content-Length.
+        let truncSite = FakeSite()
+        truncSite.answer = { _ in (200, "") }
+        truncSite.responseHeaders = { _ in ["Content-Length": "\(payload.count)"] }
+        truncSite.bytes = { _ in Data(payload[..<400]) }
+        let truncJob = TranscribeJob(
+            api: DeviceAPI(base: truncSite.url, token: "ctd_test"),
+            step: EditorJob(id: 24, kind: transcribeKind, options: ["version": "v_trunc", "proxy": "0"]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        XCTAssertThrowsError(try truncJob.ownCopy("/api/devices/relay/transcribe/24"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: proxies.appendingPathComponent("v_trunc.mp4").path))
+
+        // 4. `runCancellableTranscript` cancels an in-flight detached transcription task as soon as `halt()` turns true.
+        let halted = LockedFlag()
+        let entered = DispatchSemaphore(value: 0)
+        let toggler = Task.detached {
+            entered.wait()
+            try? await Task.sleep(for: .milliseconds(30))
+            halted.set()
+        }
+        do {
+            _ = try await SpeechModels.runCancellableTranscript(halt: { halted.value }) {
+                entered.signal()
+                try await Task.sleep(for: .seconds(10))
+                return ([HeardWord(text: "late", start: 0, end: 1)], "en")
+            }
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        await toggler.value
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {
@@ -750,11 +849,17 @@ final class TranscriptSoundTests: XCTestCase {
         let half = fullPayload.count / 2
         let speech = SpeechLink(claim: { [:] }, answered: { _, _ in false }, transcribe: { _, _, _, _ in ([], nil) })
 
-        // 1. Pre-existing .part file resumes via HTTP Range and 206 Partial Content.
+        // 1. Pre-existing .part file resumes via HTTP Range and 206 Partial Content with matching Content-Range.
         let resumeSite = FakeSite()
         resumeSite.answer = { req in
             if req.headers["range"] == "bytes=\(half)-" { return (206, "") }
             return (200, "")
+        }
+        resumeSite.responseHeaders = { req in
+            if req.headers["range"] == "bytes=\(half)-" {
+                return ["Content-Range": "bytes \(half)-\(fullPayload.count - 1)/\(fullPayload.count)"]
+            }
+            return [:]
         }
         resumeSite.bytes = { req in
             if req.headers["range"] == "bytes=\(half)-" { return Data(fullPayload[half...]) }
@@ -805,4 +910,3 @@ final class TranscriptSoundTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: cancelPart), partialBytes, "cancelled download must preserve .part for resume")
     }
 }
-

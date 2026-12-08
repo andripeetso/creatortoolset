@@ -325,5 +325,51 @@ final class MuseTests: XCTestCase {
         let done = failed.feed(#"{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"\#(failed.session)","terminal":"failed","reason":"boom"}}"#)
         XCTAssertTrue(done.contains { if case .result = $0 { return true }; return false })
     }
+
+    func testTruncatedMultibyteAgentMessageUsesUTF8ByteOffsetsAndGuardsBufferOverwrite() throws {
+        // 1. Multi-byte UTF-8 pagination uses `utf8.count` (not character count) on both initial and follow-up `item/read`.
+        var s = stream()
+        let prefix = "Tiny 🎪✨"
+        let fullFirst = "Tiny 🎪✨ café "
+        let restOfFirstAndSecond = " café — encore 🚀"
+        XCTAssertNotEqual(prefix.count, prefix.utf8.count)
+        XCTAssertNotEqual((prefix + restOfFirstAndSecond).count, (prefix + restOfFirstAndSecond).utf8.count)
+
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"\#(s.session)","item":{"itemId":"m_utf8","kind":"agentMessage","text":""}}}"#)
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"\#(s.session)","itemId":"m_utf8","field":"text","delta":"\#(fullFirst)"}}"#)
+        // Completed payload is truncated at `prefix`: `s.text` keeps `fullFirst` and requests `item/read` at `prefix.utf8.count`.
+        let completedUpdates = s.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(s.session)","item":{"itemId":"m_utf8","kind":"agentMessage","status":"completed","truncated":true,"text":"\#(prefix)"}}}"#)
+        XCTAssertEqual(s.text, fullFirst)
+        let req1 = try XCTUnwrap(written(completedUpdates).first)
+        XCTAssertEqual(req1["method"] as? String, "item/read")
+        let rpc1 = try XCTUnwrap(req1["id"] as? Int)
+        let params1 = try XCTUnwrap(req1["params"] as? [String: Any])
+        XCTAssertEqual(params1["offset"] as? Int, prefix.utf8.count)
+
+        // Page 1 extends past `fullFirst`; `s.text` updates and next `item/read` uses `(prefix + restOfFirstAndSecond).utf8.count`.
+        let page1Updates = s.feed(#"{"jsonrpc":"2.0","id":\#(rpc1),"result":{"text":"\#(restOfFirstAndSecond)","hasMore":true}}"#)
+        let combined = prefix + restOfFirstAndSecond
+        XCTAssertEqual(s.text, combined)
+        let req2 = try XCTUnwrap(written(page1Updates).first)
+        let rpc2 = try XCTUnwrap(req2["id"] as? Int)
+        let params2 = try XCTUnwrap(req2["params"] as? [String: Any])
+        XCTAssertEqual(params2["offset"] as? Int, combined.utf8.count)
+
+        _ = s.feed(#"{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"\#(s.session)","terminal":"completed"}}"#)
+        let page2Updates = s.feed(#"{"jsonrpc":"2.0","id":\#(rpc2),"result":{"text":"!","hasMore":false}}"#)
+        XCTAssertEqual(s.text, combined + "!")
+        XCTAssertTrue(page2Updates.contains(.result))
+
+        // 2. Non-prefix `said` / `buffer` never overwrites accumulated streamed deltas even when longer than `text`.
+        var guarded = stream()
+        _ = guarded.feed(#"{"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"\#(guarded.session)","item":{"itemId":"m_guard","kind":"agentMessage","text":""}}}"#)
+        _ = guarded.feed(#"{"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"\#(guarded.session)","itemId":"m_guard","field":"text","delta":"real streamed answer"}}"#)
+        let guardReq = guarded.feed(#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"\#(guarded.session)","item":{"itemId":"m_guard","kind":"agentMessage","status":"completed","truncated":true,"text":"[summary]"}}}"#)
+        XCTAssertEqual(guarded.text, "real streamed answer")
+        let guardRpc = try XCTUnwrap(written(guardReq).first?["id"] as? Int)
+        _ = guarded.feed(#"{"jsonrpc":"2.0","id":\#(guardRpc),"result":{"text":" non-prefix continuation longer than deltas","hasMore":false}}"#)
+        XCTAssertEqual(guarded.text, "real streamed answer", "non-prefix paginated buffer must not clobber streamed deltas")
+    }
 }
+
 

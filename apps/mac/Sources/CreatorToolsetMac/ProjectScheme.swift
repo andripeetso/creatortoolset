@@ -97,8 +97,16 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         LocalMediaServer.shared.invalidateCache()
     }
 
-    /// Clears this scheme's cached gate decisions immediately.
+    struct RefreshedGate {
+        let root: URL
+        let granted: [String]
+        let cache: String?
+        let gen: UInt64
+    }
+
+    /// Clears this scheme's cached gate decisions immediately and invalidates in-flight async gate checks.
     func invalidateGateCache() {
+        Self.invalidateGateCache()
         passedLock.withLock { passed.removeAll() }
     }
 
@@ -185,7 +193,6 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         let gen = Self.currentGateGeneration
         if let key, let hit = passedLock.withLock({ passed[key] }), hit.gen == gen, CFAbsoluteTimeGetCurrent() - hit.at < gateKept {
             let range = request.value(forHTTPHeaderField: "Range")
-            nonisolated(unsafe) let webView = webView
             ioQueue.addOperation {
                 if self.stream(URL(fileURLWithPath: hit.real), type: hit.type, url, range: range, task: task, only: hit) { return }
                 // not that file any more: forgotten, and the request starts again at the gate (if WebKit still wants it)
@@ -194,11 +201,12 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
             }
             return
         }
-        let (root, granted, cache) = MainActor.assumeIsolated { (self.root(), self.granted(webView.url, workspace), ProxyCache.allowed(page: webView.url)) }
+        let pageAtStart = webView.url
+        let (root, granted, cache) = MainActor.assumeIsolated { (self.root(), self.granted(pageAtStart, workspace), ProxyCache.allowed(page: pageAtStart)) }
         // the account may be unknown (no places check ran yet) or another one (signed in again in this window): a refused
         // file in its server's proxy cache asks the page's server for its account once, then is judged again
         let store = webView.configuration.websiteDataStore.httpCookieStore
-        let ask = webView.url.flatMap { page -> (() async -> String?)? in
+        let ask = pageAtStart.flatMap { page -> (() async -> String?)? in
             guard let path = MediaFiles.path(from: url), ProxyCache.holds(path, page: page) else { return nil }
             return {
                 await ProxyCache.allowed(page: page) { @MainActor in
@@ -207,11 +215,27 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 }
             }
         }
+        var refreshAfterAsk: (@MainActor () -> RefreshedGate?)?
+        if ask != nil {
+            let startServerKey = MediaFiles.serverKey(pageAtStart)
+            let weakView = WeakWebView(value: webView)
+            refreshAfterAsk = { [weak self] in
+                guard let self, let currentView = weakView.value else { return nil }
+                let currentPage = currentView.url
+                guard MediaFiles.serverKey(currentPage) == startServerKey else { return nil }
+                return RefreshedGate(
+                    root: self.root(),
+                    granted: self.granted(currentPage, workspace),
+                    cache: ProxyCache.allowed(page: currentPage),
+                    gen: Self.currentGateGeneration
+                )
+            }
+        }
         let method = request.httpMethod
         let range = request.value(forHTTPHeaderField: "Range")
         ioQueue.addOperation {
             self.serve(url, method: method, range: range,
-                       root: root, granted: granted, cache: cache, ask: ask, key: key, gen: gen, task: task)
+                       root: root, granted: granted, cache: cache, ask: ask, refreshAfterAsk: refreshAfterAsk, key: key, gen: gen, task: task)
         }
     }
 
@@ -273,7 +297,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     }
 
     func serve(_ url: URL, method: String?, range: String?, root: URL, granted: [String], cache: String?,
-                       ask: (() async -> String?)? = nil, key: String? = nil, gen: UInt64 = ProjectScheme.currentGateGeneration, task: WKURLSchemeTask) {
+               ask: (() async -> String?)? = nil,
+               refreshAfterAsk: (@MainActor () -> RefreshedGate?)? = nil,
+               key: String? = nil, gen: UInt64 = ProjectScheme.currentGateGeneration, task: WKURLSchemeTask) {
         guard isLive(task) else { return }
         if method == "OPTIONS" { return reply(task, url, 204) }
         guard method == "GET" || method == "HEAD" else { return reply(task, url, 405, ["Allow": "GET, HEAD, OPTIONS"]) }
@@ -285,11 +311,26 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 // the page marks a refused file bad for good, so the account is asked before answering (off this thread);
                 // the second try has no `ask`, so a file still refused is answered with its real status (403 or 415)
                 nonisolated(unsafe) let task = task   // only answered through deliver, on the main thread
+                nonisolated(unsafe) let askFn = ask!
+                nonisolated(unsafe) let refreshFn = refreshAfterAsk
                 Task {
-                    let cache = await ask!()
-                    let nextGen = Self.currentGateGeneration
+                    let askedCache = await askFn()
+                    let refreshed: RefreshedGate? = await MainActor.run {
+                        if let refreshFn {
+                            return refreshFn()
+                        }
+                        let currentGen = Self.currentGateGeneration
+                        guard currentGen == gen else { return nil }
+                        return RefreshedGate(root: root, granted: granted, cache: askedCache, gen: currentGen)
+                    }
+                    guard let refreshed else {
+                        self.ioQueue.addOperation { self.reply(task, url, 403) }
+                        return
+                    }
                     self.ioQueue.addOperation {
-                        self.serve(url, method: method, range: range, root: root, granted: granted, cache: cache, key: key, gen: nextGen, task: task)
+                        self.serve(url, method: method, range: range,
+                                   root: refreshed.root, granted: refreshed.granted, cache: refreshed.cache,
+                                   key: key, gen: refreshed.gen, task: task)
                     }
                 }
                 return
@@ -480,4 +521,8 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         all.merge(headers) { _, new in new }
         return HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: all)!
     }
+}
+
+private struct WeakWebView: @unchecked Sendable {
+    weak var value: WKWebView?
 }

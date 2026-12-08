@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Device } from "../contracts/providers";
-import { isOnline, listDevices } from "./lib/devices";
+import { canClaimFor, deviceOf, devicesForActor, isOnline, listDevices } from "./lib/devices";
 import { wellFormed } from "./lib/mac-claude";
 
 /**
@@ -22,22 +22,37 @@ export const SOURCE_CACHE_MAX_ENTRIES = 256;
 export const SOURCE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const DISK_REF_MAX_ENTRIES = 1024;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const SHA256_REF_RE = /^sha256:([0-9a-f]{64})$/;
 
-interface MemoryBlob {
-  text: string;
-  bytes: number;
+interface StoredClaim {
+  actor: string;
+  workspaceId?: string | null;
+  workspaceIds?: string[];
+}
+
+interface BlobAuth {
   owners: Set<string>;
   deviceIds: Set<string>;
+  claims: Map<string, StoredClaim>;
+}
+
+interface MemoryBlob extends BlobAuth {
+  text: string;
+  bytes: number;
   filePath?: string;
 }
 
-interface DiskRef {
+interface DiskRef extends BlobAuth {
   filePath: string;
-  owners: Set<string>;
-  deviceIds: Set<string>;
 }
 
-export interface SourceEncodeContext {
+export interface SourceCachePoolOpts {
+  workspaceId?: string | null;
+  workspaceIds?: ReadonlyArray<string | null | undefined>;
+  candidateDeviceIds?: Iterable<string>;
+}
+
+export interface SourceEncodeContext extends SourceCachePoolOpts {
   owner: string;
   deviceId?: string;
   fixed?: boolean;
@@ -45,7 +60,7 @@ export interface SourceEncodeContext {
   minBytes?: number;
 }
 
-export interface SourcesEncodeContext {
+export interface SourcesEncodeContext extends SourceCachePoolOpts {
   owner: string;
   deviceId?: string;
   fixed?: boolean;
@@ -70,15 +85,30 @@ export function deviceSupportsSourceCache(deviceId: string | undefined): boolean
 
 /**
  * True when a Workshop Mac call may safely send `"sha256:<hex>"` references instead of inline text.
- * Requires the targeted device to advertise `blobs: true`. When fallback to another of `owner`'s
- * online devices is allowed (`!fixed`), also verifies that no other online device of `owner`
- * lacks `blobs: true`, guaranteeing older Mac apps never receive an unresolved hash reference.
+ * Requires the targeted device to advertise `blobs: true`. When fallback to another online device is
+ * allowed (`!fixed`), also verifies that every online candidate device (personal or shared workspace
+ * pool) supports `blobs: true`, guaranteeing older Mac apps never receive an unresolved hash reference.
  */
-export function canUseSourceCache(owner: string, deviceId?: string, fixed = false): boolean {
+export function canUseSourceCache(owner: string, deviceId?: string, fixed = false, pool?: SourceCachePoolOpts): boolean {
   if (!deviceId || !deviceSupportsSourceCache(deviceId)) return false;
   if (fixed) return true;
+  const seen = new Set<string>([deviceId]);
+  const checkOnline = (id: string): boolean => {
+    if (!id || seen.has(id)) return true;
+    seen.add(id);
+    return !isOnline(id) || deviceSupportsSourceCache(id);
+  };
+  if (pool?.candidateDeviceIds) {
+    for (const id of pool.candidateDeviceIds) {
+      if (!checkOnline(id)) return false;
+    }
+  }
+  const wsTarget = pool?.workspaceIds ?? pool?.workspaceId;
+  for (const d of devicesForActor(owner, wsTarget, (x) => x.id !== deviceId && isOnline(x.id))) {
+    if (!checkOnline(d.id)) return false;
+  }
   for (const d of listDevices((x) => x.owner === owner && x.id !== deviceId && isOnline(x.id))) {
-    if (!deviceSupportsSourceCache(d.id)) return false;
+    if (!checkOnline(d.id)) return false;
   }
   return true;
 }
@@ -106,6 +136,29 @@ function touchDiskRef(sha: string, ref: DiskRef): void {
   }
 }
 
+function recordBlobAuth(
+  target: BlobAuth,
+  meta: { owner: string } & SourceCachePoolOpts & { deviceId?: string },
+): void {
+  target.owners.add(meta.owner);
+  if (meta.deviceId) target.deviceIds.add(meta.deviceId);
+  if (meta.candidateDeviceIds) {
+    for (const id of meta.candidateDeviceIds) {
+      if (id) target.deviceIds.add(id);
+    }
+  }
+  const wsIds = (meta.workspaceIds ?? []).filter((x): x is string => typeof x === "string" && x.length > 0);
+  const wsId = typeof meta.workspaceId === "string" && meta.workspaceId.length > 0 ? meta.workspaceId : null;
+  const key = `${meta.owner}\0${wsId ?? ""}\0${wsIds.join(",")}`;
+  if (!target.claims.has(key)) {
+    target.claims.set(key, {
+      actor: meta.owner,
+      ...(wsId ? { workspaceId: wsId } : {}),
+      ...(wsIds.length ? { workspaceIds: wsIds } : {}),
+    });
+  }
+}
+
 /** Enforces bounded LRU limits (`maxEntries`, `maxBytes`) on the in-memory source cache. */
 export function trimWorkshopSourceCache(maxEntries = SOURCE_CACHE_MAX_ENTRIES, maxBytes = SOURCE_CACHE_MAX_BYTES): number {
   let evicted = 0;
@@ -123,37 +176,38 @@ export function trimWorkshopSourceCache(maxEntries = SOURCE_CACHE_MAX_ENTRIES, m
 /** Stores well-formed text in the bounded LRU cache and optional disk fallback map, returning its SHA-256 hex. */
 export function putWorkshopSourceBlob(
   text: string,
-  meta: { owner: string; deviceId?: string; filePath?: string },
+  meta: { owner: string; deviceId?: string; filePath?: string } & SourceCachePoolOpts,
   limits: { maxEntries?: number; maxBytes?: number } = {},
 ): string {
   const { sha, clean, bytes } = sourceContentSha256(text);
   const existing = memoryCache.get(sha);
   if (existing) {
-    existing.owners.add(meta.owner);
-    if (meta.deviceId) existing.deviceIds.add(meta.deviceId);
+    recordBlobAuth(existing, meta);
     if (meta.filePath) existing.filePath = meta.filePath;
     touchMemory(sha, existing);
   } else {
     const entry: MemoryBlob = {
       text: clean,
       bytes,
-      owners: new Set([meta.owner]),
-      deviceIds: new Set(meta.deviceId ? [meta.deviceId] : []),
+      owners: new Set(),
+      deviceIds: new Set(),
+      claims: new Map(),
       ...(meta.filePath ? { filePath: meta.filePath } : {}),
     };
+    recordBlobAuth(entry, meta);
     memoryCache.set(sha, entry);
     memoryBytes += bytes;
     trimWorkshopSourceCache(limits.maxEntries ?? SOURCE_CACHE_MAX_ENTRIES, limits.maxBytes ?? SOURCE_CACHE_MAX_BYTES);
   }
   if (meta.filePath) {
-    const ref = diskRefs.get(sha) ?? {
+    const ref: DiskRef = diskRefs.get(sha) ?? {
       filePath: meta.filePath,
       owners: new Set<string>(),
       deviceIds: new Set<string>(),
+      claims: new Map<string, StoredClaim>(),
     };
     ref.filePath = meta.filePath;
-    ref.owners.add(meta.owner);
-    if (meta.deviceId) ref.deviceIds.add(meta.deviceId);
+    recordBlobAuth(ref, meta);
     touchDiskRef(sha, ref);
   }
   return sha;
@@ -161,20 +215,29 @@ export function putWorkshopSourceBlob(
 
 /**
  * Encodes a single Workshop source text for a Mac relay request.
- * Returns `"sha256:<hex>"` when the device supports blob caching and the text meets `minBytes`,
- * or returns the original inline `text` verbatim for small texts and older Mac apps.
+ * Returns `"sha256:<hex>"` when the device pool supports blob caching and the text meets `minBytes`,
+ * or returns well-formed inline text for small texts and older Mac apps.
  */
 export function encodeSourceForMac(text: string, ctx: SourceEncodeContext): string {
+  if (!text) return text;
+  const clean = wellFormed(text);
   const minBytes = ctx.minBytes ?? SOURCE_CACHE_MIN_BYTES;
-  if (!text || Buffer.byteLength(text, "utf8") < minBytes) return text;
-  if (!canUseSourceCache(ctx.owner, ctx.deviceId, ctx.fixed)) return text;
-  const sha = putWorkshopSourceBlob(text, { owner: ctx.owner, deviceId: ctx.deviceId, filePath: ctx.filePath });
+  if (Buffer.byteLength(clean, "utf8") < minBytes) return clean;
+  if (!canUseSourceCache(ctx.owner, ctx.deviceId, ctx.fixed, ctx)) return clean;
+  const sha = putWorkshopSourceBlob(clean, {
+    owner: ctx.owner,
+    deviceId: ctx.deviceId,
+    filePath: ctx.filePath,
+    workspaceId: ctx.workspaceId,
+    workspaceIds: ctx.workspaceIds,
+    candidateDeviceIds: ctx.candidateDeviceIds,
+  });
   return `sha256:${sha}`;
 }
 
 /** Encodes a map of Workshop source files (`filename -> text`) using hash-negotiated caching when supported. */
 export function encodeSourcesForMac(files: Record<string, string>, ctx: SourcesEncodeContext): Record<string, string> {
-  if (!canUseSourceCache(ctx.owner, ctx.deviceId, ctx.fixed)) return files;
+  if (!canUseSourceCache(ctx.owner, ctx.deviceId, ctx.fixed, ctx)) return files;
   const out: Record<string, string> = {};
   for (const [name, text] of Object.entries(files)) {
     out[name] = encodeSourceForMac(text, {
@@ -183,13 +246,44 @@ export function encodeSourcesForMac(files: Record<string, string>, ctx: SourcesE
       fixed: ctx.fixed,
       filePath: ctx.filePaths?.get(name),
       minBytes: ctx.minBytes,
+      workspaceId: ctx.workspaceId,
+      workspaceIds: ctx.workspaceIds,
+      candidateDeviceIds: ctx.candidateDeviceIds,
     });
   }
   return out;
 }
 
-function authorizedFor(device: Pick<Device, "id" | "owner">, owners: ReadonlySet<string>, deviceIds: ReadonlySet<string>): boolean {
-  return deviceIds.has(device.id) || owners.has(device.owner);
+function authorizedFor(
+  device: Pick<Device, "id" | "owner" | "scope" | "workspaceIds">,
+  auth: { owners: ReadonlySet<string>; deviceIds: ReadonlySet<string>; claims: ReadonlyMap<string, StoredClaim> },
+): boolean {
+  if (auth.deviceIds.has(device.id) || auth.owners.has(device.owner)) return true;
+  const full = device.scope !== undefined ? device : (deviceOf(device.id) ?? device);
+  for (const claim of auth.claims.values()) {
+    if (canClaimFor(full, claim)) return true;
+  }
+  return false;
+}
+
+async function readBlobWithCheck(
+  sha: string,
+  allow: (auth: { owners: ReadonlySet<string>; deviceIds: ReadonlySet<string>; claims: ReadonlyMap<string, StoredClaim> }) => boolean,
+): Promise<string | null> {
+  const mem = memoryCache.get(sha);
+  if (mem) {
+    if (!allow(mem)) return null;
+    touchMemory(sha, mem);
+    return mem.text;
+  }
+  const ref = diskRefs.get(sha);
+  if (!ref || !allow(ref)) return null;
+  const raw = await readFile(ref.filePath, "utf-8").catch(() => null);
+  if (raw === null) return null;
+  const computed = sourceContentSha256(raw);
+  if (computed.sha !== sha) return null;
+  touchDiskRef(sha, ref);
+  return computed.clean;
 }
 
 /**
@@ -197,22 +291,63 @@ function authorizedFor(device: Pick<Device, "id" | "owner">, owners: ReadonlySet
  * Checks RAM first (updating LRU recency), then falls back to the verified on-disk source file
  * if the entry was evicted from memory. Returns `null` if unknown, unauthorized, or modified on disk.
  */
-export async function lookupWorkshopSourceBlob(device: Pick<Device, "id" | "owner">, sha: string): Promise<string | null> {
+export async function lookupWorkshopSourceBlob(
+  device: Pick<Device, "id" | "owner" | "scope" | "workspaceIds">,
+  sha: string,
+): Promise<string | null> {
   if (!SHA256_RE.test(sha)) return null;
-  const mem = memoryCache.get(sha);
-  if (mem) {
-    if (!authorizedFor(device, mem.owners, mem.deviceIds)) return null;
-    touchMemory(sha, mem);
-    return mem.text;
+  return readBlobWithCheck(sha, (auth) => authorizedFor(device, auth));
+}
+
+/**
+ * Prepares `files` right before `streamMac` dispatches to `targetDeviceId`:
+ * - Authorizes `targetDeviceId` on any referenced Workshop blob when `targetDeviceId` supports `blobs: true`.
+ * - Resolves `"sha256:<hex>"` back to inline well-formed text when `targetDeviceId` lacks `blobs: true`
+ *   (e.g. an older failover Mac that came online mid-request), preventing literal `"sha256:<hex>"` files.
+ */
+export async function prepareWorkshopFilesForMac(
+  files: Record<string, string> | undefined,
+  targetDeviceId: string | undefined,
+  ctx?: { actor?: string; sourceDeviceId?: string },
+): Promise<Record<string, string> | undefined> {
+  if (!files) return files;
+  const entries = Object.entries(files);
+  if (!entries.some(([, v]) => SHA256_REF_RE.test(v))) return files;
+  const targetDev = targetDeviceId ? deviceOf(targetDeviceId) : undefined;
+  const callerAllowed = (auth: { owners: ReadonlySet<string>; deviceIds: ReadonlySet<string>; claims: ReadonlyMap<string, StoredClaim> }): boolean =>
+    (!!ctx?.actor && auth.owners.has(ctx.actor)) ||
+    (!!ctx?.sourceDeviceId && auth.deviceIds.has(ctx.sourceDeviceId)) ||
+    (!!targetDev && authorizedFor(targetDev, auth));
+  if (deviceSupportsSourceCache(targetDeviceId)) {
+    if (targetDeviceId) {
+      for (const [, v] of entries) {
+        const sha = SHA256_REF_RE.exec(v)?.[1];
+        if (!sha) continue;
+        const mem = memoryCache.get(sha);
+        if (mem && callerAllowed(mem)) mem.deviceIds.add(targetDeviceId);
+        const ref = diskRefs.get(sha);
+        if (ref && callerAllowed(ref)) ref.deviceIds.add(targetDeviceId);
+      }
+    }
+    return files;
   }
-  const ref = diskRefs.get(sha);
-  if (!ref || !authorizedFor(device, ref.owners, ref.deviceIds)) return null;
-  const raw = await readFile(ref.filePath, "utf-8").catch(() => null);
-  if (raw === null) return null;
-  const computed = sourceContentSha256(raw);
-  if (computed.sha !== sha) return null;
-  touchDiskRef(sha, ref);
-  return computed.clean;
+  let changed = false;
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    const sha = SHA256_REF_RE.exec(v)?.[1];
+    if (!sha) {
+      out[k] = v;
+      continue;
+    }
+    const inline = await readBlobWithCheck(sha, callerAllowed);
+    if (inline !== null) {
+      out[k] = inline;
+      changed = true;
+    } else {
+      out[k] = v;
+    }
+  }
+  return changed ? out : files;
 }
 
 /** Current cache metrics for diagnostics and unit tests. */

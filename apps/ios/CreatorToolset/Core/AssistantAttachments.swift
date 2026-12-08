@@ -79,7 +79,7 @@ enum AssistantUpload {
         let partSize: Int
     }
 
-    private struct Parts: Decodable {
+    struct Parts: Decodable, Equatable {
         let partSize: Int
         let parts: [Int]
     }
@@ -150,43 +150,85 @@ enum AssistantUpload {
         } catch {
             throw Unreadable(name: file.lastPathComponent)
         }
+        return try await deliver(
+            total: total,
+            resuming: known,
+            parts: { id in
+                guard let asked = try await parts(of: id, api: api) else { return nil }
+                await AssistantTransfers.shared.note(id, partSize: asked.partSize, parts: asked.parts)
+                return asked
+            },
+            begin: { try await begin(file, name: name, api: api) },
+            rebind: { old, new in _ = try await api.send("/api/assistant/rebind", json: ["from": old, "to": new]) },
+            uploadPart: { id, partSize, n, sent in
+                // a debug build can go slowly, to watch a message wait for its video: -AssistantSlowParts <seconds>
+                if let pause = debugArg("AssistantSlowParts").flatMap(Double.init) { try await Task.sleep(for: .seconds(pause)) }
+                try await sendPart(.init(upload: id, number: n), of: file, total: total, partSize: partSize, api: api, sent: sent)
+            },
+            complete: { id in
+                _ = try await api.data(api.request("/api/assistant/files/\(id)/complete", method: "POST"), session: ToolsetAPI.slow)
+            },
+            cancelTransfers: { id in
+                await AssistantTransfers.shared.cancel(id)
+            },
+            begun: begun,
+            progress: progress
+        )
+    }
+
+    /// Drives the resume / complete / rebind-restart lifecycle for one file upload. If an active upload is swept
+    /// while parts are going up (`POST .../parts/:n` -> 409 "No upload in progress", followed by `POST .../complete`
+    /// -> 409 or 404 because no assembled file exists), cancels stale background tasks and restarts + rebinds once.
+    static func deliver(
+        total: Int,
+        resuming known: String?,
+        parts: (String) async throws -> Parts?,
+        begin: () async throws -> Started,
+        rebind: (String, String) async throws -> Void,
+        uploadPart: @escaping @Sendable (String, Int, Int, @escaping @Sendable (Int64) -> Void) async throws -> Void,
+        complete: (String) async throws -> Void,
+        cancelTransfers: (String) async -> Void = { _ in },
+        begun: @escaping @MainActor (String) -> Void,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> String {
         var have: Set<Int> = []
-        let started: Started
-        if let known, let parts = try await parts(of: known, api: api) {
-            started = Started(id: known, partSize: parts.partSize)
-            have = Set(parts.parts)
-            await AssistantTransfers.shared.note(known, partSize: parts.partSize, parts: parts.parts)
-        } else if let known, (try? await api.data(api.request("/api/assistant/files/\(known)/complete", method: "POST"),
-                                                      session: ToolsetAPI.slow)) != nil {
+        var started: Started
+        if let known, let existing = try await parts(known) {
+            started = Started(id: known, partSize: existing.partSize)
+            have = Set(existing.parts)
+        } else if let known, (try? await complete(known)) != nil {
             // it was up whole: only the answer was lost on the way
             progress(1)
             return known
         } else {
-            started = try await restartAndRebind(
-                from: known,
-                begin: { try await begin(file, name: name, api: api) },
-                rebind: { old, new in _ = try await api.send("/api/assistant/rebind", json: ["from": old, "to": new]) },
-                begun: begun
-            )
+            started = try await restartAndRebind(from: known, begin: begin, rebind: rebind, begun: begun)
         }
-        let base = "/api/assistant/files/\(started.id)"
-        let alreadyDone = have.reduce(0) { $0 + partLength($1, total: total, partSize: started.partSize) }
-        let missing = (1...max(1, partCount(total: total, partSize: started.partSize))).filter { !have.contains($0) }
-        try await uploadParts(
-            missing,
-            total: total,
-            partSize: started.partSize,
-            alreadyDone: alreadyDone,
-            concurrency: maxConcurrentParts,
-            progress: progress
-        ) { n, sent in
-            // a debug build can go slowly, to watch a message wait for its video: -AssistantSlowParts <seconds>
-            if let pause = debugArg("AssistantSlowParts").flatMap(Double.init) { try await Task.sleep(for: .seconds(pause)) }
-            try await sendPart(.init(upload: started.id, number: n), of: file, total: total, partSize: started.partSize, api: api, sent: sent)
+        var retried = false
+        while true {
+            let active = started
+            let alreadyDone = have.reduce(0) { $0 + partLength($1, total: total, partSize: active.partSize) }
+            let missing = (1...max(1, partCount(total: total, partSize: active.partSize))).filter { !have.contains($0) }
+            do {
+                try await uploadParts(
+                    missing,
+                    total: total,
+                    partSize: active.partSize,
+                    alreadyDone: alreadyDone,
+                    concurrency: maxConcurrentParts,
+                    progress: progress
+                ) { n, sent in
+                    try await uploadPart(active.id, active.partSize, n, sent)
+                }
+                try await complete(active.id)
+                progress(1)
+                return active.id
+            } catch let failure as ToolsetAPI.Failure where (failure.status == 404 || failure.status == 409) && !retried {
+                retried = true
+                await cancelTransfers(active.id)
+                started = try await restartAndRebind(from: active.id, begin: begin, rebind: rebind, begun: begun)
+                have = []
+            }
         }
-        _ = try await api.data(api.request("\(base)/complete", method: "POST"), session: ToolsetAPI.slow)
-        progress(1)
-        return started.id
     }
 
     /// Starts a fresh upload and, if replacing an upload id the server lost (`known`), rebinds any held

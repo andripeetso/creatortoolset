@@ -110,6 +110,7 @@ export function Stage({
   dropper,
   menu,
   keepRatio,
+  locked = false,
 }: {
   /** the frames as shown: one being dragged is its live self */
   pages: DesignPage[];
@@ -164,6 +165,8 @@ export function Stage({
   dropper: ((hex: string) => void) | null;
   /** the right-click menu's content */
   menu: ReactNode;
+  /** read-only viewer: aids show, ruler guides cannot be created or dragged */
+  locked?: boolean;
 }) {
   // a container opened (its layers are picked): the hands work on its layers as they lie in the frame, and what they
   // change goes back into it (tree.ts inScope, unscope in the page); every frame is still drawn whole
@@ -1131,7 +1134,9 @@ export function Stage({
           }}
         >
           <canvas ref={canvas} aria-label="The frames" className="pointer-events-none block h-full w-full" />
-          <Aids pages={pages} frames={fr} view={view} at={at} onCommit={onCommit} />
+          <div className={locked ? "contents [&_*]:!pointer-events-none" : "contents"} onPointerDownCapture={locked ? (e) => e.stopPropagation() : undefined}>
+            <Aids pages={pages} frames={fr} view={view} at={at} onCommit={locked ? () => {} : onCommit} />
+          </div>
           {pages.map((p, k) => !p.loose && (
             <button
               key={p.id}

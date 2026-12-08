@@ -276,6 +276,7 @@ enum PhoneMade {
         let feeding = ProxyFeeding(trackCount: allPairs.count)
         let context = FeedContext(reader: reader, writer: writer)
         var queues: [DispatchQueue] = []
+        var finishes: [@Sendable () -> Void] = []
 
         do {
             try Task.checkCancellation()
@@ -290,35 +291,44 @@ enum PhoneMade {
             for (index, pair) in allPairs.enumerated() {
                 let queue = DispatchQueue(label: "PhoneMade.proxy.\(index)", qos: .userInitiated)
                 queues.append(queue)
+                let finish: @Sendable (Error?) -> Void = { error in
+                    if !feeding.isTrackFinished(index), context.writer.status == .writing {
+                        pair.input.markAsFinished()
+                    }
+                    feeding.finishTrack(index, error: error)
+                }
+                finishes.append { finish(nil) }
                 pair.input.requestMediaDataWhenReady(on: queue) {
-                    if feeding.isTrackFinished(index) || feeding.isStopped {
-                        feeding.finishTrack(index)
+                    if feeding.isTrackFinished(index) {
+                        return
+                    }
+                    if feeding.isStopped {
+                        finish(nil)
                         return
                     }
                     while pair.input.isReadyForMoreMediaData {
                         if feeding.isStopped {
-                            feeding.finishTrack(index)
+                            finish(nil)
                             return
                         }
                         guard let sample = pair.output.copyNextSampleBuffer() else {
                             if feeding.isStopped {
-                                feeding.finishTrack(index)
+                                finish(nil)
                             } else if context.reader.status == .failed {
-                                feeding.finishTrack(index, error: context.reader.error ?? NoCopy())
+                                finish(context.reader.error ?? NoCopy())
                             } else if context.writer.status == .writing {
-                                pair.input.markAsFinished()
-                                feeding.finishTrack(index)
+                                finish(nil)
                             } else {
-                                feeding.finishTrack(index, error: context.writer.error ?? NoCopy())
+                                finish(context.writer.error ?? NoCopy())
                             }
                             return
                         }
                         if feeding.isStopped {
-                            feeding.finishTrack(index)
+                            finish(nil)
                             return
                         }
                         if !pair.input.append(sample) {
-                            feeding.finishTrack(index, error: context.writer.error ?? NoCopy())
+                            finish(context.writer.error ?? NoCopy())
                             return
                         }
                     }
@@ -352,9 +362,13 @@ enum PhoneMade {
             }
         } catch {
             feeding.stop(error)
-            for queue in queues {
+            for (index, queue) in queues.enumerated() {
+                let stopInput = index < finishes.count ? finishes[index] : nil
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    queue.async { continuation.resume() }
+                    queue.async {
+                        stopInput?()
+                        continuation.resume()
+                    }
                 }
             }
             if reader.status == .reading {

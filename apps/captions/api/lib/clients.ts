@@ -545,7 +545,7 @@ function sleepSync(ms: number): void {
   }
 }
 
-function withBusyRetry<T>(fn: () => T, budgetMs = 5000): T {
+export function withBusyRetry<T>(fn: () => T, budgetMs = 5000): T {
   const deadline = Date.now() + budgetMs;
   let delay = 10;
   for (;;) {
@@ -580,7 +580,7 @@ function openClientsDb(target: string): DatabaseSync {
       db.exec(SCHEMA_SQL);
     }, 1500);
     withBusyRetry(() => migrateLegacyJsonIfPresent(db, path.join(path.dirname(target), "clients.json")), 1500);
-    db.exec("PRAGMA busy_timeout = 5000;");
+    withBusyRetry(() => db.exec("PRAGMA busy_timeout = 5000;"), 1500);
     return db;
   } catch (err) {
     try {
@@ -637,19 +637,21 @@ function pruneExpired(db: DatabaseSync, now: number): void {
 }
 
 function inImmediateTx<T>(db: DatabaseSync, fn: () => { out: T; commit: boolean }): T {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const { out, commit } = fn();
-    db.exec(commit ? "COMMIT" : "ROLLBACK");
-    return out;
-  } catch (err) {
+  return withBusyRetry(() => {
+    db.exec("BEGIN IMMEDIATE");
     try {
-      db.exec("ROLLBACK");
-    } catch {
-      /* ignore */
+      const { out, commit } = fn();
+      db.exec(commit ? "COMMIT" : "ROLLBACK");
+      return out;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+      throw err;
     }
-    throw err;
-  }
+  });
 }
 
 /** Forget the store in memory and close the SQLite handle (tests that swap DATA_DIR). */
@@ -745,7 +747,7 @@ export function redeemGrant(credential: string, o: { jkt?: string; requested?: S
   const hash = sha(c);
   const db = getDb();
   // a code the store doesn't hold is answered without a write transaction
-  const peek = db.prepare("SELECT * FROM grants WHERE hash = ?").get(hash) as DbGrantRow | undefined;
+  const peek = withBusyRetry(() => db.prepare("SELECT * FROM grants WHERE hash = ?").get(hash)) as DbGrantRow | undefined;
   if (!peek) return { ok: false, error: "invalid_grant" };
   // pre-check non-spending rejections before opening a write transaction
   const peeked = rowToGrant(peek);
@@ -824,7 +826,7 @@ export function issueSession(o: { subject: string; scopes: Scope[]; jkt?: string
 
 /** A session by its id (the request's, set by the account gate in boot.ts). */
 export function sessionById(id: string): SessionRow | undefined {
-  const raw = getDb().prepare("SELECT * FROM sessions WHERE id = ?").get(id) as DbSessionRow | undefined;
+  const raw = withBusyRetry(() => getDb().prepare("SELECT * FROM sessions WHERE id = ?").get(id)) as DbSessionRow | undefined;
   return raw ? rowToSession(raw) : undefined;
 }
 
@@ -833,7 +835,7 @@ export type ResolveResult = { ok: true; row: SessionRow } | { ok: false; code: "
 export function resolveToken(token: string, now = Date.now()): ResolveResult {
   if (!TOKEN_RE.test(token)) return { ok: false, code: "INVALID_TOKEN" };
   const hash = sha(token);
-  const raw = getDb().prepare("SELECT * FROM sessions WHERE hash = ?").get(hash) as DbSessionRow | undefined;
+  const raw = withBusyRetry(() => getDb().prepare("SELECT * FROM sessions WHERE hash = ?").get(hash)) as DbSessionRow | undefined;
   if (!raw) return { ok: false, code: "INVALID_TOKEN" };
   const row = rowToSession(raw);
   if (row.revokedAt) return { ok: false, code: "SESSION_REVOKED" };
@@ -982,13 +984,17 @@ export const sessionView = (r: SessionRow, currentId?: string): ClientSession =>
 export const listedSession = (r: SessionRow, now = Date.now()) => !r.revokedAt && !r.own && (r.expiresAt > now || isConnected(r.id));
 
 export function accessSnapshot(may: (subject: string) => boolean, currentId?: string, now = Date.now()): AccessSnapshot {
-  const db = getDb();
-  const grantRows = db
-    .prepare("SELECT * FROM grants WHERE kind = 'pairing' AND expires_at > ?")
-    .all(now) as unknown as DbGrantRow[];
-  const sessionRows = db
-    .prepare("SELECT * FROM sessions WHERE revoked_at IS NULL AND own = 0")
-    .all() as unknown as DbSessionRow[];
+  const { grantRows, sessionRows } = withBusyRetry(() => {
+    const db = getDb();
+    return {
+      grantRows: db
+        .prepare("SELECT * FROM grants WHERE kind = 'pairing' AND expires_at > ?")
+        .all(now) as unknown as DbGrantRow[],
+      sessionRows: db
+        .prepare("SELECT * FROM sessions WHERE revoked_at IS NULL AND own = 0")
+        .all() as unknown as DbSessionRow[],
+    };
+  });
   return {
     pairingLinks: grantRows.map(rowToGrant).filter((g) => may(g.subject)).map(linkOf),
     clientSessions: sessionRows

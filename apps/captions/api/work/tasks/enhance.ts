@@ -231,7 +231,7 @@ taskKind<StemsInput, null>(STEMS_TASK, {
               : c.gainDb
                 ? `volume=${c.gainDb}dB`
                 : "";
-            return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${gainStage ? `${gainStage},` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.round(c.at * 1000)}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
+            return `[${k + 1}:a]asetpts=PTS-STARTPTS,${speedFilter}${gainStage ? `${gainStage},` : ""}${c.fadeIn ? `afade=t=in:d=${c.fadeIn.toFixed(3)},` : ""}${c.fadeOut ? `afade=t=out:st=${Math.max(0, c.dur - c.fadeOut).toFixed(3)}:d=${c.fadeOut.toFixed(3)},` : ""}adelay=${Math.max(0, Math.round(c.at * 1000))}:all=1,aresample=48000,aformat=channel_layouts=stereo[c${k}]`;
           });
           const rawOut = rawPath(p.name);
           rawFiles.push(rawOut);

@@ -62,12 +62,13 @@ describe("applyScriptEdits", () => {
   });
 
   it("drops a caption the fix emptied", () => {
-    const { groups } = applyScriptEdits(
+    const { groups, groupIndices } = applyScriptEdits(
       [timed("at tiny"), timed("acro", 2), timed("batics we", 3)],
       [{ from: 1, to: 3, text: "Tiny Acrobatics" }],
       ids(),
     );
     expect(texts(groups)).toEqual(["at Tiny Acrobatics", "we"]);
+    expect(groupIndices).toEqual([0, 2]);
   });
 
   it("keeps cadence marks: new words continue the first word's thought", () => {

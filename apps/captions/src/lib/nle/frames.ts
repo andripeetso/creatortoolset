@@ -340,7 +340,9 @@ export class FrameSource {
     const w = this.worker;
     if (!w) return;
     this.worker = null;
-    w.onmessage = null;
+    w.onmessage = (ev) => {
+      if (ev.data?.type === "frame") ev.data.bitmap.close();
+    };
     w.onerror = null;
     try {
       w.postMessage({ type: "dispose" });
@@ -396,7 +398,10 @@ export class FrameSource {
   private gotDecoded(us: number, frame: DecodedFrame) {
     const pic = this.closed ? null : this.host.keep(frame, this.turn, this.kw, this.kh);
     frame.close();
-    if (!pic) return;
+    if (!pic) {
+      if (!this.closed) this.worker?.postMessage({ type: "evict", us });
+      return;
+    }
     const old = this.pics.get(us);
     if (old) old.free();
     else this.us.splice(lastAtOrBefore(this.us, us) + 1, 0, us);

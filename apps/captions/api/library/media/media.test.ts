@@ -265,6 +265,134 @@ describe("ffmpeg", () => {
     expect(res.aborted).toBe(false);
     expect(res.stdout.length).toBe(0);
   });
+
+  it("runScrubbedMediaTool, picturesOf, and sheetHashes track children in processesGone and hold heavyMediaSlot until close", async () => {
+    const { chmodSync } = await import("node:fs");
+    const { heavyMediaSlot, runScrubbedMediaTool } = await import("./run");
+    const { picturesOf } = await import("../pictures");
+    const { sheetHashes } = await import("../shots");
+
+    const stubDir = mkdtempSync(path.join(dir, "scrub-slot-"));
+    const modeFile = path.join(stubDir, "mode");
+    const readyFile = path.join(stubDir, "ready");
+    const exitedFile = path.join(stubDir, "exited");
+    const scriptFile = path.join(stubDir, "trap.mjs");
+    const stubBin = path.join(stubDir, "fake-ffmpeg.sh");
+    writeFileSync(
+      scriptFile,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+if (mode === "sleep") {
+  writeFileSync(${JSON.stringify(readyFile)}, "1");
+  setTimeout(() => process.exit(1), 120);
+} else {
+  process.on("SIGTERM", () => {
+    setTimeout(() => {
+      writeFileSync(${JSON.stringify(exitedFile)}, "1");
+      process.exit(0);
+    }, 150);
+  });
+  writeFileSync(${JSON.stringify(readyFile)}, "1");
+  setInterval(() => {}, 1000);
+}
+`,
+    );
+    writeFileSync(stubBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptFile)} "$@"\n`);
+    chmodSync(stubBin, 0o755);
+
+    const waitReady = async () => {
+      while (!existsSync(readyFile)) await new Promise((r) => setTimeout(r, 10));
+    };
+
+    const prevPath = process.env.FFMPEG_PATH;
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    process.env.FFMPEG_PATH = stubBin;
+    process.env.FFMPEG_CONCURRENCY = "1";
+    try {
+      // 1a) runScrubbedMediaTool holds heavyMediaSlot across SIGTERM grace period until 'close' on abort
+      writeFileSync(modeFile, "trap");
+      rmSync(readyFile, { force: true });
+      rmSync(exitedFile, { force: true });
+      const ac = new AbortController();
+      let waiterEntered = false;
+      let caught: unknown;
+      const scrubbed = runScrubbedMediaTool(["-i", "none"], { workdir: stubDir, timeoutMs: 5_000, signal: ac.signal }).then(
+        () => undefined,
+        (e: unknown) => {
+          caught = e;
+        },
+      );
+      await waitReady();
+      expect(await processesGone(10)).toBe(false);
+
+      const waiter = heavyMediaSlot(async () => {
+        waiterEntered = true;
+        expect(existsSync(exitedFile)).toBe(true);
+        expect(await processesGone(0)).toBe(true);
+      });
+
+      ac.abort(new Error("scrubbed-aborted"));
+      // 45ms into the 150ms SIGTERM shutdown delay: child is still alive and slot must remain held
+      await new Promise((r) => setTimeout(r, 45));
+      expect(waiterEntered).toBe(false);
+      expect(existsSync(exitedFile)).toBe(false);
+      expect(await processesGone(10)).toBe(false);
+
+      await Promise.all([scrubbed, waiter]);
+      expect(waiterEntered).toBe(true);
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe("scrubbed-aborted");
+
+      // 1b) runScrubbedMediaTool also holds heavyMediaSlot across SIGTERM grace period on timeoutMs
+      rmSync(readyFile, { force: true });
+      rmSync(exitedFile, { force: true });
+      let timeoutWaiterEntered = false;
+      let timeoutCaught: unknown;
+      const timedOut = runScrubbedMediaTool(["-i", "none"], { workdir: stubDir, timeoutMs: 40 }).then(
+        () => undefined,
+        (e: unknown) => {
+          timeoutCaught = e;
+        },
+      );
+      await waitReady();
+      // Wait past the 40ms timeout but well within the 150ms SIGTERM grace window
+      await new Promise((r) => setTimeout(r, 65));
+      const timeoutWaiter = heavyMediaSlot(async () => {
+        timeoutWaiterEntered = true;
+        expect(existsSync(exitedFile)).toBe(true);
+        expect(await processesGone(0)).toBe(true);
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(timeoutWaiterEntered).toBe(false);
+      expect(existsSync(exitedFile)).toBe(false);
+      await Promise.all([timedOut, timeoutWaiter]);
+      expect(timeoutWaiterEntered).toBe(true);
+      expect(timeoutCaught).toBeInstanceOf(Error);
+      expect((timeoutCaught as Error).message).toMatch(/timed out/);
+
+      // 2) picturesOf and sheetHashes register spawned processes in alive until close
+      writeFileSync(modeFile, "sleep");
+      rmSync(readyFile, { force: true });
+      const picPromise = picturesOf(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), ["null"]).catch(() => []);
+      await waitReady();
+      expect(await processesGone(10)).toBe(false);
+      await picPromise;
+      expect(await processesGone(50)).toBe(true);
+
+      rmSync(readyFile, { force: true });
+      const hashPromise = sheetHashes(path.join(stubDir, "missing.jpg"), 1, true);
+      await waitReady();
+      expect(await processesGone(10)).toBe(false);
+      await hashPromise;
+      expect(await processesGone(50)).toBe(true);
+    } finally {
+      if (prevPath === undefined) delete process.env.FFMPEG_PATH;
+      else process.env.FFMPEG_PATH = prevPath;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
+      rmSync(stubDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("songs", () => {

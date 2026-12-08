@@ -178,4 +178,86 @@ describe("workshop source cache", () => {
     expect(workshopSourceCacheStats().entries).toBe(0);
     expect(workshopSourceCacheStats().bytes).toBe(0);
   });
+
+  it("authorizes shared workspace pool failover Macs, blocks mixed-capability pools, and expands hashes for non-blob targets", async () => {
+    const { setDeviceScope } = await import("./lib/devices");
+    const { addMember, createWorkspace } = await import("./lib/workspaces");
+    const { prepareWorkshopFilesForMac } = await import("./workshop-source-cache");
+
+    const wsTiny = createWorkspace("tiny-lead", "Tiny Acrobatics Studio", { id: "ws-tiny-pool" });
+    addMember(wsTiny, "tiny-writer");
+    const wsOther = createWorkspace("other-lead", "Other Studio", { id: "ws-other-pool" });
+    void wsOther;
+
+    const primary = pairDevice("tiny-writer", "Tiny Writer Mac");
+    const sharedFailover = pairDevice("tiny-lead", "Tiny Shared Pool Mac");
+    const outsider = pairDevice("other-lead", "Other Workspace Mac");
+    setDeviceScope(sharedFailover.device.id, "workspace", [wsTiny.id]);
+    setDeviceScope(outsider.device.id, "workspace", ["ws-other-pool"]);
+
+    touchDevice(primary.device.id);
+    touchDevice(sharedFailover.device.id);
+    touchDevice(outsider.device.id);
+    noteDeviceBlobSupport(primary.device.id, true);
+    noteDeviceBlobSupport(outsider.device.id, true);
+    // sharedFailover has NOT advertised blobs: true yet -> mixed workspace pool must stay inline when !fixed
+    expect(
+      canUseSourceCache("tiny-writer", primary.device.id, false, {
+        workspaceId: wsTiny.id,
+        candidateDeviceIds: [primary.device.id, sharedFailover.device.id],
+      }),
+    ).toBe(false);
+
+    const script = largeText("Tiny Acrobatics aerial sequence");
+    expect(
+      encodeSourceForMac(script, {
+        owner: "tiny-writer",
+        deviceId: primary.device.id,
+        fixed: false,
+        workspaceId: wsTiny.id,
+        candidateDeviceIds: [primary.device.id, sharedFailover.device.id],
+      }),
+    ).toBe(wellFormed(script));
+
+    // Once sharedFailover advertises blobs: true, the shared workspace pool uses sha256:<hex> references
+    noteDeviceBlobSupport(sharedFailover.device.id, true);
+    const encoded = encodeSourcesForMac(
+      { "context/routine.md": script },
+      {
+        owner: "tiny-writer",
+        deviceId: primary.device.id,
+        fixed: false,
+        workspaceId: wsTiny.id,
+        candidateDeviceIds: [primary.device.id, sharedFailover.device.id],
+      },
+    );
+    const ref = encoded["context/routine.md"]!;
+    expect(ref).toMatch(/^sha256:[0-9a-f]{64}$/);
+    const sha = ref.slice("sha256:".length);
+
+    // Failover Mac owned by tiny-lead in the same workspace fetches /relay/blob/:sha with HTTP 200
+    const failoverHit = await app.request(`/api/devices/relay/blob/${sha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${sharedFailover.token}` },
+    });
+    expect(failoverHit.status).toBe(200);
+    expect(((await failoverHit.json()) as { text: string }).text).toBe(wellFormed(script));
+
+    // Another workspace's Mac gets HTTP 404 (cross-workspace isolation preserved)
+    const crossWsDenied = await app.request(`/api/devices/relay/blob/${sha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${outsider.token}` },
+    });
+    expect(crossWsDenied.status).toBe(404);
+
+    // If a late-joining failover Mac lacks blob support, prepareWorkshopFilesForMac resolves sha256:<hex> back to inline text
+    const lateLegacy = pairDevice("tiny-lead", "Tiny Legacy Failover").device;
+    setDeviceScope(lateLegacy.id, "workspace", [wsTiny.id]);
+    touchDevice(lateLegacy.id);
+    const resolvedForLegacy = await prepareWorkshopFilesForMac(encoded, lateLegacy.id, {
+      actor: "tiny-writer",
+    });
+    expect(resolvedForLegacy?.["context/routine.md"]).toBe(wellFormed(script));
+  });
 });
+

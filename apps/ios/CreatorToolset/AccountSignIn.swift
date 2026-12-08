@@ -474,25 +474,44 @@ final class WebSheet: NSObject, ASWebAuthenticationPresentationContextProviding 
     }
 
     /// Waits for UIKit's active dismissal transition (if any) on the window's top view controller to complete.
-    private static func waitForWindowDismissal(_ window: UIWindow?) async {
+    static func waitForWindowDismissal(_ window: UIWindow?) async {
         guard let root = window?.rootViewController else { return }
-        func activeCoordinator() -> UIViewControllerTransitionCoordinator? {
+        func topController() -> UIViewController {
             var top = root
             while let presented = top.presentedViewController { top = presented }
+            return top
+        }
+        func activeCoordinator() -> UIViewControllerTransitionCoordinator? {
+            let top = topController()
             return top.transitionCoordinator ?? top.presentingViewController?.transitionCoordinator
         }
-        if let coordinator = activeCoordinator() {
+        func awaitCoordinator(_ coordinator: UIViewControllerTransitionCoordinator) async -> Bool {
+            var animated = false
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                coordinator.animate(alongsideTransition: nil) { _ in continuation.resume() }
+                var resumed = false
+                let resumeOnce = {
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume()
+                }
+                animated = coordinator.animate(alongsideTransition: nil) { _ in resumeOnce() }
+                if !animated {
+                    resumeOnce()
+                }
             }
+            return animated
+        }
+        if let coordinator = activeCoordinator(), await awaitCoordinator(coordinator) {
             return
         }
         // If dismissal starts on the next runloop turn, yield once and observe its coordinator if present.
         await Task.yield()
-        if let coordinator = activeCoordinator() {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                coordinator.animate(alongsideTransition: nil) { _ in continuation.resume() }
-            }
+        if let coordinator = activeCoordinator(), await awaitCoordinator(coordinator) {
+            return
+        }
+        // Fallback when `animate(alongsideTransition:)` returns false during late or non-animated teardown.
+        for _ in 0..<50 where activeCoordinator() != nil || topController().isBeingDismissed {
+            try? await Task.sleep(for: .milliseconds(10))
         }
     }
 

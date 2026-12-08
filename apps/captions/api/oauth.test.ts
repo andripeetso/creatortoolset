@@ -402,6 +402,39 @@ describe("OAuth refresh tokens", () => {
     expect(second.access_token).not.toBe(first.access_token);
     expect((await mcp(`Bearer ${second.access_token}`)).status).toBe(200);
   });
+
+  it("keeps active OAuth sessions on other devices with the same client name and rotates only the refreshed device key", async () => {
+    const devAReg = (await (await register({ client_name: "Tiny Acrobatics Desktop", redirect_uris: [REDIRECT] })).json()) as { client_id: string };
+    const devBReg = (await (await register({ client_name: "Tiny Acrobatics Desktop", redirect_uris: [REDIRECT] })).json()) as { client_id: string };
+
+    const grantA = await allow(devAReg.client_id);
+    const tokA = (await (await token({ code: grantA.code, client_id: devAReg.client_id, code_verifier: grantA.verifier })).json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    // Device A uses its token (sets usedAt)
+    expect((await mcp(`Bearer ${tokA.access_token}`)).status).toBe(200);
+
+    // Device B signs in with the same client_name: Device A's used token stays active
+    const grantB = await allow(devBReg.client_id);
+    const tokB = (await (await token({ code: grantB.code, client_id: devBReg.client_id, code_verifier: grantB.verifier })).json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    expect((await mcp(`Bearer ${tokA.access_token}`)).status).toBe(200);
+    expect((await mcp(`Bearer ${tokB.access_token}`)).status).toBe(200);
+
+    // Refreshing Device B rotates only Device B's key; Device A's access & refresh tokens remain valid
+    const rotBRes = await refresh({ client_id: devBReg.client_id, refresh_token: tokB.refresh_token });
+    expect(rotBRes.status).toBe(200);
+    const tokB2 = (await rotBRes.json()) as { access_token: string; refresh_token: string };
+    expect((await mcp(`Bearer ${tokB.access_token}`)).status).toBe(401);
+    expect((await mcp(`Bearer ${tokB2.access_token}`)).status).toBe(200);
+    expect((await mcp(`Bearer ${tokA.access_token}`)).status).toBe(200);
+
+    const rotARes = await refresh({ client_id: devAReg.client_id, refresh_token: tokA.refresh_token });
+    expect(rotARes.status).toBe(200);
+  });
 });
 
 describe("MCP tool labels", () => {

@@ -448,5 +448,35 @@ final class RecorderTests: XCTestCase {
         XCTAssertEqual(rFallback, moved)
         XCTAssertEqual(queries, 3)
     }
+
+    func testPointerSamplerQueriesMainDisplayHeightDynamicallyOnEveryEvent() {
+        var liveMainHeight: CGFloat = 982
+        var scaleWidths: [CGFloat] = []
+        let initialRect = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let resizedRect = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        var liveWindowRect: CGRect? = initialRect
+        let tracker = WindowBoundsTracker(windowID: 7, initial: initialRect, minInterval: 0) { _ in liveWindowRect }
+        let sample = makePointerSampler(
+            rect: initialRect,
+            tracker: tracker,
+            mainHeight: { liveMainHeight },
+            onWidthChange: { scaleWidths.append($0) }
+        )
+
+        // With mainHeight = 982, AppKit y = 582 corresponds to Quartz y = 982 - 582 = 400 -> (400 - 100) / 600 = 0.5.
+        let p1 = sample(CGPoint(x: 500, y: 582), 1.0, false)
+        XCTAssertEqual(p1.x, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(p1.y, 0.5, accuracy: 0.0001)
+
+        // Main display reconfigures mid-recording to height 1440 and window widens to 1000 pt:
+        // AppKit y = 1040 corresponds to Quartz y = 1440 - 1040 = 400 -> 0.5 (would have been -0.2633 with cached 982).
+        liveMainHeight = 1440
+        liveWindowRect = resizedRect
+        let p2 = sample(CGPoint(x: 600, y: 1040), 2.0, true)
+        XCTAssertEqual(p2.x, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(p2.y, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(scaleWidths, [1000])
+    }
 }
+
 

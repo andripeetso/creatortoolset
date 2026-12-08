@@ -19,6 +19,7 @@ final class FakeSite: @unchecked Sendable {
     private var accepted = 0
     private var reply: (Request) -> (Int, String) = { _ in (200, "{}") }
     private var raw: (Request) -> Data? = { _ in nil }
+    private var extraHeaders: (Request) -> [String: String] = { _ in [:] }
 
     init() {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -58,6 +59,11 @@ final class FakeSite: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return raw }
         set { lock.lock(); raw = newValue; lock.unlock() }
     }
+    /// Additional HTTP headers (such as `Content-Range` or a custom `Content-Length`) merged into the response.
+    var responseHeaders: (Request) -> [String: String] {
+        get { lock.lock(); defer { lock.unlock() }; return extraHeaders }
+        set { lock.lock(); extraHeaders = newValue; lock.unlock() }
+    }
     func forget() { lock.lock(); got = []; accepted = 0; lock.unlock() }
 
     private func serve(_ c: Int32) {
@@ -95,10 +101,14 @@ final class FakeSite: @unchecked Sendable {
         got.append(request)
         let respond = reply
         let picture = raw
+        let customHeaders = extraHeaders
         lock.unlock()
         let (status, json) = respond(request)
         let answered = picture(request) ?? Data(json.utf8)
-        let out = Data("HTTP/1.1 \(status) -\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: \(answered.count)\r\nConnection: close\r\n\r\n".utf8) + answered
+        let extra = customHeaders(request)
+        let contentLength = extra.first { $0.key.lowercased() == "content-length" }?.value ?? "\(answered.count)"
+        let otherLines = extra.filter { $0.key.lowercased() != "content-length" }.map { "\($0.key): \($0.value)\r\n" }.joined()
+        let out = Data("HTTP/1.1 \(status) -\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: \(contentLength)\r\n\(otherLines)Connection: close\r\n\r\n".utf8) + answered
         out.withUnsafeBytes { _ = send(c, $0.baseAddress, out.count, 0) }
     }
 }

@@ -1,12 +1,13 @@
 import type { Context } from "hono";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, statfs, truncate, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { env } from "./env";
 import { requestBodyStream } from "./incoming";
-import { reserveUpload } from "./upload-reserve";
+import { reserveUpload, reservedDiskBytes, type ReserveQuota } from "./upload-reserve";
 
 /**
  * Resumable chunked uploads (Video Notes, Review): the browser POSTs 16 MB
@@ -19,8 +20,10 @@ export const MAX_UPLOAD_BYTES = 100 * 1024 ** 3;
 
 export const partCount = (total: number, partSize: number) =>
   Math.ceil(total / partSize);
-const expectedPartSize = (total: number, partSize: number, n: number) =>
-  Math.min(partSize, total - (n - 1) * partSize);
+const expectedPartSize = (total: number, partSize: number, n: number) => {
+  const count = partCount(total, partSize);
+  return n < count ? partSize : total - partSize * (count - 1);
+};
 
 export interface UploadState {
   total: number;
@@ -47,7 +50,9 @@ export async function readUploadState<T extends UploadState = UploadState>(
     const raw = JSON.parse(await readFile(statePath(dir), "utf-8"));
     if (
       !Number.isSafeInteger(raw?.total) ||
+      raw.total <= 0 ||
       !Number.isSafeInteger(raw?.partSize) ||
+      raw.partSize <= 0 ||
       typeof raw?.name !== "string" ||
       typeof raw?.mime !== "string" ||
       typeof raw?.owner !== "string"
@@ -68,7 +73,7 @@ async function pendingBytesInStateDir(dir: string): Promise<number | null> {
   const entries = await readdir(dir).catch(() => [] as string[]);
   let written = 0;
   for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue;
+    if (!/^\d+(?:\.tmp-|$)/.test(name)) continue;
     const st = await stat(path.join(dir, name)).catch(() => null);
     if (st?.isFile()) written += st.size;
   }
@@ -136,15 +141,121 @@ export async function partsStatus(
   return c.json({ partSize: state.partSize, parts: await receivedParts(dir, state) });
 }
 
-export async function writeBody(c: Context, dest: string) {
-  await pipeline(
-    requestBodyStream(c),
-    createWriteStream(dest, { highWaterMark: 1024 * 1024 }),
-  );
+export interface UploadBodyOptions {
+  expectedBytes?: number;
+  maxBytes?: number;
+  onChunk?: (bytes: number) => void;
+}
+
+export class UploadBoundsError extends Error {
+  status: 400 | 413;
+  code: "invalid" | "too_large";
+  constructor(message: string, status: 400 | 413, code: "invalid" | "too_large") {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export type ProgressiveReserveResult =
+  | { ok: true; onChunk: (bytes: number) => void; release: () => void }
+  | { ok: false; reason: "disk_reserve" | "max_files" | "max_bytes" };
+
+/**
+ * Reserves `bytes` on `diskKey` upfront and releases completed slices (>= 1 MiB) as chunks flush to disk,
+ * holding the final slice until `release()` so `statfs` and in-flight reservations never double-count.
+ */
+export function reserveProgressive(req: {
+  diskKey: string;
+  bytes: number;
+  freeBytes: number;
+  quota?: ReserveQuota;
+}): ProgressiveReserveResult {
+  let quotaRelease: (() => void) | undefined;
+  if (req.quota) {
+    const q = reserveUpload({
+      diskKey: path.join(req.diskKey, ".__quota__"),
+      bytes: req.bytes,
+      freeBytes: Number.MAX_SAFE_INTEGER,
+      quota: req.quota,
+    });
+    if (!q.ok) return q;
+    quotaRelease = q.release;
+  }
+  const sliceSize = Math.max(1024 * 1024, Math.ceil(req.bytes / 512));
+  const slices: Array<{ bytes: number; release: () => void }> = [];
+  let remaining = req.bytes;
+  while (remaining > 0 || slices.length === 0) {
+    const chunk = slices.length === 0 && remaining === 0 ? 0 : Math.min(sliceSize, remaining);
+    const r = reserveUpload({ diskKey: req.diskKey, bytes: chunk, freeBytes: req.freeBytes });
+    if (!r.ok) {
+      for (const s of slices) s.release();
+      quotaRelease?.();
+      return r;
+    }
+    slices.push({ bytes: chunk, release: r.release });
+    remaining -= chunk;
+    if (remaining <= 0) break;
+  }
+  let progressed = 0;
+  let releasedBytes = 0;
+  let idx = 0;
+  let allReleased = false;
+  return {
+    ok: true,
+    onChunk(n: number) {
+      if (allReleased || n <= 0) return;
+      progressed += n;
+      while (idx < slices.length - 1 && progressed >= releasedBytes + slices[idx]!.bytes) {
+        slices[idx]!.release();
+        releasedBytes += slices[idx]!.bytes;
+        idx++;
+      }
+    },
+    release() {
+      if (allReleased) return;
+      allReleased = true;
+      while (idx < slices.length) {
+        slices[idx]!.release();
+        idx++;
+      }
+      quotaRelease?.();
+    },
+  };
+}
+
+export async function writeBody(c: Context, dest: string, opts?: UploadBodyOptions) {
+  const cap = Math.min(opts?.maxBytes ?? Infinity, opts?.expectedBytes ?? Infinity);
+  let written = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      written += chunk.length;
+      if (written > cap) {
+        cb(new UploadBoundsError("Upload exceeds declared size", 413, "too_large"));
+        return;
+      }
+      opts?.onChunk?.(chunk.length);
+      cb(null, chunk);
+    },
+  });
+  try {
+    await pipeline(
+      requestBodyStream(c),
+      meter,
+      createWriteStream(dest, { highWaterMark: 1024 * 1024 }),
+    );
+  } catch (e) {
+    await rm(dest, { force: true }).catch(() => {});
+    throw e;
+  }
+  if (opts?.expectedBytes !== undefined && written !== opts.expectedBytes) {
+    await rm(dest, { force: true }).catch(() => {});
+    throw new UploadBoundsError("Part length mismatch", 400, "invalid");
+  }
 }
 
 function defaultDiskKey(target: string): string {
-  const dataRoot = path.resolve(env.dataDir);
+  const dataRoot = path.resolve(process.env.DATA_DIR || path.join(homedir(), ".caption-studio"));
   const resolved = path.resolve(target);
   const rel = path.relative(dataRoot, resolved);
   if (!rel.startsWith("..") && !path.isAbsolute(rel)) return dataRoot;
@@ -168,6 +279,13 @@ export async function receivePart(
   if (state.owner !== user.username && user.role !== "admin") {
     return c.json({ error: "Not found" }, 404);
   }
+  if (state.total <= 0 || state.partSize <= 0) {
+    return c.json({ error: "Invalid upload range" }, 400);
+  }
+  const count = partCount(state.total, state.partSize);
+  if (partNumber > count) {
+    return c.json({ error: "Invalid part" }, 400);
+  }
   const total = fromState ? state.total : Number(c.req.header("upload-length"));
   const partSize = fromState ? state.partSize : Number(c.req.header("upload-part-size"));
   const contentLength = Number(c.req.header("content-length"));
@@ -179,19 +297,15 @@ export async function receivePart(
   ) {
     return c.json({ error: "Invalid upload range" }, 400);
   }
-  if (partNumber > partCount(state.total, state.partSize)) {
-    return c.json({ error: "Invalid part" }, 400);
-  }
   const key = diskKey || defaultDiskKey(dir);
   const free = await freeBytes(key).catch(() => freeBytes(dir));
-  const reserve = reserveUpload({ diskKey: key, bytes: contentLength, freeBytes: free });
-  if (!reserve.ok) {
+  if (shortOfReserve(free, contentLength, reservedDiskBytes(key))) {
     return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   }
   const finalPath = path.join(dir, String(partNumber));
   const tmpPath = `${finalPath}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    await writeBody(c, tmpPath);
+    await writeBody(c, tmpPath, { expectedBytes: contentLength });
     const written = (await stat(tmpPath)).size;
     if (written !== contentLength) {
       await rm(tmpPath, { force: true });
@@ -201,9 +315,10 @@ export async function receivePart(
     return c.json({ ok: true, partNumber, size: written });
   } catch (e) {
     await rm(tmpPath, { force: true }).catch(() => {});
+    if (e instanceof UploadBoundsError) {
+      return c.json({ error: e.message, code: e.code }, e.status);
+    }
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
-  } finally {
-    reserve.release();
   }
 }
 
@@ -227,7 +342,7 @@ export async function assembleParts(
   } else {
     const key = diskKey || defaultDiskKey(path.dirname(dest));
     const free = await freeBytes(key).catch(() => freeBytes(dir));
-    const reserve = reserveUpload({ diskKey: key, bytes: state.total, freeBytes: free });
+    const reserve = reserveProgressive({ diskKey: key, bytes: state.total, freeBytes: free });
     if (!reserve.ok) {
       throw Object.assign(new Error("Not enough free disk space for this upload"), { status: 507 as const, code: "disk_reserve" as const });
     }
@@ -235,7 +350,13 @@ export async function assembleParts(
     const out = createWriteStream(tmp, { highWaterMark: 1024 * 1024 });
     try {
       for (let n = 1; n <= count; n++) {
-        await pipeline(createReadStream(path.join(dir, String(n))), out, {
+        const meter = new Transform({
+          transform(chunk: Buffer, _enc, cb) {
+            reserve.onChunk(chunk.length);
+            cb(null, chunk);
+          },
+        });
+        await pipeline(createReadStream(path.join(dir, String(n))), meter, out, {
           end: false,
         });
       }
@@ -264,8 +385,35 @@ export async function assembleParts(
  */
 
 /** Appends the request body to `file` (created if missing). */
-export async function appendBody(c: Context, file: string): Promise<void> {
-  await pipeline(requestBodyStream(c), createWriteStream(file, { flags: "a", highWaterMark: 1024 * 1024 }));
+export async function appendBody(c: Context, file: string, opts?: UploadBodyOptions): Promise<void> {
+  const before = (await stat(file).catch(() => null))?.size ?? 0;
+  const cap = Math.min(opts?.maxBytes ?? Infinity, opts?.expectedBytes ?? Infinity);
+  let written = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      written += chunk.length;
+      if (written > cap) {
+        cb(new UploadBoundsError("Past the declared size", 413, "too_large"));
+        return;
+      }
+      opts?.onChunk?.(chunk.length);
+      cb(null, chunk);
+    },
+  });
+  try {
+    await pipeline(requestBodyStream(c), meter, createWriteStream(file, { flags: "a", highWaterMark: 1024 * 1024 }));
+  } catch (e) {
+    if (e instanceof UploadBoundsError && (await stat(file).catch(() => null))) {
+      await truncate(file, before).catch(() => {});
+    }
+    throw e;
+  }
+  if (opts?.expectedBytes !== undefined && written !== opts.expectedBytes) {
+    if (await stat(file).catch(() => null)) {
+      await truncate(file, before).catch(() => {});
+    }
+    throw new UploadBoundsError("Body shorter than Content-Length", 400, "invalid");
+  }
 }
 
 export async function sha256File(file: string): Promise<string> {

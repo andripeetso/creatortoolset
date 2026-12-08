@@ -160,12 +160,20 @@ describe("laying out a text with runs", () => {
     expect(six({ w: 100, lines: 1 }).lines).toHaveLength(1);
   });
 
-  it("sets small capitals as capitals, smaller", () => {
+  it("sets small capitals as capitals, smaller, keeping NFD combining marks attached to their base letter", () => {
     const [line] = setRuns(text({ text: "Roll", case: "small" }), measure).lines;
     expect(line!.pieces.map((p) => [p.text, p.size])).toEqual([
       ["R", 100],
       ["OLL", 72],
     ]);
+    // NFD decomposed "Cafe\u0301": combining acute stays inside the small-caps piece instead of splitting at size 100
+    const [nfd] = setRuns(text({ text: "Cafe\u0301", case: "small" }), measure).lines;
+    expect(nfd!.pieces.map((p) => [p.text, p.size])).toEqual([
+      ["C", 100],
+      ["AFE\u0301", 72],
+    ]);
+    // CRLF single-grapheme newline still splits paragraphs cleanly
+    expect(setRuns(text({ text: "cafe\u0301\r\nmat", case: "small" }), measure).lines.map((l) => l.text)).toEqual(["CAFE\u0301", "MAT"]);
   });
 
   it("puts a highlighter's stroke on each line at that line's size", () => {

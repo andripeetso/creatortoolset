@@ -714,30 +714,60 @@ pub struct ProxySource {
     pub audio_from: Option<SharedSource>,
 }
 
+impl ProxySource {
+    fn proxy_request(&self, req: FrameRequest) -> filmcraft_media::Result<(&filmcraft_media::VideoStreamInfo, FrameRequest)> {
+        let full = self.info.video.as_ref().ok_or(MediaError::NoStream("video"))?;
+        let pv = self.proxy.info().video.as_ref().map(|v| (v.width, v.height)).unwrap_or((full.width, full.height));
+        // ask the proxy for the scale relative to its own size
+        let k = (full.width as f32 / pv.0.max(1) as f32).max(1.0);
+        Ok((full, FrameRequest { time: req.time, scale: (req.scale * k).min(1.0) }))
+    }
+}
+
+/// Resample an upright proxy frame vertically (nearest) to `want_h` when its aspect differs from the original.
+fn resample_proxy_height(f: &VideoFrame, want_h: u32) -> Arc<VideoFrame> {
+    let src = f.to_rgba8();
+    let (w, h) = (f.width as usize, want_h.max(1) as usize);
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let sy = ((y as f64 + 0.5) * f.height as f64 / h as f64) as usize;
+        let row = &src[sy.min(f.height as usize - 1) * w * 4..][..w * 4];
+        out[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+    }
+    Arc::new(VideoFrame::rgba8(w as u32, h as u32, out).with_pts(f.pts))
+}
+
 impl MediaSource for ProxySource {
     fn info(&self) -> &MediaInfo {
         &self.info
     }
     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
-        let full = self.info.video.as_ref().ok_or(MediaError::NoStream("video"))?;
-        let pv = self.proxy.info().video.as_ref().map(|v| (v.width, v.height)).unwrap_or((full.width, full.height));
-        // ask the proxy for the scale relative to its own size
-        let k = (full.width as f32 / pv.0.max(1) as f32).max(1.0);
-        let f = self.proxy.video_frame(FrameRequest { time: req.time, scale: (req.scale * k).min(1.0) })?;
+        let (full, proxy_req) = self.proxy_request(req)?;
+        let f = self.proxy.video_frame(proxy_req)?;
         let want_h = (f.width as f64 * full.height as f64 / full.width.max(1) as f64).round() as u32;
         if want_h.abs_diff(f.height) <= 1 {
             return Ok(f);
         }
-        // different aspect: resample (nearest) to the original's aspect at the proxy's width
-        let src = f.to_rgba8();
-        let (w, h) = (f.width as usize, want_h.max(1) as usize);
-        let mut out = vec![0u8; w * h * 4];
-        for y in 0..h {
-            let sy = ((y as f64 + 0.5) * f.height as f64 / h as f64) as usize;
-            let row = &src[sy.min(f.height as usize - 1) * w * 4..][..w * 4];
-            out[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+        Ok(resample_proxy_height(&f, want_h))
+    }
+    fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, filmcraft_media::DisplayTransform)> {
+        let (full, proxy_req) = self.proxy_request(req)?;
+        let (f, dt) = self.proxy.video_frame_unturned(proxy_req)?;
+        let (cw, ch) = match dt.crop.and_then(|r| f.crop_region(r)) {
+            Some(r) => (r.w as u32, r.h as u32),
+            None => (f.width, f.height),
+        };
+        let (uw, uh) = if dt.turns % 2 == 1 { (ch, cw) } else { (cw, ch) };
+        let want_h = (uw as f64 * full.height as f64 / full.width.max(1) as f64).round() as u32;
+        if want_h.abs_diff(uh) <= 1 {
+            return Ok((f, dt));
         }
-        Ok(Arc::new(VideoFrame::rgba8(w as u32, h as u32, out).with_pts(f.pts)))
+        let upright = match dt.crop {
+            Some(r) => f.cropped(r),
+            None => (*f).clone(),
+        }
+        .rotated(dt.turns);
+        Ok((resample_proxy_height(&upright, want_h), filmcraft_media::DisplayTransform::default()))
     }
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.audio_from.as_ref().unwrap_or(&self.proxy).audio(start, frames, sample_rate)
@@ -751,6 +781,7 @@ impl MediaSource for ProxySource {
 mod tests {
     use super::*;
     use filmcraft_project::ItemKind;
+    use std::sync::atomic::AtomicU8;
 
     /// A host whose whole-file read fails: opening must go through the reader.
     struct ReaderOnly(Arc<[u8]>);
@@ -1099,5 +1130,90 @@ mod tests {
         let st = s.media.offline_status(item).unwrap();
         assert_eq!(st.reason, OfflineReason::Unreadable);
         assert!(st.error.contains("H.264") && st.error.contains("chroma_format_idc 3"), "{}", st.error);
+    }
+
+    #[test]
+    fn proxy_source_video_frame_unturned_delegates_zero_copy_and_preserves_semantics() {
+        struct UnturnedSpy {
+            info: MediaInfo,
+            frame: Arc<VideoFrame>,
+            transform: filmcraft_media::DisplayTransform,
+            fail: AtomicU8,
+            video_frame_calls: AtomicU8,
+            last_req: Mutex<Option<FrameRequest>>,
+        }
+        impl MediaSource for UnturnedSpy {
+            fn info(&self) -> &MediaInfo {
+                &self.info
+            }
+            fn video_frame(&self, _req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+                self.video_frame_calls.fetch_add(1, Ordering::Relaxed);
+                Err(MediaError::Decode("should not fall back to CPU video_frame".into()))
+            }
+            fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, filmcraft_media::DisplayTransform)> {
+                *self.last_req.lock().unwrap() = Some(req);
+                if self.fail.load(Ordering::Relaxed) != 0 {
+                    return Err(MediaError::Decode("corrupt proxy sample".into()));
+                }
+                Ok((self.frame.clone(), self.transform))
+            }
+            fn audio(&self, _start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+                Ok(AudioBuffer::silence(sample_rate, 1, frames))
+            }
+        }
+
+        // Stored 16x10 proxy frame with clean aperture 12x8 and 90° clockwise turn -> upright 8x12,
+        // standing in for an upright 1080x1620 (2:3) original.
+        let raw_px: Vec<u8> = (0..(16 * 10 * 4)).map(|i| (i % 251) as u8).collect();
+        let raw_frame = Arc::new(VideoFrame::rgba8(16, 10, raw_px).with_pts(filmcraft_time::Tick(42_000)));
+        let dt = filmcraft_media::DisplayTransform {
+            crop: Some(filmcraft_frame::Region { x: 2, y: 1, w: 12, h: 8 }),
+            turns: 1,
+        };
+        let proxy_info = GeneratorSource::new(filmcraft_media::Generator::ColorMatte { color: [0.0; 4] }, 8, 12, Default::default(), filmcraft_time::Tick(100))
+            .info()
+            .clone();
+        let full_info = GeneratorSource::new(filmcraft_media::Generator::ColorMatte { color: [0.0; 4] }, 1080, 1620, Default::default(), filmcraft_time::Tick(100))
+            .info()
+            .clone();
+        let spy = Arc::new(UnturnedSpy {
+            info: proxy_info,
+            frame: raw_frame.clone(),
+            transform: dt,
+            fail: AtomicU8::new(0),
+            video_frame_calls: AtomicU8::new(0),
+            last_req: Mutex::new(None),
+        });
+        let source = ProxySource { proxy: spy.clone(), info: full_info.clone(), audio_from: None };
+
+        // 1. Matching aspect ratio: zero-copy frame + DisplayTransform, scaled FrameRequest, zero CPU video_frame calls.
+        let req = FrameRequest { time: filmcraft_time::Tick(42_000), scale: 0.005 };
+        let (got_frame, got_dt) = source.video_frame_unturned(req).expect("unturned proxy frame");
+        assert!(Arc::ptr_eq(&got_frame, &raw_frame), "matching-aspect proxy should pass raw frame zero-copy");
+        assert_eq!(got_dt, dt);
+        assert_eq!(spy.video_frame_calls.load(Ordering::Relaxed), 0);
+        let seen_req = spy.last_req.lock().unwrap().expect("forwarded request");
+        assert_eq!(seen_req.time, req.time);
+        assert!((seen_req.scale - (0.005 * (1080.0 / 8.0))).abs() < 1e-5, "unexpected proxy scale {}", seen_req.scale);
+
+        // 2. Error propagation matches video_frame (Decode and missing video stream).
+        spy.fail.store(1, Ordering::Relaxed);
+        assert!(matches!(source.video_frame_unturned(req), Err(MediaError::Decode(_))));
+        spy.fail.store(0, Ordering::Relaxed);
+        let mut audio_only = full_info;
+        audio_only.video = None;
+        let no_video = ProxySource { proxy: spy.clone(), info: audio_only, audio_from: None };
+        assert!(matches!(no_video.video_frame_unturned(req), Err(MediaError::NoStream("video"))));
+
+        // 3. Mismatched aspect ratio (e.g. 1:1 original 1000x1000 vs 8x12 upright proxy): applies crop+turns and resamples height to 8x8.
+        let square_info = GeneratorSource::new(filmcraft_media::Generator::ColorMatte { color: [0.0; 4] }, 1000, 1000, Default::default(), filmcraft_time::Tick(100))
+            .info()
+            .clone();
+        let mismatched = ProxySource { proxy: spy.clone(), info: square_info, audio_from: None };
+        let (resampled, resampled_dt) = mismatched.video_frame_unturned(FrameRequest::full(filmcraft_time::Tick(42_000))).expect("resampled proxy");
+        assert_eq!((resampled.width, resampled.height), (8, 8));
+        assert_eq!(resampled.pts, filmcraft_time::Tick(42_000));
+        assert_eq!(resampled_dt, filmcraft_media::DisplayTransform::default());
+        assert_eq!(spy.video_frame_calls.load(Ordering::Relaxed), 0);
     }
 }

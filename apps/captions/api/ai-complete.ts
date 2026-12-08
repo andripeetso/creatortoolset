@@ -19,6 +19,7 @@ import type { LocalModel } from "../contracts/service-keys";
 import { PRICE_PER_MTOK } from "../contracts/model-prices";
 import { findUser, type SessionUser } from "./users";
 import { onComputer } from "./work/on-computer";
+import { prepareWorkshopFilesForMac } from "./workshop-source-cache";
 
 /**
  * Ambient AI selection for the current async execution (a chat turn's picked model propagated through MCP tool calls
@@ -407,6 +408,17 @@ function providers(opts?: ProviderOpts): Provider[] {
   return all.filter((p) => p.configured);
 }
 
+/** All Mac device IDs `streamMac` may dispatch `opts` to (primary plus any eligible usage-limit/timeout fallbacks). */
+export function macCandidateDevices(opts: ProviderOpts): string[] {
+  const p = opts.mac?.provider;
+  if (!p?.device) return [];
+  if (opts.fixed) return [p.device];
+  const scope = p.scope ?? "workspace";
+  const inst = instanceIn(scope, p.instance);
+  const fallbacks = inst ? limitFallbacks(scope, inst, p.model, opts.actor, opts.workspaceId) : [];
+  return [...new Set([p.device, ...fallbacks.map((f) => f.device).filter(Boolean)])];
+}
+
 /**
  * A provider on the Mac. Usage limits move the call to the next runnable provider of the same owner.
  * Pure single-shot calls recover from silent timeouts within an 18-minute combined budget
@@ -415,7 +427,10 @@ function providers(opts?: ProviderOpts): Provider[] {
 async function streamMac(system: string, user: string, cancel: AbortSignal | undefined, onDelta: (t: string) => Promise<void> | void, onUsage: ((u: MacUsage) => void) | undefined, opts: ProviderOpts): Promise<string> {
   const mac = opts.mac ?? {};
   const p = mac.provider;
-  if (!p) return streamMacClaude(system, user, cancel, onDelta, onUsage, mac);
+  if (!p) {
+    const files = await prepareWorkshopFilesForMac(mac.files, undefined, { actor: opts.actor });
+    return streamMacClaude(system, user, cancel, onDelta, onUsage, files !== undefined ? { ...mac, files } : mac);
+  }
 
   const singleShot = !opts.fixed && !mac.session && !mac.mcp;
   let primaryEffort: Effort = p.effort;
@@ -424,6 +439,8 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
   const scope = p.scope ?? "workspace";
   const inst = instanceIn(scope, p.instance);
   const fallbacks = inst ? limitFallbacks(scope, inst, p.model, opts.actor, opts.workspaceId) : [];
+  const filesFor = (targetDevice: string | undefined) =>
+    prepareWorkshopFilesForMac(mac.files, targetDevice, { actor: opts.actor, sourceDeviceId: p.device });
   const fallbackEffortFor = (nextInst: ProviderInstance): Effort => {
     let e: Effort = nextInst.effort ?? primaryEffort;
     if (opts.maxEffort) e = capEffort(e, opts.maxEffort);
@@ -458,8 +475,10 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
       const fbEffort = fallbackEffortFor(next.instance);
       console.warn(`[ai] ${p.instance} hit its usage limit: ${mac.label ?? "a call"} goes to ${next.instance.id}`);
       try {
+        const files = await filesFor(next.device);
         const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
           ...mac,
+          ...(files !== undefined ? { files } : {}),
           session: undefined, // another CLI can't resume this one's session
           onSession: undefined, // nor is its new session kept: the next turn starts over on the picked provider
           ...(singleShot ? { timeoutMs: mac.timeoutMs ?? Math.max(1, remaining()) } : {}),
@@ -477,9 +496,11 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
   // Attempt 1 (Primary)
   const skipPrimaryFail = singleShot && hasTimeoutRecovery ? true : Boolean(mac.skipFailOutcome);
   let lastTimeout: MacClaudeError | null = null;
+  const primaryFiles = await filesFor(p.device);
   try {
     const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
       ...mac,
+      ...(primaryFiles !== undefined ? { files: primaryFiles } : {}),
       ...(singleShot ? { timeoutMs: mac.timeoutMs ?? Math.min(remaining(), PRIMARY_TIMEOUT_MS) } : {}),
       ...(skipPrimaryFail ? { skipFailOutcome: true } : {}),
       provider: { ...p, effort: primaryEffort },
@@ -510,6 +531,7 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
       try {
         const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
           ...mac,
+          ...(primaryFiles !== undefined ? { files: primaryFiles } : {}),
           timeoutMs: stepDownBudget,
           ...(skipStepDownFail ? { skipFailOutcome: true } : {}),
           provider: { ...p, effort: "medium" },
@@ -537,8 +559,10 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
       const fbEffort = capEffort(fallbackEffortFor(timeoutFallback.instance), "medium");
       console.warn(`[ai] ${p.instance} timed out: ${mac.label ?? "a call"} goes to ${timeoutFallback.instance.id} at ${fbEffort}`);
       try {
+        const fbFiles = await filesFor(timeoutFallback.device);
         const text = await streamMacClaude(system, user, cancel, trackDelta, onUsage, {
           ...mac,
+          ...(fbFiles !== undefined ? { files: fbFiles } : {}),
           session: undefined,
           onSession: undefined,
           timeoutMs: rem,

@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 import type { SearchHit } from "../../contracts/library";
@@ -15,7 +14,7 @@ import { wakeEditorPolls } from "../lib/mac-claude";
 import { blobs, libraryDb, librarySetting, SINCE } from "./db";
 import { whoFor } from "./describe";
 import { firstClips } from "./jobs";
-import { ffmpegSlot } from "./media/run";
+import { ffmpegSlot, spawnKillable } from "./media/run";
 import { CARD, toCard, type CardRow } from "./query";
 import { keptSheets, middleCrop, type LookSheet } from "./shots";
 import { stretchesOf } from "./stretches";
@@ -89,13 +88,15 @@ export function picturesOf(jpeg: Buffer, crops: string[]): Promise<Uint8Array[]>
   return ffmpegSlot(
     () =>
       new Promise<Buffer>((resolve, reject) => {
-        const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-i", "pipe:0", "-filter_complex", graph, "-frames:v", "1", "-f", "rawvideo", "pipe:1"]);
+        const p = spawnKillable(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-i", "pipe:0", "-filter_complex", graph, "-frames:v", "1", "-f", "rawvideo", "pipe:1"]);
         const parts: Buffer[] = [];
         let err = "";
         p.stdout.on("data", (d: Buffer) => parts.push(d));
         p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
         p.stdin.on("error", () => {}); // ffmpeg that stops early closes its input: the exit code says why
-        p.on("error", reject);
+        p.on("error", (e) => {
+          if (!p.pid) reject(e);
+        });
         p.on("close", (code) => (code === 0 ? resolve(Buffer.concat(parts)) : reject(new Error(err.trim() || `ffmpeg exited ${code}`))));
         p.stdin.end(jpeg);
       }),

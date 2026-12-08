@@ -14,7 +14,9 @@ import {
   pendingUploadBytes,
   readUploadState,
   receivePart,
+  reserveProgressive,
   startUpload,
+  UploadBoundsError,
   writeBody,
 } from "./lib/uploads";
 import { reserveUpload, withUploadInitLock } from "./lib/upload-reserve";
@@ -1138,7 +1140,7 @@ clipsApp.post("/", async (c) => {
     const roots = [CLIPS_DIR, path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "assistant", "files")];
     const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
     const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
-    return reserveUpload({ diskKey: env.dataDir, bytes: parsedLen, freeBytes: Math.max(0, free - pending) });
+    return reserveProgressive({ diskKey: env.dataDir, bytes: parsedLen, freeBytes: Math.max(0, free - pending) });
   });
   if (!reserve.ok) {
     return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
@@ -1147,12 +1149,15 @@ clipsApp.post("/", async (c) => {
   const dir = sesDir(id);
   try {
     await mkdir(dir, { recursive: true });
-    await writeBody(c, recordingPath(id));
+    await writeBody(c, recordingPath(id), { expectedBytes: parsedLen, onChunk: reserve.onChunk });
     const meta = await finishUpload(id, name, mime, c.get("user").username, c.get("user"));
     return c.json(publicMeta(meta));
   } catch (e) {
     active.delete(id);
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (e instanceof UploadBoundsError) {
+      return c.json({ error: e.message, code: e.code }, e.status);
+    }
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
   } finally {
     reserve.release();

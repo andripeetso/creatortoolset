@@ -248,4 +248,50 @@ describe("off-main-thread Web Worker decode path and seamless fallback", () => {
     expect(createWorker).not.toHaveBeenCalled();
     expect(noWorker.failed).toBe(true);
   });
+
+  it("posts evict back to the worker when host.keep returns null so worker keptUs stays in sync", async () => {
+    const fw = fakeWorker();
+    let allowKeep = false;
+    const host: import("./frames").FrameHost = {
+      keep: (_f, _t, w, h) => (allowKeep ? { kept: true, tex: {} as WebGLTexture, w, h, free: () => {} } : null),
+      maxSide: () => 960,
+      changed: () => {},
+    };
+
+    const src = new FrameSource("http://localhost/api/library/media/d/play", host, { createWorker: () => fw.w });
+    const opening = src.open();
+    fw.emit({ type: "ready", fps: 25, turn: 0, kw: 960, kh: 540 });
+    await opening;
+
+    const close1 = vi.fn();
+    fw.emit({ type: "frame", us: 80_000, bitmap: { width: 960, height: 540, close: close1 } as unknown as ImageBitmap });
+    expect(close1).toHaveBeenCalledOnce();
+    expect(src.at(0.08)).toBeNull();
+    expect(fw.sent.at(-1)).toEqual({ type: "evict", us: 80_000 });
+
+    // Once WebGL recovers, the re-decoded frame for the same timestamp is kept normally
+    allowKeep = true;
+    const close2 = vi.fn();
+    fw.emit({ type: "frame", us: 80_000, bitmap: { width: 960, height: 540, close: close2 } as unknown as ImageBitmap });
+    expect(close2).toHaveBeenCalledOnce();
+    expect(src.at(0.08)?.us).toBe(80_000);
+    src.dispose();
+  });
+
+  it("drains and closes already-queued ImageBitmaps arriving after stopWorker", async () => {
+    const fw = fakeWorker();
+    const host: import("./frames").FrameHost = { keep: () => null, maxSide: () => 960, changed: () => {} };
+    const src = new FrameSource("http://localhost/api/library/media/e/play", host, { createWorker: () => fw.w });
+    const opening = src.open();
+    fw.emit({ type: "ready", fps: 25, turn: 0, kw: 960, kh: 540 });
+    await opening;
+
+    src.dispose();
+    expect(fw.isTerminated()).toBe(true);
+
+    // Simulate a transferred ImageBitmap message already queued on the main-thread event loop before terminate()
+    const closeQueued = vi.fn();
+    fw.emit({ type: "frame", us: 120_000, bitmap: { width: 3840, height: 2160, close: closeQueued } as unknown as ImageBitmap });
+    expect(closeQueued).toHaveBeenCalledOnce();
+  });
 });

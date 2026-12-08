@@ -149,6 +149,33 @@ describe("embed job", () => {
       { chunk: 2, start_s: 40, dims: 0 },
     ]);
   });
+
+  it("re-embedding the newest clip (DELETE + INSERT reusing MAX(rowid)) immediately updates semantic search via vectorStore", async () => {
+    libraryDb().prepare(`UPDATE libraries SET settings = json_set(settings, '$.embed', json('true')) WHERE id = 'lib_a'`).run();
+    process.env.OPENAI_API_KEY = "test-key";
+    seed("ast-rowid-latest", "Tiny Acrobatics pike jump");
+    saveTranscript(libraryDb(), "ver-ast-rowid-latest", "deepgram", "en", [
+      { start: 12, end: 15, text: "Clean landing on the blue mat." },
+    ]);
+
+    // First embed assigns the highest rowids in `embeddings`
+    answer([1, 0, 0]);
+    await embedVersion(libraryDb(), "ver-ast-rowid-latest", "local");
+    const firstHits = await search("local", "pike");
+    expect(firstHits.some((h) => h.asset.id === "ast-rowid-latest" && h.seconds === 12)).toBe(true);
+
+    // Re-embed with orthogonal vector (reusing MAX(rowid) via DELETE + INSERT): old [1,0,0] query must no longer match it
+    answer([0, 0, 1]);
+    await embedVersion(libraryDb(), "ver-ast-rowid-latest", "local");
+
+    answer([1, 0, 0]);
+    const staleCheck = await search("local", "unmatchedphrase");
+    expect(staleCheck.filter((h) => h.asset.id === "ast-rowid-latest")).toEqual([]);
+
+    answer([0, 0, 1]);
+    const updatedHits = await search("local", "unmatchedphrase");
+    expect(updatedHits.filter((h) => h.asset.id === "ast-rowid-latest").map((h) => h.seconds)).toEqual([undefined, 12]);
+  });
 });
 
 describe("on this computer", () => {

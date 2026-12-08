@@ -289,4 +289,69 @@ describe("disk reserve enforcement on assistant file uploads", () => {
       rmSync(path.join(assistantRoot, "links"), { recursive: true, force: true });
     }
   });
+
+  it("propagates finishUpload 507 on POST /:id/parts/:partNumber final part, enforces streaming part bounds, and counts .tmp part files in pendingUploadBytes", async () => {
+    const app = (await import("./boot")).default;
+    const { freeBytes, pendingUploadBytes, readUploadState, startUpload } = await import("./lib/uploads");
+    const { randomUUID } = await import("node:crypto");
+
+    const id = randomUUID();
+    const partsDir = path.join(dataDir, "assistant", "files", "local", id, "parts");
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    try {
+      // Zero or negative total/partSize in corrupted state.json is rejected by readUploadState
+      await startUpload(partsDir, { total: 0, partSize: 0, name: "bad.mp4", mime: "video/mp4", owner: "local" });
+      expect(await readUploadState(partsDir)).toBeNull();
+
+      const part1Size = 8 * 1024 * 1024;
+      const part2Size = 1024;
+      const totalSize = part1Size + part2Size;
+      await startUpload(partsDir, { total: totalSize, partSize: part1Size, name: "tiny-dock.mp4", mime: "video/mp4", owner: "local" });
+
+      // Active .tmp-* part files already written to disk reduce remaining pendingUploadBytes
+      writeFileSync(path.join(partsDir, "1.tmp-123-test"), Buffer.alloc(2 * 1024 * 1024));
+      expect(await pendingUploadBytes(partsDir)).toBe(totalSize - 2 * 1024 * 1024);
+      rmSync(path.join(partsDir, "1.tmp-123-test"), { force: true });
+
+      // Oversized streaming body for part 2 aborts with 413 instead of writing unbounded bytes
+      process.env.LIBRARY_DISK_RESERVE_GB = "0";
+      const overStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(part2Size + 512));
+          ctrl.close();
+        },
+      });
+      const overPart = await app.request(`/api/assistant/files/${id}/parts/2`, {
+        method: "POST",
+        headers: {
+          "upload-length": String(totalSize),
+          "upload-part-size": String(part1Size),
+          "content-length": String(part2Size),
+        },
+        body: overStream,
+        duplex: "half",
+      } as RequestInit);
+      expect(overPart.status).toBe(413);
+
+      // Final part via POST /api/assistant/files/:id/parts/2 awaits finishUpload and propagates 507
+      writeFileSync(path.join(partsDir, "1"), Buffer.alloc(part1Size));
+      const freeNow = await freeBytes(dataDir);
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - 2 * 1024 * 1024) / 1024 ** 3).toFixed(6);
+      const finalPart = await app.request(`/api/assistant/files/${id}/parts/2`, {
+        method: "POST",
+        headers: {
+          "upload-length": String(totalSize),
+          "upload-part-size": String(part1Size),
+          "content-length": String(part2Size),
+        },
+        body: new Uint8Array(part2Size),
+      });
+      expect(finalPart.status).toBe(507);
+      expect(await finalPart.json()).toMatchObject({ code: "disk_reserve" });
+    } finally {
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+      rmSync(path.join(dataDir, "assistant", "files", "local", id), { recursive: true, force: true });
+    }
+  });
 });

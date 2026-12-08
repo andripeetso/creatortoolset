@@ -1,6 +1,8 @@
 import { Hono, type Context } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, EDIT_FEEDBACK_TEXT_MAX, EDIT_MODES, EDIT_SLOTS, EDIT_STEPS, TRACKS, hasLocalSources, isLocalSource, isStillSource, isTrackId, mergeEditPolicy, resolveEditPolicy, type AnyTrackId, type EditMode, type EditPolicyPatch, type EditSlot, type EditStep, type EditSummary, type Item, type Renders, type Timeline, type VersionMark, type VersionPlan } from "../../contracts/editor";
 import { deviceOf } from "../lib/devices";
+import { hasTeam } from "../lib/env";
 import { aiScope } from "../ai-complete";
 import { innerCall, jobTurn, type AuthVars } from "../auth";
 import { canStartEditTurn, chatBusy, editChat, isAdminHere, picturesInChat, startEditTurn, unattended } from "../assistant";
@@ -17,7 +19,7 @@ import { applyPostFiles, clampManifestTtlDays, mediaPaths, safeEditFile } from "
 import { otioText, toOtio } from "./otio";
 import { qaOf } from "./qa";
 import { forgetFinished, finishedOf, removeFinished } from "./finished";
-import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, parseHistoryCursor, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
+import { addFeedback, AI_NOTE, animationOf, cleanVoice, cutByHand, draftRev, editWorkspacePerms, enrichPreview, filedAs, findEditByReviewAsset, HAND_NOTE, handCut, listDraftHistoryPage, markDraft, MAX_SOURCES as STORE_MAX_SOURCES, newestDraft, parseHistoryCursor, purgeEdit, redactLocalPaths, restoreFiledVersion, restoreRevision, serialFor, stripSourceCachePaths, queueVersion, allEdits, byToolAfter, cleanBrief, createEdit, uploadFinished, draftNames, editDir, editorDefaults, editRole, editSources, gradeOf, mayRename, NoCollection, NoStyle, ownerOf, readDraft, readEdit, POST_UNFINISHED, postFiles, postUnfinished, readStep, saveEdit, saveStep, setChosenDefault, styleFields, summaryOf, VersionConflictError, viewOf, type DraftFile, type EditMeta, jobsOf, readFiled, saveDraft, seesEdit } from "./store";
 import { forgetFailed, stemKey, voiceGroups } from "./voice-mix";
 import { cleanSteps } from "./steps";
 import { fileIntoProjects } from "./projects";
@@ -87,6 +89,7 @@ import { inProjectOf, loadSharedWorkspaceAccess, projectOf } from "../lib/projec
 import { MEDIA_EXT } from "../work/tasks";
 import { sharedHere } from "../lib/workshop/workspace";
 import { currentWorkspaceId, listWorkspaceId } from "../lib/workspace-scope";
+import { workspaceOf, workspacePermissionsOf } from "../lib/workspaces";
 import { findUser, mayChange, mayUse, type SessionUser } from "../users";
 import { getWorkspace, resolveProjectId } from "../lib/workshop/workspace";
 
@@ -300,15 +303,29 @@ const versionConflict = (c: C, err: VersionConflictError) =>
 /** A request an AI makes (one of its tools' own calls, or one with an AI key), not the person at their own screen. */
 const viaTool = (c: C) => !!innerCall.getStore() || (!!c.req.header("authorization") && !c.get("clientSession"));
 
+const safeUser = (u: SessionUser): SessionUser => (Array.isArray(u.off) ? u : { ...u, off: [] });
+const TOOL_OFF = { error: "This app isn't switched on for your account", code: "TOOL_ACCESS" } as const;
+const READ_ONLY_ERR = { error: "AI Editor is read-only for your account", code: "READ_ONLY" } as const;
+
 /**
- * The edit, when the caller sees it, with who they are to it; null (answer 404) otherwise. `use`: they change it, run
- * it or take its footage, so a teammate must also see every clip it uses (store.ts seesEdit), as the library would.
+ * The edit, when the caller sees it, with who they are to it and their authoritative workspace permissions on that edit;
+ * null (answer 404) when missing/invisible, or throws 403 when the edit's workspace switches off or restricts AI Editor.
+ * `use`: they change it, run it or take its footage, so a teammate must also see every clip it uses (store.ts seesEdit).
  */
-async function load(c: C, use = false) {
-  const user = c.get("user").username;
+async function load(c: C, use = false, write = c.req.method !== "GET" && c.req.method !== "HEAD") {
+  const userObj = safeUser(c.get("user"));
+  const user = userObj.username;
   const e = readEdit(c.req.param("id") ?? "");
   const role = await editRole(user, e);
-  return e && role && (!use || (await seesEdit(user, e))) ? { e, role, user } : null;
+  if (!e || !role || (use && !(await seesEdit(user, e)))) return null;
+  const { wsId, perms } = await editWorkspacePerms(user, e);
+  if (!mayUse(userObj, "editor", perms)) {
+    throw new HTTPException(403, { res: c.json(TOOL_OFF, 403) });
+  }
+  if (write && !mayChange(userObj, "editor", perms)) {
+    throw new HTTPException(403, { res: c.json(READ_ONLY_ERR, 403) });
+  }
+  return { e, role, user, wsId, perms };
 }
 type Loaded = NonNullable<Awaited<ReturnType<typeof load>>>;
 
@@ -344,15 +361,22 @@ onEvent("review.approved", async ({ asset, owner, by, n }) => {
   const hit = findEditByReviewAsset(asset, owner);
   if (!hit) return;
   const { edit: e, variant, preview: p } = hit;
-  // as Carry on: the AI Editor on and not read-only for them (boot.ts gates), and the edit theirs to work on (load)
+  // as Carry on: the AI Editor on and not read-only for them in the edit's own workspace, and the edit theirs to work on (load)
   const u = by ? findUser(by) : null;
-  if (p.n !== n || !u || !mayUse(u, "editor") || !mayChange(u, "editor") || !(await editRole(by, e)) || !(await seesEdit(by, e))) return;
+  if (p.n !== n || !u || !by || !(await editRole(by, e)) || !(await seesEdit(by, e))) return;
+  const { perms } = await editWorkspacePerms(by, e);
+  if (!mayUse(u, "editor", perms) || !mayChange(u, "editor", perms)) return;
   const next = (await readMeta(asset))?.versions.find((v) => v.n === n)?.next;
   await approvePass(e, variant, next, by);
 });
 
+async function targetCreatePerms(userObj: SessionUser, projectId: string | undefined) {
+  const targetWsId = projectId ?? (await currentWorkspaceId(userObj)) ?? (hasTeam() ? workspaceOf(userObj.username)?.id : undefined);
+  return targetWsId ? workspacePermissionsOf(userObj.username, targetWsId) : null;
+}
+
 editorApp.post("/", async (c) => {
-  const userObj = c.get("user");
+  const userObj = safeUser(c.get("user"));
   const user = userObj.username;
   try {
     const b = await body(c);
@@ -365,6 +389,9 @@ editorApp.post("/", async (c) => {
     const policyPatch = parsePolicyPatch(b.policy);
     // made in the project asked for, if it is the person's, else the one they are in
     const projectId = await resolveProjectId(userObj, typeof b.projectId === "string" ? b.projectId : null);
+    const targetPerms = await targetCreatePerms(userObj, projectId);
+    if (!mayUse(userObj, "editor", targetPerms)) return c.json(TOOL_OFF, 403);
+    if (!mayChange(userObj, "editor", targetPerms)) return c.json(READ_ONLY_ERR, 403);
     let e: EditMeta | null;
     if (mode === "direct" && !rawSources.length && !rawUploads.length) {
       const owner = (projectId && (await getWorkspace(userObj)).projects.find((p) => p.id === projectId)?.owner) || user;
@@ -376,6 +403,17 @@ editorApp.post("/", async (c) => {
       e = await createEdit(user, b, viaTool(c), projectId);
     }
     if (!e) return notFound(c);
+    const { perms: createdPerms } = await editWorkspacePerms(user, e);
+    if (!mayUse(userObj, "editor", createdPerms)) {
+      stopEdit(e.id);
+      await purgeEdit(e.id);
+      return c.json(TOOL_OFF, 403);
+    }
+    if (!mayChange(userObj, "editor", createdPerms)) {
+      stopEdit(e.id);
+      await purgeEdit(e.id);
+      return c.json(READ_ONLY_ERR, 403);
+    }
     const turn = jobTurn(c.req.header("authorization"));
     const nextMeta: EditMeta = {
       ...e,
@@ -412,9 +450,13 @@ editorApp.post("/", async (c) => {
  * a chat's tools), so a chat never lists another workspace's edits.
  */
 editorApp.get("/", async (c) => {
-  const user = c.get("user");
+  const user = safeUser(c.get("user"));
   const want = await listWorkspaceId(user, c.req.query("projectId"));
   const only = want && (await inProjectOf(user, want)) ? want : undefined;
+  const scopeWsId = only ?? want ?? (hasTeam() ? workspaceOf(user.username)?.id : undefined);
+  if (scopeWsId && !mayUse(user, "editor", workspacePermissionsOf(user.username, scopeWsId))) {
+    return c.json(TOOL_OFF, 403);
+  }
   const all = await listFor(user);
   // the edits there before projects were filed go into their videos' folders once (projects.ts); the folders' change stream refreshes the list
   void fileIntoProjects(user.username, () => all, true);
@@ -432,7 +474,8 @@ async function listFor(user: SessionUser): Promise<EditSummary[]> {
 }
 
 /** Every edit `user` sees, not in the trash, with the project it is in (as its workspace's owner files it). */
-async function seenBy(user: SessionUser): Promise<{ e: EditMeta; projectId?: string }[]> {
+async function seenBy(rawUser: SessionUser): Promise<{ e: EditMeta; projectId?: string }[]> {
+  const user = safeUser(rawUser);
   const sharedAccess = await loadSharedWorkspaceAccess(user.username);
   const preloaded = { sharedAccess, home: homeOf(user.username) };
   const out: { e: EditMeta; projectId?: string }[] = [];
@@ -440,7 +483,12 @@ async function seenBy(user: SessionUser): Promise<{ e: EditMeta; projectId?: str
     if (e.trashedAt || !(await editRole(user.username, e, preloaded))) continue;
     const owner = ownerOf(e);
     const of = await sharedAccess.projectOf(owner);
-    out.push({ e, projectId: of?.(e.projectId) });
+    const resolvedProjectId = of?.(e.projectId);
+    const perms = resolvedProjectId
+      ? workspacePermissionsOf(user.username, resolvedProjectId) ?? (await editWorkspacePerms(user.username, e)).perms
+      : (await editWorkspacePerms(user.username, e)).perms;
+    if (!mayUse(user, "editor", perms)) continue;
+    out.push({ e, projectId: resolvedProjectId });
   }
   return out;
 }
@@ -509,9 +557,12 @@ function clipsTimeline(name: string, ids: string[], size?: { w: number; h: numbe
  * those clips (video, still images, or audio) are laid end to end on v1 so the timeline opens with all of them ready.
  */
 editorApp.post("/empty", async (c) => {
-  const user = c.get("user");
+  const user = safeUser(c.get("user"));
   const b = await body(c);
   const projectId = await resolveProjectId(user, typeof b.projectId === "string" ? b.projectId : null);
+  const targetPerms = await targetCreatePerms(user, projectId);
+  if (!mayUse(user, "editor", targetPerms)) return c.json(TOOL_OFF, 403);
+  if (!mayChange(user, "editor", targetPerms)) return c.json(READ_ONLY_ERR, 403);
   const owner = (projectId && (await getWorkspace(user)).projects.find((p) => p.id === projectId)?.owner) || user.username;
   const sources = Array.isArray(b.sources) ? [...new Set(b.sources.filter((s): s is string => typeof s === "string"))] : [];
   if (sources.length > MAX_SOURCES) return c.json({ error: `An edit takes up to ${MAX_SOURCES} clips`, code: "invalid" }, 400);
@@ -533,6 +584,17 @@ editorApp.post("/empty", async (c) => {
     ? await createEdit(user.username, { ...name, sources: placedSources.slice(0, STORE_MAX_SOURCES) }, viaTool(c), projectId)
     : await createEdit(user.username, name, viaTool(c), projectId, homeOf(owner));
   if (!e) return notFound(c);
+  const { perms: createdPerms } = await editWorkspacePerms(user.username, e);
+  if (!mayUse(user, "editor", createdPerms)) {
+    stopEdit(e.id);
+    await purgeEdit(e.id);
+    return c.json(TOOL_OFF, 403);
+  }
+  if (!mayChange(user, "editor", createdPerms)) {
+    stopEdit(e.id);
+    await purgeEdit(e.id);
+    return c.json(READ_ONLY_ERR, 403);
+  }
   if (placedSources.length > STORE_MAX_SOURCES || mode || policyPatch) {
     e = {
       ...e,
@@ -790,7 +852,7 @@ editorApp.post("/:id/pass", async (c) => {
 async function proxies(c: C, b: Record<string, unknown>, checkOnly: boolean) {
   const r = await load(c, !checkOnly);
   if (!r) return notFound(c);
-  const canQueue = !checkOnly && mayChange(c.get("user"), "media");
+  const canQueue = !checkOnly && mayChange(safeUser(c.get("user")), "media", r.perms);
   let ids: string[];
   if (Array.isArray(b.versions)) {
     ids = [...new Set(b.versions.filter(isId))];
@@ -1889,7 +1951,7 @@ editorApp.post("/:id/sfx", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);
   // the sound is saved in the Media Library: a read-only account does not make one
-  if (!mayChange(c.get("user"), "media")) return c.json({ error: "Media Library is read-only for your account", code: "READ_ONLY" }, 403);
+  if (!mayChange(safeUser(c.get("user")), "media", r.perms)) return c.json({ error: "Media Library is read-only for your account", code: "READ_ONLY" }, 403);
   const b = await body(c);
   if (typeof b.prompt !== "string" || !b.prompt.trim()) return c.json({ error: "Describe the sound effect.", code: "invalid" }, 400);
   // timeout_ms: the caller's time left (sfx_add runs its sounds under the tool's limit); past it the sound is not waited for
@@ -1992,7 +2054,7 @@ editorApp.post("/:id/drafts/:name/answers", async (c) => {
   const name = c.req.param("name");
   if (!r) return notFound(c);
   // Review's comments are answered in Review: a read-only Review access does not reply
-  if (!mayChange(c.get("user"), "review")) return c.json({ error: "Review is read-only for your account", code: "READ_ONLY" }, 403);
+  if (!mayChange(safeUser(c.get("user")), "review", r.perms)) return c.json({ error: "Review is read-only for your account", code: "READ_ONLY" }, 403);
   const at = readStep(r.e.id, "review")?.[name];
   if (!at) return c.json({ error: "This version is not in Review: nothing to answer", code: "invalid" }, 400);
   const b = await body(c);
@@ -2245,8 +2307,9 @@ editorApp.get("/:id/drafts/:name/history", async (c) => {
   const paginated = rawCursor !== undefined || limit !== undefined || revLimit !== undefined || filedLimit !== undefined;
   const page = listDraftHistoryPage(r.e.id, name, {
     ...(rawCursor !== undefined ? { cursor: rawCursor } : {}),
-    ...(revLimit !== undefined ? { revLimit } : limit !== undefined ? { revLimit: limit } : {}),
-    ...(filedLimit !== undefined ? { filedLimit } : limit !== undefined ? { filedLimit: limit } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(revLimit !== undefined ? { revLimit } : {}),
+    ...(filedLimit !== undefined ? { filedLimit } : {}),
   });
   return c.json({
     history: page.entries,
@@ -2431,28 +2494,10 @@ editorApp.get("/:id/clips/:clip", async (c) => {
   const r = await load(c, true);
   const clip = c.req.param("clip");
   if (!r || (await editSources(r.user, [clip])) !== r.e.workspaceId) return notFound(c);
-  const row = libraryDb().prepare("SELECT a.title, a.kind, v.probe, v.source_key FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(clip) as { title: string; kind: string; probe: string | null; source_key: string | null } | undefined;
-  let probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
+  const row = libraryDb().prepare("SELECT a.title, a.kind, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(clip) as { title: string; kind: string; probe: string | null } | undefined;
+  const probe = row?.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
   const still = row?.kind === "image" && !!probe && probe.width > 0 && probe.height > 0;
   if (!row || !probe || (!probe.duration && !still)) return c.json({ error: "This clip is not ready yet", code: "conflict" }, 409);
-  const isShortAudio = !still && !!probe.acodec && (!probe.vcodec || !!probe.cover) && probe.duration > 0 && probe.duration <= 15;
-  if (isShortAudio && (probe.onsetS === undefined || probe.activeRmsDbfs === undefined) && row.source_key) {
-    const { probeShortAudioMetricsForKey } = await import("../library/media/probe");
-    const metrics = await probeShortAudioMetricsForKey(row.source_key, probe.duration).catch(() => undefined);
-    if (metrics) {
-      probe = {
-        ...probe,
-        onsetS: metrics.onsetS,
-        ...(metrics.activeRmsDbfs !== undefined ? { activeRmsDbfs: metrics.activeRmsDbfs } : {}),
-        ...(metrics.peakDbfs !== undefined ? { peakDbfs: metrics.peakDbfs } : {}),
-      };
-      try {
-        libraryDb().prepare("UPDATE asset_versions SET probe = ? WHERE id = ?").run(JSON.stringify(probe), clip);
-      } catch {
-        /* non-fatal cache update */
-      }
-    }
-  }
   return c.json({
     source: sourceOf(clip, row.title, probe, row.kind),
     sound: still ? false : mayHaveAudio(probe),
@@ -2965,11 +3010,15 @@ editorApp.post("/:id/drafts/:name/sent-back", async (c) => {
 
 /** Out of the trash again: the Undo of DELETE, for the same people. */
 editorApp.post("/:id/restore", async (c) => {
-  const user = c.get("user").username;
+  const userObj = safeUser(c.get("user"));
+  const user = userObj.username;
   const id = c.req.param("id");
   const e = readEdit(id);
   const role = e?.trashedAt ? await editRole(user, { ...e, trashedAt: undefined }) : null;
   if (!e || !role) return notFound(c);
+  const { perms } = await editWorkspacePerms(user, e);
+  if (!mayUse(userObj, "editor", perms)) return c.json(TOOL_OFF, 403);
+  if (!mayChange(userObj, "editor", perms)) return c.json(READ_ONLY_ERR, 403);
   if (!mayRename(user, e, role)) return c.json(NOT_YOURS, 403);
   const restored = await serialFor(e.id, async () => {
     const cur = readEdit(e.id);

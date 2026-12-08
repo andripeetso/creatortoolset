@@ -1045,17 +1045,28 @@ libraryApp.patch("/uploads/:uploadId", async (c) => {
   // asked again on each part and at the finish: the setting may change while it runs (what arrived stays until it expires)
   const gate = receives(row);
   if (!gate.ok) return c.json(gate.body, gate.status);
+  const rawLen = c.req.header("content-length");
+  if (rawLen === undefined || rawLen.trim() === "") return c.json({ error: "Length Required", code: "invalid" }, 411);
   const offset = Number(c.req.header("upload-offset"));
-  const length = Number(c.req.header("content-length"));
-  if (!Number.isSafeInteger(length) || length < 0) return c.json({ error: "Length Required", code: "invalid" }, 411);
+  const length = Number(rawLen);
+  if (!Number.isSafeInteger(length) || length <= 0) return c.json({ error: "Invalid Content-Length", code: "invalid" }, 400);
   busy.add(row.id);
+  let release: (() => void) | undefined;
   try {
     const current = await stagedBytes(row.staging_path);
     if (offset !== current) return c.json({ error: "Wrong offset", code: "conflict", offset: current }, 409);
     if (offset + length > row.size) return c.json({ error: "Past the declared size", code: "invalid" }, 400);
+    const { reserveProgressive } = await import("../lib/uploads");
+    const reserve = reserveProgressive({ diskKey: stagingDir(), bytes: length, freeBytes: await freeBytes(stagingDir()) });
+    if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
+    release = reserve.release;
     try {
-      await appendBody(c, row.staging_path);
-    } catch {
+      await appendBody(c, row.staging_path, { expectedBytes: length, maxBytes: length, onChunk: reserve.onChunk });
+    } catch (e) {
+      const err = e as { status?: 400 | 413; code?: string; message?: string };
+      if (err?.status === 413 || err?.status === 400) {
+        return c.json({ error: err.message || "Invalid body length", code: err.code || "invalid" }, err.status);
+      }
       // the connection dropped mid-chunk: keep what arrived, the client resumes from the file's size
       return c.json({ error: "Upload interrupted", code: "conflict", offset: await stagedBytes(row.staging_path) }, 409);
     }
@@ -1064,6 +1075,7 @@ libraryApp.patch("/uploads/:uploadId", async (c) => {
     c.header("Upload-Offset", String(now));
     return c.body(null, 204);
   } finally {
+    release?.();
     busy.delete(row.id);
   }
 });

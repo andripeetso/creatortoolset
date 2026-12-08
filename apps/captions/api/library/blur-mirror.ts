@@ -46,12 +46,8 @@ const PARTS: { table: string; where?: string; ai?: string; keep?: true; fts?: { 
 
 const colsOf = (db: DatabaseSync, table: string) => (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
 
-let onEmbeddingsMirrored: ((versionId: string) => void) | null = null;
-
-/** Registers a synchronous cache invalidator invoked whenever embeddings are mirrored to a version (embed.ts). */
-export function registerEmbedInvalidator(fn: (versionId: string) => void): void {
-  onEmbeddingsMirrored = fn;
-}
+import { invalidatePhashIndex } from "./similar";
+import { invalidateVectors } from "./vector-store";
 
 /**
  * Copies `from`'s analysis to the blurred copy `to`: each part the copy has none of, or every part when `replace` (a
@@ -60,7 +56,8 @@ export function registerEmbedInvalidator(fn: (versionId: string) => void): void 
 export function mirrorTo(db: DatabaseSync, from: string, to: string, replace = false, now = Date.now()): boolean {
   let described = false;
   let shots = false;
-  let embedded = false;
+  let vectorsMirrored = false;
+  let phashMirrored = false;
   const owner = db.prepare("SELECT a.library_id, v.created_by FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?").get(to) as
     | { library_id: string; created_by: string | null }
     | undefined;
@@ -71,26 +68,44 @@ export function mirrorTo(db: DatabaseSync, from: string, to: string, replace = f
      ON CONFLICT (version_id, kind) DO UPDATE SET state = 'done', error = NULL, lease_until = NULL, done_at = excluded.done_at
      WHERE jobs.state IN ('queued', 'failed', 'needs_key', 'stopped')`,
   );
+  const bumpDoneJob = db.prepare(
+    `INSERT INTO jobs (library_id, version_id, kind, state, actor, done_at) VALUES (?, ?, ?, 'done', ?, ?)
+     ON CONFLICT (version_id, kind) DO UPDATE SET state = 'done', error = NULL, lease_until = NULL,
+       done_at = MAX(IFNULL(jobs.done_at, 0) + 1, excluded.done_at)
+     WHERE jobs.state IN ('queued', 'failed', 'needs_key', 'stopped', 'done')`,
+  );
   db.exec("SAVEPOINT blur_mirror");
   try {
     for (const p of PARTS) {
       const where = p.where ? ` AND ${p.where}` : "";
       if (!db.prepare(`SELECT 1 FROM ${p.table} WHERE version_id = ?${where} LIMIT 1`).get(from)) continue;
       const has = !!db.prepare(`SELECT 1 FROM ${p.table} WHERE version_id = ?${where} LIMIT 1`).get(to);
-      if (p.job && owner) doneJob.run(owner.library_id, to, p.job, owner.created_by, now);
-      if (has && (!replace || p.keep)) continue;
+      if (has && (!replace || p.keep)) {
+        if (p.job && owner) doneJob.run(owner.library_id, to, p.job, owner.created_by, now);
+        continue;
+      }
+      if (p.job && owner) bumpDoneJob.run(owner.library_id, to, p.job, owner.created_by, now);
       // a result made again replaces the copy's made rows only; the first copy takes the person's too
       const rows = `${where}${has && p.ai ? ` AND ${p.ai}` : ""}`;
+      const cols = colsOf(db, p.table).filter((c) => c !== "version_id");
+      const stampCol = !p.keep ? cols.find((c) => c === "created_at" || c === "at") : undefined;
+      let stamp = now;
+      if (stampCol && has) {
+        const prev = (db.prepare(`SELECT MAX(${stampCol}) AS m FROM ${p.table} WHERE version_id = ?${rows}`).get(to) as { m: number | null } | undefined)?.m ?? 0;
+        stamp = Math.max(now, prev + 1);
+      }
       if (has) {
         db.prepare(`DELETE FROM ${p.table} WHERE version_id = ?${rows}`).run(to);
         if (p.fts) db.prepare(`DELETE FROM ${p.fts.table} WHERE version_id = ?`).run(to);
       }
-      const cols = colsOf(db, p.table).filter((c) => c !== "version_id");
-      db.prepare(`INSERT OR REPLACE INTO ${p.table} (version_id, ${cols.join(", ")}) SELECT ?, ${cols.join(", ")} FROM ${p.table} WHERE version_id = ?${rows}`).run(to, from);
+      const selectCols = cols.map((c) => (c === stampCol ? "?" : c));
+      const selectArgs = stampCol ? [to, stamp, from] : [to, from];
+      db.prepare(`INSERT OR REPLACE INTO ${p.table} (version_id, ${cols.join(", ")}) SELECT ?, ${selectCols.join(", ")} FROM ${p.table} WHERE version_id = ?${rows}`).run(...selectArgs);
       if (p.fts) db.prepare(`INSERT INTO ${p.fts.table} (version_id, ${p.fts.cols.join(", ")}) SELECT ?, ${p.fts.cols.join(", ")} FROM ${p.fts.table} WHERE version_id = ?`).run(to, from);
       if (p.table === "descriptions") described = true;
       if (p.table === "stretches") shots = true;
-      if (p.table === "embeddings") embedded = true;
+      if (p.table === "embeddings" || p.table === "pictures") vectorsMirrored = true;
+      if (p.table === "derivatives") phashMirrored = true;
     }
     // the level and cut finder the shots were read at, so no sweep reads them again for a level that differs
     db.prepare(
@@ -102,7 +117,8 @@ export function mirrorTo(db: DatabaseSync, from: string, to: string, replace = f
     db.exec("RELEASE blur_mirror");
     throw e;
   }
-  if (embedded) onEmbeddingsMirrored?.(to);
+  if (vectorsMirrored) invalidateVectors(db, undefined, to);
+  if (phashMirrored) invalidatePhashIndex(db, to);
   if (described || shots) reindex(db, to, described, shots);
   return described;
 }

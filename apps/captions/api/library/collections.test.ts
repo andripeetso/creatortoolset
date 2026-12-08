@@ -642,4 +642,39 @@ describe("counts respect viewer policies", () => {
       resetLibrarySlots();
     }
   });
+
+  it("pins cached blob while streaming GET /:id/pieces/:pid/cover and releases pin when body finishes", async () => {
+    const { isCachePinned } = await import("./storage/cache");
+    const { vi } = await import("vitest");
+    seed("cov_pin_clip", "Tiny Acrobatics cover clip", "owner-a");
+    const piece = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Tiny Acrobatics Reel" }));
+    expect(typeof piece.id).toBe("string");
+    const coverKey = `libraries/lib_a/pieces/${piece.id}/cover.jpg`;
+    const cachedFile = path.join(dir, "piece-cover-cached.jpg");
+    const payload = Buffer.alloc(128 * 1024, 0x7a);
+    writeFileSync(cachedFile, payload);
+    libraryDb()
+      .prepare("UPDATE pieces SET cover_key = ?, cover_version_id = ?, cover_at = 1 WHERE id = ?")
+      .run(coverKey, "cov_pin_clip-v1", piece.id);
+
+    const spy = vi.spyOn(blobs, "locate").mockImplementation(async (key) => {
+      // Cache pin must already be held BEFORE locate resolves so concurrent evictIfNeeded cannot unlink cachedFile
+      expect(key).toBe(coverKey);
+      expect(isCachePinned(coverKey)).toBe(true);
+      return { kind: "path", path: cachedFile };
+    });
+    try {
+      const res = await call("owner-a", "GET", `/api/library/lib_a/pieces/${piece.id}/cover`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/jpeg");
+      // Pin remains held while response stream is still unread / streaming
+      expect(isCachePinned(coverKey)).toBe(true);
+      const bytes = Buffer.from(await res.arrayBuffer());
+      expect(bytes.length).toBe(payload.length);
+      // Pin is released once stream completes
+      expect(isCachePinned(coverKey)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

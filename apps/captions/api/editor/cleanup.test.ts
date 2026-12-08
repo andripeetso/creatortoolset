@@ -61,6 +61,7 @@ async function seedEdit(opts: {
   id?: string;
   name: string;
   owner?: string;
+  createdBy?: string;
   projectId?: string;
   trashedAt?: number;
   drafts?: string[];
@@ -75,7 +76,7 @@ async function seedEdit(opts: {
     name: opts.name,
     workspaceId: owner,
     ...(opts.projectId ? { projectId: opts.projectId } : {}),
-    createdBy: owner,
+    createdBy: opts.createdBy ?? owner,
     sources: [],
     brief: "",
     script: "",
@@ -270,5 +271,63 @@ describe("Editor cleanup, trash, and chat cut discard", () => {
     expect(await onlyA.json()).toEqual({ ok: true, purged: 1 });
     expect(existsSync(editDir(binA.id))).toBe(false);
     expect(existsSync(editDir(binB.id))).toBe(true);
+  });
+
+  it("enforces per-edit workspace RBAC on cleanup, trash, and discard across mixed viewer/editor workspaces", async () => {
+    const { addMember, createWorkspace, setMemberWorkspaceRole } = await import("../lib/workspaces");
+    const { createUser } = await import("../users");
+    createUser("rbowner", "password1");
+    createUser("rbmember", "password1");
+    const projectsDir = path.join(dir, "workshop", "projects");
+    mkdirSync(projectsDir, { recursive: true });
+    const wsViewer = randomUUID();
+    const wsEditor = randomUUID();
+    writeFileSync(path.join(projectsDir, `${wsViewer}.json`), JSON.stringify({ id: wsViewer, owner: "rbowner", name: "Tiny Acrobatics Viewer", createdAt: 1, updatedAt: 1 }));
+    writeFileSync(path.join(projectsDir, `${wsEditor}.json`), JSON.stringify({ id: wsEditor, owner: "rbowner", name: "Tiny Acrobatics Editor", createdAt: 1, updatedAt: 1 }));
+
+    const team = createWorkspace("rbowner", "Tiny Acrobatics RBAC Team");
+    addMember(team, "rbmember", { workspaces: [wsViewer, wsEditor] });
+    setMemberWorkspaceRole(team, "rbmember", "owner", wsViewer, { role: "viewer" });
+    setMemberWorkspaceRole(team, "rbmember", "owner", wsEditor, { role: "editor" });
+
+    const viewerLive = await seedEdit({ owner: "rbowner", createdBy: "rbmember", projectId: wsViewer, name: "Viewer Live", job: { state: "failed" } });
+    const editorLive = await seedEdit({ owner: "rbowner", createdBy: "rbmember", projectId: wsEditor, name: "Editor Live", job: { state: "failed" } });
+    const viewerBin = await seedEdit({ owner: "rbowner", createdBy: "rbmember", projectId: wsViewer, name: "Viewer Bin", trashedAt: 1200 });
+    const editorBin = await seedEdit({ owner: "rbowner", createdBy: "rbmember", projectId: wsEditor, name: "Editor Bin", trashedAt: 1300 });
+
+    // GET /cleanup hides viewer-only edits in wsViewer and lists writable edits in wsEditor
+    const viewerViewRes = await req(`/api/editor/cleanup?projectId=${wsViewer}`, "GET", undefined, "rbmember");
+    expect(viewerViewRes.status).toBe(200);
+    const viewerView = (await viewerViewRes.json()) as CleanupView;
+    expect(viewerView.items.map((i) => i.id)).toEqual([]);
+    expect(viewerView.trash.count).toBe(0);
+
+    const editorViewRes = await req(`/api/editor/cleanup?projectId=${wsEditor}`, "GET", undefined, "rbmember");
+    expect(editorViewRes.status).toBe(200);
+    const editorView = (await editorViewRes.json()) as CleanupView;
+    expect(editorView.items.map((i) => i.id)).toContain(editorLive.id);
+    expect(editorView.items.map((i) => i.id)).not.toContain(viewerLive.id);
+    expect(editorView.trash.count).toBe(1);
+
+    // POST /cleanup, POST /:id/discard, and DELETE /trash/:id reject viewer-only workspace edits with 403 READ_ONLY
+    const postViewer = await req("/api/editor/cleanup", "POST", { ids: [viewerLive.id] }, "rbmember");
+    expect(postViewer.status).toBe(403);
+    expect(await postViewer.json()).toMatchObject({ code: "READ_ONLY" });
+
+    const discardViewer = await req(`/api/editor/${viewerLive.id}/discard`, "POST", { variant: "v1" }, "rbmember");
+    expect(discardViewer.status).toBe(403);
+    expect(await discardViewer.json()).toMatchObject({ code: "READ_ONLY" });
+
+    const delViewerBin = await req(`/api/editor/trash/${viewerBin.id}`, "DELETE", undefined, "rbmember");
+    expect(delViewerBin.status).toBe(403);
+    expect(await delViewerBin.json()).toMatchObject({ code: "READ_ONLY" });
+
+    // DELETE /trash?projectId=wsViewer rejects with 403 READ_ONLY; DELETE /trash?projectId=wsEditor purges only writable editorBin!
+    expect((await req(`/api/editor/trash?projectId=${wsViewer}`, "DELETE", undefined, "rbmember")).status).toBe(403);
+    const editorDel = await req(`/api/editor/trash?projectId=${wsEditor}`, "DELETE", undefined, "rbmember");
+    expect(editorDel.status).toBe(200);
+    expect(await editorDel.json()).toEqual({ ok: true, purged: 1 });
+    expect(existsSync(editDir(viewerBin.id))).toBe(true);
+    expect(existsSync(editDir(editorBin.id))).toBe(false);
   });
 });

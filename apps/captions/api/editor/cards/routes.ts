@@ -3,19 +3,22 @@ import { createReadStream, existsSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { defaultTrackName, hasLocalSources, isVideoOverlayTrack, trackIdsOf, type Timeline, type VideoOverlayTrackId } from "../../../contracts/editor";
 type VideoTrackId = "V1" | VideoOverlayTrackId;
 import type { AuthVars } from "../../auth";
 import { libraryDb } from "../../library/db";
 import { enqueueJob } from "../../library/jobs";
 import { probe } from "../../library/media/probe";
+import { mayChange, mayUse, type SessionUser } from "../../users";
 import { addPicture, findAnimation } from "../animation-styles";
 import { generateClip, MAX_VISUAL_SECONDS, MIN_VISUAL_SECONDS, styleFor } from "../generate";
 import { markPasses, passesDone } from "../passes";
 import { previewSize } from "../preview";
-import { AI_NOTE, animationOf, editDir, editRole, jobsOf, ownerOf, readDraft, readEdit, readStep, saveDraft, seesEdit, viewOf } from "../store";
-import { isSymbolicUnmaterialized } from "../../../contracts/closed-manifest";
+import { AI_NOTE, animationOf, editDir, editRole, editWorkspacePerms, jobsOf, ownerOf, readDraft, readEdit, readStep, saveDraft, seesEdit, viewOf, type EditMeta } from "../store";
+import { isSymbolicUnmaterialized, type SymbolicMeta } from "../../../contracts/closed-manifest";
+import { buildPlanClosedManifest, draftManifestPath, writeClosedManifest } from "../symbolic";
 import { sourceOf } from "../timeline";
 import { anchorOf, cardWindow, cutEndOf, isCardSource, placeAt } from "./place";
 import { parseScript } from "./prompts";
@@ -51,8 +54,32 @@ import { MAX_FPS, resolveTimelineAudio, withdraw } from "./step";
  */
 
 export const cardsApp = new Hono<{ Variables: AuthVars }>();
+type C = Context<{ Variables: AuthVars }>;
 
 const notFound = { error: "Not found", code: "not_found" };
+const safeUser = (u: SessionUser): SessionUser => (Array.isArray(u.off) ? u : { ...u, off: [] });
+
+async function authorizeCardEdit(c: C, e: EditMeta | null, write: boolean): Promise<EditMeta | null> {
+  const user = safeUser(c.get("user"));
+  if (!e || !(await editRole(user.username, e)) || !(await seesEdit(user.username, e))) return null;
+  const { perms } = await editWorkspacePerms(user.username, e);
+  if (!mayUse(user, "editor", perms)) {
+    throw new HTTPException(403, { res: c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403) });
+  }
+  if (write && !mayChange(user, "editor", perms)) {
+    throw new HTTPException(403, { res: c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403) });
+  }
+  return e;
+}
+
+async function refreshPlanManifest(editId: string, variant: string, timeline: Timeline, symbolic?: SymbolicMeta): Promise<void> {
+  if (symbolic?.generator !== "plan_render") return;
+  const saved = readStep(editId, "shots")?.[variant];
+  if (!saved?.plan) return;
+  const manifest = buildPlanClosedManifest(timeline, saved.plan, { variant, recipeRef: "shots.json" });
+  await writeClosedManifest(draftManifestPath(editId, variant), manifest);
+}
+
 /** Per-version lock chains (`<editId>:<variant>`) so concurrent mutations on a draft/cards state never interleave. */
 const versionLocks = new Map<string, Promise<unknown>>();
 export async function withVersionLock<T>(vid: string, fn: () => Promise<T>): Promise<T> {
@@ -70,15 +97,15 @@ export async function withVersionLock<T>(vid: string, fn: () => Promise<T>): Pro
 const busy = (id: string, variant: string) =>
   jobsOf(id).some((j) => (j.variant === variant || j.variant === "") && (j.state === "queued" || j.state === "running"));
 /** The edit, when the caller sees it, and the version's card state, or null. */
-async function load(user: string, id: string, variant: string) {
-  const e = readEdit(id);
-  const st = e && (await editRole(user, e)) && (await seesEdit(user, e)) ? readCards(e.id, variant) : null;
+async function load(c: C, id: string, variant: string, write = false) {
+  const e = await authorizeCardEdit(c, readEdit(id), write);
+  const st = e ? readCards(e.id, variant) : null;
   return e && st ? { e, st } : null;
 }
 
 cardsApp.get("/:id/cards/:variant/:card/still", async (c) => {
   const { id, variant, card } = c.req.param();
-  const r = await load(c.get("user").username, id, variant);
+  const r = await load(c, id, variant);
   const file = r?.st.drawn.includes(card) ? cardFile(id, variant, card, "middle") : null;
   const bytes = file && (await readFile(file).catch(() => null));
   if (!bytes) return c.json(notFound, 404);
@@ -89,7 +116,7 @@ cardsApp.get("/:id/cards/:variant/:card/still", async (c) => {
 /** Authenticated Range-aware card clip serving (MP4 for cutaway, WebM VP9+alpha for overlay). */
 cardsApp.get("/:id/cards/:variant/:card/clip", async (c) => {
   const { id, variant, card } = c.req.param();
-  const r = await load(c.get("user").username, id, variant);
+  const r = await load(c, id, variant);
   const cardMeta = r?.st.drawn.includes(card) ? r.st.cards?.find((x) => x.id === card) : undefined;
   const file = cardMeta ? cardClipFile(id, variant, cardMeta) : null;
   const info = file ? await stat(file).catch(() => null) : null;
@@ -144,7 +171,7 @@ cardsApp.get("/:id/cards/:variant/:card/clip", async (c) => {
 /** Authenticated readback of a card's JS script (per-card scripts/<id>.js when customScript is true, else shared script.txt). */
 cardsApp.get("/:id/cards/:variant/:card/script", async (c) => {
   const { id, variant, card } = c.req.param();
-  const r = await load(c.get("user").username, id, variant);
+  const r = await load(c, id, variant);
   const cardMeta = r && CARD_ID_RE.test(card) ? r.st.cards?.find((x) => x.id === card) : undefined;
   if (!cardMeta) return c.json(notFound, 404);
   if (cardMeta.customScript === true) {
@@ -163,7 +190,7 @@ cardsApp.post("/:id/cards/:variant/:card/like", async (c) => {
   const { id, variant, card } = c.req.param();
   const user = c.get("user").username;
   return withVersionLock(`${id}:${variant}`, async () => {
-    const r = await load(user, id, variant);
+    const r = await load(c, id, variant, true);
     const still = r?.st.drawn.includes(card) ? cardFile(id, variant, card, "middle") : null;
     if (!r || !still) return c.json(notFound, 404);
     if (user !== ownerOf(r.e)) return c.json({ error: "This workspace's styles are its owner's to add", code: "forbidden" }, 403);
@@ -189,8 +216,8 @@ cardsApp.post("/:id/cards/:variant/:card/like", async (c) => {
 cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
   const { id, variant } = c.req.param();
   const user = c.get("user").username;
-  const authEdit = readEdit(id);
-  if (!authEdit || !(await editRole(user, authEdit)) || !(await seesEdit(user, authEdit))) return c.json(notFound, 404);
+  const authEdit = await authorizeCardEdit(c, readEdit(id), true);
+  if (!authEdit) return c.json(notFound, 404);
   const raw = ((await c.req.json().catch(() => null)) ?? {}) as { cards?: unknown; replace?: unknown; render?: unknown };
   const render = raw.render !== false;
   const bad = (error: string, code: "invalid" | "conflict" = "invalid") => c.json({ error, code }, code === "invalid" ? 400 : 409);
@@ -510,8 +537,8 @@ cardsApp.post("/:id/drafts/:variant/cards", async (c) => {
 cardsApp.post("/:id/drafts/:variant/visual", async (c) => {
   const { id, variant } = c.req.param();
   const user = c.get("user").username;
-  const authEdit = readEdit(id);
-  if (!authEdit || !(await editRole(user, authEdit)) || !(await seesEdit(user, authEdit))) return c.json(notFound, 404);
+  const authEdit = await authorizeCardEdit(c, readEdit(id), true);
+  if (!authEdit) return c.json(notFound, 404);
   const raw = ((await c.req.json().catch(() => null)) ?? {}) as {
     style?: unknown;
     from_s?: unknown;
@@ -652,7 +679,9 @@ cardsApp.post("/:id/drafts/:variant/visual", async (c) => {
       timeline: nextTl,
       notes: [...draft.notes.filter((n) => n !== aiNote), aiNote],
       ...(due ? { due } : {}),
+      ...(draft.symbolic ? { symbolic: draft.symbolic } : {}),
     });
+    await refreshPlanManifest(id, variant, nextTl, draft.symbolic);
 
     if (render) {
       const cardSt = readCards(id, variant);
@@ -683,9 +712,9 @@ cardsApp.post("/:id/cards/:variant/again", async (c) => {
   const { id, variant } = c.req.param();
   const user = c.get("user").username;
   return withVersionLock(`${id}:${variant}`, async () => {
-    const e = readEdit(id);
+    const e = await authorizeCardEdit(c, readEdit(id), true);
     const draft = e ? readDraft(id, variant) : null;
-    if (!e || !(await editRole(user, e)) || !(await seesEdit(user, e)) || !animationOf(e) || !draft) return c.json(notFound, 404);
+    if (!e || !animationOf(e) || !draft) return c.json(notFound, 404);
     if (isSymbolicUnmaterialized(draft.symbolic)) {
       return c.json({ error: "This version is a symbolic cut — materialize it into tracks first before remaking cards", code: "SYMBOLIC_DRAFT" }, 409);
     }

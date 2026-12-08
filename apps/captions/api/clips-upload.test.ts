@@ -241,6 +241,7 @@ describe("disk reserve enforcement on clip uploads", () => {
             return;
           }
           await bodyGate;
+          controller.enqueue(new Uint8Array(uploadSize - 64));
           controller.close();
         },
       });
@@ -312,5 +313,51 @@ describe("disk reserve enforcement on clip uploads", () => {
       if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
       else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
     }
+  });
+
+  it("enforces Content-Length bounds during POST /api/clips streaming and releases reservation slices progressively", async () => {
+    const { reserveProgressive } = await import("./lib/uploads");
+    const { reservedDiskBytes } = await import("./lib/upload-reserve");
+
+    const prog = reserveProgressive({ diskKey: dataDir, bytes: 3 * 1024 * 1024, freeBytes: 100 * 1024 ** 3 });
+    expect(prog.ok).toBe(true);
+    if (prog.ok) {
+      expect(reservedDiskBytes(dataDir)).toBe(3 * 1024 * 1024);
+      prog.onChunk(2 * 1024 * 1024);
+      // 2 MiB released as flushed to disk; final 1 MiB slice stays held until release()
+      expect(reservedDiskBytes(dataDir)).toBe(1024 * 1024);
+      prog.release();
+      expect(reservedDiskBytes(dataDir)).toBe(0);
+    }
+
+    const overStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(new Uint8Array(128));
+        ctrl.close();
+      },
+    });
+    const over = await app.request("/api/clips?name=tiny-over.webm&mime=video/webm", {
+      method: "POST",
+      headers: { "content-length": "32", "content-type": "video/webm" },
+      body: overStream,
+      duplex: "half",
+    } as RequestInit);
+    expect(over.status).toBe(413);
+    expect(await over.json()).toMatchObject({ code: "too_large" });
+
+    const shortStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(new Uint8Array(16));
+        ctrl.close();
+      },
+    });
+    const shortRes = await app.request("/api/clips?name=tiny-short.webm&mime=video/webm", {
+      method: "POST",
+      headers: { "content-length": "32", "content-type": "video/webm" },
+      body: shortStream,
+      duplex: "half",
+    } as RequestInit);
+    expect(shortRes.status).toBe(400);
+    expect(await shortRes.json()).toMatchObject({ code: "invalid" });
   });
 });

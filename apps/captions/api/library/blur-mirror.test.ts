@@ -81,4 +81,49 @@ describe("a blurred copy and its original", () => {
     expect(mirrorBlurred(d)).toBe(1);
     expect(d.prepare("SELECT model FROM timelines WHERE version_id = 'v2'").get()).toEqual({ model: "gemini" });
   });
+
+  it("re-mirroring embeddings, pictures, and fingerprints invalidates in-memory indexes and stamps monotonic timestamps", async () => {
+    const { mirrorTo } = await import("./blur-mirror");
+    const { vectorStore } = await import("./vector-store");
+    const { similarTo } = await import("./similar");
+    const bytes = (xs: number[]) => {
+      const f = Float32Array.from(xs);
+      return new Uint8Array(f.buffer);
+    };
+
+    // Initial analysis on v1 -> mirrored to v2
+    d.prepare("DELETE FROM embeddings WHERE version_id IN ('v1', 'v2')").run();
+    d.prepare("DELETE FROM pictures WHERE version_id IN ('v1', 'v2')").run();
+    d.prepare("DELETE FROM derivatives WHERE version_id IN ('v1', 'v2') AND kind = 'fingerprint'").run();
+    d.prepare("INSERT INTO embeddings (version_id, chunk, start_s, model, dims, vec) VALUES ('v1', 0, 0, 'm-emb', 4, ?)").run(bytes([1, 0, 0, 0]));
+    d.prepare("INSERT INTO pictures (version_id, seg, start_s, model, vec) VALUES ('v1', 0, 0, 'm-pic', ?)").run(bytes([1, 0, 0, 0]));
+    d.prepare("INSERT INTO derivatives (version_id, kind, inline, bytes) VALUES ('v1', 'fingerprint', ?, 30)").run(JSON.stringify({ phash: ["1111111111111111"] }));
+
+    mirrorTo(d, "v1", "v2", true, 5000);
+    const store = vectorStore(d);
+    expect(store.searchTop(d, "embeddings", "lib_b", Float32Array.from([1, 0, 0, 0]), { model: "m-emb", top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v2"]);
+    expect(store.searchTop(d, "pictures", "lib_b", Float32Array.from([1, 0, 0, 0]), { model: "m-pic", top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v2"]);
+    expect(similarTo("local", ["1111111111111111"]).matches.map((m) => m.versionId)).toEqual(["v2"]);
+
+    const firstDescAt = (d.prepare("SELECT created_at FROM descriptions WHERE version_id = 'v2' AND source = 'ai'").get() as { created_at: number }).created_at;
+    const firstDoneAt = (d.prepare("SELECT done_at FROM jobs WHERE version_id = 'v2' AND kind = 'fingerprint'").get() as { done_at: number }).done_at;
+
+    // Re-run analysis on v1 with same row counts/lengths and re-mirror with an equal timestamp (5000): monotonic bump + cache eviction
+    d.prepare("UPDATE embeddings SET vec = ? WHERE version_id = 'v1'").run(bytes([0, 1, 0, 0]));
+    d.prepare("UPDATE pictures SET vec = ? WHERE version_id = 'v1'").run(bytes([0, 1, 0, 0]));
+    d.prepare("UPDATE derivatives SET inline = ? WHERE version_id = 'v1' AND kind = 'fingerprint'").run(JSON.stringify({ phash: ["eeeeeeeeeeeeeeee"] }));
+
+    mirrorTo(d, "v1", "v2", true, 5000);
+
+    expect(store.searchTop(d, "embeddings", "lib_b", Float32Array.from([1, 0, 0, 0]), { model: "m-emb", top: 5, floor: 0.5 })).toEqual([]);
+    expect(store.searchTop(d, "embeddings", "lib_b", Float32Array.from([0, 1, 0, 0]), { model: "m-emb", top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v2"]);
+    expect(store.searchTop(d, "pictures", "lib_b", Float32Array.from([0, 1, 0, 0]), { model: "m-pic", top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v2"]);
+    expect(similarTo("local", ["1111111111111111"]).matches).toEqual([]);
+    expect(similarTo("local", ["eeeeeeeeeeeeeeee"]).matches.map((m) => m.versionId)).toEqual(["v2"]);
+
+    const secondDescAt = (d.prepare("SELECT created_at FROM descriptions WHERE version_id = 'v2' AND source = 'ai'").get() as { created_at: number }).created_at;
+    const secondDoneAt = (d.prepare("SELECT done_at FROM jobs WHERE version_id = 'v2' AND kind = 'fingerprint'").get() as { done_at: number }).done_at;
+    expect(secondDescAt).toBeGreaterThan(firstDescAt);
+    expect(secondDoneAt).toBeGreaterThan(firstDoneAt);
+  });
 });

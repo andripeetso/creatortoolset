@@ -853,4 +853,101 @@ describe.skipIf(rootReplaced)("cards routes staging, render kind, and restore re
     expect(next.draws).toBe(0);
     settle(id);
   });
+
+  it("POST /drafts/:variant/visual preserves draft.symbolic, refreshes manifest overlays, and enforces per-edit workspace RBAC", async () => {
+    const { draftManifestPath } = await import("../symbolic");
+    const { saveStep } = await import("../store");
+    const { addMember, createWorkspace, setMemberWorkspaceRole } = await import("../../lib/workspaces");
+
+    const wsBrand = "44444444-0000-4000-8000-000000000001";
+    mkdirSync(path.join(dir, "workshop", "projects"), { recursive: true });
+    writeFileSync(path.join(dir, "workshop", "projects", `${wsBrand}.json`), JSON.stringify({ id: wsBrand, owner: "maker", name: "Tiny Acrobatics Brand", createdAt: 1, updatedAt: 1 }));
+    libraryDb()
+      .prepare("UPDATE libraries SET settings = ? WHERE id = 'lib_m'")
+      .run(JSON.stringify({ upload: "all", projectId: wsBrand }));
+
+    await login("cardviewer");
+    const team = createWorkspace("maker", "Tiny Acrobatics Cards Team");
+    addMember(team, "cardviewer", { workspaces: [wsBrand] });
+    setMemberWorkspaceRole(team, "cardviewer", "owner", wsBrand, { role: "viewer" });
+
+    const tl = baseTimeline();
+    tl.width = 160;
+    tl.height = 90;
+    const { id } = await json<{ id: string }>(
+      call("maker", "POST", "/api/editor", { name: "Tiny Acrobatics Symbolic Visual", sources: ["ver_a1"], animation: anim.id, projectId: wsBrand }),
+    );
+    settle(id);
+    await saveStep(id, "shots", {
+      v1: {
+        notes: [],
+        plan: {
+          kind: "montage",
+          w: 160,
+          h: 90,
+          fps: 30,
+          lead: { type: "sources" },
+          shots: [{ at: 0, dur: 12, src: { source: "ver_a1", inS: 0 } }],
+        },
+      },
+    });
+    const manifestPath = draftManifestPath(id, "v1");
+    mkdirSync(path.dirname(manifestPath), { recursive: true });
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: 1,
+        generator: "plan_render",
+        width: 160,
+        height: 90,
+        fps: 30,
+        durationFrames: 360,
+        recipeRef: "shots.json",
+        symbols: [{ id: "scene-1", kind: "scene", track: "V1", label: "Scene 1", startFrame: 0, durationFrames: 360 }],
+        createdAt: 1000,
+      }),
+    );
+    await saveDraft(id, "v1", {
+      timeline: tl,
+      notes: [],
+      symbolic: {
+        generator: "plan_render",
+        editId: id,
+        variant: "v1",
+        manifestRef: "drafts/v1.manifest.json",
+        materialized: true,
+      },
+    });
+
+    // Workspace viewer gets 403 READ_ONLY on POST /visual
+    const denied = await call("cardviewer", "POST", `/api/editor/${id}/drafts/v1/visual`, {
+      style: "spectrum",
+      from: 0.5,
+      to: 1.0,
+      render: false,
+    });
+    expect(denied.status).toBe(403);
+    expect(await json(denied)).toMatchObject({ code: "READ_ONLY" });
+
+    // Owner POST /visual preserves draft.symbolic and updates v1.manifest.json symbols with the V2 visualizer
+    const ok = await call("maker", "POST", `/api/editor/${id}/drafts/v1/visual`, {
+      style: "spectrum",
+      from: 0.5,
+      to: 1.0,
+      render: false,
+    });
+    expect(ok.status).toBe(200);
+    const saved = readDraft(id, "v1")!;
+    expect(saved.symbolic).toMatchObject({
+      generator: "plan_render",
+      editId: id,
+      variant: "v1",
+      manifestRef: "drafts/v1.manifest.json",
+      materialized: true,
+    });
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { createdAt: number; symbols: Array<{ track: string }> };
+    expect(manifest.createdAt).toBeGreaterThan(1000);
+    expect(manifest.symbols.some((s) => s.track === "V2")).toBe(true);
+    settle(id);
+  }, 60_000);
 });

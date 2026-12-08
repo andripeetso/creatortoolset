@@ -879,6 +879,100 @@ describe("plug-in data and edit references", () => {
     expect(meta?.versions.map((v) => v.n)).toEqual([1]);
     expect(meta?.name).toBe("TinyTake");
   });
+
+  it("keeps tus relay upload reservation until background place() settles and never double-charges during init", async () => {
+    const { reviewJobsDone, uploadRelayApp } = await import("./review");
+    const { mountPlugins } = await import("./lib/plugin");
+    const { pendingUploadBytes } = await import("./lib/uploads");
+    const { reservedDiskBytes, withUploadInitLock } = await import("./lib/upload-reserve");
+
+    let enteredPlace!: (dest: string) => void;
+    const placeEntered = new Promise<string>((r) => (enteredPlace = r));
+    let releasePlace!: () => void;
+    const placeGate = new Promise<void>((r) => (releasePlace = r));
+    let abandoned = 0;
+
+    const prevRelay = process.env.CT_UPLOAD_RELAY;
+    process.env.CT_UPLOAD_RELAY = "tiny-tus";
+    mountPlugins(new Hono(), [
+      {
+        id: "tiny-tus-plugin",
+        name: "Tiny Acrobatics Tus",
+        uploadRelays: [
+          {
+            id: "tiny-tus",
+            label: "Tiny Acrobatics Tus",
+            available: () => true,
+            start: async () => ({
+              vid: "vid-tiny-acrobatics",
+              tus: { createUrl: "https://relay.example/tus", headers: {}, metadata: "", partSize: 16 * 1024 * 1024 },
+            }),
+            place: async (_vid, dest) => {
+              writeFileSync(`${dest}.part`, Buffer.alloc(2048));
+              enteredPlace(dest);
+              await placeGate;
+              writeFileSync(dest, "tiny acrobatics video");
+            },
+            abandon: async () => {
+              abandoned++;
+            },
+          },
+        ],
+      },
+    ]);
+
+    const relayApp = new Hono<{ Variables: AuthVars }>();
+    relayApp.use("*", async (c, next) => {
+      c.set("user", { username: "owner", role: "user", cloud: false, off: [] });
+      await next();
+    });
+    relayApp.route("/relay", uploadRelayApp);
+
+    const uploadsRoot = path.join(dataDir, "review", "uploads");
+    const baselinePending = await pendingUploadBytes(uploadsRoot);
+    const relaySize = 8192;
+
+    try {
+      const initRes = await relayApp.request("/relay?relay=tus", json({ name: "TinyAcrobaticsVault.mp4", size: relaySize }));
+      expect(initRes.status).toBe(200);
+      const started = (await initRes.json()) as { id: string };
+
+      // Under withUploadInitLock, pendingUploadBytes + reservedDiskBytes accounts for relaySize once (never 2x)
+      const observedAfterInit = await withUploadInitLock(dataDir, async () => {
+        const pending = await pendingUploadBytes(uploadsRoot);
+        return pending - baselinePending + reservedDiskBytes(dataDir);
+      });
+      expect(observedAfterInit).toBe(relaySize);
+
+      // Complete returns 200 immediately while background place() is still downloading
+      const completeRes = await relayApp.request(`/relay/${started.id}/complete`, { method: "POST" });
+      expect(completeRes.status).toBe(200);
+      await placeEntered;
+
+      // Upload state directory stays on disk reserving relaySize until place() settles
+      expect(existsSync(path.join(uploadsRoot, started.id, "state.json"))).toBe(true);
+      expect((await pendingUploadBytes(uploadsRoot)) - baselinePending).toBe(relaySize);
+
+      // Duplicate complete returns 409 and DELETE returns 404 without abandoning the active download
+      expect((await relayApp.request(`/relay/${started.id}/complete`, { method: "POST" })).status).toBe(409);
+      expect((await relayApp.request(`/relay/${started.id}`, { method: "DELETE" })).status).toBe(404);
+      expect(abandoned).toBe(0);
+
+      releasePlace();
+      await reviewJobsDone();
+
+      // Once background placement settles, uploadDir(uid) is removed and pending reservation drops back to baseline
+      expect(existsSync(path.join(uploadsRoot, started.id))).toBe(false);
+      expect((await pendingUploadBytes(uploadsRoot)) - baselinePending).toBe(0);
+    } finally {
+      releasePlace();
+      await reviewJobsDone();
+      if (prevRelay === undefined) delete process.env.CT_UPLOAD_RELAY;
+      else process.env.CT_UPLOAD_RELAY = prevRelay;
+      mountPlugins(new Hono(), []);
+    }
+  });
 });
+
 
 

@@ -612,7 +612,10 @@ describe("a video dropped in the chat", () => {
     expect((await app.request(`/api/assistant/files/${id}/complete`, { method: "POST", headers: { cookie } })).status).toBe(400);
     // the browser comes back: it sends only what is missing
     expect((await sendPart(2, Buffer.alloc(10, 2))).status).toBe(200);
-    expect(await status().then((r) => r.json())).toEqual({ partSize, parts: [1, 2] });
+    // the last part joined the file before answering: no parts are left, and /complete hands back the file
+    expect((await status()).status).toBe(404);
+    const whole = await app.request(`/api/assistant/files/${id}/complete`, { method: "POST", headers: { cookie } });
+    expect(await whole.json()).toMatchObject({ id, size });
     // another account, a made-up id and a bad id learn nothing
     expect((await app.request(`/api/assistant/files/${id}/parts`, { headers: { cookie: await cookieOf("nico") } })).status).toBe(404);
     expect((await app.request("/api/assistant/files/00000000-0000-4000-8000-000000000000/parts", { headers: { cookie } })).status).toBe(404);

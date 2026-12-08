@@ -83,6 +83,29 @@ function redistributeWords(tokens: string[], start: number, end: number, nextId:
   });
 }
 
+function rescaleWords(words: Word[], prevStart: number, prevEnd: number, nextStart: number, nextEnd: number): Word[] {
+  if (!words.length) return words;
+  const prevSpan = prevEnd - prevStart;
+  const nextSpan = nextEnd - nextStart;
+  if (prevSpan > 0 && words.every((w) => w.start >= prevStart - 1e-6 && w.end <= prevEnd + 1e-6)) {
+    return words.map((w, k) => {
+      const start = Math.min(nextEnd, Math.max(nextStart, nextStart + ((w.start - prevStart) / prevSpan) * nextSpan));
+      const rawEnd = k === words.length - 1 ? nextEnd : nextStart + ((w.end - prevStart) / prevSpan) * nextSpan;
+      const end = Math.min(nextEnd, Math.max(start, rawEnd));
+      return { ...w, start, end };
+    });
+  }
+  const weights = words.map((w) => Math.max(1, w.text.replace(/[^\p{L}\p{N}]/gu, "").length));
+  const total = weights.reduce((a, b) => a + b, 0) || words.length;
+  let at = nextStart;
+  return words.map((w, k) => {
+    const from = at;
+    const to = k === words.length - 1 ? nextEnd : Math.min(nextEnd, from + (nextSpan * weights[k]!) / total);
+    at = to;
+    return { ...w, start: from, end: to };
+  });
+}
+
 export const captionsTools: ToolModule = {
   defs: [
     {
@@ -93,10 +116,10 @@ export const captionsTools: ToolModule = {
     {
       name: "captions_get",
       description:
-        "A Caption Studio project's captions (the lines on the video, not the post description): each line with its start time, per clip, or that they are still being made; and its exports, with the download link of a finished one. project = its id (captions_list, or use_file to: captions). Use offset (0-based line index) and limit to paginate long transcripts without truncation.",
+        "A Caption Studio project's captions (the lines on the video, not the post description): each line with its start time, per clip, or that they are still being made; and its exports, with the download link of a finished one. project = its id (captions_list, or use_file to: captions); optional clip filters to one clip. Use offset (0-based line index) and limit to paginate long transcripts without truncation.",
       inputSchema: {
         type: "object",
-        properties: { project: str, offset: { type: "integer" }, limit: { type: "integer" } },
+        properties: { project: str, clip: str, offset: { type: "integer" }, limit: { type: "integer" } },
         required: ["project"],
       },
     },
@@ -181,12 +204,25 @@ export const captionsTools: ToolModule = {
       const p = await ctx.json<Project>(`/api/projects/${encodeURIComponent(String(a.project))}`);
       const offset = Math.max(0, Math.floor(Number(a.offset) || 0));
       const explicitLimit = a.limit !== undefined && a.limit !== null ? Math.max(1, Math.min(2000, Math.floor(Number(a.limit)) || 100)) : null;
-      let room = TEXT_MAX;
-      const clips = p.clips.map((c) => {
+      const targetClips = typeof a.clip === "string" && a.clip.trim() ? [pickClip(p, a.clip)] : p.clips;
+      const nonEmptyCount = Math.max(1, targetClips.filter((c) => c.cues?.length).length);
+      const perClipBudget = Math.max(2_000, Math.floor(TEXT_MAX / nonEmptyCount));
+      const clips = targetClips.map((c) => {
         const all = (c.cues ?? []).map((q) => `${clock(q.start)} ${q.words.map((w) => w.text).join(" ")}`);
         if (!all.length) return { name: c.name, captions: "None yet" };
         const sliced = all.slice(offset, explicitLimit !== null ? offset + explicitLimit : undefined);
-        const lines = explicitLimit !== null ? sliced : sliced.filter((l) => (room -= l.length) >= 0);
+        let lines: string[];
+        if (explicitLimit !== null) {
+          lines = sliced;
+        } else {
+          lines = [];
+          let room = perClipBudget;
+          for (const line of sliced) {
+            if (lines.length > 0 && room - line.length < 0) break;
+            lines.push(line);
+            room -= line.length;
+          }
+        }
         const end = offset + lines.length;
         const hasMore = end < all.length;
         const paginated = offset > 0 || hasMore || explicitLimit !== null;
@@ -230,30 +266,62 @@ export const captionsTools: ToolModule = {
           throw new ToolError(`Cue index ${String(raw.cue)} is out of range (0..${Math.max(0, cues.length - 1)}).`);
         }
         const cue = cues[cueIdx]!;
+        if (raw.start !== undefined && (typeof raw.start !== "number" || !Number.isFinite(raw.start) || raw.start < 0)) {
+          throw new ToolError(`Invalid start time (${String(raw.start)}) on cue ${cueIdx}.`);
+        }
+        if (raw.end !== undefined && (typeof raw.end !== "number" || !Number.isFinite(raw.end) || raw.end < 0)) {
+          throw new ToolError(`Invalid end time (${String(raw.end)}) on cue ${cueIdx}.`);
+        }
         if (raw.word !== undefined && raw.word !== null) {
           const wordIdx = Number(raw.word);
           if (!Number.isInteger(wordIdx) || wordIdx < 0 || wordIdx >= cue.words.length) {
             throw new ToolError(`Word index ${String(raw.word)} is out of range for cue ${cueIdx} (0..${Math.max(0, cue.words.length - 1)}).`);
           }
           const w = cue.words[wordIdx]!;
-          if (typeof raw.text === "string" && raw.text.trim()) w.text = raw.text.trim();
-          if (typeof raw.start === "number" && Number.isFinite(raw.start) && raw.start >= 0) w.start = raw.start;
-          if (typeof raw.end === "number" && Number.isFinite(raw.end) && raw.end >= w.start) w.end = raw.end;
+          const nextStart = typeof raw.start === "number" ? raw.start : w.start;
+          const nextEnd = typeof raw.end === "number" ? raw.end : w.end;
+          if (nextStart > nextEnd) {
+            throw new ToolError(`Word ${wordIdx} on cue ${cueIdx} has start (${nextStart}) after end (${nextEnd}).`);
+          }
+          if (typeof raw.text === "string" && raw.text.trim()) {
+            const trimmed = raw.text.trim();
+            if (trimmed !== w.text) {
+              w.text = trimmed;
+              delete cue.lines;
+            }
+          }
+          w.start = nextStart;
+          w.end = nextEnd;
           cue.start = Math.min(...cue.words.map((x) => x.start));
           cue.end = Math.max(...cue.words.map((x) => x.end));
           applied++;
         } else {
-          if (typeof raw.start === "number" && Number.isFinite(raw.start) && raw.start >= 0) cue.start = raw.start;
-          if (typeof raw.end === "number" && Number.isFinite(raw.end) && raw.end >= cue.start) cue.end = raw.end;
+          const prevStart = cue.start;
+          const prevEnd = cue.end;
+          const nextStart = typeof raw.start === "number" ? raw.start : cue.start;
+          const nextEnd = typeof raw.end === "number" ? raw.end : cue.end;
+          if (nextStart > nextEnd) {
+            throw new ToolError(`Cue ${cueIdx} has start (${nextStart}) after end (${nextEnd}).`);
+          }
+          const timingChanged = nextStart !== prevStart || nextEnd !== prevEnd;
+          cue.start = nextStart;
+          cue.end = nextEnd;
+          let countChanged = false;
           if (typeof raw.text === "string") {
             const tokens = raw.text.trim().split(/\s+/).filter(Boolean);
             if (!tokens.length) throw new ToolError(`Cue ${cueIdx} text cannot be empty.`);
             if (tokens.length === cue.words.length) {
+              const textChanged = tokens.some((t, idx) => t !== cue.words[idx]?.text);
               cue.words = cue.words.map((w, idx) => ({ ...w, text: tokens[idx]! }));
+              if (textChanged) delete cue.lines;
             } else {
+              countChanged = true;
               cue.words = redistributeWords(tokens, cue.start, cue.end, allocId);
               delete cue.lines;
             }
+          }
+          if (timingChanged && !countChanged && cue.words.length) {
+            cue.words = rescaleWords(cue.words, prevStart, prevEnd, cue.start, cue.end);
           }
           applied++;
         }
@@ -299,12 +367,23 @@ export const captionsTools: ToolModule = {
             });
             if (res.edits?.length) {
               const applied = applyScriptEdits(groups, res.edits, nextWordId(cues));
-              const nextCues: Cue[] = applied.groups.map((ws, i) => ({
-                ...(cues[i] ?? { id: `c${i + 1}`, start: ws[0]!.start, end: ws[ws.length - 1]!.end }),
-                words: ws,
-                start: ws[0]!.start,
-                end: ws[ws.length - 1]!.end,
-              }));
+              let maxCueId = cues.reduce((m, q) => (typeof q.id === "number" && q.id > m ? q.id : m), 0);
+              const nextCues: Cue[] = applied.groups.map((ws, i) => {
+                const origIdx = applied.groupIndices[i];
+                const orig = origIdx !== undefined ? cues[origIdx] : undefined;
+                const nextCue: Cue = {
+                  ...(orig ?? { id: ++maxCueId, start: ws[0]!.start, end: ws[ws.length - 1]!.end }),
+                  words: ws,
+                  start: ws[0]!.start,
+                  end: ws[ws.length - 1]!.end,
+                };
+                const wordsChanged =
+                  !orig ||
+                  ws.length !== orig.words.length ||
+                  ws.some((w, idx) => w.text !== orig.words[idx]?.text);
+                if (wordsChanged) delete nextCue.lines;
+                return nextCue;
+              });
               updatedClip = { ...clip, cues: nextCues };
               fixes = applied.fixes.map((f) => ({ before: f.before, after: f.after }));
             }

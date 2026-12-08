@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -15,7 +14,7 @@ import { whoFor, workspaceOf } from "./describe";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { CUTS_BY_MODEL } from "./cuts";
 import { clock, FRAME_H, FRAME_W, lookPrompt, parseRated, pictureHash, readPicture, SHEET_STRETCHES, shotsOf, shouldUseSequentialDecode, STRETCH_COLS, STRETCH_FRAMES, stretchSheet, stretchSheetsSequential, type RatedLine } from "./look";
-import { ffmpegSlot, jobSignal } from "./media/run";
+import { ffmpegSlot, jobSignal, spawnKillable } from "./media/run";
 import type { ProbeSummary } from "./media/probe";
 import { storeLines, storeStretches, stretchLevelOf, type StretchLine } from "./stretches";
 import { NeedsKey } from "./transcribe";
@@ -406,12 +405,14 @@ export async function sheetHashes(sheet: string, count: number, landscape: boole
   const raw = await ffmpegSlot(
     () =>
       new Promise<Buffer>((resolve, reject) => {
-        const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-nostdin", "-i", sheet, "-filter_complex", graph, "-frames:v", "1", "-f", "rawvideo", "pipe:1"]);
+        const p = spawnKillable(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-nostdin", "-i", sheet, "-filter_complex", graph, "-frames:v", "1", "-f", "rawvideo", "pipe:1"]);
         const parts: Buffer[] = [];
         let err = "";
         p.stdout.on("data", (d: Buffer) => parts.push(d));
         p.stderr.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-        p.on("error", reject);
+        p.on("error", (e) => {
+          if (!p.pid) reject(e);
+        });
         p.on("close", (code) => (code === 0 ? resolve(Buffer.concat(parts)) : reject(new Error(err.trim() || `ffmpeg exited ${code}`))));
       }),
   ).catch(() => Buffer.alloc(0));

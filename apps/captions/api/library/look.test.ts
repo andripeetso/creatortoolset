@@ -504,5 +504,123 @@ describe("lookPrompt", () => {
       rmSync(outDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("closestExtractedFrame selects exact cut frame at >= 50fps instead of bleeding pre-cut frame within 20ms", async () => {
+    const { closestExtractedFrame } = await import("./look");
+    // 60fps: frame 59 is at 0.983333s (within 0.02s of 1.0s), frame 60 is at 1.000000s (hard cut)
+    const frames60 = [
+      { file: "f_58.png", pts: 58 / 60 },
+      { file: "f_59_pre_cut.png", pts: 59 / 60 },
+      { file: "f_60_post_cut.png", pts: 60 / 60 },
+      { file: "f_61.png", pts: 61 / 60 },
+    ];
+    expect(closestExtractedFrame(frames60, 1.0)).toBe("f_60_post_cut.png");
+
+    // 120fps: two pre-cut frames (0.983333s and 0.991667s) both lie within 20ms of target 1.0s
+    const frames120 = [
+      { file: "f_118_pre.png", pts: 118 / 120 },
+      { file: "f_119_pre.png", pts: 119 / 120 },
+      { file: "f_120_cut.png", pts: 120 / 120 },
+    ];
+    expect(closestExtractedFrame(frames120, 1.0)).toBe("f_120_cut.png");
+
+    // End-to-end 60fps sequential contact sheet across a hard black -> white cut at t = 1.0s
+    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+    const outDir = mkdtempSync(path.join(scratch, "look-60fps-cut-"));
+    try {
+      const clip = path.join(outDir, "tiny-acrobatics-60fps.mp4");
+      execFileSync(ffmpegCommand(), [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=160x90:r=60:d=1",
+        "-f", "lavfi", "-i", "color=c=white:s=160x90:r=60:d=1",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-pix_fmt", "yuv420p",
+        clip,
+      ]);
+      const sheet = path.join(outDir, "sheet.jpg");
+      // Stretch 0 ends near 0.983s (extracting the black pre-cut frame at 59/60 = 0.9833s);
+      // Stretch 1 starts right at the 1.0s cut ({ a: 1.0, b: 1.0 } -> target 1.0s), which must pick white frame 60/60 = 1.0s
+      await stretchSheetsSequential(clip, [{ a: 0, b: 0.99 }, { a: 1.0, b: 1.0 }], 2.0, true, [sheet]);
+      // Tile 1 (second column of landscape row 0) starts at x = 3 * (256 + 8) = 792; sample center of its first frame (x = 792 + 132, y = 76)
+      const px = execFileSync(ffmpegCommand(), [
+        "-v", "error", "-i", sheet,
+        "-vf", "crop=16:16:916:68,scale=1:1:flags=area,format=gray",
+        "-f", "rawvideo", "pipe:1",
+      ]);
+      expect(px[0]!).toBeGreaterThan(200);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("readPicture holds heavyMediaSlot and tracks child in processesGone until OS exit on abort", async () => {
+    const { chmodSync, existsSync } = await import("node:fs");
+    const { processesGone } = await import("./media/run");
+    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+    const stubDir = mkdtempSync(path.join(scratch, "look-abort-slot-"));
+    const readyFile = path.join(stubDir, "ready");
+    const exitedFile = path.join(stubDir, "exited");
+    const scriptFile = path.join(stubDir, "trap.mjs");
+    const stubBin = path.join(stubDir, "fake-ffmpeg.sh");
+    writeFileSync(
+      scriptFile,
+      `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {
+  setTimeout(() => {
+    writeFileSync(${JSON.stringify(exitedFile)}, "1");
+    process.exit(0);
+  }, 150);
+});
+writeFileSync(${JSON.stringify(readyFile)}, "1");
+setInterval(() => {}, 1000);
+`,
+    );
+    writeFileSync(stubBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptFile)} "$@"\n`);
+    chmodSync(stubBin, 0o755);
+
+    const prevPath = process.env.FFMPEG_PATH;
+    const prevConc = process.env.FFMPEG_CONCURRENCY;
+    process.env.FFMPEG_PATH = stubBin;
+    process.env.FFMPEG_CONCURRENCY = "1";
+    cutsOverride.cutModel = async () => null;
+    try {
+      const ac = new AbortController();
+      let slotAcquired = false;
+      let caught: unknown;
+      const pending = readPicture("/dev/null", 10, ac.signal).then(
+        () => undefined,
+        (e: unknown) => {
+          caught = e;
+        },
+      );
+      while (!existsSync(readyFile)) await new Promise((r) => setTimeout(r, 10));
+      expect(await processesGone(10)).toBe(false);
+
+      const nextSlot = ffmpegSlot(async () => {
+        slotAcquired = true;
+        expect(existsSync(exitedFile)).toBe(true);
+        expect(await processesGone(0)).toBe(true);
+      }, false);
+
+      ac.abort(new Error("abort-read-picture"));
+      // 45ms into the 150ms SIGTERM grace window: child is still alive, so nextSlot must NOT have acquired the slot
+      await new Promise((r) => setTimeout(r, 45));
+      expect(slotAcquired).toBe(false);
+      expect(existsSync(exitedFile)).toBe(false);
+      expect(await processesGone(10)).toBe(false);
+
+      await Promise.all([pending, nextSlot]);
+      expect(slotAcquired).toBe(true);
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe("abort-read-picture");
+    } finally {
+      cutsOverride.cutModel = null;
+      if (prevPath === undefined) delete process.env.FFMPEG_PATH;
+      else process.env.FFMPEG_PATH = prevPath;
+      if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevConc;
+      rmSync(stubDir, { recursive: true, force: true });
+    }
+  });
 });
 

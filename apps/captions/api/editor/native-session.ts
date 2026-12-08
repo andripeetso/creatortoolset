@@ -9,7 +9,7 @@ import { draftView } from "./edits";
 import { rendersOf } from "./preview";
 import { qaOf } from "./qa";
 import { wordsFor } from "./revise";
-import { draftNames, editRole, filedAs, gradeOf, handCut, ownerOf, readDraft, readEdit, readStep, redactLocalPaths, seesEdit } from "./store";
+import { draftNames, editRole, editWorkspacePerms, filedAs, gradeOf, handCut, ownerOf, readDraft, readEdit, readStep, redactLocalPaths, seesEdit } from "./store";
 
 /**
  * Single round-trip hydration payload for the native Metal editor (GET /api/editor/:id/drafts/:name/native-bundle).
@@ -51,12 +51,17 @@ type C = Context<{ Variables: AuthVars }>;
 const notFound = (c: C) => c.json({ error: "Not found", code: "not_found" }, 404);
 
 nativeSessionApp.get("/:id/drafts/:name/native-bundle", async (c) => {
-  const user = c.get("user");
+  const rawUser = c.get("user");
+  const user = Array.isArray(rawUser.off) ? rawUser : { ...rawUser, off: [] };
   const e = readEdit(c.req.param("id") ?? "");
   const role = await editRole(user.username, e);
   const name = c.req.param("name");
   const d = e && role ? readDraft(e.id, name) : null;
   if (!e || !role || !d) return notFound(c);
+  const { perms } = await editWorkspacePerms(user.username, e);
+  if (!mayUse(user, "editor", perms)) {
+    return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
+  }
 
   const plan = readStep(e.id, "plan");
   const reviewStep = readStep(e.id, "review");
@@ -106,9 +111,9 @@ nativeSessionApp.get("/:id/drafts/:name/native-bundle", async (c) => {
     takeCount: l.takes.length,
   }));
 
-  const readOnly = !mayChange(user, "editor") || !(await seesEdit(user.username, e));
+  const readOnly = !mayChange(user, "editor", perms) || !(await seesEdit(user.username, e));
   const chatId = editChat(user.username, e.id)?.id ?? null;
-  const libraries = mayUse(user, "media")
+  const libraries = mayUse(user, "media", perms)
     ? (await librariesHere(user.username, e.projectId)).map((l) => ({ id: l.id, name: l.name }))
     : [];
 

@@ -254,13 +254,14 @@ func convertAlphaVideo(packed: URL, stacked: Bool, output: URL, progress: (@Send
         kCVPixelBufferHeightKey as String: size.height,
     ])
     writer.add(video)
-    var sound: (from: AVAssetReaderTrackOutput, to: AVAssetWriterInput)?
-    if let audio = try await asset.loadTracks(withMediaType: .audio).first {
+    var sounds: [(from: AVAssetReaderTrackOutput, to: AVAssetWriterInput)] = []
+    for audio in try await asset.loadTracks(withMediaType: .audio) {
         let from = AVAssetReaderTrackOutput(track: audio, outputSettings: nil)
         let to = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: try await audio.load(.formatDescriptions).first)
+        guard reader.canAdd(from), writer.canAdd(to) else { continue }
         reader.add(from)
         writer.add(to)
-        sound = (from, to)
+        sounds.append((from, to))
     }
 
     let feeding = Feeding()
@@ -268,7 +269,7 @@ func convertAlphaVideo(packed: URL, stacked: Bool, output: URL, progress: (@Send
         guard reader.startReading() else { throw reader.error ?? AlphaVideoError.noVideo }
         guard writer.startWriting() else { throw writer.error ?? AlphaVideoError.noFrame }
         writer.startSession(atSourceTime: .zero)
-        // both tracks at once, each as the writer asks for it: one filled to its end first can hold the other up
+        // all tracks at once, each as the writer asks for it: one filled to its end first can hold another up
         let feed = { (input: AVAssetWriterInput, name: String, next: @escaping () throws -> Bool) in
             feeding.enter()
             let to = Handed(input: input)
@@ -306,8 +307,8 @@ func convertAlphaVideo(packed: URL, stacked: Bool, output: URL, progress: (@Send
             }
             return true
         }
-        if let sound {
-            feed(sound.to, "sound") {
+        for (index, sound) in sounds.enumerated() {
+            feed(sound.to, "sound.\(index)") {
                 guard let sample = sound.from.copyNextSampleBuffer() else { return false }
                 guard sound.to.append(sample) else { throw writer.error ?? AlphaVideoError.noFrame }
                 return true

@@ -306,4 +306,65 @@ describe("EditSummary.lastCutCompletedAt", () => {
     expect(afterRename.updatedAt).toBeGreaterThan(afterCut.updatedAt);
     expect(afterRename.lastCutCompletedAt).toBe(cutAt);
   });
+
+  it("paginates merged chronological history with single limit and recovers edits-index.db when marked dirty", async () => {
+    const { utimesSync } = await import("node:fs");
+    const {
+      allEdits,
+      createEdit,
+      listDraftHistoryPage,
+      markEditsIndexDirty,
+      parseHistoryCursor,
+      purgeEdit,
+      saveFiled,
+    } = await import("./store");
+    const { deleteEditIndex, upsertEditIndex } = await import("./store-index");
+
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3cb";
+    // Save 5 drafts -> 4 archived revisions r1..r4, and 4 Review snapshots n=1..4 with interleaved timestamps
+    for (let i = 1; i <= 5; i++) {
+      await saveDraft(id, "v1", { timeline: draft(`tiny-rev-${i}`), notes: [`Rev ${i}`] });
+    }
+    for (let n = 1; n <= 4; n++) {
+      await saveFiled(id, "ast_tiny", n, { variant: "v1", timeline: draft(`tiny-filed-${n}`), notes: [`Filed ${n}`] });
+    }
+    const draftsDir = path.join(editDir(id), "drafts");
+    const filedDir = path.join(editDir(id), "filed");
+    // Interleave timestamps (seconds): r1=100, f1=110, r2=120, f2=130, r3=140, f3=150, r4=160, f4=170
+    for (let i = 1; i <= 4; i++) {
+      const tRev = 100 + (i - 1) * 20;
+      const tFiled = 110 + (i - 1) * 20;
+      utimesSync(path.join(draftsDir, `v1.r${i}.json`), tRev, tRev);
+      utimesSync(path.join(filedDir, `ast_tiny.${i}.json`), tFiled, tFiled);
+    }
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = listDraftHistoryPage(id, "v1", { limit: 3, ...(cursor ? { cursor } : {}) });
+      expect(page.entries.length).toBeLessThanOrEqual(3);
+      seen.push(...page.entries.map((e) => (e.kind === "revision" ? `r${e.rev}` : `f${e.reviewVersion}`)));
+      if (!page.hasMore) {
+        expect(page.nextCursor).toBeNull();
+        break;
+      }
+      cursor = page.nextCursor!;
+    }
+    expect(seen).toEqual(["f4", "r4", "f3", "r3", "f2", "r2", "f1", "r1"]);
+    // Strict cursor validation rejects invalid shapes
+    expect(parseHistoryCursor(Buffer.from(JSON.stringify({ at: 100, k: "x", id: "1" })).toString("base64url"))).toBeNull();
+    expect(parseHistoryCursor(Buffer.from(JSON.stringify({ at: -1, k: "r", id: "1" })).toString("base64url"))).toBeNull();
+
+    // Dirty SQLite index recovery: simulate missed saveEdit upsert and missed purgeEdit delete
+    const created = (await createEdit("tinyacrobatics", { name: "Tiny Acrobatics Vault" }, false, undefined, "tinyacrobatics"))!;
+    const doomed = (await createEdit("tinyacrobatics", { name: "Tiny Acrobatics Temp" }, false, undefined, "tinyacrobatics"))!;
+    deleteEditIndex(created.id); // simulate failed upsert
+    await purgeEdit(doomed.id);
+    upsertEditIndex(doomed as unknown as Parameters<typeof upsertEditIndex>[0]); // simulate failed delete leaving ghost row
+    markEditsIndexDirty();
+
+    const recoveredIds = allEdits().map((e) => e.id);
+    expect(recoveredIds).toContain(created.id);
+    expect(recoveredIds).not.toContain(doomed.id);
+  });
 });

@@ -80,4 +80,125 @@ describe("stills, text and fills through the display step", () => {
       expect(resolveVideoGamma(undefined, chromeWin)).toBe(0);
     });
   });
+
+  it("keep() marks worker ImageBitmap frames as sRGB while keeping raw VideoFrames in video codes", async () => {
+    const { glStage } = await import("./gl-stage");
+    const origWebGL2 = globalThis.WebGL2RenderingContext;
+    const origImageBitmap = globalThis.ImageBitmap;
+    const origDocument = globalThis.document;
+    try {
+      class FakeImageBitmap {
+        width = 320;
+        height = 180;
+        close() {}
+      }
+      const unshownWrites: number[] = [];
+      const unshownLoc = { name: "unshown" } as unknown as WebGLUniformLocation;
+      class FakeWebGL2 {
+        VERTEX_SHADER = 1;
+        FRAGMENT_SHADER = 2;
+        COMPILE_STATUS = 3;
+        LINK_STATUS = 4;
+        ARRAY_BUFFER = 5;
+        STATIC_DRAW = 6;
+        FLOAT = 7;
+        UNPACK_PREMULTIPLY_ALPHA_WEBGL = 8;
+        BLEND = 9;
+        ONE = 10;
+        ONE_MINUS_SRC_ALPHA = 11;
+        TEXTURE_2D = 12;
+        TEXTURE_WRAP_S = 13;
+        TEXTURE_WRAP_T = 14;
+        CLAMP_TO_EDGE = 15;
+        TEXTURE_MIN_FILTER = 16;
+        TEXTURE_MAG_FILTER = 17;
+        LINEAR = 18;
+        TEXTURE0 = 19;
+        TEXTURE1 = 20;
+        TEXTURE_3D = 21;
+        RGBA = 22;
+        RGBA8 = 23;
+        UNSIGNED_BYTE = 24;
+        FRAMEBUFFER = 25;
+        COLOR_ATTACHMENT0 = 26;
+        TRIANGLE_STRIP = 27;
+        createProgram() { return {}; }
+        createShader() { return {}; }
+        shaderSource() {}
+        compileShader() {}
+        getShaderParameter() { return true; }
+        attachShader() {}
+        bindAttribLocation() {}
+        linkProgram() {}
+        getProgramParameter() { return true; }
+        getUniformLocation(_p: unknown, name: string) {
+          return name === "unshown" ? unshownLoc : ({ name } as unknown as WebGLUniformLocation);
+        }
+        getExtension() { return null; }
+        createBuffer() { return {}; }
+        bindBuffer() {}
+        bufferData() {}
+        enableVertexAttribArray() {}
+        vertexAttribPointer() {}
+        pixelStorei() {}
+        enable() {}
+        disable() {}
+        blendFunc() {}
+        createTexture() { return {}; }
+        deleteTexture() {}
+        activeTexture() {}
+        bindTexture() {}
+        texParameteri() {}
+        texImage2D() {}
+        createFramebuffer() { return {}; }
+        bindFramebuffer() {}
+        framebufferTexture2D() {}
+        deleteFramebuffer() {}
+        useProgram() {}
+        viewport() {}
+        uniform1i() {}
+        uniform1f(loc: unknown, v: number) {
+          if (loc === unshownLoc) unshownWrites.push(v);
+        }
+        uniform2f() {}
+        uniform4f() {}
+        uniformMatrix3fv() {}
+        drawArrays() {}
+        isContextLost() { return false; }
+      }
+      const gl = new FakeWebGL2();
+      const canvas = {
+        width: 320,
+        height: 180,
+        getContext: (kind: string) => (kind === "webgl2" ? gl : null),
+        addEventListener: () => {},
+      } as unknown as HTMLCanvasElement;
+      globalThis.WebGL2RenderingContext = FakeWebGL2 as unknown as typeof WebGL2RenderingContext;
+      globalThis.ImageBitmap = FakeImageBitmap as unknown as typeof ImageBitmap;
+      let firstCanvas = true;
+      globalThis.document = {
+        createElement: () => {
+          if (firstCanvas) {
+            firstCanvas = false;
+            return canvas;
+          }
+          return { width: 1, height: 1 };
+        },
+      } as unknown as Document;
+
+      const stage = glStage({ shownGamma: 1.961 })!;
+      expect(stage).not.toBeNull();
+
+      // Worker-decoded ImageBitmap is already sRGB -> unshown receives shownGamma (1.961) to convert back to video codes
+      stage.keep(new FakeImageBitmap() as unknown as ImageBitmap, 0, 320, 180);
+      // Main-thread VideoFrame is raw video codes -> unshown receives 0 (no inverse display lift)
+      stage.keep({ displayWidth: 320, displayHeight: 180 } as unknown as VideoFrame, 0, 320, 180);
+
+      expect(unshownWrites).toEqual([1.961, 0]);
+    } finally {
+      globalThis.WebGL2RenderingContext = origWebGL2;
+      globalThis.ImageBitmap = origImageBitmap;
+      globalThis.document = origDocument;
+    }
+  });
 });

@@ -60,7 +60,6 @@ struct Uploaded {
     code_scale: f32,
     /// Multiplier from the alpha texture's sample to alpha 0..1; 0 when the frame has no alpha plane.
     alpha_scale: f32,
-    chroma: (u32, u32),
     last_used: u64,
     /// The uploaded pixel buffers, kept alive while cached: the cache key is the buffer address,
     /// and a freed buffer's address can be reused by a different frame (stale texture).
@@ -630,7 +629,6 @@ impl GpuCompositor {
                     kind: 0,
                     code_scale: 1.0,
                     alpha_scale: 0.0,
-                    chroma: (w, h),
                     last_used: self.clock,
                     _pixels: f.data.clone(),
                 }
@@ -650,7 +648,6 @@ impl GpuCompositor {
                     kind: 1,
                     code_scale: 1.0,
                     alpha_scale: 0.0,
-                    chroma: (w, h),
                     last_used: self.clock,
                     _pixels: f.data.clone(),
                 }
@@ -668,7 +665,6 @@ impl GpuCompositor {
                     kind: 2,
                     code_scale: 255.0,
                     alpha_scale,
-                    chroma: (cw, ch),
                     last_used: self.clock,
                     _pixels: f.data.clone(),
                 }
@@ -708,7 +704,6 @@ impl GpuCompositor {
                     kind: 2,
                     code_scale,
                     alpha_scale,
-                    chroma: (cw, ch),
                     last_used: self.clock,
                     _pixels: f.data.clone(),
                 }
@@ -733,18 +728,19 @@ impl GpuCompositor {
     /// The source description of an uploaded frame, with optional clean-aperture crop applied.
     fn src_info(&self, f: &VideoFrame, key: (usize, u32, u32), crop: Option<Region>) -> Option<SrcInfo> {
         let up = self.uploads.get(&key)?;
-        let code_levels = match &f.data {
-            PixelData::Yuv8 { .. } => 256.0,
-            PixelData::Yuv16 { bits, .. } => (*bits as f32).exp2(),
-            _ => 1.0,
+        let (code_levels, shifts) = match &f.data {
+            PixelData::Yuv8 { chroma, .. } => (256.0, chroma.shifts()),
+            PixelData::Yuv16 { chroma, bits, .. } => ((*bits as f32).exp2(), chroma.shifts()),
+            _ => (1.0, (0, 0)),
         };
-        let (size, chroma, crop_origin) = match crop.and_then(|r| f.crop_region(r)) {
+        let (size, crop_origin) = match crop.and_then(|r| f.crop_region(r)) {
             Some(r) => {
                 let c = f.chroma_crop(r);
-                ((r.w as u32, r.h as u32), (c.w as u32, c.h as u32), (r.x as u32, r.y as u32, c.x as u32, c.y as u32))
+                ((r.w as u32, r.h as u32), (r.x as u32, r.y as u32, c.x as u32, c.y as u32))
             }
-            None => ((f.width, f.height), up.chroma, (0, 0, 0, 0)),
+            None => ((f.width, f.height), (0, 0, 0, 0)),
         };
+        let chroma = (size.0 as f32 / (1u32 << shifts.0) as f32, size.1 as f32 / (1u32 << shifts.1) as f32);
         Some(SrcInfo { kind: up.kind, code_scale: up.code_scale, code_levels, alpha: up.alpha_scale, chroma, size, crop_origin, color: f.color, input: None })
     }
 
@@ -818,8 +814,8 @@ impl GpuCompositor {
             out.1 as f32,
             src.size.0 as f32,
             src.size.1 as f32,
-            src.chroma.0 as f32,
-            src.chroma.1 as f32,
+            src.chroma.0,
+            src.chroma.1,
             opacity,
             src.kind as f32,
             taps,
@@ -936,7 +932,7 @@ impl GpuCompositor {
                 code_scale: 1.0,
                 code_levels: 1.0,
                 alpha: 0.0,
-                chroma: (1, 1),
+                chroma: (1.0, 1.0),
                 size: (l.frame.width, l.frame.height),
                 crop_origin: (0, 0, 0, 0),
                 color: l.frame.color,
@@ -976,7 +972,7 @@ impl GpuCompositor {
                         code_scale: 1.0,
                         code_levels: 1.0,
                         alpha: 0.0,
-                        chroma: l.size(),
+                        chroma: (l.size().0 as f32, l.size().1 as f32),
                         size: l.size(),
                         crop_origin: (0, 0, 0, 0),
                         color: l.frame.color,
@@ -1186,7 +1182,7 @@ impl GpuCompositor {
             code_scale: 1.0,
             code_levels: 1.0,
             alpha: 0.0,
-            chroma: (w, h),
+            chroma: (w as f32, h as f32),
             size: (w, h),
             crop_origin: (0, 0, 0, 0),
             color: filmcraft_color::ColorInfo::SRGB_FULL,
@@ -1625,7 +1621,7 @@ struct SrcInfo {
     code_levels: f32,
     /// Alpha texture sample → alpha (0: the frame has no alpha plane).
     alpha: f32,
-    chroma: (u32, u32),
+    chroma: (f32, f32),
     size: (u32, u32),
     /// Clean-aperture crop origin `(luma_x, luma_y, chroma_x, chroma_y)` in the uploaded textures.
     crop_origin: (u32, u32, u32, u32),

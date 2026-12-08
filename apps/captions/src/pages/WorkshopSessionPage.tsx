@@ -281,6 +281,10 @@ export default function WorkshopSessionPage() {
   const blockTimer = useRef<number | null>(null);
   const retryTimers = useRef(new Map<string, number>());
   const pendingBlocks = useRef(new Map<string, { sessionId: string; docId: string; blocks: BlockEdit[]; caption: string; pinned: string; hooks?: BlockEdit[]; attempt?: number }>());
+  const docEpoch = useRef(new Map<string, number>());
+  const bumpDocEpoch = useCallback((docId: string) => {
+    docEpoch.current.set(docId, (docEpoch.current.get(docId) ?? 0) + 1);
+  }, []);
 
   // ---- the library on the right
   const [query, setQuery] = useState("");
@@ -453,6 +457,7 @@ export default function WorkshopSessionPage() {
   }, [messages]);
 
   const clearDocPending = useCallback((docId: string) => {
+    bumpDocEpoch(docId);
     const rt = retryTimers.current.get(docId);
     if (rt !== undefined) {
       window.clearTimeout(rt);
@@ -461,7 +466,7 @@ export default function WorkshopSessionPage() {
     pendingBlocks.current.delete(docId);
     held.current.delete(docId);
     based.current.delete(docId);
-  }, []);
+  }, [bumpDocEpoch]);
 
   // ---- block edits: 700 ms debounce, flushed before a turn and when leaving
   // Resolves true once the server has the edits. A failed save puts the words back and retries a few times, quietly.
@@ -492,6 +497,7 @@ export default function WorkshopSessionPage() {
     const promises = toFlush.map((p) => {
       const targetSession = p.sessionId;
       const attempt = p.attempt ?? 0;
+      const epoch = docEpoch.current.get(p.docId) ?? 0;
       if (mounted.current && activeSessionId.current === targetSession) setDocSaving(true);
       const queue = queueFor(targetSession);
       const shown = held.current.get(p.docId);
@@ -507,6 +513,7 @@ export default function WorkshopSessionPage() {
         .enqueue(
           p.docId,
           (queuedBase, advanceBase) => {
+            if ((docEpoch.current.get(p.docId) ?? 0) !== epoch) return Promise.resolve(true);
             const liveShown = activeSessionId.current === targetSession ? held.current.get(p.docId) : undefined;
             const base: DocumentBase | undefined =
               queuedBase ??
@@ -526,6 +533,7 @@ export default function WorkshopSessionPage() {
               ...(base ? { base } : {}),
             })
               .then((doc) => {
+                if ((docEpoch.current.get(p.docId) ?? 0) !== epoch) return true;
                 const nextBase: DocumentBase = {
                   blocks: p.blocks,
                   caption: p.caption,
@@ -548,6 +556,7 @@ export default function WorkshopSessionPage() {
                 return true;
               })
               .catch((e) => {
+                if ((docEpoch.current.get(p.docId) ?? 0) !== epoch) return true;
                 if (!mounted.current || activeSessionId.current !== targetSession) return false;
                 setError(e instanceof Error ? e.message : String(e));
                 const hasMore =
@@ -687,6 +696,8 @@ export default function WorkshopSessionPage() {
     const h = held.current.get(doc.id);
     if (h) {
       held.current.set(doc.id, { ...doc, blocks: h.blocks, hooks: h.hooks, caption: h.caption, pinned: h.pinned });
+    } else {
+      bumpDocEpoch(doc.id);
     }
     setDocs((ds) => (ds.some((d) => d.id === doc.id) ? ds.map((d) => (d.id === doc.id ? doc : d)) : [...ds, doc]));
   };
@@ -836,7 +847,7 @@ export default function WorkshopSessionPage() {
   };
   const revertTo = async (docId: string, versionId: string) => {
     if (!session) return;
-    await flushBlocks();
+    if (!(await flushBlocks())) return;
     const rt = retryTimers.current.get(docId);
     if (rt !== undefined) {
       window.clearTimeout(rt);

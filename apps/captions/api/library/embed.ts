@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SearchHit, TimelineEvent } from "../../contracts/library";
 import { DEVICE_EMBED_MODEL, deviceEmbedModelKept, embedOnDevice } from "../lib/device-embed";
 import { deviceTranscribes } from "../lib/device-transcribe";
-import { mirrorBlurred, registerEmbedInvalidator } from "./blur-mirror";
+import { mirrorBlurred } from "./blur-mirror";
 import { libraryDb, librarySetting, sinceSql } from "./db";
 import { enqueueJob } from "./jobs";
 import { CARD, toCard, type CardRow } from "./query";
@@ -12,7 +12,17 @@ import { keyFor } from "../my-keys";
 import { NeedsKey, segmentsOf, type Segment } from "./transcribe";
 // timeline.ts and worker.ts import this file too: only functions, called after modules have loaded
 import { eventText, timelineOf } from "./timeline";
+import {
+  cosine,
+  invalidateAllVectors,
+  invalidateVectors,
+  vectorCacheStats,
+  vectorStore,
+  warmVersionVectors,
+} from "./vector-store";
 import { wakeWorker } from "./wake";
+
+export { cosine };
 
 /**
  * Optional semantic search (tasks/media-library-plan.md, section 6): the library's owner switches it on
@@ -28,8 +38,6 @@ const WINDOW_S = 30;
 const TOP = 50;
 export const RRF_K = 60;
 export const EMBED_BATCH_SIZE = 64;
-const MAX_CACHED_VERSIONS = 4_000;
-const SQL_IN_BATCH = 500;
 export const embedModel = () => process.env.OPENAI_EMBED_MODEL || "text-embedding-3-small";
 
 /** A chunk with fewer words says nothing to search by (a file name for a title, "I'm" heard over noise): it gets no vector. */
@@ -47,72 +55,19 @@ export const meaningful = (text: string) => (text.match(/\p{L}+/gu)?.length ?? 0
 const FLOOR: Record<string, number> = { [DEVICE_EMBED_MODEL]: 0.35 };
 export const floorOf = (model: string): number => FLOOR[model] ?? 0.3;
 
-interface CachedChunk {
-  version_id: string;
-  chunk: number;
-  start_s: number;
-  vec: Float32Array;
-}
-
-interface CachedVersionEntry {
-  rows: CachedChunk[];
-  count: number;
-  dimsSum: number;
-}
-
-/** Bounded LRU cache of deserialized embedding vectors keyed by `${versionId}\0${model}`. */
-const vectorCache = new Map<string, CachedVersionEntry>();
-let cacheHits = 0;
-let cacheMisses = 0;
-
-const cacheKey = (versionId: string, model: string) => `${versionId}\0${model}`;
-
-function cacheGet(versionId: string, model: string, expectedCount: number, expectedDimsSum: number): CachedChunk[] | null {
-  const key = cacheKey(versionId, model);
-  const entry = vectorCache.get(key);
-  if (!entry || entry.count !== expectedCount || entry.dimsSum !== expectedDimsSum) {
-    cacheMisses++;
-    return null;
-  }
-  // Refresh LRU recency
-  vectorCache.delete(key);
-  vectorCache.set(key, entry);
-  cacheHits++;
-  return entry.rows;
-}
-
-function cachePut(versionId: string, model: string, rows: CachedChunk[]): void {
-  const key = cacheKey(versionId, model);
-  if (vectorCache.has(key)) vectorCache.delete(key);
-  else if (vectorCache.size >= MAX_CACHED_VERSIONS) {
-    const oldest = vectorCache.keys().next().value;
-    if (oldest !== undefined) vectorCache.delete(oldest);
-  }
-  let dimsSum = 0;
-  for (const r of rows) dimsSum += r.vec.length;
-  vectorCache.set(key, { rows, count: rows.length, dimsSum });
-}
-
-/** Invalidates cached vectors for a specific version (all models). */
+/** Invalidates cached vectors for a specific version across all open library DBs. */
 export function invalidateEmbedCache(versionId: string): void {
-  const prefix = `${versionId}\0`;
-  for (const key of vectorCache.keys()) {
-    if (key.startsWith(prefix)) vectorCache.delete(key);
-  }
+  invalidateAllVectors("embeddings", versionId);
 }
 
-registerEmbedInvalidator(invalidateEmbedCache);
-
-/** Clears the in-memory embedding vector cache and resets stats (tests). */
+/** Clears the in-memory vector store cache and resets stats (tests). */
 export function clearEmbedCache(): void {
-  vectorCache.clear();
-  cacheHits = 0;
-  cacheMisses = 0;
+  vectorStore().clear();
 }
 
-/** Diagnostic stats for the in-memory embedding vector cache. */
+/** Diagnostic stats for the in-memory embedding vector cache (backed by `vector-store.ts`). */
 export function embedCacheStats(): { size: number; maxSize: number; hits: number; misses: number } {
-  return { size: vectorCache.size, maxSize: MAX_CACHED_VERSIONS, hits: cacheHits, misses: cacheMisses };
+  return vectorCacheStats("embeddings");
 }
 
 /** Chunk 0: title and description (the whole clip, no second). Then the transcript in windows of about 30 s, then the timeline a moment each. */
@@ -191,16 +146,15 @@ export async function embedVersion(db: DatabaseSync, versionId: string, actor: s
   const route = embedRoute(actor);
   const row = db
     .prepare(
-      `SELECT a.title, (SELECT text FROM descriptions d WHERE d.version_id = v.id ORDER BY d.source = 'user' DESC LIMIT 1) AS description
+      `SELECT a.library_id, a.title, (SELECT text FROM descriptions d WHERE d.version_id = v.id ORDER BY d.source = 'user' DESC LIMIT 1) AS description
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
     )
-    .get(versionId) as { title: string; description: string | null };
+    .get(versionId) as { library_id: string; title: string; description: string | null };
   const chunks = embedChunks(row.title, row.description, segmentsOf(db, versionId), timelineOf(db, versionId));
   // a chunk with nothing to search by keeps an empty row, so the catch-up sees the version as made with this model
   const kept = chunks.filter((c) => meaningful(c.text));
   const made = kept.length ? await embedTexts(kept.map((c) => c.text), route, { key: versionId }) : [];
   const vecs = chunks.map((c) => (meaningful(c.text) ? made.shift()! : null));
-  const cached: CachedChunk[] = [];
   db.exec("BEGIN");
   try {
     db.prepare("DELETE FROM embeddings WHERE version_id = ?").run(versionId);
@@ -208,32 +162,16 @@ export async function embedVersion(db: DatabaseSync, versionId: string, actor: s
     const none = db.prepare("INSERT INTO embeddings (version_id, chunk, start_s, model, dims, vec) VALUES (?, ?, ?, ?, 0, x'')");
     chunks.forEach((c, i) => {
       const v = vecs[i];
-      if (v) {
-        add.run(versionId, i, c.start, route.model, v.length, new Uint8Array(v.buffer));
-        cached.push({ version_id: versionId, chunk: i, start_s: c.start, vec: v });
-      } else {
-        none.run(versionId, i, c.start, route.model);
-      }
+      if (v) add.run(versionId, i, c.start, route.model, v.length, new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+      else none.run(versionId, i, c.start, route.model);
     });
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;
   }
-  invalidateEmbedCache(versionId);
-  if (cached.length) cachePut(versionId, route.model, cached);
-}
-
-export function cosine(a: Float32Array, b: Float32Array): number {
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i]! * b[i]!;
-    na += a[i]! * a[i]!;
-    nb += b[i]! * b[i]!;
-  }
-  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+  invalidateVectors(db, "embeddings", versionId);
+  warmVersionVectors(db, "embeddings", row.library_id, route.model, versionId);
 }
 
 /** The `n` rows closest to `q` and at least `floor` close, best first. Rows of another length (another model's, or empty) never match. */
@@ -284,57 +222,16 @@ export async function semanticHits(
   }
   if ("device" in route && !deviceEmbedModelKept()) return null;
   const db = libraryDb();
-  // Metadata-only index query identifies matching versions without reading BLOBs from SQLite on cache hits.
-  const meta = db
-    .prepare(
-      `SELECT e.version_id, COUNT(*) AS cnt, SUM(e.dims) AS dims_sum
-       FROM embeddings e JOIN assets a ON a.current_version_id = e.version_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND e.model = ? AND e.dims > 0${where.map((w) => ` AND ${w.sql}`).join("")}
-       GROUP BY e.version_id
-       ORDER BY e.version_id`,
-    )
-    .all(libraryId, route.model, ...where.flatMap((w) => w.params)) as { version_id: string; cnt: number; dims_sum: number }[];
-  if (!meta.length) return null;
-
-  const byVersion = new Map<string, CachedChunk[]>();
-  const missing: string[] = [];
-  for (const m of meta) {
-    const hit = cacheGet(m.version_id, route.model, m.cnt, m.dims_sum);
-    if (hit) byVersion.set(m.version_id, hit);
-    else missing.push(m.version_id);
-  }
-
-  for (let i = 0; i < missing.length; i += SQL_IN_BATCH) {
-    const batch = missing.slice(i, i + SQL_IN_BATCH);
-    const fetched = db
-      .prepare(
-        `SELECT version_id, chunk, start_s, vec FROM embeddings
-         WHERE model = ? AND dims > 0 AND version_id IN (${batch.map(() => "?").join(",")})
-         ORDER BY version_id, chunk`,
-      )
-      .all(route.model, ...batch) as { version_id: string; chunk: number; start_s: number; vec: Uint8Array }[];
-    const grouped = new Map<string, CachedChunk[]>();
-    for (const r of fetched) {
-      const vec = new Float32Array(Uint8Array.from(r.vec).buffer);
-      const list = grouped.get(r.version_id) ?? [];
-      list.push({ version_id: r.version_id, chunk: r.chunk, start_s: r.start_s, vec });
-      grouped.set(r.version_id, list);
-    }
-    for (const [vid, list] of grouped) {
-      cachePut(vid, route.model, list);
-      byVersion.set(vid, list);
-    }
-  }
-
-  const rows: CachedChunk[] = [];
-  for (const m of meta) {
-    const list = byVersion.get(m.version_id);
-    if (list) for (const item of list) rows.push(item);
-  }
-  if (!rows.length) return null;
+  const store = vectorStore(db);
+  if (!store.hasVectors(db, "embeddings", libraryId, route.model, where)) return null;
   const [qv] = await embedTexts([q], route).catch(() => [undefined]);
   if (!qv) return null;
-  const top = cosineTop(qv, rows, TOP, floorOf(route.model));
+  const top = store.searchTop(db, "embeddings", libraryId, qv, {
+    model: route.model,
+    top: TOP,
+    floor: floorOf(route.model),
+    where,
+  });
   if (!top.length) return [];
   const ids = [...new Set(top.map((r) => r.version_id))];
   const cards = new Map(
@@ -348,7 +245,7 @@ export async function semanticHits(
   return top.flatMap((r): SearchHit[] => {
     const asset = cards.get(r.version_id);
     if (!asset) return [];
-    if (r.chunk === 0) return [{ asset }];
+    if (r.slot === 0) return [{ asset }];
     if (!segs.has(r.version_id)) segs.set(r.version_id, segmentsOf(db, r.version_id));
     // a timeline's moment says what happens there; else the line said from there on
     const moment = timelineOf(db, r.version_id).find((e) => e.a === r.start_s);

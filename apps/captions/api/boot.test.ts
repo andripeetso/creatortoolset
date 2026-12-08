@@ -126,5 +126,32 @@ describe("public workshop-share unlock & workspace RBAC enforcement (#4, #5)", (
     expect(mayChange(platformRestricted, "workshop", { role: "owner" })).toBe(false);
     expect(mayChange(platformRestricted, "workshop", { role: "admin" })).toBe(false);
   });
+
+  it("defers active-workspace RBAC at mount only for PER_EDIT_EDITOR_ROUTE while keeping account-level readOnlyFor and active-workspace gates on non-edit routes", async () => {
+    const { PER_EDIT_EDITOR_ROUTE } = await import("./boot");
+    const editId = "11111111-2222-4333-8444-555555555555";
+    for (const p of [
+      "/api/editor",
+      "/api/editor/empty",
+      `/api/editor/${editId}`,
+      `/api/editor/${editId}/drafts/v1/cut`,
+      `/api/editor/${editId}/restore`,
+      "/api/editor/cleanup",
+      "/api/editor/trash",
+      `/api/editor/trash/${editId}`,
+      "/api/editor/chat",
+      "/api/editor/nle/page",
+      "/api/editor/nle/wait",
+    ]) {
+      expect(PER_EDIT_EDITOR_ROUTE.test(p), p).toBe(true);
+    }
+    // Account-level readOnlyFor still blocks writes when wsPerms is null
+    expect(readOnlyFor(account(["editor"]), "POST", `/api/editor/${editId}/drafts/v1/cut`, null)).toBe("editor");
+    // Workspace-scoped editor routes stay on active-workspace mount RBAC
+    for (const p of ["/api/editor/voice", "/api/editor/animation-styles", "/api/editor/settings"]) {
+      expect(PER_EDIT_EDITOR_ROUTE.test(p), p).toBe(false);
+      expect(readOnlyFor(account(), "POST", p, { role: "viewer" })).toBe("editor");
+    }
+  });
 });
 

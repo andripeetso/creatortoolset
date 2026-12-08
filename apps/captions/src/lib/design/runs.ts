@@ -335,11 +335,9 @@ export function setRuns(l: TextLayer, measure: Measure): { size: number; scale: 
     else if (gap && paras.at(-1)!.length) paras.at(-1)!.at(-1)!.gap ??= gap;
     word = [];
   };
-  const chars = Array.from(l.text);
-  let i = 0;
   let start = true;
-  for (const ch of chars) {
-    if (ch === "\n") {
+  for (const { segment: ch, start: i } of graphemeSpans(l.text)) {
+    if (ch === "\n" || ch === "\r\n") {
       endWord(null);
       paras.push([]);
       start = true;
@@ -354,7 +352,6 @@ export function setRuns(l: TextLayer, measure: Measure): { size: number; scale: 
       else word.push(p);
       start = false;
     }
-    i += ch.length;
   }
   endWord(null);
   // widths at the layer's own size: with letters spaced apart each grapheme is measured by itself (joining/RTL scripts stay whole)

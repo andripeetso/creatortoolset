@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import type { AuthVars } from "./auth";
 
 // Packs: the checks, install/update/remove keeping the person's edits, and the
 // instructions block a prompt gets.
@@ -766,17 +767,119 @@ describe("a run with files or tools", () => {
       triggerDb.close();
     }
 
-    // Simulated restart runs backfill and restores index + bootstrapped flag
+    // Without restarting, reading while dirty schedules automatic background recovery back to bootstrapped=1
+    expect((await ownFrameworks("tiny-dirty")).map((f) => f.id)).toEqual(["fw-tiny-dirty-1"]);
+    const waitRecovered = async () => {
+      for (let i = 0; i < 40; i++) {
+        const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          const flag = checkDb.prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'").get() as
+            | { value: string }
+            | undefined;
+          if (flag?.value === "1") return true;
+        } finally {
+          checkDb.close();
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    };
+    expect(await waitRecovered()).toBe(true);
+
+    // Also reconciles failed deletes automatically once SQLite recovers
+    const { rmSync } = await import("node:fs");
+    const { indexFrameworkDelete } = await import("./lib/packs");
+    const delTriggerDb = new DatabaseSync(dbPath);
+    delTriggerDb.exec("CREATE TRIGGER fail_fw_delete BEFORE DELETE ON framework_owners BEGIN SELECT RAISE(ABORT, 'simulated delete error'); END;");
+    try {
+      rmSync(path.join(fwDir, "fw-tiny-dirty-1.json"), { force: true });
+      indexFrameworkDelete("fw-tiny-dirty-1");
+      expect(await ownFrameworks("tiny-dirty")).toEqual([]);
+    } finally {
+      delTriggerDb.exec("DROP TRIGGER IF EXISTS fail_fw_delete;");
+      delTriggerDb.close();
+    }
+    expect((await ownFrameworks("tiny-dirty"))).toEqual([]);
+    expect(await waitRecovered()).toBe(true);
+
+    // Simulated restart sees reconciled empty row set + bootstrapped=1
     closeFrameworkOwnerIndex();
     await initFrameworkIndex();
     const ro = new DatabaseSync(dbPath, { readOnly: true });
     try {
       expect(ro.prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'").get()).toEqual({ value: "1" });
-      expect(ro.prepare("SELECT owner FROM framework_owners WHERE id = ?").get("fw-tiny-dirty-1")).toEqual({ owner: "tiny-dirty" });
+      expect(ro.prepare("SELECT owner FROM framework_owners WHERE id = ?").get("fw-tiny-dirty-1")).toBeUndefined();
     } finally {
       ro.close();
     }
-    expect((await ownFrameworks("tiny-dirty")).map((f) => f.id)).toEqual(["fw-tiny-dirty-1"]);
+    expect(await ownFrameworks("tiny-dirty")).toEqual([]);
+  });
+
+  it("registered admin global preset does not materialize personal starter packs and shadows materialized untouched starters", async () => {
+    const { existsSync } = await import("node:fs");
+    const { createUser } = await import("./users");
+    const { ensureDefaults } = await import("./lib/packs");
+    const { packPresetStore, presetsApp } = await import("./presets");
+
+    createUser("tinyacrobatics-admin", "secret-pass", { role: "admin" });
+    createUser("tinyacrobatics-member", "secret-pass");
+    createUser("tinyacrobatics-custom", "secret-pass");
+
+    // Pre-materialize starter pack for both users BEFORE the admin creates a global override
+    await ensureDefaults("tinyacrobatics-member", ["caption-styles-basics"]);
+    await ensureDefaults("tinyacrobatics-custom", ["caption-styles-basics"]);
+
+    let asUser: AuthVars["user"] = { username: "tinyacrobatics-custom", role: "user", cloud: true, off: [] };
+    const pApp = new Hono<{ Variables: AuthVars }>();
+    pApp.use("*", async (c, next) => {
+      c.set("user", asUser);
+      await next();
+    });
+    pApp.route("/api/presets", presetsApp as never);
+
+    // User customizes their own "Clean subtitle" (drops `from`, making it a user-edited preset)
+    const editRes = await pApp.request("/api/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Clean subtitle", kind: "caption", style: { fontFamily: "Inter", fontSizePct: 6.4 } }),
+    });
+    expect(editRes.status).toBe(200);
+
+    // Registered admin creates a global "Clean subtitle" override -> 201 and does NOT materialize admin's personal pack
+    asUser = { username: "tinyacrobatics-admin", role: "admin", cloud: true, off: [] };
+    const globalRes = await pApp.request("/api/presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Clean subtitle", kind: "caption", style: { fontFamily: "Inter", fontSizePct: 5.2 } }),
+    });
+    expect(globalRes.status).toBe(201);
+    const globalPreset = (await globalRes.json()) as { id: string; scope: string };
+    expect(globalPreset.scope).toBe("global");
+    expect(existsSync(path.join(dataDir, "packs", "installed", "tinyacrobatics-admin.json"))).toBe(false);
+    expect(packPresetStore.all().filter((p) => p.owner === "tinyacrobatics-admin" && p.scope === "user")).toHaveLength(0);
+
+    try {
+      // Member with untouched materialized starter sees ONLY the global override (no duplicate)
+      asUser = { username: "tinyacrobatics-member", role: "user", cloud: true, off: [] };
+      const memberList = (await (await pApp.request("/api/presets")).json()) as { id: string; name: string; scope: string }[];
+      const memberMatches = memberList.filter((p) => p.name.toLowerCase() === "clean subtitle");
+      expect(memberMatches).toHaveLength(1);
+      expect(memberMatches[0]?.scope).toBe("global");
+
+      // User who edited their personal preset keeps both global and their customized user preset
+      asUser = { username: "tinyacrobatics-custom", role: "user", cloud: true, off: [] };
+      const customList = (await (await pApp.request("/api/presets")).json()) as { id: string; name: string; scope: string }[];
+      const customMatches = customList.filter((p) => p.name.toLowerCase() === "clean subtitle");
+      expect(customMatches.map((p) => p.scope).sort()).toEqual(["global", "user"]);
+    } finally {
+      const store = packPresetStore.all();
+      const idx = store.findIndex((p) => p.id === globalPreset.id);
+      if (idx >= 0) {
+        store.splice(idx, 1);
+        packPresetStore.save();
+      }
+    }
   });
 });
+
 

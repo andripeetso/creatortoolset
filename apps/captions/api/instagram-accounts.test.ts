@@ -130,3 +130,50 @@ describe("opening an account", () => {
     expect(JSON.parse(text).catalog).toBeUndefined();
   });
 });
+
+describe("listing posts is read-only", () => {
+  it("never creates creator account folders or rewrites post meta.json on GET /", async () => {
+    const { readdirSync } = await import("node:fs");
+    const postId = randomUUID();
+    const postDir = path.join(dataDir, "instagram", postId);
+    mkdirSync(postDir, { recursive: true });
+    const rawMeta = JSON.stringify({
+      id: postId,
+      owner: "test",
+      status: "ready",
+      progress: 1,
+      input: "https://www.instagram.com/p/TINYRO1/",
+      url: "https://www.instagram.com/p/TINYRO1/",
+      shortcode: "TINYRO1",
+      mediaId: "9991",
+      kind: "reel",
+      creator: { id: "999", username: "tinyreadonly" },
+      takenAt: 1_700_000_000_000,
+      caption: "Read-only listing test",
+      counts: { likes: 5, comments: 0, fetchedAt: 1 },
+      comments: { status: "skipped", count: 0, replies: 0 },
+      bytes: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      recipe: { preset: "watch", jobs: ["info"] },
+      jobs: [{ type: "info", status: "done" }],
+      slides: [],
+      tags: [],
+    });
+    const metaPath = path.join(postDir, "meta.json");
+    writeFileSync(metaPath, rawMeta);
+    const accountsBefore = readdirSync(path.join(dataDir, "instagram", "accounts")).sort();
+
+    const listRes = await app.request("/");
+    expect(listRes.status).toBe(200);
+    const byCodeRes = await app.request("/?shortcode=TINYRO1");
+    expect(byCodeRes.status).toBe(200);
+    const found = (await byCodeRes.json()) as Array<{ id: string }>;
+    expect(found.map((p) => p.id)).toEqual([postId]);
+
+    const accountsAfter = readdirSync(path.join(dataDir, "instagram", "accounts")).sort();
+    expect(accountsAfter).toEqual(accountsBefore);
+    expect(readFileSync(metaPath, "utf-8")).toBe(rawMeta);
+  });
+});
+

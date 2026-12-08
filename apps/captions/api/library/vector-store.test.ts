@@ -262,4 +262,50 @@ describe("vector-store", () => {
     expect(vectorStore(db).name).toBe("indexed");
     db.close();
   });
+
+  it("refreshes cached vectors on DELETE + INSERT reusing MAX(rowid) and across separate SQLite connections", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(tmpdir(), "ct-vec-rowid-"));
+    const dbFile = path.join(dir, "tiny-acrobatics.db");
+    const db1 = openLibraryDb(dbFile);
+    const db2 = openLibraryDb(dbFile);
+    try {
+      db1.exec(`INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_a', 'ws_a', 'Tiny Acrobatics', 'local', 0)`);
+      addAssetVersion(db1, "lib_a", "a_first", "v_first");
+      addAssetVersion(db1, "lib_a", "a_last", "v_last");
+      const model = "rowid-reuse-model";
+      const insEmb = db1.prepare("INSERT INTO embeddings (version_id, chunk, start_s, model, dims, vec) VALUES (?, 0, 0, ?, 16, ?)");
+      const basis = (idx: number) => {
+        const f = new Float32Array(16);
+        f[idx] = 1;
+        return f;
+      };
+      insEmb.run("v_first", model, bytesOf(basis(0)));
+      insEmb.run("v_last", model, bytesOf(basis(10)));
+      const beforeRowid = (db1.prepare("SELECT rowid FROM embeddings WHERE version_id = 'v_last'").get() as { rowid: number }).rowid;
+
+      const store = vectorStore(db1);
+      expect(store.searchTop(db1, "embeddings", "lib_a", basis(10), { model, top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v_last"]);
+
+      // Same-connection DELETE + INSERT on the newest version reuses MAX(rowid) with identical count and dims
+      db1.exec("DELETE FROM embeddings WHERE version_id = 'v_last'");
+      insEmb.run("v_last", model, bytesOf(basis(11)));
+      const afterRowid = (db1.prepare("SELECT rowid FROM embeddings WHERE version_id = 'v_last'").get() as { rowid: number }).rowid;
+      expect(afterRowid).toBe(beforeRowid);
+
+      expect(store.searchTop(db1, "embeddings", "lib_a", basis(10), { model, top: 5, floor: 0.5 })).toEqual([]);
+      expect(store.searchTop(db1, "embeddings", "lib_a", basis(11), { model, top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v_last"]);
+
+      // Cross-connection write bumps PRAGMA data_version on db1 and invalidates stale cached partitions
+      db2.prepare("UPDATE embeddings SET vec = ? WHERE version_id = 'v_last'").run(bytesOf(basis(12)));
+      expect(store.searchTop(db1, "embeddings", "lib_a", basis(11), { model, top: 5, floor: 0.5 })).toEqual([]);
+      expect(store.searchTop(db1, "embeddings", "lib_a", basis(12), { model, top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v_last"]);
+    } finally {
+      db1.close();
+      db2.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

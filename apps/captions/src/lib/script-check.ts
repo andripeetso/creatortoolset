@@ -39,7 +39,7 @@ export function applyScriptEdits(
   groups: Word[][],
   edits: ScriptEdit[],
   nextId: () => number,
-): { groups: Word[][]; fixes: ScriptFix[] } {
+): { groups: Word[][]; fixes: ScriptFix[]; groupIndices: number[] } {
   const count = groups.reduce((n, g) => n + g.length, 0);
   const flat = groups.flat();
   const byFrom = new Map<number, ScriptEdit>();
@@ -54,9 +54,11 @@ export function applyScriptEdits(
 
   const fixes: ScriptFix[] = [];
   const out: Word[][] = [];
+  const groupIndices: number[] = [];
   let i = 0;
   let skipTo = -1;
-  for (const group of groups) {
+  for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+    const group = groups[gIdx];
     const next: Word[] = [];
     for (let k = 0; k < group.length; k++, i++) {
       if (i <= skipTo) continue;
@@ -75,9 +77,12 @@ export function applyScriptEdits(
       });
       skipTo = edit.to;
     }
-    if (next.length) out.push(next);
+    if (next.length) {
+      out.push(next);
+      groupIndices.push(gIdx);
+    }
   }
-  return { groups: out, fixes };
+  return { groups: out, fixes, groupIndices };
 }
 
 function fixedWords(old: Word[], tokens: string[], nextId: () => number): Word[] {

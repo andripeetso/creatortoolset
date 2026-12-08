@@ -182,6 +182,53 @@ describe("library uploads", () => {
     expect((await create("owner-a", 1024, { replacesAssetId: "ast_owner" })).status).toBe(201);
     expect((await create("owner-a", 1024, { replacesAssetId: "ast_missing" })).status).toBe(404);
   });
+
+  it("enforces Content-Length bounds and disk reserve on PATCH /uploads/:uploadId while rolling back oversized or short chunks", async () => {
+    const data = clip(1000, 21);
+    const init = await read(create("owner-a", data.length));
+    expect((await patch("owner-a", init.id, 0, data.subarray(0, 400), 400)).status).toBe(204);
+
+    // Missing Content-Length -> 411; zero Content-Length -> 400
+    const missingLen = await app.request(`/api/library/uploads/${init.id}`, {
+      method: "PATCH",
+      headers: { ...who("owner-a"), "upload-offset": "400" },
+      body: "x",
+    });
+    expect(missingLen.status).toBe(411);
+    expect((await patch("owner-a", init.id, 400, Buffer.alloc(0), 0)).status).toBe(400);
+
+    // Oversized stream (> Content-Length) -> 413 and staged offset stays at 400
+    const overStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(data.subarray(400, 700));
+        ctrl.close();
+      },
+    });
+    expect((await patch("owner-a", init.id, 400, overStream, 200)).status).toBe(413);
+    expect((await head("owner-a", init.id)).headers.get("upload-offset")).toBe("400");
+
+    // Clean-EOF short stream (< Content-Length) -> 400 and staged offset stays at 400
+    const shortStream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(data.subarray(400, 500));
+        ctrl.close();
+      },
+    });
+    expect((await patch("owner-a", init.id, 400, shortStream, 200)).status).toBe(400);
+    expect((await head("owner-a", init.id)).headers.get("upload-offset")).toBe("400");
+
+    // Disk reserve enforced on PATCH -> 507
+    process.env.LIBRARY_DISK_RESERVE_GB = "1000000000";
+    try {
+      expect((await patch("owner-a", init.id, 400, data.subarray(400), 600)).status).toBe(507);
+    } finally {
+      process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    }
+
+    // Resume from 400 still succeeds cleanly
+    expect((await patch("owner-a", init.id, 400, data.subarray(400), 600)).status).toBe(204);
+    expect((await finish("owner-a", init.id)).status).toBe(200);
+  });
 });
 
 describe("library: an account's first library", () => {

@@ -649,9 +649,14 @@ describe("Creator Toolset as a remote MCP server", () => {
     const posix = buildUploadCommand("/Users/tiny/My's Video/clip.mov", 3, 1024, "https://tools.example.com/api/upload/tok'1");
     expect(posix.shell).toBe("sh");
     expect(posix.command).toContain("dd if='/Users/tiny/My'\\''s Video/clip.mov'");
-    expect(posix.command).toContain("'https://tools.example.com/api/upload/tok'\\''1'/\"$n\"");
+    expect(posix.command).toContain("'https://tools.example.com/api/upload/tok'\\''1/'\"$n\"");
+    expect(posix.command).toContain("bs=1024 skip=$((n-1)) count=1");
     expect(posix.command).toContain("seq 1 3");
     expect(posix.command).toMatch(/^\(for n in \$\(seq 1 3\);.*\|\| exit 1; done\)$/);
+
+    const aligned = buildUploadCommand("/Users/tiny/clip.mov", 2, 16 * 1024 * 1024, "https://tools.example.com/api/upload/ctu_abc.def");
+    expect(aligned.command).toContain("bs=65536 skip=$(((n-1)*256)) count=256");
+    expect(aligned.command).toMatch(/(\/api\/upload\/ctu_[\w.-]+)\//);
 
     // Running the POSIX command with a failing curl exits non-zero and stops before subsequent parts
     const { spawnSync } = await import("node:child_process");

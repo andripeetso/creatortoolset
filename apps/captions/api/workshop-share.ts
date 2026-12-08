@@ -23,8 +23,8 @@ import {
   verifySharePassword,
 } from "./lib/share-auth";
 import { announce } from "./lib/sync";
-import { freeBytes } from "./lib/uploads";
-import { reserveUpload } from "./lib/upload-reserve";
+import { freeBytes, pendingUploadBytes, reserveProgressive } from "./lib/uploads";
+import { withUploadInitLock } from "./lib/upload-reserve";
 import { buildAnswerPrompt, listComments, type AnswerMessage, type AnswersFile } from "./lib/workshop/answers";
 import { inSlideOrder, storedZip, type Delivery } from "./lib/workshop/deliveries";
 import { docToMarkdown } from "./lib/workshop/doc";
@@ -465,35 +465,47 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
     if (!share || !meta || !c.req.raw.body) return c.json({ error: "Not found" }, 404);
     const denied = await checkWorkshopShareAccess(c, token, share, "write");
     if (denied) return denied;
-    const length = Number(c.req.header("content-length") ?? "0");
-    if (!length) return c.json({ error: "Send the file as the request body" }, 411);
+    const rawLength = c.req.header("content-length");
+    if (rawLength === undefined || rawLength.trim() === "" || rawLength.trim() === "0") {
+      return c.json({ error: "Send the file as the request body" }, 411);
+    }
+    const length = Number(rawLength);
+    if (!Number.isSafeInteger(length) || length < 0) return c.json({ error: "Invalid Content-Length" }, 400);
     if (length > DELIVERY_MAX) return c.json({ error: "A file can be up to 2 GB" }, 413);
-    const free = await freeBytes(env.dataDir);
-    const reserved = await chained("shares", async () => {
-      const current = (await readShares())[token];
-      if (!current) return { status: 404 as const, body: { error: "Not found" } };
-      const held = current.deliveries ?? [];
-      const guard = reserveUpload({
-        diskKey: env.dataDir,
-        bytes: length,
-        freeBytes: free,
-        quota: {
-          key: `workshop-share:${token}`,
-          currentCount: held.length,
-          maxCount: DELIVERIES_MAX_FILES,
-          currentBytes: held.reduce((n, d) => n + d.size, 0),
-          maxBytes: DELIVERIES_MAX_BYTES,
-        },
+    const reserved = await withUploadInitLock(env.dataDir, async () => {
+      const roots = [
+        path.join(env.dataDir, "clips"),
+        path.join(env.dataDir, "review", "uploads"),
+        path.join(env.dataDir, "assistant", "files"),
+      ];
+      const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
+      const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
+      return chained("shares", async () => {
+        const current = (await readShares())[token];
+        if (!current) return { status: 404 as const, body: { error: "Not found" } };
+        const held = current.deliveries ?? [];
+        const guard = reserveProgressive({
+          diskKey: env.dataDir,
+          bytes: length,
+          freeBytes: Math.max(0, free - pending),
+          quota: {
+            key: `workshop-share:${token}`,
+            currentCount: held.length,
+            maxCount: DELIVERIES_MAX_FILES,
+            currentBytes: held.reduce((n, d) => n + d.size, 0),
+            maxBytes: DELIVERIES_MAX_BYTES,
+          },
+        });
+        if (!guard.ok) {
+          if (guard.reason === "max_files") return { status: 413 as const, body: { error: `A share takes up to ${DELIVERIES_MAX_FILES} files` } };
+          if (guard.reason === "max_bytes") return { status: 413 as const, body: { error: `This share is full (${DELIVERIES_MAX_BYTES / 1024 ** 3} GB)` } };
+          return { status: 507 as const, body: { error: "Not enough free disk space for this file", code: "disk_reserve" } };
+        }
+        return { ok: true as const, release: guard.release, onChunk: guard.onChunk };
       });
-      if (!guard.ok) {
-        if (guard.reason === "max_files") return { status: 413 as const, body: { error: `A share takes up to ${DELIVERIES_MAX_FILES} files` } };
-        if (guard.reason === "max_bytes") return { status: 413 as const, body: { error: `This share is full (${DELIVERIES_MAX_BYTES / 1024 ** 3} GB)` } };
-        return { status: 507 as const, body: { error: "Not enough free disk space for this file", code: "disk_reserve" } };
-      }
-      return { ok: true as const, release: guard.release };
     });
     if (!("ok" in reserved) || !reserved.release) return c.json("body" in reserved ? reserved.body : { error: "Upload reservation failed" }, "status" in reserved ? reserved.status : 500);
-    const release = reserved.release;
+    const { release, onChunk } = reserved;
     const id = randomUUID();
     const name = cleanName(c.req.query("name") ?? "file");
     const dir = deliveryDir(meta.id, id);
@@ -502,17 +514,28 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
     try {
       await mkdir(dir, { recursive: true });
       let size = 0;
+      let overDeclared = false;
       const count = new Transform({
         transform(chunk: Buffer, _enc, done) {
           size += chunk.length;
-          done(size > DELIVERY_MAX ? new Error("A file can be up to 2 GB") : null, chunk);
+          if (size > length || size > DELIVERY_MAX) {
+            overDeclared = true;
+            done(new Error(size > DELIVERY_MAX ? "A file can be up to 2 GB" : "Upload exceeds declared Content-Length"));
+            return;
+          }
+          onChunk(chunk.length);
+          done(null, chunk);
         },
       });
       try {
         await pipeline(Readable.fromWeb(c.req.raw.body as never), count, createWriteStream(path.join(dir, name)));
       } catch (e) {
         await rm(dir, { recursive: true, force: true });
-        return c.json({ error: errorMessage(e) }, 400);
+        return c.json({ error: errorMessage(e), ...(overDeclared ? { code: "too_large" } : {}) }, overDeclared ? 413 : 400);
+      }
+      if (size !== length) {
+        await rm(dir, { recursive: true, force: true });
+        return c.json({ error: "Body shorter than Content-Length", code: "invalid" }, 400);
       }
       const by = (c.req.query("by") ?? "").trim().slice(0, 60);
       const note = (c.req.query("note") ?? "").trim().slice(0, 500);

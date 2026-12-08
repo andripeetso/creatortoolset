@@ -767,3 +767,101 @@ final class SetupDownloadTests: XCTestCase {
         XCTAssertNil(page.started)
     }
 }
+
+@MainActor
+final class DictationTests: XCTestCase {
+    func testOwnBaseUsesProvidedBaseAndFailedOrRestartedDownloadsNeverLeakOrClobber() async throws {
+        let dir = testFolder("dictation-download-cleanup")
+        let customBase = dir.appendingPathComponent("custom-base", isDirectory: true)
+        let d = Dictation.shared
+        let oldBase = d.modelBase
+        let oldOnDisk = d.isModelOnDisk
+        let oldDownloadModel = d.downloadModel
+        defer {
+            d.modelBase = oldBase
+            d.isModelOnDisk = oldOnDisk
+            d.downloadModel = oldDownloadModel
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // 1. ModelFiles.ownBase(customBase) creates and returns customBase rather than DictationPaths.base.
+        let resolvedBase = try ModelFiles.ownBase(customBase)
+        XCTAssertEqual(resolvedBase.standardizedFileURL, customBase.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: customBase.path))
+
+        d.modelBase = customBase
+        d.isModelOnDisk = { _ in false }
+
+        // 2. Non-cancelled failure cleans up partial Parakeet and Whisper files automatically.
+        let parakeet = try XCTUnwrap(ModelRegistry.shared.first { $0.whisperKitID == nil })
+        let whisper = try XCTUnwrap(ModelRegistry.shared.first { $0.whisperKitID != nil })
+        let whisperVariant = try XCTUnwrap(whisper.whisperKitID)
+
+        for model in [parakeet, whisper] {
+            d.downloadModel = { m, base, _ in
+                let folder = m.whisperKitID.map { ModelFiles.folder($0, in: base) } ?? ParakeetFiles.folder(m, in: base)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("partial".utf8).write(to: folder.appendingPathComponent("partial.part"))
+                throw URLError(.networkConnectionLost)
+            }
+            d.fetch(model, asked: false)
+            let deadline = Date().addingTimeInterval(5)
+            while d.download != nil && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(d.download)
+            let folder = model.whisperKitID.map { ModelFiles.folder($0, in: customBase) } ?? ParakeetFiles.folder(model, in: customBase)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path),
+                           "partial folder for \(model.id) must be cleaned up on download error")
+            SpeechModels.shared.stopped(model.id)
+        }
+
+        // 3. `cancelDownload` followed immediately by a fresh `fetch` for the same model serializes late exit & cleanup
+        //    from the cancelled task BEFORE the new download writes its files.
+        let firstStarted = expectation(description: "first-download-started")
+        let allowFirstToExit = AsyncStream<Void>.makeStream()
+        var attempt = 0
+        d.downloadModel = { _, base, _ in
+            attempt += 1
+            let folder = ModelFiles.folder(whisperVariant, in: base)
+            if attempt == 1 {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("attempt1-early".utf8).write(to: folder.appendingPathComponent("stale.part"))
+                firstStarted.fulfill()
+                for await _ in allowFirstToExit.stream { break }
+                // Simulate a late write flushing right as the cancelled task unwinds.
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("attempt1-late".utf8).write(to: folder.appendingPathComponent("late.part"))
+                throw CancellationError()
+            } else {
+                // Attempt 2 writes a complete Whisper model folder.
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                for component in ["AudioEncoder.mlmodelc", "TextDecoder.mlmodelc", "MelSpectrogram.mlmodelc"] {
+                    try Data("ok".utf8).write(to: folder.appendingPathComponent(component))
+                }
+            }
+        }
+
+        d.fetch(whisper, asked: false)
+        await fulfillment(of: [firstStarted], timeout: 5)
+
+        // Cancel attempt 1 and immediately start attempt 2 BEFORE attempt 1 has finished unwinding.
+        d.cancelDownload(whisper.id, why: "restart test")
+        d.fetch(whisper, asked: false)
+        allowFirstToExit.continuation.yield(())
+        allowFirstToExit.continuation.finish()
+
+        let finishDeadline = Date().addingTimeInterval(5)
+        while d.download != nil && Date() < finishDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await d.waitForDownloadCleanup(whisper.id)
+
+        let finalFolder = ModelFiles.folder(whisperVariant, in: customBase)
+        XCTAssertTrue(ModelFiles.isComplete(finalFolder), "restarted download must not be deleted by prior cancelled task's cleanup")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finalFolder.appendingPathComponent("late.part").path),
+                       "cancelled download's late partial file must be swept before restarted download writes")
+        SpeechModels.shared.stopped(whisper.id)
+    }
+}
+

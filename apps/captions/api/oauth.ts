@@ -220,11 +220,11 @@ oauthApp.post("/oauth/authorize", async (c) => {
 
 /**
  * Mints a rotating OAuth access token (an expiring named AiKey in users.ts) paired with a signed refresh token bound to
- * that key's id. Calling this again replaces the app's previous OAuth key, immediately revoking both the earlier access
- * token and its refresh token; Remove in Settings → Headless access drops the key and ends both as well.
+ * that key's id. Refreshing replaces only the refreshed key (`replaceKeyId`); a new sign-in drops only unused/expired keys
+ * of the same client so active sessions on other devices keep working.
  */
-const issueToken = (user: UserRecord, clientId: string, clientName: string) => {
-  const { id, key } = newAiKey(user, clientName, true);
+const issueToken = (user: UserRecord, clientId: string, clientName: string, replaceKeyId?: string) => {
+  const { id, key } = newAiKey(user, clientName, true, replaceKeyId);
   const entry = user.aiKeys?.find((k) => k.id === id);
   const expiresIn = entry?.expires ? Math.max(1, Math.round((entry.expires - Date.now()) / 1000)) : undefined;
   const refreshToken = sign("refresh", { u: user.username, c: clientId, k: id, e: Date.now() + REFRESH_MS } satisfies Refresh);
@@ -264,7 +264,7 @@ oauthApp.post("/api/oauth/token", async (c) => {
     const user = ref && ref.e > Date.now() && ref.c === clientId ? findUser(ref.u) : null;
     const active = user?.aiKeys?.find((k) => k.id === ref!.k && k.oauth && k.name === client.n);
     if (!user || !active || ruleFor(user.username)?.missing) return refuse("invalid_grant");
-    return c.json(issueToken(user, clientId, client.n));
+    return c.json(issueToken(user, clientId, client.n, ref!.k));
   }
   const hit = codes.get(s("code"));
   codes.delete(s("code")); // once, whatever happens next

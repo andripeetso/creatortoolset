@@ -322,6 +322,39 @@ class Lease(unittest.TestCase):
         self.assertFalse(os.path.exists(claim))
         folder.drop()
 
+    def test_stale_claim_rename_race_restores_fresh_peer_claim(self):
+        self._stale_lock()
+        claim = f"{self.lock}.claim"
+        with open(claim, "w") as f:
+            f.write("")
+        stale = helper.time.time() - helper.LOCK_STALE_S - 60
+        os.utime(claim, (stale, stale))
+
+        real_rename = helper.os.rename
+        peer_ino = None
+        raced = False
+
+        def racing_rename(src, dst):
+            nonlocal peer_ino, raced
+            if not raced and src == claim:
+                raced = True
+                # Simulate another peer replacing the stale claim right before our rename runs
+                os.unlink(claim)
+                fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                os.close(fd)
+                peer_ino = os.stat(claim).st_ino
+            return real_rename(src, dst)
+
+        import unittest.mock
+        with unittest.mock.patch.object(helper.os, "rename", side_effect=racing_rename):
+            with self.assertRaisesRegex(RuntimeError, "Another computer is writing to this folder now"):
+                helper.Folder(self.root, "dev-b").open()
+
+        self.assertTrue(raced)
+        self.assertTrue(os.path.exists(claim))
+        self.assertEqual(os.stat(claim).st_ino, peer_ino)
+
+
 
 class ParakeetChunking(unittest.TestCase):
     def test_splits_at_silence_gap_instead_of_mid_speech(self):

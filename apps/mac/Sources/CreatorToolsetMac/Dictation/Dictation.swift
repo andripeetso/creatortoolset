@@ -50,10 +50,10 @@ enum ModelFiles {
         return all.first { isComplete(folder(variant, in: $0)) }
     }
 
-    static func ownBase() throws -> URL {
-        try FileManager.default.createDirectory(at: DictationPaths.base, withIntermediateDirectories: true,
+    static func ownBase(_ base: URL = DictationPaths.base) throws -> URL {
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        return DictationPaths.base
+        return base
     }
 
     /// Whether this app downloaded `variant` itself (only those can be removed here).
@@ -328,6 +328,9 @@ final class Dictation: ObservableObject {
     private var fetching: Task<Void, Never>?
     /// Active download tasks keyed by model id so cancelling a wish cancels its task immediately.
     private var downloadTasks: [String: Task<Void, Never>] = [:]
+    /// Post-cancellation cleanup tasks keyed by model id so a newly started fetch waits until old cancellation & cleanup complete.
+    private var cleanupTasks: [String: Task<Void, Never>] = [:]
+    private var cleanupTokens: [String: UUID] = [:]
     /// The running download's own mark: a download stopped (`stopDownload`) no longer touches what a new one sets.
     private var fetchMark: UUID?
     /// Where downloads and partial-file cleanup look (overridden in tests so tests never touch live models).
@@ -809,17 +812,36 @@ final class Dictation: ObservableObject {
         }
     }
 
+    /// Test/internal hook to await pending post-cancellation cleanup for `id`.
+    func waitForDownloadCleanup(_ id: String) async {
+        await cleanupTasks[id]?.value
+    }
+
     /// Stops the running download at once: nothing it does after this shows (its pill goes), a new Download can start
     /// straight away, it is not tried again (no retry, no wish), and what came of it is removed (`fetch`).
     private func stopDownload() {
         guard let id = download?.id else { return }
+        let base = modelBase
+        let cancelledTask = downloadTasks.removeValue(forKey: id) ?? fetching
         fetchMark = nil
         download = nil
-        downloadTasks.removeValue(forKey: id)?.cancel()
+        cancelledTask?.cancel()
         fetching?.cancel()
         fetching = nil
         if let m = ModelRegistry.find(id) {
-            Self.cleanupPartialDownload(m, base: modelBase)
+            Self.cleanupPartialDownload(m, base: base)
+            let token = UUID()
+            cleanupTokens[id] = token
+            let prevCleanup = cleanupTasks[id]
+            cleanupTasks[id] = Task { [weak self] in
+                _ = await prevCleanup?.value
+                _ = await cancelledTask?.value
+                Self.cleanupPartialDownload(m, base: base)
+                if self?.cleanupTokens[id] == token {
+                    self?.cleanupTasks[id] = nil
+                    self?.cleanupTokens[id] = nil
+                }
+            }
         }
         if pillMade { pill.hide(ifShowing: Self.downloadingLine) }
         SpeechModels.shared.stopped(id)
@@ -951,8 +973,16 @@ final class Dictation: ObservableObject {
         let showing = m.id == model.id
         let mark = UUID()
         fetchMark = mark
+        let priorCleanup = cleanupTasks[m.id]
+        let priorTask = downloadTasks[m.id]
         let task = Task {
             do {
+                // Wait for any cancelled prior download and its partial-file sweep for `m.id` to finish
+                // before writing new files so an old cancellation never deletes or races with this download.
+                _ = await priorCleanup?.value
+                _ = await priorTask?.value
+                try Task.checkCancellation()
+                guard fetchMark == mark else { throw CancellationError() }
                 var last = -1
                 let progress: @Sendable (Double) -> Void = { fraction in
                     let pct = Int(fraction * 100)
@@ -969,7 +999,7 @@ final class Dictation: ObservableObject {
                 if let customDownload {
                     try await customDownload(m, base, progress)
                 } else if let variant = m.whisperKitID {
-                    _ = try await WhisperKit.download(variant: variant, downloadBase: try ModelFiles.ownBase()) { progress($0.fractionCompleted) }
+                    _ = try await WhisperKit.download(variant: variant, downloadBase: try ModelFiles.ownBase(base)) { progress($0.fractionCompleted) }
                 } else {
                     try await ParakeetFiles.download(m, in: base, progress: progress)
                 }
@@ -992,14 +1022,10 @@ final class Dictation: ObservableObject {
                 }
             } catch {
                 DictationLog.error("download of \(m.id) stopped: \(error)")
-                // stopped on purpose (stopDownload already undid the rest): what came down goes, so a part of a
-                // 1.6 GB model never sits on the disk unasked, unless the same model is downloading again already
-                guard fetchMark == mark else {
-                    if download?.id != m.id {
-                        if let variant = m.whisperKitID { ModelFiles.remove(variant, base: base) } else { ParakeetFiles.remove(m, in: base) }
-                    }
-                    return
-                }
+                // If stopped via `stopDownload`, its serialized `cleanupTasks[m.id]` sweep removes partial files
+                // right after this task exits (and before any restarted `fetch` begins).
+                guard fetchMark == mark else { return }
+                Self.cleanupPartialDownload(m, base: base)
                 download = nil
                 downloadTasks[m.id] = nil
                 fetching = nil
@@ -1084,8 +1110,9 @@ final class Dictation: ObservableObject {
     /// deleted; the earlier app's is set aside, never deleted.
     func remove(_ id: String) {
         guard let m = ModelRegistry.find(id), download?.id != id else { return }
+        let base = modelBase
         let drop = {
-            if let variant = m.whisperKitID { ModelFiles.remove(variant); SpeechModels.setAside(variant) } else { ParakeetFiles.remove(m) }
+            if let variant = m.whisperKitID { ModelFiles.remove(variant, base: base); SpeechModels.setAside(variant) } else { ParakeetFiles.remove(m, in: base) }
         }
         if id == model.id, let transcriber {
             self.transcriber = nil

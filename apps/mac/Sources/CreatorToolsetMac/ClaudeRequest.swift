@@ -1289,11 +1289,11 @@ struct MuseStream: RunStream {
                 return [.text(text)]
             }
             // Keep accumulated deltas intact; if the server gave a longer prefix, take it, and paginate on completion.
-            if said.count > text.count { text = said }
+            if said.count > text.count, text.isEmpty || said.hasPrefix(text) { text = said }
             var updates: [StreamUpdate] = [.text(text)]
             if method == "item/completed", pendingPage?.itemId != id {
                 let cursor = (item["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                let offset = (item["nextOffset"] as? Int) ?? (item["nextOffset"] as? NSNumber)?.intValue ?? said.count
+                let offset = (item["nextOffset"] as? Int) ?? (item["nextOffset"] as? NSNumber)?.intValue ?? said.utf8.count
                 updates.append(.write(requestItemPage(itemId: id, buffer: said, cursor: cursor, offset: offset, pages: 1)))
             }
             return updates
@@ -1364,17 +1364,17 @@ struct MuseStream: RunStream {
         let more = (hasMoreFlag ?? (nextCursor != nil)) && page.pages < 64 && (!chunk.isEmpty || nextCursor != nil || nextOffset != nil)
 
         var updates: [StreamUpdate] = []
-        if page.itemId == message, buffer.count > text.count {
+        if page.itemId == message, buffer.count > text.count, text.isEmpty || buffer.hasPrefix(text) {
             text = buffer
             updates.append(.text(text))
         }
         if more {
-            let next = requestItemPage(itemId: page.itemId, buffer: buffer, cursor: nextCursor, offset: nextOffset ?? buffer.count, pages: page.pages + 1)
+            let next = requestItemPage(itemId: page.itemId, buffer: buffer, cursor: nextCursor, offset: nextOffset ?? buffer.utf8.count, pages: page.pages + 1)
             updates.append(.write(next))
             return updates
         }
         pendingPage = nil
-        if page.itemId == message, buffer.count >= text.count, buffer != text {
+        if page.itemId == message, buffer.count >= text.count, buffer != text, text.isEmpty || buffer.hasPrefix(text) {
             text = buffer
             updates.append(.text(text))
         }

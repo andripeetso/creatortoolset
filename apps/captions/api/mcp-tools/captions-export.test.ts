@@ -296,4 +296,179 @@ describe("a Caption Studio project exported from the chat, with the captions bur
     expect(attached).toMatchObject({ script_saved: true, checked: false, fixes_applied: 0 });
     expect(((await projectOf(cookie, project)) as { script?: string }).script).toBe("Edited opening line for the show.");
   }, LONG);
+
+  it("enforces captions_get contiguous pagination & clip filtering, captions_edit timing/lines invariants, and captions_attach_script cue mapping", async () => {
+    const { captionsTools } = await import("./captions");
+    const { ToolError } = await import("./types");
+    type MockClip = { id: string; name: string; cues?: Cue[]; style?: Record<string, unknown> };
+    type MockProject = { id: string; name: string; clips: MockClip[]; script?: string };
+
+    let storedProject: MockProject = {
+      id: "proj-1",
+      name: "Tiny Acrobatics Multi",
+      clips: [
+        {
+          id: "c1",
+          name: "intro.mp4",
+          cues: [
+            { id: 10, start: 0, end: 1, words: [{ id: 1, text: "short", start: 0, end: 1 }] },
+            { id: 11, start: 1, end: 2, words: [{ id: 2, text: "x".repeat(7000), start: 1, end: 2 }] },
+            { id: 12, start: 2, end: 3, words: [{ id: 3, text: "after", start: 2, end: 3 }] },
+          ],
+        },
+        {
+          id: "c2",
+          name: "giant.mp4",
+          cues: [
+            { id: 20, start: 0, end: 1, words: [{ id: 4, text: "y".repeat(13000), start: 0, end: 1 }] },
+            { id: 21, start: 1, end: 2, words: [{ id: 5, text: "tail", start: 1, end: 2 }] },
+          ],
+        },
+      ],
+    };
+    let scriptEdits = [{ from: 1, to: 2, text: "Tiny Acrobatics" }];
+
+    const ctx = {
+      user: { username: "ana", role: "admin" as const, cloud: true, off: [] },
+      origin: "https://captions.example",
+      api: async () => new Response("{}"),
+      sure: async () => {},
+      notTheirs: async () => false,
+      json: async <T>(url: string, method = "GET", body?: unknown): Promise<T> => {
+        if (url === "/api/exports") return [] as unknown as T;
+        if (url === "/api/ai/script-check") return { edits: scriptEdits } as unknown as T;
+        if (url.startsWith("/api/projects/") && method === "PUT") {
+          const payload = body as { clip?: MockClip; script?: string };
+          if (payload.script !== undefined) storedProject = { ...storedProject, script: payload.script };
+          if (payload.clip) {
+            storedProject = {
+              ...storedProject,
+              clips: storedProject.clips.map((c) => (c.id === payload.clip!.id ? payload.clip! : c)),
+            };
+          }
+          return storedProject as unknown as T;
+        }
+        return storedProject as unknown as T;
+      },
+    };
+
+    // 1. captions_get: multi-clip fair budget breaks contiguously (never skipping middle cue 11) and single oversized line advances next_offset > offset
+    const multi = (await captionsTools.handlers.captions_get!({ project: "proj-1" }, ctx)) as {
+      clips: Array<{ name: string; lines: string[]; next_offset?: number }>;
+    };
+    expect(multi.clips).toHaveLength(2);
+    // perClipBudget with 2 non-empty clips is 6000: intro.mp4 takes line 0 ("short") and breaks BEFORE 7000-char line 1 without skipping to line 2 ("after")
+    expect(multi.clips[0]!.lines).toHaveLength(1);
+    expect(multi.clips[0]!.lines[0]).toContain("short");
+    expect(multi.clips[0]!.next_offset).toBe(1);
+    // giant.mp4's first line is >12_000 chars, yet at least 1 line is returned so next_offset advances to 1
+    expect(multi.clips[1]!.lines).toHaveLength(1);
+    expect(multi.clips[1]!.next_offset).toBe(1);
+
+    // clip filter returns only the requested clip
+    const singleClip = (await captionsTools.handlers.captions_get!({ project: "proj-1", clip: "giant.mp4", offset: 1 }, ctx)) as {
+      clips: Array<{ name: string; lines: string[]; next_offset?: number }>;
+    };
+    expect(singleClip.clips).toHaveLength(1);
+    expect(singleClip.clips[0]!.name).toBe("giant.mp4");
+    expect(singleClip.clips[0]!.lines).toEqual(["0:01.00 tail"]);
+    expect(singleClip.clips[0]!.next_offset).toBeUndefined();
+
+    // 2. captions_edit: rejects invalid timings, invalidates cue.lines on word edit, and rescales word timestamps on cue timing edit
+    storedProject = {
+      id: "proj-1",
+      name: "Tiny Acrobatics Edit",
+      clips: [
+        {
+          id: "c1",
+          name: "edit.mp4",
+          cues: [
+            {
+              id: 100,
+              start: 1,
+              end: 3,
+              lines: [1, 1],
+              words: [
+                { id: 1, text: "roll", start: 1, end: 2 },
+                { id: 2, text: "forward", start: 2, end: 3 },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await expect(captionsTools.handlers.captions_edit!({ project: "proj-1", edits: [{ cue: 0, start: -1 }] }, ctx)).rejects.toThrow(ToolError);
+    await expect(captionsTools.handlers.captions_edit!({ project: "proj-1", edits: [{ cue: 0, start: 5, end: 4 }] }, ctx)).rejects.toThrow(ToolError);
+    await expect(captionsTools.handlers.captions_edit!({ project: "proj-1", edits: [{ cue: 0, word: 0, start: 2.5, end: 2.0 }] }, ctx)).rejects.toThrow(ToolError);
+
+    // Word text edit clears stale cue.lines; cue timing shift rescales word timestamps into [newStart, newEnd]
+    await captionsTools.handlers.captions_edit!(
+      {
+        project: "proj-1",
+        edits: [
+          { cue: 0, word: 0, text: "tumble" },
+          { cue: 0, start: 10, end: 14 },
+        ],
+      },
+      ctx,
+    );
+    const editedCue = storedProject.clips[0]!.cues![0]!;
+    expect(editedCue.lines).toBeUndefined();
+    expect(editedCue.words[0]).toMatchObject({ text: "tumble", start: 10, end: 12 });
+    expect(editedCue.words[1]).toMatchObject({ text: "forward", start: 12, end: 14 });
+
+    // 3. captions_attach_script: dropping emptied middle cue preserves surviving cue 2's id & lines while clearing modified cue 0's lines
+    storedProject = {
+      id: "proj-1",
+      name: "Tiny Acrobatics Script",
+      clips: [
+        {
+          id: "c1",
+          name: "script.mp4",
+          cues: [
+            {
+              id: 50,
+              start: 0,
+              end: 1,
+              lines: [2],
+              words: [
+                { id: 1, text: "at", start: 0, end: 0.4 },
+                { id: 2, text: "tiny", start: 0.4, end: 1 },
+              ],
+            },
+            {
+              id: 60,
+              start: 1,
+              end: 1.5,
+              lines: [1],
+              words: [{ id: 3, text: "acro", start: 1, end: 1.5 }],
+            },
+            {
+              id: 70,
+              start: 2,
+              end: 3,
+              lines: [1, 1],
+              words: [
+                { id: 4, text: "we", start: 2, end: 2.4 },
+                { id: 5, text: "roll", start: 2.4, end: 3 },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    scriptEdits = [{ from: 1, to: 2, text: "Tiny Acrobatics" }];
+    const checkRes = (await captionsTools.handlers.captions_attach_script!(
+      { project: "proj-1", script: "at Tiny Acrobatics we roll", check: true },
+      ctx,
+    )) as { fixes_applied: number };
+    expect(checkRes.fixes_applied).toBe(1);
+    const afterScriptCues = storedProject.clips[0]!.cues!;
+    expect(afterScriptCues).toHaveLength(2);
+    expect(afterScriptCues[0]!.id).toBe(50);
+    expect(afterScriptCues[0]!.lines).toBeUndefined();
+    expect(afterScriptCues[1]!.id).toBe(70);
+    expect(afterScriptCues[1]!.lines).toEqual([1, 1]);
+  });
 });
+

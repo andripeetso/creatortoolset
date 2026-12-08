@@ -140,12 +140,13 @@ export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl)
         children.push(gap(gapLen, tl.fps));
         prevLen = gapLen;
       }
+      let outFrames = 0;
       if (video && i.enter === "dissolve" && tl.fps > 0) {
         // OpenTimelineIO Transition.1 centred on the cut (the first shot fades in with in_offset 0),
         // with non-negative RationalTime.1 offsets clamped to adjacent item durations.
         const d = Math.max(0, dissolveFrames(tl, i));
         const inFrames = i.rec > 0 ? Math.min(Math.floor(d / 2), prevLen) : 0;
-        const outFrames = Math.min(Math.max(0, d - inFrames), Math.max(0, i.len));
+        outFrames = Math.min(Math.max(0, d - inFrames), Math.max(0, i.len));
         if (inFrames + outFrames > 0) children.push(transition(inFrames, outFrames, tl.fps));
       }
       const src = tl.sources[i.src];
@@ -153,7 +154,7 @@ export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl)
       if (!src || !file) throw new Error(`${id}: no media for ${i.src}`);
       // a take with no picture (a voice recording) is sound only: its place on the video track is a gap, its voice is on A1
       children.push(video && !src.w ? gap(i.len, tl.fps) : clip(tl, i, src, file, video, linkIds, id === "V1" ? grade : undefined));
-      prevLen = i.len;
+      prevLen = Math.max(0, i.len - outFrames);
       at = i.rec + i.len;
     }
     const audioType = !video && tr.items.length > 0 && tr.items.every((i) => tl.sources[i.src]?.channels === 1) ? "Mono" : "Stereo";
