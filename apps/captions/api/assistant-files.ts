@@ -107,7 +107,9 @@ assistantFilesApp.post("/", async (c) => {
   if (!isMedia(mime, name)) return c.json({ error: `${name} isn't a video or a recording` }, 400);
   return withInitLock(async () => {
     await sweep(user.username);
-    const [free, pending] = await Promise.all([freeBytes(env.dataDir), pendingUploadBytes(uploadsRoot())]);
+    const roots = [uploadsRoot(), path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "clips")];
+    const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
+    const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
     const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: Math.max(0, free - pending) });
     if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
     try {
@@ -238,7 +240,10 @@ uploadLinkApp.put("/:token/:partNumber", async (c) => {
   if (!link) return c.json({ error: "This upload link has expired: ask for a new one" }, 404);
   const r = await receivePart(c, path.join(dirOf(link.user, link.id), "parts"), { username: link.user, role: "user" }, true, env.dataDir);
   if (r.status !== 200) return r;
-  if (await allPartsIn(link.user, link.id)) await finishUpload(link.user, link.id);
+  if (await allPartsIn(link.user, link.id)) {
+    const done = await finishUpload(link.user, link.id);
+    if ("error" in done) return c.json({ error: done.error }, done.status);
+  }
   return r;
 });
 

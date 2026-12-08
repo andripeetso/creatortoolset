@@ -223,6 +223,25 @@ final class PhoneMadeTests: XCTestCase {
             XCTAssertLessThan(Date().timeIntervalSince(started), 10, "cancelled export should terminate promptly without hanging")
         }
     }
+
+    func testCustomProxyFailsGracefullyWhenOutputPathIsInvalid() async throws {
+        let wide = scratch("invalid-out-ultrawide.mov")
+        let missingDir = scratch("missing-parent-dir")
+        let invalidOut = missingDir.appendingPathComponent("out.mp4")
+        defer {
+            try? FileManager.default.removeItem(at: wide)
+            try? FileManager.default.removeItem(at: missingDir)
+        }
+        try await writeNoise(to: wide, width: 2560, height: 1080, frames: 4, bitrate: 10_000_000)
+
+        do {
+            try await PhoneMade.proxy(wide, to: invalidOut)
+            XCTFail("Expected exportCustomProxy to throw when output directory does not exist")
+        } catch {
+            XCTAssertFalse(error is CancellationError)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: invalidOut.path))
+        }
+    }
 }
 
 /// Synthetic H.264 noise clip: defaults to a second of 1080x1920 at 40 Mbit/s (heavier than its 720p copy).

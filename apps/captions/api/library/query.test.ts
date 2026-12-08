@@ -286,7 +286,7 @@ describe("parseProbeMeta and probeMetaForVersions", () => {
     const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const path = await import("node:path");
-    const { backfillHasReview, setHasReview, syncHasReview } = await import("./db");
+    const { backfillHasReview, setHasReview } = await import("./db");
 
     const dataDir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "query-review-"));
     try {
@@ -310,14 +310,14 @@ describe("parseProbeMeta and probeMetaForVersions", () => {
       setHasReview("a3", true, db);
       expect(page(db, "lib_a").items.find((c) => c.id === "a3")?.review).toBe(true);
 
-      // Removing a2 from review/trash + marking a row NULL triggers syncHasReview to resync with disk
+      // Removing a2 from review/trash + re-running backfillHasReview resyncs with disk
       rmSync(path.join(dataDir, "review", "trash", "a2"), { recursive: true, force: true });
       db.prepare("UPDATE assets SET has_review = NULL WHERE id = 'a2'").run();
-      syncHasReview(db, dataDir);
-      const cardsAfterSync = page(db, "lib_a").items;
-      expect(cardsAfterSync.find((c) => c.id === "a1")?.review).toBe(true);
-      expect(cardsAfterSync.find((c) => c.id === "a2")?.review).toBeUndefined();
-      expect(cardsAfterSync.find((c) => c.id === "a3")?.review).toBeUndefined();
+      backfillHasReview(db, dataDir);
+      const cardsAfterResync = page(db, "lib_a").items;
+      expect(cardsAfterResync.find((c) => c.id === "a1")?.review).toBe(true);
+      expect(cardsAfterResync.find((c) => c.id === "a2")?.review).toBeUndefined();
+      expect(cardsAfterResync.find((c) => c.id === "a3")?.review).toBeUndefined();
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

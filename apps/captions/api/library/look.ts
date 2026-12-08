@@ -8,7 +8,7 @@ import type { InferenceSession } from "onnxruntime-node";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { cutModel, cutsFromModel, modelWindows, TH, TW } from "./cuts";
 import { parseJsonObject } from "../lib/instagram/vision";
-import { ffmpegSlot, ffmpegTo, runMediaTool } from "./media/run";
+import { ffmpegSlot, ffmpegTo, jobSignal, runMediaTool } from "./media/run";
 
 /**
  * Reading footage's picture so an AI can be shown it without watching it: every frame read small and grey
@@ -904,6 +904,7 @@ async function decodeSelectedSequential(src: string, filterScript: string, outPa
       if (t !== null) pts.push(t);
     }
   };
+  const signal = jobSignal();
   const res = await runMediaTool(
     [
       "-hide_banner", "-loglevel", "info", "-nostdin", "-y",
@@ -917,12 +918,18 @@ async function decodeSelectedSequential(src: string, filterScript: string, outPa
     {
       soon: false,
       timeoutMs: SEQUENTIAL_DECODE_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
       maxStderrBytes: 4000,
       onStderrChunk: scan,
     },
   );
   if (buf) scan("\n");
-  if (res.aborted) throw new Error("ffmpeg sequential decode aborted");
+  if (res.aborted) {
+    throw Object.assign(new Error("ffmpeg sequential decode aborted"), {
+      name: "AbortError",
+      ...(signal?.reason !== undefined ? { cause: signal.reason } : {}),
+    });
+  }
   if (res.timedOut) throw new Error(`ffmpeg sequential decode timed out after ${SEQUENTIAL_DECODE_TIMEOUT_MS}ms`);
   if (res.code !== 0) throw new Error(res.stderr.trim() || `ffmpeg exited ${res.code}`);
   return pts;
@@ -981,10 +988,13 @@ export async function stretchSheetsSequential(
       .sort()
       .map((n) => path.join(framesDir, n));
     if (!frameFiles.length) throw new Error("Sequential decode produced no frames");
+    if (ptsList.length !== frameFiles.length) {
+      throw new Error(`Sequential decode PTS count mismatch: parsed ${ptsList.length} timestamps for ${frameFiles.length} frames`);
+    }
 
     const extracted = frameFiles.map((file, idx) => ({
       file,
-      pts: idx < ptsList.length ? ptsList[idx]! : (targets[Math.min(idx, targets.length - 1)] ?? 0),
+      pts: ptsList[idx]!,
     }));
 
     for (let s = 0; s < outs.length; s++) {

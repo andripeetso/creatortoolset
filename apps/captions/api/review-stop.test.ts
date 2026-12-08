@@ -19,8 +19,42 @@ vi.mock("./ffmpeg-runtime", async (real) => {
   const actual = await real<typeof import("./ffmpeg-runtime")>();
   return { ...actual, ffmpegCommand: () => (hold ? SLEEP : actual.ffmpegCommand()) };
 });
+const taskHooks = {
+  offload: false,
+  onStartTask: null as null | ((kind: string, ref: string) => Promise<{ state: "queued"; id: number }>),
+  onKeep: null as null | ((src: string, dest: string) => Promise<void>),
+  dropped: [] as Array<{ kind: string; ref: string }>,
+  activeTasks: new Map<string, { id: number; state: "queued" }>(),
+};
+vi.mock("./work/tasks", async (real) => {
+  const actual = await real<typeof import("./work/tasks")>();
+  return {
+    ...actual,
+    taskKinds: () => (taskHooks.offload ? [...new Set([...actual.taskKinds(), "review-transcode"])] : actual.taskKinds()),
+    placeTask: (req: Parameters<typeof actual.placeTask>[0]) =>
+      taskHooks.offload && req.kind === "review-transcode" ? "computer" : actual.placeTask(req),
+    startTask: async (kind: string, ref: string, actor: string, workspace: string | null, input: unknown) => {
+      if (taskHooks.offload && kind === "review-transcode" && taskHooks.onStartTask) {
+        const res = await taskHooks.onStartTask(kind, ref);
+        taskHooks.activeTasks.set(`${kind}:${ref}`, { id: res.id, state: "queued" });
+        return res;
+      }
+      return actual.startTask(kind, ref, actor, workspace, input);
+    },
+    taskFor: (kind: string, ref: string) => taskHooks.activeTasks.get(`${kind}:${ref}`) ?? actual.taskFor(kind, ref),
+    dropTask: (kind: string, ref: string) => {
+      taskHooks.dropped.push({ kind, ref });
+      taskHooks.activeTasks.delete(`${kind}:${ref}`);
+      actual.dropTask(kind, ref);
+    },
+    keep: async (src: string, dest: string) => {
+      if (taskHooks.onKeep) return taskHooks.onKeep(src, dest);
+      return actual.keep(src, dest);
+    },
+  };
+});
 const { ffmpegCommand } = await import("./ffmpeg-runtime");
-const { reviewApp, addVersion, reviewJobsDone, sourcePath } = await import("./review");
+const { reviewApp, addVersion, finishReviewTranscode, reviewJobsDone, reviewVersionDir, sourcePath } = await import("./review");
 const { inRequestWorkspace } = await import("./lib/workspace-scope");
 
 const WS = "eeeeeeee-0000-4000-8000-0000000000c1";
@@ -91,4 +125,107 @@ it("a Stop while the upload is still being copied in holds: the run that follows
   await adding;
   await reviewJobsDone();
   expect(((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0]).toMatchObject({ status: "error", error: "Stopped" });
+}, 30_000);
+
+it("a Stop during offload startTask drops the newly created task and leaves Retry unblocked", async () => {
+  let enteredStart!: () => void;
+  const startEntered = new Promise<void>((r) => (enteredStart = r));
+  let releaseStart!: () => void;
+  const startGate = new Promise<void>((r) => (releaseStart = r));
+
+  taskHooks.offload = true;
+  taskHooks.dropped.length = 0;
+  taskHooks.activeTasks.clear();
+  taskHooks.onStartTask = async () => {
+    enteredStart();
+    await startGate;
+    return { state: "queued", id: 701 };
+  };
+
+  try {
+    const added = await addVersion(undefined, { owner: "ana", name: "OffloadRace.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
+    const id = added!.meta.id;
+    const key = `${id}/1`;
+
+    await startEntered;
+    const stopRes = await app.request(`/${id}/stop`, { method: "POST" });
+    expect(stopRes.status).toBe(200);
+    const dropsBeforeRelease = taskHooks.dropped.filter((d) => d.kind === "review-transcode" && d.ref === key).length;
+
+    releaseStart();
+    await reviewJobsDone();
+
+    // processVersion must drop the task created right before Stop completed, and never leave it offloaded/stopped
+    const dropsAfterRelease = taskHooks.dropped.filter((d) => d.kind === "review-transcode" && d.ref === key).length;
+    expect(dropsAfterRelease).toBeGreaterThan(dropsBeforeRelease);
+    expect(taskHooks.activeTasks.has(`review-transcode:${key}`)).toBe(false);
+
+    const version = async () => ((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0];
+    expect(await version()).toMatchObject({ status: "error", error: "Stopped" });
+
+    // Retry must succeed immediately (not stuck in offloaded/stopped)
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    const retryRes = await app.request(`/${id}/retry`, { method: "POST" });
+    expect(retryRes.status).toBe(200);
+    await reviewJobsDone();
+    expect((await version()).status).toBe("ready");
+  } finally {
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    taskHooks.activeTasks.clear();
+  }
+}, 30_000);
+
+it("a Stop during finishReviewTranscode keep() does not get overwritten to ready and removes the proxy", async () => {
+  taskHooks.offload = true;
+  taskHooks.dropped.length = 0;
+  taskHooks.activeTasks.clear();
+  taskHooks.onStartTask = async () => ({ state: "queued", id: 702 });
+
+  try {
+    const added = await addVersion(undefined, { owner: "ana", name: "FinishRace.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
+    const id = added!.meta.id;
+    await reviewJobsDone(); // processVersion offloaded the task and exited the local queue
+
+    let enteredKeep!: () => void;
+    const keepEntered = new Promise<void>((r) => (enteredKeep = r));
+    let releaseKeep!: () => void;
+    const keepGate = new Promise<void>((r) => (releaseKeep = r));
+    const fakeProxy = path.join(dataDir, "fake-proxy.mp4");
+    writeFileSync(fakeProxy, "proxy-bytes");
+    taskHooks.onKeep = async (_src, dest) => {
+      enteredKeep();
+      await keepGate;
+      writeFileSync(dest, "proxy-bytes");
+    };
+
+    const finishing = finishReviewTranscode(id, 1, fakeProxy);
+    await keepEntered;
+
+    // Stop runs to completion while finishReviewTranscode is awaiting keep() (writing error:Stopped before deleting stopped key)
+    const stopRes = await app.request(`/${id}/stop`, { method: "POST" });
+    expect(stopRes.status).toBe(200);
+
+    releaseKeep();
+    await finishing;
+
+    const version = async () => ((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0];
+    expect(await version()).toMatchObject({ status: "error", error: "Stopped" });
+    expect(existsSync(path.join(reviewVersionDir(id, 1), "proxy.mp4"))).toBe(false);
+
+    // Retry must succeed cleanly afterward
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    taskHooks.onKeep = null;
+    const retryRes = await app.request(`/${id}/retry`, { method: "POST" });
+    expect(retryRes.status).toBe(200);
+    await reviewJobsDone();
+    expect((await version()).status).toBe("ready");
+  } finally {
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    taskHooks.onKeep = null;
+    taskHooks.activeTasks.clear();
+  }
 }, 30_000);

@@ -300,12 +300,15 @@ describe("the team's default packs", () => {
     const fresh = await listInstalled("newcreator");
     expect(fresh.map((p) => p.id).sort()).toEqual([...DEFAULT_PACKS].sort());
     expect(fresh.every((p) => p.default && p.off.length === 0)).toBe(true);
+    expect(existsSync(path.join(dataDir, "packs", "installed", "newcreator.json"))).toBe(false);
     expect(await packInstructions("newcreator", "workshop.write", null, { ai: API })).toContain('[Pack "Writing basics"');
+    expect(existsSync(path.join(dataDir, "packs", "installed", "newcreator.json"))).toBe(false);
 
     const old = await listInstalled("oldcreator");
     // instruction packs start off for an older account; Storytelling frameworks has none, so nothing to switch
     expect(old.filter((p) => Object.keys(p.instructions).length).every((p) => p.default && p.off.includes("*"))).toBe(true);
     expect(await packInstructions("oldcreator", "workshop.write", null, { ai: API })).toBe("");
+    expect(existsSync(path.join(dataDir, "packs", "installed", "oldcreator.json"))).toBe(false);
 
     await removePack("newcreator", "writing-basics");
     expect((await listInstalled("newcreator")).map((p) => p.id)).not.toContain("writing-basics");
@@ -475,9 +478,9 @@ describe("a run with files or tools", () => {
     expect(isTrustedFramework({ ...base, from: { pack: "unknown-pack", version: "1.0.0" } }, shipped as never)).toBe(false);
   });
 
-  it("ownFrameworks uses SQLite framework-owner-index.db with one-time backfill, write-through, and read-only steady state", async () => {
+  it("ownFrameworks uses SQLite framework-owner-index.db with startup backfill, write-through, and strictly read-only reads", async () => {
     const { mkdirSync, rmSync, statSync } = await import("node:fs");
-    const { closeFrameworkOwnerIndex, indexFrameworkDelete, indexFrameworkWrite, ownFrameworks } = await import("./lib/packs");
+    const { closeFrameworkOwnerIndex, indexFrameworkDelete, indexFrameworkWrite, initFrameworkIndex, ownFrameworks } = await import("./lib/packs");
 
     mkdirSync(fwDir, { recursive: true });
     // Write pre-existing frameworks for two owners directly on disk (simulating pre-index state)
@@ -506,16 +509,22 @@ describe("a run with files or tools", () => {
     writeFileSync(path.join(fwDir, `${fwAlice.id}.json`), JSON.stringify(fwAlice));
     writeFileSync(path.join(fwDir, `${fwBob.id}.json`), JSON.stringify(fwBob));
 
-    // Cold-start backfill from disk populates framework-owner-index.db once
+    // Cold start before initFrameworkIndex: ownFrameworks stays strictly read-only (does not create DB)
     const dbPath = path.join(dataDir, "packs", "framework-owner-index.db");
     closeFrameworkOwnerIndex();
     rmSync(dbPath, { force: true });
     rmSync(`${dbPath}-wal`, { force: true });
     rmSync(`${dbPath}-shm`, { force: true });
 
+    const coldAliceList = await ownFrameworks("idx-alice");
+    expect(coldAliceList.map((f) => f.id)).toEqual([fwAlice.id]);
+    expect(existsSync(dbPath)).toBe(false);
+
+    // Startup bootstrap populates framework-owner-index.db once
+    await initFrameworkIndex();
+    expect(existsSync(dbPath)).toBe(true);
     const aliceList = await ownFrameworks("idx-alice");
     expect(aliceList.map((f) => f.id)).toEqual([fwAlice.id]);
-    expect(existsSync(dbPath)).toBe(true);
 
     // Write-through via installPack & removePack stays in sync with ownFrameworks
     const p = checkPack(pack("1.0.0", { id: "idx-pack", frameworks: [
@@ -548,5 +557,43 @@ describe("a run with files or tools", () => {
     indexFrameworkDelete(fwAlice2.id);
     expect((await ownFrameworks("idx-alice")).map((f) => f.id)).toEqual([fwAlice.id]);
     expect((await ownFrameworks("idx-bob")).map((f) => f.id)).toEqual([fwBob.id]);
+  });
+
+  it("dropWorkspaceFromRules removes deleted workspace-scoped frameworks from framework-owner-index.db", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { closeFrameworkOwnerIndex, indexFrameworkWrite, initFrameworkIndex, ownFrameworks } = await import("./lib/packs");
+    const { dropWorkspaceFromRules } = await import("./lib/workshop/rule-workspaces");
+
+    mkdirSync(fwDir, { recursive: true });
+    const fwScoped = {
+      id: "fw-ws-scoped-1",
+      owner: "ws-owner",
+      name: "Workspace Only",
+      role: "narrative",
+      summary: "Scoped framework",
+      steps: ["A"],
+      whenToUse: "Only in ws-delete-me",
+      only: ["ws-delete-me"],
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    writeFileSync(path.join(fwDir, `${fwScoped.id}.json`), JSON.stringify(fwScoped));
+    await initFrameworkIndex();
+    await indexFrameworkWrite(fwScoped.id, fwScoped.owner);
+    expect((await ownFrameworks("ws-owner")).map((f) => f.id)).toEqual([fwScoped.id]);
+
+    await dropWorkspaceFromRules("ws-delete-me");
+
+    expect(existsSync(path.join(fwDir, `${fwScoped.id}.json`))).toBe(false);
+    expect(await ownFrameworks("ws-owner")).toEqual([]);
+    closeFrameworkOwnerIndex();
+    const db = new DatabaseSync(path.join(dataDir, "packs", "framework-owner-index.db"), { readOnly: true });
+    try {
+      const row = db.prepare("SELECT id FROM framework_owners WHERE id = ?").get(fwScoped.id);
+      expect(row).toBeUndefined();
+    } finally {
+      db.close();
+    }
   });
 });

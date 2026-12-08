@@ -444,6 +444,7 @@ export function ScreenRecordingEditor({
     clearScreenExportError(href);
     const started = startScreenExport({ href, title: meta.name }, async (progress, signal) => {
       let handed = false;
+      let runStarted = false;
       let blob: Blob | undefined;
       let camera: Blob | undefined;
       try {
@@ -476,9 +477,11 @@ export function ScreenRecordingEditor({
           // the app asks where the video goes and writes it; the button counts along until it is there (Stop ends it)
           const made = transparentVideoMade((part) => progress("Writing", part * 100), signal);
           progress("Writing", 0);
+          runStarted = true;
           curDownload?.(blob, alphaFileName(`${base} (transparent)`, out.width, out.height));
           return await made;
         }
+        runStarted = true;
         await a.run({ blob, name, camera }, (step, pct) => progress(step, pct), signal);
         handed = true;
       } finally {
@@ -488,9 +491,10 @@ export function ScreenRecordingEditor({
           if (blob) void releaseExportBlob(blob);
           if (camera) void releaseExportBlob(camera);
         };
-        if (handed) {
+        if (handed || runStarted) {
           // Actions like Export trigger an async <a download> whose object URL stays alive 60s before revocation;
-          // defer OPFS removal to match so the browser finishes reading the file before its temp entry is unlinked.
+          // defer OPFS removal to match so the browser finishes reading the file before its temp entry is unlinked,
+          // even if a multi-file action later throws or aborts mid-run.
           window.setTimeout(release, 60_000);
         } else {
           release();

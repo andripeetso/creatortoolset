@@ -152,6 +152,7 @@ export function createAccountChromePool(maxConcurrency?: number): AccountChromeP
 
   const run = <T>(account: string, fn: () => Promise<T>): Promise<T> => {
     const prev = accountChains.get(account) ?? Promise.resolve();
+    let settled!: Promise<unknown>;
     const mine = prev.then(async () => {
       await acquireSlot();
       activeAccounts.add(account);
@@ -160,13 +161,11 @@ export function createAccountChromePool(maxConcurrency?: number): AccountChromeP
       } finally {
         activeAccounts.delete(account);
         releaseSlot();
+        if (accountChains.get(account) === settled) accountChains.delete(account);
       }
     });
-    const settled = mine.catch(() => {});
+    settled = mine.catch(() => {});
     accountChains.set(account, settled);
-    void settled.finally(() => {
-      if (accountChains.get(account) === settled) accountChains.delete(account);
-    });
     return mine;
   };
 
@@ -390,9 +389,9 @@ async function run(h: EnhanceHost, meta: Meta): Promise<void> {
   };
   let handedOn = false;
   try {
-    await save(); // waiting for the run before it shows as waiting
     await oneAtATime(u, async () => {
       if (!alive()) throw new Cancelled();
+      if (!signedIn(u)) throw new Refused("You are signed out of Adobe. Sign in again in Settings → Adobe Enhance Speech.");
       if (meta.status === "queued") h.setStatus(meta, "running");
       meta.progress = Math.max(meta.progress, lo);
       await save();

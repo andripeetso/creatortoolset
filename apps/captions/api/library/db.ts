@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, type Dirent } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, type Dirent } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { env } from "../lib/env";
@@ -14,20 +14,6 @@ import { hostsOriginals, hostsProxies, LIBRARY_UPLOADS, lookLevelOf, proxyQualit
  * The library database uses Node's built-in `node:sqlite`: no native dependency. It needs Node 22.13+ (the
  * Docker image is node:22; the dev machine runs 22.18). Node prints a one-line experimental warning on first use.
  */
-
-const reviewSyncStamp = new WeakMap<DatabaseSync, string>();
-
-function dirMtimeKey(dataDir: string): string {
-  const m = (dir: string) => {
-    try {
-      const s = statSync(dir);
-      return `${s.mtimeMs}:${s.ctimeMs}`;
-    } catch {
-      return "none";
-    }
-  };
-  return `${dataDir}\0${m(path.join(dataDir, "review"))}\0${m(path.join(dataDir, "review", "trash"))}`;
-}
 
 function reviewIdsOnDisk(dataDir: string): Set<string> {
   const ids = new Set<string>();
@@ -48,10 +34,9 @@ function reviewIdsOnDisk(dataDir: string): Set<string> {
 
 /**
  * Backfills `assets.has_review` from `$DATA_DIR/review` and `$DATA_DIR/review/trash` in one scan.
- * Called on startup (openLibraryDb) and lazily by syncHasReview when review directories change or NULL rows appear.
+ * Called on startup (openLibraryDb).
  */
 export function backfillHasReview(db: DatabaseSync, dataDir = env.dataDir): void {
-  const stamp = dirMtimeKey(dataDir);
   const ids = [...reviewIdsOnDisk(dataDir)];
   db.exec("SAVEPOINT backfill_has_review");
   try {
@@ -63,25 +48,11 @@ export function backfillHasReview(db: DatabaseSync, dataDir = env.dataDir): void
       db.prepare("UPDATE assets SET has_review = 0 WHERE has_review IS NULL OR has_review = 1").run();
     }
     db.exec("RELEASE SAVEPOINT backfill_has_review");
-    reviewSyncStamp.set(db, stamp);
   } catch (e) {
     db.exec("ROLLBACK TO SAVEPOINT backfill_has_review");
     db.exec("RELEASE SAVEPOINT backfill_has_review");
     throw e;
   }
-}
-
-/**
- * Keeps `assets.has_review` current with O(1) steady-state cost: two directory stats plus a partial-index probe for NULL rows.
- * Only scans the review folders when a directory's mtime changed or an unpopulated (NULL) row was inserted.
- */
-export function syncHasReview(db: DatabaseSync, dataDir = env.dataDir): void {
-  const stamp = dirMtimeKey(dataDir);
-  if (reviewSyncStamp.get(db) === stamp) {
-    const hasNull = db.prepare("SELECT 1 FROM assets WHERE has_review IS NULL LIMIT 1").get();
-    if (!hasNull) return;
-  }
-  backfillHasReview(db, dataDir);
 }
 
 /** Updates `assets.has_review` directly for one asset (called when review membership changes or is observed). */
@@ -101,7 +72,6 @@ export function ensureLibraryIndexes(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_assets_lib_kind_trashed ON assets(library_id, kind, trashed_at);
     CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
     CREATE INDEX IF NOT EXISTS idx_assets_has_review ON assets(library_id, has_review) WHERE has_review = 1;
-    CREATE INDEX IF NOT EXISTS idx_assets_has_review_null ON assets(id) WHERE has_review IS NULL;
     CREATE INDEX IF NOT EXISTS idx_versions_state ON asset_versions(state);
     CREATE INDEX IF NOT EXISTS idx_versions_full_sha ON asset_versions(full_sha256) WHERE full_sha256 IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_versions_unrooted ON asset_versions(root_tried_report, mac_device, from_device, created_by) WHERE root IS NULL;

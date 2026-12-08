@@ -94,6 +94,53 @@ if ! data "b=\"\$DATA_DIR/backups/$stamp\"; mkdir -p \"\$b\" && for f in server-
   status "$behind" true
   exit 1
 fi
+env_file="${ENV_FILE:-}"
+if [ -z "$env_file" ]; then
+  if [ -f .env ]; then
+    env_file=".env"
+  elif [ -f ../../.env ]; then
+    env_file="../../.env"
+  fi
+fi
+# Read a simple KEY=VALUE setting from $env_file without executing shell code.
+env_var() {
+  [ -n "$env_file" ] && [ -r "$env_file" ] || return 0
+  awk -v k="$1" '
+    {
+      sub(/\r$/, "")
+      sub(/^[ \t]+/, "")
+      if ($0 == "" || substr($0, 1, 1) == "#") next
+      sub(/^export[ \t]+/, "")
+      eq = index($0, "=")
+      if (eq == 0) next
+      name = substr($0, 1, eq - 1)
+      sub(/[ \t]+$/, "", name)
+      if (name != k) next
+      val = substr($0, eq + 1)
+      sub(/^[ \t]+/, "", val)
+      sub(/[ \t]+$/, "", val)
+      if (length(val) >= 2) {
+        first = substr(val, 1, 1)
+        last = substr(val, length(val), 1)
+        if ((first == "\"" && last == "\"") || (first == "'"'"'" && last == "'"'"'")) {
+          val = substr(val, 2, length(val) - 2)
+          sub(/^[ \t]+/, "", val)
+          sub(/[ \t]+$/, "", val)
+        }
+      }
+      found = val
+      has_found = 1
+    }
+    END { if (has_found) printf "%s", found }
+  ' "$env_file"
+}
+
+if [ -n "$env_file" ] && [ -r "$env_file" ]; then
+  : "${BACKUP_MAX_BYTES:=$(env_var BACKUP_MAX_BYTES)}"
+  : "${CT_UPDATE_START_TRIES:=$(env_var CT_UPDATE_START_TRIES)}"
+  : "${CT_UPDATE_START_SLEEP:=$(env_var CT_UPDATE_START_SLEEP)}"
+fi
+
 # Keep the newest 5 backups by count (never by age) and trim oldest beyond BACKUP_MAX_BYTES while always keeping the newest 1.
 max_bytes=5368709120
 case "${BACKUP_MAX_BYTES:-}" in ""|*[!0-9]*) ;; *) max_bytes=$BACKUP_MAX_BYTES ;; esac

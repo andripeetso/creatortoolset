@@ -1,11 +1,25 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { blurOf, cameraOf, lookPrompt, measuresOf, pictureHash, projOf, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, SHAKE_BURST_BAD, SHAKE_OK, shiftOf, shotsOf, zoomOf, type PictureRead } from "./look";
+
+const mediaRunOverride = vi.hoisted(() => ({
+  runMediaTool: null as (typeof import("./media/run").runMediaTool) | null,
+}));
+vi.mock("./media/run", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./media/run")>();
+  return {
+    ...actual,
+    runMediaTool: (...args: Parameters<typeof actual.runMediaTool>) =>
+      mediaRunOverride.runMediaTool ? mediaRunOverride.runMediaTool(...args) : actual.runMediaTool(...args),
+  };
+});
+
+import { withSignal } from "./media/run";
+import { blurOf, cameraOf, lookPrompt, measuresOf, parseShowinfoPtsLine, pictureHash, projOf, qualityOf, readPicture, SAME_PICTURE_BITS, samePicture, SHAKE_BURST_BAD, SHAKE_OK, shiftOf, shotsOf, stretchSheetsSequential, zoomOf, type PictureRead } from "./look";
 import { MIGRATIONS } from "./schema";
 import { setUserLine, storeStretches, stretchesOf } from "./stretches";
 
@@ -287,11 +301,77 @@ describe("lookPrompt", () => {
     expect(darkShot!.tags).toBeUndefined();
   });
 
-  it("parses showinfo pts_time values including scientific notation and negative timestamps", async () => {
-    const { parseShowinfoPtsLine } = await import("./look");
+  it("parses showinfo pts_time values including scientific notation and negative timestamps", () => {
     expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   0 pts:      1 pts_time:1e-05 duration:100")).toBeCloseTo(1e-5, 10);
     expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   1 pts:   -100 pts_time:-0.033333 duration:100")).toBeCloseTo(-0.033333, 6);
     expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   2 pts:  90000 pts_time:3.5E+01 pos:1234")).toBe(35);
+    expect(parseShowinfoPtsLine("[Parsed_showinfo_1 @ 0x1] n:   3 pts:    N/A pts_time:N/A duration:100")).toBeNull();
     expect(parseShowinfoPtsLine("no timestamp on this line")).toBeNull();
   });
+
+  it("rejects sequential sheet decode when ffmpeg emits pts_time:N/A so timestamps are never silently shifted", async () => {
+    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+    mkdirSync(scratch, { recursive: true });
+    const outDir = mkdtempSync(path.join(scratch, "look-pts-mismatch-"));
+    mediaRunOverride.runMediaTool = async (args, opts) => {
+      const outPattern = args.at(-1)!;
+      const framesDir = path.dirname(outPattern);
+      // Produce 3 PNG frames while showinfo only yields 2 numeric pts_time lines (middle frame is pts_time:N/A)
+      for (const n of [1, 2, 3]) writeFileSync(path.join(framesDir, `f_${String(n).padStart(6, "0")}.png`), "png");
+      opts?.onStderrChunk?.(
+        [
+          "[Parsed_showinfo_2 @ 0x1] n:   0 pts:    0 pts_time:0.500 duration:100",
+          "[Parsed_showinfo_2 @ 0x1] n:   1 pts:  N/A pts_time:N/A duration:100",
+          "[Parsed_showinfo_2 @ 0x1] n:   2 pts: 9000 pts_time:2.500 duration:100",
+          "",
+        ].join("\n"),
+      );
+      return { code: 0, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: false };
+    };
+    try {
+      await expect(
+        stretchSheetsSequential("clip.mp4", [{ a: 0, b: 3 }], 3, true, [path.join(outDir, "sheet-0.jpg")]),
+      ).rejects.toThrow(/PTS count mismatch: parsed 2 timestamps for 3 frames/);
+      // Scratch .seq-* workDir is cleaned up in finally
+      expect(readdirSync(outDir)).toEqual([]);
+    } finally {
+      mediaRunOverride.runMediaTool = null;
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates jobSignal into runMediaTool and throws AbortError on cancellation", async () => {
+    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+    mkdirSync(scratch, { recursive: true });
+    const outDir = mkdtempSync(path.join(scratch, "look-abort-"));
+    try {
+      // Pre-aborted jobSignal hits real runMediaTool early-return (no ffmpeg spawned) and rejects with AbortError
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("job cancelled"));
+      await expect(
+        withSignal(preAborted.signal, () =>
+          stretchSheetsSequential("nonexistent.mp4", [{ a: 0, b: 3 }], 3, true, [path.join(outDir, "sheet-0.jpg")]),
+        ),
+      ).rejects.toMatchObject({ name: "AbortError", message: "ffmpeg sequential decode aborted" });
+
+      // Active jobSignal is forwarded to runMediaTool opts.signal and mid-run abort rejects with AbortError
+      const active = new AbortController();
+      let seenSignal: AbortSignal | undefined;
+      mediaRunOverride.runMediaTool = async (_args, opts) => {
+        seenSignal = opts?.signal;
+        active.abort();
+        return { code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true };
+      };
+      await expect(
+        withSignal(active.signal, () =>
+          stretchSheetsSequential("clip.mp4", [{ a: 0, b: 3 }], 3, true, [path.join(outDir, "sheet-0.jpg")]),
+        ),
+      ).rejects.toMatchObject({ name: "AbortError", message: "ffmpeg sequential decode aborted" });
+      expect(seenSignal).toBe(active.signal);
+    } finally {
+      mediaRunOverride.runMediaTool = null;
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
 });
+

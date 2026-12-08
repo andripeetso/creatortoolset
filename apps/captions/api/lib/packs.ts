@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -71,19 +71,74 @@ interface State {
 const readState = async (username: string): Promise<State> => (await readJson<State>(installedFile(username))) ?? { packs: [] };
 const saveState = (username: string, state: State) => writeJsonAtomic(installedFile(username), state);
 
+function defaultPackView(pack: Pack, level: PackLevel, on: boolean): InstalledPack {
+  const off = !on && (Object.keys(pack.instructions ?? {}).length || pack.skills?.length) ? ["*"] : [];
+  return {
+    id: pack.id, name: pack.name, version: pack.version, author: pack.author, license: pack.license, description: pack.description,
+    ...(pack.niche ? { niche: pack.niche } : {}), ...(pack.homepage ? { homepage: pack.homepage } : {}),
+    ...(pack.permissions ? { permissions: pack.permissions } : {}), ...editorItemsOf(pack),
+    installedAt: 0, updatedAt: 0, level,
+    off,
+    instructions: pack.instructions ?? {},
+    ...(pack.skills?.length ? { skills: pack.skills } : {}),
+    ...(pack.home ? { home: pack.home } : {}),
+    items: { frameworks: [], presets: [], designSystems: [] },
+    default: true,
+  };
+}
+
+/**
+ * Returns the person's installed packs, including any unseen default packs computed in memory.
+ * Strictly read-only: never writes `installed/<username>.json` or copies pack items on read.
+ * Default packs are materialized on disk when the account performs a pack write or calls `ensureDefaults`.
+ */
 export async function listInstalled(username: string): Promise<InstalledPack[]> {
   if (!USER.test(username)) return [];
-  await ensureDefaults(username);
-  return (await readState(username)).packs;
+  const state = await readState(username);
+  const seen = new Set(state.defaultsSeen ?? []);
+  const unseen = DEFAULT_PACKS.filter((id) => !seen.has(id) && !state.packs.some((p) => p.id === id));
+  if (!unseen.length) return state.packs;
+  const account = findUser(username);
+  if (!account && username !== "local") return state.packs;
+  const on = !account || (account.createdAt ?? 0) >= DEFAULTS_ON_FROM;
+  const official = readOfficialPacks();
+  const extra: InstalledPack[] = [];
+  for (const id of unseen) {
+    const o = official.find((x) => x.pack.id === id);
+    if (!o) continue;
+    extra.push(defaultPackView(o.pack, o.level, on));
+  }
+  return [...state.packs, ...extra];
 }
 
 /**
  * Whether the account has a Resolve pack installed (not delisted): its devices may then take the resolve step. Called on
- * every device claim (about every 15 s), so it reads the installed list through listInstalled, which also ensures the
- * default packs; that is the only reason a device poll touches packs state.
+ * every device claim (about every 15 s), so `listInstalled` stays strictly read-only.
  */
 export async function resolveGranted(username: string): Promise<boolean> {
   return (await listInstalled(username)).some((p) => !p.delisted && !!p.resolve?.length);
+}
+
+/** Materializes unseen default packs into `state` inside `withLock(username, ...)`. */
+async function applyDefaultsInto(state: State, username: string, ids = DEFAULT_PACKS): Promise<void> {
+  const done = new Set(state.defaultsSeen ?? []);
+  if (ids.every((id) => done.has(id))) return;
+  const account = findUser(username);
+  if (!account && username !== "local") return;
+  const on = !account || (account.createdAt ?? 0) >= DEFAULTS_ON_FROM;
+  const official = readOfficialPacks();
+  for (const id of ids) {
+    if (done.has(id)) continue;
+    const o = official.find((x) => x.pack.id === id);
+    // a build without the packs folder tries again next time instead of marking the default as given
+    if (!o) continue;
+    done.add(id);
+    if (state.packs.some((p) => p.id === id)) continue;
+    const { installed } = await installInto(state, username, o.pack, o.level, { adopt: ADOPT_ONLY.has(id) });
+    installed.default = true;
+    if (!on && (Object.keys(installed.instructions).length || installed.skills?.length)) installed.off = ["*"];
+  }
+  state.defaultsSeen = [...done];
 }
 
 /** Install the default packs this account hasn't been given yet. Real accounts only (not share-link visitors). */
@@ -92,23 +147,9 @@ export async function ensureDefaults(username: string, ids = DEFAULT_PACKS): Pro
   if (ids.every((id) => seen.has(id))) return;
   const account = findUser(username);
   if (!account && username !== "local") return;
-  const on = !account || (account.createdAt ?? 0) >= DEFAULTS_ON_FROM;
   await withLock(username, async () => {
     const state = await readState(username);
-    const done = new Set(state.defaultsSeen ?? []);
-    const official = readOfficialPacks();
-    for (const id of ids) {
-      if (done.has(id)) continue;
-      const o = official.find((x) => x.pack.id === id);
-      // a build without the packs folder tries again next time instead of marking the default as given
-      if (!o) continue;
-      done.add(id);
-      if (state.packs.some((p) => p.id === id)) continue;
-      const { installed } = await installInto(state, username, o.pack, o.level, { adopt: ADOPT_ONLY.has(id) });
-      installed.default = true;
-      if (!on && (Object.keys(installed.instructions).length || installed.skills?.length)) installed.off = ["*"];
-    }
-    state.defaultsSeen = [...done];
+    await applyDefaultsInto(state, username, ids);
     await saveState(username, state);
   });
 }
@@ -184,50 +225,70 @@ export async function indexFrameworkWrite(id: string, owner: string): Promise<vo
 
 export function indexFrameworkDelete(id: string): void {
   try {
+    const target = path.join(ROOT(), "framework-owner-index.db");
+    if (!fwIndexDbHandle && !existsSync(target)) return;
     fwIndexDb().prepare("DELETE FROM framework_owners WHERE id = ?").run(id);
   } catch {
     /* index is an acceleration layer; disk JSON remains authoritative */
   }
 }
 
+const inflightFrameworkBackfills = new Map<string, Promise<void>>();
+
 async function backfillFrameworkOwnerIndex(): Promise<void> {
-  const db = fwIndexDb();
-  const dir = path.dirname(frameworkFile("x"));
-  const names = await readdir(dir).catch(() => [] as string[]);
-  const rows: { id: string; owner: string; mtimeMs: number; size: number }[] = [];
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue;
-    const id = name.slice(0, -5);
-    const file = path.join(dir, name);
-    const st = await stat(file).catch(() => null);
-    if (!st || !st.isFile()) continue;
-    const fw = await readJson<Framework>(file);
-    if (!fw || typeof fw.owner !== "string") continue;
-    rows.push({ id, owner: fw.owner, mtimeMs: st.mtimeMs, size: st.size });
-  }
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const ins = db.prepare(`
-      INSERT INTO framework_owners (id, owner, mtime_ms, size)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, mtime_ms = excluded.mtime_ms, size = excluded.size
-    `);
-    for (const row of rows) ins.run(row.id, row.owner, row.mtimeMs, row.size);
-    db.prepare(
-      "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
-    ).run();
-    db.exec("COMMIT");
-  } catch (err) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      /* ignore */
+  const key = path.join(ROOT(), "framework-owner-index.db");
+  const existing = inflightFrameworkBackfills.get(key);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const db = fwIndexDb();
+    const dir = path.dirname(frameworkFile("x"));
+    const names = await readdir(dir).catch(() => [] as string[]);
+    const rows: { id: string; owner: string; mtimeMs: number; size: number }[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      const file = path.join(dir, name);
+      const st = await stat(file).catch(() => null);
+      if (!st || !st.isFile()) continue;
+      const fw = await readJson<Framework>(file);
+      if (!fw || typeof fw.owner !== "string") continue;
+      rows.push({ id, owner: fw.owner, mtimeMs: st.mtimeMs, size: st.size });
     }
-    throw err;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const ins = db.prepare(`
+        INSERT OR IGNORE INTO framework_owners (id, owner, mtime_ms, size)
+        VALUES (?, ?, ?, ?)
+      `);
+      for (const row of rows) {
+        if (!existsSync(frameworkFile(row.id))) continue;
+        ins.run(row.id, row.owner, row.mtimeMs, row.size);
+      }
+      db.prepare(
+        "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+      ).run();
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
+  })();
+
+  inflightFrameworkBackfills.set(key, task);
+  try {
+    await task;
+  } finally {
+    if (inflightFrameworkBackfills.get(key) === task) inflightFrameworkBackfills.delete(key);
   }
 }
 
-async function ensureFrameworkIndexBackfilled(): Promise<void> {
+/** One-time startup backfill for framework ownership so `ownFrameworks` stays strictly read-only. */
+export async function initFrameworkIndex(): Promise<void> {
   const flag = fwIndexDb()
     .prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'")
     .get() as { value: string } | undefined;
@@ -242,26 +303,53 @@ async function scanOwnFrameworksFromDisk(username: string): Promise<Framework[]>
   return all.filter((f): f is Framework => f?.owner === username);
 }
 
+function lookupOwnedFrameworkIdsReadOnly(username: string): { ids: string[]; bootstrapped: boolean } | null {
+  const target = path.join(ROOT(), "framework-owner-index.db");
+  const query = (db: DatabaseSync) => {
+    const flag = db
+      .prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'")
+      .get() as { value: string } | undefined;
+    if (flag?.value !== "1") return { ids: [], bootstrapped: false };
+    const rows = db.prepare("SELECT id FROM framework_owners WHERE owner = ?").all(username) as { id: string }[];
+    return { ids: rows.map((r) => r.id), bootstrapped: true };
+  };
+  if (fwIndexDbHandle && fwIndexDbPath === target) {
+    return query(fwIndexDbHandle);
+  }
+  if (!existsSync(target)) return null;
+  const ro = new DatabaseSync(target, { readOnly: true });
+  try {
+    return query(ro);
+  } finally {
+    try {
+      ro.close();
+    } catch {
+      /* already closed */
+    }
+  }
+}
+
 /**
  * Loads all Workshop frameworks owned by `username` using the SQLite owner index.
- * After one-time bootstrap, reads never scan the directory or mutate SQLite: writers (`workshop.ts`, `packs.ts`)
- * keep `framework_owners` current via `indexFrameworkWrite` / `indexFrameworkDelete`.
+ * Strictly read-only: never creates or writes `framework-owner-index.db` on read.
+ * Before startup `initFrameworkIndex()` completes, falls back to a read-only disk scan.
  */
 export async function ownFrameworks(username: string): Promise<Framework[]> {
   const dir = path.dirname(frameworkFile("x"));
   try {
-    await ensureFrameworkIndexBackfilled();
-    const db = fwIndexDb();
-    const ownedIds = (db.prepare("SELECT id FROM framework_owners WHERE owner = ?").all(username) as { id: string }[]).map((r) => r.id);
-    const out: Framework[] = [];
-    for (const id of ownedIds) {
-      const fw = await readJson<Framework>(path.join(dir, `${id}.json`));
-      if (fw?.owner === username) out.push(fw);
+    const res = lookupOwnedFrameworkIdsReadOnly(username);
+    if (res?.bootstrapped) {
+      const out: Framework[] = [];
+      for (const id of res.ids) {
+        const fw = await readJson<Framework>(path.join(dir, `${id}.json`));
+        if (fw?.owner === username) out.push(fw);
+      }
+      return out;
     }
-    return out;
   } catch {
-    return await scanOwnFrameworksFromDisk(username);
+    /* fall through to read-only disk scan if index is unreadable or schema not ready */
   }
+  return await scanOwnFrameworksFromDisk(username);
 }
 
 /** The editor items a pack carries, kept on its installed record: the record is the person's copy, so it is what they see and change. */
@@ -294,10 +382,17 @@ export interface InstallOptions {
  * untouched copies are replaced by the new version's, edited ones stay as the person left them, and copies the new
  * version dropped go if untouched. The pack's on/off and project choices carry over.
  */
+async function ensureDefaultIfTarget(state: State, username: string, id: string): Promise<void> {
+  if (!state.packs.some((p) => p.id === id) && DEFAULT_PACKS.includes(id)) {
+    await applyDefaultsInto(state, username);
+  }
+}
+
 export function installPack(username: string, pack: Pack, level: PackLevel, o: InstallOptions = {}): Promise<InstallResult> {
   if (!USER.test(username)) throw new Error("Bad user");
   return withLock(username, async () => {
     const state = await readState(username);
+    await ensureDefaultIfTarget(state, username, pack.id);
     const out = await installInto(state, username, pack, level, o);
     await saveState(username, state);
     return out;
@@ -402,6 +497,7 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
 export function removePack(username: string, id: string): Promise<{ removed: boolean; kept: number }> {
   return withLock(username, async () => {
     const state = await readState(username);
+    await ensureDefaultIfTarget(state, username, id);
     const all = state.packs;
     const pack = all.find((p) => p.id === id);
     if (!pack) return { removed: false, kept: 0 };
@@ -436,6 +532,7 @@ export function removePack(username: string, id: string): Promise<{ removed: boo
 export function setPackOn(username: string, id: string, on: boolean, projectId?: string): Promise<InstalledPack | null> {
   return withLock(username, async () => {
     const state = await readState(username);
+    await ensureDefaultIfTarget(state, username, id);
     const all = state.packs;
     const pack = all.find((p) => p.id === id);
     if (!pack) return null;
@@ -450,6 +547,7 @@ export function setPackOn(username: string, id: string, on: boolean, projectId?:
 export async function markDelisted(username: string, id: string, reason: string): Promise<void> {
   await withLock(username, async () => {
     const state = await readState(username);
+    await ensureDefaultIfTarget(state, username, id);
     const pack = state.packs.find((p) => p.id === id);
     if (!pack) return;
     pack.delisted = reason;
@@ -473,6 +571,7 @@ export function parseProjectIds(body: unknown): string[] | undefined {
 export function setPackProjects(username: string, id: string, projectIds: string[] | undefined): Promise<InstalledPack | null> {
   return withLock(username, async () => {
     const state = await readState(username);
+    await ensureDefaultIfTarget(state, username, id);
     const pack = state.packs.find((p) => p.id === id);
     if (!pack) return null;
     delete pack.projectId;

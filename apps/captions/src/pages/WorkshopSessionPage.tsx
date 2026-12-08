@@ -98,7 +98,7 @@ import {
 } from "@/lib/workshop";
 import { exportFilename } from "@/lib/workshop-markdown";
 import { enterFocus, useDeskLayout, visibleIslands } from "@/lib/workshop-desk";
-import { createPieceSaveQueue } from "@/lib/workshop-save-queue";
+import { createPieceSaveQueue, type PieceSaveQueue } from "@/lib/workshop-save-queue";
 import { useChatShown } from "@/lib/chat-mode";
 import { mineIndex } from "@/lib/mine";
 import { SharePopover } from "@/components/workshop/SharePopover";
@@ -169,7 +169,15 @@ export default function WorkshopSessionPage() {
   // What the next save of a piece was typed on, sent with it so the server keeps what a turn wrote meanwhile: the
   // copy it showed, or the last save itself while newer typing kept that save's answer off the screen.
   const based = useRef(new Map<string, DocumentBase>());
-  const saveQueue = useRef(createPieceSaveQueue());
+  const saveQueues = useRef(new Map<string, PieceSaveQueue<DocumentBase>>());
+  const queueFor = useCallback((sid: string) => {
+    let q = saveQueues.current.get(sid);
+    if (!q) {
+      q = createPieceSaveQueue<DocumentBase>();
+      saveQueues.current.set(sid, q);
+    }
+    return q;
+  }, []);
   // `held` changes only with a docs write, which changes the data
   const setDocsData = docsLoad.set;
   const docs = useMemo(() => (docsLoad.data ?? []).map((d) => held.current.get(d.id) ?? d), [docsLoad.data]);
@@ -449,10 +457,10 @@ export default function WorkshopSessionPage() {
   const flushBlocks = useCallback((attempt = 0): Promise<boolean> => {
     if (!sessionId) return Promise.resolve(true);
     const p = pendingBlocks.current;
-    if (!p) return saveQueue.current.whenIdle();
+    if (!p) return saveQueues.current.get(sessionId)?.whenIdle() ?? Promise.resolve(true);
     if (p.sessionId !== sessionId) {
       pendingBlocks.current = null;
-      return saveQueue.current.whenIdle();
+      return saveQueues.current.get(sessionId)?.whenIdle() ?? Promise.resolve(true);
     }
     pendingBlocks.current = null;
     if (blockTimer.current) {
@@ -463,61 +471,93 @@ export default function WorkshopSessionPage() {
       window.clearTimeout(retryTimer.current);
       retryTimer.current = null;
     }
-    setDocSaving(true);
     const targetSession = p.sessionId;
-    return saveQueue.current
-      .enqueue(p.docId, () => {
-        const shown = held.current.get(p.docId);
-        const base: DocumentBase | undefined =
-          based.current.get(p.docId) ??
-          (shown && {
-            blocks: shown.blocks.map((b) => ({ id: b.id, text: b.text })),
-            caption: shown.caption?.text ?? "",
-            pinned: shown.pinned?.text ?? "",
-            ...(shown.kind === "reel" ? { hooks: (shown.hooks ?? []).map((h) => ({ id: h.id, text: h.text })) } : {}),
-          });
-        return patchDocument(targetSession, p.docId, {
-          blocks: p.blocks,
-          caption: p.caption,
-          pinned: p.pinned,
-          ...(p.hooks !== undefined ? { hooks: p.hooks } : {}),
-          ...(base ? { base } : {}),
-        })
-          .then((doc) => {
-            if (!mounted.current || activeSessionId.current !== targetSession) return true;
-            // the saved copy takes the server's; the piece on screen lets go of its own once no newer edit is waiting
-            const hasMore = pendingBlocks.current?.docId === doc.id || saveQueue.current.pendingCount(doc.id) > 1;
-            if (!hasMore) {
-              held.current.delete(doc.id);
-              based.current.delete(doc.id);
-            } else {
-              based.current.set(doc.id, { blocks: p.blocks, caption: p.caption, pinned: p.pinned, ...(p.hooks !== undefined ? { hooks: p.hooks } : {}) });
-            }
-            setDocs((ds) => ds.map((d) => (d.id === doc.id ? doc : d)));
-            return true;
-          })
-          .catch((e) => {
-            if (!mounted.current || activeSessionId.current !== targetSession) return false;
-            setError(e instanceof Error ? e.message : String(e));
-            const hasMore = pendingBlocks.current?.docId === p.docId || saveQueue.current.pendingCount(p.docId) > 1;
-            if (!hasMore && !pendingBlocks.current) {
-              pendingBlocks.current = p;
-              if (attempt < 3) {
-                if (retryTimer.current) window.clearTimeout(retryTimer.current);
-                retryTimer.current = window.setTimeout(() => {
-                  retryTimer.current = null;
-                  if (!mounted.current || activeSessionId.current !== targetSession) return;
-                  void flushBlocks(attempt + 1);
-                }, 5000);
-              }
-            }
-            return false;
-          });
-      })
-      .finally(() => {
-        if (mounted.current && saveQueue.current.totalPending() === 0) setDocSaving(false);
+    if (activeSessionId.current === targetSession) setDocSaving(true);
+    const queue = queueFor(targetSession);
+    const shown = held.current.get(p.docId);
+    const initialBase: DocumentBase | undefined =
+      based.current.get(p.docId) ??
+      (shown && {
+        blocks: shown.blocks.map((b) => ({ id: b.id, text: b.text })),
+        caption: shown.caption?.text ?? "",
+        pinned: shown.pinned?.text ?? "",
+        ...(shown.kind === "reel" ? { hooks: (shown.hooks ?? []).map((h) => ({ id: h.id, text: h.text })) } : {}),
       });
-  }, [sessionId, setDocs]);
+    return queue
+      .enqueue(
+        p.docId,
+        (queuedBase, advanceBase) => {
+          const liveShown = activeSessionId.current === targetSession ? held.current.get(p.docId) : undefined;
+          const base: DocumentBase | undefined =
+            queuedBase ??
+            (activeSessionId.current === targetSession ? based.current.get(p.docId) : undefined) ??
+            (liveShown && {
+              blocks: liveShown.blocks.map((b) => ({ id: b.id, text: b.text })),
+              caption: liveShown.caption?.text ?? "",
+              pinned: liveShown.pinned?.text ?? "",
+              ...(liveShown.kind === "reel" ? { hooks: (liveShown.hooks ?? []).map((h) => ({ id: h.id, text: h.text })) } : {}),
+            }) ??
+            initialBase;
+          return patchDocument(targetSession, p.docId, {
+            blocks: p.blocks,
+            caption: p.caption,
+            pinned: p.pinned,
+            ...(p.hooks !== undefined ? { hooks: p.hooks } : {}),
+            ...(base ? { base } : {}),
+          })
+            .then((doc) => {
+              const nextBase: DocumentBase = {
+                blocks: p.blocks,
+                caption: p.caption,
+                pinned: p.pinned,
+                ...(p.hooks !== undefined ? { hooks: p.hooks } : {}),
+              };
+              advanceBase(nextBase);
+              if (!mounted.current || activeSessionId.current !== targetSession) return true;
+              // the saved copy takes the server's; the piece on screen lets go of its own once no newer edit is waiting
+              const hasMore =
+                (pendingBlocks.current?.sessionId === targetSession && pendingBlocks.current.docId === doc.id) ||
+                queue.pendingCount(doc.id) > 1;
+              if (!hasMore) {
+                held.current.delete(doc.id);
+                based.current.delete(doc.id);
+              } else {
+                based.current.set(doc.id, nextBase);
+              }
+              setDocs((ds) => ds.map((d) => (d.id === doc.id ? doc : d)));
+              return true;
+            })
+            .catch((e) => {
+              if (!mounted.current || activeSessionId.current !== targetSession) return false;
+              setError(e instanceof Error ? e.message : String(e));
+              const hasMore =
+                (pendingBlocks.current?.sessionId === targetSession && pendingBlocks.current.docId === p.docId) ||
+                queue.pendingCount(p.docId) > 1;
+              if (!hasMore && !pendingBlocks.current) {
+                pendingBlocks.current = p;
+                if (attempt < 3) {
+                  if (retryTimer.current) window.clearTimeout(retryTimer.current);
+                  retryTimer.current = window.setTimeout(() => {
+                    retryTimer.current = null;
+                    if (!mounted.current || activeSessionId.current !== targetSession) return;
+                    void flushBlocks(attempt + 1);
+                  }, 5000);
+                }
+              }
+              return false;
+            });
+        },
+        initialBase,
+      )
+      .finally(() => {
+        if (queue.totalPending() === 0 && activeSessionId.current !== targetSession) {
+          saveQueues.current.delete(targetSession);
+        }
+        if (mounted.current && activeSessionId.current === targetSession && queue.totalPending() === 0) {
+          setDocSaving(false);
+        }
+      });
+  }, [queueFor, sessionId, setDocs]);
 
   const onBlocks = (docId: string, blocks: BlockEdit[], companions: { caption: string; pinned: string; hooks?: BlockEdit[] }) => {
     if (pendingBlocks.current && (pendingBlocks.current.sessionId !== sessionId || pendingBlocks.current.docId !== docId)) void flushBlocks();
@@ -554,6 +594,7 @@ export default function WorkshopSessionPage() {
   }, [flushBlocks]);
 
   useEffect(() => {
+    setDocSaving((saveQueues.current.get(sessionId)?.totalPending() ?? 0) > 0);
     return () => {
       if (retryTimer.current) {
         window.clearTimeout(retryTimer.current);

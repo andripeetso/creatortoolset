@@ -340,6 +340,27 @@ describe("OAuth refresh tokens", () => {
     expect((await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token })).status).toBe(401);
     expect((await refresh({ client_id: reg.client_id, client_secret: reg.client_secret, refresh_token: first.refresh_token })).status).toBe(200);
   });
+
+  it("normalizes client_name with whitespace crossing the 60-char boundary so refresh_token succeeds", async () => {
+    const boundaryName = `My App${" ".repeat(54)}X`;
+    const reg = (await (await register({ client_name: boundaryName, redirect_uris: [REDIRECT] })).json()) as {
+      client_id: string;
+      client_name: string;
+    };
+    expect(reg.client_name).toBe("My App");
+    const { code, verifier } = await allow(reg.client_id);
+    const first = (await (await token({ code, client_id: reg.client_id, code_verifier: verifier })).json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    expect(first.refresh_token).toBeTruthy();
+
+    const refreshed = await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token });
+    expect(refreshed.status).toBe(200);
+    const second = (await refreshed.json()) as { access_token: string; refresh_token: string };
+    expect(second.access_token).not.toBe(first.access_token);
+    expect((await mcp(`Bearer ${second.access_token}`)).status).toBe(200);
+  });
 });
 
 describe("MCP tool labels", () => {

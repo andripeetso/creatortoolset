@@ -61,7 +61,14 @@ import { payloadError } from "../contracts/review-payload";
 import type { Critique } from "../contracts/edit-plan";
 import type { ClosedGenerator } from "../contracts/closed-manifest";
 import { writeJsonAtomic as writeJsonRaw } from "./lib/write-json";
-import { createBoundedPool, deleteReviewIndex, listReviewFromIndex, rebuildReviewIndexIfEmpty, upsertReviewIndex } from "./review-index";
+import {
+  createBoundedPool,
+  deleteReviewIndex,
+  listReviewFromIndex,
+  markReviewIndexBootstrapped,
+  rebuildReviewIndexIfEmpty,
+  upsertReviewIndex,
+} from "./review-index";
 
 async function writeJson(file: string, data: unknown): Promise<void> {
   await writeJsonRaw(file, data);
@@ -522,13 +529,9 @@ export async function reviewOrigin(captionsProjectId: string) {
   };
   const hit = await findIn(await allMetas());
   if (hit) return hit;
-  // Rare fallback when meta.json was updated out-of-band on disk: re-scan and refresh index
+  // Rare fallback when meta.json was updated out-of-band on disk: read-only scan
   const disk = await scanMetasFromDisk();
-  const miss = await findIn(disk);
-  if (miss) {
-    try { upsertReviewIndex(miss.meta as unknown as Parameters<typeof upsertReviewIndex>[0]); } catch { /* ignore */ }
-  }
-  return miss;
+  return findIn(disk);
 }
 
 /** Where a Caption Studio project came from (its owner, workspace teammate, or an admin): the Review version it captions. */
@@ -921,20 +924,28 @@ export async function finishReviewTranscode(id: string, n: number, file?: string
   }
   const { keep } = await tasks();
   await keep(file, proxyPath(id, n));
-  const after = await readMeta(id);
-  const afterVer = after?.versions.find((v) => v.n === n);
-  if (stopped.has(key) || !afterVer || afterVer.status !== "processing") {
-    await rm(proxyPath(id, n), { force: true }).catch(() => {});
-    stopped.delete(key);
-    return;
-  }
-  await jobVersion(id, n, {
-    status: "ready",
-    progress: 1,
-    proxy: existsSync(proxyPath(id, n)),
-    error: undefined,
+  let owner: string | undefined;
+  const finalized = await withLock(id, async () => {
+    const after = await readMeta(id);
+    const afterVer = after?.versions.find((v) => v.n === n);
+    if (stopped.has(key) || !after || !afterVer || afterVer.status !== "processing") {
+      await rm(proxyPath(id, n), { force: true }).catch(() => {});
+      return false;
+    }
+    Object.assign(afterVer, {
+      status: "ready",
+      progress: 1,
+      proxy: existsSync(proxyPath(id, n)),
+      error: undefined,
+    });
+    after.updatedAt = Date.now();
+    await writeJson(metaPath(id), after);
+    owner = after.owner;
+    return true;
   });
   stopped.delete(key);
+  if (!finalized) return;
+  announceSoon(owner, "review");
   void pushCopy(id, n).catch((e) => console.error(`[review] playback copy ${id}/${n}:`, e));
   await syncLibrary(id);
 }
@@ -1005,13 +1016,19 @@ async function processVersion(id: string, n: number): Promise<void> {
         tmod.taskKinds().includes(TRANSCODE) &&
         tmod.placeTask({ kind: TRANSCODE, actor: meta.owner, workspace, input }) === "computer"
       ) {
+        halt();
         const started = await tmod.startTask<TranscodeInput, null>(TRANSCODE, key, meta.owner, workspace, input);
+        if (stopped.has(key)) {
+          tmod.dropTask(TRANSCODE, key);
+          throw new Error(STOPPED);
+        }
         if (started.state === "queued") {
           offloaded.add(key);
           return;
         }
         if (started.state === "done") return;
       }
+      halt();
       let last = 0;
       const gop = String(Math.max(15, Math.round(info.fps || 30)));
       await ffmpeg(
@@ -1146,10 +1163,10 @@ async function stopProcessing(id: string): Promise<void> {
     children.get(key)?.kill("SIGKILL");
     const wasOffloaded = offloaded.delete(key) || !!taskFor(TRANSCODE, key);
     dropTask(TRANSCODE, key);
+    await jobVersion(id, v.n, { status: "error", error: STOPPED });
     if (wasOffloaded && !queued.has(key) && !children.has(key)) {
       stopped.delete(key);
     }
-    await jobVersion(id, v.n, { status: "error", error: STOPPED });
   }
 }
 
@@ -1454,6 +1471,9 @@ export async function reviewToLibrary(): Promise<void> {
       upsertReviewIndex(m as unknown as Parameters<typeof upsertReviewIndex>[0]);
     } catch {}
   }
+  try {
+    markReviewIndexBootstrapped();
+  } catch {}
   const trashed = await readdir(path.join(ROOT, "trash")).catch(() => [] as string[]);
   await syncLibrary(...metas.map((m) => m.id), ...trashed.filter((t) => UUID.test(t)));
 }
@@ -1839,7 +1859,13 @@ async function initAndReserve(c: Context<{ Variables: AuthVars }>): Promise<Resp
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
     return c.json({ error: "Invalid size" }, 400);
   }
-  const [avail, pending] = await Promise.all([freeBytes(env.dataDir), pendingUploadBytes(path.join(ROOT, "uploads"))]);
+  const [avail, reviewPending, assistantPending, clipsPending] = await Promise.all([
+    freeBytes(env.dataDir),
+    pendingUploadBytes(path.join(ROOT, "uploads")),
+    pendingUploadBytes(path.join(env.dataDir, "assistant", "files")),
+    pendingUploadBytes(path.join(env.dataDir, "clips")),
+  ]);
+  const pending = reviewPending + assistantPending + clipsPending;
   const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: Math.max(0, avail - pending) });
   if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   let handedOff = false;
@@ -1923,7 +1949,7 @@ reviewApp.get("/uploads/:uid/parts", async (c) => {
 reviewApp.post("/uploads/:uid/parts/:partNumber", (c) => {
   const uid = c.req.param("uid");
   if (!UUID.test(uid)) return c.json({ error: "Invalid part" }, 400);
-  return receivePart(c, uploadDir(uid), c.get("user"));
+  return receivePart(c, uploadDir(uid), c.get("user"), false, env.dataDir);
 });
 
 /**
@@ -2032,7 +2058,7 @@ reviewApp.post("/uploads/:uid/complete", async (c) => {
   const uid = c.req.param("uid");
   const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
   if (!state) return c.json({ error: "No upload in progress" }, 409);
-  return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state));
+  return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state, env.dataDir));
 });
 
 /** The upload is in: a new video, or the next version of one (with a notice). */
@@ -2165,7 +2191,7 @@ uploadRelayApp.post("/:uid/parts/:partNumber", async (c) => {
   const state = await readUploadState<UploadInit>(uploadDir(uid));
   if (state?.direct) return c.json({ error: "This upload goes straight to the bucket: send its parts there" }, 409);
   if (state?.relay) return c.json({ error: "This upload goes to its relay: send its parts there" }, 409);
-  return receivePart(c, uploadDir(uid), c.get("user"));
+  return receivePart(c, uploadDir(uid), c.get("user"), false, env.dataDir);
 });
 
 uploadRelayApp.post("/:uid/complete", async (c) => {
@@ -2182,7 +2208,7 @@ uploadRelayApp.post("/:uid/complete", async (c) => {
       if (res.status === 200) await rm(uploadDir(uid), { recursive: true, force: true }).catch(() => {});
       return res;
     }
-    return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state));
+    return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state, env.dataDir));
   }
   const user = c.get("user");
   if (state.owner !== user.username && user.role !== "admin") return c.json({ error: "Not found" }, 404);

@@ -295,7 +295,7 @@ function isReviewIndexBootstrapped(db: DatabaseSync): boolean {
   return row?.value === "1";
 }
 
-function markReviewIndexBootstrapped(db: DatabaseSync): void {
+export function markReviewIndexBootstrapped(db: DatabaseSync = reviewIndexDb()): void {
   db.prepare("INSERT OR REPLACE INTO review_index_meta (key, value) VALUES ('bootstrapped', '1')").run();
 }
 

@@ -151,4 +151,91 @@ describe("disk reserve enforcement on assistant file uploads", () => {
       else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
     }
   });
+
+  it("propagates finishUpload errors (e.g. 507) from PUT /api/upload/:token/:partNumber on the final part", async () => {
+    const app = (await import("./boot")).default;
+    const { env } = await import("./lib/env");
+    const { uploadLink } = await import("./assistant-files");
+    const { freeBytes, startUpload } = await import("./lib/uploads");
+    const { randomUUID } = await import("node:crypto");
+
+    const prevSecret = env.appSecret;
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    env.appSecret = "assistant-files-upload-link-test-secret";
+    const id = randomUUID();
+    const partsDir = path.join(dataDir, "assistant", "files", "local", id, "parts");
+    try {
+      const part1Size = 10 * 1024 * 1024;
+      const part2Size = 1024;
+      const totalSize = part1Size + part2Size;
+      await startUpload(partsDir, { total: totalSize, partSize: part1Size, name: "tiny-acro.mp4", mime: "video/mp4", owner: "local" });
+      writeFileSync(path.join(partsDir, "1"), Buffer.alloc(part1Size));
+
+      const freeNow = await freeBytes(dataDir);
+      expect(freeNow).toBeGreaterThan(totalSize * 2);
+      // Leave ~5 MiB headroom above reserve: enough for receivePart (1 KiB) to succeed, not enough for assembleParts (10 MiB + 1 KiB)
+      const headroom = 5 * 1024 * 1024;
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - headroom) / 1024 ** 3).toFixed(6);
+
+      const token = uploadLink("local", id);
+      const res = await app.request(`/api/upload/${token}/2`, {
+        method: "PUT",
+        headers: { "content-length": String(part2Size) },
+        body: new Uint8Array(part2Size),
+      });
+      expect(res.status).toBe(507);
+      expect(await res.json()).toMatchObject({ error: expect.stringContaining("free disk space") });
+    } finally {
+      env.appSecret = prevSecret;
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+      rmSync(path.join(dataDir, "assistant", "files", "local", id), { recursive: true, force: true });
+    }
+  });
+
+  it("accounts for pending multi-part upload bytes across review/uploads and clips roots on init", async () => {
+    const app = (await import("./boot")).default;
+    const { freeBytes, PART_SIZE, startUpload } = await import("./lib/uploads");
+
+    const reviewPendingDir = path.join(dataDir, "review", "uploads", "rev-pending-1");
+    const clipsPendingDir = path.join(dataDir, "clips", "clip-pending-1", "upload.parts");
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    const chunk = 10 * 1024 * 1024;
+    let createdId: string | undefined;
+    try {
+      await startUpload(reviewPendingDir, { total: chunk, partSize: PART_SIZE, name: "review-cut.mp4", mime: "video/mp4", owner: "local" });
+      await startUpload(clipsPendingDir, { total: chunk, partSize: PART_SIZE, name: "clip-note.webm", mime: "video/webm", owner: "local" });
+
+      const freeNow = await freeBytes(dataDir);
+      expect(freeNow).toBeGreaterThan(chunk * 4);
+      // 25 MiB headroom: fits 10 MiB alone, but not with 20 MiB already pending in review/uploads + clips
+      const headroom = Math.floor(chunk * 2.5);
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - headroom) / 1024 ** 3).toFixed(6);
+
+      const denied = await app.request("/api/assistant/files", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "tiny-take.mp4", mime: "video/mp4", size: chunk }),
+      });
+      expect(denied.status).toBe(507);
+      expect(await denied.json()).toMatchObject({ code: "disk_reserve" });
+
+      // Once those cross-root pending uploads clear, the same init succeeds
+      rmSync(reviewPendingDir, { recursive: true, force: true });
+      rmSync(path.dirname(clipsPendingDir), { recursive: true, force: true });
+      const allowed = await app.request("/api/assistant/files", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "tiny-take.mp4", mime: "video/mp4", size: chunk }),
+      });
+      expect(allowed.status).toBe(200);
+      createdId = ((await allowed.json()) as { id: string }).id;
+    } finally {
+      if (createdId) await app.request(`/api/assistant/files/${createdId}`, { method: "DELETE" });
+      rmSync(reviewPendingDir, { recursive: true, force: true });
+      rmSync(path.dirname(clipsPendingDir), { recursive: true, force: true });
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
 });

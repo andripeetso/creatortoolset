@@ -177,4 +177,112 @@ describe("createPieceSaveQueue", () => {
     expect(idleAllDone).toBe(true);
     expect(queue.totalPending()).toBe(0);
   });
+
+  it("retains and advances tracked base across queued saves even after external refs are cleared", async () => {
+    const queue = createPieceSaveQueue<string>();
+    const externalRefs = new Map<string, string>([["doc-1", "v0"]]);
+    const sent: Array<{ text: string; base: string | undefined }> = [];
+    const first = deferred<void>();
+    const second = deferred<void>();
+
+    const p1 = queue.enqueue(
+      "doc-1",
+      async (base, advanceBase) => {
+        sent.push({ text: "v1", base });
+        await first.promise;
+        advanceBase("v1");
+        return true;
+      },
+      externalRefs.get("doc-1"),
+    );
+
+    const p2 = queue.enqueue(
+      "doc-1",
+      async (base, advanceBase) => {
+        sent.push({ text: "v2", base });
+        await second.promise;
+        advanceBase("v2");
+        return true;
+      },
+      externalRefs.get("doc-1"),
+    );
+
+    // Simulate session switch / unmount clearing external refs before Save 1 resolves
+    externalRefs.clear();
+
+    first.resolve();
+    expect(await p1).toBe(true);
+    second.resolve();
+    expect(await p2).toBe(true);
+
+    expect(sent).toEqual([
+      { text: "v1", base: "v0" },
+      { text: "v2", base: "v1" },
+    ]);
+    expect(queue.totalPending()).toBe(0);
+  });
+
+  it("keeps initialBase for Save 2 when Save 1 fails without advancing base", async () => {
+    const queue = createPieceSaveQueue<string>();
+    const sent: Array<{ text: string; base: string | undefined }> = [];
+    const first = deferred<void>();
+
+    const p1 = queue.enqueue(
+      "doc-1",
+      async (base) => {
+        sent.push({ text: "v1", base });
+        await first.promise;
+        return false;
+      },
+      "v0",
+    );
+
+    const p2 = queue.enqueue(
+      "doc-1",
+      async (base, advanceBase) => {
+        sent.push({ text: "v2", base });
+        advanceBase("v2");
+        return true;
+      },
+      "v0",
+    );
+
+    first.resolve();
+    expect(await p1).toBe(false);
+    expect(await p2).toBe(true);
+    expect(sent).toEqual([
+      { text: "v1", base: "v0" },
+      { text: "v2", base: "v0" },
+    ]);
+
+    // After draining, a fresh save seeds its own new initialBase
+    const nextSent: Array<string | undefined> = [];
+    await queue.enqueue(
+      "doc-1",
+      async (base) => {
+        nextSent.push(base);
+        return true;
+      },
+      "v3-base",
+    );
+    expect(nextSent).toEqual(["v3-base"]);
+  });
+
+  it("isolates whenIdle across separate per-session queues", async () => {
+    const queues = new Map([
+      ["session-a", createPieceSaveQueue<string>()],
+      ["session-b", createPieceSaveQueue<string>()],
+    ]);
+    const slowA = deferred<boolean>();
+
+    const pA = queues.get("session-a")!.enqueue("doc-1", () => slowA.promise, "v0");
+
+    // Session B's queue settles immediately even while Session A has an in-flight save
+    expect(await queues.get("session-b")!.whenIdle()).toBe(true);
+    expect(queues.get("session-a")!.totalPending()).toBe(1);
+
+    slowA.resolve(true);
+    expect(await pA).toBe(true);
+    expect(await queues.get("session-a")!.whenIdle()).toBe(true);
+  });
 });

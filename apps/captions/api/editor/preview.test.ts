@@ -1518,6 +1518,50 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     expect(mean(15)).toBeGreaterThan(mean(10) + 35);
     expect(full).toBeGreaterThan(mean(15) + 35);
   }, 60_000);
+
+  it("omits duplicate inner fps before tpad in buildVisualChain for a mid-fade keyed clip", async () => {
+    const { buildVisualChain, fadeFilter } = await import("./preview");
+    const tl = timeline();
+    const keyedItem = {
+      src: "ver_a",
+      in: 0,
+      len: 60,
+      rec: 0,
+      fade_in: 30,
+      keys: { zoom: [[0, 1, "linear"], [59, 1.3, "linear"]] as [number, number, "linear"][] },
+    };
+
+    // Default fadeFilter keeps trailing fps for callers without a downstream tpad+fps
+    expect(fadeFilter(keyedItem, 15, 45, 30, false)).toEqual([
+      "setpts=PTS-STARTPTS+0.500000/TB",
+      "fade=t=in:st=0:d=1.000000",
+      "setpts=PTS-STARTPTS,fps=30/1",
+    ]);
+    // With omitTrailingFps, fadeFilter omits the trailing fps
+    const omitted = fadeFilter(keyedItem, 15, 45, 30, false, false, { omitTrailingFps: true });
+    expect(omitted).toEqual([
+      "setpts=PTS-STARTPTS+0.500000/TB",
+      "fade=t=in:st=0:d=1.000000",
+      "setpts=PTS-STARTPTS",
+    ]);
+
+    // buildVisualChain emits setpts=PTS-STARTPTS directly before tpad, with only the outer fps after tpad
+    for (const fadeArgs of [omitted, fadeFilter(keyedItem, 15, 45, 30, false)]) {
+      const chain = buildVisualChain("0:v", "out_v", tl, keyedItem, {
+        prep: "setpts=PTS-STARTPTS",
+        frames: 45,
+        from: 0.5,
+        speed: 1,
+        clear: false,
+        prefix: "k0",
+        fadeArgs,
+      });
+      const overlayLine = chain[2]!;
+      expect(overlayLine).toContain(",setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=1,fps=30/1,trim=end_frame=45");
+      expect(overlayLine).not.toContain("fps=30/1,tpad=");
+      expect(overlayLine.match(/fps=30\/1/g)).toHaveLength(1);
+    }
+  });
 });
 
 

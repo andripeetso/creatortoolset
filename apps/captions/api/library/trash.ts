@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
-import { blobs, backfillHasReview, libraryDb, setHasReview, syncHasReview } from "./db";
+import { blobs, backfillHasReview, libraryDb, setHasReview } from "./db";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { dropMacFrames } from "./on-mac";
 import { assetsCopiesLack, copiesNotice } from "./copies";
@@ -10,7 +10,7 @@ import { dropPulls } from "./held";
 import { dropMacLook } from "./mac-look";
 import { invalidateVectors } from "./vector-store";
 
-export { backfillHasReview, setHasReview, syncHasReview };
+export { backfillHasReview, setHasReview };
 
 /**
  * The library's trash: an asset stays in it until the library's owner empties it (Empty trash), never for its age

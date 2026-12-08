@@ -482,7 +482,7 @@ const OAUTH_KEY_MS = 90 * 24 * 3600_000;
 export function newAiKey(user: UserRecord, name: string, oauth = false): { id: string; key: string } {
   const key = `ctk_${randomBytes(24).toString("hex")}`;
   const id = randomBytes(6).toString("hex");
-  const norm = name.trim().slice(0, 60) || "AI app";
+  const norm = name.trim().slice(0, 60).trim() || "AI app";
   const same = (k: AiKey) => k.name === norm && !!k.oauth === oauth;
   // Install: a key of the same name that was never used is one whose command was not run (asked for twice), it goes.
   // A sign-in: connecting the app again replaces its key, so no old one stays working out of sight.

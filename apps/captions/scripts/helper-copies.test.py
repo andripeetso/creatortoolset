@@ -4,6 +4,7 @@ writes too, the folder that went away, partials per computer, names, op send, th
   CT_SCRATCH_DIR=<dir> python3 apps/captions/scripts/helper-copies.test.py
 """
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -225,33 +226,52 @@ class Copies(unittest.TestCase):
         f.drop()
         self.assertTrue(os.path.exists(lock))
 
-    def test_stale_claim_atomic_rename(self):
+    def test_claim_flock_prevents_live_claim_eviction_and_supports_fallback(self):
         self.job("check", init="1")
         claim = f"{self.path(helper.LOCK)}.claim"
-        # Fresh .claim blocks a concurrent opener
-        with open(claim, "w") as fp:
-            fp.write("")
-        with self.assertRaisesRegex(RuntimeError, "Another computer"):
-            helper.Folder(self.root, ME).open()
-        # Stale .claim is atomically renamed to a unique temp path and unlinked without leaving leftovers
-        old = time.time() - helper.LOCK_STALE_S - 60
-        os.utime(claim, (old, old))
-        renamed = []
-        real_rename = os.rename
-
-        def spy_rename(src, dst):
-            renamed.append((src, dst))
-            return real_rename(src, dst)
-
-        os.rename = spy_rename
+        # A live flock holder blocks concurrent Folder.open() even if .claim mtime is older than LOCK_STALE_S
+        fd = os.open(claim, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            f = helper.Folder(self.root, ME)
-            f.open()
-            f.drop()
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            old = time.time() - helper.LOCK_STALE_S - 60
+            os.utime(claim, (old, old))
+            with self.assertRaisesRegex(RuntimeError, "Another computer"):
+                helper.Folder(self.root, ME).open()
+            # Live holder's .claim was never renamed or unlinked
+            self.assertTrue(os.path.exists(claim))
+            self.assertEqual([x for x in os.listdir(self.root) if ".stale." in x], [])
         finally:
-            os.rename = real_rename
-        self.assertTrue(any(src == claim and ".stale." in dst for src, dst in renamed))
-        self.assertEqual([x for x in os.listdir(self.root) if ".claim" in x], [])
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        # Once unlocked (e.g. holder finished or crashed), Folder.open() succeeds immediately even with fresh .claim on disk
+        now = time.time()
+        os.utime(claim, (now, now))
+        f1 = helper.Folder(self.root, ME)
+        f1.open()
+        f1.drop()
+        # Claim lock was released when open() returned, so a subsequent open() also succeeds
+        f2 = helper.Folder(self.root, ME)
+        f2.open()
+        f2.drop()
+
+        # Fallback path when fcntl is unavailable: fresh .claim blocks, stale .claim is reclaimed cleanly
+        os.unlink(claim)
+        saved_fcntl = helper.fcntl
+        helper.fcntl = None
+        try:
+            with open(claim, "w") as fp:
+                fp.write("")
+            with self.assertRaisesRegex(RuntimeError, "Another computer"):
+                helper.Folder(self.root, ME).open()
+            old = time.time() - helper.LOCK_STALE_S - 60
+            os.utime(claim, (old, old))
+            f3 = helper.Folder(self.root, ME)
+            f3.open()
+            f3.drop()
+            self.assertEqual([x for x in os.listdir(self.root) if ".claim" in x], [])
+        finally:
+            helper.fcntl = saved_fcntl
 
     def test_beat_stops_a_job_taken_over(self):
         self.job("check", init="1")

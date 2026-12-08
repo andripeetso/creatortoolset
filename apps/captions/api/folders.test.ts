@@ -144,9 +144,9 @@ describe("folders in the tools with none of their own", () => {
     expect((await anon("/api/clips/f/AAAAAAAAAAAAAAAAAAAAAA")).status).toBe(404);
   });
 
-  it("sharedFolder uses SQLite share-index.db with one-time backfill, write-through cleanup, and read-only misses", async () => {
+  it("sharedFolder uses SQLite share-index.db with startup backfill, write-through cleanup, and strictly read-only GETs", async () => {
     const { rmSync, statSync } = await import("node:fs");
-    const { closeFolderShareIndex, sharedFolder } = await import("./folders");
+    const { closeFolderShareIndex, initFolderShareIndexes, sharedFolder } = await import("./folders");
 
     // Create and share a folder for ben
     const f = (await (await send(ben, "POST", "/api/folders/notes", { name: "Indexed Share" })).json()) as Folders["folders"][number];
@@ -155,14 +155,23 @@ describe("folders in the tools with none of their own", () => {
     expect(existsSync(dbPath)).toBe(true);
     expect((await sharedFolder("notes", shared.share))?.username).toBe("ben");
 
-    // Simulate cold start / upgrade: remove share-index.db and verify one-time backfill finds ben's share
+    // Simulate cold start / upgrade: remove share-index.db and verify GET lookup stays strictly read-only (does not create DB)
     closeFolderShareIndex();
     rmSync(dbPath, { force: true });
     rmSync(`${dbPath}-wal`, { force: true });
     rmSync(`${dbPath}-shm`, { force: true });
-    const backfilled = await sharedFolder("notes", shared.share);
-    expect(backfilled?.username).toBe("ben");
-    expect(backfilled?.folder.id).toBe(f.id);
+    const coldHit = await sharedFolder("notes", shared.share);
+    expect(coldHit?.username).toBe("ben");
+    expect(coldHit?.folder.id).toBe(f.id);
+    expect(await sharedFolder("notes", "UnknownColdToken123456")).toBeNull();
+    expect(existsSync(dbPath)).toBe(false);
+
+    // Startup bootstrap builds the index once
+    await initFolderShareIndexes();
+    expect(existsSync(dbPath)).toBe(true);
+    const indexedHit = await sharedFolder("notes", shared.share);
+    expect(indexedHit?.username).toBe("ben");
+    expect(indexedHit?.folder.id).toBe(f.id);
 
     // After bootstrap, misses stay strictly read-only (no disk scan or index write on unknown share tokens)
     const extToken = "ExtShareToken123456789";
@@ -176,5 +185,29 @@ describe("folders in the tools with none of their own", () => {
     // Deleting a shared folder via API removes its share token from the index
     expect((await send(ben, "DELETE", `/api/folders/notes/${f.id}`)).status).toBe(200);
     expect(await sharedFolder("notes", shared.share)).toBeNull();
+  });
+
+  it("backfillToolShareIndex preserves share links created concurrently during backfill", async () => {
+    const { rmSync } = await import("node:fs");
+    const { backfillToolShareIndex, closeFolderShareIndex, sharedFolder } = await import("./folders");
+
+    const folder = (await (await send(ana, "POST", "/api/folders/notes", { name: "Race Share" })).json()) as Folders["folders"][number];
+    const dbPath = path.join(process.env.DATA_DIR!, "folders", "share-index.db");
+    closeFolderShareIndex();
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+
+    // Start backfill and concurrently create a share link for ana while backfill scans disk
+    const backfill = backfillToolShareIndex("notes");
+    const shareRes = await send(ana, "POST", `/api/folders/notes/${folder.id}/share`);
+    expect(shareRes.status).toBe(200);
+    const { share } = (await shareRes.json()) as { share: string };
+    await backfill;
+
+    // The newly created share link must still be indexed and resolvable (not wiped by backfill)
+    const found = await sharedFolder("notes", share);
+    expect(found?.username).toBe("ana");
+    expect(found?.folder.id).toBe(folder.id);
   });
 });

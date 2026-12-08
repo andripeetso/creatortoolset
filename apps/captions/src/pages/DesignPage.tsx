@@ -476,7 +476,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   const stylesNow = useRef(styles);
   useEffect(() => void (stylesNow.current = styles), [styles]);
   /** Frames while a drag or a preview is under way, put back whole (a container's layers back into it). */
-  const setLive = useCallback((next: Page[] | null) => setLiveRaw(next && layoutPages(syncInstances(unscope(next, latest.current), latest.current), measureWords)), []);
+  const setLive = useCallback((next: Page[] | null) => setLiveRaw(next && !locked ? layoutPages(syncInstances(unscope(next, latest.current), latest.current), measureWords) : null), [locked]);
   /**
    * One step to undo. With `merge`, a change that follows another of the same name joins it: a colour dragged about
    * in the picker is one step, not one for every shade it passed.
@@ -621,6 +621,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
 
   /** New layers on a frame (to < 0: lying loose on the canvas, in its pixels, a piece of their own), picked; null (and it says why) when there is no room. */
   const put = (to: number, count: number, make: (ids: string[]) => Layer[], above?: string): string[] | null => {
+    if (locked) return null;
     if (to < 0) {
       if (!count) return null;
       const all = latest.current;
@@ -661,7 +662,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
    * when the canvas is full.
    */
   const addFrame = (like?: Page, rect?: Rect, size?: { w: number; h: number }): Page | undefined => {
-    if (!design) return undefined;
+    if (locked || !design) return undefined;
     if (frameCount >= DESIGN_LIMITS.pages) return void setError(`A design holds at most ${DESIGN_LIMITS.pages} frames`);
     // a loose picture's size is no frame's
     const dims = size ?? (here && !base?.loose ? here : { w: design.width, h: design.height });
@@ -685,7 +686,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   /** A box drawn with the frame tool: a click makes a frame the size of the current one (the first frame of a canvas: the design's own size), a drag the size drawn. */
   const makeFrame = (r: Rect, dragged: boolean) => {
     setTool("move");
-    if (!design) return;
+    if (locked || !design) return;
     const like = here && !base?.loose ? here : { w: design.width, h: design.height };
     const fit = (n: number) => Math.min(DESIGN_LIMITS.frameMax, Math.max(DESIGN_LIMITS.frameMin, Math.round(n)));
     addFrame(undefined, { x: Math.round(r.x), y: Math.round(r.y), w: dragged ? fit(r.w) : like.w, h: dragged ? fit(r.h) : like.h });
@@ -703,7 +704,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     pick(src.loose && !done.from.layers.length && from < to ? to - 1 : to, [done.id]);
   };
   const movePage = (from: number, to: number) => {
-    if (from === to) return;
+    if (locked || from === to) return;
     change((all) => {
       const next = [...all];
       next.splice(to, 0, ...next.splice(from, 1));
@@ -712,6 +713,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     pick(to, [], true);
   };
   const remove = () => {
+    if (locked) return;
     if (mine.length && base) {
       setPage({ ...base, layers: base.layers.filter((l) => !selected.includes(l.id)) });
       setSelected([]);
@@ -723,6 +725,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   };
   /** A copy of every picked frame, each beside the rightmost frame and level with the one it copies; the copies are picked. */
   const copyFrames = () => {
+    if (locked) return;
     if (frameCount + framedIds.length > DESIGN_LIMITS.pages) return setError(`A design holds at most ${DESIGN_LIMITS.pages} frames`);
     const taken = [...frames];
     // loose pictures picked with the frames are not copied: a copy is a frame
@@ -745,6 +748,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   // a copy lies on what it copies, just above it, picked: the next drag takes it away. Duplicated again while the
   // copies are still picked, the new copies take the same step (move and turn) from them as they took from theirs
   const duplicate = () => {
+    if (locked) return;
     if (!mine.length) return framedIds.length > 1 ? copyFrames() : framed && base ? addFrame(base) : undefined;
     const d = dup.current;
     const copies = d && d.k === k ? d.ids.map((id) => mine.find((l) => l.id === id)) : [];
@@ -763,7 +767,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
    * (⌥⌘G), lying where the frontmost of them was, they in the order they had and where they were. It is picked.
    */
   const group = (box = false, made?: (g: GroupLayer) => GroupLayer, wrapped: (inner: Layer[], id: string) => Layer[] | null = (inner, id) => wrap(inner, selected, id, box), these = mine) => {
-    if (!base || !top || !these.length) return;
+    if (locked || !base || !top || !these.length) return;
     // containers go so deep at most, counting the one they are in
     if ((pathTo(top.layers, these[0]!.id)?.length ?? 0) + 1 + depthOf(these) > DESIGN_LIMITS.depth) return setError(`Groups go at most ${DESIGN_LIMITS.depth} deep`);
     if (everyLayer(top.layers).length >= DESIGN_LIMITS.layers) return setError(`A frame holds at most ${DESIGN_LIMITS.layers} layers, counting those inside groups`);
@@ -778,6 +782,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
    * they still there to change inside it. A picked boolean group alone is changed to combine that way.
    */
   const combineShapes = (op: DesignBoolean) => {
+    if (locked) return;
     if (mine.length === 1 && isGroup(mine[0]) && mine[0].boolean) return patch((l) => (isGroup(l) && l.boolean ? { ...l, boolean: op } : l));
     if (mine.length < 2) return;
     group(false, (g) => {
@@ -791,6 +796,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
    * bottom one their mask. In an auto layout box it is grouped with the layer above it (tree.ts maskWithNext).
    */
   const useAsMask = () => {
+    if (locked) return;
     const one = mine.length === 1 ? mine[0]! : null;
     const above = one && base ? base.layers[base.layers.findIndex((l) => l.id === one.id) + 1] : undefined;
     if (one && !one.mask && above && !above.mask && top && flows(parentOf(top.layers, one.id))) return group(false, undefined, (inner, id) => maskWithNext(inner, one.id, id), [one, above]);
@@ -802,7 +808,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
    * they are wrapped in a box that has it, hugging them, in the order they lie in. It is picked.
    */
   const autoLayout = () => {
-    if (!base || !top || !mine.length || (mine.length === 1 && flows(mine[0]))) return;
+    if (locked || !base || !top || !mine.length || (mine.length === 1 && flows(mine[0]))) return;
     const inPlace = mine.length === 1 && isGroup(mine[0]);
     if (!inPlace && (pathTo(top.layers, mine[0]!.id)?.length ?? 0) + 1 + depthOf(mine) > DESIGN_LIMITS.depth) return setError(`Groups go at most ${DESIGN_LIMITS.depth} deep`);
     if (!inPlace && everyLayer(top.layers).length >= DESIGN_LIMITS.layers) return setError(`A frame holds at most ${DESIGN_LIMITS.layers} layers, counting those inside groups`);
@@ -814,7 +820,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   };
   /** The picked containers taken apart, their layers where they are, picked; and the older groups a picked layer is in (a shared `group` name): its layers single layers again. */
   const ungroup = () => {
-    if (!base) return;
+    if (locked || !base) return;
     const boxes = mine.filter(isGroup);
     const groups = new Set(mine.map((l) => l.group).filter(Boolean));
     if (!boxes.length && !groups.size) return;
@@ -840,7 +846,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
    * are grouped first. Several mains picked: combined as variants of one set.
    */
   const makeComponent = () => {
-    if (!base || !top || !mine.length || instanceAround(pathTo(top.layers, mine[0]!.id) ?? [])) return;
+    if (locked || !base || !top || !mine.length || instanceAround(pathTo(top.layers, mine[0]!.id) ?? [])) return;
     if (mine.length > 1 && mine.every(isMain)) return combineVariants();
     const key = freshKey(pages);
     const one = mine.length === 1 ? mine[0]! : null;
@@ -1134,12 +1140,14 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
 
   /** A line drawn with the pen, as a layer: closed, a filled shape; open, a line alone. */
   const makePath = (to: number, path: { x: number; y: number; w: number; h: number; points: { x: number; y: number; in?: [number, number]; out?: [number, number] }[]; closed: boolean }) => {
+    setTool("move");
+    if (locked) return;
     const { closed, ...rest } = path;
     put(to, 1, ([id]) => [{ id: id!, type: "path", ...rest, ...(closed ? { closed: true, fill: "#d9d9d9" } : { stroke: { color: "#111111", width: 6, round: true } }) }]);
-    setTool("move");
   };
   /** The picked point of the path being shaped taken out; a path left with one point goes with it. */
   const removePoint = () => {
+    if (locked) return;
     const l = base?.layers.find((x) => x.id === shaping?.id);
     if (!base || !shaping || shaping.anchor === null || l?.type !== "path") return;
     const px = inPixels(l).filter((_, n) => n !== shaping.anchor);
@@ -1151,6 +1159,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
 
   /** A box drawn with a making tool: a click makes the usual size, a drag the size drawn. */
   const make = (to: number, r: Rect, dragged: boolean) => {
+    if (locked) return;
     // loose on the canvas (to < 0): sized as on a frame of the design's own size
     const f = to < 0 && design ? { w: design.width, h: design.height } : frames[to];
     if (!f || tool === "move" || tool === "hand" || tool === "frame" || tool === "pen") return;
@@ -1171,6 +1180,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
       const c = e.code;
       const has = mine.length > 0;
       const run = (fn: () => unknown) => (e.preventDefault(), void fn());
+      const toolAllowed = (t: Tool | undefined) => !!t && (!locked || t === "move" || t === "hand");
       // nothing picked: the arrows pan the view
       const pan = ARROWS[e.key];
       if (pan && !mod && !e.altKey && !has && !framed && !shaping && !cropping)
@@ -1181,51 +1191,53 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
         });
       // a canvas with no frame yet: the zoom, the tools and undo, nothing else
       if (!base || !here) {
-        if (mod && c === "KeyZ") run(() => step(!e.shiftKey));
-        else if (!e.altKey && (e.key === "+" || e.key === "=")) run(() => zoom("in"));
+        if (mod && c === "KeyZ") {
+          if (!locked) run(() => step(!e.shiftKey));
+        } else if (!e.altKey && (e.key === "+" || e.key === "=")) run(() => zoom("in"));
         else if (!e.altKey && e.key === "-") run(() => zoom("out"));
         else if (!e.altKey && (mod || e.shiftKey) && c === "Digit0") run(() => zoom(1));
-        else if (!mod && !e.altKey && !e.shiftKey && TOOL_KEYS[c]) run(() => setTool(TOOL_KEYS[c]!));
+        else if (!mod && !e.altKey && !e.shiftKey && toolAllowed(TOOL_KEYS[c])) run(() => setTool(TOOL_KEYS[c]!));
         else if (e.key === "Escape") run(() => setTool("move"));
         return;
       }
       if (mod) {
-        if (c === "KeyZ") run(() => step(!e.shiftKey));
+        if (!locked && c === "KeyZ") run(() => step(!e.shiftKey));
         else if (e.key === "+" || e.key === "=") run(() => zoom("in"));
         else if (e.key === "-") run(() => zoom("out"));
         else if (c === "Digit0") run(() => zoom(1));
-        else if (c === "KeyD") run(duplicate);
-        else if (e.altKey && c === "KeyT") run(tidyUp);
-        else if (e.altKey && c === "KeyK" && has) run(makeComponent);
-        else if (e.altKey && c === "KeyB" && has) run(() => patch((l) => (isInstance(l) ? detached(l) : l)));
-        else if (e.altKey && BOOLEAN_KEYS[c] && has) run(() => combineShapes(BOOLEAN_KEYS[c]!));
+        else if (!locked && c === "KeyD") run(duplicate);
+        else if (!locked && e.altKey && c === "KeyT") run(tidyUp);
+        else if (!locked && e.altKey && c === "KeyK" && has) run(makeComponent);
+        else if (!locked && e.altKey && c === "KeyB" && has) run(() => patch((l) => (isInstance(l) ? detached(l) : l)));
+        else if (!locked && e.altKey && BOOLEAN_KEYS[c] && has) run(() => combineShapes(BOOLEAN_KEYS[c]!));
         // ⌃⌘M; Ctrl+Alt+M where there is no ⌘ (the Windows key is not the page's)
-        else if (c === "KeyM" && has && (ON_A_MAC ? e.ctrlKey && e.metaKey : e.ctrlKey && e.altKey)) run(useAsMask);
-        else if (c === "KeyG") run(() => (e.shiftKey ? ungroup() : group(e.altKey)));
+        else if (!locked && c === "KeyM" && has && (ON_A_MAC ? e.ctrlKey && e.metaKey : e.ctrlKey && e.altKey)) run(useAsMask);
+        else if (!locked && c === "KeyG") run(() => (e.shiftKey ? ungroup() : group(e.altKey)));
         else if (c === "KeyA") run(() => pick(k, base.layers.filter((l) => !l.hidden && !l.locked).map((l) => l.id)));
         else if (e.altKey && c === "KeyC" && mine.length === 1) run(copyLook);
-        else if (e.altKey && c === "KeyV" && has && copiedLook) run(pasteLook);
+        else if (!locked && e.altKey && c === "KeyV" && has && copiedLook) run(pasteLook);
         else if (c === "KeyC") copy(); // not stopped: words picked in a panel are still the browser's to copy
-        else if (c === "KeyX" && has) run(() => (copy(), remove()));
-        else if (e.shiftKey && c === "KeyH" && has) run(() => toggle("hidden"));
-        else if (e.shiftKey && c === "KeyL" && has) run(() => toggle("locked"));
+        else if (!locked && c === "KeyX" && has) run(() => (copy(), remove()));
+        else if (!locked && e.shiftKey && c === "KeyH" && has) run(() => toggle("hidden"));
+        else if (!locked && e.shiftKey && c === "KeyL" && has) run(() => toggle("locked"));
         return; // ⌘V is the page's paste event (below); everything else is the browser's
       }
-      if (e.altKey) return void ((has || manyFrames) && ALIGN_KEYS[c] && run(() => align(ALIGN_KEYS[c]!)));
+      if (e.altKey) return void (!locked && (has || manyFrames) && ALIGN_KEYS[c] && run(() => align(ALIGN_KEYS[c]!)));
       if (e.shiftKey && c === "Digit1") return run(() => zoom("fit"));
-      if (e.shiftKey && c === "KeyA" && has) return run(autoLayout);
+      if (e.shiftKey && c === "KeyA" && has) return void (!locked && run(autoLayout));
       if (e.shiftKey && c === "Digit2") return run(() => zoom("selection"));
       if (e.shiftKey && c === "Digit0") return run(() => zoom(1));
       if (e.key === "+" || e.key === "=") return run(() => zoom("in"));
       if (e.key === "-") return run(() => zoom("out"));
-      if (!e.shiftKey && TOOL_KEYS[c]) return run(() => setTool(TOOL_KEYS[c]!));
+      if (!e.shiftKey && toolAllowed(TOOL_KEYS[c])) return run(() => setTool(TOOL_KEYS[c]!));
       if (cropping && (e.key === "Escape" || e.key === "Enter")) return run(() => setCropping(null));
       // the pen's line is ended by taking the move tool up again; a path being shaped: Delete takes its picked point out
       if (tool === "pen" && e.key === "Enter") return run(() => setTool("move"));
       if (shaping && (e.key === "Escape" || e.key === "Enter")) return run(() => setShaping(null));
-      if (shaping && shaping.anchor !== null && (e.key === "Delete" || e.key === "Backspace")) return run(removePoint);
+      if (!locked && shaping && shaping.anchor !== null && (e.key === "Delete" || e.key === "Backspace")) return run(removePoint);
       // Esc: out of the container the picked layers are in (it is picked), then nothing picked
       if (e.key === "Escape") return run(() => (dropper ? setDropper(null) : tool !== "move" ? setTool("move") : scope ? outward() : pick(k, [])));
+      if (locked) return;
       if (e.key === "Delete" || e.key === "Backspace") return run(remove);
       const by = ARROWS[e.key];
       const far = e.shiftKey ? 10 : 1;
@@ -1243,7 +1255,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
       else if (!e.shiftKey && /^Digit\d$/.test(c)) run(() => patch((l) => ({ ...l, opacity: c === "Digit0" ? undefined : Number(c.slice(5)) / 10 })));
     };
     const onPaste = (e: ClipboardEvent) => {
-      if (typingIn(e.target) || !design) return;
+      if (locked || typingIn(e.target) || !design) return;
       const text = e.clipboardData?.getData("text/plain") ?? "";
       const files = [...(e.clipboardData?.files ?? [])].filter((f) => /^image\/(jpeg|png|webp)$/.test(f.type));
       if (clip && (!clip.wrote || text === clip.text)) paste();
@@ -1605,16 +1617,16 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
               onMake={make}
               onMakeFrame={makeFrame}
               editing={editing}
-              onEdit={setEditing}
+              onEdit={(id) => setEditing(locked ? null : id)}
               onTextSelect={setTextSel}
               onMakePath={makePath}
               shaping={shaping}
-              onShape={setShaping}
+              onShape={(s) => setShaping(locked ? null : s)}
               cropping={cropping}
-              onCrop={setCropping}
+              onCrop={(id) => setCropping(locked ? null : id)}
               keepRatio={ratio}
               pointed={pointed}
-              dropper={dropper ? (hex) => (dropper.take(hex), setDropper(null)) : null}
+              dropper={dropper && !locked ? (hex) => (dropper.take(hex), setDropper(null)) : null}
               menu={menu}
             />
           )}
@@ -1656,16 +1668,21 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
           at={k}
           count={frameCount}
           picked={pickedShown}
+          locked={locked}
           onPreview={(fn) => {
+            if (locked) return;
             const next = fn && through(toLetters(fn));
             setLive(next ? [next] : null);
           }}
           onPatch={(fn, merge) => patch(toLetters(fn), merge)}
           onPage={setPage}
-          onPagePreview={(next) => setLive(next ? [next] : null)}
+          onPagePreview={(next) => {
+            if (locked) return;
+            setLive(next ? [next] : null);
+          }}
           onAlign={align}
           onDistribute={spread}
-          onTidy={tidied ? tidyUp : undefined}
+          onTidy={tidied && !locked ? tidyUp : undefined}
           view={view}
           onZoom={zoom}
           framesPicked={framedAt}
@@ -1673,7 +1690,10 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
           cropping={!!cropping}
           ratio={ratio}
           onRatio={setRatio}
-          onCrop={(on) => setCropping(on && mine.length === 1 ? mine[0]!.id : null)}
+          onCrop={(on) => {
+            if (locked) return;
+            setCropping(on && mine.length === 1 ? mine[0]!.id : null);
+          }}
           onCutOut={() => void cutOut()}
           onSplit={() => void split()}
           onGroup={() => group()}
@@ -1699,7 +1719,10 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
           })()}
           cutting={cutting}
           colours={colours}
-          onDropper={(take) => setDropper({ take })}
+          onDropper={(take) => {
+            if (locked) return;
+            setDropper({ take });
+          }}
           onCopySize={copySize}
         />
         )}

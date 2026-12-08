@@ -29,7 +29,7 @@ import { storageApp } from "./library/usage";
 import { editorApp } from "./editor/routes";
 import { nleBridgeApp } from "./editor/nle-bridge";
 import { editStepsApp } from "./editor/steps";
-import { foldersApp } from "./folders";
+import { foldersApp, initFolderShareIndexes } from "./folders";
 import { editorStepsAtRisk, releaseRunningSteps, startEditorWorker } from "./editor/worker";
 import { sandboxRendersAtRisk } from "./editor/sandbox/pipeline";
 import { serverWorkApp } from "./work/server-work-routes";
@@ -44,6 +44,7 @@ import "./work/task-kinds";
 import { presetsApp } from "./presets";
 import { packCatalogApp } from "./pack-catalog";
 import { packsApp } from "./packs";
+import { initFrameworkIndex } from "./lib/packs";
 import { skillsApp } from "./skills";
 import { projectsApp } from "./projects";
 import { designsApp } from "./designs";
@@ -719,6 +720,9 @@ if (process.env.NODE_ENV !== "test" && !workerFor) {
   resumeFromDisk();
   // animator relays left behind by the previous process: mark interrupted once at boot and remove stale temp inputs
   reconcileAnimatorRelay();
+  // one-time startup SQLite index backfills so GET paths stay strictly read-only
+  void initFolderShareIndexes().catch((e) => console.warn("[folders] share index bootstrap:", e instanceof Error ? e.message : e));
+  void initFrameworkIndex().catch((e) => console.warn("[packs] framework index bootstrap:", e instanceof Error ? e.message : e));
   // a render whose send to Finals the restart cut off goes again, a minute on: in a deploy's reload the process
   // before this one may still be sending it, and two sends at once could both miss the other's file
   setTimeout(() => void resumeFinalsSends().catch((e) => console.warn("[exports] Finals after the restart:", e)), 60_000).unref();

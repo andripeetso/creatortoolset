@@ -232,4 +232,36 @@ describe("Adobe Enhance Speech", () => {
     expect(signOut("queued-user")).toBeNull();
     expect(existsSync(path.join(queuedDir, "chrome-profile"))).toBe(false);
   });
+
+  it("clears accountChains synchronously before run() settles so immediate signOut succeeds after resolve or reject", async () => {
+    const { chromePool, signOut } = await import("./engine");
+
+    // 1. After resolve, zero extra microtask padding
+    const okUser = "immediate-ok";
+    const okDir = path.join(dataDir, "plugins", "adobe-enhance", okUser);
+    mkdirSync(path.join(okDir, "chrome-profile"), { recursive: true });
+    writeFileSync(path.join(okDir, "signed-in"), "now");
+    await chromePool.run(okUser, async () => "done");
+    expect(chromePool.isActive(okUser)).toBe(false);
+    expect(signOut(okUser)).toBeNull();
+    expect(existsSync(path.join(okDir, "chrome-profile"))).toBe(false);
+
+    // 2. After reject, zero extra microtask padding
+    const failUser = "immediate-fail";
+    const failDir = path.join(dataDir, "plugins", "adobe-enhance", failUser);
+    mkdirSync(path.join(failDir, "chrome-profile"), { recursive: true });
+    writeFileSync(path.join(failDir, "signed-in"), "now");
+    let caught: unknown;
+    try {
+      await chromePool.run(failUser, async () => {
+        throw new Error("adobe boom");
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(chromePool.isActive(failUser)).toBe(false);
+    expect(signOut(failUser)).toBeNull();
+    expect(existsSync(path.join(failDir, "chrome-profile"))).toBe(false);
+  });
 });

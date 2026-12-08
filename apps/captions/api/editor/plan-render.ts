@@ -88,11 +88,14 @@ const cover = (src: { w: number; h: number }, w: number, h: number, focus?: { x:
  * `under`, input 2 is the shot before it, playing on; for a split, inputs 2 and 3 are its other pictures. The other
  * frames need only input 0 (shotFilter draws fill, fit and an inset over black from the item's zoom).
  */
+/** Clamps a stretch speed to the finite >= 0.05 floor used for setpts, atempo, gain keyframes, and source advance. */
+export const safeStretchSpeed = (speed: number): number => (Number.isFinite(speed) ? Math.max(0.05, speed) : 1);
+
 function framed(tl: Timeline, item: Item, s: Stretch, o: { grade?: Cdl; under?: { w: number; h: number; alpha?: boolean } }): string[] {
   const src = tl.sources[item.src]!;
   const { w: PW, h: PH, k } = previewSize(tl);
   const [num, den] = frameDuration(tl.fps);
-  const safeSpeed = Number.isFinite(s.speed) ? Math.max(0.05, s.speed) : 1;
+  const safeSpeed = safeStretchSpeed(s.speed);
   const speed = `setpts=(PTS-STARTPTS)/${n4(safeSpeed)}`;
   // backwards: the stretch's own source seconds, read and reversed
   const head = item.fx?.some((f) => f.type === "reverse") ? [`trim=duration=${n4((s.frames / tl.fps) * safeSpeed + 1 / src.fps)}`, "reverse", speed] : [speed];
@@ -497,6 +500,8 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       let srcOff = 0;
       for (const s of stretchesOf(v, tl.fps)) {
         if (signal?.aborted) throw new Error("Stopped");
+        const safeSpeed = safeStretchSpeed(s.speed);
+        const safeStretch: Stretch = safeSpeed === s.speed ? s : { ...s, speed: safeSpeed };
         const seg = path.join(parts, `${String(segSeq++).padStart(4, "0")}.mov`);
         const at = secs(v.rec) + s.off;
         const from = v.in / src.fps + srcOff;
@@ -517,11 +522,11 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
             ]
           : [];
         const aSrcFps = a ? tl.sources[a.src]!.fps : tl.fps;
-        const aGain = a ? gainFilter(a as RenderItem, a.in + srcOff * aSrcFps, aSrcFps * s.speed, secs(s.frames)) : null;
+        const aGain = a ? gainFilter(a as RenderItem, a.in + srcOff * aSrcFps, aSrcFps * safeSpeed, secs(s.frames)) : null;
         const aDur = secs(s.frames).toFixed(6);
         const af = [
           "asetpts=PTS-STARTPTS",
-          ...(a ? atempo(s.speed) : []),
+          ...(a ? atempo(safeSpeed) : []),
           ...(aGain ? [aGain] : []),
           "aresample=48000",
           "aformat=channel_layouts=stereo",
@@ -543,7 +548,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           ...picture,
           ...sound,
           ...more,
-          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, s, at, { grade, texts, font, ...(under ? { under } : {}), crossfade: !!join })}` : "format=yuv420p"}[v]`,
+          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, safeStretch, at, { grade, texts, font, ...(under ? { under } : {}), crossfade: !!join })}` : "format=yuv420p"}[v]`,
           "-map", "[v]", "-map", "1:a:0",
           "-af", af.join(","),
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
@@ -577,7 +582,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         } else {
           segs.push({ file: seg, frames: s.frames });
         }
-        srcOff += secs(s.frames) * s.speed;
+        srcOff += secs(s.frames) * safeSpeed;
         total += secs(s.frames);
       }
     }

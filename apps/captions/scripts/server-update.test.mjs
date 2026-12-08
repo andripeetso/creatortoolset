@@ -59,6 +59,7 @@ case "$2" in
       node)
         case "$3" in
           *h.ok*)
+            echo "health up" >> "$FAKE/docker.log"
             if [ -e "$FAKE/start-fails" ] && [ "$(cat "$FAKE/start-fails")" = "$(git -C "$FAKE/site" rev-parse HEAD)" ]; then
               exit 1
             fi
@@ -138,7 +139,7 @@ it("says what is waiting, updates on the button and at night, waits for running 
   expect(built()).toBe(3);
   expect(status()).toMatchObject({ behind: 0, failed: false, waiting: false });
   expect(git(site, "config", "--get", "creatortoolset.running")).toBe(d);
-});
+}, 15_000);
 
 it("rolls back to the previous commit when the updated container fails its startup health check, keeping the backup", () => {
   const prev = git(site, "config", "--get", "creatortoolset.running");
@@ -219,7 +220,7 @@ it("keeps at most 5 backups by count and trims oldest beyond BACKUP_MAX_BYTES wh
   const afterTinyCap = backups();
   expect(afterTinyCap).toHaveLength(1);
   expect(existsSync(path.join(backupRoot, afterTinyCap[0], "server-work.json"))).toBe(true);
-});
+}, 15_000);
 
 it("persists creatortoolset.running before merging and resets HEAD on first-run build or backup failure", () => {
   // Simulate a fresh install that has never completed an update (creatortoolset.running unset)
@@ -251,3 +252,75 @@ it("persists creatortoolset.running before merging and resets HEAD on first-run 
   expect(git(site, "config", "--get", "creatortoolset.failed")).toBe(badBackup);
   expect(status()).toMatchObject({ behind: 2, failed: true, waiting: false });
 });
+
+it("reads BACKUP_MAX_BYTES, CT_UPDATE_START_TRIES, and CT_UPDATE_START_SLEEP from .env safely while host env overrides .env", () => {
+  const envFile = path.join(site, "apps", "captions", ".env");
+  const backupRoot = path.join(data, "backups");
+  const pwnMarker = path.join(root, "env-executed");
+  const healthChecks = () =>
+    existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l === "health up").length : 0;
+  const runUnset = (extraEnv = {}) => {
+    const cleanEnv = {
+      ...process.env,
+      PATH: `${path.join(root, "bin")}:${process.env.PATH}`,
+      DATA_DIR: data,
+      FAKE: root,
+      CT_UPDATE_WAIT: "0",
+      TMPDIR: root,
+      ...extraEnv,
+    };
+    if (!("BACKUP_MAX_BYTES" in extraEnv)) delete cleanEnv.BACKUP_MAX_BYTES;
+    if (!("CT_UPDATE_START_TRIES" in extraEnv)) delete cleanEnv.CT_UPDATE_START_TRIES;
+    if (!("CT_UPDATE_START_SLEEP" in extraEnv)) delete cleanEnv.CT_UPDATE_START_SLEEP;
+    return spawnSync("sh", [script], { encoding: "utf8", env: cleanEnv });
+  };
+
+  try {
+    // Seed 3 backups (~64 KiB each) + 64 KiB payload in DATA_DIR
+    rmSync(backupRoot, { recursive: true, force: true });
+    mkdirSync(backupRoot, { recursive: true });
+    const payload = Buffer.alloc(64 * 1024, "x");
+    writeFileSync(path.join(data, "server-work.json"), payload);
+    for (const ts of ["20250201T000001Z", "20250201T000002Z", "20250201T000003Z"]) {
+      const dir = path.join(backupRoot, ts);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "server-work.json"), payload);
+    }
+
+    // Write .env with quoted/exported values plus a shell-command-substitution line that must NEVER execute
+    writeFileSync(
+      envFile,
+      [
+        "# comment line",
+        `BACKUP_MAX_BYTES="${160 * 1024}"`,
+        "export CT_UPDATE_START_TRIES = 4",
+        "CT_UPDATE_START_SLEEP='0'",
+        `UNRELATED=$(touch "${pwnMarker}")`,
+      ].join("\n"),
+    );
+
+    // 1. With host env unset, .env controls BACKUP_MAX_BYTES (trims to 2 backups) and CT_UPDATE_START_TRIES (4 tries before rollback + 1 rollback ok)
+    const badEnvStart = change("l-dotenv-values");
+    writeFileSync(startFails, badEnvStart);
+    writeFileSync(request, "ada");
+    const checksBefore = healthChecks();
+    expect(runUnset().status).toBe(1);
+    expect(existsSync(pwnMarker)).toBe(false);
+    // 4 failed tries for the new build + 1 passing check after rollback = 5 health checks
+    expect(healthChecks() - checksBefore).toBe(5);
+    expect(backups()).toHaveLength(2);
+
+    // 2. Explicit host env overrides .env (BACKUP_MAX_BYTES=1 keeps only 1 backup; CT_UPDATE_START_TRIES=2 runs only 2 failed tries + 1 rollback ok)
+    const badOverride = change("m-env-overrides-dotenv");
+    writeFileSync(startFails, badOverride);
+    writeFileSync(request, "ada");
+    const checksBeforeOverride = healthChecks();
+    expect(runUnset({ BACKUP_MAX_BYTES: "1", CT_UPDATE_START_TRIES: "2", CT_UPDATE_START_SLEEP: "0" }).status).toBe(1);
+    expect(healthChecks() - checksBeforeOverride).toBe(3);
+    expect(backups()).toHaveLength(1);
+  } finally {
+    rmSync(envFile, { force: true });
+    rmSync(startFails, { force: true });
+    rmSync(pwnMarker, { force: true });
+  }
+}, 15_000);

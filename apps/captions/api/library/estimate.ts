@@ -785,7 +785,7 @@ export async function progress(libraryId: string, username: string): Promise<Pro
     if (heldN) waiting.unshift({ step, count: heldN, missing: `${held[0]!.error} They continue then.`, limit: true });
   }
   if (!left) {
-    const hadRun = live.runs.has(libraryId) || live.madeRuns.has(libraryId);
+    const hadRun = live.runs.has(libraryId) || live.madeRuns.has(libraryId) || live.runSince.has(libraryId);
     live.runs.delete(libraryId);
     live.madeRuns.delete(libraryId);
     live.runSince.delete(libraryId);

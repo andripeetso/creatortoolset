@@ -305,11 +305,11 @@ enum PhoneMade {
                                 feeding.finishTrack(index)
                             } else if context.reader.status == .failed {
                                 feeding.finishTrack(index, error: context.reader.error ?? NoCopy())
-                            } else {
-                                if context.writer.status == .writing {
-                                    pair.input.markAsFinished()
-                                }
+                            } else if context.writer.status == .writing {
+                                pair.input.markAsFinished()
                                 feeding.finishTrack(index)
+                            } else {
+                                feeding.finishTrack(index, error: context.writer.error ?? NoCopy())
                             }
                             return
                         }
@@ -339,6 +339,9 @@ enum PhoneMade {
             }
             if reader.status == .failed {
                 throw reader.error ?? NoCopy()
+            }
+            guard writer.status == .writing else {
+                throw writer.error ?? NoCopy()
             }
             await writer.finishWriting()
             if Task.isCancelled {

@@ -4,15 +4,17 @@ import path from "node:path";
 import { env, serverKind } from "../lib/env";
 import { libraryChanged } from "./access";
 import { emitEvent } from "../lib/events";
+import { ON_ORIGINAL } from "./blur-mirror";
 import { blobs, fileProxy, isBlurred, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, makesProxyOf, proxiesInCloud, versionUpload } from "./db";
-import { describeFromLines, describeSlot, describeVersion, workspaceIdOf } from "./describe";
+import { DESCRIBE_LABEL, describeFromLines, describeSlot, describeVersion, workspaceIdOf } from "./describe";
 import { canEmbed, embedRoute, embedVersion, startEmbedCatchUp } from "./embed";
+import { paceMetricKey, recordEstimateSample } from "./estimate";
 import { fingerprint } from "./fingerprint";
 import { claimJob, defer, enqueueJob, extendLease, finishJob, firstClips, graceHeld, isAwayLine, parkJob, requeueExpired, NOT_TRASHED, takingClips, wakeBudgetStops, WAITS_FOR_COMPUTER, WAITS_FOR_SERVER, type JobRow } from "./jobs";
 import { ModelNotReady } from "../lib/device-transcribe";
 import { ComputerOff } from "../lib/computer-transcribe";
 import { AiProviderError } from "../ai-complete";
-import { MacClaudeError, usageIn, wakeEditorPolls } from "../lib/mac-claude";
+import { MacClaudeError, macUsageSince, usageIn, wakeEditorPolls } from "../lib/mac-claude";
 import { limitLine } from "../../contracts/plans";
 import { hostsOriginals, hostsProxies, SOUNDS } from "../../contracts/library";
 import { tagSoundType } from "./sfx-type";
@@ -25,7 +27,7 @@ import { makeWave } from "./media/wave";
 import { askVersionIn, keySound, NeedsKey, reconcileTranscribeAsks, transcribeVersion, versionRoute } from "./transcribe";
 import { sortAfter, sortRoll, sortUnsorted } from "./roll";
 import { resumeSmartSorts } from "./smart";
-import { lookAllowed, lookFromSheets, lookVersion, MAC_WAITS, needLookRoute, NO_ACCESS, queueLook, sweepLook } from "./shots";
+import { LOOK_LABEL, lookAllowed, lookFromSheets, lookVersion, MAC_WAITS, needLookRoute, NO_ACCESS, queueLook, sweepLook } from "./shots";
 import { dropLeftCopies, onTheirMac, takeMacSheets, takeWatchCopy } from "./mac-look";
 import { askedWatch, storeTimeline, sweepWatch, wantsWatch, watchAfter } from "./timeline";
 import { picturesHere, sheetPictures, startPictureCatchUp, wakePictures } from "./pictures";
@@ -386,6 +388,108 @@ export function releaseRunningJobs(now = Date.now()): void {
 /** The month this server last woke budget-parked jobs in (tick). */
 let budgetMonth = "";
 
+/** Sums calls and API-equivalent USD for the given usage labels since `since` (ms). */
+async function usageTotals(labels: readonly string[], since: number): Promise<Map<string, { calls: number; usd: number }>> {
+  const tally = await macUsageSince(since);
+  const out = new Map<string, { calls: number; usd: number }>();
+  for (const label of labels) out.set(label, { calls: 0, usd: 0 });
+  for (const hour of Object.values(tally)) {
+    for (const label of labels) {
+      const entry = hour[label];
+      if (!entry) continue;
+      const cur = out.get(label)!;
+      cur.calls += entry.calls ?? 0;
+      cur.usd += entry.costUsd ?? 0;
+    }
+  }
+  return out;
+}
+
+/** Persists learned pace, lookPace, and AI cost samples for a completed library job without GET-path disk writes. */
+export async function recordJobEstimateSamples(
+  db: ReturnType<typeof libraryDb>,
+  job: Pick<JobRow, "id" | "kind" | "version_id" | "claim_id">,
+  costBefore?: Map<string, { calls: number; usd: number }> | null,
+  costWindowSince?: number,
+): Promise<void> {
+  const finished = db
+    .prepare("SELECT started_at, done_at FROM jobs WHERE id = ? AND state = 'done' AND claim_id IS ?")
+    .get(job.id, job.claim_id ?? null) as { started_at: number | null; done_at: number | null } | undefined;
+  if (!finished || finished.started_at === null || finished.done_at === null || finished.done_at < finished.started_at) return;
+
+  const { started_at: startedAt, done_at: doneAt } = finished;
+  const version = job.version_id
+    ? (db.prepare("SELECT blurred_of, json_extract(probe, '$.duration') AS duration FROM asset_versions WHERE id = ?").get(job.version_id) as
+        | { blurred_of: string | null; duration: number | null }
+        | undefined)
+    : undefined;
+  const blurred = !!version?.blurred_of;
+
+  if (!blurred || !ON_ORIGINAL.has(job.kind)) {
+    if (job.kind === "look") {
+      if (!blurred && typeof version?.duration === "number" && version.duration > 0) {
+        recordEstimateSample({ type: "lookPace", secondsPerVideoSecond: (doneAt - startedAt) / 1000 / version.duration });
+      }
+    } else if (job.kind === "transcribe") {
+      const tr = job.version_id
+        ? (db.prepare("SELECT provider FROM transcripts WHERE version_id = ?").get(job.version_id) as { provider: string } | undefined)
+        : undefined;
+      if (tr?.provider) {
+        const serial = tr.provider === "device" || tr.provider === "computer";
+        let from = startedAt;
+        if (serial) {
+          const prev = db
+            .prepare(
+              `SELECT MAX(j.done_at) AS prev FROM jobs j JOIN transcripts t ON t.version_id = j.version_id
+               WHERE j.kind = 'transcribe' AND j.state = 'done' AND j.id != ? AND j.done_at <= ? AND t.provider = ?`,
+            )
+            .get(job.id, doneAt, tr.provider) as { prev: number | null } | undefined;
+          from = Math.max(startedAt, prev?.prev ?? 0);
+        }
+        if (doneAt >= from) {
+          recordEstimateSample({
+            type: "pace",
+            key: paceMetricKey("transcribe", { table: "transcripts", provider: tr.provider }, serial),
+            seconds: (doneAt - from) / 1000,
+          });
+        }
+      }
+    } else if (job.kind === "describe") {
+      const desc = job.version_id
+        ? (db.prepare("SELECT provider FROM descriptions WHERE version_id = ? AND source = 'ai'").get(job.version_id) as { provider: string | null } | undefined)
+        : undefined;
+      if (desc?.provider) {
+        const api = desc.provider === "anthropic";
+        recordEstimateSample({
+          type: "pace",
+          key: paceMetricKey("describe", { table: "descriptions", provider: "anthropic", not: !api }),
+          seconds: (doneAt - startedAt) / 1000,
+        });
+      }
+    } else {
+      recordEstimateSample({
+        type: "pace",
+        key: paceMetricKey(job.kind),
+        seconds: (doneAt - startedAt) / 1000,
+      });
+    }
+  }
+
+  if (costBefore && costWindowSince !== undefined && (job.kind === "describe" || job.kind === "look")) {
+    const labels = [...costBefore.keys()];
+    const costAfter = await usageTotals(labels, costWindowSince);
+    for (const label of labels) {
+      const before = costBefore.get(label)!;
+      const after = costAfter.get(label)!;
+      const deltaCalls = after.calls - before.calls;
+      const deltaUsd = after.usd - before.usd;
+      if (deltaCalls > 0 && deltaUsd >= 0) {
+        recordEstimateSample({ type: "cost", label, usd: deltaUsd / deltaCalls });
+      }
+    }
+  }
+}
+
 /** Runs one queued job (of `kinds`, when given), if there is one. Returns false when there is none. */
 export async function tick(now = Date.now(), kinds: readonly string[] = LANES.flatMap((l) => l.kinds)): Promise<boolean> {
   const db = libraryDb();
@@ -419,8 +523,16 @@ export async function tick(now = Date.now(), kinds: readonly string[] = LANES.fl
   try {
     // a job runs in no request: its AI calls count under its library's workspace (Settings → Usage)
     const workspace = ON_AI.includes(job.kind) ? await workspaceIdOf(db, job.version_id ?? "").catch(() => undefined) : undefined;
+    const costWindowSince = Date.now() - 2 * 3_600_000;
+    const costBefore = ON_AI.includes(job.kind)
+      ? await usageTotals(
+          job.kind === "describe" ? [DESCRIBE_LABEL, `${DESCRIBE_LABEL} (API)`] : [LOOK_LABEL, `${LOOK_LABEL} (API)`],
+          costWindowSince,
+        ).catch(() => null)
+      : null;
     await usageIn(workspace, () => run(job));
     finishJob(db, job.id, true, undefined, Math.max(now, Date.now()), "jobs", job.claim_id); // its end, so done_at - started_at is how long it took
+    await recordJobEstimateSamples(db, job, costBefore, costWindowSince).catch(() => {});
     if (ON_AI.includes(job.kind)) releaseLimit(db, job.actor);
   } catch (e) {
     if (e instanceof NeedsKey) {

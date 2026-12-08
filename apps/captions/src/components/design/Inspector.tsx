@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   AlignCenter,
@@ -77,6 +77,9 @@ import { colourStyleName, ColourStyles, EffectStyleRow, SelectionColours, Styles
  * menu here gives the keys back to the canvas at once: ⌘Z right after picking a font undoes the font.
  */
 
+const LockedContext = createContext(false);
+const noop = () => {};
+
 /** What has corners to round: a picture, a rectangle, a frame-like container. */
 const hasCorners = (l: Layer): l is Extract<Layer, { type: "image" | "shape" | "group" }> => l.type === "image" || l.type === "shape" || l.type === "group";
 const roundable = (l: Layer) => l.type === "image" || (l.type === "shape" && l.shape === "rect") || (l.type === "group" && !!l.box);
@@ -85,16 +88,18 @@ const DIM = "text-zinc-500 dark:text-[#b3b3b3]";
 const round = (n: number) => Math.round(n * 100) / 100;
 
 function Num({ label, title, value, onLive, onCommit, min = -Infinity, max = Infinity, step = 1, rate = 0.5 }: { label: ReactNode; title: string; value: number | null; onLive?: (n: number | null) => void; onCommit: (n: number) => void; min?: number; max?: number; step?: number; /** steps a pixel dragged on the label */ rate?: number }) {
+  const locked = useContext(LockedContext);
   const [draft, setDraft] = useState<string | null>(null);
   const dropped = useRef(false);
   const fit = (n: number) => round(Math.min(max, Math.max(min, n)));
   const set = (text: string) => {
+    if (locked) return;
     const n = Number(text.replace(",", "."));
     if (text.trim() !== "" && Number.isFinite(n) && fit(n) !== value) onCommit(fit(n));
   };
   /** The label is a handle: dragged sideways it steps the number, `rate` steps a pixel; the keys held are read at every move. */
   const scrub = (e: React.PointerEvent) => {
-    if (value === null) return;
+    if (locked || value === null) return;
     e.preventDefault();
     let x = e.clientX;
     let sum = 0;
@@ -119,23 +124,25 @@ function Num({ label, title, value, onLive, onCommit, min = -Infinity, max = Inf
   return (
     // not a <label>: a click that ends a drag on it would put the keys in the field
     <Tip label={title}>
-    <div data-field={title} className={FIELD}>
-      <span onPointerDown={scrub} className={cn("flex shrink-0 cursor-ew-resize select-none items-center", DIM)}>
+    <div data-field={title} className={cn(FIELD, locked && "opacity-70")}>
+      <span onPointerDown={scrub} className={cn("flex shrink-0 select-none items-center", locked ? "cursor-default" : "cursor-ew-resize", DIM)}>
         {label}
       </span>
       <input
         aria-label={title}
         inputMode="decimal"
+        disabled={locked}
         value={draft ?? (value === null ? "" : String(round(value)))}
         placeholder={value === null ? "Mixed" : undefined}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => !locked && setDraft(e.target.value)}
         onFocus={(e) => ((dropped.current = false), e.currentTarget.select())}
         onBlur={(e) => {
-          if (draft !== null && !dropped.current) set(e.currentTarget.value);
+          if (!locked && draft !== null && !dropped.current) set(e.currentTarget.value);
           setDraft(null);
         }}
         onKeyDown={(e) => {
           e.stopPropagation();
+          if (locked) return;
           if (e.key === "Enter") e.currentTarget.blur();
           else if (e.key === "Escape") {
             dropped.current = true;
@@ -159,6 +166,7 @@ function Num({ label, title, value, onLive, onCommit, min = -Infinity, max = Inf
  * passes is set at once, and `merge` names the drag or press it belongs to, so each is one step to undo.
  */
 function Colour({ title, value, colours, onSet, onDropper, alpha = false, styled }: { title: string; value: string | null; colours: readonly string[]; onSet: (c: string, merge?: string) => void; onDropper?: (take: (hex: string) => void) => void; alpha?: boolean; /** a place that can name a colour style: the style it names, and naming one (or none) */ styled?: { style?: string; onPick: (to: { color: string; style?: string }) => void } }) {
+  const locked = useContext(LockedContext);
   const [open, setOpen] = useState(false);
   const styleName = colourStyleName(useDesignStyles(), styled?.style);
   const [draft, setDraft] = useState<string | null>(null);
@@ -166,13 +174,14 @@ function Colour({ title, value, colours, onSet, onDropper, alpha = false, styled
   const opened = useRef(0);
   const hex = value && (alpha ? /^#[0-9a-f]{6}([0-9a-f]{2})?$/i : /^#[0-9a-f]{6}$/i).test(value) ? value : "#000000";
   return (
-    <div className={cn(FIELD, "flex-1")}>
-      <Popover open={open} onOpenChange={(now) => (now && opened.current++, setOpen(now))}>
+    <div className={cn(FIELD, "flex-1", locked && "opacity-70")}>
+      <Popover open={locked ? false : open} onOpenChange={(now) => !locked && (now && opened.current++, setOpen(now))}>
         <PopoverTrigger asChild>
           <button
             type="button"
+            disabled={locked}
             aria-label={title}
-            className="h-4 w-4 shrink-0 rounded-sm border border-black/15 dark:border-white/20"
+            className="h-4 w-4 shrink-0 rounded-sm border border-black/15 disabled:cursor-default dark:border-white/20"
             style={{ background: value === null ? "repeating-linear-gradient(45deg, #888 0 3px, #bbb 3px 6px)" : `linear-gradient(${hex}, ${hex}), ${CHECKS}` }}
           />
         </PopoverTrigger>
@@ -182,13 +191,14 @@ function Colour({ title, value, colours, onSet, onDropper, alpha = false, styled
             alpha={alpha}
             value={hex}
             colours={colours}
-            onSet={(c, gesture) => onSet(c, `${title} ${opened.current}.${gesture}`)}
+            onSet={(c, gesture) => !locked && onSet(c, `${title} ${opened.current}.${gesture}`)}
             onDropper={
-              onDropper &&
-              (() => {
-                setOpen(false);
-                onDropper((c) => onSet(c));
-              })
+              !locked && onDropper
+                ? () => {
+                    setOpen(false);
+                    onDropper((c) => onSet(c));
+                  }
+                : undefined
             }
           />
         </PopoverContent>
@@ -198,17 +208,20 @@ function Colour({ title, value, colours, onSet, onDropper, alpha = false, styled
       ) : (
       <input
         aria-label={`${title} as a hex code`}
+        disabled={locked}
         value={draft ?? (value === null ? "" : value.slice(1, 7).toUpperCase())}
         placeholder={value === null ? "Mixed" : undefined}
         maxLength={alpha ? 9 : 7}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => !locked && setDraft(e.target.value)}
         onFocus={(e) => e.currentTarget.select()}
-        onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())}
+        onKeyDown={(e) => (e.stopPropagation(), !locked && e.key === "Enter" && e.currentTarget.blur())}
         onBlur={(e) => {
-          const read = typedHex(e.currentTarget.value);
-          // six digits keep how solid the colour was; eight say it
-          const typed = read && (!alpha ? read.slice(0, 7) : read.length === 7 ? withAlpha(read, alphaOf(hex)) : read);
-          if (draft !== null && typed && typed !== value) onSet(typed);
+          if (!locked) {
+            const read = typedHex(e.currentTarget.value);
+            // six digits keep how solid the colour was; eight say it
+            const typed = read && (!alpha ? read.slice(0, 7) : read.length === 7 ? withAlpha(read, alphaOf(hex)) : read);
+            if (draft !== null && typed && typed !== value) onSet(typed);
+          }
           setDraft(null);
         }}
         className="w-full min-w-0 bg-transparent uppercase outline-none placeholder:normal-case placeholder:text-zinc-400"
@@ -228,13 +241,17 @@ const Section = ({ title, action, children }: { title: string; action?: ReactNod
   </section>
 );
 
-const Tap = ({ label, on, disabled, onClick, children }: { label: string; on?: boolean; disabled?: boolean; onClick: () => void; children: ReactNode }) => (
-  <Tip label={label}>
-    <button type="button" aria-label={label} aria-pressed={on} disabled={disabled} onClick={onClick} className={cn("flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] disabled:opacity-30", on ? "bg-[#0d99ff]/20 text-[#0d99ff]" : "hover:bg-zinc-500/15")}>
-      {children}
-    </button>
-  </Tip>
-);
+const Tap = ({ label, on, disabled, interactive, onClick, children }: { label: string; on?: boolean; disabled?: boolean; interactive?: boolean; onClick: () => void; children: ReactNode }) => {
+  const locked = useContext(LockedContext);
+  const off = !!disabled || (locked && !interactive);
+  return (
+    <Tip label={label}>
+      <button type="button" aria-label={label} aria-pressed={on} disabled={off} onClick={() => !off && onClick()} className={cn("flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] disabled:opacity-30", on ? "bg-[#0d99ff]/20 text-[#0d99ff]" : "hover:bg-zinc-500/15")}>
+        {children}
+      </button>
+    </Tip>
+  );
+};
 
 const CORNERS = [["◜", "Top left corner"], ["◝", "Top right corner"], ["◞", "Bottom right corner"], ["◟", "Bottom left corner"]] as const;
 const BOOLEAN_ICONS = { union: SquaresUnite, subtract: SquaresSubtract, intersect: SquaresIntersect, exclude: SquaresExclude } as const;
@@ -254,6 +271,7 @@ const ADJUST_NAMES = { exposure: "Exposure", contrast: "Contrast", highlights: "
  * one step to undo when let go; the arrows step it (Shift: by ten) and a double click puts it back to nothing.
  */
 function Slide({ label, value, min, max, onLive, onCommit }: { label: string; value: number | null; min: number; max: number; onLive: (n: number | null) => void; onCommit: (n: number) => void }) {
+  const locked = useContext(LockedContext);
   const v = value ?? 0;
   const part = (n: number) => (n - min) / (max - min);
   const at = (x: number, el: HTMLElement) => {
@@ -261,7 +279,7 @@ function Slide({ label, value, min, max, onLive, onCommit }: { label: string; va
     return Math.round(min + Math.min(1, Math.max(0, (x - r.left) / r.width)) * (max - min));
   };
   const drag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (locked || e.button !== 0) return;
     e.preventDefault();
     const el = e.currentTarget;
     el.focus();
@@ -290,17 +308,19 @@ function Slide({ label, value, min, max, onLive, onCommit }: { label: string; va
         aria-valuemin={min}
         aria-valuemax={max}
         aria-valuenow={v}
-        tabIndex={0}
+        aria-disabled={locked || undefined}
+        tabIndex={locked ? -1 : 0}
         onPointerDown={drag}
-        onDoubleClick={() => v && onCommit(0)}
+        onDoubleClick={() => !locked && v && onCommit(0)}
         onKeyDown={(e) => {
+          if (locked) return;
           const by = e.key === "ArrowRight" || e.key === "ArrowUp" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowDown" ? -1 : 0;
           if (!by) return;
           e.preventDefault();
           e.stopPropagation();
           onCommit(Math.min(max, Math.max(min, v + by * (e.shiftKey ? 10 : 1))));
         }}
-        className="relative h-6 cursor-ew-resize touch-none outline-none"
+        className={cn("relative h-6 touch-none outline-none", locked ? "cursor-default opacity-60" : "cursor-ew-resize")}
       >
         <div className="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 rounded bg-zinc-500/30" />
         <div className="absolute top-1/2 h-0.5 -translate-y-1/2 bg-[#0d99ff]" style={{ left: `${Math.min(part(0), part(v)) * 100}%`, width: `${Math.abs(part(v) - part(Math.max(min, 0))) * 100}%` }} />
@@ -359,10 +379,11 @@ export function ZoomMenu({ view, onZoom }: { view: ViewStore; onZoom: (to: "in" 
 }
 
 function Choice<V extends string | number>({ label, value, options, onPick }: { label: string; value: V | null; options: readonly (readonly [V, string])[]; onPick: (v: V) => void }) {
+  const locked = useContext(LockedContext);
   return (
-    <div role="group" aria-label={label} className="grid gap-1 rounded-[5px] bg-[#f5f5f5] p-0.5 dark:bg-[#383838]" style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}>
+    <div role="group" aria-label={label} className={cn("grid gap-1 rounded-[5px] bg-[#f5f5f5] p-0.5 dark:bg-[#383838]", locked && "opacity-70")} style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}>
       {options.map(([v, name]) => (
-        <button key={String(v)} type="button" aria-pressed={value === v} onClick={() => onPick(v)} className={cn("h-5 rounded-[4px]", value === v ? "bg-white shadow-sm dark:bg-[#5a5a5a]" : DIM)}>
+        <button key={String(v)} type="button" disabled={locked} aria-pressed={value === v} onClick={() => !locked && onPick(v)} className={cn("h-5 rounded-[4px] disabled:cursor-default", value === v ? "bg-white shadow-sm dark:bg-[#5a5a5a]" : DIM)}>
           {name}
         </button>
       ))}
@@ -372,15 +393,16 @@ function Choice<V extends string | number>({ label, value, options, onPick }: { 
 
 /** A choice of many, as a field that opens a list. */
 function PickOne<V extends string>({ label, value, options, onPick }: { label: string; value: string; options: readonly (readonly [V, string])[]; onPick: (v: V) => void }) {
+  const locked = useContext(LockedContext);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger aria-label={label} className={cn(FIELD, "w-full justify-between outline-none")}>
+      <DropdownMenuTrigger disabled={locked} aria-label={label} className={cn(FIELD, "w-full justify-between outline-none disabled:opacity-60")}>
         <span className="truncate">{value}</span>
         <ChevronDown className="h-3 w-3 shrink-0" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-48">
         {options.map(([v, name]) => (
-          <DropdownMenuItem key={v} onSelect={() => onPick(v)} className="flex items-center justify-between gap-2">
+          <DropdownMenuItem key={v} onSelect={() => !locked && onPick(v)} className="flex items-center justify-between gap-2">
             {name}
             {name === value && <Check className="h-3.5 w-3.5 shrink-0" />}
           </DropdownMenuItem>
@@ -415,6 +437,7 @@ const PLACES = ["start", "center", "end"] as const;
  * boxes) or filling the auto layout box they lie in; their least and most; and kept out of that box's flow.
  */
 function Sizing({ picked, flow, onPatch, num }: { picked: Layer[]; flow: AutoLayout | null; onPatch: (fn: (l: Layer) => Layer, merge?: string) => void; num: NumField }) {
+  const locked = useContext(LockedContext);
   const { same, every } = common(picked);
   const hugs = every((l) => l.type === "text" || flows(l));
   if (!hugs && !flow) return null;
@@ -442,7 +465,7 @@ function Sizing({ picked, flow, onPatch, num }: { picked: Layer[]; flow: AutoLay
       </div>
       {flow && (
         <label className="flex items-center gap-2 text-xs">
-          <Checkbox checked={every((l) => !!l.absolute)} onCheckedChange={(on) => onPatch((l) => (on === true ? { ...l, absolute: true } : (({ absolute: _a, ...rest }) => rest as Layer)(l)))} />
+          <Checkbox disabled={locked} checked={every((l) => !!l.absolute)} onCheckedChange={(on) => !locked && onPatch((l) => (on === true ? { ...l, absolute: true } : (({ absolute: _a, ...rest }) => rest as Layer)(l)))} />
           Absolute position
         </label>
       )}
@@ -452,6 +475,7 @@ function Sizing({ picked, flow, onPatch, num }: { picked: Layer[]; flow: AutoLay
 
 /** The picked boxes' auto layout: its direction, spacing, padding, where its layers sit, wrapping; or a + that adds one. */
 function AutoLayoutSection({ picked, onPatch, onAdd, num }: { picked: Layer[]; onPatch: (fn: (l: Layer) => Layer, merge?: string) => void; onAdd: () => void; num: NumField }) {
+  const locked = useContext(LockedContext);
   const { same, every } = common(picked);
   if (!every(flows))
     return (
@@ -495,7 +519,7 @@ function AutoLayoutSection({ picked, onPatch, onAdd, num }: { picked: Layer[]; o
               const [a, c] = row ? [x, y] : [y, x];
               const on = cross === c && (between || align === a);
               return (
-                <button key={`${y}${x}`} type="button" aria-label={`Align ${y === "start" ? "top" : y === "end" ? "bottom" : "middle"} ${x === "start" ? "left" : x === "end" ? "right" : "centre"}`} aria-pressed={on} onClick={() => onPatch(set((l) => ({ ...l, align: a === "start" ? undefined : a, cross: c === "start" ? undefined : c })))} className="flex h-4 w-4 items-center justify-center rounded-[3px] hover:bg-zinc-500/15">
+                <button key={`${y}${x}`} type="button" disabled={locked} aria-label={`Align ${y === "start" ? "top" : y === "end" ? "bottom" : "middle"} ${x === "start" ? "left" : x === "end" ? "right" : "centre"}`} aria-pressed={on} onClick={() => !locked && onPatch(set((l) => ({ ...l, align: a === "start" ? undefined : a, cross: c === "start" ? undefined : c })))} className="flex h-4 w-4 items-center justify-center rounded-[3px] hover:bg-zinc-500/15 disabled:opacity-50">
                   <span className={cn("rounded-full", on ? "h-2 w-2 bg-[#0d99ff]" : "h-1 w-1 bg-zinc-400")} />
                 </button>
               );
@@ -505,7 +529,7 @@ function AutoLayoutSection({ picked, onPatch, onAdd, num }: { picked: Layer[]; o
         <div className="grid gap-2">
           {num("Gap", between ? "Gap when it hugs (the room left is spread between its layers)" : "Gap between its layers", get((a) => a.gap ?? 0), (n) => set((a) => ({ ...a, gap: n || undefined })), { min: -2000, max: 2000 })}
           <label className="flex items-center gap-2 text-xs">
-            <Checkbox checked={!!get((a) => !!a.wrap)} onCheckedChange={(on) => onPatch(set(({ wrap: _w, lineGap: _g, ...a }) => (on === true ? { ...a, wrap: true } : a)))} />
+            <Checkbox disabled={locked} checked={!!get((a) => !!a.wrap)} onCheckedChange={(on) => !locked && onPatch(set(({ wrap: _w, lineGap: _g, ...a }) => (on === true ? { ...a, wrap: true } : a)))} />
             Wrap
           </label>
           {get((a) => !!a.wrap) && num("Lines", "Gap between lines", get((a) => a.lineGap ?? a.gap ?? 0), (n) => set((a) => ({ ...a, lineGap: n })), { min: -2000, max: 2000 })}
@@ -552,6 +576,7 @@ export function fieldsFor(onPreview: (fn: ((l: Layer) => Layer) | null) => void,
  * layer anywhere else (a text clip in the video editor).
  */
 function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: { picked: Layer[]; design: Design; colours: readonly string[]; onPatch: (fn: (l: Layer) => Layer, merge?: string) => void; onPreview: (fn: ((l: Layer) => Layer) | null) => void; onDropper?: (take: (hex: string) => void) => void }) {
+  const locked = useContext(LockedContext);
   const { same, sameList } = common(picked);
   const { num, slide, colour } = fieldsFor(onPreview, onPatch, colours, onDropper);
   /** The font every picked text is set in (null: they differ), and the person's own fonts beside the app's. */
@@ -567,7 +592,7 @@ function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: 
       <Section title="Typography">
         <TextStyleRow picked={picked} onPatch={onPatch} />
         <DropdownMenu>
-          <DropdownMenuTrigger aria-label="Font" className={cn(FIELD, "w-full justify-between outline-none")}>
+          <DropdownMenuTrigger disabled={locked} aria-label="Font" className={cn(FIELD, "w-full justify-between outline-none disabled:opacity-60")}>
             {/* one of the person's own (or one they took away since) is shown by its own name */}
             <span className="truncate">{DESIGN_FONTS.find((f) => f.family === fontNow)?.label ?? fontNow ?? "Mixed"}</span>
             <ChevronDown className="h-3 w-3 shrink-0" />
@@ -757,15 +782,17 @@ function TextStyles({ picked, design, colours, onPatch, onPreview, onDropper }: 
                 <input
                   key={`${keyBase}:${idx}:${mark.words ?? ""}`}
                   aria-label="Highlighted words"
+                  disabled={locked}
                   placeholder="Every line"
                   defaultValue={mark.words ?? ""}
                   maxLength={200}
-                  onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())}
+                  onKeyDown={(e) => (e.stopPropagation(), !locked && e.key === "Enter" && e.currentTarget.blur())}
                   onBlur={(e) => {
+                    if (locked) return;
                     const words = e.currentTarget.value.replace(/\s+/g, " ").trim();
                     if (words !== (mark.words ?? "")) onPatch(editMark(idx, (m) => ({ ...m, words: words || undefined })));
                   }}
-                  className={cn(FIELD, "w-full text-[11px] outline-none placeholder:text-zinc-400")}
+                  className={cn(FIELD, "w-full text-[11px] outline-none placeholder:text-zinc-400 disabled:opacity-60")}
                 />
                 <Choice
                   label="Highlight position"
@@ -822,33 +849,34 @@ export function Inspector({
   at,
   count,
   picked,
-  onPreview,
-  onPatch,
-  onPage,
-  onPagePreview,
-  onAlign,
-  onDistribute,
-  onTidy,
+  locked = false,
+  onPreview: onPreviewProp,
+  onPatch: onPatchProp,
+  onPage: onPageProp,
+  onPagePreview: onPagePreviewProp,
+  onAlign: onAlignProp,
+  onDistribute: onDistributeProp,
+  onTidy: onTidyProp,
   view,
   onZoom,
   framesPicked,
   onExport,
   cropping,
-  onCrop,
+  onCrop: onCropProp,
   ratio,
-  onRatio,
-  onCutOut,
-  onSplit,
+  onRatio: onRatioProp,
+  onCutOut: onCutOutProp,
+  onSplit: onSplitProp,
   cutting,
-  onGroup,
-  onUngroup,
-  onAutoLayout,
-  onCombine,
+  onGroup: onGroupProp,
+  onUngroup: onUngroupProp,
+  onAutoLayout: onAutoLayoutProp,
+  onCombine: onCombineProp,
   components,
   flow,
   colours,
-  onDropper,
-  onCopySize,
+  onDropper: onDropperProp,
+  onCopySize: onCopySizeProp,
 }: {
   design: Design;
   page: DesignPage;
@@ -857,6 +885,8 @@ export function Inspector({
   count: number;
   /** the picked layers of the page, as the canvas shows them */
   picked: Layer[];
+  /** read-only mode: disables editing controls and ignores mutating callbacks while preserving inspection, zoom and export */
+  locked?: boolean;
   /** what the canvas shows while a number or a colour is being dragged; null: back to what is saved */
   onPreview: (fn: ((l: Layer) => Layer) | null) => void;
   /** every picked layer through `fn`: one step to undo (`merge`: joined to the step before it of the same name) */
@@ -905,6 +935,23 @@ export function Inspector({
   /** a copy of the frame in another size, its layers placed by their pins */
   onCopySize: (size: { w: number; h: number; name: string }) => void;
 }) {
+  const onPreview = locked ? noop : onPreviewProp;
+  const onPatch = locked ? noop : onPatchProp;
+  const onPage = locked ? noop : onPageProp;
+  const onPagePreview = locked ? noop : onPagePreviewProp;
+  const onAlign = locked ? noop : onAlignProp;
+  const onDistribute = locked ? noop : onDistributeProp;
+  const onTidy = locked ? undefined : onTidyProp;
+  const onCrop = locked ? noop : onCropProp;
+  const onRatio = locked ? noop : onRatioProp;
+  const onCutOut = locked ? noop : onCutOutProp;
+  const onSplit = locked ? noop : onSplitProp;
+  const onGroup = locked ? noop : onGroupProp;
+  const onUngroup = locked ? noop : onUngroupProp;
+  const onAutoLayout = locked ? noop : onAutoLayoutProp;
+  const onCombine = locked ? noop : onCombineProp;
+  const onDropper = locked ? undefined : onDropperProp;
+  const onCopySize = locked ? noop : onCopySizeProp;
   /** Each corner's radius shown by itself. */
   const [split, setSplit] = useState(false);
   const [as, setAs] = useState<ExportAs>({ jpeg: false, scale: 1 });
@@ -959,6 +1006,7 @@ export function Inspector({
   const big = { min: DESIGN_LIMITS.frameMin, max: DESIGN_LIMITS.frameMax };
 
   return (
+    <LockedContext.Provider value={locked}>
     <aside aria-label="Design" className="flex w-60 shrink-0 flex-col overflow-y-scroll border-l pb-20 border-[#e6e6e6] bg-white text-[11px] text-zinc-50 dark:border-[#444] dark:bg-[#2c2c2c]">
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-[#e6e6e6] pl-4 pr-2 dark:border-[#444]">
         <h2 className="font-semibold">{picked.length > 1 ? (picked[0]!.group && picked.every((l) => l.group === picked[0]!.group) ? (groupName(picked[0]!.group) ?? `Group of ${picked.length}`) : `${picked.length} selected`) : one ? (one.type === "text" ? "Text" : one.type === "image" ? "Picture" : one.type === "drawing" ? "Drawing" : one.type === "path" ? "Path" : one.type === "group" ? (one.box ? "Frame" : one.boolean ? BOOLEAN_NAMES[one.boolean] : "Group") : SHAPE_NAMES[one.shape]) : framesPicked.length > 1 ? `${framesPicked.length} frames` : "Frame"}</h2>
@@ -991,11 +1039,12 @@ export function Inspector({
             <input
               key={`${page.id}:${page.name ?? ""}`}
               aria-label="The frame's name"
+              disabled={locked}
               defaultValue={pageName(page, at)}
               maxLength={60}
-              onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())}
-              onBlur={(e) => e.currentTarget.value.trim() !== pageName(page, at) && onPage({ ...page, name: e.currentTarget.value.trim() || undefined })}
-              className={cn(FIELD, "outline-none")}
+              onKeyDown={(e) => (e.stopPropagation(), !locked && e.key === "Enter" && e.currentTarget.blur())}
+              onBlur={(e) => !locked && e.currentTarget.value.trim() !== pageName(page, at) && onPage({ ...page, name: e.currentTarget.value.trim() || undefined })}
+              className={cn(FIELD, "outline-none disabled:opacity-60")}
             />
             <div className="grid grid-cols-2 gap-2">
               {fnum("X", "X", frame.x, (n) => ({ x: n, y: frame.y }), far)}
@@ -1004,7 +1053,7 @@ export function Inspector({
               {fnum("H", "Height", frame.h, (n) => resized(page, { w: frame.w, h: n }), big)}
             </div>
             <DropdownMenu>
-              <DropdownMenuTrigger aria-label="Frame size" className={cn(FIELD, "w-full justify-between outline-none")}>
+              <DropdownMenuTrigger disabled={locked} aria-label="Frame size" className={cn(FIELD, "w-full justify-between outline-none disabled:opacity-60")}>
                 <span className="truncate">{DESIGN_FORMATS.find((f) => f.w === frame.w && f.h === frame.h)?.name ?? "Custom size"}</span>
                 <ChevronDown className="h-3 w-3 shrink-0" />
               </DropdownMenuTrigger>
@@ -1021,19 +1070,19 @@ export function Inspector({
             </DropdownMenu>
             {/* off: what lies past the frame's edges shows on the canvas too; the PNG is always the frame alone */}
             <label className="flex items-center gap-2 text-xs">
-              <Checkbox checked={page.clip !== false} onCheckedChange={(on) => onPage({ ...page, clip: on === true ? undefined : false })} />
+              <Checkbox disabled={locked} checked={page.clip !== false} onCheckedChange={(on) => !locked && onPage({ ...page, clip: on === true ? undefined : false })} />
               Clip content
             </label>
             {/* no fill: a checkerboard here, nothing in a PNG (a title over a video), white in a JPG */}
             {!page.loose && (
               <label className="flex items-center gap-2 text-xs">
-                <Checkbox checked={!fillsOf(page).some((f) => !f.hidden)} onCheckedChange={(on) => onPage(withFills(page, on === true ? [] : [{ type: "solid", color: "#ffffff" }]))} />
+                <Checkbox disabled={locked} checked={!fillsOf(page).some((f) => !f.hidden)} onCheckedChange={(on) => !locked && onPage(withFills(page, on === true ? [] : [{ type: "solid", color: "#ffffff" }]))} />
                 Transparent background
               </label>
             )}
             {!page.loose && (
               <DropdownMenu>
-                <DropdownMenuTrigger className="flex h-7 items-center justify-center gap-1 rounded-[5px] border border-[#e6e6e6] outline-none hover:bg-zinc-500/10 dark:border-[#4d4d4d]">
+                <DropdownMenuTrigger disabled={locked} className="flex h-7 items-center justify-center gap-1 rounded-[5px] border border-[#e6e6e6] outline-none hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
                   Copy in another size
                   <ChevronDown className="h-3 w-3 shrink-0" />
                 </DropdownMenuTrigger>
@@ -1049,7 +1098,7 @@ export function Inspector({
             <Slide label="Grain" value={page.grain ?? 0} min={0} max={100} onLive={(n) => onPagePreview(n === null ? null : { ...page, grain: n || undefined })} onCommit={(n) => onPage({ ...page, grain: n || undefined })} />
             <Slide label="Vignette" value={page.vignette ?? 0} min={-100} max={100} onLive={(n) => onPagePreview(n === null ? null : { ...page, vignette: n || undefined })} onCommit={(n) => onPage({ ...page, vignette: n || undefined })} />
           </Section>
-          {!page.loose && <FrameAids page={page} onPage={onPage} colours={colours} onDropper={onDropper} />}
+          {!page.loose && <FrameAids page={page} onPage={onPage} colours={colours} onDropper={onDropper ?? noop} />}
           <StylesSection colours={colours} />
         </>
       )}
@@ -1119,7 +1168,7 @@ export function Inspector({
             {every(roundable) && (
               <div className="flex items-center gap-2">
                 <div className="grid min-w-0 flex-1 grid-cols-4 gap-1">{split && CORNERS.map(([sign, title], n) => <div key={title}>{num(sign, title, same((l) => cornerOf(l, n)), (v) => setCorner(n, v), { min: 0, max: 2000 })}</div>)}</div>
-                <Tap label="Each corner separately" on={split} onClick={() => setSplit(!split)}>
+                <Tap label="Each corner separately" interactive on={split} onClick={() => setSplit(!split)}>
                   <Scan className="h-3.5 w-3.5" />
                 </Tap>
               </div>
@@ -1148,7 +1197,7 @@ export function Inspector({
             {/* a frame-like container cuts its layers at its edges and corners */}
             {boxes && (
               <label className="flex items-center gap-2 text-xs">
-                <Checkbox checked={every((l) => l.type === "group" && !!l.clip)} onCheckedChange={(on) => onPatch((l) => (l.type === "group" ? { ...l, clip: on === true ? true : undefined } : l))} />
+                <Checkbox disabled={locked} checked={every((l) => l.type === "group" && !!l.clip)} onCheckedChange={(on) => !locked && onPatch((l) => (l.type === "group" ? { ...l, clip: on === true ? true : undefined } : l))} />
                 Clip content
               </label>
             )}
@@ -1239,17 +1288,17 @@ export function Inspector({
               </div>
               {one?.type === "image" &&
                 (one.uncut ? (
-                  <button type="button" onClick={() => onPatch((l) => (l.type === "image" && l.uncut ? { ...l, picture: l.uncut, uncut: undefined } : l))} className="flex h-7 items-center justify-center rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 dark:border-[#4d4d4d]">
+                  <button type="button" disabled={locked} onClick={() => !locked && onPatch((l) => (l.type === "image" && l.uncut ? { ...l, picture: l.uncut, uncut: undefined } : l))} className="flex h-7 items-center justify-center rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
                     Restore background
                   </button>
                 ) : (
-                  <button type="button" disabled={cutting} onClick={onCutOut} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
+                  <button type="button" disabled={locked || cutting} onClick={onCutOut} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
                     <CtMark className="size-3.5" />
                     {cutting ? "Working…" : "Remove background"}
                   </button>
                 ))}
               {one?.type === "image" && (
-                <button type="button" disabled={cutting} onClick={onSplit} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
+                <button type="button" disabled={locked || cutting} onClick={onSplit} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
                   <CtMark className="size-3.5" />
                   Split into layers
                 </button>
@@ -1292,6 +1341,7 @@ export function Inspector({
 
       {/* a picture lying loose on the canvas is no frame to save */}
       {!page.loose && (
+      <LockedContext.Provider value={false}>
       <Section title="Export">
         <div className="grid grid-cols-2 gap-2">
           <Choice label="File type" value={as.jpeg ? "jpeg" : "png"} options={[["png", "PNG"], ["jpeg", "JPG"]] as const} onPick={(t) => setAs({ ...as, jpeg: t === "jpeg" })} />
@@ -1307,8 +1357,10 @@ export function Inspector({
           </button>
         )}
       </Section>
+      </LockedContext.Provider>
       )}
     </aside>
+    </LockedContext.Provider>
   );
 }
 
@@ -1345,13 +1397,14 @@ function ListRows<T extends PaintLook>({
   onMove?: (from: number, to: number) => void;
   row: (item: T, set: (item: T, merge?: string) => void, index: number) => ReactNode;
 }) {
+  const locked = useContext(LockedContext);
   const [drag, setDrag] = useState<{ from: number; dy: number; step: number } | null>(null);
   if (items === null) return <p className={DIM}>Mixed {what}s: + gives every picked layer one</p>;
   // shown top first: row n is the list's item at len - 1 - n
   const shown = [...items].reverse();
   const at = (n: number) => items.length - 1 - n;
   const grab = (e: React.PointerEvent<HTMLButtonElement>, n: number) => {
-    if (e.button !== 0) return;
+    if (locked || e.button !== 0) return;
     e.preventDefault();
     const row = e.currentTarget.closest<HTMLElement>("[data-row]");
     const step = (row?.offsetHeight ?? 24) + 8;
@@ -1387,16 +1440,17 @@ function ListRows<T extends PaintLook>({
           <div key={n} data-row className={cn("flex flex-col gap-2", drag?.from === n && "relative z-10")} style={{ transform: `translateY(${drag?.from === n ? drag.dy : shift}px)` }}>
             {/* the grip, eye and minus beside its first line, however many lines its settings take */}
             <div className={cn("flex items-start gap-1", item.hidden && "opacity-50")}>
-              <button type="button" aria-label={`Drag the ${what} to another place`} onPointerDown={(e) => grab(e, n)} className={cn("flex h-6 w-3 shrink-0 cursor-grab touch-none items-center justify-center", DIM)}>
+              <button type="button" disabled={locked} aria-label={`Drag the ${what} to another place`} onPointerDown={(e) => grab(e, n)} className={cn("flex h-6 w-3 shrink-0 touch-none items-center justify-center disabled:opacity-30", locked ? "cursor-default" : "cursor-grab", DIM)}>
                 <GripVertical className="h-3 w-3" />
               </button>
-              {row(item, (next, merge) => onSet(items.map((x, k) => (k === idx ? next : x)), merge), idx)}
-              <Tap label={item.hidden ? `Show the ${what}` : `Hide the ${what}`} onClick={() => onSet(items.map((x, k) => (k === idx ? { ...x, hidden: x.hidden ? undefined : true } : x)))}>
+              {row(item, (next, merge) => !locked && onSet(items.map((x, k) => (k === idx ? next : x)), merge), idx)}
+              <Tap label={item.hidden ? `Show the ${what}` : `Hide the ${what}`} onClick={() => !locked && onSet(items.map((x, k) => (k === idx ? { ...x, hidden: x.hidden ? undefined : true } : x)))}>
                 {item.hidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
               </Tap>
               <Tap
                 label={`Remove the ${what}`}
                 onClick={() => {
+                  if (locked) return;
                   onRemove?.(idx);
                   onSet(items.filter((_, k) => k !== idx));
                 }}
@@ -1552,12 +1606,15 @@ function PaintEditor({ paint, design, colours, onSet, onDropper }: { paint: Pain
 
 /** A fills section: + adds a colour on top, each row a swatch that opens its settings, its colour or kind, its opacity. */
 function FillList({ fills, design, colours, onSet, onLive, onDropper, base }: { fills: Paint[] | null; design: Design; colours: readonly string[]; onSet: (fills: Paint[], merge?: string) => void; onLive: (fills: Paint[] | null) => void; onDropper?: (take: (hex: string) => void) => void; base: string }) {
+  const locked = useContext(LockedContext);
   const styles = useDesignStyles();
+  const safeSet = locked ? noop : onSet;
+  const safeLive = locked ? noop : onLive;
   return (
     <Section
       title="Fill"
       action={
-        <Tap label="Add a fill" onClick={() => onSet([...(fills ?? []), { type: "solid", color: fills?.length ? "#000000" : base }])}>
+        <Tap label="Add a fill" onClick={() => safeSet([...(fills ?? []), { type: "solid", color: fills?.length ? "#000000" : base }])}>
           <Plus className="h-3.5 w-3.5" />
         </Tap>
       }
@@ -1565,17 +1622,19 @@ function FillList({ fills, design, colours, onSet, onLive, onDropper, base }: { 
       <ListRows
         what="fill"
         items={fills}
-        onSet={onSet}
+        onSet={safeSet}
         row={(p, set) => (
           <>
-            <div className={cn(FIELD, "flex-1")}>
+            <div className={cn(FIELD, "flex-1", locked && "opacity-70")}>
               <Popover>
                 <PopoverTrigger asChild>
-                  <button type="button" aria-label="Fill settings" className="h-4 w-4 shrink-0 rounded-sm border border-black/15 dark:border-white/20" style={{ background: swatchOf(p, design.id) }} />
+                  <button type="button" disabled={locked} aria-label="Fill settings" className="h-4 w-4 shrink-0 rounded-sm border border-black/15 disabled:cursor-default dark:border-white/20" style={{ background: swatchOf(p, design.id) }} />
                 </PopoverTrigger>
-                <PopoverContent side="left" align="start" sideOffset={14} className="w-auto border-[#e6e6e6] bg-white p-3 text-zinc-50 dark:border-[#444] dark:bg-[#2c2c2c]">
-                  <PaintEditor paint={p} design={design} colours={colours} onSet={set} onDropper={onDropper} />
-                </PopoverContent>
+                {!locked && (
+                  <PopoverContent side="left" align="start" sideOffset={14} className="w-auto border-[#e6e6e6] bg-white p-3 text-zinc-50 dark:border-[#444] dark:bg-[#2c2c2c]">
+                    <PaintEditor paint={p} design={design} colours={colours} onSet={set} onDropper={onDropper} />
+                  </PopoverContent>
+                )}
               </Popover>
               {p.type === "solid" && colourStyleName(styles, p.colorStyle) ? (
                 <span className="min-w-0 flex-1 truncate">{colourStyleName(styles, p.colorStyle)}</span>
@@ -1583,11 +1642,13 @@ function FillList({ fills, design, colours, onSet, onLive, onDropper, base }: { 
                 <input
                   key={p.color}
                   aria-label="Fill as a hex code"
+                  disabled={locked}
                   defaultValue={p.color.slice(1, 7).toUpperCase()}
                   maxLength={9}
                   onFocus={(e) => e.currentTarget.select()}
-                  onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && e.currentTarget.blur())}
+                  onKeyDown={(e) => (e.stopPropagation(), !locked && e.key === "Enter" && e.currentTarget.blur())}
                   onBlur={(e) => {
+                    if (locked) return;
                     const typed = typedHex(e.currentTarget.value);
                     const hex = typed && (typed.length === 7 ? withAlpha(typed, alphaOf(p.color)) : typed);
                     if (hex && hex !== p.color) set({ ...p, color: hex });
@@ -1600,7 +1661,7 @@ function FillList({ fills, design, colours, onSet, onLive, onDropper, base }: { 
             </div>
             <OpacityNum
               value={p.type === "solid" ? alphaOf(p.color) * (p.opacity ?? 1) : p.opacity}
-              onLive={(n) => onLive(n === null || !fills ? null : fills.map((x) => (x === p ? { ...x, opacity: n / 100 } : x)))}
+              onLive={(n) => safeLive(n === null || !fills ? null : fills.map((x) => (x === p ? { ...x, opacity: n / 100 } : x)))}
               // a colour's own see-through part is its opacity: one number, as the hex code says it
               onCommit={(o) => set(p.type === "solid" ? { ...p, color: withAlpha(p.color, o ?? 1), opacity: undefined } : { ...p, opacity: o })}
             />
@@ -1635,6 +1696,7 @@ export function Effects({ picked, onPatch, num, slide, colour }: {
   slide: (label: string, value: number | null, to: (n: number) => (l: Layer) => Layer, min: number, max: number) => ReactNode;
   colour: (title: string, value: string | null, to: (c: string) => (l: Layer) => Layer) => ReactNode;
 }) {
+  const locked = useContext(LockedContext);
   const rows = useRef<(HTMLDivElement | null)[]>([]);
   const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
   const lists = picked.map(effectsOf);
@@ -1654,16 +1716,16 @@ export function Effects({ picked, onPatch, num, slide, colour }: {
       action={
         <div className="flex items-center gap-0.5">
           <DropdownMenu>
-            <DropdownMenuTrigger className={cn("h-6 rounded-[5px] px-1.5 outline-none hover:bg-zinc-500/15", DIM)}>Presets</DropdownMenuTrigger>
+            <DropdownMenuTrigger disabled={locked} className={cn("h-6 rounded-[5px] px-1.5 outline-none hover:bg-zinc-500/15 disabled:opacity-30", DIM)}>Presets</DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44">
               {EFFECT_PRESETS.map((p) => (
-                <DropdownMenuItem key={p.name} onSelect={() => onPatch((l) => withEffects(l, p.effects))}>
+                <DropdownMenuItem key={p.name} onSelect={() => !locked && onPatch((l) => withEffects(l, p.effects))}>
                   {p.name}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          <Tap label="Add an effect" disabled={lists.some((x) => x.length >= EFFECTS_MAX)} onClick={() => onPatch((l) => withEffects(l, [...effectsOf(l), effectNew("shadow")]))}>
+          <Tap label="Add an effect" disabled={lists.some((x) => x.length >= EFFECTS_MAX)} onClick={() => !locked && onPatch((l) => withEffects(l, [...effectsOf(l), effectNew("shadow")]))}>
             <Plus className="h-3.5 w-3.5" />
           </Tap>
         </div>
@@ -1679,17 +1741,18 @@ export function Effects({ picked, onPatch, num, slide, colour }: {
             <div className="flex items-center gap-1">
               <button
                 type="button"
+                disabled={locked}
                 aria-label="Drag to reorder"
-                className={cn("flex h-6 w-4 shrink-0 cursor-grab touch-none items-center justify-center", DIM)}
+                className={cn("flex h-6 w-4 shrink-0 touch-none items-center justify-center disabled:opacity-30", locked ? "cursor-default" : "cursor-grab", DIM)}
                 onPointerDown={(ev) => {
-                  if (ev.button !== 0) return;
+                  if (locked || ev.button !== 0) return;
                   ev.currentTarget.setPointerCapture(ev.pointerId);
                   setDrag({ from: r, to: r });
                 }}
                 onPointerMove={(ev) => drag && setDrag({ ...drag, to: rowAt(ev.clientY) })}
                 onPointerUp={() => {
                   setDrag(null);
-                  if (!drag || drag.to === drag.from) return;
+                  if (locked || !drag || drag.to === drag.from) return;
                   // the rows are the list upside down: row r is the list's (length - 1 - r)
                   const from = shown.length - 1 - drag.from;
                   const to = shown.length - 1 - drag.to;
@@ -1752,16 +1815,21 @@ export function Effects({ picked, onPatch, num, slide, colour }: {
 }
 
 /** A strokes section: + adds a line on top, each row its colour, its width and its settings (side, dashes, ends, corners, a width a side, heads). */
-export function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, text, box, open, inside }: { strokes: Stroke[] | null; colours: readonly string[]; onSet: (strokes: Stroke[], merge?: string) => void; onLive: (strokes: Stroke[] | null) => void; onDropper?: (take: (hex: string) => void) => void; max: number; text?: boolean; box?: boolean; open?: boolean; inside?: boolean }) {
+export function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, text, box, open, inside, locked = false }: { strokes: Stroke[] | null; colours: readonly string[]; onSet: (strokes: Stroke[], merge?: string) => void; onLive: (strokes: Stroke[] | null) => void; onDropper?: (take: (hex: string) => void) => void; max: number; text?: boolean; box?: boolean; open?: boolean; inside?: boolean; locked?: boolean }) {
+  const isLocked = locked || useContext(LockedContext);
+  const safeSet = isLocked ? noop : onSet;
+  const safeLive = isLocked ? noop : onLive;
+  const safeDropper = isLocked ? undefined : onDropper;
   const [more, setMore] = useState<number | null>(null);
   useEffect(() => {
     if (more !== null && (!strokes || more >= strokes.length)) setMore(null);
   }, [more, strokes]);
   return (
+    <LockedContext.Provider value={isLocked}>
     <Section
       title="Stroke"
       action={
-        <Tap label="Add a stroke" onClick={() => onSet([...(strokes ?? []), { color: "#000000", width: 4, ...(inside ? { side: "inside" as const } : {}) }])}>
+        <Tap label="Add a stroke" onClick={() => safeSet([...(strokes ?? []), { color: "#000000", width: 4, ...(inside ? { side: "inside" as const } : {}) }])}>
           <Plus className="h-3.5 w-3.5" />
         </Tap>
       }
@@ -1769,7 +1837,7 @@ export function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, te
       <ListRows
         what="stroke"
         items={strokes}
-        onSet={onSet}
+        onSet={safeSet}
         onRemove={(idx) => setMore((cur) => (cur === null ? null : cur === idx ? null : cur > idx ? cur - 1 : cur))}
         onMove={(from, to) =>
           setMore((cur) => {
@@ -1784,14 +1852,14 @@ export function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, te
           <div className="flex min-w-0 flex-1 flex-col gap-2">
             {/* its colour on a line of its own: beside the width and the settings there is no room left for the hex code */}
             <div className="flex">
-              <Colour alpha title="Stroke" value={s.color} colours={colours} onDropper={onDropper} onSet={(color, merge) => set({ ...s, color }, merge)} styled={{ style: s.colorStyle, onPick: (to) => set(styledPaint(s, to)) }} />
+              <Colour alpha title="Stroke" value={s.color} colours={colours} onDropper={safeDropper} onSet={(color, merge) => set({ ...s, color }, merge)} styled={{ style: s.colorStyle, onPick: (to) => set(styledPaint(s, to)) }} />
             </div>
             <div className="flex items-center gap-1">
               <div className="min-w-0 flex-1">
-                <Num label="≡" title="Stroke width" value={s.width} min={0} max={max} onLive={(n) => onLive(n === null || !strokes ? null : strokes.map((x, k) => (k === idx ? { ...x, width: n } : x)))} onCommit={(width) => set({ ...s, width })} />
+                <Num label="≡" title="Stroke width" value={s.width} min={0} max={max} onLive={(n) => safeLive(n === null || !strokes ? null : strokes.map((x, k) => (k === idx ? { ...x, width: n } : x)))} onCommit={(width) => set({ ...s, width })} />
               </div>
               {!text && (
-                <Tap label="Stroke settings" on={more === idx} onClick={() => setMore(more === idx ? null : idx)}>
+                <Tap label="Stroke settings" interactive on={more === idx} onClick={() => setMore(more === idx ? null : idx)}>
                   <SlidersHorizontal className="h-3.5 w-3.5" />
                 </Tap>
               )}
@@ -1801,6 +1869,7 @@ export function StrokeList({ strokes, colours, onSet, onLive, onDropper, max, te
         )}
       />
     </Section>
+    </LockedContext.Provider>
   );
 }
 

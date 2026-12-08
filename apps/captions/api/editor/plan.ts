@@ -1342,8 +1342,8 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
         if (span > source.dur && source.dur > 0) {
           // the source is shorter than the shot at its speed: slowed until it fits
           const k2 = (source.dur / span) * 0.999;
-          speed = r3(speed * k2);
-          ramp = ramp?.map((p) => ({ ...p, speed: r3(p.speed * k2) }));
+          speed = Math.max(0.05, r3(speed * k2));
+          ramp = ramp?.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * k2)) }));
           span = sourceSpan(dur, speed, ramp);
           slowed++;
         }

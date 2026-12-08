@@ -1,6 +1,7 @@
 import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../env";
+import { indexFrameworkDelete } from "../packs";
 
 /**
  * Where a writing rule or a framework applies (owner, 2026-11-16: "They should be shared across, however I should be able
@@ -78,8 +79,10 @@ export async function dropWorkspaceFromRules(workspace: string): Promise<void> {
   for (const kind of ["rules", "frameworks"] as const) {
     for (const { file, rec } of await records(kind)) {
       const next = rec && withoutWorkspace(rec, workspace);
-      if (next === "delete") await rm(file, { force: true });
-      else if (next) await writeFile(`${file}.tmp-${process.pid}`, JSON.stringify(next)).then(() => rename(`${file}.tmp-${process.pid}`, file));
+      if (next === "delete") {
+        await rm(file, { force: true });
+        if (kind === "frameworks" && rec) indexFrameworkDelete(rec.id);
+      } else if (next) await writeFile(`${file}.tmp-${process.pid}`, JSON.stringify(next)).then(() => rename(`${file}.tmp-${process.pid}`, file));
     }
   }
 }

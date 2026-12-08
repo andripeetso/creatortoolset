@@ -1076,7 +1076,7 @@ clipsApp.get("/:id/parts", async (c) => {
 clipsApp.post("/:id/parts/:partNumber", async (c) => {
   const id = c.req.param("id");
   if (!okId(id)) return c.json({ error: "Invalid part" }, 400);
-  return receivePart(c, partsDir(id), c.get("user"));
+  return receivePart(c, partsDir(id), c.get("user"), false, env.dataDir);
 });
 
 clipsApp.post("/:id/complete", async (c) => {
@@ -1090,7 +1090,7 @@ clipsApp.post("/:id/complete", async (c) => {
     return c.json({ error: "Not found" }, 404);
   }
   try {
-    await assembleParts(partsDir(id), recordingPath(id), state);
+    await assembleParts(partsDir(id), recordingPath(id), state, env.dataDir);
     const meta = await finishUpload(
       id,
       state.name,
@@ -1100,9 +1100,10 @@ clipsApp.post("/:id/complete", async (c) => {
     );
     return c.json(publicMeta(meta));
   } catch (e) {
+    const status = (e as { status?: number })?.status === 507 ? 507 : 400;
     return c.json(
       { error: e instanceof Error ? e.message : String(e) },
-      400,
+      status,
     );
   }
 });

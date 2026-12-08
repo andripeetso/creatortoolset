@@ -4,6 +4,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
+import { env } from "./env";
 import { requestBodyStream } from "./incoming";
 import { reserveUpload } from "./upload-reserve";
 
@@ -119,13 +120,21 @@ export async function writeBody(c: Context, dest: string) {
   );
 }
 
+function defaultDiskKey(target: string): string {
+  const dataRoot = path.resolve(env.dataDir);
+  const resolved = path.resolve(target);
+  const rel = path.relative(dataRoot, resolved);
+  if (!rel.startsWith("..") && !path.isAbsolute(rel)) return dataRoot;
+  return resolved;
+}
+
 /** POST <dir>/parts/:partNumber — the caller has checked the id. `fromState`: the sizes come from the upload, not the headers. */
 export async function receivePart(
   c: Context,
   dir: string,
   user: { username: string; role: string },
   fromState = false,
-  diskKey = dir,
+  diskKey?: string,
 ): Promise<Response> {
   const partNumber = Number(c.req.param("partNumber"));
   if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
@@ -150,8 +159,9 @@ export async function receivePart(
   if (partNumber > partCount(state.total, state.partSize)) {
     return c.json({ error: "Invalid part" }, 400);
   }
-  const key = diskKey || dir;
-  const reserve = reserveUpload({ diskKey: key, bytes: contentLength, freeBytes: await freeBytes(key) });
+  const key = diskKey || defaultDiskKey(dir);
+  const free = await freeBytes(key).catch(() => freeBytes(dir));
+  const reserve = reserveUpload({ diskKey: key, bytes: contentLength, freeBytes: free });
   if (!reserve.ok) {
     return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   }
@@ -179,7 +189,7 @@ export async function assembleParts(
   dir: string,
   dest: string,
   state: UploadState,
-  diskKey = path.dirname(dest),
+  diskKey?: string,
 ): Promise<void> {
   const count = partCount(state.total, state.partSize);
   for (let n = 1; n <= count; n++) {
@@ -192,7 +202,7 @@ export async function assembleParts(
   if (count === 1) {
     await rename(path.join(dir, "1"), dest);
   } else {
-    const key = diskKey || path.dirname(dest);
+    const key = diskKey || defaultDiskKey(path.dirname(dest));
     const free = await freeBytes(key).catch(() => freeBytes(dir));
     const reserve = reserveUpload({ diskKey: key, bytes: state.total, freeBytes: free });
     if (!reserve.ok) {

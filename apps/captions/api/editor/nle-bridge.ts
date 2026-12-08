@@ -5,11 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { jobTurn, type AuthVars } from "../auth";
 import { pageOfTurn, workspaceOfTurn } from "../assistant";
-import { env } from "../lib/env";
+import { env, hasTeam } from "../lib/env";
 import { pluginTimelinePages } from "../lib/plugin";
 import { announce } from "../lib/sync";
 import { currentWorkspaceId } from "../lib/workspace-scope";
-import { workspacePermissionsOf } from "../lib/workspaces";
+import { workspaceOf, workspacePermissionsOf } from "../lib/workspaces";
 import { mayChange } from "../users";
 
 // The chat's editor commands (mcp-tools/nle.ts) run on the page, never here: the timeline being edited is the one open in
@@ -230,7 +230,7 @@ nleBridgeApp.get("/page", async (c) => {
   if (!p) return c.json({ error: NOT_THERE }, 409);
   const user = c.get("user");
   const workspace = await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")));
-  const wsId = workspace ?? (await currentWorkspaceId(user));
+  const wsId = workspace ?? (await currentWorkspaceId(user)) ?? (hasTeam() ? workspaceOf(user.username)?.id : undefined);
   const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
   return c.json({
     edit: p.edit,
@@ -256,7 +256,8 @@ nleBridgeApp.post("/wait", async (c) => {
     const user = c.get("user");
     const wsId =
       (await workspaceOfTurn(user.username, jobTurn(c.req.header("authorization")))) ??
-      (await currentWorkspaceId(user));
+      (await currentWorkspaceId(user)) ??
+      (hasTeam() ? workspaceOf(user.username)?.id : undefined);
     const wsPerms = wsId ? workspacePermissionsOf(user.username, wsId) : null;
     if (!mayChange(user, "editor", wsPerms)) {
       return c.json({ error: "AI Editor is read-only for your account", code: "READ_ONLY" }, 403);

@@ -522,6 +522,42 @@ function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
   }
 }
 
+function isSqliteBusy(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { errcode?: number; errstr?: string; message?: string };
+  if (e.errcode === 5 || e.errcode === 6) return true;
+  const msg = `${e.errstr ?? ""} ${e.message ?? ""}`.toLowerCase();
+  return msg.includes("database is locked") || msg.includes("sqlite_busy");
+}
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      /* fallback */
+    }
+  }
+}
+
+function withBusyRetry<T>(fn: () => T, budgetMs = 5000): T {
+  const deadline = Date.now() + budgetMs;
+  let delay = 10;
+  for (;;) {
+    try {
+      return fn();
+    } catch (err) {
+      const remaining = deadline - Date.now();
+      if (!isSqliteBusy(err) || remaining <= 0) throw err;
+      const jitter = Math.floor(Math.random() * Math.min(delay, 25));
+      sleepSync(Math.min(delay + jitter, remaining));
+      delay = Math.min(delay * 2, 200);
+    }
+  }
+}
+
 function openClientsDb(target: string): DatabaseSync {
   mkdirSync(path.dirname(target), { recursive: true });
   const db = new DatabaseSync(target);
@@ -530,12 +566,26 @@ function openClientsDb(target: string): DatabaseSync {
   } catch {
     /* ignore on filesystems without POSIX permissions */
   }
-  db.exec("PRAGMA busy_timeout = 5000;");
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec(SCHEMA_SQL);
-  migrateLegacyJsonIfPresent(db, path.join(path.dirname(target), "clients.json"));
-  return db;
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    withBusyRetry(() => {
+      const mode = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
+      if (mode?.journal_mode?.toLowerCase() !== "wal") {
+        db.exec("PRAGMA journal_mode = WAL;");
+      }
+      db.exec("PRAGMA synchronous = NORMAL;");
+      db.exec(SCHEMA_SQL);
+    });
+    withBusyRetry(() => migrateLegacyJsonIfPresent(db, path.join(path.dirname(target), "clients.json")));
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 }
 
 function getDb(): DatabaseSync {

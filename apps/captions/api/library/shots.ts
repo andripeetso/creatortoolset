@@ -15,7 +15,7 @@ import { whoFor, workspaceOf } from "./describe";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { CUTS_BY_MODEL } from "./cuts";
 import { clock, FRAME_H, FRAME_W, lookPrompt, parseRated, pictureHash, readPicture, SHEET_STRETCHES, shotsOf, shouldUseSequentialDecode, STRETCH_COLS, STRETCH_FRAMES, stretchSheet, stretchSheetsSequential, type RatedLine } from "./look";
-import { ffmpegSlot } from "./media/run";
+import { ffmpegSlot, jobSignal } from "./media/run";
 import type { ProbeSummary } from "./media/probe";
 import { storeLines, storeStretches, stretchLevelOf, type StretchLine } from "./stretches";
 import { NeedsKey } from "./transcribe";
@@ -274,6 +274,7 @@ async function readAndKeep(db: DatabaseSync, versionId: string, file: string, p:
         await stretchSheetsSequential(file, found, p.duration, landscape, chunks.map((c) => c.out));
         decodedSequentially = true;
       } catch (e) {
+        if (jobSignal()?.aborted || (e instanceof Error && e.name === "AbortError")) throw e;
         console.warn("[library] sequential sheet decode failed, falling back to per-frame seek:", e instanceof Error ? e.message : e);
       }
     }

@@ -2,17 +2,23 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PlanEffect } from "../../contracts/edit-plan";
 import type { Item, Timeline } from "../../contracts/editor";
 import { ffmpegCommand } from "../ffmpeg-runtime";
+
+vi.mock("../library/media/run", async (real) => {
+  const m = await real<typeof import("../library/media/run")>();
+  return { ...m, ffmpeg: vi.fn(m.ffmpeg) };
+});
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
 mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "editor-plan-render-"));
 process.env.DATA_DIR = dir;
 
-const { atempo, dissolveJoinFilter, renderPlanPreview, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
+const { ffmpeg: ffmpegSpy } = await import("../library/media/run");
+const { atempo, dissolveJoinFilter, renderPlanPreview, safeStretchSpeed, sfxMix, stretchesOf, stretchFilter, TAIL, v2OverlayFilter } = await import("./plan-render");
 const { renderPreview, rendersOf } = await import("./preview");
 const { emptyTracks } = await import("./timeline");
 const { handCheck, NOT_RENDERED } = await import("../../src/lib/nle/check");
@@ -419,6 +425,66 @@ describe("a planned edit drawn", () => {
     expect(sg).toBeLessThan(35);
     expect(sb).toBeLessThan(35);
   }, 120_000);
+
+  it("clamps stretch speeds <= 0 or < 0.05 consistently across setpts, atempo, gainFilter, and srcOff in renderPlanPreview", async () => {
+    expect(safeStretchSpeed(0)).toBe(0.05);
+    expect(safeStretchSpeed(-0.5)).toBe(0.05);
+    expect(safeStretchSpeed(0.01)).toBe(0.05);
+    expect(safeStretchSpeed(Number.NaN)).toBe(1);
+    expect(safeStretchSpeed(0.5)).toBe(0.5);
+
+    const t = tl([
+      {
+        src: "game",
+        in: 0,
+        len: 12,
+        rec: 0,
+        link: "c1",
+        ramp: [
+          { t: 0, speed: 0 },
+          { t: 0.2, speed: -0.2 },
+          { t: 0.4, speed: 0.01 },
+        ],
+      },
+    ]);
+    t.tracks.A1.items = [
+      {
+        src: "game",
+        in: 0,
+        len: 12,
+        rec: 0,
+        link: "c1",
+        keys: { gain_db: [[0, 0, "linear"], [30, -12, "linear"]] },
+      } as unknown as Item,
+    ];
+    const out = path.join(dir, "clamped-speed.mp4");
+    vi.mocked(ffmpegSpy).mockClear();
+    await renderPlanPreview(t, { game, song }, out);
+    expect(Number(probe(out, "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"))).toBe(12);
+
+    const segCalls = vi.mocked(ffmpegSpy).mock.calls
+      .map(([args]) => args)
+      .filter((args) => args.includes("-af") && args.includes("-filter_complex"));
+    expect(segCalls.length).toBeGreaterThanOrEqual(2);
+
+    const expectedAtempo = atempo(0.05).join(",");
+    const ssValues: number[] = [];
+    for (const args of segCalls) {
+      const vf = args[args.indexOf("-filter_complex") + 1]!;
+      const af = args[args.indexOf("-af") + 1]!;
+      const ss = Number(args[args.indexOf("-ss") + 1]!);
+      ssValues.push(ss);
+      expect(vf).toContain("setpts=(PTS-STARTPTS)/0.05");
+      expect(af).toContain(expectedAtempo);
+      expect(af).toContain("t*1.5");
+    }
+    // srcOff advances by secs(s.frames) * 0.05 on every stretch (never stalls at 0 or goes negative)
+    expect(ssValues[0]).toBeCloseTo(0, 5);
+    for (let i = 1; i < ssValues.length; i++) {
+      expect(ssValues[i]!).toBeGreaterThan(ssValues[i - 1]!);
+    }
+    expect(ssValues[1]).toBeCloseTo(0.005, 5);
+  }, 60_000);
 });
 
 describe("the B-roll on V2 of a planned edit", () => {

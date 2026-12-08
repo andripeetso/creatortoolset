@@ -646,16 +646,26 @@ describe("Creator Toolset as a remote MCP server", () => {
     const { buildUploadCommand } = await import("./mcp");
 
     // Pure helper checks: POSIX quoting and Windows PowerShell single-quote escaping
-    const posix = buildUploadCommand("/Users/tiny/My's Video/clip.mov", 3, 1024, "https://tools.example.com/api/upload/tok");
+    const posix = buildUploadCommand("/Users/tiny/My's Video/clip.mov", 3, 1024, "https://tools.example.com/api/upload/tok'1");
     expect(posix.shell).toBe("sh");
     expect(posix.command).toContain("dd if='/Users/tiny/My'\\''s Video/clip.mov'");
+    expect(posix.command).toContain("'https://tools.example.com/api/upload/tok'\\''1'/\"$n\"");
     expect(posix.command).toContain("seq 1 3");
 
     const win = buildUploadCommand("C:\\Users\\Tiny\\My's Videos\\clip.mov", 2, 2048, "https://tools.example.com/api/upload/tok");
     expect(win.shell).toBe("powershell");
     expect(win.command).toContain("[System.IO.File]::OpenRead('C:\\Users\\Tiny\\My''s Videos\\clip.mov')");
+    expect(win.command).toContain("while ($read -lt $buf.Length) { $got=$fs.Read($buf,$read,$buf.Length-$read); if ($got -le 0) { break }; $read+=$got }");
+    expect(win.command).toContain("$chunk=New-Object byte[] $read; [Array]::Copy($buf,$chunk,$read)");
+    expect(win.command).not.toContain("$buf[0..($read-1)]");
     expect(win.command).toContain("Invoke-RestMethod -Method Put");
     expect(win.command).toContain("for ($n=1; $n -le 2; $n++)");
+
+    // Defense-in-depth rejection of control chars in both filePath and uploadUrlBase
+    for (const bad of ["a\nb", "a\rb", "a\0b"]) {
+      expect(() => buildUploadCommand(`/Users/tiny/${bad}.mov`, 1, 1024, "https://tools.example.com/api/upload/tok")).toThrow();
+      expect(() => buildUploadCommand("/Users/tiny/clip.mov", 1, 1024, `https://tools.example.com/api/upload/${bad}`)).toThrow();
+    }
 
     const winCurly = buildUploadCommand("C:\\Users\\Tiny\\Tiny\u2019s \u2018Reel\u2018\\clip.mov", 1, 1024, "https://tools.example.com/api/upload/tok");
     expect(winCurly.shell).toBe("powershell");
@@ -686,6 +696,47 @@ describe("Creator Toolset as a remote MCP server", () => {
     for (const badPath of ["/Users/tiny/a\nb.mov", "C:\\Users\\tiny\\a\rb.mov", "/Users/tiny/a\0b.mov"]) {
       const badRes = await callWith(site, "upload_file", { path: badPath, size: 500 });
       expect(badRes.error).toBe(true);
+    }
+  });
+
+  it("sanitizes multi-hop and untrusted X-Forwarded-Proto headers when building MCP origin", async () => {
+    const prevPublicOrigin = process.env.PUBLIC_ORIGIN;
+    delete process.env.PUBLIC_ORIGIN;
+    try {
+      const callWithProto = async (protoHeader: string) => {
+        const res = await app.request("/api/mcp", {
+          method: "POST",
+          headers: {
+            authorization: full,
+            "content-type": "application/json",
+            "x-forwarded-proto": protoHeader,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: ++id,
+            method: "tools/call",
+            params: { name: "upload_file", arguments: { path: "/Users/tiny/Movies/tiny_proto.mov", size: 500 } },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+        expect(body.result.isError).toBeUndefined();
+        return JSON.parse(body.result.content[0]!.text) as { command: string };
+      };
+
+      // Multi-hop header picks first token trimmed/lowercased
+      const multi = await callWithProto(" HTTPS , http ");
+      expect(multi.command).toContain("'https://localhost/api/upload/");
+
+      // Untrusted / injected proto falls back to request URL protocol (http)
+      for (const bad of ["javascript", "https;id", "https://evil.example#", "ftp, https"]) {
+        const fallback = await callWithProto(bad);
+        expect(fallback.command).toContain("'http://localhost/api/upload/");
+        expect(fallback.command).not.toContain(bad);
+      }
+    } finally {
+      if (prevPublicOrigin === undefined) delete process.env.PUBLIC_ORIGIN;
+      else process.env.PUBLIC_ORIGIN = prevPublicOrigin;
     }
   });
 

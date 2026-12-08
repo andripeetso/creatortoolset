@@ -29,13 +29,13 @@ vi.mock("../../api/lib/devices", async (real) => {
 const { Hono } = await import("hono");
 const { fileBlur, libraryDb, playOf } = await import("../../api/library/db");
 const { saveToLibrary } = await import("../../api/library/routes");
-const { default: plugin, autoJobs, outOf, queueVersion, resetAuto, sweep, AUTO_LIMITS } = await import("./plugin");
+const { default: plugin, autoJobs, initAutoStore, outOf, queueVersion, resetAuto, sweep, AUTO_LIMITS } = await import("./plugin");
 
 const dir = process.env.DATA_DIR;
 const autoDir = () => path.join(dir, "plugins", "blur-faces");
 const clearAutoStore = () => {
   for (const name of ["auto.json", "auto.json.bak", "auto.db", "auto.db-wal", "auto.db-shm"]) {
-    rmSync(path.join(autoDir(), name), { force: true });
+    rmSync(path.join(autoDir(), name), { recursive: true, force: true });
   }
 };
 const mac = { id: "mac-1", owner: "ana" };
@@ -669,6 +669,12 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
       }),
     );
 
+    // GET /auto before startup initAutoStore stays strictly read-only (does not create auto.db or migrate auto.json)
+    expect((await auto()).failed).toEqual([]);
+    expect(existsSync(dbPath)).toBe(false);
+    expect(existsSync(legacyPath)).toBe(true);
+
+    initAutoStore();
     const beforeRestart = await auto();
     expect(beforeRestart.pausedUntil).toBe(futurePause);
     expect(beforeRestart.failed).toEqual([{ versionId: vFailed, title: "Tiny take failed.mp4", error: "vision timed out" }]);
@@ -708,7 +714,10 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
       }),
     );
 
-    // Old array-format auto.json is discarded safely and backed up (startup sweep re-queues clips)
+    // Read-only GET does not mutate or archive auto.json; startup initAutoStore discards array-format safely and backs it up
+    expect((await auto()).failed).toEqual([]);
+    expect(existsSync(legacyPath)).toBe(true);
+    initAutoStore();
     expect((await auto()).failed).toEqual([]);
     expect(existsSync(legacyPath)).toBe(false);
     expect(existsSync(backupPath)).toBe(true);
@@ -726,6 +735,77 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
     expect(autoJobs.waits("ana", "mac-1")).toBe(true);
     const reclaimed = autoJobs.claim(mac);
     expect(reclaimed?.id).toBe(claimed!.id);
+  });
+
+  it("read paths do not mutate stale running jobs' state or tries across restarts", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    await settings({});
+    const v = await added("mp4");
+    expect(await queueVersion(event(v))).toBe(true);
+    const claimed = autoJobs.claim(mac);
+    expect(claimed).toBeTruthy();
+
+    // Simulate Mac offline and cold restart (handle closed)
+    macs.online = new Set();
+    await resetAuto();
+
+    // Read paths (GET /auto, waits, preparing) must NOT release or increment tries
+    expect((await auto()).running).toEqual([v]);
+    expect(autoJobs.waits("ana", "mac-1")).toBe(true);
+    expect(autoJobs.preparing("lib_a")).toContainEqual({ versionId: v, waiting: true });
+
+    const ro = new DatabaseSync(path.join(autoDir(), "auto.db"), { readOnly: true });
+    try {
+      const row = ro.prepare("SELECT state, tries FROM blur_auto_jobs WHERE version_id = ?").get(v) as { state: string; tries: number };
+      expect(row).toEqual({ state: "running", tries: 0 });
+    } finally {
+      ro.close();
+    }
+
+    // Startup initAutoStore releases the stale lease once
+    initAutoStore();
+    expect((await auto()).running).toEqual([]);
+  });
+
+  it("survives an auto.json.bak rename failure during migration without leaking or crash-looping", async () => {
+    await settings({});
+    const vFailed = await added("mp4");
+    const legacyPath = path.join(autoDir(), "auto.json");
+    const backupPath = path.join(autoDir(), "auto.json.bak");
+    mkdirSync(path.join(backupPath, "blocker"), { recursive: true });
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        next: 5,
+        jobs: {
+          [vFailed]: {
+            n: 2,
+            versionId: vFailed,
+            owner: "ana",
+            libraryId: "lib_a",
+            title: "Blocked backup.mp4",
+            kind: "video",
+            state: "failed",
+            mac: "mac-1",
+            out: "/Volumes/Tiny/Footage/Blurred",
+            since: 1_000,
+            tries: 3,
+            error: "migrated despite backup error",
+          },
+        },
+      }),
+    );
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(() => initAutoStore()).not.toThrow();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("failed to archive legacy auto.json"));
+    } finally {
+      warn.mockRestore();
+    }
+    expect((await auto()).failed).toEqual([{ versionId: vFailed, title: "Blocked backup.mp4", error: "migrated despite backup error" }]);
+    // Subsequent calls reuse the cached DB handle cleanly without throwing
+    expect(() => initAutoStore()).not.toThrow();
   });
 
   it("rejects stale answer() with 404 without deleting or overwriting a job whose lease was lost while awaiting AI", async () => {

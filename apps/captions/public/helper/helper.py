@@ -16,6 +16,10 @@ The road it speaks is the server's contracts/devices.ts (TRANSCRIBE_KIND, COPY_K
 lists need the standard library only: without the speech libraries the helper keeps copies and nothing else.
 """
 import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import importlib.util
 import json
@@ -1200,8 +1204,46 @@ class Folder:
         write_json(self.lock, {"device": self.device, "at": int(time.time())}, self.device)
 
     def _claim_open(self):
-        """Acquire a short-lived exclusive claim file (O_CREAT|O_EXCL) so concurrent writers serialize lease checks."""
+        """Acquire an exclusive non-blocking advisory lock on the claim file so concurrent writers serialize lease
+        checks without a stat-then-rename live-claim eviction race. Returns a release callback."""
         claim = f"{self.lock}.claim"
+        if fcntl is not None:
+            for _ in range(2):
+                fd = os.open(claim, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as e:
+                    os.close(fd)
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise RuntimeError("Another computer is writing to this folder now") from None
+                    raise
+                try:
+                    fd_st = os.fstat(fd)
+                    path_st = os.stat(claim)
+                    if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+                        os.close(fd)
+                        continue
+                except FileNotFoundError:
+                    os.close(fd)
+                    continue
+
+                def release():
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+                return release
+            raise RuntimeError("Another computer is writing to this folder now")
+
         for attempt in range(2):
             try:
                 fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1209,7 +1251,15 @@ class Folder:
                     ino = os.fstat(fd).st_ino
                 finally:
                     os.close(fd)
-                return claim, ino
+
+                def release_excl():
+                    try:
+                        if os.stat(claim).st_ino == ino:
+                            os.unlink(claim)
+                    except OSError:
+                        pass
+
+                return release_excl
             except FileExistsError:
                 try:
                     fresh = time.time() - os.stat(claim).st_mtime < LOCK_STALE_S
@@ -1232,7 +1282,7 @@ class Folder:
         """The folder as it is now (its st_dev), and its lease: taken atomically when absent, stale (its file untouched
         on the share for LOCK_STALE_S) or this computer's own; read back after it is written, and ours only if it names us."""
         self.dev = os.stat(self.root).st_dev
-        claim, ino = self._claim_open()
+        release_claim = self._claim_open()
         try:
             try:
                 fresh = time.time() - os.stat(self.lock).st_mtime < LOCK_STALE_S
@@ -1242,11 +1292,7 @@ class Folder:
                 raise RuntimeError("Another computer is writing to this folder now")
             self.write_lock()
         finally:
-            try:
-                if os.stat(claim).st_ino == ino:
-                    os.unlink(claim)
-            except OSError:
-                pass
+            release_claim()
         if self.holder() != self.device:
             raise Lost()
         self.held = True

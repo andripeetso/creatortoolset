@@ -236,14 +236,55 @@ export interface TranscodeInput {
 
 const TRANSCODE_IDLE_TIMEOUT_MS = 5 * 60_000;
 const TRANSCODE_HARD_TIMEOUT_MS = 2 * 60 * 60_000;
+const TRANSCODE_KILL_GRACE_MS = 1500;
 
-function transcodeProxy(
+/** Sends SIGTERM and escalates to SIGKILL after `graceMs` unless the child exits first. */
+export function terminateChild(
+  p: {
+    readonly exitCode: number | null;
+    readonly signalCode: NodeJS.Signals | null;
+    kill(signal?: NodeJS.Signals | number): boolean;
+    once(event: "exit" | "close", listener: () => void): unknown;
+  },
+  graceMs = TRANSCODE_KILL_GRACE_MS,
+): void {
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearKill = () => {
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+  p.once("exit", clearKill);
+  p.once("close", clearKill);
+  try {
+    p.kill("SIGTERM");
+    if (p.exitCode === null && p.signalCode === null) {
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        if (p.exitCode === null && p.signalCode === null) {
+          try {
+            p.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+        }
+      }, graceMs);
+      killTimer.unref?.();
+    }
+  } catch {
+    clearKill();
+  }
+}
+
+export function transcodeProxy(
   src: string,
   out: string,
   duration: number,
   fps: number,
   onProgress?: (f: number) => void,
   signal?: AbortSignal,
+  killGraceMs = TRANSCODE_KILL_GRACE_MS,
 ): Promise<void> {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
   const gop = String(Math.max(15, Math.round(fps || 30)));
@@ -270,31 +311,16 @@ function transcodeProxy(
         let settled = false;
         let idleTimer: ReturnType<typeof setTimeout> | null = null;
         let hardTimer: ReturnType<typeof setTimeout> | null = null;
-        let killTimer: ReturnType<typeof setTimeout> | null = null;
 
         const clearTimers = () => {
           if (idleTimer) clearTimeout(idleTimer);
           if (hardTimer) clearTimeout(hardTimer);
-          if (killTimer) clearTimeout(killTimer);
-          idleTimer = hardTimer = killTimer = null;
+          idleTimer = hardTimer = null;
         };
 
         const killChild = (reason: Error) => {
-          try {
-            p.kill("SIGTERM");
-            killTimer = setTimeout(() => {
-              if (p.exitCode === null && p.signalCode === null) {
-                try {
-                  p.kill("SIGKILL");
-                } catch {
-                  /* already exited */
-                }
-              }
-            }, 1500);
-            killTimer.unref?.();
-          } catch {
-            /* already exited */
-          }
+          if (settled) return;
+          terminateChild(p, killGraceMs);
           finish(() => reject(reason));
         };
 

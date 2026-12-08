@@ -101,7 +101,15 @@ export function rendersOf(_tl: Timeline): Renders {
 const r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 
 /** A clip's fade as an ffmpeg filter over one piece of it: the piece starts `k` frames into the clip (negative when head-padded) and is `frames` long. */
-export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: number, frames: number, fps: number, sound = false, alpha = false): string[] {
+export function fadeFilter(
+  it: Pick<Item, "len" | "fade_in" | "fade_out">,
+  k: number,
+  frames: number,
+  fps: number,
+  sound = false,
+  alpha = false,
+  opts?: { omitTrailingFps?: boolean },
+): string[] {
   const out: string[] = [];
   const fi = it.fade_in ?? 0;
   const fo = it.fade_out ?? 0;
@@ -125,6 +133,8 @@ export function fadeFilter(it: Pick<Item, "len" | "fade_in" | "fade_out">, k: nu
     }
     if (sound) {
       out.push("asetpts=PTS-STARTPTS");
+    } else if (opts?.omitTrailingFps) {
+      out.push("setpts=PTS-STARTPTS");
     } else {
       const [num, den] = frameDuration(fps);
       // fps after setpts: ffmpeg 7.1+ CFR mode drops frames when setpts strips frame duration
@@ -634,7 +644,11 @@ export function buildVisualChain(
     ? `(H-h)/2-(${tiltExpr})*${r4(k)}+(${r4(cropShiftY)})*(${zoomExpr})`
     : `(H-h)/2-(${tiltExpr})*${r4(k)}`;
 
-  const fadeTail = opts.fadeArgs?.length ? `,${opts.fadeArgs.join(",")}` : "";
+  // tpad + fps immediately follow fadeTail below; omit any redundant trailing fps from mid-fade setpts
+  // so fps never drops the real final frame before tpad clones it.
+  const redundantFps = `setpts=PTS-STARTPTS,fps=${den}/${num}`;
+  const cleanFades = opts.fadeArgs?.map((arg) => (arg === redundantFps ? "setpts=PTS-STARTPTS" : arg));
+  const fadeTail = cleanFades?.length ? `,${cleanFades.join(",")}` : "";
   const outFmt = opts.clear ? "yuva420p" : "yuv420p";
   return [
     `color=c=${opts.clear ? "black@0" : "black"}:s=${PW}x${PH}:r=${den}/${num},format=${outFmt},trim=end_frame=${opts.frames}[${bgLabel}]`,
@@ -1112,8 +1126,9 @@ export async function renderPreview(
             fade_in: p.transFromPrev ? 0 : v.fade_in,
             fade_out: p.tailPad > 0 ? 0 : v.fade_out,
           };
-          const vFades = fadeFilter(fadeItem, effAt - v.rec, effFrames, tl.fps);
-          if (hasDynamicSpatialKeys(v)) {
+          const vKeyed = hasDynamicSpatialKeys(v);
+          const vFades = fadeFilter(fadeItem, effAt - v.rec, effFrames, tl.fps, false, false, { omitTrailingFps: vKeyed });
+          if (vKeyed) {
             chains.push(
               ...buildVisualChain(`${vInIdx}:v`, baseTarget, tl, v, {
                 prep: vPrep,
@@ -1172,9 +1187,10 @@ export async function renderPreview(
               : overSpeed !== 1
                 ? `setpts=(PTS-STARTPTS)/${overSpeed}`
                 : "setpts=PTS-STARTPTS";
-            const overFades = fadeFilter(over, effAt - over.rec, effFrames, tl.fps, false, true);
+            const overKeyed = hasDynamicSpatialKeys(over);
+            const overFades = fadeFilter(over, effAt - over.rec, effFrames, tl.fps, false, true, { omitTrailingFps: overKeyed });
             const oLabel = `o_${pi}_${oi}`;
-            if (hasDynamicSpatialKeys(over)) {
+            if (overKeyed) {
               chains.push(
                 ...buildVisualChain(`${oInIdx}:v`, oLabel, tl, over, {
                   prep: overPrep,

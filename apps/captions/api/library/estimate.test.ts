@@ -46,7 +46,7 @@ const {
   transcriptionRatePerMinute,
 } = await import("./estimate");
 const { DESCRIBE_LABEL, describeSlot } = await import("./describe");
-const { holdForLimit, releaseLimit, tick } = await import("./worker");
+const { holdForLimit, recordJobEstimateSamples, releaseLimit, tick } = await import("./worker");
 const { watchUsdPerHour } = await import("./timeline");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -923,6 +923,131 @@ describe("Wave 4 estimate accuracy fixes", () => {
       clearEstimateState();
     }
   });
+
+  it("preserves the 60s runEnded grace window and clears stale disk state when a toCome-only run finishes after restart", async () => {
+    const { readFileSync, statSync } = await import("node:fs");
+    const statePath = path.join(dir, "library", "estimate-state.json");
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    clearEstimateState();
+    watchedFolders.set("lib_w4", new Set(["/Volumes/Card/TinyAcrobatics"]));
+    folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobatics", { files: 2, adding: 2 });
+    try {
+      // Active toCome-only run writes { versions: [], since } to disk
+      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 2, left: 2, share: 0 });
+      const beforeRestart = JSON.parse(readFileSync(statePath, "utf8")) as {
+        runs: Record<string, { versions: string[]; since?: number; ended?: number }>;
+      };
+      expect(beforeRestart.runs.lib_w4?.versions).toEqual([]);
+      expect(typeof beforeRestart.runs.lib_w4?.since).toBe("number");
+      expect(beforeRestart.runs.lib_w4?.ended).toBeUndefined();
+
+      // Restart clears in-memory runs/madeRuns; only runSince hydrates for a toCome-only run
+      reloadEstimateState();
+
+      // Incoming clips finish before any jobs appear -> left drops to 0
+      folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobatics", { files: 2, adding: 0 });
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0, share: 0 });
+
+      const afterEnd = JSON.parse(readFileSync(statePath, "utf8")) as {
+        runs: Record<string, { versions: string[]; since?: number; ended?: number }>;
+      };
+      expect(afterEnd.runs.lib_w4?.since).toBeUndefined();
+      expect(typeof afterEnd.runs.lib_w4?.ended).toBe("number");
+
+      // Repeated idle polls must not write to disk again
+      const savedAfterEnd = readFileSync(statePath, "utf8");
+      const mtimeAfterEnd = statSync(statePath).mtimeMs;
+      await new Promise((r) => setTimeout(r, 25));
+      expect(await progress("lib_w4", "local")).toMatchObject({ left: 0, clips: 0 });
+      expect(readFileSync(statePath, "utf8")).toBe(savedAfterEnd);
+      expect(statSync(statePath).mtimeMs).toBe(mtimeAfterEnd);
+
+      // A clip starting right after retains the 60s grace window anchored at runEnded
+      const endedAt = afterEnd.runs.lib_w4!.ended!;
+      enqueueJob(d, "lib_w4", "wv1", "probe", "local");
+      d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE library_id = 'lib_w4' AND version_id = 'wv1' AND kind = 'probe'").run(endedAt + 5);
+      enqueueJob(d, "lib_w4", "wv1", "thumb", "local");
+      expect((await progress("lib_w4", "local")).share).toBeCloseTo(0.5, 5);
+    } finally {
+      folderWalks.clear();
+      watchedFolders.clear();
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      clearEstimateState();
+    }
+  });
+
+  it("persists learned pace, lookPace, and AI cost samples from completed worker jobs across restarts", async () => {
+    const { recordUsage } = await import("../lib/mac-claude");
+    const { LOOK_LABEL } = await import("./shots");
+    clearEstimateState();
+    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+    d.prepare("DELETE FROM transcripts WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
+    d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
+    try {
+      const since = Date.now() - 2 * 3_600_000;
+      const doneRow = (versionId: string, kind: string, startedAt: number, doneAt: number, claim: string) => {
+        const res = d
+          .prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at, claim_id) VALUES ('lib_w4', ?, ?, 'done', 'local', ?, ?, ?)")
+          .run(versionId, kind, startedAt, doneAt, claim);
+        return { id: Number(res.lastInsertRowid), kind, version_id: versionId, claim_id: claim };
+      };
+
+      // 3 deepgram transcribe completions (7s each) + 3 look completions (30s for 60s video => 0.5 s/s) + 3 describe provider completions (14s + $0.08 each)
+      for (const [idx, v] of (["wv1", "wv2", "wv3"] as const).entries()) {
+        d.prepare("INSERT INTO transcripts (version_id, provider, language, text, segments, created_at) VALUES (?, 'deepgram', 'en', '', '[]', 1)").run(v);
+        await recordJobEstimateSamples(d, doneRow(v, "transcribe", 10_000 + idx * 1000, 17_000 + idx * 1000, `c-tr-${idx}`));
+
+        const lookBefore = new Map<string, { calls: number; usd: number }>([
+          [LOOK_LABEL, { calls: 0, usd: 0 }],
+          [`${LOOK_LABEL} (API)`, { calls: 0, usd: 0 }],
+        ]);
+        await recordJobEstimateSamples(d, doneRow(v, "look", 20_000, 50_000, `c-lk-${idx}`), lookBefore, since);
+
+        d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES (?, 'ai', 'clip', 'mac-instance', 1)").run(v);
+        const descBefore = new Map<string, { calls: number; usd: number }>([
+          [DESCRIBE_LABEL, { calls: idx, usd: idx * 0.08 }],
+          [`${DESCRIBE_LABEL} (API)`, { calls: 0, usd: 0 }],
+        ]);
+        await recordUsage(DESCRIBE_LABEL, { tokens: 100, costUsd: 0.08 });
+        await recordJobEstimateSamples(d, doneRow(v, "describe", 30_000, 44_000, `c-ds-${idx}`), descBefore, since);
+      }
+
+      // Verify estimate-state.json recorded all three learned sample types on disk
+      const { readFileSync } = await import("node:fs");
+      const saved = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
+        learned: {
+          pace: Record<string, { samples: number[] }>;
+          lookPace?: { samples: number[] };
+          cost: Record<string, { samples: number[] }>;
+        };
+      };
+      expect(saved.learned.pace[paceMetricKey("transcribe", { table: "transcripts", provider: "deepgram" })]?.samples).toEqual([7, 7, 7]);
+      expect(saved.learned.pace[paceMetricKey("describe", { table: "descriptions", provider: "anthropic", not: true })]?.samples).toEqual([14, 14, 14]);
+      expect(saved.learned.lookPace?.samples).toEqual([0.5, 0.5, 0.5]);
+      expect(saved.learned.cost[DESCRIBE_LABEL]?.samples.length).toBe(3);
+      for (const s of saved.learned.cost[DESCRIBE_LABEL]!.samples) expect(s).toBeCloseTo(0.08, 6);
+
+      // Remove DB rows and simulate server restart so estimate() must rely on persisted learned samples
+      d.prepare("DELETE FROM jobs WHERE kind IN ('transcribe', 'look', 'describe')").run();
+      d.prepare("DELETE FROM transcripts").run();
+      d.prepare("DELETE FROM descriptions").run();
+      reloadEstimateState();
+
+      const est = await estimate("lib_w4", "local", { clips: 8, bytes: 8 * 30_000_000 });
+      expect(est.steps.find((s) => s.step === "transcript")).toMatchObject({ route: "deepgram", measured: true });
+      expect(est.steps.find((s) => s.step === "transcript")!.seconds).toBeCloseTo(7, 4);
+      expect(est.steps.find((s) => s.step === "describe")!.seconds).toBeCloseTo((8 * 14) / 3, 4);
+      expect(est.steps.find((s) => s.step === "describe")!.usd).toBeCloseTo(8 * 0.08, 4);
+      // lookPace = 0.5 s/video-s -> 8 clips * 60s * 0.5 / min(3, 8) = 80s
+      expect(est.steps.find((s) => s.step === "look")!.seconds).toBeCloseTo((8 * 60 * 0.5) / 3, 4);
+    } finally {
+      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
+      d.prepare("DELETE FROM transcripts WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
+      d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2', 'wv3')").run();
+      clearEstimateState();
+    }
+  });
 });
+
 
 

@@ -639,5 +639,38 @@ describe("the lanes' pick", () => {
       d.prepare("DELETE FROM jobs WHERE version_id LIKE 'ver_bulk_%'").run();
     }
   });
+
+  it("persists learned pace samples to estimate-state.json when worker jobs finish", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { clearEstimateState } = await import("./estimate");
+    clearEstimateState();
+    madeThumb.jpeg = jpegOf(16, 9);
+    const srcFile = path.join(dir, "sample-thumb-src.mp4");
+    writeFileSync(srcFile, "fake");
+    await blobs.put("libraries/lib_a/v/ver_est/src.mp4", srcFile);
+    d.prepare("INSERT OR REPLACE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_est', 'lib_a', 'video', 'clip', 'ver_est', 'local', 1)").run();
+    d.prepare(
+      `INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, probe, state, created_by, created_at)
+       VALUES ('ver_est', 'ast_est', 1, 'libraries/lib_a/v/ver_est/src.mp4', 4, 'sha_est', '{"duration":10,"vcodec":"h264"}', 'processing', 'local', 1)`,
+    ).run();
+    try {
+      enqueueJob(d, "lib_a", "ver_est", "thumb", "local");
+      const started = Date.now() - 2000;
+      expect(await tick(started, ["thumb"])).toBe(true);
+      const state = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
+        learned: { pace: Record<string, { samples: number[] }> };
+      };
+      expect(state.learned.pace.thumb?.samples.length).toBe(1);
+      expect(state.learned.pace.thumb!.samples[0]!).toBeGreaterThanOrEqual(1.9);
+    } finally {
+      madeThumb.jpeg = null;
+      d.prepare("DELETE FROM derivatives WHERE version_id = 'ver_est'").run();
+      d.prepare("DELETE FROM jobs WHERE version_id = 'ver_est'").run();
+      d.prepare("DELETE FROM asset_versions WHERE id = 'ver_est'").run();
+      d.prepare("DELETE FROM assets WHERE id = 'ast_est'").run();
+      clearEstimateState();
+    }
+  });
 });
+
 

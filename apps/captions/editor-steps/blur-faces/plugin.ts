@@ -418,11 +418,17 @@ function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
     throw err;
   }
   const backup = autoBackupFile();
-  renameSync(legacyPath, backup);
   try {
-    chmodSync(backup, 0o600);
-  } catch {
-    /* ignore on filesystems without POSIX permissions */
+    renameSync(legacyPath, backup);
+    try {
+      chmodSync(backup, 0o600);
+    } catch {
+      /* ignore on filesystems without POSIX permissions */
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn(`[blur-faces] failed to archive legacy auto.json: ${(err as Error).message}`);
+    }
   }
 }
 
@@ -449,12 +455,38 @@ function autoDb(): DatabaseSync {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec(AUTO_DB_SCHEMA);
-    migrateLegacyAutoJsonIfPresent(db);
-    releaseStale(Date.now(), db);
     autoDbHandle = db;
     autoDbPath = target;
+    migrateLegacyAutoJsonIfPresent(db);
   }
   return autoDbHandle;
+}
+
+/** Runs read-only SQLite queries against auto.db without creating, migrating, or mutating the database. */
+function withAutoReadDb<T>(fn: (db: DatabaseSync) => T, fallback: T): T {
+  const target = autoDbFile();
+  if (autoDbHandle && autoDbPath === target) {
+    return fn(autoDbHandle);
+  }
+  if (!existsSync(target)) return fallback;
+  const ro = new DatabaseSync(target, { readOnly: true });
+  try {
+    return fn(ro);
+  } catch {
+    return fallback;
+  } finally {
+    try {
+      ro.close();
+    } catch {
+      /* already closed */
+    }
+  }
+}
+
+/** Startup initializer: opens auto.db, migrates legacy auto.json if present, and releases stale running leases. */
+export function initAutoStore(): void {
+  const db = autoDb();
+  releaseStale(Date.now(), db);
 }
 
 const getAutoJob = (versionId: string): AutoJob | undefined => {
@@ -532,10 +564,11 @@ const updateHeldAutoJob = (j: AutoJob, expectedDevice: string): boolean => {
   return Number(res.changes) > 0;
 };
 
-const pausedUntil = (owner: string, now = Date.now()) => {
-  const row = autoDb().prepare("SELECT until FROM blur_auto_paused WHERE owner = ?").get(owner) as { until: number } | undefined;
-  return row && row.until > now ? row.until : undefined;
-};
+const pausedUntil = (owner: string, now = Date.now()) =>
+  withAutoReadDb((db) => {
+    const row = db.prepare("SELECT until FROM blur_auto_paused WHERE owner = ?").get(owner) as { until: number } | undefined;
+    return row && row.until > now ? row.until : undefined;
+  }, undefined);
 
 const setPaused = (owner: string, until: number | null) => {
   const db = autoDb();
@@ -743,19 +776,20 @@ export const autoJobs = {
   waits: (owner: string, device: string) => {
     if (!ready(owner)) return false;
     const now = Date.now();
-    const db = autoDb();
-    if (
-      db
-        .prepare("SELECT 1 FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) LIMIT 1")
-        .get(owner, device, now)
-    ) {
-      return true;
-    }
-    // Read-only check: a stale running job that claim() would re-queue (without exhausting tries) still wakes the Mac.
-    const running = (
-      db.prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? AND state = 'running' AND mac = ?").all(owner, device) as unknown as AutoJobRow[]
-    ).map(rowToJob);
-    return running.some((j) => !(isOnline(j.device ?? "") && now - j.since < AUTO_LIMITS.holdMs) && j.tries + 1 < AUTO_LIMITS.tries);
+    return withAutoReadDb((db) => {
+      if (
+        db
+          .prepare("SELECT 1 FROM blur_auto_jobs WHERE owner = ? AND state = 'queued' AND mac = ? AND (away_until IS NULL OR away_until <= ?) LIMIT 1")
+          .get(owner, device, now)
+      ) {
+        return true;
+      }
+      // Read-only check: a stale running job that claim() would re-queue (without exhausting tries) still wakes the Mac.
+      const running = (
+        db.prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? AND state = 'running' AND mac = ?").all(owner, device) as unknown as AutoJobRow[]
+      ).map(rowToJob);
+      return running.some((j) => !(isOnline(j.device ?? "") && now - j.since < AUTO_LIMITS.holdMs) && j.tries + 1 < AUTO_LIMITS.tries);
+    }, false);
   },
   // a file its Mac is blurring, or will take now: not one on a Mac that is offline, paused or without an AI provider
   // (a running job's Mac gone to sleep is not counted either: nothing releases it until a computer asks for work)
@@ -765,9 +799,10 @@ export const autoJobs = {
     const isReady = (owner: string) => ok.get(owner) ?? ok.set(owner, ready(owner)).get(owner)!;
     const why = new Map<string, ReturnType<typeof notReady>>();
     const out: { versionId: string; running?: true; waiting?: true; failed?: true; error?: string; why?: string; href?: string }[] = [];
-    const rows = (
-      autoDb().prepare("SELECT * FROM blur_auto_jobs WHERE library_id = ? ORDER BY n ASC").all(libraryId) as unknown as AutoJobRow[]
-    ).map(rowToJob);
+    const rows = withAutoReadDb(
+      (db) => (db.prepare("SELECT * FROM blur_auto_jobs WHERE library_id = ? ORDER BY n ASC").all(libraryId) as unknown as AutoJobRow[]).map(rowToJob),
+      [],
+    );
     for (const j of rows) {
       if (j.state === "failed") out.push({ versionId: j.versionId, failed: true, ...(j.error ? { error: j.error } : {}) });
       else if (!isReady(j.owner)) {
@@ -910,9 +945,10 @@ export async function sweep(): Promise<number> {
 
 routes.get("/auto", async (c) => {
   const user = c.get("user").username;
-  const mine = (
-    autoDb().prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? ORDER BY n ASC").all(user) as unknown as AutoJobRow[]
-  ).map(rowToJob);
+  const mine = withAutoReadDb(
+    (db) => (db.prepare("SELECT * FROM blur_auto_jobs WHERE owner = ? ORDER BY n ASC").all(user) as unknown as AutoJobRow[]).map(rowToJob),
+    [],
+  );
   const until = pausedUntil(user);
   return c.json({
     ...(await autoCan(user, await currentWorkspaceId(c.get("user")))),
@@ -985,6 +1021,7 @@ const faceBlur = definePlugin({
   routes,
   deviceJobs: [autoJobs],
   start: () => {
+    initAutoStore();
     const queue = (e: { libraryId: string; versionId: string; owner: string }) => void queueVersion(e).catch((err: unknown) => console.warn(`[blur-faces] ${(err as Error).message}`));
     onEvent("library.version.probed", queue);
     onEvent("library.version.blur", queue);
@@ -994,7 +1031,7 @@ const faceBlur = definePlugin({
     // off for files added days later, and nothing said so
     onEvent("library.stopped", ({ libraryId, by }) =>
       by === (libraryAccount(libraryId) ?? by) &&
-      !!autoDb().prepare("SELECT 1 FROM blur_auto_jobs WHERE library_id = ? AND state <> 'failed' LIMIT 1").get(libraryId)
+      withAutoReadDb((db) => !!db.prepare("SELECT 1 FROM blur_auto_jobs WHERE library_id = ? AND state <> 'failed' LIMIT 1").get(libraryId), false)
         ? setHeld(by, true)
         : undefined,
     );

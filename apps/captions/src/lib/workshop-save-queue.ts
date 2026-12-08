@@ -3,9 +3,18 @@
  * so each save waits for the previous save to finish and advance its `base` before sending.
  * Saves for different pieces run independently.
  */
-export interface PieceSaveQueue {
-  /** Enqueues `run` behind any in-flight or queued save for `docId`. */
-  enqueue(docId: string, run: () => Promise<boolean>): Promise<boolean>;
+export interface PieceSaveQueue<TBase = unknown> {
+  /**
+   * Enqueues `run` behind any in-flight or queued save for `docId`.
+   * When `initialBase` is provided and no base is currently tracked for `docId`, it seeds the base
+   * passed to `run` until all queued saves for `docId` finish. Call `advanceBase` inside `run`
+   * after a successful save to chain its revision to any save queued behind it.
+   */
+  enqueue(
+    docId: string,
+    run: (base: TBase | undefined, advanceBase: (next: TBase) => void) => Promise<boolean>,
+    initialBase?: TBase,
+  ): Promise<boolean>;
   /** Number of queued + in-flight saves for `docId`. */
   pendingCount(docId: string): number;
   /** Total queued + in-flight saves across all pieces. */
@@ -14,26 +23,40 @@ export interface PieceSaveQueue {
   whenIdle(docId?: string): Promise<boolean>;
 }
 
-export function createPieceSaveQueue(): PieceSaveQueue {
+export function createPieceSaveQueue<TBase = unknown>(): PieceSaveQueue<TBase> {
   const tails = new Map<string, Promise<boolean>>();
   const counts = new Map<string, number>();
+  const bases = new Map<string, TBase>();
 
-  const enqueue = (docId: string, run: () => Promise<boolean>): Promise<boolean> => {
+  const enqueue = (
+    docId: string,
+    run: (base: TBase | undefined, advanceBase: (next: TBase) => void) => Promise<boolean>,
+    initialBase?: TBase,
+  ): Promise<boolean> => {
     counts.set(docId, (counts.get(docId) ?? 0) + 1);
+    if (!bases.has(docId) && initialBase !== undefined) bases.set(docId, initialBase);
+    const invoke = () =>
+      run(bases.get(docId), (nextBase) => {
+        bases.set(docId, nextBase);
+      });
     const prev = tails.get(docId);
     const started = prev
-      ? prev.catch(() => false).then(() => run())
+      ? prev.catch(() => false).then(invoke)
       : new Promise<boolean>((resolve, reject) => {
           try {
-            run().then(resolve, reject);
+            invoke().then(resolve, reject);
           } catch (e) {
             reject(e);
           }
         });
     const next = started.finally(() => {
       const left = (counts.get(docId) ?? 1) - 1;
-      if (left <= 0) counts.delete(docId);
-      else counts.set(docId, left);
+      if (left <= 0) {
+        counts.delete(docId);
+        bases.delete(docId);
+      } else {
+        counts.set(docId, left);
+      }
       if (tails.get(docId) === next) tails.delete(docId);
     });
     tails.set(docId, next);

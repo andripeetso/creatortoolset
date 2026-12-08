@@ -859,4 +859,30 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     expect(zoomFx.at).toBeCloseTo(second.dur * 0.5, 2);
     expect(zoomFx.at + zoomFx.dur).toBeCloseTo(second.dur, 2);
   });
+
+  it("floors slowed speed and ramp points at 0.05 in repairPlan on extreme slowdown", () => {
+    const shortIdx: FootageIndex = {
+      sources: [
+        { id: "ver_tiny", title: "Tiny Acrobatics blip", dur: 0.05, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 0.05, motion: 0.5 }] },
+        { id: "ver_long", title: "Tiny Acrobatics main", dur: 20, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 20, motion: 0.5 }] },
+      ],
+    };
+    const { plan } = repairPlan(
+      {
+        lead: "sources",
+        shots: [
+          { src: "ver_tiny", in: 0, dur: 6, speed: 1 },
+          { src: "ver_tiny", in: 0, dur: 6, ramp: [{ t: 0, speed: 0.5 }, { t: 6, speed: 1.5 }] },
+        ],
+      },
+      ctx({ index: shortIdx, song: undefined }),
+    );
+    expect(plan.shots.length).toBeGreaterThanOrEqual(2);
+    for (const s of plan.shots) {
+      expect(s.speed ?? 1).toBeGreaterThanOrEqual(0.05);
+      if (s.ramp) {
+        expect(s.ramp.every((p) => p.speed >= 0.05)).toBe(true);
+      }
+    }
+  });
 });

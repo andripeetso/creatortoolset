@@ -7,9 +7,11 @@ import path from "node:path";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
 
 /** The abort signal of the job a call runs for (withSignal): every process spawnKillable starts under it dies with it. */
-const jobSignal = new AsyncLocalStorage<AbortSignal>();
+const jobSignalStore = new AsyncLocalStorage<AbortSignal>();
+/** Returns the active job AbortSignal from withSignal(), or undefined when none is bound. */
+export const jobSignal = (): AbortSignal | undefined => jobSignalStore.getStore();
 /** Runs `work` with `signal` as its job's: a process it starts (ffmpeg, ffprobe) is killed when the signal aborts. */
-export const withSignal = <T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> => jobSignal.run(signal, work);
+export const withSignal = <T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> => jobSignalStore.run(signal, work);
 
 /** The processes spawnKillable started that are still alive. */
 const alive = new Set<ChildProcessWithoutNullStreams>();
@@ -20,7 +22,7 @@ const KILL_AFTER_MS = 5000;
  * Throws at once when the signal already aborted, so a job taken back between two steps starts no next one.
  */
 export function spawnKillable(cmd: string, args: string[]): ChildProcessWithoutNullStreams {
-  const signal = jobSignal.getStore();
+  const signal = jobSignalStore.getStore();
   signal?.throwIfAborted();
   const p = spawn(cmd, args);
   alive.add(p);
@@ -171,7 +173,7 @@ export function runMediaBuffer(args: string[], opts?: { soon?: boolean; timeoutM
   return ffmpegSlot(async () => {
     if (!timeoutMs || timeoutMs <= 0) return exec();
     const ac = new AbortController();
-    const parentSignal = jobSignal.getStore();
+    const parentSignal = jobSignalStore.getStore();
     const onParentAbort = () => ac.abort(parentSignal?.reason);
     if (parentSignal) {
       if (parentSignal.aborted) ac.abort(parentSignal.reason);

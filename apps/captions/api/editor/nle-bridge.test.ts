@@ -471,4 +471,63 @@ describe("SQLite-backed NLE bridge queue", () => {
       await app.request("/api/assistant/stop", json({ reply: replyId }, { cookie: viewerCookie }));
     }
   });
+
+  it("enforces team-level read-only permissions via team fallback when the member has no Workshop brand project", async () => {
+    const { addMember, createWorkspace, updateMember } = await import("../lib/workspaces");
+    const { currentWorkspaceId } = await import("../lib/workspace-scope");
+    const { sessionOf } = await import("../auth");
+    const { hasTeam } = await import("../lib/env");
+
+    expect(hasTeam()).toBe(true);
+    const owner = createUser("nle-team-owner", "password1");
+    const teamWs = createWorkspace(owner.username, "Tiny Acrobatics No-Brand Team");
+    const member = createUser("nle-team-ro", "password1");
+    addMember(teamWs, member.username);
+    updateMember(teamWs, member.username, "owner", { rbacRole: "viewer" });
+
+    // Confirm no Workshop brand project exists for this member so currentWorkspaceId is undefined
+    expect(await currentWorkspaceId(sessionOf(member))).toBeUndefined();
+
+    const memberMac = pairDevice(member.username, "Team RO Mac");
+    await saveSettings(
+      { ...structuredClone(DEFAULT_SETTINGS), instances: [{ id: "claude", driver: "claude", name: "Claude", enabled: true, device: memberMac.device.id }] },
+      member.username,
+    );
+
+    const memberCookie = (
+      await app.request("/api/auth/login", json({ username: member.username, password: "password1" }))
+    ).headers
+      .get("set-cookie")!
+      .split(";")[0]!;
+
+    const { id: chatId } = (await (
+      await app.request("/api/assistant/chats", { method: "POST", headers: { cookie: memberCookie } })
+    ).json()) as { id: string };
+    const sent = await app.request(
+      `/api/assistant/chats/${chatId}/turn`,
+      json({ text: "Check timeline", context: { path: "/editor/edit-team-1/v1", title: "Editor", client: CLIENT } }, { cookie: memberCookie }),
+    );
+    expect(sent.status).toBe(202);
+    const chat = (await (await app.request(`/api/assistant/chats/${chatId}`, { headers: { cookie: memberCookie } })).json()) as {
+      messages: Array<{ id: string }>;
+    };
+    const replyId = chat.messages.at(-1)!.id;
+    const memberToken = `Bearer ${mintJobToken(member.username, replyId)}`;
+    try {
+      const pageRes = await app.request("/api/editor/nle/page", {
+        headers: { cookie: memberCookie, authorization: memberToken },
+      });
+      expect(pageRes.status).toBe(200);
+      expect(await pageRes.json()).toMatchObject({ edit: "edit-team-1", draft: "v1", canEdit: false });
+
+      const runRes = await app.request(
+        "/api/editor/nle/wait",
+        json({ kind: "run", commands: [{ id: "start" }] }, { cookie: memberCookie, authorization: memberToken }),
+      );
+      expect(runRes.status).toBe(403);
+      expect(await runRes.json()).toMatchObject({ code: "READ_ONLY" });
+    } finally {
+      await app.request("/api/assistant/stop", json({ reply: replyId }, { cookie: memberCookie }));
+    }
+  });
 });
