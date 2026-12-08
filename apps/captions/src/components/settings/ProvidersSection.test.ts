@@ -204,5 +204,9 @@ describe("/settings/providers?add=1 (the address of the Add provider dialog)", (
       await new Promise((done) => setTimeout(done, 0));
     });
     expect(document.body.textContent).toContain("Server Claude");
+    const defaultPicker = document.body.querySelector('button[aria-label="Default: AI provider"]');
+    expect(defaultPicker).not.toBeNull();
+    expect(defaultPicker?.textContent).toContain("Claude Opus 5.5");
+    expect(defaultPicker?.querySelector("svg")).not.toBeNull();
   });
 });

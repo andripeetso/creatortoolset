@@ -143,7 +143,7 @@ export function ChatsAside({
           <div className="flex h-8 items-center gap-1.5">
             <UserMenu compact />
             <span className="flex-1" />
-            <HomeActivity />
+            <HomeActivity compact />
           </div>
         </footer>
         {layout && <ListEdge most={Math.min(LIST_MAX, layout.chat - MIN_CHAT)} onDrag={setDragged} />}

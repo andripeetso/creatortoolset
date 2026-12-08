@@ -38,7 +38,7 @@ import type { Tool } from "@contracts/tools";
 import { isPublicLibraryPath, isPublicReviewPath, isPublicSharePath } from "@/components/AuthGate";
 import { analyzerHome } from "@/lib/instagram";
 import { isPhoneHub, isPhonePath } from "@/lib/mobile";
-import { ExportTray } from "@/components/ExportTray";
+import { watchExports } from "@/lib/exports";
 import { SetupDialog } from "@/components/SetupDialog";
 import { FirstOpen } from "@/components/setup/FirstOpen";
 import { AssistantDock } from "@/components/assistant/AssistantDock";
@@ -252,6 +252,16 @@ function WorkspaceSync() {
   return null;
 }
 
+/** Background export jobs: watched once at app level so route switches and chat mode do not double-fetch. */
+function ExportsSync({ onPhone, publicPage }: { onPhone: boolean; publicPage: boolean }) {
+  const user = useAuth((s) => s.me?.username ?? null);
+  const project = useWorkspace((s) => s.currentProjectId);
+  useEffect(() => {
+    if (user && !onPhone && !publicPage) watchExports();
+  }, [user, project, onPhone, publicPage]);
+  return null;
+}
+
 /** After sign-in (and when the project changes): fills every screen's saved lists (lib/warm-cache), then, when the
  *  browser is idle, loads the route code that is lazy so no tool waits for its chunk. */
 function WarmCaches() {
@@ -371,6 +381,7 @@ export default function App() {
   return (
     <>
       <WorkspaceSync />
+      <ExportsSync onPhone={onMobile || isPhoneHub()} publicPage={publicPage} />
       <WarmCaches />
       <SettingsShortcut />
       <AppDialogs />
@@ -441,9 +452,6 @@ export default function App() {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
-      {/* phones have their own export screens; the tray's memory of dismissed
-          cards is per browser, so a new one (the iPhone app) got every old export */}
-      {!onMobile && !publicPage && !isPhoneHub() && <ExportTray />}
       {!publicPage && !inSettings && !inCommunity && !viewing && <SetupDialog />}
       {!publicPage && !inSettings && !inCommunity && !viewing && <FirstOpen />}
       {/* the assistant is there in every way of working (owner, 2026-11-10: "it shouldn't be gone"); talk only says

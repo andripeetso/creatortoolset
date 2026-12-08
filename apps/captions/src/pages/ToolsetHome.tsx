@@ -7,7 +7,7 @@ import { isPhoneHub } from "@/lib/mobile";
 import { shownTools, useOpenTool, withPluginTiles, type Tool as HomeTool } from "@/lib/tools";
 import { AppBar } from "@/components/AppBar";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
-import { editWaits, HomeActivity, useRunning, useTodoLists, type Chip } from "@/components/HomeActivity";
+import { editWaits, useRunning, useTodoLists, type Chip } from "@/components/HomeActivity";
 import { waitsOnYou } from "@/lib/review";
 import { HomeIntro, IntroCaption, STAGE_SAYS, useIntroBeat } from "@/components/HomeIntro";
 import { plural, ProductionCount, ProductionStop } from "@/components/HomeProduction";
@@ -242,7 +242,6 @@ export default function ToolsetHome() {
       {beat && <HomeIntro beat={beat} />}
       <AppBar className="intro-bar absolute inset-x-0 top-0 mt-[env(safe-area-inset-top)] bg-transparent">
         {canUse(me, "instagram") || canUse(me, "workshop") ? <ProjectSwitcher /> : null}
-        <HomeActivity />
       </AppBar>
       {phone && <div className="h-16 shrink-0" />}
 

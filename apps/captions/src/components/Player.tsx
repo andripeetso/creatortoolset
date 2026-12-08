@@ -544,7 +544,6 @@ export function Player() {
   const cadenceBusy = useStudio(isCadenceBusy);
   const editorBusy = useStudio(isEditorBusy);
   const cadenceRunOutcome = useStudio(activeCadenceOutcome);
-  const refineError = useStudio((s) => s.refineError);
   // another engine wrote the transcript (the person's computers were off): said quietly, for a few seconds
   const transcribeNote = useStudio((s) => s.transcribeNote);
   const [noteRead, setNoteRead] = useState<{ text: string } | null>(null);
@@ -773,7 +772,6 @@ export function Player() {
     processing ||
     cadenceComplete ||
     transcriptionComplete ||
-    !!refineError ||
     !!note ||
     (words.length === 0 &&
       (status.phase === "idle" || status.phase === "error"));
@@ -943,12 +941,6 @@ export function Player() {
             {status.phase === "checking" && <ScriptCheckProcessingStatus />}
             {(cadenceBusy || cadenceComplete) && (
               <CadenceProcessingStatus complete={cadenceComplete} />
-            )}
-            {refineError && !processing && (
-              <span className="flex max-w-[60vw] items-start gap-2 text-sm leading-5 text-red-300">
-                <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{refineError}</span>
-              </span>
             )}
             {words.length === 0 && status.phase === "error" && (
               <div className="flex max-w-[60vw] flex-col gap-2">

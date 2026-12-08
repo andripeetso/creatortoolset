@@ -5,7 +5,6 @@ import { ArrowUpRight, Plus } from "lucide-react";
 import {
   addInstanceTo,
   DRIVERS,
-  EFFORTS,
   JOBS,
   removeInstanceFrom,
   runsOn,
@@ -20,12 +19,13 @@ import {
 import type { CliId } from "@contracts/local-ai";
 import { hasTeam, useAuth } from "@/lib/auth";
 import { aiInstallProgressOnMac, installAiOnMac, type InstallProgress } from "@/lib/thisMac";
-import { autoTestDue, checkProvider, deviceOf, effectiveSelection, effortLabel, modelChoices, modelName, modelsOf, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
+import { autoTestDue, checkProvider, deviceOf, effectiveSelection, modelsOf, saveOwn, saveWorkspace, thisMacDevice, useProviders } from "@/lib/providers";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { msg } from "./helpers";
 import { AddProviderDialog, instanceId } from "./AddProviderDialog";
+import { JobAiPicker } from "./JobAiPicker";
 import { ProviderDetail } from "./ProviderDetail";
 import { DriverMark, PROVIDER_ROW, ProviderInstanceCard, providerStatus, withInstance, type ProviderStatus } from "./ProviderInstanceCard";
 import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
@@ -33,13 +33,11 @@ import { LocalModelRow } from "./LocalModelRow";
 import { YourPlan } from "./UsageSection";
 import { useMyKeys } from "./MyKeysSection";
 import { InUse } from "./kit-controls";
-import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, Row, Section, SettingsSelect, markSave, saveFailed, Status, StatusDot } from "./ui";
+import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, Row, Section, markSave, saveFailed, Status, StatusDot } from "./ui";
 import type { SearchRowId } from "./search";
 
 /** The tools the Mac app can start a sign-in for: in Terminal (the Mac's signInCommands), Muse Code's in the browser. */
 const SIGN_IN_DRIVERS: string[] = ["claude", "codex", "grok", "musecode", "antigravity"];
-/** The "Default" choice of a job (a select's option needs a value; "" is not allowed). */
-const USE_DEFAULT = "use-default";
 
 /**
  * Settings → Providers. The computers that run AI are tabs on top. Under them is one bordered panel: on the left the
@@ -649,7 +647,17 @@ export function ProvidersSection({ sub }: { sub?: string }) {
         <div className={cn("mt-8", sub && "hidden lg:block")}>
           <Section id="tool-ai" title="AI by job">
             <Card>
-              <PickRow id="default-ai" title="Default" sel={shown.default} set={shown} listModels={(i) => modelsOf(view, i)} withModel={false} onChange={(v) => v && editing && void save({ ...editing, default: v })} />
+              <PickRow
+                id="default-ai"
+                title="Default"
+                sel={shown.default}
+                set={shown}
+                disabled={!editing}
+                listModels={(i) => modelsOf(view, i)}
+                checkOf={(i) => view.checks[`${scope}:${i.id}`]}
+                deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
+                onChange={(v) => v && editing && void save({ ...editing, default: v })}
+              />
               {JOBS.map((j) => (
                 <PickRow
                   key={j.id}
@@ -658,7 +666,10 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   sel={shown.jobs[j.id]}
                   fallback={shown.default}
                   set={shown}
+                  disabled={!editing}
                   listModels={(i) => modelsOf(view, i)}
+                  checkOf={(i) => view.checks[`${scope}:${i.id}`]}
+                  deviceNameOf={(i) => devices.find((d) => d.id === i.device)?.name}
                   onChange={(v) => {
                     if (!editing) return;
                     const jobs = { ...editing.jobs };
@@ -759,9 +770,8 @@ function RecommendedKey({ env }: { env: NonNullable<(typeof JOBS)[number]["recom
 }
 
 /**
- * One pick: an AI provider, and for a job its model and thinking level in two rows under it. `sel` undefined on a job =
- * "Default" (its status names the provider that is). The Default's own model and thinking level are the provider's (in
- * its detail).
+ * One pick in AI by job: provider logo, health status, model, and thinking level in one searchable picker.
+ * `sel` undefined on a job = inherits Default.
  */
 function PickRow({
   id,
@@ -769,8 +779,10 @@ function PickRow({
   sel,
   fallback,
   set,
+  disabled,
   listModels,
-  withModel = true,
+  checkOf,
+  deviceNameOf,
   recommend,
   onChange,
 }: {
@@ -782,77 +794,31 @@ function PickRow({
   /** a job's fallback: the Default it uses when it has no pick */
   fallback?: Selection;
   set: ProviderSettings;
+  disabled?: boolean;
   listModels: (i: ProviderInstance) => string[];
-  /** a job's pick may set the model and thinking level; the Default's are the provider's own (in its detail) */
-  withModel?: boolean;
+  checkOf: (i: ProviderInstance) => ProviderCheck | undefined;
+  deviceNameOf: (i: ProviderInstance) => string | undefined;
   onChange: (v: Selection | undefined) => void;
 }) {
-  const isDefault = !fallback;
-  const cur: Selection = sel ?? fallback ?? set.default;
-  const inst = set.instances.find((i) => i.id === cur.instance);
-  const models = inst ? listModels(inst) : [];
-  const pick = (instanceId: string) => {
-    const target = set.instances.find((i) => i.id === instanceId);
-    const list = target ? listModels(target) : [];
-    onChange({ instance: instanceId, model: target?.model ?? list[0] ?? "", effort: target?.effort ?? cur.effort });
-  };
-  const providers = set.instances.map((i) => ({ value: i.id, label: `${i.name}${i.enabled ? "" : " (off)"}` }));
-
-  const explicit = isDefault || !!sel;
-  // the stored model is always offered, even when the tool's list doesn't have it (never swapped for the first one)
-  const options = modelChoices(models, cur.model);
-  // the two rows under a job's pick end where its own control ends
-  const under = "py-1.5 pr-0 sm:pr-0";
   return (
     <Row
       id={id}
       title={title}
       description={recommend?.why}
-      status={recommend ? <RecommendedKey env={recommend.key} /> : !explicit ? set.instances.find((i) => i.id === set.default.instance)?.name : undefined}
+      status={recommend ? <RecommendedKey env={recommend.key} /> : undefined}
       control={
-        <SettingsSelect
+        <JobAiPicker
           label={`${title}: AI provider`}
-          value={explicit ? cur.instance : USE_DEFAULT}
-          onValueChange={(v) => (v === USE_DEFAULT ? onChange(undefined) : pick(v))}
-          options={[...(isDefault ? [] : [{ value: USE_DEFAULT, label: "Default" }]), ...providers]}
+          sel={sel}
+          fallback={fallback}
+          set={set}
+          disabled={disabled}
+          listModels={listModels}
+          checkOf={checkOf}
+          deviceNameOf={deviceNameOf}
+          onChange={onChange}
         />
       }
-    >
-      {withModel && explicit && inst && (
-        <>
-          <Row
-            className={under}
-            title="Model"
-            control={
-              options.length > 0 ? (
-                <SettingsSelect
-                  label={`${title}: model`}
-                  value={cur.model || "tool-default"}
-                  onValueChange={(m) => onChange({ ...cur, model: m === "tool-default" ? "" : m })}
-                  options={[
-                    ...(!cur.model ? [{ value: "tool-default", label: "Tool default" }] : []),
-                    ...options.map((m) => ({ value: m, label: modelName(m) })),
-                  ]}
-                />
-              ) : (
-                <span className="text-sm text-muted-foreground">Tool default</span>
-              )
-            }
-          />
-          <Row
-            className={under}
-            title="Thinking"
-            control={
-              <SettingsSelect
-                label={`${title}: thinking level`}
-                value={cur.effort}
-                onValueChange={(e) => onChange({ ...cur, effort: e as Selection["effort"] })}
-                options={EFFORTS.map((e) => ({ value: e, label: effortLabel(e) }))}
-              />
-            }
-          />
-        </>
-      )}
-    </Row>
+    />
   );
 }

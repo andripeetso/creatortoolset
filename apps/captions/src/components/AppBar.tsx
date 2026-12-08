@@ -5,6 +5,7 @@ import { Check, ChevronDown, ChevronRight, House, Loader2 } from "lucide-react";
 import { HistoryArrows, HomeLink } from "@/components/HomeLink";
 import { ChatModeButton } from "@/components/assistant/ChatModeButton";
 import { ConnectionPill } from "@/components/ConnectionPill";
+import { HomeActivity } from "@/components/HomeActivity";
 import { PlanLimitPill } from "@/components/PlanLimitPill";
 import { UserMenu } from "@/components/UserMenu";
 import {
@@ -91,6 +92,7 @@ export function AppBar({
             <ImportIndicator />
             <ConnectionPill />
             <PlanLimitPill />
+            <HomeActivity />
             <UserMenu />
           </span>
         )}

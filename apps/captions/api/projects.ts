@@ -44,8 +44,8 @@ import type { Expired } from "./retention";
 import { type SessionUser, bumpUsage, canSee as canAccess } from "./users";
 import { announceSoon } from "./lib/announce-soon";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
-import { deviceOf } from "./lib/devices";
 import { libraryDb } from "./library/db";
+import { heldOn } from "./library/places";
 import { mayReceive } from "./library/upload-gate";
 import { keep, startTask, taskFor, taskWaitLine, type Started } from "./work/tasks";
 import "./work/task-kinds";
@@ -615,17 +615,6 @@ async function buildProxyFromOriginal(
   })().finally(() => proxyBuilds.delete(key));
   proxyBuilds.set(key, task);
   return task;
-}
-
-/** Where one of `owner`'s computers holds a Media Library version's original (version_places), best place first. */
-function heldOn(versionId: string, owner: string): { device: string; path: string } | undefined {
-  const rows = libraryDb()
-    .prepare(
-      `SELECT device, path FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'
-       ORDER BY CASE state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END`,
-    )
-    .all(versionId) as { device: string; path: string }[];
-  return rows.find((r) => deviceOf(r.device)?.owner === owner);
 }
 
 /** The picture and the probe of a clip that has its editing copy (an older clip, or a picture that was never made). */

@@ -1,0 +1,194 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ProviderInstance, ProviderSettings, ProvidersView } from "@contracts/providers";
+import { useAuth } from "@/lib/auth";
+import { JobAiPicker, JobAiSwitcher } from "./JobAiPicker";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const { toastError, saveOwnMock, saveWorkspaceMock, providersMock } = vi.hoisted(() => ({
+  toastError: vi.fn(),
+  saveOwnMock: vi.fn(),
+  saveWorkspaceMock: vi.fn(),
+  providersMock: {
+    data: null as ProvidersView | null,
+    set: vi.fn(),
+    refresh: vi.fn(() => Promise.resolve()),
+  },
+}));
+
+vi.mock("sonner", () => ({
+  toast: { error: toastError },
+}));
+
+vi.mock("@/lib/providers", async (orig) => {
+  const actual = await orig<typeof import("@/lib/providers")>();
+  return {
+    ...actual,
+    useProviders: () => providersMock,
+    saveOwn: saveOwnMock,
+    saveWorkspace: saveWorkspaceMock,
+  };
+});
+
+// cmdk calls scrollIntoView on items when opening
+if (!HTMLElement.prototype.scrollIntoView) {
+  HTMLElement.prototype.scrollIntoView = () => {};
+}
+
+const mkInst = (id: string, name: string, enabled = true): ProviderInstance => ({
+  id,
+  name,
+  driver: "claude",
+  enabled,
+  device: "d1",
+});
+
+const mkSettings = (overrides: Partial<ProviderSettings> = {}): ProviderSettings => ({
+  instances: [mkInst("claude-1", "Claude"), mkInst("codex-off", "Codex Off", false)],
+  default: { instance: "claude-1", model: "claude-sonnet-4-6", effort: "recommended" },
+  jobs: {},
+  ...overrides,
+});
+
+const mkView = (settings: ProviderSettings, editable = true): ProvidersView =>
+  ({
+    using: "workspace",
+    own: null,
+    workspace: { settings, editable },
+    devices: [{ id: "d1", name: "Mac", owner: "sam", createdAt: 0, lastSeen: 0, online: true }],
+    checks: {},
+    models: { "workspace:claude-1": ["claude-sonnet-4-6", "claude-opus-4-6"] },
+    usage: [],
+    limits: [],
+  }) as unknown as ProvidersView;
+
+let root: Root | undefined;
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  document.body.innerHTML = "";
+  toastError.mockReset();
+  saveOwnMock.mockReset();
+  saveWorkspaceMock.mockReset();
+  providersMock.data = null;
+  providersMock.set.mockReset();
+  providersMock.refresh.mockReset();
+  providersMock.refresh.mockImplementation(() => Promise.resolve());
+});
+
+async function render(el: React.ReactElement) {
+  const host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  await act(async () => root!.render(el));
+  return host;
+}
+
+describe("JobAiPicker", () => {
+  it("preserves stored custom models, offers Provider default, and disables Thinking when no provider is selected", async () => {
+    const onChange = vi.fn();
+    const set = mkSettings({
+      default: { instance: "", model: "", effort: "recommended" },
+    });
+    const host = await render(
+      <JobAiPicker
+        label="Captions AI"
+        sel={{ instance: "claude-1", model: "claude-custom-preview", effort: "recommended" }}
+        fallback={set.default}
+        set={set}
+        listModels={() => ["claude-sonnet-4-6"]}
+        onChange={onChange}
+      />,
+    );
+
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Captions AI"]')!;
+    await act(async () => trigger.click());
+
+    const popoverText = document.body.textContent ?? "";
+    expect(popoverText).toContain("Provider default");
+    expect(popoverText).toContain("Claude Custom Preview");
+
+    // Re-render with no provider selected at all: Thinking buttons must be disabled
+    await act(async () =>
+      root!.render(
+        <JobAiPicker
+          label="Default AI"
+          sel={set.default}
+          set={set}
+          listModels={() => ["claude-sonnet-4-6"]}
+          onChange={onChange}
+        />,
+      ),
+    );
+    const highBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("High"),
+    )!;
+    expect(highBtn.disabled).toBe(true);
+    await act(async () => highBtn.click());
+    expect(onChange).not.toHaveBeenCalled();
+  });
+});
+
+describe("JobAiSwitcher", () => {
+  it("hides disabled providers, disables itself in viewOnly mode, and hides when workspace is not editable", async () => {
+    const settings = mkSettings();
+    providersMock.data = mkView(settings, false);
+    useAuth.setState({ required: true, me: { username: "sam", role: "team", cloud: false, off: [] } });
+
+    const host = await render(<JobAiSwitcher job="captions" label="Caption AI" />);
+    expect(host.querySelector('button[aria-label="Caption AI"]')).toBeNull();
+
+    // Admin in viewOnly browser sees a disabled button
+    providersMock.data = mkView(settings, true);
+    await act(async () => {
+      useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [], viewOnly: true } });
+      root!.render(<JobAiSwitcher job="captions" label="Caption AI" />);
+    });
+    const btn = host.querySelector<HTMLButtonElement>('button[aria-label="Caption AI"]')!;
+    expect(btn.disabled).toBe(true);
+
+    // Editable admin sees enabled providers only (not Codex Off)
+    await act(async () => {
+      useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+      root!.render(<JobAiSwitcher job="captions" label="Caption AI" />);
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Caption AI"]')!.click());
+    expect(document.body.textContent).toContain("Claude");
+    expect(document.body.textContent).not.toContain("Codex Off");
+  });
+
+  it("reverts, toasts, and does not call onSwitched when saving fails; calls onSwitched on success", async () => {
+    const settings = mkSettings();
+    const view = mkView(settings, true);
+    providersMock.data = view;
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    const onSwitched = vi.fn();
+
+    saveWorkspaceMock.mockRejectedValueOnce(new Error("Server rejected"));
+    const host = await render(<JobAiSwitcher job="captions" label="Caption AI" onSwitched={onSwitched} />);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Caption AI"]')!.click());
+    const opusItem = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("Claude Opus 4.6"),
+    ) as HTMLElement;
+    await act(async () => opusItem.click());
+
+    expect(onSwitched).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledWith("Server rejected");
+    expect(providersMock.set).toHaveBeenLastCalledWith(view);
+
+    // Now succeed
+    saveWorkspaceMock.mockResolvedValueOnce({
+      ...settings,
+      jobs: { captions: { instance: "claude-1", model: "claude-opus-4-6", effort: "recommended" } },
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Caption AI"]')!.click());
+    const opusItem2 = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("Claude Opus 4.6"),
+    ) as HTMLElement;
+    await act(async () => opusItem2.click());
+    expect(onSwitched).toHaveBeenCalledTimes(1);
+  });
+});

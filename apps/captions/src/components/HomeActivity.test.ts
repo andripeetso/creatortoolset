@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { EditSummary } from "@contracts/editor";
 import type { ReviewAsset } from "@/lib/review";
 import type { ActivityRow } from "@contracts/activity";
+import type { ExportJob } from "@/lib/exports";
 import type { SessionSummary } from "@/lib/workshop-summary";
 import { activityLines, runningByTile, todoRows, withStatus } from "./HomeActivity";
 
@@ -139,6 +140,66 @@ describe("activityLines", () => {
     });
     expect(running[0]!.choices?.map((c) => c.label)).toEqual(["Stop"]);
     expect(typeof running[0]!.choices?.[0]!.run).toBe("function");
+  });
+
+  it("places active exports under Running without duplicating server rows, failed exports under Waiting on you, and finished exports under Exports", () => {
+    const job = (id: string, status: ExportJob["status"], more: Partial<ExportJob> = {}): ExportJob => ({
+      id,
+      kind: "burn",
+      format: "h264",
+      ext: "mp4",
+      filename: `${id}.mp4`,
+      status,
+      progress: status === "running" ? 0.62 : status === "done" ? 1 : 0,
+      createdAt: 0,
+      ...more,
+    });
+    const { running, waiting, exports } = activityLines(
+      // server already reported the running export: exportJobs replaces it without duplication
+      [row("export:run-1", "/captions", { title: "run-1.mp4", detail: "Exporting · 60%" }), row("l", "/library")],
+      [],
+      [],
+      undefined,
+      null,
+      [
+        job("run-1", "running", { projectId: "p1" }),
+        job("err-1", "error", { projectId: "p2" }),
+        job("done-1", "done", { bytes: 14_200_000, projectId: "p3" }),
+        job("done-zip", "done", { ext: "zip", format: "png" }),
+      ],
+      { library: true, saved: { "done-1": "saved" }, onSaveLibrary: () => {} },
+    );
+    expect(running.map((l) => l.key)).toEqual(["export:run-1", "l"]);
+    expect(running[0]).toMatchObject({
+      to: "/captions?project=p1",
+      title: "run-1.mp4",
+      detail: "MP4 · H.264 · exporting 62%",
+      progress: 0.62,
+      choices: [{ label: "Stop", post: "/api/exports/run-1/stop" }],
+    });
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({
+      key: "export:err-1",
+      to: "/captions?project=p2",
+      title: "err-1.mp4",
+      detail: "MP4 · H.264",
+      icon: "failed",
+      reason: "Could not export video",
+    });
+    expect(waiting[0]!.dismiss?.label).toBe("Dismiss");
+    expect(exports.map((l) => l.key)).toEqual(["export:done-1", "export:done-zip"]);
+    expect(exports[0]).toMatchObject({
+      to: "/captions?project=p3",
+      detail: "MP4 · H.264 · 14 MB",
+      icon: "done",
+    });
+    expect(exports[0]!.choices?.map((c) => [c.label, !!c.disabled])).toEqual([
+      ["Download", false],
+      ["In the Media Library", true],
+    ]);
+    // zip exports skip Send to Media Library
+    expect(exports[1]!.choices?.map((c) => c.label)).toEqual(["Download"]);
+    expect(exports[0]!.dismiss?.label).toBe("Hide");
   });
 });
 

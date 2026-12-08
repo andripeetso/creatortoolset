@@ -196,4 +196,31 @@ describe("an input's file on this computer", () => {
     notePoll(cold.device.id);
     expect(await workWaits(deviceOf(cold.device.id)!)).toBe(true);
   });
+
+  it("uploads output files in chunks under the per-request limit and rejects mismatched offsets", async () => {
+    writeServerWork({ on: false });
+    await startTask("test-upper", "chunked", "tiny", null, { word: "chunk" });
+    const t = await claim(["test-upper"]);
+    expect(t).toBeDefined();
+
+    // Empty offset must be rejected with 400 (never coerced to 0)
+    const emptyOff = await app.request(`/api/devices/relay/work/task/${t!.task.id}/file?name=out.txt&offset=`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${pc.token}`, "x-ct-claim": t!.task.claim },
+      body: "oops",
+    });
+    expect(emptyOff.status).toBe(400);
+
+    // Bad offset before any bytes exist must be rejected with 409
+    const bad = await app.request(`/api/devices/relay/work/task/${t!.task.id}/file?name=out.txt&offset=5`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${pc.token}`, "x-ct-claim": t!.task.claim },
+      body: "oops",
+    });
+    expect(bad.status).toBe(409);
+
+    // Upload in 4-byte parts and verify the server reassembles the exact output
+    expect(await runTaskJob(t!, c, { ...o, partBytes: 4 })).toBe("done");
+    expect(applied.at(-1)).toEqual({ ref: "chunked", text: "chunk TINY ACROBATICS", where: "computer" });
+  });
 });

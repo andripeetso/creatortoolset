@@ -1,12 +1,14 @@
+import { toast } from "sonner";
 import { create } from "zustand";
 import type { CaptionRenderSpec } from "./types";
 import type { ExportStatus } from "@contracts/exports";
+import { isPhoneHub, isPhonePath } from "./mobile";
 import { onTopic } from "./sync";
 
 /**
  * Client side of background exports. Jobs render on the server, so they
  * survive reloads and closed tabs; this store reads /api/exports again whenever the server says exports changed
- * (lib/sync.ts: a render's progress, its end) and drives the bottom-right tray. Finished files
+ * (lib/sync.ts: a render's progress, its end) and drives Activity in the top bar. Finished files
  * auto-download once (when the completion happens live) and stay
  * re-downloadable until server retention removes them.
  */
@@ -23,6 +25,7 @@ export interface ExportJob {
   note?: string;
   error?: string;
   bytes?: number;
+  projectId?: string;
   createdAt: number;
   finishedAt?: number;
 }
@@ -58,6 +61,14 @@ function loadDismissed(): string[] {
     return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
   } catch {
     return [];
+  }
+}
+
+function saveDismissed(ids: string[]): void {
+  try {
+    localStorage.setItem(DISMISSED_KEY, JSON.stringify(ids));
+  } catch {
+    /* storage unavailable */
   }
 }
 
@@ -112,17 +123,17 @@ async function refresh(): Promise<void> {
     if (!res.ok) return;
     const next: ExportJob[] = await res.json();
     const prev = useExports.getState().jobs;
+    const autoDownload =
+      !isPhoneHub() && (typeof window === "undefined" || !isPhonePath(window.location.pathname));
 
-    // a job we watched go running → done finishes live: download it once
+    // a job we watched go running → done finishes live: download it once; failed live: tell once
     for (const j of next) {
       const before = prev.find((p) => p.id === j.id);
-      if (
-        j.status === "done" &&
-        before &&
-        (before.status === "queued" || before.status === "running") &&
-        !batches.some((b) => b.ids.includes(j.id))
-      ) {
+      if (!before || !isActive(before)) continue;
+      if (j.status === "done" && autoDownload && !batches.some((b) => b.ids.includes(j.id))) {
         downloadExport(j);
+      } else if (j.status === "error") {
+        toast.error(`${j.filename}: ${j.error || "Could not export video"}`);
       }
     }
     for (const b of [...batches]) {
@@ -130,13 +141,13 @@ async function refresh(): Promise<void> {
       if (of.some((j) => j && isActive(j))) continue;
       batches.splice(batches.indexOf(b), 1);
       const done = of.filter((j): j is ExportJob => j?.status === "done");
-      if (done.length) downloadExportsZip(done, b.name);
+      if (done.length && autoDownload) downloadExportsZip(done, b.name);
     }
 
     // drop dismissed ids whose jobs no longer exist (retention cleaned up)
     const alive = new Set(next.map((j) => j.id));
     const dismissed = useExports.getState().dismissed.filter((id) => alive.has(id));
-    localStorage.setItem(DISMISSED_KEY, JSON.stringify(dismissed));
+    saveDismissed(dismissed);
 
     useExports.setState({ jobs: next, dismissed, loadedOnce: true });
   } catch {
@@ -199,7 +210,6 @@ export async function startExport(payload: {
   return job;
 }
 
-/** Hide a finished job from the tray; the file stays on the server. */
 /** A finished export into the Media Library (the workspace's first library). Says what happened (under Upload none with
  *  the computer offline: its one line), or throws. */
 export async function saveExportToLibrary(id: string): Promise<string> {
@@ -209,9 +219,16 @@ export async function saveExportToLibrary(id: string): Promise<string> {
   return data.waiting ?? (data.duplicateOf ? "already" : "saved");
 }
 
+/** Hide a finished job from Activity; the file stays on the server. */
 export function dismissExport(id: string): void {
-  const dismissed = [...useExports.getState().dismissed, id];
-  localStorage.setItem(DISMISSED_KEY, JSON.stringify(dismissed));
+  dismissExports([id]);
+}
+
+/** Hide several finished jobs from Activity; their files stay on the server. */
+export function dismissExports(ids: string[]): void {
+  if (!ids.length) return;
+  const dismissed = [...new Set([...useExports.getState().dismissed, ...ids])];
+  saveDismissed(dismissed);
   useExports.setState({ dismissed });
 }
 

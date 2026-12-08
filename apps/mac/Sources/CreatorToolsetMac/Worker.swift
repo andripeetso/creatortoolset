@@ -102,6 +102,7 @@ final class Worker: ObservableObject {
     let folder: URL?
     private var process: Process?
     private var input: Pipe?
+    private var activity: NSObjectProtocol?
     /// A running worker that printed nothing this long is hung (it says `[work:alive]` every 30 s): twelve missed lines.
     var silentAfter: TimeInterval = 360
     private var lastOutput = Date()
@@ -175,6 +176,13 @@ final class Worker: ObservableObject {
         process = p
         input = stdin
         lastOutput = Date()
+        // Keep macOS App Nap from throttling background ffmpeg/node renders when Creator Toolset isn't frontmost.
+        if activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Running Creator Toolset media worker"
+            )
+        }
         AppLog.write("worker: started pid \(p.processIdentifier) for \(server.absoluteString)")
         return true
     }
@@ -194,6 +202,7 @@ final class Worker: ObservableObject {
     /// stopGroups, which the caller runs where it may wait (off the main thread, or once for all workers on quit).
     func release() -> pid_t? {
         replacing = nil
+        endActivity()
         guard let p = process else { return nil }
         process = nil
         status = nil
@@ -214,11 +223,19 @@ final class Worker: ObservableObject {
         for pid in pids { kill(-pid, SIGKILL) }   // what is left of each group, children too
     }
 
+    private func endActivity() {
+        if let token = activity {
+            ProcessInfo.processInfo.endActivity(token)
+            activity = nil
+        }
+    }
+
     private func ended(_ p: Process) {
         guard process === p else { return }   // stopped on purpose: stop() already let it go
         process = nil
         input = nil
         status = nil
+        endActivity()
         AppLog.write("worker: ended (\(p.terminationStatus))")
         if let next = replacing {
             replacing = nil

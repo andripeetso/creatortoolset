@@ -1,0 +1,341 @@
+import { useState } from "react";
+import { Check, ChevronDown } from "lucide-react";
+import { toast } from "sonner";
+import {
+  EFFORTS,
+  type JobId,
+  type ProviderCheck,
+  type ProviderInstance,
+  type ProviderSettings,
+  type ProvidersView,
+  type Scope,
+  type Selection,
+} from "@contracts/providers";
+import { useAuth } from "@/lib/auth";
+import {
+  effectiveSelection,
+  effortLabel,
+  modelChoices,
+  modelName,
+  modelsOf,
+  saveOwn,
+  saveWorkspace,
+  shortSelectionLabel,
+  useProviders,
+} from "@/lib/providers";
+import { ProviderLogo } from "./ProviderLogos";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { cn } from "@/lib/utils";
+
+function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean }) {
+  const tone = !enabled
+    ? "bg-muted-foreground/40"
+    : check?.ok === true
+      ? "bg-emerald-500"
+      : check?.ok === false
+        ? "bg-red-500"
+        : "bg-amber-400/70";
+  const title = !enabled
+    ? "Provider is turned off"
+    : check?.ok === true
+      ? "Ready"
+      : check?.ok === false
+        ? check.error || "Last check failed"
+        : "Not checked yet";
+  return <span className={cn("inline-block size-1.5 shrink-0 rounded-full", tone)} title={title} />;
+}
+
+export interface JobAiPickerProps {
+  label: string;
+  sel?: Selection;
+  /** Default selection when `sel` is unset (omit for the top-level Default row itself). */
+  fallback?: Selection;
+  set: ProviderSettings;
+  listModels: (i: ProviderInstance) => string[];
+  checkOf?: (i: ProviderInstance) => ProviderCheck | undefined;
+  deviceNameOf?: (i: ProviderInstance) => string | undefined;
+  disabled?: boolean;
+  /** Hide turned-off providers (except the currently selected one, if already chosen). */
+  onlyEnabled?: boolean;
+  compact?: boolean;
+  align?: "start" | "end";
+  onChange: (next: Selection | undefined) => void;
+}
+
+/**
+ * Rich searchable AI provider + model + thinking-level picker with provider logos and live health dots.
+ * Used both in Settings → Providers → AI by job and inline inside tools (e.g. Caption Studio).
+ */
+export function JobAiPicker({
+  label,
+  sel,
+  fallback,
+  set,
+  listModels,
+  checkOf,
+  deviceNameOf,
+  disabled,
+  onlyEnabled = false,
+  compact = false,
+  align = "end",
+  onChange,
+}: JobAiPickerProps) {
+  const [open, setOpen] = useState(false);
+  const isDefaultRow = !fallback;
+  const cur: Selection = sel ?? fallback ?? set.default;
+  const inst = set.instances.find((i) => i.id === cur.instance);
+  const curModels = inst ? listModels(inst) : [];
+  const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort };
+  const shownModel = cur.model || resolvedCur.model;
+  const shownEffort = cur.effort || resolvedCur.effort;
+  const explicit = isDefaultRow || !!sel;
+  const curCheck = inst ? checkOf?.(inst) : undefined;
+
+  const fallbackInst = fallback ? set.instances.find((i) => i.id === fallback.instance) : undefined;
+  const fallbackEffective = fallback && fallbackInst
+    ? effectiveSelection(set, fallbackInst, listModels(fallbackInst))
+    : undefined;
+
+  const visibleInstances = onlyEnabled
+    ? set.instances.filter((i) => i.enabled || i.id === cur.instance)
+    : set.instances;
+
+  const pick = (next: Selection | undefined) => {
+    onChange(next);
+    setOpen(false);
+  };
+
+  const compactText = inst
+    ? shortSelectionLabel({ instance: inst.id, model: shownModel, effort: shownEffort }, inst.name)
+    : "Select AI";
+  const primaryText = !explicit
+    ? "Default"
+    : inst
+      ? shownModel
+        ? modelName(shownModel)
+        : inst.name
+      : "Select AI";
+  const secondaryText = !explicit && inst
+    ? shownModel
+      ? `${inst.name} · ${modelName(shownModel)}`
+      : inst.name
+    : explicit && inst && shownModel
+      ? inst.name
+      : undefined;
+
+  return (
+    <Popover open={open} onOpenChange={(next) => !disabled && setOpen(next)}>
+      <PopoverTrigger asChild>
+        {compact ? (
+          <button
+            type="button"
+            disabled={disabled}
+            aria-label={label}
+            title={inst ? `${inst.name}${shownModel ? ` · ${modelName(shownModel)}` : ""} · ${effortLabel(shownEffort)}` : label}
+            className="flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40"
+          >
+            {inst && <ProviderLogo driver={inst.driver} className="size-3.5 shrink-0" />}
+            {inst && <HealthDot check={curCheck} enabled={inst.enabled} />}
+            <span className="truncate">{compactText}</span>
+            <ChevronDown className="size-3 shrink-0 opacity-60" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={disabled}
+            aria-label={label}
+            className="flex min-h-9 w-full min-w-[14rem] max-w-[22rem] items-center gap-2 rounded-lg border border-input bg-background px-2.5 py-1.5 text-left text-sm shadow-xs transition-colors hover:bg-accent/50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {inst ? (
+              <ProviderLogo driver={inst.driver} className="size-4 shrink-0" />
+            ) : (
+              <span className="size-4 shrink-0 rounded-full bg-muted" />
+            )}
+            {inst && <HealthDot check={curCheck} enabled={inst.enabled} />}
+            <span className="flex min-w-0 flex-1 flex-col leading-tight">
+              <span className="flex items-center gap-1.5 truncate font-medium text-foreground">
+                <span className="truncate">{primaryText}</span>
+                {explicit && shownEffort !== "recommended" && (
+                  <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">
+                    {effortLabel(shownEffort)}
+                  </span>
+                )}
+              </span>
+              {secondaryText && (
+                <span className="truncate text-[11px] text-muted-foreground">{secondaryText}</span>
+              )}
+            </span>
+            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+          </button>
+        )}
+      </PopoverTrigger>
+      <PopoverContent
+        side="bottom"
+        align={align}
+        onPointerDown={(e) => e.stopPropagation()}
+        className="z-[60] flex w-[31rem] max-w-[calc(100vw-2rem)] p-0"
+      >
+        <Command className="min-w-0 flex-1 rounded-r-none">
+          <CommandInput placeholder="Search providers & models…" />
+          <CommandList className="max-h-72">
+            <CommandEmpty>No models found</CommandEmpty>
+            {fallback && (
+              <CommandGroup>
+                <CommandItem value="default use default" onSelect={() => pick(undefined)}>
+                  {fallbackInst && <ProviderLogo driver={fallbackInst.driver} className="size-4 shrink-0" />}
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-medium">Default</span>
+                    {fallbackInst && (
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        {fallbackInst.name}
+                        {fallbackEffective?.model ? ` · ${modelName(fallbackEffective.model)}` : ""}
+                      </span>
+                    )}
+                  </div>
+                  <Check className={cn("size-3.5 shrink-0", sel && "invisible")} />
+                </CommandItem>
+              </CommandGroup>
+            )}
+            {visibleInstances.map((i) => {
+              const own = effectiveSelection(set, i, listModels(i));
+              const baseModels = modelChoices(listModels(i), own.model);
+              const models = cur.instance === i.id && cur.model ? modelChoices(baseModels, cur.model) : baseModels;
+              const check = checkOf?.(i);
+              const dev = deviceNameOf?.(i);
+              const heading = (
+                <span className="flex items-center gap-1.5">
+                  <HealthDot check={check} enabled={i.enabled} />
+                  <span className="truncate">{i.name}</span>
+                  {!i.enabled && <span className="text-[10px] font-normal opacity-70">(off)</span>}
+                  {dev && <span className="ml-auto truncate text-[10px] font-normal opacity-60">{dev}</span>}
+                </span>
+              );
+              const choices = models.length ? ["", ...models] : [""];
+              return (
+                <CommandGroup key={i.id} heading={heading}>
+                  {choices.map((m) => {
+                    const selected = explicit && cur.instance === i.id && (m ? cur.model === m : !cur.model);
+                    return (
+                      <CommandItem
+                        key={`${i.id}:${m}`}
+                        value={`${i.id} ${i.name} ${i.driver} ${m ? modelName(m) : "provider default"}`}
+                        onSelect={() => pick({ instance: i.id, model: m, effort: shownEffort })}
+                      >
+                        <ProviderLogo driver={i.driver} className="size-4 shrink-0" />
+                        <span className="flex-1 truncate">{m ? modelName(m) : "Provider default"}</span>
+                        {m && m === own.model && (
+                          <span className="shrink-0 text-[10px] text-muted-foreground">default</span>
+                        )}
+                        <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
+                      </CommandItem>
+                    );
+                  })}
+                </CommandGroup>
+              );
+            })}
+          </CommandList>
+        </Command>
+        <div className="flex w-44 shrink-0 flex-col border-l p-1.5">
+          <p className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Thinking</p>
+          {EFFORTS.map((e) => (
+            <button
+              key={e}
+              type="button"
+              disabled={!cur.instance}
+              onClick={() => pick({ instance: cur.instance, model: cur.model, effort: e })}
+              className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
+            >
+              <span className="flex-1">
+                {effortLabel(e)}
+                {fallback?.effort === e && (
+                  <span className="ml-1.5 text-[10px] text-muted-foreground">Default</span>
+                )}
+              </span>
+              <Check className={cn("size-3.5 shrink-0", shownEffort !== e && "invisible")} />
+            </button>
+          ))}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/**
+ * Self-contained inline AI switcher for a specific job (e.g. Caption Studio's `jobs.captions`).
+ * Updates the active editable provider set directly without reloading the page or disturbing ongoing work.
+ */
+export function JobAiSwitcher({
+  job,
+  label,
+  align = "end",
+  onSwitched,
+}: {
+  job: JobId;
+  label: string;
+  align?: "start" | "end";
+  onSwitched?: () => void;
+}) {
+  const me = useAuth((s) => s.me);
+  const providers = useProviders();
+  const [saving, setSaving] = useState(false);
+  const view = providers.data;
+  if (!view || !me) return null;
+
+  const canEditWorkspace = !!view.workspace?.editable;
+  const toOwn = !canEditWorkspace || (view.own?.instances.length ?? 0) > 0;
+  const editing: ProviderSettings | null = toOwn ? view.own : (view.workspace?.settings ?? null);
+  if (!editing) return null;
+
+  const curInstance = (editing.jobs[job] ?? editing.default).instance;
+  if (!editing.instances.some((i) => i.enabled || i.id === curInstance)) return null;
+
+  const scope: Scope = toOwn ? me.username : "workspace";
+  const apply = async (nextSel: Selection | undefined) => {
+    if (me.viewOnly) return;
+    const jobs = { ...editing.jobs };
+    if (nextSel) jobs[job] = nextSel;
+    else delete jobs[job];
+    const nextSettings: ProviderSettings = { ...editing, jobs };
+    const optimistic: ProvidersView = toOwn
+      ? { ...view, own: nextSettings, using: nextSettings.instances.length ? "own" : view.using }
+      : { ...view, workspace: view.workspace ? { ...view.workspace, settings: nextSettings } : view.workspace };
+    providers.set(optimistic);
+    setSaving(true);
+    try {
+      if (toOwn) {
+        const fresh = await saveOwn(nextSettings);
+        providers.set(fresh);
+      } else {
+        const saved = await saveWorkspace(nextSettings);
+        providers.set((cur) =>
+          cur ? { ...cur, workspace: cur.workspace ? { ...cur.workspace, settings: saved } : cur.workspace } : cur,
+        );
+      }
+      onSwitched?.();
+    } catch (err) {
+      providers.set(view);
+      void providers.refresh().catch(() => {});
+      toast.error(err instanceof Error ? err.message : "Could not switch AI model");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <JobAiPicker
+      compact
+      onlyEnabled
+      align={align}
+      label={label}
+      sel={editing.jobs[job]}
+      fallback={editing.default}
+      set={editing}
+      disabled={saving || !!me.viewOnly}
+      listModels={(i) => modelsOf(view, i)}
+      checkOf={(i) => view.checks[`${scope}:${i.id}`]}
+      deviceNameOf={(i) => view.devices.find((d) => d.id === i.device)?.name}
+      onChange={(next) => void apply(next)}
+    />
+  );
+}

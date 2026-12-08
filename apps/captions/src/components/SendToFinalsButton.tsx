@@ -17,7 +17,7 @@ import {
  * One click from Caption Studio to Finals: renders the captioned video in the
  * cloud (the Export dialog's defaults: native engine, H.264, the source's size)
  * and the server files it in Finals, in the owner's Media Library, when the
- * render is done. The export tray shows the progress and the download. With
+ * render is done. Activity shows the progress and the download. With
  * several clips it sends this one, the selected ones or all, their files
  * downloading as one ZIP. Renders below 1080p are refused by the server.
  */
@@ -84,7 +84,7 @@ export function SendToFinalsButton() {
       setNote(
         [
           started.length === 1
-            ? "Rendering with captions; it is sent to Finals when it is done (see the export tray)."
+            ? "Rendering with captions; it is sent to Finals when it is done (see Activity)."
             : started.length
               ? `Rendering ${started.length} with captions; each is sent to Finals when it is done, and the files download as one ZIP.`
               : "",

@@ -75,6 +75,17 @@ const GONE_AT = `(SELECT max(gp.gone_at) FROM version_places gp WHERE gp.version
 export const cachedOn = (device: string): string[] =>
   (libraryDb().prepare("SELECT version_id FROM version_places WHERE device = ? AND kind = 'proxy' AND state IN ('verified','found')").all(device) as { version_id: string }[]).map((r) => r.version_id);
 
+/** Where one of `owner`'s computers holds a Media Library version's original (version_places), best place first. */
+export function heldOn(versionId: string, owner: string): { device: string; path: string } | undefined {
+  const rows = libraryDb()
+    .prepare(
+      `SELECT device, path FROM version_places WHERE version_id = ? AND kind = 'original' AND state <> 'gone'
+       ORDER BY CASE state WHEN 'verified' THEN 0 WHEN 'found' THEN 1 ELSE 2 END`,
+    )
+    .all(versionId) as { device: string; path: string }[];
+  return rows.find((r) => deviceOf(r.device)?.owner === owner);
+}
+
 /**
  * A work claim's cache list (api/work/routes.ts) as computer `device`'s proxy places: one 'proxy' row per version it holds,
  * the rows of versions it no longer lists removed. Versions the server does not know are skipped.

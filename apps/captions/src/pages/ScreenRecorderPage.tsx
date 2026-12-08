@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Circle, FolderOpen, Layers, MoreHorizontal, ScreenShare, Trash2 } from "lucide-react";
 import { AppBar, ToolIntro } from "@/components/AppBar";
+import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { Picture } from "@/components/Picture";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -146,6 +147,7 @@ export default function ScreenRecorderPage() {
     <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-100">
       {/* the tool's one main action sits in the bar, where every tool has its own */}
       <AppBar tool="Screen Recorder">
+        <ProjectSwitcher />
         {inApp && busy && (
           <span className="flex items-center gap-2 text-sm text-zinc-300">
             <Circle className={cn("h-2.5 w-2.5 fill-red-500 text-red-500", phase === "recording" && "animate-pulse")} />

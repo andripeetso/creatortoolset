@@ -11,13 +11,18 @@ import {
 } from "lucide-react";
 import { isEditorBusy, narrowerThanMatched, playerRef, useStudio } from "@/lib/store";
 import { aiStatus, type AiStatus } from "@/lib/refine";
+import { activeSet, useProviders } from "@/lib/providers";
 import { MODELS, CLOUD_MODEL_ID, cloudLabel } from "@/lib/transcribe";
 import { tokenize } from "@/lib/align";
 import type { Cue } from "@/lib/types";
+import { JobAiSwitcher } from "./settings/JobAiPicker";
 import { ScriptDialog } from "./ScriptDialog";
 
 /** No script fixes to show (stable, so the document isn't rebuilt). */
 const NO_FIXES = new Map<number, string>();
+
+/** Last seen captions AI selection across mounts, so switching providers in Settings clears stale errors on return. */
+let lastCaptionsAiKey: string | null = null;
 
 const COMMIT_DELAY = 600;
 
@@ -88,7 +93,35 @@ function buildDoc(
     });
     frag.appendChild(div);
   });
+  const prevScroll = root.scrollTop;
   root.replaceChildren(frag);
+  root.scrollTop = prevScroll;
+}
+
+function paintActive(root: HTMLElement, t: number): HTMLElement | null {
+  let active: HTMLElement | null = null;
+  for (const line of Array.from(root.children) as HTMLElement[]) {
+    const cs = Number(line.dataset.start);
+    const ce = Number(line.dataset.end);
+    const on = Number.isFinite(cs) && t >= cs && t < ce;
+    if (on) active = line;
+    const was = line.classList.contains("cue-line-active");
+    if (on !== was) line.classList.toggle("cue-line-active", on);
+    if (on || was) {
+      for (const s of Array.from(
+        line.querySelectorAll<HTMLElement>("span[data-ws]"),
+      )) {
+        const won =
+          on &&
+          t >= Number(s.dataset.ws) &&
+          t < Number(s.dataset.we) + 0.06;
+        if (won !== s.classList.contains("word-active")) {
+          s.classList.toggle("word-active", won);
+        }
+      }
+    }
+  }
+  return active;
 }
 
 /**
@@ -339,9 +372,23 @@ export function TranscriptPanel() {
   const fitSplits = useStudio((s) => s.fitSplits);
   const fittingSplits = useStudio((s) => s.fittingSplits);
   const [ai, setAi] = useState<AiStatus | null>(null);
+  const providersView = useProviders().data;
+  const captionsAiKey = useMemo(() => {
+    const set = providersView ? activeSet(providersView) : null;
+    if (!set) return null;
+    const pick = set.settings.jobs.captions ?? set.settings.default;
+    return `${set.scope}:${pick.instance}:${pick.model}:${pick.effort}`;
+  }, [providersView]);
   useEffect(() => {
     aiStatus().then(setAi);
-  }, []);
+  }, [captionsAiKey]);
+  useEffect(() => {
+    if (!captionsAiKey) return;
+    if (lastCaptionsAiKey && lastCaptionsAiKey !== captionsAiKey) {
+      useStudio.setState({ refineError: null, scriptCheckError: null });
+    }
+    lastCaptionsAiKey = captionsAiKey;
+  }, [captionsAiKey]);
 
   // script check: the dialog, and the last check's fixes still in the text
   const [scriptOpen, setScriptOpen] = useState(false);
@@ -407,7 +454,15 @@ export function TranscriptPanel() {
     const changed = useStudio.getState().applyTranscript(lines);
     // the [cues] effect rebuilds on change; normalize whitespace on blur
     if (!changed && !isFocused()) {
-      buildDoc(el, useStudio.getState().cues, fixedWordsRef.current);
+      const st = useStudio.getState();
+      buildDoc(el, st.cues, fixedWordsRef.current);
+      paintActive(el, st.currentTime);
+      const t = targetRef.current;
+      if (t) {
+        el.querySelector<HTMLElement>(
+          `span[data-li="${t.li}"][data-wi="${t.wi}"]`,
+        )?.classList.add("word-selected");
+      }
     }
   };
 
@@ -418,8 +473,16 @@ export function TranscriptPanel() {
     if (!el) return;
     if (isFocused() && domDirtyRef.current) return;
     const pos = isFocused() ? caretLinePos(el) : null;
+    const prevScroll = el.scrollTop;
     buildDoc(el, cues, fixedWords);
+    paintActive(el, useStudio.getState().currentTime);
+    if (mode === "words" && targetRef.current) {
+      el.querySelector<HTMLElement>(
+        `span[data-li="${targetRef.current.li}"][data-wi="${targetRef.current.wi}"]`,
+      )?.classList.add("word-selected");
+    }
     if (pos) restoreCaretLinePos(el, pos);
+    el.scrollTop = prevScroll;
   }, [cues, mode, fixedWords]);
 
   // ---- word-mode: caret snapping + word targeting -----------------------
@@ -543,34 +606,56 @@ export function TranscriptPanel() {
     });
   };
 
-  const applyCorrection = (text: string) => {
-    const t = correcting;
-    setCorrecting(null);
-    if (!t) return;
-    commit(true); // flush pending DOM edits first
-    const lines = useStudio
-      .getState()
-      .cues.map((c) => c.words.map((w) => w.text));
-    if (!lines[t.li]) return;
-    const wi = Math.min(t.wi, lines[t.li].length - 1);
-    lines[t.li].splice(wi, t.count ?? 1, ...tokenize(text));
-    useStudio.getState().applyTranscript(lines);
+  const focusWordAt = (li: number, wi: number, savedScroll: number) => {
     setTimeout(() => {
       const el = editorRef.current;
-      const span = el?.querySelector<HTMLElement>(
-        `span[data-li="${t.li}"][data-wi="${wi}"]`,
-      );
+      if (!el) return;
+      const span =
+        el.querySelector<HTMLElement>(
+          `span[data-li="${li}"][data-wi="${wi}"]`,
+        ) ??
+        el.querySelector<HTMLElement>(`span[data-li="${li}"]`);
       const tn = span?.firstChild as Text | null;
-      if (el && tn) {
-        el.focus();
+      if (span && tn) {
+        // preventScroll keeps WebKit from jumping to offset 0 before the range lands
+        el.focus({ preventScroll: true });
         const r = document.createRange();
         r.setStart(tn, coreRange(tn.data).ce);
         r.collapse(true);
         const s = window.getSelection();
         s?.removeAllRanges();
         s?.addRange(r);
+        el.querySelectorAll(".word-selected").forEach((x) =>
+          x.classList.remove("word-selected"),
+        );
+        span.classList.add("word-selected");
+        targetRef.current = {
+          li: Number(span.dataset.li),
+          wi: Number(span.dataset.wi),
+        };
       }
+      el.scrollTop = savedScroll;
     }, 0);
+  };
+
+  const applyCorrection = (text: string) => {
+    const t = correcting;
+    setCorrecting(null);
+    if (!t) return;
+    const savedScroll = editorRef.current?.scrollTop ?? 0;
+    commit(true); // flush pending DOM edits first
+    const lines = useStudio
+      .getState()
+      .cues.map((c) => c.words.map((w) => w.text));
+    if (!lines[t.li]) return;
+    const wi = Math.min(t.wi, lines[t.li].length - 1);
+    const replacement = tokenize(text);
+    lines[t.li].splice(wi, t.count ?? 1, ...replacement);
+    useStudio.getState().applyTranscript(lines);
+    const targetWi = replacement.length
+      ? wi + replacement.length - 1
+      : Math.max(0, wi - 1);
+    focusWordAt(t.li, targetWi, savedScroll);
   };
 
   const stripPunct = (kind: "commas" | "periods") => {
@@ -621,29 +706,7 @@ export function TranscriptPanel() {
       lastT = st.currentTime;
       const el = editorRef.current;
       if (!el) return;
-      const t = st.currentTime;
-      let active: HTMLElement | null = null;
-      for (const line of Array.from(el.children) as HTMLElement[]) {
-        const cs = Number(line.dataset.start);
-        const ce = Number(line.dataset.end);
-        const on = Number.isFinite(cs) && t >= cs && t < ce;
-        if (on) active = line;
-        const was = line.classList.contains("cue-line-active");
-        if (on !== was) line.classList.toggle("cue-line-active", on);
-        if (on || was) {
-          for (const s of Array.from(
-            line.querySelectorAll<HTMLElement>("span[data-ws]"),
-          )) {
-            const won =
-              on &&
-              t >= Number(s.dataset.ws) &&
-              t < Number(s.dataset.we) + 0.06;
-            if (won !== s.classList.contains("word-active")) {
-              s.classList.toggle("word-active", won);
-            }
-          }
-        }
-      }
+      const active = paintActive(el, st.currentTime);
       if (active && active !== lastActive) {
         lastActive = active;
         if (st.playing && followRef.current && !domDirtyRef.current) {
@@ -877,7 +940,10 @@ export function TranscriptPanel() {
   const isText = mode === "text";
 
   return (
-    <div className="flex h-full flex-col border-r border-zinc-800 bg-zinc-925">
+    <div
+      data-no-ask
+      className="flex h-full flex-col border-r border-zinc-800 bg-zinc-925"
+    >
       <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-2.5 text-xs font-medium uppercase tracking-wider text-zinc-400">
         <FileText className="h-3.5 w-3.5" /> Transcript
       </div>
@@ -908,43 +974,51 @@ export function TranscriptPanel() {
           {isText ? "Done" : "Edit text"}
         </button>
         {ai?.available && (
-          <button
-            onClick={() =>
-              // a narrower box only needs its long lines re-split; the
-              // matched thoughts stay
-              cadenceApplied && !dirty && narrower ? fitSplits() : refineCues()
-            }
-            disabled={empty || editorBusy || !ai.allowed || fittingSplits}
-            title={
-              !ai.allowed
-                ? "Match cadence is locked for this account"
-                : dirty
-                  ? "The transcript changed since cadence was matched"
-                  : cadenceApplied && narrower
-                    ? "Some lines no longer fit the caption box at this width"
-                    : cadenceApplied
-                    ? "Cadence is matched; click to match again"
-                    : "Groups the words into captions by the rhythm of the speech"
-            }
-            className={
-              cadenceApplied && !dirty && !narrower && !editorBusy
-                ? "flex items-center gap-1.5 rounded-md border border-violet-500/60 bg-violet-500/15 px-2 py-1 text-[11px] font-medium text-violet-300"
-                : "flex items-center gap-1.5 rounded-md bg-violet-600 px-2 py-1 text-[11px] font-medium text-white transition-colors hover:bg-violet-500 disabled:opacity-40 disabled:hover:bg-violet-600"
-            }
-          >
-            {cadenceApplied && !dirty && !narrower && !editorBusy ? (
-              <Check className="h-3 w-3" />
-            ) : (
-              <RefreshCw className="h-3 w-3" />
-            )}
-            {dirty
-              ? "Re-match cadence"
-              : cadenceApplied && narrower
-                ? "Re-match for this size"
-              : cadenceApplied
-                ? "Cadence matched"
-                : "Match cadence"}
-          </button>
+          <>
+            <button
+              onClick={() =>
+                // a narrower box only needs its long lines re-split; the
+                // matched thoughts stay
+                cadenceApplied && !dirty && narrower ? fitSplits() : refineCues()
+              }
+              disabled={empty || editorBusy || !ai.allowed || fittingSplits}
+              title={
+                !ai.allowed
+                  ? "Match cadence is locked for this account"
+                  : dirty
+                    ? "The transcript changed since cadence was matched"
+                    : cadenceApplied && narrower
+                      ? "Some lines no longer fit the caption box at this width"
+                      : cadenceApplied
+                      ? "Cadence is matched; click to match again"
+                      : "Groups the words into captions by the rhythm of the speech"
+              }
+              className={
+                cadenceApplied && !dirty && !narrower && !editorBusy
+                  ? "flex items-center gap-1.5 rounded-md border border-violet-500/60 bg-violet-500/15 px-2 py-1 text-[11px] font-medium text-violet-300"
+                  : "flex items-center gap-1.5 rounded-md bg-violet-600 px-2 py-1 text-[11px] font-medium text-white transition-colors hover:bg-violet-500 disabled:opacity-40 disabled:hover:bg-violet-600"
+              }
+            >
+              {cadenceApplied && !dirty && !narrower && !editorBusy ? (
+                <Check className="h-3 w-3" />
+              ) : (
+                <RefreshCw className="h-3 w-3" />
+              )}
+              {dirty
+                ? "Re-match cadence"
+                : cadenceApplied && narrower
+                  ? "Re-match for this size"
+                : cadenceApplied
+                  ? "Cadence matched"
+                  : "Match cadence"}
+            </button>
+            <JobAiSwitcher
+              job="captions"
+              label="Caption Studio AI model"
+              align="start"
+              onSwitched={() => useStudio.setState({ refineError: null, scriptCheckError: null })}
+            />
+          </>
         )}
         <div className="flex-1" />
         {/* secondary actions under one menu — the toolbar stays one row */}
@@ -1058,28 +1132,65 @@ export function TranscriptPanel() {
       {refineError && (
         <div
           role="alert"
-          className="flex items-start gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-[12px] leading-5 text-red-300"
+          className="flex flex-col gap-1.5 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-[12px] leading-5 text-red-300"
         >
-          <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{refineError}</span>
+          <div className="flex items-start gap-2">
+            <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{refineError}</span>
+            <button
+              onClick={() => useStudio.setState({ refineError: null })}
+              title="Hide"
+              className="rounded p-0.5 text-red-300/70 hover:bg-red-500/20 hover:text-red-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pl-5">
+            <JobAiSwitcher
+              job="captions"
+              label="Switch Caption Studio AI model"
+              align="start"
+              onSwitched={() => useStudio.setState({ refineError: null, scriptCheckError: null })}
+            />
+            {ai?.available && ai.allowed && !empty && !editorBusy && (
+              <button
+                type="button"
+                onClick={() => void refineCues()}
+                className="flex h-6 items-center gap-1 rounded-md border border-red-400/40 bg-red-500/15 px-2 text-[11px] font-medium text-red-100 hover:bg-red-500/25"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </button>
+            )}
+          </div>
         </div>
       )}
       {scriptCheckError && (
         <div
           role="alert"
-          className="flex items-start gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-[12px] leading-5 text-red-300"
+          className="flex flex-col gap-1.5 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-[12px] leading-5 text-red-300"
         >
-          <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span className="flex-1">
-            Script check failed: {scriptCheckError}
-          </span>
-          <button
-            onClick={() => useStudio.setState({ scriptCheckError: null })}
-            title="Hide"
-            className="rounded p-0.5 text-red-300/70 hover:bg-red-500/20 hover:text-red-200"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex items-start gap-2">
+            <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">
+              Script check failed: {scriptCheckError}
+            </span>
+            <button
+              onClick={() => useStudio.setState({ scriptCheckError: null })}
+              title="Hide"
+              className="rounded p-0.5 text-red-300/70 hover:bg-red-500/20 hover:text-red-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pl-5">
+            <JobAiSwitcher
+              job="captions"
+              label="Switch Caption Studio AI model"
+              align="start"
+              onSwitched={() => useStudio.setState({ refineError: null, scriptCheckError: null })}
+            />
+          </div>
         </div>
       )}
       {allFixes && liveFixes && (liveFixes.length > 0 || allFixes.length === 0) && (
@@ -1190,8 +1301,10 @@ export function TranscriptPanel() {
                 e.stopPropagation();
                 if (e.key === "Enter") applyCorrection(e.currentTarget.value);
                 else if (e.key === "Escape") {
+                  const savedScroll = editorRef.current?.scrollTop ?? 0;
+                  const t = correcting;
                   setCorrecting(null);
-                  editorRef.current?.focus();
+                  focusWordAt(t.li, t.wi, savedScroll);
                 }
               }}
               onBlur={() => setCorrecting(null)}

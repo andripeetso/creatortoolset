@@ -24,6 +24,8 @@ struct LocalProject {
         var height: Int
         var tracks: [String]
         var camera: Bool
+        /// Workspace picked when recording (optional for recordings from before this field).
+        var workspace: String?
     }
 
     private static let stamp: DateFormatter = {
@@ -44,6 +46,8 @@ struct LocalProject {
     var camera: Bool
     /// "recording" until markReady, then "ready".
     var state: String
+    /// Workspace picked in the recorder toolbar/preview for this recording, if any.
+    var workspace: String?
 
     var screenURL: URL { folder.appendingPathComponent("screen.mp4") }
     var eventsURL: URL { folder.appendingPathComponent("screen-events.json") }
@@ -55,14 +59,15 @@ struct LocalProject {
     private var metaURL: URL { folder.appendingPathComponent("project.json") }
 
     /// Creates the folder and a project.json in state "recording". Throws if the folder for that second already exists.
-    static func create(in root: URL, at date: Date) throws -> LocalProject {
+    static func create(in root: URL, at date: Date, workspace: String? = nil) throws -> LocalProject {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let label = stamp.string(from: date)
         let folder = root.appendingPathComponent("\(label).ctrec", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let id = (0..<12).map { _ in String(Int.random(in: 0...15), radix: 16) }.joined()
         let project = LocalProject(id: id, folder: folder, name: "Screen recording \(label)", createdAt: date,
-                                   durationMs: 0, width: 0, height: 0, tracks: [], camera: false, state: "recording")
+                                   durationMs: 0, width: 0, height: 0, tracks: [], camera: false, state: "recording",
+                                   workspace: workspace)
         try project.writeMeta()
         ProjectStore.register(project, root: root)
         return project
@@ -75,7 +80,7 @@ struct LocalProject {
         guard ProjectStore.isValidID(meta.id) else { throw CocoaError(.fileReadCorruptFile) }
         return LocalProject(id: meta.id, folder: folder, name: meta.name, createdAt: meta.createdAt,
                             durationMs: meta.durationMs, width: meta.width, height: meta.height,
-                            tracks: meta.tracks, camera: meta.camera, state: meta.state)
+                            tracks: meta.tracks, camera: meta.camera, state: meta.state, workspace: meta.workspace)
     }
 
     func writeEvents(_ data: Data) throws {
@@ -99,6 +104,13 @@ struct LocalProject {
         self.tracks = tracks
         self.camera = camera
         state = "ready"
+        try writeMeta()
+    }
+
+    /// Updates the recording's chosen workspace on disk (when picked or changed in the preview panel).
+    mutating func setWorkspace(_ workspace: String?) throws {
+        guard self.workspace != workspace else { return }
+        self.workspace = workspace
         try writeMeta()
     }
 
@@ -126,6 +138,7 @@ struct LocalProject {
     var listing: [String: Any] {
         ["id": id, "name": name, "createdAt": Int(createdAt.timeIntervalSince1970 * 1000), "durationMs": durationMs,
          "width": width, "height": height, "camera": camera,
+         "workspace": workspace as Any? ?? NSNull(),
          // where its files are, so the page can add them to a library that reads files in place (Send to Editor)
          "screenPath": screenURL.path, "cameraPath": camera ? cameraURL.path : NSNull()]
     }
@@ -135,7 +148,7 @@ struct LocalProject {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let meta = Meta(id: id, name: name, state: state, createdAt: createdAt, durationMs: durationMs,
-                        width: width, height: height, tracks: tracks, camera: camera)
+                        width: width, height: height, tracks: tracks, camera: camera, workspace: workspace)
         try encoder.encode(meta).write(to: metaURL, options: .atomic)
     }
 }

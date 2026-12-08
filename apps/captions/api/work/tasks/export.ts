@@ -38,6 +38,8 @@ export interface ExportInput {
   coverAt?: number;
   /** where this machine has an input itself (tasks.ts): else `source`, `captions` or `render` come from the server */
   paths?: Record<string, string>;
+  /** expected byte sizes for `paths` so a computer only reuses a matching local file */
+  sizes?: Record<string, number>;
 }
 
 /** The server's copies of a job's inputs, in its export folder: the clip as a link to the original, the ASS, the frame spec. */
@@ -151,10 +153,51 @@ async function rendered(input: ExportInput, spec: CaptionRenderSpec, args: strin
   }
 }
 
-const codecOf = (input: ExportInput) =>
-  input.format === "h265"
-    ? ["-c:v", "libx265", "-preset", "medium", "-crf", String(input.crf ?? 22), "-tag:v", "hvc1"]
-    : ["-c:v", "libx264", "-preset", "medium", "-crf", String(input.crf ?? 19)];
+type HwEncoders = { h264: boolean; hevc: boolean };
+const hwCache = new Map<string, Promise<HwEncoders>>();
+
+/** Probe once per ffmpeg binary whether macOS VideoToolbox hardware encoders are compiled in. */
+function detectHwEncoders(): Promise<HwEncoders> {
+  if (process.platform !== "darwin" || process.env.CT_NO_HW_ENCODE === "1") {
+    return Promise.resolve({ h264: false, hevc: false });
+  }
+  const cmd = ffmpegCommand();
+  const cached = hwCache.get(cmd);
+  if (cached) return cached;
+  const probe = new Promise<HwEncoders>((resolve) => {
+    const p = spawn(cmd, ["-hide_banner", "-encoders"], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    p.stdout.on("data", (d) => {
+      out += d.toString();
+    });
+    p.on("close", (code) => {
+      if (code !== 0) return resolve({ h264: false, hevc: false });
+      resolve({
+        h264: /\bh264_videotoolbox\b/.test(out),
+        hevc: /\bhevc_videotoolbox\b/.test(out),
+      });
+    });
+    p.on("error", () => resolve({ h264: false, hevc: false }));
+  });
+  hwCache.set(cmd, probe);
+  return probe;
+}
+
+const vtQuality = (crf: number) => String(Math.max(35, Math.min(90, Math.round(88 - (crf - 10) * 2))));
+
+async function codecOf(input: ExportInput, allowHw = true): Promise<{ args: string[]; hw: boolean }> {
+  const hw = allowHw ? await detectHwEncoders() : { h264: false, hevc: false };
+  if (input.format === "h265") {
+    const crf = input.crf ?? 22;
+    return hw.hevc
+      ? { args: ["-c:v", "hevc_videotoolbox", "-q:v", vtQuality(crf), "-tag:v", "hvc1"], hw: true }
+      : { args: ["-c:v", "libx265", "-preset", "medium", "-crf", String(crf), "-tag:v", "hvc1"], hw: false };
+  }
+  const crf = input.crf ?? 19;
+  return hw.h264
+    ? { args: ["-c:v", "h264_videotoolbox", "-q:v", vtQuality(crf)], hw: true }
+    : { args: ["-c:v", "libx264", "-preset", "medium", "-crf", String(crf)], hw: false };
+}
 const PRORES = ["-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-alpha_bits", "16", "-tag:v", "ap4h", "-an", "-vendor", "apl0", "-movflags", "+faststart"];
 const VP9 = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-crf", "24", "-b:v", "2M", "-cpu-used", "5", "-row-mt", "1", "-deadline", "good", "-an"];
 /** Burn-in with a cover: the frame at `coverAt` (input `n`) laid over frame 0 only, so length and sound stay (§4.4). */
@@ -192,6 +235,17 @@ taskKind<ExportInput, null>(EXPORT_TASK, {
       await rm(framesDir, { recursive: true, force: true }).catch(() => {});
     };
     const source = input.kind === "burn" ? await ctx.file("source") : "";
+    const runBurn = async (encode: (codecArgs: string[]) => Promise<unknown>) => {
+      const first = await codecOf(input, true);
+      try {
+        await encode(first.args);
+      } catch (e) {
+        if (!first.hw || signal.aborted) throw e;
+        await rm(out, { force: true }).catch(() => {});
+        const sw = await codecOf(input, false);
+        await encode(sw.args);
+      }
+    };
 
     if (input.engine === "native") {
       const vf = `ass='${filterEscape(await ctx.file("captions"))}':fontsdir='${filterEscape(requireFontsDir())}'`;
@@ -199,7 +253,7 @@ taskKind<ExportInput, null>(EXPORT_TASK, {
         const look = input.coverAt !== undefined
           ? [...coverInput(input, source), "-filter_complex", `${withCover(1)},${vf},sidedata=mode=delete:type=DISPLAYMATRIX[v]`, "-map", "[v]", "-map", "0:a?"]
           : ["-vf", vf];
-        await native(input, ["-i", source, ...look, ...codecOf(input), ...BURN_OUT, out], signal, progress);
+        await runBurn((codec) => native(input, ["-i", source, ...look, ...codec, ...BURN_OUT, out], signal, progress));
       } else {
         // transparent base; libass draws text + pill with real alpha (alpha=1: the ass filter drops it by default)
         const base = ["-f", "lavfi", "-i", `color=c=black@0.0:size=${W}x${H}:rate=${fps}:d=${input.duration},format=rgba`];
@@ -216,14 +270,16 @@ taskKind<ExportInput, null>(EXPORT_TASK, {
       const spec = JSON.parse(await readFile(await ctx.file("render"), "utf-8")) as CaptionRenderSpec;
       const frameInput = ["-f", "image2pipe", "-framerate", String(fps), "-i", "pipe:0"];
       if (input.kind === "burn") {
-        await rendered(input, spec, [
-          "-i", source, ...frameInput, ...coverInput(input, source),
-          "-filter_complex",
-          // sidedata: a clip filmed upright is turned as it is read, and FFmpeg 7.1 still hands its quarter turn on
-          // to the file after a filter graph like this one, so every player turned the finished video a second time
-          `[1:v]format=rgba[c];${input.coverAt !== undefined ? `${withCover(2)}[b];[b]` : "[0:v]"}[c]overlay=0:0:format=auto:eof_action=pass,sidedata=mode=delete:type=DISPLAYMATRIX[v]`,
-          "-map", "[v]", "-map", "0:a?", "-t", String(input.duration), ...codecOf(input), ...BURN_OUT, out,
-        ], signal, progress);
+        await runBurn((codec) =>
+          rendered(input, spec, [
+            "-i", source, ...frameInput, ...coverInput(input, source),
+            "-filter_complex",
+            // sidedata: a clip filmed upright is turned as it is read, and FFmpeg 7.1 still hands its quarter turn on
+            // to the file after a filter graph like this one, so every player turned the finished video a second time
+            `[1:v]format=rgba[c];${input.coverAt !== undefined ? `${withCover(2)}[b];[b]` : "[0:v]"}[c]overlay=0:0:format=auto:eof_action=pass,sidedata=mode=delete:type=DISPLAYMATRIX[v]`,
+            "-map", "[v]", "-map", "0:a?", "-t", String(input.duration), ...codec, ...BURN_OUT, out,
+          ], signal, progress),
+        );
       } else if (input.format === "mov") await rendered(input, spec, [...frameInput, "-vf", "format=rgba,format=yuva444p10le", ...PRORES, out], signal, progress);
       else if (input.format === "webm") await rendered(input, spec, [...frameInput, "-vf", "format=rgba", ...VP9, out], signal, progress);
       else {

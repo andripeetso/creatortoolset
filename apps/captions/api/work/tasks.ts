@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { mkdir, readdir, rename, rm } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -500,6 +500,8 @@ taskWorkApp.post("/:id/call/:name", async (c) => {
   }
 });
 
+const PART = 64 * 1024 ** 2;
+
 taskWorkApp.put("/:id/file", async (c) => {
   const d = caller(c);
   if (!d) return c.json({ error: "Unauthorized" }, 401);
@@ -508,10 +510,25 @@ taskWorkApp.put("/:id/file", async (c) => {
   const name = c.req.query("name") ?? "";
   const body = c.req.raw.body;
   if (!NAME.test(name) || !body) return c.json({ error: "A file name and its bytes" }, 400);
+  const offsetRaw = c.req.query("offset");
+  const offset = offsetRaw === undefined ? 0 : offsetRaw === "" ? NaN : Number(offsetRaw);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > FILE_MAX) {
+    return c.json({ error: "Invalid offset" }, 400);
+  }
   const dir = incoming(t.id, t.claim_id);
   const dest = path.join(dir, `out-${name}`);
   await mkdir(dir, { recursive: true });
-  await pipeline(Readable.fromWeb(body as never), capped(FILE_MAX), createWriteStream(dest));
+  if (offset > 0) {
+    const have = await stat(dest).then((s) => s.size, () => -1);
+    if (have !== offset) return c.json({ error: "Offset mismatch" }, 409);
+  }
+  try {
+    await pipeline(Readable.fromWeb(body as never), capped(FILE_MAX - offset), createWriteStream(dest, { flags: offset > 0 ? "a" : "w" }));
+  } catch (e) {
+    await rm(dest, { force: true }).catch(() => {});
+    const tooLarge = e instanceof Error && e.message === "Too large";
+    return c.json({ error: tooLarge ? "File too large" : "Upload interrupted" }, tooLarge ? 413 : 400);
+  }
   if (!held(c, d)) {
     await rm(dir, { recursive: true, force: true });
     return GONE(c);
@@ -759,7 +776,11 @@ export function localInput(
 }
 
 /** Runs a claimed task on this computer: inputs read where they are or downloaded, made files sent, then done. */
-export async function runTaskJob(p: TaskPackage, c: Client, o: Pick<WorkerOptions, "beatMs">): Promise<"done" | "failed" | "stopped"> {
+export async function runTaskJob(
+  p: TaskPackage,
+  c: Client,
+  o: Pick<WorkerOptions, "beatMs"> & { partBytes?: number },
+): Promise<"done" | "failed" | "stopped"> {
   const base = `work/task/${p.task.id}`;
   const headers = { "x-ct-claim": p.task.claim };
   const raw = (q: string, init: RequestInit = {}) => c.raw(q, { ...init, headers: { ...headers, ...(init.headers as Record<string, string>) } });
@@ -811,16 +832,25 @@ export async function runTaskJob(p: TaskPackage, c: Client, o: Pick<WorkerOption
       },
     });
     if (ac.signal.aborted) return "stopped";
+    const part = Math.max(1, o.partBytes ?? PART);
     for (const n of out.files ?? []) {
       const f = path.join(dir, n);
-      const res = await raw(`${base}/file?name=${encodeURIComponent(n)}`, {
-        method: "PUT",
-        headers: { "content-type": "application/octet-stream", "content-length": String(statSync(f).size) },
-        body: Readable.toWeb(createReadStream(f)) as ReadableStream,
-        signal: ac.signal,
-        duplex: "half",
-      } as RequestInit);
-      if (!res.ok) throw new Error(`The server refused the ${n} (${res.status})`);
+      const size = statSync(f).size;
+      let offset = 0;
+      do {
+        const len = Math.min(part, size - offset);
+        const q = offset > 0 ? `${base}/file?name=${encodeURIComponent(n)}&offset=${offset}` : `${base}/file?name=${encodeURIComponent(n)}`;
+        const stream = len > 0 ? createReadStream(f, { start: offset, end: offset + len - 1 }) : createReadStream(f);
+        const res = await raw(q, {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", "content-length": String(len) },
+          body: Readable.toWeb(stream) as ReadableStream,
+          signal: ac.signal,
+          duplex: "half",
+        } as RequestInit);
+        if (!res.ok) throw new Error(`The server refused the ${n} (${res.status})`);
+        offset += len;
+      } while (offset < size);
     }
     const r = await post(`${base}/done`, { result: out.result ?? null, files: out.files ?? [] });
     return r?.ok === true ? "done" : "failed";

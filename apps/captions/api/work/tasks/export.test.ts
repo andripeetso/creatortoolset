@@ -138,6 +138,55 @@ describe("exports as computer tasks", () => {
     expect(greys[6]! - greys[1]!).toBeGreaterThan(80); // frame 1 as it was
   });
 
+  it("falls back to software H.264 when VideoToolbox rejects >4096px width", async () => {
+    const dir = path.join(root, "wide-fallback");
+    mkdirSync(dir);
+    const source = path.join(dir, "wide.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "color=c=black:s=4160x64:r=10:d=0.3",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", source,
+    ]);
+    const captions = path.join(dir, "captions.ass");
+    writeFileSync(captions, ASS.replace(/^Dialogue:.*$/m, ""));
+    const ctx: TaskCtx = { dir, file: async (n) => (n === "source" ? source : captions), call: async () => null, beat: () => {}, signal: new AbortController().signal, where: "server" };
+    const input = { id: "wide", kind: "burn", engine: "native", format: "h264", ext: "mp4", filename: "wide.mp4", width: 4160, height: 64, fps: 10, duration: 0.3 };
+    await defs.get("export")!.run(input, ctx);
+    expect(existsSync(path.join(dir, "out.mp4"))).toBe(true);
+  });
+
+  it("localSourceOf returns the owner's local Media Library path and size, and omits gone or other users' places", async () => {
+    const { localSourceOf } = await import("../../exports");
+    const { libraryDb } = await import("../../library/db");
+    const projId = "proj-local-src";
+    const clipId = "clip-1";
+    const versionId = "ver-local-1";
+    const projDir = path.join(root, "data", "projects", projId);
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(path.join(projDir, "meta.json"), JSON.stringify({
+      id: projId,
+      owner: "tiny",
+      clips: [{ id: clipId, owner: "tiny", libraryVersionId: versionId }],
+    }));
+    const serverSrc = path.join(projDir, "original.mp4");
+    writeFileSync(serverSrc, "0123456789abcdef");
+
+    const db = libraryDb();
+    const now = Date.now();
+    db.prepare("INSERT OR IGNORE INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib1', 'tiny', 'Lib', 'local', ?)").run(now);
+    db.prepare("INSERT OR IGNORE INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('a1', 'lib1', 'video', 'clip.mp4', 'tiny', ?)").run(now);
+    db.prepare("INSERT OR IGNORE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, 'a1', 1, 'k', 16, 'sha', 'ready', 'tiny', ?)").run(versionId, now);
+    db.prepare(
+      "INSERT INTO version_places (version_id, device, kind, folder_id, path, state, source, confirmed_at, checked_at) VALUES (?, ?, 'original', '', '/Volumes/SSD/clip.mp4', 'verified', 'scan', ?, ?)",
+    ).run(versionId, pc.device.id, now, now);
+
+    expect(await localSourceOf(projId, clipId, "tiny", serverSrc)).toEqual({ path: "/Volumes/SSD/clip.mp4", size: 16 });
+    expect(await localSourceOf(projId, clipId, "someone-else", serverSrc)).toBeUndefined();
+
+    db.prepare("UPDATE version_places SET state = 'gone' WHERE version_id = ?").run(versionId);
+    expect(await localSourceOf(projId, clipId, "tiny", serverSrc)).toBeUndefined();
+  });
+
   it("checks a ProRes sample for real transparency", () => {
     expect(hasTransparentPixels(new Uint8Array())).toBe(false);
     expect(hasTransparentPixels(new Uint8Array([255, 255, 255]))).toBe(false);

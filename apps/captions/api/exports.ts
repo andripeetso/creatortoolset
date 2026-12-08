@@ -19,6 +19,7 @@ import type { AuthVars } from "./auth";
 import { emitEvent } from "./lib/events";
 import { env } from "./lib/env";
 import { ensureProjectOriginal, projectOriginalExists, readProjectClip } from "./media-store";
+import { heldOn } from "./library/places";
 import { saveToLibrary } from "./library/routes";
 import { addToFinals, belowHd, type FinalsOutcome } from "./library/finals";
 import { ensureLibrary } from "./library/access";
@@ -310,7 +311,7 @@ function pump(): void {
 /** The task's inputs where its kind serves them (work/tasks/export.ts): the clip as a link to its original, the ASS or the frame spec beside the job. */
 const sourceLink = (id: string) => path.join(jobDir(id), "source");
 
-const inputOf = (job: Job): ExportInput => ({
+const inputOf = (job: Job, localSource?: { path: string; size: number }): ExportInput => ({
   id: job.id,
   kind: job.kind,
   engine: job.engine,
@@ -323,7 +324,23 @@ const inputOf = (job: Job): ExportInput => ({
   duration: job.params.duration,
   crf: job.params.crf,
   ...(job.params.coverAt !== undefined ? { coverAt: job.params.coverAt } : {}),
+  ...(localSource ? { paths: { source: localSource.path }, sizes: { source: localSource.size } } : {}),
 });
+
+/** If one of the owner's computers already holds the clip's Media Library original, pass its path so the worker skips downloading it. */
+export async function localSourceOf(projectId: string, clipId: string, owner: string | undefined, serverSrc: string): Promise<{ path: string; size: number } | undefined> {
+  try {
+    const clip = await readProjectClip(projectId, clipId);
+    const who = owner ?? clip?.owner;
+    if (!clip?.libraryVersionId || !who) return undefined;
+    const hit = heldOn(clip.libraryVersionId, who);
+    if (!hit?.path) return undefined;
+    const st = await stat(serverSrc);
+    return { path: hit.path, size: st.size };
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Starts the render as a computer task (work/tasks/export.ts): run here now where mayRunHere says the server may (This
@@ -333,14 +350,16 @@ const inputOf = (job: Job): ExportInput => ({
 async function runJob(job: Job): Promise<void> {
   try {
     const { projectId, clipId } = job.params;
+    let localSource: { path: string; size: number } | undefined;
     if (job.kind === "burn") {
       const src = await ensureProjectOriginal(projectId!, clipId!, projectOriginal(projectId!, clipId));
       if (!src) throw new Error("Source video is not on the server");
       await rm(sourceLink(job.id), { force: true });
       await symlink(src, sourceLink(job.id));
+      localSource = await localSourceOf(projectId!, clipId!, job.owner, src);
     }
     if (!jobs.has(job.id)) return; // removed while its original was fetched
-    const got = await startTask<ExportInput, null>(EXPORT_TASK, job.id, job.owner ?? "", job.params.workspace ?? null, inputOf(job));
+    const got = await startTask<ExportInput, null>(EXPORT_TASK, job.id, job.owner ?? "", job.params.workspace ?? null, inputOf(job, localSource));
     if (got.state === "queued") announceSoon(job.owner, "exports"); // its wait line (publicJob)
   } catch (e) {
     await exportFailed(job.id, e instanceof Error ? e.message : String(e));
