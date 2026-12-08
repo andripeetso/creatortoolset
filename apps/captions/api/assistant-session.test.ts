@@ -145,6 +145,50 @@ describe("a chat's Claude session", () => {
     expect(await bo.claim()).toMatchObject({ resume: "s-fork" });
   });
 
+  it("a scheduled run that starts fresh reopens nothing; one that carries the chat on does", async () => {
+    const fay = await person("fay");
+    const { runInChat, routeOf } = await import("./assistant");
+    await fay.send("Weekly plan");
+    const first = await fay.claim();
+    await fay.relay(first.id, "done", { text: "Plan", usage, session_id: "s-fay" });
+    await fay.settled();
+    const chat = (await fay.view()).id!;
+    const run = (fresh: boolean) => runInChat("fay", { chat, task: { id: "t1", name: "Weekly" }, prompt: "Do the weekly thing", preface: "", fresh, route: routeOf("fay", true)!, url: "http://localhost/api/mcp" });
+    const fresh = run(true);
+    const alone = await fay.claim();
+    expect(alone.resume).toBeUndefined();
+    await fay.relay(alone.id, "done", { text: "Done", usage, session_id: "s-alone" });
+    await fresh;
+    const carried = run(false);
+    const job = await fay.claim();
+    expect(job.resume).toBe("s-fay");
+    await fay.relay(job.id, "done", { text: "Done again", usage, session_id: "s-fay" });
+    expect(await carried).toMatchObject({ chat, text: "Done again" });
+  });
+
+  it("is let go after two failed turns in a row, and never kept when the Mac could not reopen its id", async () => {
+    const di = await person("di");
+    await di.send("One");
+    const one = await di.claim();
+    await di.relay(one.id, "done", { text: "A", usage, session_id: "s-di" });
+    await di.settled();
+    for (const text of ["Two", "Three"]) {
+      await di.send(text);
+      const job = await di.claim();
+      expect(job.resume).toBe("s-di");
+      await di.relay(job.id, "fail", { error: "crashed" });
+      await di.settled();
+    }
+    await di.send("Four");
+    const four = await di.claim();
+    expect(four.resume).toBeUndefined();
+    expect(four.user).toContain("One");
+    await di.relay(four.id, "done", { text: "D", usage, session_id: "not/an id" });
+    await di.settled();
+    await di.send("Five");
+    expect((await di.claim()).resume).toBeUndefined();
+  });
+
   it("is not reopened on another provider or computer, nor while another reply in the chat is being written", async () => {
     const { reopen } = await import("./assistant");
     const kept = { id: "s", instance: "claude", driver: "claude", device: "mac1", seen: "r1" };
@@ -159,6 +203,7 @@ describe("a chat's Claude session", () => {
     expect(reopen(kept, route("claude-2", "mac1"), msgs, "r2")).toBeUndefined();
     expect(reopen(kept, route("claude", "mac2"), msgs, "r2")).toBeUndefined();
     expect(reopen({ ...kept, seen: "gone" }, route("claude", "mac1"), msgs, "r2")).toBeUndefined();
+    expect(reopen({ ...kept, failed: 2 }, route("claude", "mac1"), msgs, "r2")).toBeUndefined();
     expect(reopen(kept, route("claude", "mac1"), [...msgs, { id: "r3", role: "assistant", text: "", at: 5, status: "thinking" }] as typeof msgs, "r3")).toBeUndefined();
   });
 });

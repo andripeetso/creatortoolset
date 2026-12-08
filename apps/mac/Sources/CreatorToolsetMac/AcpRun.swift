@@ -383,6 +383,9 @@ final class AcpRun {
     private var availableModels: [String] = []
     /// How long `cancel()` waits after sending `session/cancel` before force-closing an unresponsive agent.
     var cancelGrace: TimeInterval = 3
+    /// After session/load: the replay is over once the agent has sent nothing for `replayQuiet`, or after `replayWaitMax`.
+    var replayQuiet: TimeInterval = 2
+    var replayWaitMax: TimeInterval = 15
 
     /// Starts the agent process. Throws if the program can't be started.
     init(command: AcpCommand, mcp: AcpMcpServer? = nil, model: String = "", effort: String = "", resume: String = "",
@@ -397,8 +400,11 @@ final class AcpRun {
         cwd = command.cwd
         let cwdPath = command.cwd.path
         connection = try AcpConnection(command: command, onUpdate: { update in
-            // a loaded session's history, replayed before the load answers: what was said then, not this turn
-            if box.replaying { return }
+            // a loaded session's history, replayed: what was said then, not this turn
+            if box.replaying {
+                box.touchActivity()
+                return
+            }
             switch update["sessionUpdate"] as? String {
             case "agent_message_chunk":
                 box.touchActivity()
@@ -459,11 +465,11 @@ final class AcpRun {
                 guard let id = created["sessionId"] as? String else { throw AcpError(message: "the agent gave no session") }
                 session = id
             } else {
-                // a chat's kept session: loaded (its history replayed, which is skipped) or resumed. One the agent can't
-                // reopen is gone, and the site runs the turn again from the whole chat
+                // a chat's kept session: resumed (no replay), else loaded, its history replayed and skipped. One the agent
+                // can't reopen is gone, and the site runs the turn again from the whole chat
                 let caps = initResult["agentCapabilities"] as? [String: Any] ?? [:]
-                let method = caps["loadSession"] as? Bool == true ? "session/load"
-                    : (caps["sessionCapabilities"] as? [String: Any])?["resume"] != nil ? "session/resume" : ""
+                let method = (caps["sessionCapabilities"] as? [String: Any])?["resume"] != nil ? "session/resume"
+                    : caps["loadSession"] as? Bool == true ? "session/load" : ""
                 guard !method.isEmpty else { throw AcpError(message: "the agent can't reopen a session", gone: true) }
                 box.replaying = true
                 defer { box.replaying = false }
@@ -471,6 +477,14 @@ final class AcpRun {
                     created = try connection.request(method, ["sessionId": resume, "cwd": cwd.path, "mcpServers": mcpServers], timeout: 120)
                 } catch let error as AcpError where !error.timedOut {
                     throw AcpError(message: error.message, gone: true)
+                }
+                // an agent may go on replaying after it answers the load: skipped until it has been quiet a while
+                if method == "session/load" {
+                    box.touchActivity()
+                    let until = Date().addingTimeInterval(replayWaitMax)
+                    while Date() < until && Date().timeIntervalSince(box.snapshot().lastActivityAt) < replayQuiet {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
                 }
                 session = resume
             }

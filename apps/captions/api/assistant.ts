@@ -336,7 +336,8 @@ interface Chat {
 }
 
 /** A chat's session: kept by `instance` (a `driver`) on `device`, holding the chat up to `seen` (the last reply it wrote).
- *  `fork`: a branched chat's, copied from the chat it branched from: its first turn reopens it as a new session. */
+ *  `fork`: a branched chat's, copied from the chat it branched from: its first turn reopens it as a new session.
+ *  `failed`: turns in a row that reopened it and failed; at two the chat lets it go (reopen). */
 export interface KeptSession {
   id: string;
   instance: string;
@@ -344,6 +345,7 @@ export interface KeptSession {
   device: string;
   seen: string;
   fork?: true;
+  failed?: number;
 }
 
 const keptContext = (c?: AssistantContext): AssistantContext | undefined =>
@@ -2039,7 +2041,7 @@ export function promptFor(
     .map((m) => `${m.role === "user" ? "User" : m.role === "note" ? "Note" : "Assistant"}: ${[m.text, m.error ? `[error: ${m.error}]` : "", m.id === newest?.id ? "" : marks(username, m, folder)].filter(Boolean).join(" ")}`);
   const working = ledgerBlock(opts?.ledger);
   const older = done.length - HISTORY;
-  const earlier = opts?.historyTool && older > 0 ? `(${older} earlier message${older === 1 ? "" : "s"} of this chat are not shown: read them with chat_history when the request needs them.)` : "";
+  const earlier = opts?.historyTool && older > 0 ? `(${older} earlier message${older === 1 ? "" : "s"} of this chat are not shown: read them with chat_history (skip ${HISTORY}) when the request needs them.)` : "";
   const facts = input ? newestFacts(input, newest?.id ?? "", opts?.hasReadTool ?? true) : [];
   const clock = input ? clockLine(input.context) : null;
   const sections = [
@@ -2147,13 +2149,14 @@ export async function answerWithTools(
       const s = opts.session;
       try {
         try {
-          return await runOn(route, prompt, s && { key: s.key, ...(s.resume ? { resume: s.resume, ...(s.fork ? { fork: s.fork } : {}) } : {}) });
+          return await runOn(route, prompt, s && { key: s.key, resume: s.resume, fork: s.fork });
         } catch (e) {
+          if (!s?.resume || !(e instanceof MacClaudeError) || opts.cancel?.aborted) throw e;
+          const { __hadDelta, __hadStep } = e as { __hadDelta?: boolean; __hadStep?: boolean };
           // the Mac no longer has the session (another computer, cleared): this turn starts a new one from the whole chat
-          const quiet = !(e as { __hadDelta?: boolean; __hadStep?: boolean }).__hadDelta && !(e as { __hadStep?: boolean }).__hadStep;
-          const gone = e instanceof MacClaudeError && (e.kind === "gone" || (e.kind === "failed" && quiet && GUESSED_GONE.has(route.instance.driver)));
-          if (!s?.resume || !gone || opts.cancel?.aborted) throw e;
-          return await runOn(route, s.full, { key: s.key });
+          if (e.kind === "gone" || (e.kind === "failed" && !__hadDelta && !__hadStep && GUESSED_GONE.has(route.instance.driver))) return await runOn(route, s.full, { key: s.key });
+          if (e.kind === "failed" || e.kind === "timeout") reopenFailed(username, opts.turn, s.resume);
+          throw e;
         }
       } catch (e) {
         // On a usage limit before any text streamed, fail over to the next runnable provider of the same owner before falling back to the delayed CONTINUE timer.
@@ -2203,17 +2206,28 @@ export const keepsSession = (route: Pick<Route, "instance" | "device">): boolean
  * another reply in the chat is being written both would write into one session, so the turn starts a new one.
  */
 export function reopen(kept: KeptSession | undefined, route: Pick<Route, "instance" | "device">, messages: AssistantMessage[], reply: string): { id: string; since: AssistantMessage[]; fork?: true } | undefined {
-  if (!kept || kept.instance !== route.instance.id || kept.device !== route.device) return undefined;
+  if (!kept || (kept.failed ?? 0) >= 2 || kept.instance !== route.instance.id || kept.device !== route.device) return undefined;
   const at = messages.findIndex((m) => m.id === kept.seen);
   if (at < 0 || messages.some((m) => m.status === "thinking" && m.id !== reply)) return undefined;
   return { id: kept.id, since: messages.slice(at + 1), ...(kept.fork ? { fork: true as const } : {}) };
 }
 
+/** The session ids the Mac reopens (its requestOptions): one it would refuse is never kept, or every turn would fail. */
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
 /** A turn's session, kept with its chat for the next turn (reopen). */
 function keepSession(username: string, turn: string, r: Route, id: string): void {
   const chat = chatWithTurn(username, turn);
   if (!chat) return;
-  chat.session = { id, instance: r.instance.id, driver: r.instance.driver, device: r.device, seen: turn };
+  chat.session = SESSION_ID.test(id) ? { id, instance: r.instance.id, driver: r.instance.driver, device: r.device, seen: turn } : undefined;
+  save(username);
+}
+
+/** A turn that reopened its chat's session failed (not gone, not a usage limit): counted toward letting it go (reopen). */
+function reopenFailed(username: string, turn: string, id: string): void {
+  const kept = chatWithTurn(username, turn)?.session;
+  if (kept?.id !== id) return;
+  kept.failed = (kept.failed ?? 0) + 1;
   save(username);
 }
 
@@ -2934,7 +2948,7 @@ function startHeld(
   // the CLI keeps the chat in a session on the Mac: a turn that reopens it is sent only what came after its last reply
   const keeping = keepsSession(route);
   const again = keeping ? reopen(ownerChat?.session, route, chat, reply.id) : undefined;
-  const session = keeping ? { key: ownerChat?.id ?? reply.id, ...(again ? { resume: again.id, ...(again.fork ? { fork: again.fork } : {}) } : {}), full } : undefined;
+  const session = keeping ? { key: ownerChat?.id ?? reply.id, resume: again?.id, fork: again?.fork, full } : undefined;
   const prompt = again ? promptFor(username, again.since, input, keeps, { hasReadTool }) : full;
   void runTurn(username, reply.id, route, h.url, prompt, knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal, session).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
@@ -3162,7 +3176,7 @@ export async function runInChat(
   const keeping = !o.fresh && keepsSession(o.route);
   const again = keeping ? reopen(chat.session, o.route, chat.messages, reply.id) : undefined;
   const prompt = again ? `${o.preface}\n\n${promptFor(username, again.since, undefined, false, { hasReadTool })}` : full;
-  const session = keeping ? { key: chat.id, ...(again ? { resume: again.id, ...(again.fork ? { fork: again.fork } : {}) } : {}), full } : undefined;
+  const session = keeping ? { key: chat.id, resume: again?.id, fork: again?.fork, full } : undefined;
   const stop = new AbortController();
   // the task's own Stop (automations.ts) stops it as the dock's Stop does
   if (o.cancel?.aborted) stop.abort();

@@ -501,12 +501,9 @@ func sessionState(_ req: RelayRequest, _ opts: RelayOptions, id: String) -> (ses
     !chatSession(req) || id.isEmpty ? ("", "") : (id, opts.resume.isEmpty ? "new" : "resumed")
 }
 
-/// Whether a run that reopened a session failed because the CLI no longer has it (Codex: "no rollout found", the others: a
-/// session not found): the site then runs the turn again from the whole chat.
-func sessionGone(_ said: String) -> Bool {
-    let s = said.lowercased()
-    return s.contains("no rollout found") || (s.contains("session") && (s.contains("not found") || s.contains("no such") || s.contains("does not exist") || s.contains("invalid session")))
-}
+/// Whether a Codex run that reopened a thread failed because Codex no longer has it ("no rollout found"): the site then runs
+/// the turn again from the whole chat. Gemini and Grok name it in no fixed words: the site retries their quiet failures.
+func sessionGone(_ said: String) -> Bool { said.contains("no rollout found") }
 
 /// the Mac relay answer()'s folder: a Workshop session keeps one folder (the same path every turn, under `work`); else a
 /// fresh one in `tmp`. With a folder, the request's files are written into it. Returns the folder and the system text.

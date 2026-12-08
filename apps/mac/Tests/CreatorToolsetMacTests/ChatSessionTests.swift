@@ -59,14 +59,16 @@ final class ChatSessionTests: XCTestCase {
 
     func testAGoneSessionIsToldFromOtherFailures() {
         XCTAssertTrue(sessionGone("Error: thread/resume: thread/resume failed: no rollout found for thread id 0199 (code -32600)"))
-        XCTAssertTrue(sessionGone("Error resuming session: Session not found"))
+        XCTAssertFalse(sessionGone("MCP session not found"))
         XCTAssertFalse(sessionGone("You've hit your usage limit"))
         XCTAssertFalse(sessionGone("Not signed in"))
     }
 
-    /// An agent that keeps sessions: session/load replays the earlier turn's text before it answers, as ACP agents do.
+    /// An agent that keeps sessions: session/load replays the earlier turn's text, part of it after it answers, as some ACP
+    /// agents do. Started with "resume", it also offers session/resume (no replay) and refuses session/load.
     static let loadingAgent = """
     import json, sys
+    resumes = len(sys.argv) > 1 and sys.argv[1] == "resume"
     def send(o):
         sys.stdout.write(json.dumps(o) + "\\n")
         sys.stdout.flush()
@@ -78,14 +80,18 @@ final class ChatSessionTests: XCTestCase {
         msg = json.loads(line)
         method = msg.get("method")
         if method == "initialize":
-            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
-        elif method == "session/load":
+            caps = {"loadSession": True, "sessionCapabilities": {"resume": {}}} if resumes else {"loadSession": True}
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1, "agentCapabilities": caps}})
+        elif method == "session/resume" and resumes:
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        elif method == "session/load" and not resumes:
             sid = msg["params"]["sessionId"]
             if sid != "kept":
                 send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32002, "message": "Session not found"}})
                 continue
-            chunk(sid, "OLD ANSWER")
+            chunk(sid, "OLD ")
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+            chunk(sid, "ANSWER")
         elif method == "session/prompt":
             chunk(msg["params"]["sessionId"], "new answer")
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
@@ -93,23 +99,30 @@ final class ChatSessionTests: XCTestCase {
             send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "unsupported"}})
     """
 
-    private func loadingCommand() throws -> AcpCommand {
+    private func loadingCommand(_ mode: String = "load") throws -> AcpCommand {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("acp-load-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         let script = dir.appendingPathComponent("agent.py")
         try Self.loadingAgent.write(to: script, atomically: true, encoding: .utf8)
-        return AcpCommand(executable: "/usr/bin/python3", arguments: [script.path], cwd: dir)
+        return AcpCommand(executable: "/usr/bin/python3", arguments: [script.path, mode], cwd: dir)
     }
 
     func testAnACPAgentLoadsTheSessionWithoutItsReplayInTheAnswer() throws {
         var streamed: [String] = []
         let run = try AcpRun(command: try loadingCommand(), resume: "kept", onText: { streamed.append($0) })
+        run.replayQuiet = 0.3
         defer { run.close() }
         let answer = try run.prompt("next")
         XCTAssertEqual(answer.text, "new answer")
         XCTAssertEqual(answer.session, "kept")
         XCTAssertEqual(streamed, ["new answer"])
+    }
+
+    func testAnACPAgentThatOffersResumeIsResumedNotLoaded() throws {
+        let run = try AcpRun(command: try loadingCommand("resume"), resume: "kept")
+        defer { run.close() }
+        XCTAssertEqual(try run.prompt("next").text, "new answer")
     }
 
     func testAnACPSessionTheAgentNoLongerHasIsGone() throws {
