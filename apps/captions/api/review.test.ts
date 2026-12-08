@@ -748,5 +748,108 @@ describe("plug-in data and edit references", () => {
     const aiReply = listed.find((c) => c.parentId === parent.id && c.text === "Resolved.");
     expect(aiReply?.version).toBe(1);
   });
+
+  it("releases upload init lock across external relay start() while holding disk reservation", async () => {
+    const { uploadRelayApp } = await import("./review");
+    const { mountPlugins } = await import("./lib/plugin");
+    const { reservedDiskBytes } = await import("./lib/upload-reserve");
+
+    let enteredStart!: () => void;
+    const startEntered = new Promise<void>((r) => (enteredStart = r));
+    let releaseStart!: () => void;
+    const startGate = new Promise<void>((r) => (releaseStart = r));
+
+    const prevRelay = process.env.CT_UPLOAD_RELAY;
+    process.env.CT_UPLOAD_RELAY = "tiny-relay";
+    mountPlugins(new Hono(), [
+      {
+        id: "tiny-relay-plugin",
+        name: "Tiny Relay",
+        uploadRelays: [
+          {
+            id: "tiny-relay",
+            label: "Tiny Relay",
+            available: () => true,
+            start: async () => {
+              enteredStart();
+              await startGate;
+              return { vid: "vid-tiny-1", tus: { createUrl: "https://relay.example/tus", headers: {}, metadata: "", partSize: 16 * 1024 * 1024 } };
+            },
+            place: async () => {},
+            abandon: async () => {},
+          },
+        ],
+      },
+    ]);
+
+    const relayApp = new Hono<{ Variables: AuthVars }>();
+    relayApp.use("*", async (c, next) => {
+      c.set("user", { username: "owner", role: "user", cloud: false, off: [] });
+      await next();
+    });
+    relayApp.route("/relay", uploadRelayApp);
+
+    try {
+      const relaySize = 4096;
+      const relayReq = relayApp.request("/relay?relay=tus", json({ name: "TinyRelayCut.mp4", size: relaySize }));
+      await startEntered;
+
+      // Reservation is held across the external start() call
+      expect(reservedDiskBytes(dataDir)).toBeGreaterThanOrEqual(relaySize);
+
+      // A concurrent /uploads request must NOT block on withUploadInitLock while relay start() is pending
+      const concurrent = await app.request("/uploads", json({ name: "TinyConcurrent.mp4", size: 512 }));
+      expect(concurrent.status).toBe(200);
+
+      releaseStart();
+      const relayRes = await relayReq;
+      expect(relayRes.status).toBe(200);
+      expect(await relayRes.json()).toMatchObject({ relay: "tiny-relay" });
+      expect(reservedDiskBytes(dataDir)).toBe(0);
+    } finally {
+      if (prevRelay === undefined) delete process.env.CT_UPLOAD_RELAY;
+      else process.env.CT_UPLOAD_RELAY = prevRelay;
+      mountPlugins(new Hono(), []);
+    }
+  });
+
+  it("finishUpload returns 507 disk_reserve and rolls back addVersion cleanly without broken versions", async () => {
+    const { finishUpload } = await import("./review");
+    const diskErr = () => Object.assign(new Error("Not enough free disk space for this upload"), { status: 507 as const, code: "disk_reserve" as const });
+
+    const completeApp = new Hono<{ Variables: AuthVars }>();
+    completeApp.use("*", async (c, next) => {
+      c.set("user", { username: "owner", role: "user", cloud: false, off: [] });
+      await next();
+    });
+    completeApp.post("/complete-507", async (c) => {
+      const body = (await c.req.json()) as { assetId?: string; name: string };
+      return finishUpload(
+        c,
+        { total: 1024, partSize: 1024, name: body.name, mime: "video/mp4", owner: "owner", assetId: body.assetId },
+        async () => {
+          throw diskErr();
+        },
+      );
+    });
+
+    // 1. Brand-new asset: 507 response and no orphan asset left in Review list
+    const beforeList = (await read(app.request("/"))) as { id: string }[];
+    const resNew = await completeApp.request("/complete-507", json({ name: "TinyDiskFullNew.mp4" }));
+    expect(resNew.status).toBe(507);
+    expect(await resNew.json()).toMatchObject({ code: "disk_reserve" });
+    const afterList = (await read(app.request("/"))) as { id: string }[];
+    expect(afterList.length).toBe(beforeList.length);
+
+    // 2. Existing asset: 507 response rolls back placeholder version and restores auto-updated asset name
+    const existing = await up("TinyTake.mp4");
+    const resVer = await completeApp.request("/complete-507", json({ assetId: existing.id, name: "TinyTakeV2.mp4" }));
+    expect(resVer.status).toBe(507);
+    expect(await resVer.json()).toMatchObject({ code: "disk_reserve" });
+    const meta = await readMeta(existing.id);
+    expect(meta?.versions.map((v) => v.n)).toEqual([1]);
+    expect(meta?.name).toBe("TinyTake");
+  });
 });
+
 

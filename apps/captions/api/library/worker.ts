@@ -394,6 +394,7 @@ export function recordJobEstimateSamples(
   job: Pick<JobRow, "id" | "kind" | "version_id" | "claim_id">,
   byLabel?: Record<string, { calls: number; costUsd: number }> | null,
 ): void {
+  if (job.kind === "send") return;
   const finished = db
     .prepare("SELECT started_at, done_at FROM jobs WHERE id = ? AND state = 'done' AND claim_id IS ?")
     .get(job.id, job.claim_id ?? null) as { started_at: number | null; done_at: number | null } | undefined;
@@ -422,8 +423,11 @@ export function recordJobEstimateSamples(
         if (serial) {
           const prev = db
             .prepare(
-              `SELECT MAX(j.done_at) AS prev FROM jobs j JOIN transcripts t ON t.version_id = j.version_id
-               WHERE j.kind = 'transcribe' AND j.state = 'done' AND j.id != ? AND j.done_at <= ? AND t.provider = ?`,
+              `SELECT MAX(j.done_at) AS prev FROM jobs j
+               JOIN transcripts t ON t.version_id = j.version_id
+               JOIN asset_versions bv ON bv.id = j.version_id
+               WHERE j.kind = 'transcribe' AND j.state = 'done' AND j.id != ? AND j.done_at <= ? AND t.provider = ?
+                 AND bv.blurred_of IS NULL`,
             )
             .get(job.id, doneAt, tr.provider) as { prev: number | null } | undefined;
           from = Math.max(startedAt, prev?.prev ?? 0);

@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { jobTurn, type AuthVars } from "../auth";
 import { pageOfTurn, workspaceOfTurn } from "../assistant";
 import { env, hasTeam } from "../lib/env";
+import { isSqliteBusy } from "../lib/clients";
 import { pluginTimelinePages } from "../lib/plugin";
 import { announce } from "../lib/sync";
 import { currentWorkspaceId } from "../lib/workspace-scope";
@@ -61,6 +62,18 @@ const waiting = new Map<string, { username: string; done: (r: BridgeReply) => vo
 let bridgeDb: DatabaseSync | null = null;
 let bridgeDbDir: string | null = null;
 
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      /* fallback */
+    }
+  }
+}
+
 function openBridgeDb(now = Date.now()): DatabaseSync | null {
   if (process.env.VITEST && !process.env.DATA_DIR) return null;
   const dir = path.join(env.dataDir, "editor");
@@ -74,42 +87,49 @@ function openBridgeDb(now = Date.now()): DatabaseSync | null {
     bridgeDb = null;
     bridgeDbDir = null;
   }
-  let d: DatabaseSync | null = null;
-  try {
-    mkdirSync(dir, { recursive: true });
-    d = new DatabaseSync(path.join(dir, "nle-bridge.db"));
-    d.exec(`
-      PRAGMA busy_timeout = 2000;
-      PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS nle_asks (
-        id TEXT PRIMARY KEY,
-        username TEXT NOT NULL,
-        client TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        state TEXT NOT NULL,
-        reply_json TEXT,
-        reply_error TEXT,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS nle_asks_pending ON nle_asks (username, client, state, expires_at);
-      CREATE INDEX IF NOT EXISTS nle_asks_expires ON nle_asks (expires_at);
-    `);
-    d.prepare("DELETE FROM nle_asks WHERE expires_at <= ?").run(now);
-    bridgeDb = d;
-    bridgeDbDir = dir;
-  } catch (e) {
-    if (d) {
-      try {
-        d.close();
-      } catch {
-        /* ignore */
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let d: DatabaseSync | null = null;
+    try {
+      mkdirSync(dir, { recursive: true });
+      d = new DatabaseSync(path.join(dir, "nle-bridge.db"));
+      d.exec(`
+        PRAGMA busy_timeout = 2000;
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS nle_asks (
+          id TEXT PRIMARY KEY,
+          username TEXT NOT NULL,
+          client TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          state TEXT NOT NULL,
+          reply_json TEXT,
+          reply_error TEXT,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS nle_asks_pending ON nle_asks (username, client, state, expires_at);
+        CREATE INDEX IF NOT EXISTS nle_asks_expires ON nle_asks (expires_at);
+      `);
+      d.prepare("DELETE FROM nle_asks WHERE expires_at <= ?").run(now);
+      bridgeDb = d;
+      bridgeDbDir = dir;
+      return bridgeDb;
+    } catch (e) {
+      if (d) {
+        try {
+          d.close();
+        } catch {
+          /* ignore */
+        }
       }
+      if (isSqliteBusy(e) && attempt < 2) {
+        sleepSync(25 * (attempt + 1));
+        continue;
+      }
+      console.error("[nle-bridge] falling back to in-memory queue:", e instanceof Error ? e.message : e);
+      return null;
     }
-    console.error("[nle-bridge] falling back to in-memory queue:", e instanceof Error ? e.message : e);
-    return null;
   }
-  return bridgeDb;
+  return null;
 }
 
 /** Removes expired NLE bridge requests from SQLite; returns how many rows were pruned. */
@@ -141,15 +161,20 @@ export function resetNleBridgeForTest(): void {
 function enqueueAsk(username: string, client: string, ask: Ask, now: number, expiresAt: number): DatabaseSync | null {
   const d = openBridgeDb(now);
   if (d) {
-    d.prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)").run(
-      ask.id,
-      username,
-      client,
-      JSON.stringify(ask),
-      now,
-      expiresAt,
-    );
-    return d;
+    try {
+      d.prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)").run(
+        ask.id,
+        username,
+        client,
+        JSON.stringify(ask),
+        now,
+        expiresAt,
+      );
+      return d;
+    } catch (e) {
+      if (!isSqliteBusy(e)) throw e;
+      console.error("[nle-bridge] enqueue fell back to in-memory queue:", e instanceof Error ? e.message : e);
+    }
   }
   const key = `${username}\0${client}`;
   memQueued.set(key, [...(memQueued.get(key) ?? []), ask]);
@@ -163,7 +188,6 @@ function cleanupAsk(d: DatabaseSync | null, username: string, client: string, id
     } catch {
       /* ignore */
     }
-    return;
   }
   const key = `${username}\0${client}`;
   const left = (memQueued.get(key) ?? []).filter((a) => a.id !== id);
@@ -171,39 +195,47 @@ function cleanupAsk(d: DatabaseSync | null, username: string, client: string, id
   else memQueued.delete(key);
 }
 
+function drainMemAsks(username: string, client: string): Ask[] {
+  const key = `${username}\0${client}`;
+  const asks = memQueued.get(key) ?? [];
+  if (asks.length) memQueued.delete(key);
+  return asks;
+}
+
 function claimPendingAsks(username: string, client: string, now = Date.now()): Ask[] {
   const d = openBridgeDb(now);
-  if (!d) {
-    const key = `${username}\0${client}`;
-    const asks = memQueued.get(key) ?? [];
-    memQueued.delete(key);
-    return asks;
-  }
-  d.exec("BEGIN IMMEDIATE");
+  if (!d) return drainMemAsks(username, client);
   try {
-    d.prepare("DELETE FROM nle_asks WHERE expires_at <= ?").run(now);
-    const rows = d
-      .prepare("SELECT id, payload FROM nle_asks WHERE username = ? AND client = ? AND state = 'queued' AND expires_at > ? ORDER BY created_at ASC")
-      .all(username, client, now) as Array<{ id: string; payload: string }>;
-    const claimStmt = d.prepare("UPDATE nle_asks SET state = 'claimed' WHERE id = ?");
-    const asks: Ask[] = [];
-    for (const row of rows) {
-      claimStmt.run(row.id);
-      try {
-        asks.push(JSON.parse(row.payload) as Ask);
-      } catch {
-        /* ignore malformed row */
-      }
-    }
-    d.exec("COMMIT");
-    return asks;
-  } catch (e) {
+    d.exec("BEGIN IMMEDIATE");
     try {
-      d.exec("ROLLBACK");
-    } catch {
-      /* ignore */
+      d.prepare("DELETE FROM nle_asks WHERE expires_at <= ?").run(now);
+      const rows = d
+        .prepare("SELECT id, payload FROM nle_asks WHERE username = ? AND client = ? AND state = 'queued' AND expires_at > ? ORDER BY created_at ASC")
+        .all(username, client, now) as Array<{ id: string; payload: string }>;
+      const claimStmt = d.prepare("UPDATE nle_asks SET state = 'claimed' WHERE id = ?");
+      const dbAsks: Ask[] = [];
+      for (const row of rows) {
+        claimStmt.run(row.id);
+        try {
+          dbAsks.push(JSON.parse(row.payload) as Ask);
+        } catch {
+          /* ignore malformed row */
+        }
+      }
+      d.exec("COMMIT");
+      return [...drainMemAsks(username, client), ...dbAsks];
+    } catch (e) {
+      try {
+        d.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+      throw e;
     }
-    throw e;
+  } catch (e) {
+    if (!isSqliteBusy(e)) throw e;
+    console.error("[nle-bridge] claim fell back to in-memory queue:", e instanceof Error ? e.message : e);
+    return drainMemAsks(username, client);
   }
 }
 

@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
 
@@ -248,8 +248,10 @@ function enqueueAsyncWrite(target: { file: string; json: string }): void {
           await rm(tmp, { force: true }).catch(() => {});
           return;
         }
-        await rename(tmp, target.file);
-        if (gen === writeGeneration && loadedFile === target.file) {
+        // Synchronous rename right after the generation check keeps rename + lastSavedJson atomic
+        // on the JS thread against flushEstimateState(), clearEstimateState(), and A->B->A reverts.
+        renameSync(tmp, target.file);
+        if (loadedFile === target.file) {
           lastSavedJson = target.json;
         }
       } catch (e) {
@@ -286,6 +288,12 @@ export function persistEstimateState(): void {
         flushTimer = null;
       }
     }
+    if (inFlightWrite && inFlightWrite.file === file) {
+      // Because lastSavedJson is updated synchronously right after renameSync, any in-flight write
+      // for `file` has not renamed yet; bumping writeGeneration prevents it from overwriting disk.
+      writeGeneration++;
+      inFlightWrite = null;
+    }
     return;
   }
   if (!pendingWrite && inFlightWrite && inFlightWrite.file === file && inFlightWrite.json === json) {
@@ -314,10 +322,14 @@ export function flushEstimateState(): void {
   pendingWrite = null;
   inFlightWrite = null;
   if (!target) return;
-  if (loadedFile === target.file && target.json === lastSavedJson) return;
   writeGeneration++;
-  writeSyncAtomic(target.file, target.json);
-  if (loadedFile === target.file) lastSavedJson = target.json;
+  if (loadedFile === target.file && target.json === lastSavedJson) return;
+  try {
+    writeSyncAtomic(target.file, target.json);
+    if (loadedFile === target.file) lastSavedJson = target.json;
+  } catch (e) {
+    console.warn(`[library] estimate state not flushed: ${e instanceof Error ? e.message : e}`);
+  }
 }
 
 /** Drops in-memory caches and reloads from disk (simulates a server restart in tests). */

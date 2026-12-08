@@ -793,5 +793,49 @@ describe("Creator Toolset as a remote MCP server", () => {
     expect(edited.error).toBeUndefined();
     expect(edited.value.blocks.map((b: { text: string }) => b.text)).toEqual(["Fresh words written after restart"]);
   });
+
+  it("reloads disk material receipts on cache miss and merges peer receipts on save without losing them", async () => {
+    const { readFileSync, writeFileSync } = await import("node:fs");
+    const receiptsFile = path.join(process.env.DATA_DIR!, "mcp-material-receipts.json");
+
+    const s1 = (await tool("workshop_new_session", { title: "Peer Process A", notes: "tiny notes" })).value as {
+      id: string;
+      pieces: Array<{ id: string }>;
+    };
+    const s2 = (await tool("workshop_new_session", { title: "Peer Process B", notes: "tiny notes" })).value as {
+      id: string;
+      pieces: Array<{ id: string }>;
+    };
+    const pieceA = s1.pieces[0]!.id;
+    const pieceB = s2.pieces[0]!.id;
+
+    // Warm in-memory cache in this process, then simulate another process writing a receipt for pieceA + a peer key
+    const existing = existsSync(receiptsFile) ? (JSON.parse(readFileSync(receiptsFile, "utf8")) as Record<string, number>) : {};
+    const peerTs = Date.now();
+    writeFileSync(receiptsFile, JSON.stringify({ ...existing, [`mcpowner:${pieceA}`]: peerTs, "peer-user:peer-piece": peerTs }));
+
+    // Without clearing cache, this process sees pieceA's receipt from disk on cache miss
+    const editedA = await tool("workshop_edit_piece", {
+      session: s1.id,
+      piece: pieceA,
+      blocks: [{ text: "Words written after peer process fetched material" }],
+    });
+    expect(editedA.error).toBeUndefined();
+    expect(editedA.value.blocks.map((b: { text: string }) => b.text)).toEqual(["Words written after peer process fetched material"]);
+
+    // Now simulate another peer writing a brand-new key right before this process calls workshop_chat for pieceB
+    const beforeSave = JSON.parse(readFileSync(receiptsFile, "utf8")) as Record<string, number>;
+    writeFileSync(receiptsFile, JSON.stringify({ ...beforeSave, "peer-user:concurrent-piece": peerTs + 1 }));
+
+    expect((await tool("workshop_chat", { session: s2.id, piece: pieceB, message: "Write it" })).value).toMatchObject({
+      write_it_yourself: true,
+    });
+
+    // Disk file retains both this process's new receipt and the peer process's concurrent receipt
+    const afterSave = JSON.parse(readFileSync(receiptsFile, "utf8")) as Record<string, number>;
+    expect(afterSave[`mcpowner:${pieceB}`]).toBeTypeOf("number");
+    expect(afterSave["peer-user:concurrent-piece"]).toBe(peerTs + 1);
+    expect(afterSave["peer-user:peer-piece"]).toBe(peerTs);
+  });
 });
 

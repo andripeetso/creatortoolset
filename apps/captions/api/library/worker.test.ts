@@ -777,6 +777,76 @@ describe("the lanes' pick", () => {
       clearEstimateState();
     }
   });
+
+  it("ignores mirrored blurred copies when computing serial transcribe pace and never persists learned.pace.send", async () => {
+    const { existsSync, readFileSync } = await import("node:fs");
+    const { clearEstimateState, flushEstimateState, paceMetricKey } = await import("./estimate");
+    const { recordJobEstimateSamples } = await import("./worker");
+    clearEstimateState();
+    try {
+      const origSha = "a".repeat(64);
+      const blurSha = "b".repeat(64);
+      d.prepare("INSERT OR REPLACE INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES ('ast_blur_pace', 'lib_a', 'video', 'Tiny Acrobatics Vault', 'ver_blur_orig', 'local', 1)").run();
+      d.prepare(
+        `INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, full_sha256, probe, state, created_by, created_at)
+         VALUES ('ver_blur_orig', 'ast_blur_pace', 1, 'k/orig', 100, ?, ?, '{"duration":20,"vcodec":"h264"}', 'ready', 'local', 1)`,
+      ).run(origSha, origSha);
+      d.prepare(
+        `INSERT OR REPLACE INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, blurred_of, probe, state, created_by, created_at)
+         VALUES ('ver_blur_copy', 'ast_blur_pace', 2, 'k/blur', 100, ?, ?, '{"duration":20,"vcodec":"h264"}', 'ready', 'local', 2)`,
+      ).run(blurSha, origSha);
+
+      // Enqueue and claim transcribe on original, then write transcript and finishJob (which mirrors onto ver_blur_copy at Date.now() <= doneAt)
+      const doneAt = Date.now() + 50;
+      const startedAt = doneAt - 12_000;
+      enqueueJob(d, "lib_a", "ver_blur_orig", "transcribe", "local");
+      const claimed = claimJob(d, 300, startedAt, "jobs", ["transcribe"])!;
+      expect(claimed).not.toBeNull();
+      d.prepare("INSERT OR REPLACE INTO transcripts (version_id, provider, language, text, segments, created_at) VALUES ('ver_blur_orig', 'device', 'en', 'ready', '[]', 1)").run();
+      finishJob(d, claimed.id, true, undefined, doneAt, "jobs", claimed.claim_id);
+
+      // Verify the blurred copy really got a mirrored done transcribe job + transcript with done_at <= doneAt
+      const mirrored = d
+        .prepare("SELECT state, done_at FROM jobs WHERE version_id = 'ver_blur_copy' AND kind = 'transcribe'")
+        .get() as { state: string; done_at: number } | undefined;
+      expect(mirrored?.state).toBe("done");
+      expect(mirrored!.done_at).toBeGreaterThan(startedAt);
+      expect(mirrored!.done_at).toBeLessThanOrEqual(doneAt);
+      expect(d.prepare("SELECT provider FROM transcripts WHERE version_id = 'ver_blur_copy'").get()).toEqual({ provider: "device" });
+
+      recordJobEstimateSamples(d, claimed);
+
+      // A completed "send" job must not write learned.pace.send
+      const sendRes = d
+        .prepare(
+          `INSERT INTO jobs (library_id, version_id, kind, state, actor, started_at, done_at, claim_id)
+           VALUES ('lib_a', 'ver_blur_orig', 'send', 'done', 'local', 200000, 205000, 'c-send')`,
+        )
+        .run();
+      recordJobEstimateSamples(d, {
+        id: Number(sendRes.lastInsertRowid),
+        kind: "send",
+        version_id: "ver_blur_orig",
+        claim_id: "c-send",
+      });
+
+      flushEstimateState();
+      const statePath = path.join(dir, "library", "estimate-state.json");
+      expect(existsSync(statePath)).toBe(true);
+      const state = JSON.parse(readFileSync(statePath, "utf8")) as {
+        learned: { pace: Record<string, { samples: number[] }> };
+      };
+      const key = paceMetricKey("transcribe", { table: "transcripts", provider: "device" }, true);
+      expect(state.learned.pace[key]?.samples).toEqual([12]);
+      expect(state.learned.pace.send).toBeUndefined();
+    } finally {
+      d.prepare("DELETE FROM transcripts WHERE version_id IN ('ver_blur_orig', 'ver_blur_copy')").run();
+      d.prepare("DELETE FROM jobs WHERE version_id IN ('ver_blur_orig', 'ver_blur_copy')").run();
+      d.prepare("DELETE FROM asset_versions WHERE id IN ('ver_blur_orig', 'ver_blur_copy')").run();
+      d.prepare("DELETE FROM assets WHERE id = 'ast_blur_pace'").run();
+      clearEstimateState();
+    }
+  });
 });
 
 

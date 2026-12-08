@@ -120,14 +120,18 @@ env_var() {
       sub(/^[ \t]+/, "", val)
       sub(/[ \t]+$/, "", val)
       quoted = 0
-      if (length(val) >= 2) {
-        first = substr(val, 1, 1)
-        last = substr(val, length(val), 1)
-        if ((first == "\"" && last == "\"") || (first == "'"'"'" && last == "'"'"'")) {
-          val = substr(val, 2, length(val) - 2)
-          sub(/^[ \t]+/, "", val)
-          sub(/[ \t]+$/, "", val)
-          quoted = 1
+      first = substr(val, 1, 1)
+      if (first == "\"" || first == "'"'"'") {
+        rest = substr(val, 2)
+        close_q = index(rest, first)
+        if (close_q > 0) {
+          tail = substr(rest, close_q + 1)
+          if (tail == "" || tail ~ /^[ \t]*#/) {
+            val = substr(rest, 1, close_q - 1)
+            sub(/^[ \t]+/, "", val)
+            sub(/[ \t]+$/, "", val)
+            quoted = 1
+          }
         }
       }
       if (!quoted) {

@@ -909,11 +909,24 @@ const offloaded = new Set<string>();
 /** Versions whose `finishReviewTranscode` or `failReviewTranscode` callback is actively finalizing (`id/n`). */
 const finalizing = new Set<string>();
 
+function isSupersededOffloadTask(
+  taskFor: (kind: string, ref: string) => { id: number; state: string } | undefined,
+  key: string,
+  taskId?: number | string,
+): boolean {
+  if (taskId === undefined) return false;
+  const active = taskFor(TRANSCODE, key);
+  return !!active && String(active.id) !== String(taskId) && (active.state === "queued" || active.state === "running");
+}
+
 /** Applies a completed `review-transcode` task result (from a paired computer or server task run). */
-export async function finishReviewTranscode(id: string, n: number, file?: string): Promise<void> {
+export async function finishReviewTranscode(id: string, n: number, file?: string, taskId?: number | string): Promise<void> {
   const key = `${id}/${n}`;
+  const { keep, taskFor } = await tasks();
+  if (isSupersededOffloadTask(taskFor, key, taskId)) return;
   finalizing.add(key);
   try {
+    if (isSupersededOffloadTask(taskFor, key, taskId)) return;
     offloaded.delete(key);
     if (!file || !existsSync(sourcePath(id, n)) || stopped.has(key) || queued.has(key)) {
       return;
@@ -923,13 +936,12 @@ export async function finishReviewTranscode(id: string, n: number, file?: string
     if (!ver || ver.status !== "processing") {
       return;
     }
-    const { keep } = await tasks();
     await keep(file, proxyPath(id, n));
     let owner: string | undefined;
     const finalized = await withLock(id, async () => {
       const after = await readMeta(id);
       const afterVer = after?.versions.find((v) => v.n === n);
-      if (stopped.has(key) || queued.has(key) || !after || !afterVer || afterVer.status !== "processing") {
+      if (stopped.has(key) || queued.has(key) || isSupersededOffloadTask(taskFor, key, taskId) || !after || !afterVer || afterVer.status !== "processing") {
         await rm(proxyPath(id, n), { force: true }).catch(() => {});
         return false;
       }
@@ -955,15 +967,18 @@ export async function finishReviewTranscode(id: string, n: number, file?: string
 }
 
 /** Records a permanent failure from an offloaded `review-transcode` task. */
-export async function failReviewTranscode(id: string, n: number, error: string): Promise<void> {
+export async function failReviewTranscode(id: string, n: number, error: string, taskId?: number | string): Promise<void> {
   const key = `${id}/${n}`;
+  const { taskFor } = await tasks();
+  if (isSupersededOffloadTask(taskFor, key, taskId)) return;
   finalizing.add(key);
   try {
+    if (isSupersededOffloadTask(taskFor, key, taskId)) return;
     offloaded.delete(key);
     if (stopped.has(key) || queued.has(key)) return;
     let owner: string | undefined;
     const failed = await withLock(id, async () => {
-      if (stopped.has(key) || queued.has(key)) return false;
+      if (stopped.has(key) || queued.has(key) || isSupersededOffloadTask(taskFor, key, taskId)) return false;
       const after = await readMeta(id);
       const afterVer = after?.versions.find((v) => v.n === n);
       if (!after || !afterVer || afterVer.status !== "processing") return false;
@@ -1881,12 +1896,52 @@ reviewApp.get("/", async (c) => {
   return c.json(out);
 });
 
-async function initAndReserve(c: Context<{ Variables: AuthVars }>): Promise<Response | { init: UploadInit; release: () => void }> {
+async function parseUploadInit(c: Context<{ Variables: AuthVars }>): Promise<Response | UploadInit> {
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   const size = Number(body?.size);
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
     return c.json({ error: "Invalid size" }, 400);
   }
+  const user = c.get("user");
+  const assetId = typeof body?.assetId === "string" ? body.assetId : undefined;
+  if (assetId) {
+    const meta = await readMeta(assetId);
+    if (!meta || !(await canManageReviewAsset(user, meta))) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    if (meta.lockedAt) {
+      return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: meta.lockedAt }, 423);
+    }
+  }
+  const projectId = !assetId && typeof body?.projectId === "string" && body.projectId ? body.projectId : undefined;
+  if (projectId) {
+    const proj = (await readProjects()).find((p) => p.id === projectId);
+    if (!proj || !(await canManageReviewProject(user, proj))) {
+      return c.json({ error: "Project not found" }, 404);
+    }
+  }
+  const workspace = assetId ? undefined : await currentWorkspaceId(user);
+  if (!assetId && !canWriteReviewInWorkspace(user, workspace)) {
+    return c.json({ error: "Forbidden" }, 403);
+  }
+  return {
+    total: size,
+    partSize: PART_SIZE,
+    name: cleanText(body?.name, 160) || "Untitled",
+    // what the browser said: kept only as a footage or picture type, since a bucket serves it under this type too
+    mime: servedType(cleanText(body?.mime, 80) || "video/mp4"),
+    owner: user.username,
+    assetId,
+    projectId,
+    // a new video is the window's workspace's (said now: a relay's complete may come without it); a version is its video's
+    ...(assetId ? {} : { workspace }),
+  };
+}
+
+async function reserveUploadHeadroom(
+  c: Context<{ Variables: AuthVars }>,
+  bytes: number,
+): Promise<Response | { release: () => void }> {
   const [avail, reviewPending, assistantPending, clipsPending] = await Promise.all([
     freeBytes(env.dataDir),
     pendingUploadBytes(path.join(ROOT, "uploads")),
@@ -1894,78 +1949,42 @@ async function initAndReserve(c: Context<{ Variables: AuthVars }>): Promise<Resp
     pendingUploadBytes(path.join(env.dataDir, "clips")),
   ]);
   const pending = reviewPending + assistantPending + clipsPending;
-  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: Math.max(0, avail - pending) });
+  const reserve = reserveUpload({ diskKey: env.dataDir, bytes, freeBytes: Math.max(0, avail - pending) });
   if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
-  let handedOff = false;
-  try {
-    const user = c.get("user");
-    const assetId = typeof body?.assetId === "string" ? body.assetId : undefined;
-    if (assetId) {
-      const meta = await readMeta(assetId);
-      if (!meta || !(await canManageReviewAsset(user, meta))) {
-        return c.json({ error: "Not found" }, 404);
-      }
-      if (meta.lockedAt) {
-        return c.json({ error: "This asset is locked after approval", code: "approval_locked", lockedAt: meta.lockedAt }, 423);
-      }
-    }
-    const projectId = !assetId && typeof body?.projectId === "string" && body.projectId ? body.projectId : undefined;
-    if (projectId) {
-      const proj = (await readProjects()).find((p) => p.id === projectId);
-      if (!proj || !(await canManageReviewProject(user, proj))) {
-        return c.json({ error: "Project not found" }, 404);
-      }
-    }
-    const workspace = assetId ? undefined : await currentWorkspaceId(user);
-    if (!assetId && !canWriteReviewInWorkspace(user, workspace)) {
-      return c.json({ error: "Forbidden" }, 403);
-    }
-    const init: UploadInit = {
-      total: size,
-      partSize: PART_SIZE,
-      name: cleanText(body?.name, 160) || "Untitled",
-      // what the browser said: kept only as a footage or picture type, since a bucket serves it under this type too
-      mime: servedType(cleanText(body?.mime, 80) || "video/mp4"),
-      owner: user.username,
-      assetId,
-      projectId,
-      // a new video is the window's workspace's (said now: a relay's complete may come without it); a version is its video's
-      ...(assetId ? {} : { workspace }),
-    };
-    handedOff = true;
-    return { init, release: reserve.release };
-  } finally {
-    if (!handedOff) reserve.release();
-  }
+  return { release: reserve.release };
 }
 
 /** What an upload will be and where it goes, checked for both ways in
   *  (/uploads through this server). */
 export async function uploadInit(c: Context<{ Variables: AuthVars }>): Promise<Response | UploadInit> {
+  const init = await parseUploadInit(c);
+  if (init instanceof Response) return init;
   return withUploadInitLock(env.dataDir, async () => {
-    const res = await initAndReserve(c);
-    if (res instanceof Response) return res;
-    res.release();
-    return res.init;
+    const reserve = await reserveUploadHeadroom(c, init.total);
+    if (reserve instanceof Response) return reserve;
+    reserve.release();
+    return init;
   });
 }
 
 // The Mac app before the one-codebase build asks for a relay here: no relay on this server, so it sends parts (501 = go chunked).
 reviewApp.post("/relay", (c) => c.json({ error: "No upload relay here: send the file in parts" }, 501));
 
-reviewApp.post("/uploads", (c) =>
-  withUploadInitLock(env.dataDir, async () => {
-    const res = await initAndReserve(c);
-    if (res instanceof Response) return res;
+reviewApp.post("/uploads", async (c) => {
+  const init = await parseUploadInit(c);
+  if (init instanceof Response) return init;
+  return withUploadInitLock(env.dataDir, async () => {
+    const reserve = await reserveUploadHeadroom(c, init.total);
+    if (reserve instanceof Response) return reserve;
     try {
       const uid = randomUUID();
-      await startUpload<UploadInit>(uploadDir(uid), res.init);
+      await startUpload<UploadInit>(uploadDir(uid), init);
       return c.json({ id: uid, partSize: PART_SIZE });
     } finally {
-      res.release();
+      reserve.release();
     }
-  }),
-);
+  });
+});
 
 /** What a browser resuming this upload can skip. */
 reviewApp.get("/uploads/:uid/parts", async (c) => {
@@ -2023,11 +2042,15 @@ export async function addVersion(
   }
   // Reserve the version number under the lock, then fill it.
   let n = 0;
+  let prevName: string | undefined;
   const reserved = await updateMeta(id, (m) => {
     n = Math.max(0, ...m.versions.map((x) => x.n)) + 1;
     // the video is named after its newest file, unless it was renamed by hand
     const top = m.versions.at(-1);
-    if (top && m.name === assetName(top.name)) m.name = assetName(v.name);
+    if (top && m.name === assetName(top.name)) {
+      prevName = m.name;
+      m.name = assetName(v.name);
+    }
     const localPath = v.local === true ? sourcePath(id, n) : v.local;
     const hasLocal = !!localPath && path.isAbsolute(localPath);
     m.versions.push({
@@ -2075,7 +2098,30 @@ export async function addVersion(
     else await place(sourcePath(id, n));
   } catch (e) {
     stopped.delete(`${id}/${n}`); // no run follows to clear a Stop
-    await setVersion(id, n, { status: "error", error: "Upload incomplete. Upload it again." });
+    if ((e as { status?: number })?.status === 507) {
+      await withLock(id, async () => {
+        await rm(versionDir(id, n), { recursive: true, force: true }).catch(() => {});
+        const cur = await readMeta(id);
+        if (!cur) return;
+        cur.versions = cur.versions.filter((x) => x.n !== n);
+        if (!assetId && cur.versions.length === 0) {
+          await rm(assetDir(id), { recursive: true, force: true }).catch(() => {});
+          try {
+            deleteReviewIndex(id);
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        if (prevName !== undefined && cur.name === assetName(v.name)) {
+          cur.name = prevName;
+        }
+        cur.updatedAt = Date.now();
+        await writeJson(metaPath(id), cur);
+      });
+    } else {
+      await setVersion(id, n, { status: "error", error: "Upload incomplete. Upload it again." });
+    }
     throw e;
   }
   if (!options.relay) {
@@ -2138,6 +2184,9 @@ export async function finishUpload(
     }
     return c.json(publicAsset(added.meta, true));
   } catch (e) {
+    if ((e as { status?: number })?.status === 507) {
+      return c.json({ error: e instanceof Error ? e.message : String(e), code: "disk_reserve" }, 507);
+    }
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
   }
 }
@@ -2154,41 +2203,48 @@ const pluginRelay = (id: string): UploadRelay | undefined => pluginUploadRelays(
 
 uploadRelayApp.get("/", (c) => c.json(relayView()));
 
-uploadRelayApp.post("/", (c) =>
-  withUploadInitLock(env.dataDir, async () => {
-    const res = await initAndReserve(c);
-    if (res instanceof Response) return res;
-    const { init } = res;
-    try {
-      const uid = randomUUID();
-      const view = relayView();
-      // A plug-in relay only for a client that speaks its protocol (?relay=tus); any other client gets chunked parts.
-      const plugged = c.req.query("relay") === "tus" ? pluginRelay(view.active) : undefined;
-      if (plugged) {
-        const started = await plugged.start({ name: init.name, mime: init.mime, total: init.total }).catch(() => null);
-        if (!started) return c.json({ error: "Could not reach the upload service" }, 502);
-        await startUpload<UploadInit>(uploadDir(uid), { ...init, relay: { id: plugged.id, vid: started.vid } });
-        return c.json({ id: uid, relay: plugged.id, partSize: started.tus.partSize, tus: started.tus });
+uploadRelayApp.post("/", async (c) => {
+  const init = await parseUploadInit(c);
+  if (init instanceof Response) return init;
+  const uid = randomUUID();
+  const view = relayView();
+  // A plug-in relay only for a client that speaks its protocol (?relay=tus); any other client gets chunked parts.
+  const plugged = c.req.query("relay") === "tus" ? pluginRelay(view.active) : undefined;
+  const store = !plugged && view.active === "direct" ? serverStore() : null;
+  if (!plugged && !store?.direct) {
+    return withUploadInitLock(env.dataDir, async () => {
+      const reserve = await reserveUploadHeadroom(c, init.total);
+      if (reserve instanceof Response) return reserve;
+      try {
+        await startUpload<UploadInit>(uploadDir(uid), init);
+        return c.json({ id: uid, relay: "chunked", partSize: PART_SIZE });
+      } finally {
+        reserve.release();
       }
-      const store = view.active === "direct" ? serverStore() : null;
-      if (store?.direct) {
-        const key = `review-uploads/${uid}/source`;
-        const started = await store.direct.start(key, init.total, { contentType: init.mime });
-        try {
-          await startUpload<UploadInit>(uploadDir(uid), { ...init, partSize: started.partSize, direct: { key, uploadId: started.uploadId } });
-        } catch (e) {
-          await store.direct.abort(key, started.uploadId).catch(() => {});
-          throw e;
-        }
-        return c.json({ id: uid, relay: "direct", partSize: started.partSize, urls: started.urls });
-      }
-      await startUpload<UploadInit>(uploadDir(uid), init);
-      return c.json({ id: uid, relay: "chunked", partSize: PART_SIZE });
-    } finally {
-      res.release();
+    });
+  }
+  const reserve = await withUploadInitLock(env.dataDir, () => reserveUploadHeadroom(c, init.total));
+  if (reserve instanceof Response) return reserve;
+  try {
+    if (plugged) {
+      const started = await plugged.start({ name: init.name, mime: init.mime, total: init.total }).catch(() => null);
+      if (!started) return c.json({ error: "Could not reach the upload service" }, 502);
+      await startUpload<UploadInit>(uploadDir(uid), { ...init, relay: { id: plugged.id, vid: started.vid } });
+      return c.json({ id: uid, relay: plugged.id, partSize: started.tus.partSize, tus: started.tus });
     }
-  }),
-);
+    const key = `review-uploads/${uid}/source`;
+    const started = await store!.direct!.start(key, init.total, { contentType: init.mime });
+    try {
+      await startUpload<UploadInit>(uploadDir(uid), { ...init, partSize: started.partSize, direct: { key, uploadId: started.uploadId } });
+    } catch (e) {
+      await store!.direct!.abort(key, started.uploadId).catch(() => {});
+      throw e;
+    }
+    return c.json({ id: uid, relay: "direct", partSize: started.partSize, urls: started.urls });
+  } finally {
+    reserve.release();
+  }
+});
 
 /** Aborts any open bucket multipart upload or plug-in relay session for `uid` and removes its local upload folder. */
 export async function abandonRelayUpload(uid: string, state?: UploadInit | null): Promise<void> {

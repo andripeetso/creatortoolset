@@ -492,7 +492,7 @@ export async function phoneOrigin(c: Context): Promise<string | null> {
   if (tunnel) return `https://${tunnel}`;
   const url = new URL(c.req.url);
   if (!/^(localhost|127\.[\d.]+|\[::1\])$/.test(url.hostname)) {
-    return `${c.req.header("x-forwarded-proto") ?? url.protocol.replace(":", "")}://${url.host}`;
+    return originOf(c);
   }
   const listen = process.env.HOST;
   if (listen && listen !== "0.0.0.0" && listen !== "::") return null;

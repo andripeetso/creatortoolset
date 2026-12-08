@@ -161,7 +161,7 @@ export async function resolveGranted(username: string): Promise<boolean> {
 }
 
 /** Materializes unseen default packs into `state` inside `withLock(username, ...)`. */
-async function applyDefaultsInto(state: State, username: string, ids = DEFAULT_PACKS): Promise<void> {
+async function applyDefaultsInto(state: State, username: string, ids: readonly string[] = DEFAULT_PACKS): Promise<void> {
   const done = new Set(state.defaultsSeen ?? []);
   if (ids.every((id) => done.has(id))) return;
   const account = findUser(username);
@@ -183,7 +183,7 @@ async function applyDefaultsInto(state: State, username: string, ids = DEFAULT_P
 }
 
 /** Install the default packs this account hasn't been given yet. Real accounts only (not share-link visitors). */
-export async function ensureDefaults(username: string, ids = DEFAULT_PACKS): Promise<void> {
+export async function ensureDefaults(username: string, ids: readonly string[] = DEFAULT_PACKS): Promise<void> {
   const seen = new Set((await readState(username)).defaultsSeen ?? []);
   if (ids.every((id) => seen.has(id))) return;
   const account = findUser(username);
@@ -213,6 +213,8 @@ const FRAMEWORK_INDEX_SCHEMA = `
 
 let fwIndexDbHandle: DatabaseSync | null = null;
 let fwIndexDbPath: string | null = null;
+let frameworkIndexDirty = false;
+let frameworkDirtyGen = 0;
 
 function fwIndexDb(): DatabaseSync {
   const target = path.join(ROOT(), "framework-owner-index.db");
@@ -237,6 +239,7 @@ function fwIndexDb(): DatabaseSync {
 
 /** Closes the cached framework-owner index DB handle (used in tests simulating cold restarts). */
 export function closeFrameworkOwnerIndex(): void {
+  frameworkIndexDirty = false;
   if (fwIndexDbHandle) {
     try {
       fwIndexDbHandle.close();
@@ -245,6 +248,16 @@ export function closeFrameworkOwnerIndex(): void {
     }
     fwIndexDbHandle = null;
     fwIndexDbPath = null;
+  }
+}
+
+function markFrameworkIndexDirty(): void {
+  frameworkIndexDirty = true;
+  frameworkDirtyGen++;
+  try {
+    fwIndexDb().prepare("DELETE FROM framework_index_meta WHERE key = 'bootstrapped'").run();
+  } catch {
+    /* best effort: frameworkIndexDirty keeps reads falling back to disk */
   }
 }
 
@@ -258,6 +271,7 @@ export async function indexFrameworkWrite(id: string, owner: string): Promise<vo
       `)
       .run(id, owner);
   } catch {
+    markFrameworkIndexDirty();
     /* index is an acceleration layer; disk JSON remains authoritative */
   }
 }
@@ -268,6 +282,7 @@ export function indexFrameworkDelete(id: string): void {
     if (!fwIndexDbHandle && !existsSync(target)) return;
     fwIndexDb().prepare("DELETE FROM framework_owners WHERE id = ?").run(id);
   } catch {
+    markFrameworkIndexDirty();
     /* index is an acceleration layer; disk JSON remains authoritative */
   }
 }
@@ -280,6 +295,7 @@ async function backfillFrameworkOwnerIndex(): Promise<void> {
   if (existing) return existing;
 
   const task = (async () => {
+    const gen = frameworkDirtyGen;
     const db = fwIndexDb();
     const dir = path.dirname(frameworkFile("x"));
     const names = await readdir(dir).catch(() => [] as string[]);
@@ -306,6 +322,7 @@ async function backfillFrameworkOwnerIndex(): Promise<void> {
         "INSERT INTO framework_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
       ).run();
       db.exec("COMMIT");
+      if (frameworkDirtyGen === gen) frameworkIndexDirty = false;
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -377,18 +394,20 @@ function lookupOwnedFrameworkIdsReadOnly(username: string): { ids: string[]; boo
  */
 export async function ownFrameworks(username: string): Promise<Framework[]> {
   const dir = path.dirname(frameworkFile("x"));
-  try {
-    const res = lookupOwnedFrameworkIdsReadOnly(username);
-    if (res?.bootstrapped) {
-      const out: Framework[] = [];
-      for (const id of res.ids) {
-        const fw = await readJson<Framework>(path.join(dir, `${id}.json`));
-        if (fw?.owner === username) out.push(fw);
+  if (!frameworkIndexDirty) {
+    try {
+      const res = lookupOwnedFrameworkIdsReadOnly(username);
+      if (res?.bootstrapped) {
+        const out: Framework[] = [];
+        for (const id of res.ids) {
+          const fw = await readJson<Framework>(path.join(dir, `${id}.json`));
+          if (fw?.owner === username) out.push(fw);
+        }
+        return out;
       }
-      return out;
+    } catch {
+      /* fall through to read-only disk scan if index is unreadable or schema not ready */
     }
-  } catch {
-    /* fall through to read-only disk scan if index is unreadable or schema not ready */
   }
   return await scanOwnFrameworksFromDisk(username);
 }
@@ -424,8 +443,8 @@ export interface InstallOptions {
  * version dropped go if untouched. The pack's on/off and project choices carry over.
  */
 async function ensureDefaultIfTarget(state: State, username: string, id: string): Promise<void> {
-  if (!state.packs.some((p) => p.id === id) && DEFAULT_PACKS.includes(id)) {
-    await applyDefaultsInto(state, username);
+  if (!state.packs.some((p) => p.id === id) && DEFAULT_PACKS.includes(id) && !(state.defaultsSeen ?? []).includes(id)) {
+    await applyDefaultsInto(state, username, [id]);
   }
 }
 
@@ -483,7 +502,11 @@ async function installInto(state: State, username: string, pack: Pack, level: Pa
       if (presetMatches(store[i], pack.id)) store.splice(i, 1);
       else { presets.push(id); kept++; }
     }
-    const taken = new Set(store.filter((p) => p.owner === username).map((p) => `${p.kind}:${p.name.toLowerCase()}`));
+    const taken = new Set(
+      store
+        .filter((p) => p.owner === username || (DEFAULT_PACKS.includes(pack.id) && p.scope === "global"))
+        .map((p) => `${p.kind}:${p.name.toLowerCase()}`),
+    );
     for (const s of pack.captionStyles ?? []) {
       if (taken.has(`${s.kind}:${s.name.toLowerCase()}`)) continue;
       const defaultId = DEFAULT_PACKS.includes(pack.id) ? defaultPresetId(username, pack.id, s.kind, s.name) : null;

@@ -64,7 +64,7 @@ it("Video Notes and documents are listed in their own workspace; old ones in the
   // the notes a document is written from follow the same workspace
   expect(await names("/api/documents/media", "second", ((r: { clips: { name: string }[] }) => r.clips) as never)).toEqual(["Second's note"]);
   // one uploaded from a window is saved with that window's workspace (not a real recording: its processing fails)
-  const r = await app.request("/api/clips?name=Uploaded&mime=video/mp4", { method: "POST", headers: { "x-ct-workspace": "second" }, body: "not a video" });
+  const r = await app.request("/api/clips?name=Uploaded&mime=video/mp4", { method: "POST", headers: { "x-ct-workspace": "second", "content-length": String(Buffer.byteLength("not a video")) }, body: "not a video" });
   const made = (await r.json()) as { id: string; projectId?: string };
   expect(made.projectId).toBe("second");
   expect(await names("/api/clips", "second")).toEqual(["Second's note", "Uploaded"]);

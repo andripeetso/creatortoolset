@@ -102,7 +102,11 @@ describe("Video Notes under Blur faces", () => {
     libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_bea', 'bea', 'Library', 'local', ?, 0)").run(JSON.stringify({ upload: "none", blurFaces: true }));
     const start = await app.request("/api/clips/init", json({ name: "Handstand.webm", mime: "video/webm", size }, "bea"));
     expect(start.status).toBe(200);
-    const whole = await app.request("/api/clips?name=Handstand.webm&mime=video/webm", { method: "POST", headers: { "x-as": "bea", "content-type": "video/webm" }, body: "webm-bytes" });
+    const whole = await app.request("/api/clips?name=Handstand.webm&mime=video/webm", {
+      method: "POST",
+      headers: { "x-as": "bea", "content-type": "video/webm", "content-length": String(Buffer.byteLength("webm-bytes")) },
+      body: "webm-bytes",
+    });
     expect(whole.status).toBe(200);
     libraryDb().prepare("UPDATE libraries SET settings = json_set(settings, '$.blurFaces', json('false')) WHERE id = 'lib_bea'").run();
     const again = await app.request("/api/clips/init", json({ name: "Handstand.webm", mime: "video/webm", size }, "bea"));
@@ -163,6 +167,23 @@ describe("disk reserve enforcement on clip uploads", () => {
     }
   });
 
+  it("rejects single-shot POST /api/clips with 411 when Content-Length is missing and 400 when non-positive", async () => {
+    const missing = await app.request("/api/clips?name=tiny-acro.webm&mime=video/webm", {
+      method: "POST",
+      headers: { "content-type": "video/webm" },
+      body: "webm-bytes",
+    });
+    expect(missing.status).toBe(411);
+    expect(await missing.json()).toEqual({ error: "Content-Length required" });
+
+    const zero = await app.request("/api/clips?name=tiny-acro.webm&mime=video/webm", {
+      method: "POST",
+      headers: { "content-type": "video/webm", "content-length": "0" },
+      body: "",
+    });
+    expect(zero.status).toBe(400);
+  });
+
   it("rejects single-shot POST /api/clips with 507 before writing when Content-Length exceeds disk reserve", async () => {
     const { freeBytes, pendingUploadBytes } = await import("./lib/uploads");
 
@@ -181,6 +202,113 @@ describe("disk reserve enforcement on clip uploads", () => {
       expect(res.status).toBe(507);
       expect(await res.json()).toMatchObject({ code: "disk_reserve" });
     } finally {
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+
+  it("serializes concurrent single-shot POST /api/clips and POST /api/clips/init so they cannot over-reserve past headroom", async () => {
+    const { freeBytes, pendingUploadBytes } = await import("./lib/uploads");
+
+    const freeNow = await freeBytes(dataDir);
+    const existingPending = await pendingUploadBytes(path.join(dataDir, "clips"));
+    const uploadSize = 64 * 1024 * 1024;
+    expect(freeNow - existingPending).toBeGreaterThan(uploadSize * 3);
+
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    const createdIds: string[] = [];
+    try {
+      // ~1.5x uploadSize of headroom (32 MiB margin): concurrent POST / and POST /init cannot both fit
+      const headroom = Math.floor(uploadSize * 1.5);
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - existingPending - headroom) / 1024 ** 3).toFixed(6);
+
+      // Hold the single-shot POST body open until POST /init completes:
+      // proves POST / releases withUploadInitLock before streaming (no deadlock) while keeping reserveUpload held until finally.
+      let releaseBody!: () => void;
+      const bodyGate = new Promise<void>((r) => {
+        releaseBody = r;
+      });
+      let bodyStarted!: () => void;
+      const started = new Promise<void>((r) => {
+        bodyStarted = r;
+      });
+      let pulled = 0;
+      const slowStream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (pulled++ === 0) {
+            bodyStarted();
+            controller.enqueue(new Uint8Array(64));
+            return;
+          }
+          await bodyGate;
+          controller.close();
+        },
+      });
+
+      const singleShot = app.request("/api/clips?name=tiny-single.webm&mime=video/webm", {
+        method: "POST",
+        headers: { "content-length": String(uploadSize), "content-type": "video/webm" },
+        body: slowStream,
+        duplex: "half",
+      } as RequestInit);
+      await started;
+
+      // While singleShot is mid-stream, POST /init enters withUploadInitLock immediately and is rejected with 507
+      const chunkedDenied = await app.request("/api/clips/init", json({ name: "tiny-chunked.webm", mime: "video/webm", size: uploadSize }));
+      expect(chunkedDenied.status).toBe(507);
+      expect(await chunkedDenied.json()).toMatchObject({ code: "disk_reserve" });
+
+      releaseBody();
+      const singleRes = await singleShot;
+      expect(singleRes.status).toBe(200);
+      createdIds.push(((await singleRes.json()) as { id: string }).id);
+      for (const id of createdIds.splice(0)) rmSync(path.join(dataDir, "clips", id), { recursive: true, force: true });
+
+      // Reverse order: after POST /init succeeds and writes state.json, single-shot POST / sees pendingUploadBytes and gets 507
+      const chunkedOk = await app.request("/api/clips/init", json({ name: "tiny-chunked-2.webm", mime: "video/webm", size: uploadSize }));
+      expect(chunkedOk.status).toBe(200);
+      createdIds.push(((await chunkedOk.json()) as { id: string }).id);
+
+      const singleDenied = await app.request("/api/clips?name=tiny-single-2.webm&mime=video/webm", {
+        method: "POST",
+        headers: { "content-length": String(uploadSize), "content-type": "video/webm" },
+        body: new Uint8Array(64),
+      });
+      expect(singleDenied.status).toBe(507);
+      expect(await singleDenied.json()).toMatchObject({ code: "disk_reserve" });
+    } finally {
+      for (const id of createdIds) rmSync(path.join(dataDir, "clips", id), { recursive: true, force: true });
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+
+  it("preserves code: disk_reserve on 507 returned from POST /api/clips/:id/complete during assembly", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const { freeBytes, startUpload } = await import("./lib/uploads");
+    const { randomUUID } = await import("node:crypto");
+
+    const id = randomUUID();
+    const partsDir = path.join(dataDir, "clips", id, "upload.parts");
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    try {
+      const part1Size = 8 * 1024 * 1024;
+      const part2Size = 1024;
+      const totalSize = part1Size + part2Size;
+      await startUpload(partsDir, { total: totalSize, partSize: part1Size, name: "tiny-assemble.webm", mime: "video/webm", owner: "ana" });
+      writeFileSync(path.join(partsDir, "1"), Buffer.alloc(part1Size));
+      writeFileSync(path.join(partsDir, "2"), Buffer.alloc(part2Size));
+
+      const freeNow = await freeBytes(dataDir);
+      expect(freeNow).toBeGreaterThan(totalSize * 2);
+      const headroom = 2 * 1024 * 1024;
+      process.env.LIBRARY_DISK_RESERVE_GB = Math.max(0, (freeNow - headroom) / 1024 ** 3).toFixed(6);
+
+      const res = await app.request(`/api/clips/${id}/complete`, { method: "POST" });
+      expect(res.status).toBe(507);
+      expect(await res.json()).toMatchObject({ code: "disk_reserve" });
+    } finally {
+      rmSync(path.join(dataDir, "clips", id), { recursive: true, force: true });
       if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
       else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
     }

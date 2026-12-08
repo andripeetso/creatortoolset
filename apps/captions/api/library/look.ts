@@ -170,172 +170,191 @@ export async function readPicture(src: string, fps: number, signal?: AbortSignal
   const rate = fps > 0 ? Math.min(fps, MAX_READ_FPS) : 25;
   const L = Math.max(1, Math.round(LAG_S * rate));
   const size = FW * FH;
-  const model = await cutModel();
-  try {
-    return await readFrames(src, rate, L, size, model, sig, span);
-  } finally {
-    await model?.release();
-  }
+  return ffmpegSlot(
+    async () => {
+      sig?.throwIfAborted();
+      const model = await cutModel();
+      try {
+        return await readFrames(src, rate, L, size, model, sig, span);
+      } finally {
+        await model?.release();
+      }
+    },
+    false,
+    sig,
+  );
 }
 
 function readFrames(src: string, rate: number, L: number, size: number, model: InferenceSession | null, signal?: AbortSignal, span?: { a: number; b: number }): Promise<PictureRead> {
   if (signal?.aborted) {
     return Promise.reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
   }
-  return ffmpegSlot(
-    () =>
-      new Promise((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
-          return;
-        }
-        const sharp = `scale='if(gte(iw,ih),${SHARP_W},-2)':'if(gte(iw,ih),-2,${SHARP_W})':flags=area,format=gray`;
-        const toModel = model ? `;[d]scale=${TW}:${TH},format=rgb24[o4]` : "";
-        const p = spawn(
-          ffmpegCommand(),
-          [
-            ...["-hide_banner", "-loglevel", "error", "-nostdin", ...(span ? ["-ss", String(span.a), "-t", String(Math.max(0.1, span.b - span.a))] : []), "-i", src, "-an", "-sn"],
-            ...["-filter_complex", `[0:v]fps=${rate},split=${model ? 4 : 3}[a][b][c]${model ? "[d]" : ""};[a]scale=${FW}:${FH}:flags=area,format=rgb24[o1];[b]scale=${SW}:${SH}:flags=area,format=gray[o2];[c]fps=${SHARP_FPS},${sharp}[o3]${toModel}`],
-            ...["-map", "[o1]", "-f", "rawvideo", "pipe:1", "-map", "[o2]", "-f", "rawvideo", "pipe:3", "-map", "[o3]", "-c:v", "pgm", "-f", "image2pipe", "pipe:4"],
-            ...(model ? ["-map", "[o4]", "-f", "rawvideo", "pipe:5"] : []),
-          ],
-          { signal, stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(model ? (["pipe"] as const) : [])] },
-        );
-        // the cut model's frames, run as they come (a window each 50 frames)
-        const windows = model ? modelWindows(model) : null;
-        let tiny: Buffer = Buffer.alloc(0);
-        if (windows)
-          ((p.stdio as readonly unknown[])[5] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
-            tiny = tiny.length ? Buffer.concat([tiny, d]) : d;
-            const F = TW * TH * 3;
-            for (; tiny.length >= F; tiny = tiny.subarray(F)) windows.push(Buffer.from(tiny.subarray(0, F)));
-            tiny = Buffer.from(tiny);
-          });
-        // the move, radial zoom and blur, read as they come
-        const hi: number[] = [];
-        const shift: number[] = [];
-        const zoom: number[] = [];
-        const blur: number[] = [];
-        const zLag = Math.max(1, Math.round(ZOOM_LAG_S * rate));
-        const projRing: { cols: Float64Array; rows: Float64Array; cx: number; cy: number }[] = [];
-        let cumX = 0;
-        let cumY = 0;
-        let small: Buffer = Buffer.alloc(0);
-        (p.stdio[3] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
-          small = small.length ? Buffer.concat([small, d]) : d;
-          while (small.length >= SW * SH) {
-            const f = small.subarray(0, SW * SH);
-            const [cols, rows] = projOf(f, SW, SH);
-            const prev = projRing.at(-1);
-            const [x, y] = prev ? shiftProj(prev.cols, prev.rows, cols, rows) : [0, 0];
-            shift.push(x, y);
-            cumX += x;
-            cumY += y;
-            const back = projRing.length >= zLag ? projRing[projRing.length - zLag]! : undefined;
-            zoom.push(back ? zoomOf(back.cols, back.rows, cols, rows, Math.round((cumX - back.cx) * SW), Math.round((cumY - back.cy) * SH)) : 0);
-            projRing.push({ cols, rows, cx: cumX, cy: cumY });
-            if (projRing.length > zLag + 1) projRing.shift();
-            small = small.subarray(SW * SH);
-          }
-          small = Buffer.from(small);
-        });
-        let pgm: Buffer = Buffer.alloc(0);
-        (p.stdio[4] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
-          pgm = pgm.length ? Buffer.concat([pgm, d]) : d;
-          for (let f = pgmFrame(pgm); f; f = pgmFrame(pgm)) {
-            blur.push(blurOf(f.g, f.w, f.h));
-            pgm = pgm.subarray(f.end);
-          }
-          pgm = Buffer.from(pgm);
-        });
-        const ring: Buffer[] = []; // the last L+1 frames
-        const flats: Uint8Array[] = []; // and which of their cells are flat
-        const step: number[] = [];
-        const cut: number[] = [];
-        let spreadBefore = 0;
-        const spread = (x: Buffer) => {
-          let s = 0;
-          let q = 0;
-          for (let i = 0; i < size; i++) (s += x[i]!), (q += x[i]! * x[i]!);
-          return Math.sqrt(Math.max(0, q / size - (s / size) ** 2)) / 255;
-        };
-        const lag: number[] = [];
-        const junk: string[] = [];
-        const ui: boolean[] = [];
-        const maps: Uint8Array[] = [];
-        const diff = (x: Buffer, y: Buffer) => {
-          let s = 0;
-          for (let i = 0; i < size; i++) s += Math.abs(x[i]! - y[i]!);
-          return s / size / 255;
-        };
-        let carry = Buffer.alloc(0);
-        let err = "";
-        p.stdout!.on("data", (d: Buffer) => {
-          let buf = carry.length ? Buffer.concat([carry, d]) : d;
-          while (buf.length >= 3 * size) {
-            const [f, tint] = grey(buf.subarray(0, 3 * size));
-            buf = buf.subarray(3 * size);
-            const prev = ring[ring.length - 1];
-            const d = prev ? diff(f, prev) : 0;
-            const sp = spread(f);
-            step.push(d);
-            cut.push(prev ? d / Math.max(SPREAD_FLOOR, (sp + spreadBefore) / 2) : 0);
-            spreadBefore = sp;
-            const back = ring.length > L ? ring[ring.length - 1 - L]! : undefined;
-            lag.push(back ? diff(f, back) : 0);
-            const stats = looks(f, FW, FH, tint);
-            junk.push(junkOf(stats));
-            ui.push(isScreenUi(stats));
-            hi.push(brightEnd(f));
-            // where it moves: change in a cell with texture (a flat panel flipping from white to black is no action)
-            const flat = flatCells(f);
-            const backFlat = ring.length > L ? flats[flats.length - 1 - L]! : undefined;
-            const cells = new Uint8Array(CX * CY);
-            if (back)
-              for (let cy = 0; cy < CY; cy++)
-                for (let cx = 0; cx < CX; cx++) {
-                  if (flat[cy * CX + cx] && backFlat![cy * CX + cx]) continue;
-                  let s = 0;
-                  for (let y = cy * 4; y < cy * 4 + 4; y++) for (let x = cx * 4; x < cx * 4 + 4; x++) s += Math.abs(f[y * FW + x]! - back[y * FW + x]!);
-                  cells[cy * CX + cx] = Math.min(255, Math.round((s / 16) * 4));
-                }
-            maps.push(cells);
-            ring.push(f);
-            flats.push(flat);
-            if (ring.length > L + 1) ring.shift(), flats.shift();
-          }
-          carry = Buffer.from(buf);
-        });
-        p.stderr!.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
-        p.on("error", reject);
-        p.on("close", async (code) => {
-          // the model's cuts, or cutsOf's when it failed on this file (the card's memory taken by another program);
-          // awaited also when ffmpeg failed, so the model is never released mid-run
-          const odds = await windows
-            ?.end()
-            .then((o) => (o.one.length === step.length ? o : undefined))
-            .catch((e: unknown) => void console.warn("[library] cut model:", e instanceof Error ? e.message : e));
-          const cuts = odds && cutsFromModel(odds.one, odds.many, rate);
-          if (code !== 0) return reject(new Error(err.trim() || `ffmpeg exited ${code}`));
-          const all = new Uint8Array(maps.length * CX * CY);
-          maps.forEach((m, i) => all.set(m, i * CX * CY));
-          resolve({
-            ...(cuts && odds ? { cuts, odds } : {}),
-            fps: rate,
-            step: Float32Array.from(step),
-            cut: Float32Array.from(cut),
-            lag: Float32Array.from(lag),
-            junk,
-            ui,
-            maps: all,
-            hi: Float32Array.from(hi),
-            shift: Float32Array.from(shift),
-            zoom: Float32Array.from(zoom),
-            blur: Float32Array.from(blur),
-          });
-        });
-      }),
-  );
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+      return;
+    }
+    const sharp = `scale='if(gte(iw,ih),${SHARP_W},-2)':'if(gte(iw,ih),-2,${SHARP_W})':flags=area,format=gray`;
+    const toModel = model ? `;[d]scale=${TW}:${TH},format=rgb24[o4]` : "";
+    const p = spawn(
+      ffmpegCommand(),
+      [
+        ...["-hide_banner", "-loglevel", "error", "-nostdin", ...(span ? ["-ss", String(span.a), "-t", String(Math.max(0.1, span.b - span.a))] : []), "-i", src, "-an", "-sn"],
+        ...["-filter_complex", `[0:v]fps=${rate},split=${model ? 4 : 3}[a][b][c]${model ? "[d]" : ""};[a]scale=${FW}:${FH}:flags=area,format=rgb24[o1];[b]scale=${SW}:${SH}:flags=area,format=gray[o2];[c]fps=${SHARP_FPS},${sharp}[o3]${toModel}`],
+        ...["-map", "[o1]", "-f", "rawvideo", "pipe:1", "-map", "[o2]", "-f", "rawvideo", "pipe:3", "-map", "[o3]", "-c:v", "pgm", "-f", "image2pipe", "pipe:4"],
+        ...(model ? ["-map", "[o4]", "-f", "rawvideo", "pipe:5"] : []),
+      ],
+      { signal, stdio: ["ignore", "pipe", "pipe", "pipe", "pipe", ...(model ? (["pipe"] as const) : [])] },
+    );
+    // the cut model's frames, run as they come (a window each 50 frames)
+    const windows = model ? modelWindows(model) : null;
+    let settled = false;
+    let stopping = false;
+    let tiny: Buffer = Buffer.alloc(0);
+    if (windows)
+      ((p.stdio as readonly unknown[])[5] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
+        if (stopping) return;
+        tiny = tiny.length ? Buffer.concat([tiny, d]) : d;
+        const F = TW * TH * 3;
+        for (; tiny.length >= F; tiny = tiny.subarray(F)) windows.push(Buffer.from(tiny.subarray(0, F)));
+        tiny = Buffer.from(tiny);
+      });
+    // the move, radial zoom and blur, read as they come
+    const hi: number[] = [];
+    const shift: number[] = [];
+    const zoom: number[] = [];
+    const blur: number[] = [];
+    const zLag = Math.max(1, Math.round(ZOOM_LAG_S * rate));
+    const projRing: { cols: Float64Array; rows: Float64Array; cx: number; cy: number }[] = [];
+    let cumX = 0;
+    let cumY = 0;
+    let small: Buffer = Buffer.alloc(0);
+    (p.stdio[3] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
+      small = small.length ? Buffer.concat([small, d]) : d;
+      while (small.length >= SW * SH) {
+        const f = small.subarray(0, SW * SH);
+        const [cols, rows] = projOf(f, SW, SH);
+        const prev = projRing.at(-1);
+        const [x, y] = prev ? shiftProj(prev.cols, prev.rows, cols, rows) : [0, 0];
+        shift.push(x, y);
+        cumX += x;
+        cumY += y;
+        const back = projRing.length >= zLag ? projRing[projRing.length - zLag]! : undefined;
+        zoom.push(back ? zoomOf(back.cols, back.rows, cols, rows, Math.round((cumX - back.cx) * SW), Math.round((cumY - back.cy) * SH)) : 0);
+        projRing.push({ cols, rows, cx: cumX, cy: cumY });
+        if (projRing.length > zLag + 1) projRing.shift();
+        small = small.subarray(SW * SH);
+      }
+      small = Buffer.from(small);
+    });
+    let pgm: Buffer = Buffer.alloc(0);
+    (p.stdio[4] as NodeJS.ReadableStream).on("data", (d: Buffer) => {
+      pgm = pgm.length ? Buffer.concat([pgm, d]) : d;
+      for (let f = pgmFrame(pgm); f; f = pgmFrame(pgm)) {
+        blur.push(blurOf(f.g, f.w, f.h));
+        pgm = pgm.subarray(f.end);
+      }
+      pgm = Buffer.from(pgm);
+    });
+    const ring: Buffer[] = []; // the last L+1 frames
+    const flats: Uint8Array[] = []; // and which of their cells are flat
+    const step: number[] = [];
+    const cut: number[] = [];
+    let spreadBefore = 0;
+    const spread = (x: Buffer) => {
+      let s = 0;
+      let q = 0;
+      for (let i = 0; i < size; i++) (s += x[i]!), (q += x[i]! * x[i]!);
+      return Math.sqrt(Math.max(0, q / size - (s / size) ** 2)) / 255;
+    };
+    const lag: number[] = [];
+    const junk: string[] = [];
+    const ui: boolean[] = [];
+    const maps: Uint8Array[] = [];
+    const diff = (x: Buffer, y: Buffer) => {
+      let s = 0;
+      for (let i = 0; i < size; i++) s += Math.abs(x[i]! - y[i]!);
+      return s / size / 255;
+    };
+    let carry = Buffer.alloc(0);
+    let err = "";
+    p.stdout!.on("data", (d: Buffer) => {
+      let buf = carry.length ? Buffer.concat([carry, d]) : d;
+      while (buf.length >= 3 * size) {
+        const [f, tint] = grey(buf.subarray(0, 3 * size));
+        buf = buf.subarray(3 * size);
+        const prev = ring[ring.length - 1];
+        const d = prev ? diff(f, prev) : 0;
+        const sp = spread(f);
+        step.push(d);
+        cut.push(prev ? d / Math.max(SPREAD_FLOOR, (sp + spreadBefore) / 2) : 0);
+        spreadBefore = sp;
+        const back = ring.length > L ? ring[ring.length - 1 - L]! : undefined;
+        lag.push(back ? diff(f, back) : 0);
+        const stats = looks(f, FW, FH, tint);
+        junk.push(junkOf(stats));
+        ui.push(isScreenUi(stats));
+        hi.push(brightEnd(f));
+        // where it moves: change in a cell with texture (a flat panel flipping from white to black is no action)
+        const flat = flatCells(f);
+        const backFlat = ring.length > L ? flats[flats.length - 1 - L]! : undefined;
+        const cells = new Uint8Array(CX * CY);
+        if (back)
+          for (let cy = 0; cy < CY; cy++)
+            for (let cx = 0; cx < CX; cx++) {
+              if (flat[cy * CX + cx] && backFlat![cy * CX + cx]) continue;
+              let s = 0;
+              for (let y = cy * 4; y < cy * 4 + 4; y++) for (let x = cx * 4; x < cx * 4 + 4; x++) s += Math.abs(f[y * FW + x]! - back[y * FW + x]!);
+              cells[cy * CX + cx] = Math.min(255, Math.round((s / 16) * 4));
+            }
+        maps.push(cells);
+        ring.push(f);
+        flats.push(flat);
+        if (ring.length > L + 1) ring.shift(), flats.shift();
+      }
+      carry = Buffer.from(buf);
+    });
+    p.stderr!.on("data", (d) => (err = (err + d.toString()).slice(-2000)));
+    p.on("error", async (e) => {
+      if (settled) return;
+      settled = true;
+      stopping = true;
+      await windows?.drain().catch(() => {});
+      reject(e);
+    });
+    p.on("close", async (code) => {
+      if (settled) return;
+      settled = true;
+      stopping = true;
+      if (code !== 0) {
+        // drain any in-flight inference so model.release() never runs mid-session.run()
+        await windows?.drain().catch(() => {});
+        return reject(new Error(err.trim() || `ffmpeg exited ${code}`));
+      }
+      // the model's cuts, or cutsOf's when it failed on this file (the card's memory taken by another program)
+      const odds = await windows
+        ?.end()
+        .then((o) => (o.one.length === step.length ? o : undefined))
+        .catch((e: unknown) => void console.warn("[library] cut model:", e instanceof Error ? e.message : e));
+      const cuts = odds && cutsFromModel(odds.one, odds.many, rate);
+      const all = new Uint8Array(maps.length * CX * CY);
+      maps.forEach((m, i) => all.set(m, i * CX * CY));
+      resolve({
+        ...(cuts && odds ? { cuts, odds } : {}),
+        fps: rate,
+        step: Float32Array.from(step),
+        cut: Float32Array.from(cut),
+        lag: Float32Array.from(lag),
+        junk,
+        ui,
+        maps: all,
+        hi: Float32Array.from(hi),
+        shift: Float32Array.from(shift),
+        zoom: Float32Array.from(zoom),
+        blur: Float32Array.from(blur),
+      });
+    });
+  });
 }
 
 export const median = (xs: number[]) => {

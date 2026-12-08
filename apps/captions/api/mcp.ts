@@ -2081,25 +2081,39 @@ const MAX_GIVEN = 2_000;
 const materialReceiptsFile = () => path.join(env.dataDir, "mcp-material-receipts.json");
 let givenLoaded = false;
 
-function ensureGivenLoaded(now = Date.now()): void {
-  if (givenLoaded) return;
-  givenLoaded = true;
-  if (process.env.VITEST && !process.env.DATA_DIR) return;
+function readGivenFromDisk(now = Date.now()): Map<string, number> {
+  const out = new Map<string, number>();
+  if (process.env.VITEST && !process.env.DATA_DIR) return out;
   try {
     const raw = JSON.parse(readFileSync(materialReceiptsFile(), "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
     for (const [k, t] of Object.entries(raw as Record<string, unknown>)) {
       if (typeof t === "number" && Number.isFinite(t) && now - t < GIVEN_MS) {
-        given.set(k, t);
+        out.set(k, t);
       }
     }
   } catch {
     /* first run or unreadable file */
   }
+  return out;
+}
+
+function mergeGivenFromDisk(now = Date.now()): void {
+  for (const [k, t] of readGivenFromDisk(now)) {
+    const cur = given.get(k);
+    if (cur === undefined || t > cur) given.set(k, t);
+  }
+}
+
+function ensureGivenLoaded(now = Date.now()): void {
+  if (givenLoaded) return;
+  givenLoaded = true;
+  mergeGivenFromDisk(now);
 }
 
 function saveGiven(now = Date.now()): void {
   if (process.env.VITEST && !process.env.DATA_DIR) return;
+  mergeGivenFromDisk(now);
   for (const [k, t] of given) if (now - t >= GIVEN_MS) given.delete(k);
   if (given.size > MAX_GIVEN) {
     const oldest = [...given.entries()].sort((a, b) => a[1] - b[1]);
@@ -2139,7 +2153,10 @@ const hadMaterial = (username: string, piece: string | undefined) => {
   if (!piece) return false;
   const now = Date.now();
   ensureGivenLoaded(now);
-  return now - (given.get(`${username}:${piece}`) ?? 0) < GIVEN_MS;
+  const key = `${username}:${piece}`;
+  if (now - (given.get(key) ?? 0) < GIVEN_MS) return true;
+  mergeGivenFromDisk(now);
+  return now - (given.get(key) ?? 0) < GIVEN_MS;
 };
 
 /**

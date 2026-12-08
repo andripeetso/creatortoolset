@@ -341,9 +341,11 @@ function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
     return;
   }
   const now = Date.now();
+  let migrated = false;
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (!existsSync(legacyPath)) {
+    const already = db.prepare("SELECT value FROM blur_auto_meta WHERE key = 'legacy_migrated'").get() as { value: string } | undefined;
+    if (already?.value === "1" || !existsSync(legacyPath)) {
       db.exec("COMMIT");
       return;
     }
@@ -408,7 +410,9 @@ function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
       }
     }
     db.prepare("INSERT INTO blur_auto_meta (key, value) VALUES ('next', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(nextN));
+    db.prepare("INSERT INTO blur_auto_meta (key, value) VALUES ('legacy_migrated', '1') ON CONFLICT(key) DO UPDATE SET value = '1'").run();
     db.exec("COMMIT");
+    migrated = true;
   } catch (err) {
     try {
       db.exec("ROLLBACK");
@@ -417,6 +421,7 @@ function migrateLegacyAutoJsonIfPresent(db: DatabaseSync): void {
     }
     throw err;
   }
+  if (!migrated) return;
   const backup = autoBackupFile();
   try {
     renameSync(legacyPath, backup);
@@ -828,8 +833,9 @@ export const autoJobs = {
         .all(device.owner, device.id, now) as unknown as AutoJobRow[]
     ).map(rowToJob);
     for (const j of candidates) {
-      // a file deleted since it came in, or kept as filmed since (its folder, its own answer), is not covered
-      if (versionGone(j.versionId) || fileBlur(j.versionId)?.blur !== "yes") {
+      // a file deleted since it came in, kept as filmed since (its folder, its own answer), or already blurred is not covered
+      const blur = fileBlur(j.versionId);
+      if (versionGone(j.versionId) || blur?.blur !== "yes" || Boolean(blur.blurredVersionId)) {
         done(j);
         void settleHeld(j.versionId).catch((e: unknown) => console.warn(`[blur-faces] ${(e as Error).message}`));
         continue;

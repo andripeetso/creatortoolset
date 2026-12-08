@@ -79,10 +79,11 @@ async function pendingBytesInStateDir(dir: string): Promise<number | null> {
 export async function pendingUploadBytes(uploadsRoot: string): Promise<number> {
   const direct = await pendingBytesInStateDir(uploadsRoot);
   if (direct !== null) return direct;
+  const isAssistantRoot = path.basename(uploadsRoot) === "files" && path.basename(path.dirname(uploadsRoot)) === "assistant";
   const children = await readdir(uploadsRoot, { withFileTypes: true }).catch(() => []);
   let total = 0;
   for (const child of children) {
-    if (!child.isDirectory() || SKIP_PENDING_DIRS.has(child.name)) continue;
+    if (!child.isDirectory() || (!isAssistantRoot && SKIP_PENDING_DIRS.has(child.name))) continue;
     const childDir = path.join(uploadsRoot, child.name);
     const childEntries = await readdir(childDir, { withFileTypes: true }).catch(() => []);
     if (childEntries.some((e) => !e.isDirectory() && e.name === "state.json")) {
@@ -228,7 +229,7 @@ export async function assembleParts(
     const free = await freeBytes(key).catch(() => freeBytes(dir));
     const reserve = reserveUpload({ diskKey: key, bytes: state.total, freeBytes: free });
     if (!reserve.ok) {
-      throw Object.assign(new Error("Not enough free disk space for this upload"), { status: 507 as const });
+      throw Object.assign(new Error("Not enough free disk space for this upload"), { status: 507 as const, code: "disk_reserve" as const });
     }
     const tmp = `${dest}.assemble-${process.pid}-${randomUUID()}`;
     const out = createWriteStream(tmp, { highWaterMark: 1024 * 1024 });

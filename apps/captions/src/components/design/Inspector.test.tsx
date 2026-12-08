@@ -8,7 +8,7 @@ import { ComponentSection } from "./ComponentSection";
 import { FramePresets } from "./FramePresets";
 import { Inspector, StrokeList } from "./Inspector";
 import { LayersPanel } from "./LayersPanel";
-import { DesignStylesContext } from "./StylesSection";
+import { ColourStyles, DesignStylesContext } from "./StylesSection";
 
 function Harness({ initial, locked }: { initial: Stroke[]; locked?: boolean }) {
   const [strokes, setStrokes] = useState<Stroke[]>(initial);
@@ -529,5 +529,135 @@ describe("Inspector locked mode", () => {
     expect(onPick).toHaveBeenCalledWith(0, ["l1"]);
     expect(onPage).not.toHaveBeenCalled();
     expect(onAddPage).not.toHaveBeenCalled();
+  });
+
+  it("respects LockedContext in StylesSection, ColourStyles, TextStyleRow, and EffectStyleRow without stylesCtx.locked and closes open popovers on lock", () => {
+    const styledText: TextLayer = {
+      id: "t_fx",
+      type: "text",
+      text: "Tiny Acrobatics",
+      font: "Inter",
+      size: 32,
+      color: "#222222",
+      align: "left",
+      textStyle: "body",
+      effectStyle: "soft",
+      effects: [{ type: "shadow", color: "#000000", opacity: 0.2, blur: 12, x: 0, y: 4 }],
+      x: 10,
+      y: 10,
+      w: 200,
+      h: 50,
+    };
+    const page: DesignPage = {
+      id: "p1",
+      name: "Slide 1",
+      x: 0,
+      y: 0,
+      w: 1080,
+      h: 1350,
+      background: "#ffffff",
+      layers: [styledText],
+    };
+    const design: Design = {
+      id: "d1",
+      owner: "u1",
+      name: "Tiny Acrobatics Styles",
+      kind: "carousel",
+      format: "portrait",
+      width: 1080,
+      height: 1350,
+      pages: [page],
+      pictures: [],
+      styles: {
+        colors: { brand: { name: "Brand", color: "#0d99ff" } },
+        text: { body: { name: "Body", font: "Inter", size: 24 } },
+        effects: { soft: { name: "Soft shadow", effects: [{ type: "shadow", color: "#000000", opacity: 0.2, blur: 12, x: 0, y: 4 }] } },
+      },
+      createdAt: 1767225600000,
+      updatedAt: 1767225600000,
+    };
+
+    const onPatch = vi.fn();
+    const onPickColour = vi.fn();
+    const onSetStyles = vi.fn();
+
+    // Notice DesignStylesContext omits `locked` completely: locking comes ONLY from Inspector's LockedContext.
+    const renderWithLock = (locked: boolean, picked: Layer[]) => {
+      act(() => {
+        root!.render(
+          <DesignStylesContext.Provider value={{ styles: design.styles ?? {}, set: onSetStyles }}>
+            <Inspector
+              design={design}
+              page={page}
+              at={0}
+              count={1}
+              picked={picked}
+              locked={locked}
+              onPreview={() => {}}
+              onPatch={onPatch}
+              onPage={() => {}}
+              onPagePreview={() => {}}
+              onAlign={() => {}}
+              onDistribute={() => {}}
+              view={viewStore()}
+              onZoom={() => {}}
+              framesPicked={[]}
+              onExport={() => {}}
+              cropping={false}
+              onCrop={() => {}}
+              ratio={false}
+              onRatio={() => {}}
+              onCutOut={() => {}}
+              onSplit={() => {}}
+              cutting={false}
+              onGroup={() => {}}
+              onUngroup={() => {}}
+              onAutoLayout={() => {}}
+              onCombine={() => {}}
+              components={<ColourStyles style="brand" color="#0d99ff" onPick={onPickColour} />}
+              flow={null}
+              colours={[]}
+              onDropper={() => {}}
+              onCopySize={() => {}}
+            />
+          </DesignStylesContext.Provider>,
+        );
+      });
+    };
+
+    // 1. Unlocked with no layer picked: StylesSection renders
+    renderWithLock(false, []);
+    expect(host.querySelector('section[aria-label="Styles"]')).not.toBeNull();
+
+    // 2. Locked via LockedContext only: StylesSection hides even without stylesCtx.locked
+    renderWithLock(true, []);
+    expect(host.querySelector('section[aria-label="Styles"]')).toBeNull();
+
+    // 3. Unlocked with styled text picked: open EffectStyleRow popover, then flip locked false -> true
+    renderWithLock(false, [styledText]);
+    const effectStyleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Effect style"]')!;
+    expect(effectStyleBtn.disabled).toBe(false);
+    act(() => effectStyleBtn.click());
+    expect(document.body.querySelector('ul[aria-label="Effect styles"]')).not.toBeNull();
+
+    // Flipping locked to true immediately closes the open EffectStyleRow popover and disables EffectStyleRow + ColourStyles
+    renderWithLock(true, [styledText]);
+    expect(document.body.querySelector('ul[aria-label="Effect styles"]')).toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Effect style"]')!.disabled).toBe(true);
+    const colourStyleBtns = [...host.querySelectorAll<HTMLButtonElement>('ul[aria-label="Colour styles"] button')];
+    expect(colourStyleBtns).toHaveLength(1);
+    expect(colourStyleBtns[0]!.disabled).toBe(true);
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent?.includes("New colour style"))).toBe(false);
+    act(() => colourStyleBtns[0]!.click());
+    expect(onPickColour).not.toHaveBeenCalled();
+
+    // 4. TextStyleRow popover also closes when locked flips false -> true
+    renderWithLock(false, [styledText]);
+    const textStyleBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Text style"]')!;
+    act(() => textStyleBtn.click());
+    expect(document.body.querySelector('ul[aria-label="Text styles"]')).not.toBeNull();
+    renderWithLock(true, [styledText]);
+    expect(document.body.querySelector('ul[aria-label="Text styles"]')).toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Text style"]')!.disabled).toBe(true);
   });
 });

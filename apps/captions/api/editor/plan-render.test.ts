@@ -805,5 +805,84 @@ describe("the sound effects on A3 are heard in the preview", () => {
     expect(mix.filter).toContain("t*30000");
     expect(mix.filter).not.toContain("t*150000");
   });
+
+  it("renders consecutive dissolves in O(N) without re-encoding previous segments", async () => {
+    const { dissolveInFilter } = await import("./plan-render");
+    const f = dissolveInFilter({ nextFrames: 15, fps: 30, dissolveFrames: 6 })!;
+    expect(f.dissolveFrames).toBe(6);
+    expect(f.filter).toContain("xfade=transition=fade:duration=0.200000:offset=0");
+    expect(f.filter).toContain("afade=t=in:st=0:d=0.200000:curve=qsin");
+    expect(dissolveInFilter({ nextFrames: 1, fps: 30 })).toBeNull();
+    expect(dissolveInFilter({ nextFrames: 15, fps: 30, dissolveFrames: 0 })).toBeNull();
+
+    const white = path.join(sdir, "seq-white.mp4");
+    const grey = path.join(sdir, "seq-grey.mp4");
+    const dark = path.join(sdir, "seq-dark.mp4");
+    ff("-f", "lavfi", "-i", "color=c=white:s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", white);
+    ff("-f", "lavfi", "-i", "color=c=0x888888:s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=f=660:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", grey);
+    ff("-f", "lavfi", "-i", "color=c=0x303030:s=320x180:r=30:d=2", "-f", "lavfi", "-i", "sine=f=880:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", dark);
+    const seqTl: Timeline = {
+      name: "Tiny Acrobatics Consecutive Dissolve",
+      fps: 30,
+      width: 320,
+      height: 180,
+      sources: {
+        white: { versionId: "white", name: "White", fps: 30, tc: 0, dur: 60, w: 320, h: 180 },
+        grey: { versionId: "grey", name: "Grey", fps: 30, tc: 0, dur: 60, w: 320, h: 180 },
+        dark: { versionId: "dark", name: "Dark", fps: 30, tc: 0, dur: 60, w: 320, h: 180 },
+      },
+      tracks: emptyTracks(),
+      markers: [],
+      plan: { kind: "hard edit" },
+    };
+    seqTl.tracks.V1.items = [
+      { src: "white", in: 0, len: 15, rec: 0, link: "c1" },
+      { src: "grey", in: 0, len: 15, rec: 15, link: "c2", enter: "dissolve" },
+      { src: "dark", in: 0, len: 15, rec: 30, link: "c3", enter: "dissolve" },
+    ];
+    seqTl.tracks.A1.items = [
+      { src: "white", in: 0, len: 15, rec: 0, link: "c1" },
+      { src: "grey", in: 0, len: 15, rec: 15, link: "c2" },
+      { src: "dark", in: 0, len: 15, rec: 30, link: "c3" },
+    ];
+    const out = path.join(sdir, "seq-dissolve.mp4");
+    vi.mocked(ffmpegSpy).mockClear();
+    await renderPlanPreview(seqTl, { white, grey, dark }, out);
+
+    // Exact total frame count (45) and audio duration (~1.5s)
+    const nFrames = Number(
+      execFileSync(ffmpegCommand().replace(/ffmpeg$/, "ffprobe"), ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", out], { encoding: "utf8" }).trim(),
+    );
+    expect(nFrames).toBe(45);
+    const aDur = Number(
+      execFileSync(ffmpegCommand().replace(/ffmpeg$/, "ffprobe"), ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "csv=p=0", out], { encoding: "utf8" }).trim(),
+    );
+    expect(Math.abs(aDur - 1.5)).toBeLessThan(0.06);
+    expect(level(out, 0.1, 1.4)).toBeGreaterThan(0.01);
+
+    // Every xfade pass encodes ONLY its own 15-frame shot (never 30 or 45 cumulative frames!)
+    const xfadeCalls = vi.mocked(ffmpegSpy).mock.calls
+      .map(([args]) => args)
+      .filter((args) => args.some((a) => a.endsWith("-xfade.mov")));
+    expect(xfadeCalls).toHaveLength(2);
+    for (const args of xfadeCalls) {
+      expect(args[args.indexOf("-frames:v") + 1]).toBe("15");
+    }
+
+    // Both dissolves transition smoothly across white (~235) -> grey (~136) -> dark (~56)
+    const luma = (n: number) => {
+      const b = execFileSync(ffmpegCommand(), ["-v", "error", "-i", out, "-vf", `select=eq(n\\,${n})`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]);
+      return b.reduce((a, c) => a + c, 0) / b.length;
+    };
+    expect(luma(10)).toBeGreaterThan(220);
+    expect(luma(18)).toBeGreaterThan(140);
+    expect(luma(18)).toBeLessThan(luma(15));
+    expect(luma(26)).toBeGreaterThan(120);
+    expect(luma(26)).toBeLessThan(155);
+    expect(luma(33)).toBeGreaterThan(75);
+    expect(luma(33)).toBeLessThan(luma(30));
+    expect(luma(41)).toBeGreaterThan(35);
+    expect(luma(41)).toBeLessThan(75);
+  }, 60_000);
 });
 

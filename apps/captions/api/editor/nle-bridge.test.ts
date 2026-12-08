@@ -583,4 +583,46 @@ describe("SQLite-backed NLE bridge queue", () => {
       inspect.close();
     }
   });
+
+  it("drains asks enqueued in memQueued during a transient openBridgeDb failure once SQLite opens on the next request", async () => {
+    const { renameSync, rmSync, writeFileSync } = await import("node:fs");
+    const { resetNleBridgeForTest } = await import("./nle-bridge");
+
+    const editorDir = path.join(process.env.DATA_DIR!, "editor");
+    const backupDir = path.join(process.env.DATA_DIR!, "editor-backup-transient");
+    const token = await turnFrom("/editor/edit-mem-fallback/v1");
+
+    resetNleBridgeForTest();
+    renameSync(editorDir, backupDir);
+    // Block mkdirSync(editorDir) with a regular file so openBridgeDb fails transiently during POST /wait
+    writeFileSync(editorDir, "blocked");
+    try {
+      const waitResPromise = Promise.resolve(
+        app.request("/api/editor/nle/wait", json({ kind: "state" }, { cookie, authorization: token })),
+      );
+      // Let POST /wait run up to enqueueAsk (which falls back to memQueued) and register its waiter
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Restore the real editor directory so GET /pending opens SQLite cleanly
+      rmSync(editorDir, { force: true });
+      renameSync(backupDir, editorDir);
+
+      const pendingRes = (await (
+        await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })
+      ).json()) as { requests: Array<{ id: string; edit: string; draft: string; kind: string }> };
+      expect(pendingRes.requests).toHaveLength(1);
+      expect(pendingRes.requests[0]).toMatchObject({ edit: "edit-mem-fallback", draft: "v1", kind: "state" });
+
+      expect((await reply({ id: pendingRes.requests[0]!.id, result: { fps: 30, length: 12, playhead: 0, tracks: {} } })).status).toBe(204);
+      const doneRes = await waitResPromise;
+      expect(doneRes.status).toBe(200);
+      expect(await doneRes.json()).toMatchObject({ status: "done", result: { length: 12 } });
+    } finally {
+      rmSync(editorDir, { force: true, recursive: true });
+      if (await import("node:fs").then((fs) => fs.existsSync(backupDir))) {
+        renameSync(backupDir, editorDir);
+      }
+      resetNleBridgeForTest();
+    }
+  });
 });

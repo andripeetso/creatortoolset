@@ -911,4 +911,138 @@ describe("WS-08: explicit mode, still images, framingMode, and long-form scale",
     expect(first.dur).toBeGreaterThanOrEqual(1 / 30 - 1e-3);
     expect(sourceSpan(first.dur, first.speed, first.ramp)).toBeLessThanOrEqual(0.05 + 1e-6);
   });
+
+  it("refits kept shots cleanly on short sources, near-EOF < 0.01s, and split panels, and restores normal speed on longer replacements", async () => {
+    const { refitKeptShot } = await import("./plan");
+    // 1. Short source where dur * 0.05 > source.dur: refitKeptShot caps dur and clears ramp so sourceSpan <= source.dur
+    const tinySrc: IndexSource = {
+      id: "ver_tiny",
+      title: "Tiny Acrobatics blip",
+      dur: 0.05,
+      fps: 30,
+      w: 1080,
+      h: 1920,
+      speech: false,
+      sound: true,
+      shots: [{ a: 0, b: 0.05, motion: 0.5 }],
+    };
+    const capped = refitKeptShot(
+      {
+        at: 0,
+        dur: 0.5,
+        src: { source: "ver_tiny", inS: 0 },
+        speed: 0.1,
+        fx: [{ type: "zoom", at: 0.25, dur: 0.25, from: 1, to: 1.3 }],
+        ramp: [{ t: 0, speed: 0.08 }, { t: 0.5, speed: 0.12 }],
+      },
+      0,
+      6,
+      tinySrc,
+    );
+    expect(capped.dur).toBeLessThanOrEqual(1.0 + 1e-6);
+    expect(capped.speed).toBe(0.05);
+    expect(sourceSpan(capped.dur, capped.speed, capped.ramp)).toBeLessThanOrEqual(tinySrc.dur + 1e-6);
+    const cappedZoom = capped.fx?.[0] as { at: number; dur: number };
+    expect(cappedZoom.at + cappedZoom.dur).toBeLessThanOrEqual(capped.dur + 1e-6);
+
+    // 2. Near-EOF inS with < 0.01s remaining: avail is not artificially floored at 0.01s, so inS + span stays <= source.dur
+    const nearEofSrc: IndexSource = {
+      id: "ver_eof",
+      title: "Tiny Acrobatics tail",
+      dur: 10,
+      fps: 30,
+      w: 1080,
+      h: 1920,
+      speech: false,
+      sound: true,
+      shots: [{ a: 0, b: 10, motion: 0.5 }],
+    };
+    const nearEof = refitKeptShot(
+      { at: 0, dur: 0.004, src: { source: "ver_eof", inS: 9.996 }, speed: 1 },
+      0,
+      0.008,
+      nearEofSrc,
+    );
+    expect("source" in nearEof.src && nearEof.src.inS + sourceSpan(nearEof.dur, nearEof.speed, nearEof.ramp)).toBeLessThanOrEqual(nearEofSrc.dur);
+
+    // 3. Kept shot with split panels clamps each split panel's inS against its own source duration
+    const mainSrc: IndexSource = { ...nearEofSrc, id: "ver_main", dur: 20 };
+    const splitSrc: IndexSource = { ...nearEofSrc, id: "ver_split", dur: 5 };
+    const lookup = (id: string) => (id === "ver_main" ? mainSrc : id === "ver_split" ? splitSrc : undefined);
+    const withSplit = refitKeptShot(
+      {
+        at: 0,
+        dur: 1,
+        src: { source: "ver_main", inS: 2 },
+        speed: 1,
+        split: [{ source: "ver_split", inS: 4 }],
+      },
+      0,
+      3,
+      mainSrc,
+      lookup,
+    );
+    expect(withSplit.split?.[0]?.inS).toBeCloseTo(1.999, 3);
+    expect((withSplit.split?.[0]?.inS ?? 0) + sourceSpan(withSplit.dur, withSplit.speed, withSplit.ramp)).toBeLessThanOrEqual(splitSrc.dur);
+
+    // 4. End-to-end through repairPlan: kept shot on a short source stays capped in lens/final plan.shots
+    const lastShortPlan = {
+      kind: "hard edit",
+      w: 1080,
+      h: 1920,
+      fps: 30,
+      lead: { type: "song" as const, source: "ver_song", startS: 0 },
+      shots: [{ at: 0, dur: 0.5, src: { source: "ver_tiny", inS: 0 }, speed: 0.1 }],
+    };
+    const keepBeatIdx: FootageIndex = {
+      sources: [tinySrc, mainSrc],
+      song: {
+        source: "ver_song",
+        startS: 0,
+        bpm: 40, // beats every 1.5s so cuts [1.8, 2.3] snap to [1.5, 3.0], stretching keep: 1 to 1.5s (> 1.0s cap)
+        beats: [0, 1.5, 3.0, 4.5, 6.0],
+        downbeats: [0, 6.0],
+        strong: [0, 6.0],
+        sections: [{ a: 0, b: 8, energy: 0.8 }],
+      },
+    };
+    const { plan: keptPlan } = repairPlan(
+      { lead: "song", shots: [{ src: "ver_main", in: 0, dur: 1.8 }, { keep: 1 }, { src: "ver_main", in: 6, dur: 3.7 }] },
+      ctx({
+        index: keepBeatIdx,
+        song: { id: "ver_song", dur: 8 },
+        last: lastShortPlan,
+        targetS: 6,
+      }),
+    );
+    expect(keptPlan.shots).toHaveLength(3);
+    const keptOut = keptPlan.shots[1]!;
+    expect(keptOut.dur).toBeLessThanOrEqual(1.0 + 1e-6);
+    expect(sourceSpan(keptOut.dur, keptOut.speed, keptOut.ramp)).toBeLessThanOrEqual(tinySrc.dur + 1e-6);
+
+    // 5. repairPlan falling back from a sub-second clip to a normal 20s video restores original speed (not 0.05x)
+    const fallbackIdx: FootageIndex = {
+      sources: [
+        tinySrc,
+        { id: "ver_long", title: "Tiny Acrobatics main", dur: 20, fps: 30, w: 1080, h: 1920, speech: false, sound: true, shots: [{ a: 0, b: 20, motion: 0.5 }] },
+      ],
+    };
+    const { plan: fbPlan, notes: fbNotes } = repairPlan(
+      {
+        lead: "sources",
+        shots: [
+          { src: "ver_tiny", in: 0, dur: 4, speed: 1 },
+          { src: "ver_tiny", in: 0, dur: 4, ramp: [{ t: 0, speed: 0.5 }, { t: 4, speed: 1.5 }] },
+        ],
+      },
+      ctx({ index: fallbackIdx, song: undefined }),
+    );
+    expect(fbPlan.shots).toHaveLength(2);
+    expect("source" in fbPlan.shots[0]!.src && fbPlan.shots[0]!.src.source).toBe("ver_long");
+    expect(fbPlan.shots[0]!.speed ?? 1).toBe(1);
+    expect("source" in fbPlan.shots[1]!.src && fbPlan.shots[1]!.src.source).toBe("ver_long");
+    expect(fbPlan.shots[1]!.speed ?? 1).toBe(1);
+    expect(fbPlan.shots[1]!.ramp).toEqual([{ t: 0, speed: 0.5 }, { t: 4, speed: 1.5 }]);
+    expect(fbNotes.some((n) => n.includes("slowed down"))).toBe(false);
+  });
 });

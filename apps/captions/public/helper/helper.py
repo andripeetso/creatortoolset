@@ -1204,15 +1204,53 @@ class Folder:
         write_json(self.lock, {"device": self.device, "at": int(time.time())}, self.device)
 
     def _claim_open(self):
-        """Acquire an exclusive non-blocking advisory lock on the claim file so concurrent writers serialize lease
-        checks without a stat-then-rename live-claim eviction race. Returns a release callback."""
+        """Acquire an exclusive non-blocking lock on both the advisory flock claim file and the O_EXCL .claim file so
+        local POSIX-flock peers serialize without a stat-then-rename race while still excluding O_EXCL-only peers and
+        older helper versions. Returns a release callback."""
         claim = f"{self.lock}.claim"
         flock_claim = f"{self.lock}.claim.flock"
+
+        def acquire_excl():
+            for attempt in range(2):
+                try:
+                    fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        ino = os.fstat(fd).st_ino
+                    finally:
+                        os.close(fd)
+
+                    def release_excl():
+                        try:
+                            if os.stat(claim).st_ino == ino:
+                                os.unlink(claim)
+                        except OSError:
+                            pass
+
+                    return release_excl
+                except FileExistsError:
+                    try:
+                        fresh = time.time() - os.stat(claim).st_mtime < LOCK_STALE_S
+                    except FileNotFoundError:
+                        continue
+                    if fresh or attempt > 0:
+                        raise RuntimeError("Another computer is writing to this folder now") from None
+                    stale = f"{claim}.stale.{self.device}.{os.getpid()}"
+                    try:
+                        os.rename(claim, stale)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        os.unlink(stale)
+                    except OSError:
+                        pass
+            raise RuntimeError("Another computer is writing to this folder now")
+
         if fcntl is not None:
             fallback_to_excl = False
             for _ in range(2):
                 fd = os.open(flock_claim, os.O_RDWR | os.O_CREAT, 0o600)
                 keep_open = False
+                release_excl = None
                 try:
                     try:
                         os.fchmod(fd, 0o600)
@@ -1234,9 +1272,12 @@ class Folder:
                             continue
                     except FileNotFoundError:
                         continue
+                    release_excl = acquire_excl()
                     keep_open = True
                 finally:
                     if not keep_open:
+                        if release_excl is not None:
+                            release_excl()
                         try:
                             os.close(fd)
                         except OSError:
@@ -1244,51 +1285,22 @@ class Folder:
 
                 def release():
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                        release_excl()
+                    finally:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
 
                 return release
             if not fallback_to_excl:
                 raise RuntimeError("Another computer is writing to this folder now")
 
-        for attempt in range(2):
-            try:
-                fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    ino = os.fstat(fd).st_ino
-                finally:
-                    os.close(fd)
-
-                def release_excl():
-                    try:
-                        if os.stat(claim).st_ino == ino:
-                            os.unlink(claim)
-                    except OSError:
-                        pass
-
-                return release_excl
-            except FileExistsError:
-                try:
-                    fresh = time.time() - os.stat(claim).st_mtime < LOCK_STALE_S
-                except FileNotFoundError:
-                    continue
-                if fresh or attempt > 0:
-                    raise RuntimeError("Another computer is writing to this folder now") from None
-                stale = f"{claim}.stale.{self.device}.{os.getpid()}"
-                try:
-                    os.rename(claim, stale)
-                except FileNotFoundError:
-                    continue
-                try:
-                    os.unlink(stale)
-                except OSError:
-                    pass
-        raise RuntimeError("Another computer is writing to this folder now")
+        return acquire_excl()
 
     def open(self):
         """The folder as it is now (its st_dev), and its lease: taken atomically when absent, stale (its file untouched
@@ -1344,6 +1356,9 @@ class Folder:
     def save(self, changes):
         """The marker on disk read again, this job's `changes` (key → entry, None to delete) applied, written whole."""
         self.guard()
+        if self.lost or self.holder() != self.device:
+            self.lost = True
+            raise Lost()
         m = read_json(os.path.join(self.root, MARKER))
         if not m or m.get("copy") != self.copy:
             raise Reconnect()

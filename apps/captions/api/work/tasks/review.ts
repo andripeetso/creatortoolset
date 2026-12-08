@@ -392,11 +392,11 @@ taskKind<TranscodeInput, null>(REVIEW_TRANSCODE, {
   },
   async apply(t, _r, files) {
     const { finishReviewTranscode } = await import("../../review");
-    await finishReviewTranscode(t.input.assetId, t.input.version, files["proxy.mp4"]);
+    await finishReviewTranscode(t.input.assetId, t.input.version, files["proxy.mp4"], t.id);
   },
   failed(t, error) {
     void import("../../review")
-      .then((m) => m.failReviewTranscode(t.input.assetId, t.input.version, error))
+      .then((m) => m.failReviewTranscode(t.input.assetId, t.input.version, error, t.id))
       .catch((e) => console.error(`[review] transcode task failure handler ${t.input.assetId}/${t.input.version}:`, e));
   },
 });

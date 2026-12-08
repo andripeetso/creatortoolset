@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 
+import type { InferenceSession } from "onnxruntime-node";
+
 const mediaRunOverride = vi.hoisted(() => ({
   runMediaTool: null as (typeof import("./media/run").runMediaTool) | null,
 }));
@@ -15,6 +17,17 @@ vi.mock("./media/run", async (importOriginal) => {
     ...actual,
     runMediaTool: (...args: Parameters<typeof actual.runMediaTool>) =>
       mediaRunOverride.runMediaTool ? mediaRunOverride.runMediaTool(...args) : actual.runMediaTool(...args),
+  };
+});
+
+const cutsOverride = vi.hoisted(() => ({
+  cutModel: null as (() => Promise<InferenceSession | null>) | null,
+}));
+vi.mock("./cuts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./cuts")>();
+  return {
+    ...actual,
+    cutModel: () => (cutsOverride.cutModel ? cutsOverride.cutModel() : actual.cutModel()),
   };
 });
 
@@ -408,7 +421,21 @@ describe("lookPrompt", () => {
       await expect(
         raceNotHung(withSignal(preAborted.signal, () => readPicture("nonexistent.mp4", 25))),
       ).rejects.toBe(abortErr);
+
+      // An initially-active signal that aborts while queued in a saturated ffmpegSlot rejects immediately without calling cutModel()
+      const queuedAbort = new AbortController();
+      let cutModelCalled = false;
+      cutsOverride.cutModel = async () => {
+        cutModelCalled = true;
+        return null;
+      };
+      const queuedRead = readPicture("nonexistent.mp4", 25, queuedAbort.signal);
+      const queuedErr = new Error("aborted while queued");
+      setTimeout(() => queuedAbort.abort(queuedErr), 20);
+      await expect(raceNotHung(queuedRead)).rejects.toBe(queuedErr);
+      expect(cutModelCalled).toBe(false);
     } finally {
+      cutsOverride.cutModel = null;
       releaseSlot();
       await held;
       if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
@@ -416,5 +443,66 @@ describe("lookPrompt", () => {
       rmSync(outDir, { recursive: true, force: true });
     }
   });
+
+  it("drains in-flight cutModel session.run() before calling model.release() when readPicture aborts mid-decode", async () => {
+    const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
+    mkdirSync(scratch, { recursive: true });
+    const outDir = mkdtempSync(path.join(scratch, "look-drain-"));
+    const clip = path.join(outDir, "tiny-acrobatics-drain.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=6",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      clip,
+    ]);
+
+    const events: string[] = [];
+    let runCalls = 0;
+    let notifyRunStarted!: () => void;
+    const runStarted = new Promise<void>((r) => (notifyRunStarted = r));
+    let finishRun!: () => void;
+    const runGate = new Promise<void>((r) => (finishRun = r));
+
+    const fakeSession = {
+      inputNames: ["input"],
+      outputNames: ["one", "many"],
+      run: async () => {
+        runCalls++;
+        events.push("run:start");
+        notifyRunStarted();
+        await runGate;
+        events.push("run:end");
+        return {
+          one: { data: new Float32Array(100) },
+          many: { data: new Float32Array(100) },
+        };
+      },
+      release: async () => {
+        events.push("release");
+      },
+    } as unknown as InferenceSession;
+
+    cutsOverride.cutModel = async () => fakeSession;
+    const ac = new AbortController();
+    try {
+      const pending = readPicture(clip, 25, ac.signal);
+      // Wait until the first window is actively inside session.run()
+      await runStarted;
+      // Abort ffmpeg mid-decode while session.run() is still in flight
+      ac.abort(new Error("cancelled mid-decode"));
+      // Give ffmpeg error/close handlers time to fire; release() must NOT run while session.run() is pending
+      await new Promise((r) => setTimeout(r, 80));
+      expect(events).toEqual(["run:start"]);
+
+      // Now let the in-flight inference finish; release() runs strictly afterward and no second window starts
+      finishRun();
+      await expect(pending).rejects.toThrow();
+      expect(events).toEqual(["run:start", "run:end", "release"]);
+      expect(runCalls).toBe(1);
+    } finally {
+      cutsOverride.cutModel = null;
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 

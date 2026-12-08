@@ -1114,9 +1114,10 @@ clipsApp.post("/:id/complete", async (c) => {
     );
     return c.json(publicMeta(meta));
   } catch (e) {
-    const status = (e as { status?: number })?.status === 507 ? 507 : 400;
+    const err = e as { status?: number; code?: string };
+    const status = err?.status === 507 ? 507 : 400;
     return c.json(
-      { error: e instanceof Error ? e.message : String(e) },
+      { error: e instanceof Error ? e.message : String(e), ...(status === 507 ? { code: err.code ?? "disk_reserve" } : {}) },
       status,
     );
   }
@@ -1126,14 +1127,19 @@ clipsApp.post("/", async (c) => {
   const name = (c.req.query("name") || "Untitled recording").slice(0, 120);
   const mime = (c.req.query("mime") || "video/webm").slice(0, 80);
   const rawLen = c.req.header("content-length");
-  const parsedLen = rawLen !== undefined ? Number(rawLen) : 0;
-  if (rawLen !== undefined && (!Number.isSafeInteger(parsedLen) || parsedLen < 0 || parsedLen > MAX_UPLOAD_BYTES)) {
+  if (rawLen === undefined) {
+    return c.json({ error: "Content-Length required" }, 411);
+  }
+  const parsedLen = Number(rawLen);
+  if (!Number.isSafeInteger(parsedLen) || parsedLen <= 0 || parsedLen > MAX_UPLOAD_BYTES) {
     return c.json({ error: "Invalid size" }, 400);
   }
-  const roots = [CLIPS_DIR, path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "assistant", "files")];
-  const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
-  const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
-  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: parsedLen, freeBytes: Math.max(0, free - pending) });
+  const reserve = await withUploadInitLock(env.dataDir, async () => {
+    const roots = [CLIPS_DIR, path.join(env.dataDir, "review", "uploads"), path.join(env.dataDir, "assistant", "files")];
+    const [free, ...pendingByRoot] = await Promise.all([freeBytes(env.dataDir), ...roots.map((root) => pendingUploadBytes(root))]);
+    const pending = pendingByRoot.reduce((sum, n) => sum + n, 0);
+    return reserveUpload({ diskKey: env.dataDir, bytes: parsedLen, freeBytes: Math.max(0, free - pending) });
+  });
   if (!reserve.ok) {
     return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   }

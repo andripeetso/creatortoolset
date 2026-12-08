@@ -643,4 +643,140 @@ describe("a run with files or tools", () => {
       db.close();
     }
   });
+
+  it("exports unseen starter presets, avoids duplicating admin global overrides, and leaves no orphans on 404 removed defaults", async () => {
+    const { createUser } = await import("./users");
+    const { presetsApp, packPresetStore } = await import("./presets");
+
+    // 1. Issue #10: fresh account can export an untouched starter preset via POST /api/packs/export
+    createUser("tiny-export", "secret-pass");
+    const pApp = new Hono<{ Variables: { user: unknown } }>();
+    let asUser: Record<string, unknown> = { username: "tiny-export", role: "user", cloud: true, off: [] };
+    pApp.use("*", async (c, next) => {
+      c.set("user", asUser);
+      await next();
+    });
+    pApp.route("/api/presets", presetsApp as never);
+    pApp.route("/api/packs", packsApp as never);
+
+    const starterList = (await (await pApp.request("/api/presets")).json()) as { id: string; name: string; kind: string; from?: { pack: string } }[];
+    const starter = starterList.find((p) => p.from?.pack === "caption-styles-basics" && p.name === "Clean subtitle")!;
+    expect(starter).toBeTruthy();
+
+    const expRes = await pApp.request("/api/packs/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "tiny-starter-export",
+        name: "Tiny Acrobatics Starters",
+        version: "1.0.0",
+        license: "CC0-1.0",
+        description: "Exports an untouched starter caption preset.",
+        presets: [starter.id],
+      }),
+    });
+    expect(expRes.status).toBe(200);
+    const exported = (await expRes.json()) as { pack: { captionStyles?: { name: string; kind: string }[] } };
+    expect(exported.pack.captionStyles?.map((s) => s.name)).toEqual(["Clean subtitle"]);
+
+    // 2. Issue #11a: admin global override of a starter preset is not duplicated when a user deletes another starter preset
+    createUser("tiny-global-override", "secret-pass");
+    const globalRes = await (async () => {
+      asUser = { username: "tiny-admin", role: "admin", cloud: true, off: [] };
+      return pApp.request("/api/presets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Clean subtitle", kind: "caption", style: { fontFamily: "Inter", fontSizePct: 5.1 } }),
+      });
+    })();
+    expect(globalRes.status).toBe(201);
+    const globalPreset = (await globalRes.json()) as { id: string };
+    try {
+      asUser = { username: "tiny-global-override", role: "user", cloud: true, off: [] };
+      const userList = (await (await pApp.request("/api/presets")).json()) as { id: string; name: string; scope: string }[];
+      const boxed = userList.find((p) => p.name === "Boxed line")!;
+      expect((await pApp.request(`/api/presets/${boxed.id}`, { method: "DELETE" })).status).toBe(200);
+
+      const after = (await (await pApp.request("/api/presets")).json()) as { id: string; name: string; scope: string }[];
+      const cleanMatches = after.filter((p) => p.name.toLowerCase() === "clean subtitle");
+      expect(cleanMatches).toHaveLength(1);
+      expect(cleanMatches[0].scope).toBe("global");
+    } finally {
+      const store = packPresetStore.all();
+      const idx = store.findIndex((p) => p.id === globalPreset.id);
+      if (idx >= 0) {
+        store.splice(idx, 1);
+        packPresetStore.save();
+      }
+    }
+
+    // 3. Issue #11b: 404 DELETE/PATCH on a previously removed default pack does not materialize unrelated defaults or write orphan presets
+    createUser("tiny-removed-default", "secret-pass");
+    asUser = { username: "tiny-removed-default", role: "user", cloud: true, off: [] };
+    expect((await pApp.request("/api/packs/writing-basics", { method: "DELETE" })).status).toBe(200);
+    const presetsBefore404 = packPresetStore.all().filter((p) => p.owner === "tiny-removed-default").length;
+    expect(presetsBefore404).toBe(0);
+
+    expect((await pApp.request("/api/packs/writing-basics", { method: "DELETE" })).status).toBe(404);
+    expect(
+      (
+        await pApp.request("/api/packs/writing-basics", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ on: false }),
+        })
+      ).status,
+    ).toBe(404);
+    expect(packPresetStore.all().filter((p) => p.owner === "tiny-removed-default")).toHaveLength(0);
+  });
+
+  it("falls back to disk scan and clears bootstrapped when framework index write-through fails (Issue #13)", async () => {
+    const { mkdirSync } = await import("node:fs");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { closeFrameworkOwnerIndex, indexFrameworkWrite, initFrameworkIndex, ownFrameworks } = await import("./lib/packs");
+
+    mkdirSync(fwDir, { recursive: true });
+    await initFrameworkIndex();
+    const dbPath = path.join(dataDir, "packs", "framework-owner-index.db");
+
+    const triggerDb = new DatabaseSync(dbPath);
+    triggerDb.exec("CREATE TRIGGER fail_fw_insert BEFORE INSERT ON framework_owners BEGIN SELECT RAISE(ABORT, 'simulated write error'); END;");
+    try {
+      const fw = {
+        id: "fw-tiny-dirty-1",
+        owner: "tiny-dirty",
+        name: "Tiny Fallback Arc",
+        role: "narrative",
+        summary: "Fallback after SQLite write failure",
+        steps: ["Hook", "Landing"],
+        whenToUse: "Reels",
+        createdAt: 100,
+        updatedAt: 100,
+      };
+      writeFileSync(path.join(fwDir, `${fw.id}.json`), JSON.stringify(fw));
+      await indexFrameworkWrite(fw.id, fw.owner);
+
+      // Immediately visible via disk fallback while dirty
+      expect((await ownFrameworks("tiny-dirty")).map((f) => f.id)).toEqual([fw.id]);
+      // Bootstrapped flag cleared so next startup triggers backfill
+      const flagBefore = triggerDb.prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'").get();
+      expect(flagBefore).toBeUndefined();
+    } finally {
+      triggerDb.exec("DROP TRIGGER IF EXISTS fail_fw_insert;");
+      triggerDb.close();
+    }
+
+    // Simulated restart runs backfill and restores index + bootstrapped flag
+    closeFrameworkOwnerIndex();
+    await initFrameworkIndex();
+    const ro = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(ro.prepare("SELECT value FROM framework_index_meta WHERE key = 'bootstrapped'").get()).toEqual({ value: "1" });
+      expect(ro.prepare("SELECT owner FROM framework_owners WHERE id = ?").get("fw-tiny-dirty-1")).toEqual({ owner: "tiny-dirty" });
+    } finally {
+      ro.close();
+    }
+    expect((await ownFrameworks("tiny-dirty")).map((f) => f.id)).toEqual(["fw-tiny-dirty-1"]);
+  });
 });
+

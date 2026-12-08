@@ -51,6 +51,8 @@ const SHARE_INDEX_SCHEMA = `
 
 let shareIndexDbHandle: DatabaseSync | null = null;
 let shareIndexDbPath: string | null = null;
+const dirtyTools = new Set<FolderTool>();
+const dirtyToolGen = new Map<FolderTool, number>();
 
 function shareIndexDb(): DatabaseSync {
   const target = path.join(env.dataDir, "folders", "share-index.db");
@@ -75,6 +77,7 @@ function shareIndexDb(): DatabaseSync {
 
 /** Closes the cached share-index handle (used in tests simulating cold restarts or DATA_DIR changes). */
 export function closeFolderShareIndex(): void {
+  dirtyTools.clear();
   if (shareIndexDbHandle) {
     try {
       shareIndexDbHandle.close();
@@ -128,6 +131,7 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
   if (existing) return existing;
 
   const task = (async () => {
+    const gen = dirtyToolGen.get(tool) ?? 0;
     const db = shareIndexDb();
     const dir = path.join(env.dataDir, "folders", tool);
     const files = await readdir(dir).catch(() => [] as string[]);
@@ -144,6 +148,7 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
     db.exec("BEGIN IMMEDIATE");
     try {
       const hasFile = db.prepare("SELECT 1 FROM folder_index_files WHERE tool = ? AND username = ?");
+      const delShares = db.prepare("DELETE FROM folder_shares WHERE tool = ? AND username = ?");
       const insShare = db.prepare(`
         INSERT OR IGNORE INTO folder_shares (tool, token, username, folder_id)
         VALUES (?, ?, ?, ?)
@@ -155,6 +160,7 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
       for (const item of updated) {
         // Skip users already written live via replaceUserSharesInIndex so concurrent creates/deletes aren't clobbered.
         if (hasFile.get(tool, item.username)) continue;
+        delShares.run(tool, item.username);
         for (const f of item.data.folders) {
           if (typeof f.share === "string" && SHARE_TOKEN.test(f.share)) {
             insShare.run(tool, f.share, item.username, f.id);
@@ -166,6 +172,7 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
         "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
       ).run(`bootstrapped:${tool}`);
       db.exec("COMMIT");
+      if ((dirtyToolGen.get(tool) ?? 0) === gen) dirtyTools.delete(tool);
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -217,6 +224,15 @@ async function save(tool: FolderTool, username: string, data: ToolFolders) {
     try {
       replaceUserSharesInIndex(tool, username, data);
     } catch (err) {
+      dirtyTools.add(tool);
+      dirtyToolGen.set(tool, (dirtyToolGen.get(tool) ?? 0) + 1);
+      try {
+        const db = shareIndexDb();
+        db.prepare("DELETE FROM folder_index_meta WHERE key = ?").run(`bootstrapped:${tool}`);
+        db.prepare("DELETE FROM folder_index_files WHERE tool = ? AND username = ?").run(tool, username);
+      } catch {
+        /* best effort: dirtyTools keeps lookups falling back to disk */
+      }
       console.warn(`[folders] failed to update share index for ${tool}/${username}: ${(err as Error).message}`);
     }
   }
@@ -434,14 +450,16 @@ function lookupShareIndexReadOnly(tool: FolderTool, token: string): { username: 
 /** The folder a link's token shares, and whose it is. null: no such link (or it was turned off). */
 export async function sharedFolder(tool: FolderTool, token: string): Promise<{ username: string; data: ToolFolders; folder: ToolFolder } | null> {
   if (!SHARE_TOKEN.test(token)) return null;
-  try {
-    const res = lookupShareIndexReadOnly(tool, token);
-    if (res) {
-      if (res.username) return await verifyIndexedShare(tool, res.username, token);
-      if (res.bootstrapped) return null;
+  if (!dirtyTools.has(tool)) {
+    try {
+      const res = lookupShareIndexReadOnly(tool, token);
+      if (res) {
+        if (res.username) return await verifyIndexedShare(tool, res.username, token);
+        if (res.bootstrapped) return null;
+      }
+    } catch {
+      /* fall through to read-only disk scan if index is unreadable or schema not ready */
     }
-  } catch {
-    /* fall through to read-only disk scan if index is unreadable or schema not ready */
   }
   return await scanSharedFolderFromDisk(tool, token);
 }

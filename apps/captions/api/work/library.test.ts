@@ -8,6 +8,18 @@ import type { AuthVars } from "../auth";
 import { WORK_V, type LibraryPackage } from "../../contracts/work";
 import type { JobRow } from "../library/jobs";
 
+const describeHook = vi.hoisted(() => ({
+  fn: null as ((versionId: string, stills?: string[]) => Promise<void>) | null,
+}));
+vi.mock("../library/describe", async (real) => {
+  const m = await real<typeof import("../library/describe")>();
+  return {
+    ...m,
+    describeVersion: (...args: Parameters<typeof m.describeVersion>) =>
+      describeHook.fn ? describeHook.fn(args[1], args[6]) : m.describeVersion(...args),
+  };
+});
+
 // two sides in one process: the server's routes, and a computer's worker that calls them through `fetch`
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "work-library-"));
 process.env.DATA_DIR = dir;
@@ -950,6 +962,80 @@ describe("transcribe reads the server original when no local copy or proxy exist
       expect(samples[0]).toBeGreaterThanOrEqual(5);
       expect(samples[0]).toBeLessThan(30);
     } finally {
+      clearEstimateState();
+    }
+  });
+
+  it("attributes offloaded describe AI spend to the library's workspace in Usage totals and records describe cost estimate samples", async () => {
+    const { applyLibraryResult } = await import("./library-package");
+    const { clearEstimateState, flushEstimateState } = await import("../library/estimate");
+    const { DESCRIBE_LABEL } = await import("../library/describe");
+    const { macUsageSince, recordUsage, usageWorkspace } = await import("../lib/mac-claude");
+    clearEstimateState();
+
+    const wsId = "ws-tiny-acrobatics";
+    const projectsDir = path.join(dir, "workshop", "projects");
+    mkdirSync(projectsDir, { recursive: true });
+    writeFileSync(
+      path.join(projectsDir, `${wsId}.json`),
+      JSON.stringify({ id: wsId, name: "Tiny Acrobatics", owner: "tiny", createdAt: 1, updatedAt: 1 }),
+    );
+    const prevSettings = (d.prepare("SELECT settings FROM libraries WHERE id = 'lib_all'").get() as { settings: string }).settings;
+    d.prepare("UPDATE libraries SET settings = json_set(settings, '$.projectId', ?) WHERE id = 'lib_all'").run(wsId);
+
+    const v = "ver_offload_desc_ws";
+    const claim = "claim-offload-desc-ws";
+    const startedAt = Date.now() - 4_000;
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at) VALUES (?, 'lib_all', 'video', 'Tiny Acrobatics Vault', ?, 'tiny', 1)").run(`ast_${v}`, v);
+    d.prepare("INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, state, created_by, created_at) VALUES (?, ?, 1, 'k', 100, 'sha_offload_desc', 'ready', 'tiny', 1)").run(v, `ast_${v}`);
+    const ins = d
+      .prepare(
+        `INSERT INTO jobs (library_id, version_id, kind, state, actor, held_by, claim_id, started_at, lease_until)
+         VALUES ('lib_all', ?, 'describe', 'running', 'tiny', ?, ?, ?, ?)`,
+      )
+      .run(v, mac.device.id, claim, startedAt, Date.now() + 60_000);
+    const jobId = Number(ins.lastInsertRowid);
+    const inDir = path.join(dir, "library", "incoming", String(jobId));
+    mkdirSync(inDir, { recursive: true });
+    writeFileSync(path.join(inDir, "still0"), Buffer.from("fake-jpeg"));
+
+    let seenWorkspace: string | undefined;
+    describeHook.fn = async (versionId) => {
+      seenWorkspace = usageWorkspace();
+      d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES (?, 'ai', 'Acrobat landing a handstand.', 'mac-instance', 1)").run(versionId);
+      await recordUsage(DESCRIBE_LABEL, { tokens: 150, costUsd: 0.07 });
+    };
+
+    try {
+      const outcome = await applyLibraryResult(
+        jobId,
+        mac.device.id,
+        { v: WORK_V, outcome: { done: true }, files: ["still0"] },
+        claim,
+      );
+      expect(outcome).toBe("done");
+      expect(seenWorkspace).toBe(wsId);
+
+      const usage = await macUsageSince(0);
+      const wsTotal = Object.values(usage)
+        .map((hour) => hour[DESCRIBE_LABEL]?.ws?.[wsId]?.costUsd ?? 0)
+        .reduce((a, b) => a + b, 0);
+      expect(wsTotal).toBeCloseTo(0.07, 6);
+
+      flushEstimateState();
+      const saved = JSON.parse(readFileSync(path.join(dir, "library", "estimate-state.json"), "utf8")) as {
+        learned: { cost: Record<string, { samples: number[] }> };
+      };
+      expect(saved.learned.cost[DESCRIBE_LABEL]?.samples).toHaveLength(1);
+      expect(saved.learned.cost[DESCRIBE_LABEL]!.samples[0]).toBeCloseTo(0.07, 6);
+    } finally {
+      describeHook.fn = null;
+      d.prepare("UPDATE libraries SET settings = ? WHERE id = 'lib_all'").run(prevSettings);
+      d.prepare("DELETE FROM descriptions WHERE version_id = ?").run(v);
+      d.prepare("DELETE FROM jobs WHERE version_id = ?").run(v);
+      d.prepare("DELETE FROM asset_versions WHERE id = ?").run(v);
+      d.prepare("DELETE FROM assets WHERE id = ?").run(`ast_${v}`);
+      rmSync(path.join(projectsDir, `${wsId}.json`), { force: true });
       clearEstimateState();
     }
   });

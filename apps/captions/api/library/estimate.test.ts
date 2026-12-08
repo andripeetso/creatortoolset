@@ -9,6 +9,21 @@ vi.mock("../ai-complete", async (real) => {
   return { ...m, aiFor: vi.fn(() => ({ only: ["mac"] })) };
 });
 
+const fsHook = vi.hoisted(() => ({
+  onWriteFile: null as ((file: string, realWrite: () => Promise<void>) => Promise<void>) | null,
+}));
+vi.mock("node:fs/promises", async (real) => {
+  const m = await real<typeof import("node:fs/promises")>();
+  return {
+    ...m,
+    writeFile: ((file: Parameters<typeof m.writeFile>[0], data: Parameters<typeof m.writeFile>[1], opts?: Parameters<typeof m.writeFile>[2]) => {
+      const doWrite = () => m.writeFile(file, data, opts);
+      if (fsHook.onWriteFile && typeof file === "string") return fsHook.onWriteFile(file, doWrite);
+      return doWrite();
+    }) as typeof m.writeFile,
+  };
+});
+
 // the versions a plug-in's computer work is still making ready (Face Blur's blurred copies, or custom slots in tests)
 type MockPreparingItem = { versionId: string; running?: true; waiting?: true; failed?: true };
 type MockPluginSlot = { kind?: string; label?: string; displayName?: string; name?: string; preparing?: (libraryId: string) => MockPreparingItem[] };
@@ -1161,6 +1176,121 @@ describe("Wave 4 estimate accuracy fixes", () => {
       d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
       d.prepare("DELETE FROM descriptions WHERE version_id IN ('wv1', 'wv2')").run();
       clearEstimateState();
+    }
+  });
+
+  it("cancels an in-flight async write on A -> B -> A revert so stale B never overwrites A on disk", async () => {
+    const { readdirSync, readFileSync } = await import("node:fs");
+    const statePath = path.join(dir, "library", "estimate-state.json");
+    clearEstimateState();
+    try {
+      // Save initial state A to disk
+      setTranscriptionRateOverride("tiny", "deepgram", 0.01);
+      flushEstimateState();
+      expect(
+        (JSON.parse(readFileSync(statePath, "utf8")) as { rateOverrides: Record<string, { deepgram?: number }> }).rateOverrides.tiny?.deepgram,
+      ).toBe(0.01);
+
+      // Pause async write B inside writeFile()
+      let notifyStarted!: () => void;
+      const started = new Promise<void>((r) => (notifyStarted = r));
+      let releaseWrite!: () => void;
+      const gate = new Promise<void>((r) => (releaseWrite = r));
+      fsHook.onWriteFile = async (file, realWrite) => {
+        if (!file.includes("estimate-state.json.tmp.")) return realWrite();
+        await realWrite();
+        notifyStarted();
+        await gate;
+      };
+
+      // Mutate A -> B and wait until B is in flight
+      setTranscriptionRateOverride("tiny", "deepgram", 0.02);
+      await started;
+
+      // Revert B -> A while B is still in flight
+      setTranscriptionRateOverride("tiny", "deepgram", 0.01);
+
+      // Unblock B and wait for the async write chain to settle
+      fsHook.onWriteFile = null;
+      releaseWrite();
+      await new Promise((r) => setTimeout(r, 50));
+
+      const onDisk = JSON.parse(readFileSync(statePath, "utf8")) as { rateOverrides: Record<string, { deepgram?: number }> };
+      expect(onDisk.rateOverrides.tiny?.deepgram).toBe(0.01);
+      expect(readdirSync(path.join(dir, "library")).filter((f) => f.includes(".tmp."))).toEqual([]);
+    } finally {
+      fsHook.onWriteFile = null;
+      clearEstimateState();
+    }
+  });
+
+  it("prevents an in-flight async write from overwriting flushEstimateState() or resurrecting clearEstimateState()", async () => {
+    const { existsSync, readdirSync, readFileSync } = await import("node:fs");
+    const statePath = path.join(dir, "library", "estimate-state.json");
+    clearEstimateState();
+    try {
+      const pauseNextWrite = () => {
+        let notifyStarted!: () => void;
+        const started = new Promise<void>((r) => (notifyStarted = r));
+        let releaseWrite!: () => void;
+        const gate = new Promise<void>((r) => (releaseWrite = r));
+        fsHook.onWriteFile = async (file, realWrite) => {
+          if (!file.includes("estimate-state.json.tmp.")) return realWrite();
+          await realWrite();
+          notifyStarted();
+          await gate;
+        };
+        return { started, releaseWrite };
+      };
+
+      // 1) In-flight async write of 0.02 vs synchronous flushEstimateState() of 0.03
+      const p1 = pauseNextWrite();
+      setTranscriptionRateOverride("tiny", "deepgram", 0.02);
+      await p1.started;
+      setTranscriptionRateOverride("tiny", "deepgram", 0.03);
+      flushEstimateState();
+      fsHook.onWriteFile = null;
+      p1.releaseWrite();
+      await new Promise((r) => setTimeout(r, 50));
+
+      const afterFlush = JSON.parse(readFileSync(statePath, "utf8")) as { rateOverrides: Record<string, { deepgram?: number }> };
+      expect(afterFlush.rateOverrides.tiny?.deepgram).toBe(0.03);
+      expect(readdirSync(path.join(dir, "library")).filter((f) => f.includes(".tmp."))).toEqual([]);
+
+      // 2) In-flight async write of 0.04 vs synchronous clearEstimateState()
+      const p2 = pauseNextWrite();
+      setTranscriptionRateOverride("tiny", "deepgram", 0.04);
+      await p2.started;
+      clearEstimateState();
+      fsHook.onWriteFile = null;
+      p2.releaseWrite();
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(existsSync(statePath)).toBe(false);
+      expect(readdirSync(path.join(dir, "library")).filter((f) => f.includes(".tmp."))).toEqual([]);
+    } finally {
+      fsHook.onWriteFile = null;
+      clearEstimateState();
+    }
+  });
+
+  it("logs a warning instead of throwing when flushEstimateState() hits an unwritable path", async () => {
+    const { writeFileSync } = await import("node:fs");
+    const blockedRoot = mkdtempSync(path.join(scratch, "estimate-unwritable-"));
+    // Putting a regular file at <DATA_DIR>/library makes mkdirSync(..., { recursive: true }) fail deterministically on every OS
+    writeFileSync(path.join(blockedRoot, "library"), "not-a-directory");
+    const prevDataDir = process.env.DATA_DIR;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      process.env.DATA_DIR = blockedRoot;
+      setTranscriptionRateOverride("tiny", "deepgram", 0.05);
+      expect(() => flushEstimateState()).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/estimate state not flushed/));
+    } finally {
+      warnSpy.mockRestore();
+      process.env.DATA_DIR = prevDataDir;
+      clearEstimateState();
+      rmSync(blockedRoot, { recursive: true, force: true });
     }
   });
 });

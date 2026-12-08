@@ -452,6 +452,17 @@ export default function WorkshopSessionPage() {
     }
   }, [messages]);
 
+  const clearDocPending = useCallback((docId: string) => {
+    const rt = retryTimers.current.get(docId);
+    if (rt !== undefined) {
+      window.clearTimeout(rt);
+      retryTimers.current.delete(docId);
+    }
+    pendingBlocks.current.delete(docId);
+    held.current.delete(docId);
+    based.current.delete(docId);
+  }, []);
+
   // ---- block edits: 700 ms debounce, flushed before a turn and when leaving
   // Resolves true once the server has the edits. A failed save puts the words back and retries a few times, quietly.
   const flushBlocks = useCallback((onlyDocId?: string): Promise<boolean> => {
@@ -572,10 +583,8 @@ export default function WorkshopSessionPage() {
         });
     });
     if (onlyDocId !== undefined) return promises[0] ?? Promise.resolve(true);
-    return Promise.all(promises).then(async (res) => {
-      const idleOk = await (saveQueues.current.get(sessionId)?.whenIdle() ?? Promise.resolve(true));
-      return res.every(Boolean) && idleOk;
-    });
+    const idle = saveQueues.current.get(sessionId)?.whenIdle() ?? Promise.resolve(true);
+    return Promise.all([Promise.all(promises), idle]).then(([res, idleOk]) => res.every(Boolean) && idleOk);
   }, [queueFor, sessionId, setDocs]);
 
   const onBlocks = (docId: string, blocks: BlockEdit[], companions: { caption: string; pinned: string; hooks?: BlockEdit[] }) => {
@@ -674,7 +683,13 @@ export default function WorkshopSessionPage() {
     }
   };
   const auditOpen = messages.find((m) => m.id === auditMessageId) ?? null;
-  const replaceDoc = (doc: WorkshopDocument) => setDocs((ds) => (ds.some((d) => d.id === doc.id) ? ds.map((d) => (d.id === doc.id ? doc : d)) : [...ds, doc]));
+  const replaceDoc = (doc: WorkshopDocument) => {
+    const h = held.current.get(doc.id);
+    if (h) {
+      held.current.set(doc.id, { ...doc, blocks: h.blocks, hooks: h.hooks, caption: h.caption, pinned: h.pinned });
+    }
+    setDocs((ds) => (ds.some((d) => d.id === doc.id) ? ds.map((d) => (d.id === doc.id ? doc : d)) : [...ds, doc]));
+  };
   // the Finals versions linked to the active piece: one post-description tab each (Finals → Workshop session link)
   const [finalsTabs, setFinalsTabs] = useState<{ docId: string; versions: { key: string; label: string }[] } | null>(null);
   const [extraCaptionVersions, setExtraCaptionVersions] = useState<Record<string, { key: string; label: string }[]>>({});
@@ -752,7 +767,9 @@ export default function WorkshopSessionPage() {
     const index = docs.findIndex((d) => d.id === docId);
     if (!gone || gone.kind === "notes" || index < 0) return;
     try {
+      clearDocPending(docId);
       await flushBlocks();
+      clearDocPending(docId);
       await deleteDocument(session.id, docId);
       setClosed((cs) => [...cs, { doc: gone, index }]);
       const rest = rest0(docs, docId);
@@ -789,7 +806,7 @@ export default function WorkshopSessionPage() {
   // ---- your words, mechanically: lock approved slides; mark what you never said
   const lockSlides = async (ids: string[]) => {
     if (!session || !activeDoc) return;
-    await flushBlocks();
+    if (!(await flushBlocks())) return;
     try {
       replaceDoc(await patchDocument(session.id, activeDoc.id, { locked: ids }));
     } catch (e) {
@@ -810,7 +827,7 @@ export default function WorkshopSessionPage() {
   };
   const keepVersion = async (docId: string, input: { name?: string; versionId?: string; kept?: boolean }) => {
     if (!session) return;
-    await flushBlocks();
+    if (!(await flushBlocks())) return;
     try {
       replaceDoc(await keepDocument(session.id, docId, input));
     } catch (e) {
@@ -820,8 +837,14 @@ export default function WorkshopSessionPage() {
   const revertTo = async (docId: string, versionId: string) => {
     if (!session) return;
     await flushBlocks();
+    const rt = retryTimers.current.get(docId);
+    if (rt !== undefined) {
+      window.clearTimeout(rt);
+      retryTimers.current.delete(docId);
+    }
     try {
       const doc = await revertDocument(session.id, docId, versionId);
+      clearDocPending(docId);
       replaceDoc(doc);
       setActiveDocId(doc.id);
     } catch (e) {
@@ -830,7 +853,7 @@ export default function WorkshopSessionPage() {
   };
   const bringBackCaption = async (docId: string, versionId: string) => {
     if (!session) return;
-    await flushBlocks();
+    if (!(await flushBlocks())) return;
     try {
       replaceDoc(await restoreCaptionTake(session.id, docId, versionId));
     } catch (e) {

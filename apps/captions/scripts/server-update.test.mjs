@@ -336,7 +336,32 @@ it("reads BACKUP_MAX_BYTES, CT_UPDATE_START_TRIES, and CT_UPDATE_START_SLEEP fro
     expect(healthChecks() - checksBeforeInline).toBe(4);
     expect(backups()).toHaveLength(2);
 
-    // 3. Explicit host env overrides .env (BACKUP_MAX_BYTES=1 keeps only 1 backup; CT_UPDATE_START_TRIES=2 runs only 2 failed tries + 1 rollback ok)
+    // 3. Double-quoted and single-quoted .env values with trailing inline # comments are parsed cleanly
+    writeFileSync(
+      envFile,
+      [
+        `BACKUP_MAX_BYTES="${160 * 1024}" # 160 KiB double-quoted`,
+        `CT_UPDATE_START_TRIES='3' # three tries single-quoted`,
+        `CT_UPDATE_START_SLEEP="0" # no delay`,
+      ].join("\n"),
+    );
+    rmSync(backupRoot, { recursive: true, force: true });
+    mkdirSync(backupRoot, { recursive: true });
+    for (const ts of ["20250201T000001Z", "20250201T000002Z", "20250201T000003Z"]) {
+      const dir = path.join(backupRoot, ts);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "server-work.json"), payload);
+    }
+    const badQuotedInline = change("l3-dotenv-quoted-inline-comments");
+    writeFileSync(startFails, badQuotedInline);
+    writeFileSync(request, "ada");
+    const checksBeforeQuotedInline = healthChecks();
+    expect(runUnset().status).toBe(1);
+    // 3 failed tries for the new build + 1 passing check after rollback = 4 health checks
+    expect(healthChecks() - checksBeforeQuotedInline).toBe(4);
+    expect(backups()).toHaveLength(2);
+
+    // 4. Explicit host env overrides .env (BACKUP_MAX_BYTES=1 keeps only 1 backup; CT_UPDATE_START_TRIES=2 runs only 2 failed tries + 1 rollback ok)
     const badOverride = change("m-env-overrides-dotenv");
     writeFileSync(startFails, badOverride);
     writeFileSync(request, "ada");

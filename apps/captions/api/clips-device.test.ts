@@ -57,7 +57,8 @@ execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", "-f",
 
 /** Uploads the recording and waits until Video Notes is done with it: its id and its transcript's words. */
 async function process1(): Promise<{ id: string; words: unknown[] }> {
-  const { id } = (await (await app.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", body: readFileSync(recording) })).json()) as { id: string };
+  const wavBytes = readFileSync(recording);
+  const { id } = (await (await app.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", headers: { "content-length": String(wavBytes.length) }, body: wavBytes })).json()) as { id: string };
   await vi.waitFor(async () => expect(((await (await app.request(`/api/clips/${id}`)).json()) as { status: string }).status).toBe("ready"), { timeout: 20_000, interval: 100 });
   return { id, words: ((await (await app.request(`/api/clips/${id}/transcript`)).json()) as { words: unknown[] }).words };
 }
@@ -74,7 +75,8 @@ describe("Video Notes with no transcription key", () => {
     process.env.CT_LOCAL = "1";
     process.env.CT_SERVER = "cloud";
     heard.length = 0;
-    const { id } = (await (await app.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", body: readFileSync(recording) })).json()) as { id: string };
+    const wavBytes = readFileSync(recording);
+    const { id } = (await (await app.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", headers: { "content-length": String(wavBytes.length) }, body: wavBytes })).json()) as { id: string };
     await vi.waitFor(async () => expect(((await (await app.request(`/api/clips/${id}`)).json()) as { note?: string }).note).toMatch(/^Waits for one of your computers/), { timeout: 5000, interval: 50 });
     expect(heard).toEqual([]);
   });

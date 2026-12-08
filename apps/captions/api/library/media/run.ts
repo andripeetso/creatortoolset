@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { rename, rm } from "node:fs/promises";
@@ -14,7 +14,7 @@ export const jobSignal = (): AbortSignal | undefined => jobSignalStore.getStore(
 export const withSignal = <T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> => jobSignalStore.run(signal, work);
 
 /** The processes spawnKillable started that are still alive. */
-const alive = new Set<ChildProcessWithoutNullStreams>();
+const alive = new Set<ChildProcess>();
 const KILL_AFTER_MS = 5000;
 
 /**
@@ -30,11 +30,13 @@ export function spawnKillable(cmd: string, args: string[]): ChildProcessWithoutN
     p.kill("SIGTERM");
     setTimeout(() => p.exitCode === null && p.signalCode === null && p.kill("SIGKILL"), KILL_AFTER_MS).unref();
   };
-  signal?.addEventListener("abort", kill, { once: true });
-  p.once("close", () => {
+  const done = () => {
     alive.delete(p);
     signal?.removeEventListener("abort", kill);
-  });
+  };
+  signal?.addEventListener("abort", kill, { once: true });
+  p.once("close", done);
+  p.once("error", done);
   return p;
 }
 
@@ -69,10 +71,37 @@ const waiting: (() => void)[] = [];
 let quick = 0;
 const quickWaiting: (() => void)[] = [];
 
+const abortError = (signal: AbortSignal): unknown =>
+  signal.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+
+function waitForSlot(queue: (() => void)[], signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const grant = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const idx = queue.indexOf(grant);
+      if (idx !== -1) queue.splice(idx, 1);
+      reject(abortError(signal!));
+    };
+    queue.push(grant);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** Runs short, interactive media work (thumbnails, single frames, probes) in the dedicated fast pool. */
-export async function fastMediaSlot<T>(work: () => Promise<T>): Promise<T> {
+export async function fastMediaSlot<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const sig = signal ?? jobSignalStore.getStore();
+  if (sig?.aborted) throw abortError(sig);
   if (quick < fastLimit()) quick++;
-  else await new Promise<void>((r) => quickWaiting.push(r));
+  else await waitForSlot(quickWaiting, sig);
   try {
     return await work();
   } finally {
@@ -83,9 +112,11 @@ export async function fastMediaSlot<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** Runs heavy media transcodes in the bounded heavy pool (`FFMPEG_CONCURRENCY`, default max(2, floor(cpus/2))). */
-export async function heavyMediaSlot<T>(work: () => Promise<T>): Promise<T> {
+export async function heavyMediaSlot<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const sig = signal ?? jobSignalStore.getStore();
+  if (sig?.aborted) throw abortError(sig);
   if (running < heavyLimit()) running++;
-  else await new Promise<void>((r) => waiting.push(r)); // the releasing run hands its slot over: `running` stays counted
+  else await waitForSlot(waiting, sig); // the releasing run hands its slot over: `running` stays counted
   try {
     return await work();
   } finally {
@@ -99,8 +130,8 @@ export async function heavyMediaSlot<T>(work: () => Promise<T>): Promise<T> {
  * Runs `work` (one ffmpeg process) in the server-wide limit; for a caller that spawns ffmpeg itself to read its output.
  * `soon`: short work a person waits to see (thumbs, single frames) uses the dedicated fast pool, never behind heavy transcodes.
  */
-export function ffmpegSlot<T>(work: () => Promise<T>, soon = false): Promise<T> {
-  return soon ? fastMediaSlot(work) : heavyMediaSlot(work);
+export function ffmpegSlot<T>(work: () => Promise<T>, soon = false, signal?: AbortSignal): Promise<T> {
+  return soon ? fastMediaSlot(work, signal) : heavyMediaSlot(work, signal);
 }
 
 /** One ffmpeg run; stderr's tail is the error. Callers pass the arguments after the global flags. */
@@ -228,9 +259,11 @@ export function runMediaTool(
           resolve({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true });
           return;
         }
-        let p: ChildProcessWithoutNullStreams;
+        let p: ChildProcess;
         try {
-          p = spawn(ffmpegCommand(), args);
+          p = spawn(ffmpegCommand(), args, {
+            stdio: ["ignore", opts?.captureStdout ? "pipe" : "ignore", "pipe"],
+          });
         } catch (err) {
           reject(err);
           return;
@@ -250,6 +283,7 @@ export function runMediaTool(
         let killTimer: ReturnType<typeof setTimeout> | null = null;
 
         const terminate = () => {
+          if (killTimer) return;
           try {
             p.kill("SIGTERM");
           } catch {
@@ -296,10 +330,10 @@ export function runMediaTool(
 
         signal?.addEventListener("abort", onAbort, { once: true });
 
-        if (opts?.captureStdout) {
+        if (opts?.captureStdout && p.stdout) {
           p.stdout.on("data", (d: Buffer) => out.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
         }
-        p.stderr.on("data", (d: Buffer) => {
+        p.stderr?.on("data", (d: Buffer) => {
           const text = d.toString("utf8");
           stderr = (stderr + text).slice(-maxStderrBytes);
           opts?.onStderrChunk?.(text);
@@ -321,7 +355,13 @@ export function runMediaTool(
         });
       }),
     soon,
-  );
+    signal,
+  ).catch((err) => {
+    if (signal?.aborted) {
+      return { code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, aborted: true };
+    }
+    throw err;
+  });
 }
 
 /**
@@ -387,6 +427,7 @@ export async function runScrubbedMediaTool(
           }
         });
       }),
+    opts.signal,
   );
 }
 

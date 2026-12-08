@@ -30,13 +30,13 @@ import { folderFor } from "../lib/storage";
 import { allowsLibrary, claimsFresh, mayClaim, offOf, readBalanceSync, takesOriginals, type WorkerSeen } from "../lib/balance";
 import { canClaimFor, deviceForToken, deviceOf, devicesForActor, isOnline, isSharedDevice, isThisMachine, setDeviceWork, touchDevice } from "../lib/devices";
 import { env } from "../lib/env";
-import { tallyInto, type Tally } from "../lib/mac-claude";
+import { tallyInto, usageIn, type Tally } from "../lib/mac-claude";
 import { libraryChanged } from "../library/access";
 import { fileProxy, keepsOnlyOriginals, libraryDb, libraryProxyQuality, librarySetting, versionUpload } from "../library/db";
 import { mayReceive, provesProxies, proxyTooBig, refuse, REFUSED_PROOF, type Received } from "../library/upload-gate";
 import { recordDerived, type DerivedFile } from "../library/derived";
 import { canEmbed } from "../library/embed";
-import { FRAMES } from "../library/describe";
+import { FRAMES, workspaceIdOf } from "../library/describe";
 import { NEEDS_DISK } from "./cache";
 import { claimJob, defer, enqueueJob, extendLease, finishJob, NOT_TRASHED, parkJob, type JobRow } from "../library/jobs";
 import { lookHeldOn, lookReach, type PlaceRow } from "../library/mac-look";
@@ -839,7 +839,10 @@ export async function applyLibraryResult(jobId: number, deviceId: string, r: Lib
     }
     // the stills its computer cut: the actor's AI describes them here (decision 12: the computer reads the footage)
     const sink: Tally | undefined = job.kind === "describe" ? { calls: 0, tokens: 0, costUsd: 0, byLabel: {} } : undefined;
-    if (job.kind === "describe") await tallyInto(sink!, () => describeFromStills(db, job.library_id, job.version_id!, job.actor, stills));
+    if (job.kind === "describe") {
+      const workspace = job.version_id ? await workspaceIdOf(db, job.version_id).catch(() => undefined) : undefined;
+      await usageIn(workspace, () => tallyInto(sink!, () => describeFromStills(db, job.library_id, job.version_id!, job.actor, stills)));
+    }
     // a proxy the computer kept in its own cache (keepProxy): record its place row before libraryChanged so the
     // editor's check sees it immediately without waiting for the worker's next claim poll
     if (job.kind === "proxy" && !files.proxy && (r.keptProxy === true || (r.keptProxy === undefined && keepsProxy(versionUpload(job.version_id!))))) {

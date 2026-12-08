@@ -86,6 +86,7 @@ export function modelWindows(session: InferenceSession) {
   const one: number[] = [];
   const many: number[] = [];
   let chain: Promise<void> = Promise.resolve();
+  let stopped = false;
   const at = (i: number) => (i < 0 ? first! : frames[Math.min(i, n - 1) - base]!);
   const run = (k: number) => {
     const x = new Float32Array(WIN * FRAME);
@@ -94,8 +95,11 @@ export function modelWindows(session: InferenceSession) {
       for (let b = 0; b < FRAME; b++) x[j * FRAME + b] = f[b]!;
     }
     chain = chain.then(async () => {
+      if (stopped) return;
       const ort = await import("onnxruntime-node");
+      if (stopped) return;
       const out = await session.run({ [session.inputNames[0]!]: new ort.Tensor("float32", x, [1, WIN, TH, TW, 3]) });
+      if (stopped) return;
       const [a, b] = session.outputNames.map((o) => out[o]!.data as Float32Array);
       for (let j = PAD; j < PAD + NEW; j++) one.push(a![j]!), many.push(b![j]!);
     });
@@ -103,6 +107,7 @@ export function modelWindows(session: InferenceSession) {
   };
   return {
     push(f: Buffer) {
+      if (stopped) return;
       first ??= f;
       frames.push(f);
       n++;
@@ -113,9 +118,14 @@ export function modelWindows(session: InferenceSession) {
       }
     },
     async end(): Promise<{ one: number[]; many: number[] }> {
-      while (next * NEW < n) run(next++);
+      while (!stopped && next * NEW < n) run(next++);
       await chain;
       return { one: one.slice(0, n), many: many.slice(0, n) };
+    },
+    async drain(): Promise<void> {
+      stopped = true;
+      frames.length = 0;
+      await chain.catch(() => {});
     },
   };
 }

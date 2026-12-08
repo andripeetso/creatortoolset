@@ -6,7 +6,7 @@ import type { AuthVars } from "./auth";
 import { placeOf } from "../contracts/skills";
 import { listSkills } from "./lib/skills";
 import { env } from "./lib/env";
-import { installPack, listInstalled, parseProjectIds, removePack, setPackOn, setPackProjects } from "./lib/packs";
+import { installPack, listInstalled, parseProjectIds, removePack, setPackOn, setPackProjects, unseenDefaultPresets } from "./lib/packs";
 import type { Framework } from "./lib/workshop/types";
 import { packPresetStore } from "./presets";
 
@@ -81,8 +81,17 @@ packsApp.post("/export", async (c) => {
       ...(f.pairsWith ? { pairsWith: f.pairsWith } : {}), ...(f.example ? { example: f.example } : {}) });
   }
   const wantPresets = new Set(ids(b.presets));
-  const captionStyles = packPresetStore.all()
-    .filter((p) => wantPresets.has(p.id) && (p.owner === user.username || p.scope === "global"))
+  const visiblePresets = packPresetStore.all().filter((p) => p.owner === user.username || p.scope === "global");
+  const seenIds = new Set(visiblePresets.map((p) => p.id));
+  const seenKeys = new Set(visiblePresets.map((p) => `${p.kind}:${p.name.toLowerCase()}`));
+  const extraPresets =
+    user.role === "visitor"
+      ? []
+      : (await unseenDefaultPresets(user.username)).filter(
+          (p) => !seenIds.has(p.id) && !seenKeys.has(`${p.kind}:${p.name.toLowerCase()}`),
+        );
+  const captionStyles = [...visiblePresets, ...extraPresets]
+    .filter((p) => wantPresets.has(p.id))
     .map((p) => ({ name: p.name, kind: p.kind, style: p.style }));
   const want = new Set(ids(b.skills));
   const skills = (await listSkills(user.username)).filter((s) => want.has(s.id)).map((s) => ({ slot: placeOf(s), name: s.name, ...(s.when ? { when: s.when } : {}), text: s.body }));

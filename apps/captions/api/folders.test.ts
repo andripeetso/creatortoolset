@@ -241,4 +241,54 @@ describe("folders in the tools with none of their own", () => {
       rmSync(dbPath, { recursive: true, force: true });
     }
   });
+
+  it("falls back to disk scan and clears bootstrapped when share-index write-through fails (Issue #13)", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { vi } = await import("vitest");
+    const { closeFolderShareIndex, initFolderShareIndexes, sharedFolder } = await import("./folders");
+
+    await initFolderShareIndexes();
+    const dbPath = path.join(process.env.DATA_DIR!, "folders", "share-index.db");
+    const folder = (await (await send(ana, "POST", "/api/folders/notes", { name: "Tiny Acrobatics Share" })).json()) as Folders["folders"][number];
+
+    const triggerDb = new DatabaseSync(dbPath);
+    triggerDb.exec("CREATE TRIGGER fail_share_insert BEFORE INSERT ON folder_shares BEGIN SELECT RAISE(ABORT, 'simulated share error'); END;");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let token = "";
+    try {
+      const shareRes = await send(ana, "POST", `/api/folders/notes/${folder.id}/share`);
+      expect(shareRes.status).toBe(200);
+      token = ((await shareRes.json()) as { share: string }).share;
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("failed to update share index"));
+
+      // Share link resolves immediately via dirtyTools disk fallback
+      const hit = await sharedFolder("notes", token);
+      expect(hit?.username).toBe("ana");
+      expect(hit?.folder.id).toBe(folder.id);
+
+      // Bootstrapped flag cleared so next startup runs backfill
+      const flag = triggerDb.prepare("SELECT value FROM folder_index_meta WHERE key = 'bootstrapped:notes'").get();
+      expect(flag).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+      triggerDb.exec("DROP TRIGGER IF EXISTS fail_share_insert;");
+      triggerDb.close();
+    }
+
+    // Simulated restart runs backfill and indexes the share token
+    closeFolderShareIndex();
+    await initFolderShareIndexes();
+    const ro = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(ro.prepare("SELECT value FROM folder_index_meta WHERE key = 'bootstrapped:notes'").get()).toEqual({ value: "1" });
+      expect(ro.prepare("SELECT username, folder_id FROM folder_shares WHERE tool = 'notes' AND token = ?").get(token)).toEqual({
+        username: "ana",
+        folder_id: folder.id,
+      });
+    } finally {
+      ro.close();
+    }
+    expect((await sharedFolder("notes", token))?.folder.id).toBe(folder.id);
+  });
 });
+

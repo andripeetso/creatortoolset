@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
 import { makeThumb } from "./thumb";
 import { browserPlayable, countryAt, looksLikeSong, probe, parseProbe } from "./probe";
-import { ffmpegSlot } from "./run";
+import { ffmpegSlot, processesGone, runMediaTool, spawnKillable, withSignal } from "./run";
 import { makeProxy, needsProxy } from "./proxy";
 import { makeWave } from "./wave";
 import { makeSprite } from "./sprite";
@@ -178,6 +178,92 @@ describe("ffmpeg", () => {
     expect(await Promise.race([picture, new Promise((r) => setTimeout(() => r("waiting"), 300))])).toBe("drawn");
     free();
     await long;
+  });
+
+  it("aborts immediately while queued in a saturated ffmpegSlot without waiting for the active holder", async () => {
+    const prevHeavy = process.env.FFMPEG_CONCURRENCY;
+    const prevFast = process.env.FFMPEG_FAST_CONCURRENCY;
+    process.env.FFMPEG_CONCURRENCY = "1";
+    process.env.FFMPEG_FAST_CONCURRENCY = "1";
+    let releaseHeavy!: () => void;
+    let releaseFast!: () => void;
+    const heavyHeld = ffmpegSlot(() => new Promise<void>((r) => (releaseHeavy = r)), false);
+    const fastHeld = ffmpegSlot(() => new Promise<void>((r) => (releaseFast = r)), true);
+    const raceNotHung = <T>(p: Promise<T>) =>
+      Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error("blocked on saturated slot")), 400))]);
+    try {
+      // Explicit signal on heavy pool
+      const acHeavy = new AbortController();
+      const heavyErr = new Error("heavy waiter aborted");
+      let heavyWorkRan = false;
+      const heavyWaiter = ffmpegSlot(async () => {
+        heavyWorkRan = true;
+      }, false, acHeavy.signal);
+      setTimeout(() => acHeavy.abort(heavyErr), 20);
+      await expect(raceNotHung(heavyWaiter)).rejects.toBe(heavyErr);
+      expect(heavyWorkRan).toBe(false);
+
+      // Ambient jobSignal via withSignal on fast pool
+      const acFast = new AbortController();
+      const fastErr = new Error("fast waiter aborted");
+      let fastWorkRan = false;
+      const fastWaiter = withSignal(acFast.signal, () =>
+        ffmpegSlot(async () => {
+          fastWorkRan = true;
+        }, true),
+      );
+      setTimeout(() => acFast.abort(fastErr), 20);
+      await expect(raceNotHung(fastWaiter)).rejects.toBe(fastErr);
+      expect(fastWorkRan).toBe(false);
+
+      // runMediaTool queued on a saturated heavy pool resolves aborted: true immediately when aborted
+      const acTool = new AbortController();
+      const toolWaiter = runMediaTool(["-version"], { soon: false, signal: acTool.signal });
+      setTimeout(() => acTool.abort(new Error("tool waiter aborted")), 20);
+      expect(await raceNotHung(toolWaiter)).toEqual({
+        code: null,
+        stdout: Buffer.alloc(0),
+        stderr: "",
+        timedOut: false,
+        aborted: true,
+      });
+
+      // Slot accounting remains healthy after queued waiters abort: releasing holders lets subsequent work run immediately
+      releaseHeavy();
+      releaseFast();
+      await Promise.all([heavyHeld, fastHeld]);
+      expect(await raceNotHung(ffmpegSlot(async () => "ok-heavy", false))).toBe("ok-heavy");
+      expect(await raceNotHung(ffmpegSlot(async () => "ok-fast", true))).toBe("ok-fast");
+    } finally {
+      releaseHeavy?.();
+      releaseFast?.();
+      await Promise.allSettled([heavyHeld, fastHeld]);
+      if (prevHeavy === undefined) delete process.env.FFMPEG_CONCURRENCY;
+      else process.env.FFMPEG_CONCURRENCY = prevHeavy;
+      if (prevFast === undefined) delete process.env.FFMPEG_FAST_CONCURRENCY;
+      else process.env.FFMPEG_FAST_CONCURRENCY = prevFast;
+    }
+  });
+
+  it("cleans alive registry when spawnKillable fails with ENOENT on a non-existent binary", async () => {
+    const p = spawnKillable("tiny-acrobatics-nonexistent-binary-xyz", []);
+    const err = await new Promise<NodeJS.ErrnoException>((resolve) => {
+      p.once("error", resolve);
+    });
+    expect(err.code).toBe("ENOENT");
+    expect(await processesGone(50)).toBe(true);
+  });
+
+  it("handles runMediaTool with captureStdout: false cleanly via ignored stdout without stalling on large output", async () => {
+    // Emit >256 KB of raw video to stdout (exceeding OS pipe buffer) with captureStdout: false; stdio 'ignore' prevents pipe stall
+    const res = await runMediaTool(
+      ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=320x240:rate=10", "-f", "rawvideo", "pipe:1"],
+      { soon: true, captureStdout: false, timeoutMs: 10_000 },
+    );
+    expect(res.code).toBe(0);
+    expect(res.timedOut).toBe(false);
+    expect(res.aborted).toBe(false);
+    expect(res.stdout.length).toBe(0);
   });
 });
 

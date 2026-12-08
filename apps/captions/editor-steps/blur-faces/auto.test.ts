@@ -854,5 +854,75 @@ describe("SQLite auto queue & legacy auto.json migration", () => {
     expect(autoJobs.waits("ana", "mac-1")).toBe(false);
     expect(autoJobs.preparing("lib_a")).toEqual([]);
   });
+
+  it("does not resurrect completed jobs on restart when legacy auto.json rename failed, and claim() drops already-blurred clips (Issue #17)", async () => {
+    await settings({});
+    const vDone = await added("mp4");
+    const legacyPath = path.join(autoDir(), "auto.json");
+    const backupPath = path.join(autoDir(), "auto.json.bak");
+    mkdirSync(path.join(backupPath, "blocker"), { recursive: true });
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        next: 10,
+        jobs: {
+          [vDone]: {
+            n: 3,
+            versionId: vDone,
+            owner: "ana",
+            libraryId: "lib_a",
+            title: "TinyAcrobaticsTake.mp4",
+            kind: "video",
+            state: "queued",
+            mac: "mac-1",
+            out: "/Volumes/Tiny/Footage/Blurred",
+            since: 1_000,
+            tries: 0,
+          },
+        },
+      }),
+    );
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      initAutoStore();
+    } finally {
+      warn.mockRestore();
+    }
+    // auto.json is still on disk because auto.json.bak was blocked
+    expect(existsSync(legacyPath)).toBe(true);
+
+    // Claim and complete the migrated job
+    const job = autoJobs.claim(mac);
+    expect(job?.id).toBe(3);
+    expect(await autoJobs.answer("mac-1", job!.id, { nothing: "No face found", sha256: "e".repeat(64) })).toEqual({ reply: { ok: true } });
+    expect(autoJobs.waits("ana", "mac-1")).toBe(false);
+
+    // Cold restart with auto.json still present must NOT resurrect the completed job
+    await resetAuto();
+    initAutoStore();
+    expect(autoJobs.waits("ana", "mac-1")).toBe(false);
+    expect(autoJobs.claim(mac)).toBeNull();
+
+    // claim() drops a queued job when the clip already has a blurredVersionId
+    const { recordCopy } = await import("./copy");
+    const vAlready = await added("mp4");
+    const sha = "f".repeat(64);
+    libraryDb().prepare("UPDATE asset_versions SET full_sha256 = ? WHERE id = ?").run(sha, vAlready);
+    expect(await queueVersion(event(vAlready))).toBe(true);
+    const copied = await recordCopy(
+      "lib_a",
+      "ana",
+      "mac-1",
+      { path: "/Volumes/Tiny/Footage/Blurred/TinyAlready blurred.mp4", size: 512, quick: "q-already-blurred", duration: 2, width: 1080, height: 1920 },
+      sha,
+    );
+    expect("versionId" in copied).toBe(true);
+    expect(fileBlur(vAlready)?.blurredVersionId).toBeTruthy();
+
+    expect(autoJobs.claim(mac)).toBeNull();
+    expect(autoJobs.waits("ana", "mac-1")).toBe(false);
+  });
 });
+
 

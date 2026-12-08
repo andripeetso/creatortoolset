@@ -79,13 +79,14 @@ const NameField = ({ name, label, onName }: { name: string; label: string; onNam
  */
 export function ColourStyles({ style, color, onPick }: { style?: string; color: string; onPick: (to: { color: string; style?: string }) => void }) {
   const ctx = useDesignStyles();
+  const locked = useLocked() || !!ctx?.locked;
   if (!ctx) return null;
   const list = Object.entries(ctx.styles.colors ?? {});
   return (
     <div className="flex w-[208px] flex-col gap-1 text-[11px]">
       <div className="flex h-6 items-center justify-between">
         <p className={DIM}>Colour styles</p>
-        {style && styleOf(ctx.styles, "colors", style) && !ctx.locked && (
+        {style && styleOf(ctx.styles, "colors", style) && !locked && (
           <Tap label="Detach style" onClick={() => onPick({ color })}>
             <Unlink2 className="h-3.5 w-3.5" />
           </Tap>
@@ -95,7 +96,7 @@ export function ColourStyles({ style, color, onPick }: { style?: string; color: 
         <ul aria-label="Colour styles" className="flex max-h-40 flex-col overflow-y-auto">
           {list.map(([id, st]) => (
             <li key={id}>
-              <button type="button" aria-pressed={id === style} disabled={ctx.locked} onClick={() => onPick({ color: st.color, style: id })} className={cn(ROW, id === style && "bg-[#0d99ff]/15")}>
+              <button type="button" aria-pressed={id === style} disabled={locked} onClick={() => !locked && onPick({ color: st.color, style: id })} className={cn(ROW, id === style && "bg-[#0d99ff]/15")}>
                 <Dot color={st.color} />
                 <span className="min-w-0 flex-1 truncate">{st.name}</span>
                 {id === style && <Check className="h-3.5 w-3.5 shrink-0" />}
@@ -104,7 +105,7 @@ export function ColourStyles({ style, color, onPick }: { style?: string; color: 
           ))}
         </ul>
       )}
-      {!ctx.locked && !stylesFull(ctx.styles, "colors") && (
+      {!locked && !stylesFull(ctx.styles, "colors") && (
         <NewStyle
           label="New colour style"
           onMake={(name) => {
@@ -144,7 +145,7 @@ export function TextStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (f
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center gap-1">
-        <Popover open={open} onOpenChange={setOpen}>
+        <Popover open={locked ? false : open} onOpenChange={(v) => !locked && setOpen(v)}>
           <PopoverTrigger asChild>
             <button type="button" aria-label="Text style" disabled={locked} className={cn(FIELD, "flex-1 justify-between outline-none")}>
               <span className="truncate">{st ? `${st.name}${own ? " (changed)" : ""}` : now === null ? "Mixed" : "No text style"}</span>
@@ -183,7 +184,7 @@ export function TextStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (f
           </PopoverContent>
         </Popover>
         {st && (
-          <Tap label="Detach style" onClick={() => onPatch((l) => (l.type === "text" ? without(l, "textStyle", "styleOwn") : l))}>
+          <Tap label="Detach style" disabled={locked} onClick={() => !locked && onPatch((l) => (l.type === "text" ? without(l, "textStyle", "styleOwn") : l))}>
             <Unlink2 className="h-3.5 w-3.5" />
           </Tap>
         )}
@@ -216,6 +217,7 @@ export function TextStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (f
 /** The effect style of the picked layers: picked from the list, detached, or made of one layer's effects. */
 export function EffectStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: (fn: (l: Layer) => Layer, merge?: string) => void }) {
   const ctx = useDesignStyles();
+  const locked = useLocked() || !!ctx?.locked;
   const [open, setOpen] = useState(false);
   if (!ctx) return null;
   const ids = new Set(picked.map((l) => l.effectStyle ?? ""));
@@ -226,9 +228,9 @@ export function EffectStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: 
   if (!list.length && !(one && effectsOf(one).length)) return null;
   return (
     <div className="flex items-center gap-1">
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={locked ? false : open} onOpenChange={(v) => !locked && setOpen(v)}>
         <PopoverTrigger asChild>
-          <button type="button" aria-label="Effect style" disabled={ctx.locked} className={cn(FIELD, "flex-1 justify-between outline-none")}>
+          <button type="button" aria-label="Effect style" disabled={locked} className={cn(FIELD, "flex-1 justify-between outline-none")}>
             <span className="truncate">{st ? st.name : now === null ? "Mixed" : "No effect style"}</span>
             <ChevronDown className="h-3 w-3 shrink-0" />
           </button>
@@ -263,7 +265,7 @@ export function EffectStyleRow({ picked, onPatch }: { picked: Layer[]; onPatch: 
         </PopoverContent>
       </Popover>
       {st && (
-        <Tap label="Detach style" onClick={() => onPatch((l) => without(l, "effectStyle"))}>
+        <Tap label="Detach style" disabled={locked} onClick={() => !locked && onPatch((l) => without(l, "effectStyle"))}>
           <Unlink2 className="h-3.5 w-3.5" />
         </Tap>
       )}
@@ -351,8 +353,9 @@ function EffectStyleEditor({ effects, colours, onSet }: { effects: Effect[]; col
  */
 export function StylesSection({ colours = [] }: { colours?: readonly string[] }) {
   const ctx = useDesignStyles();
+  const locked = useLocked() || !!ctx?.locked;
   const [open, setOpen] = useState<string | null>(null);
-  if (!ctx || ctx.locked) return null;
+  if (!ctx || locked) return null;
   const { styles, set } = ctx;
   const named = (kind: keyof DesignStyles, id: string) => (n: string) => set((s) => withStyle(s, kind, id, { ...(s[kind]![id] as object), name: n } as never));
   const gone = (kind: keyof DesignStyles, id: string) => () => set((s) => withStyle(s, kind, id, null));

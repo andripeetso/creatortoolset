@@ -73,7 +73,10 @@ async function bothRoads<T>(upload: () => Promise<string>, finished: (id: string
 
 describe("Video Notes on a computer", () => {
   it("waits with the line, makes nothing on the server, and a computer makes the same picture and length", async () => {
-    const upload = async () => (await read("/api/clips?name=Walk&mime=video/mp4", { method: "POST", body: readFileSync(film) })).id as string;
+    const upload = async () => {
+      const filmBytes = readFileSync(film);
+      return (await read("/api/clips?name=Walk&mime=video/mp4", { method: "POST", headers: { "content-length": String(filmBytes.length) }, body: filmBytes })).id as string;
+    };
     const finished = async (id: string) => {
       await until(async () => expect((await read(`/api/clips/${id}`)).status).toBe("ready"));
       return { duration: (await read(`/api/clips/${id}`)).duration as number, thumb: readFileSync(at("clips", id, "thumb.jpg")) };

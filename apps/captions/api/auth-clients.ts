@@ -59,7 +59,7 @@ export type Caller =
 /** The request URL as the caller addressed it: https when a proxy in front said so (a tunnel, a TLS proxy). */
 export const requestUrl = (c: Context): string => {
   const u = new URL(c.req.url);
-  if (c.req.header("x-forwarded-proto")?.split(",")[0].trim() === "https") u.protocol = "https:";
+  if (c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https") u.protocol = "https:";
   return u.toString();
 };
 

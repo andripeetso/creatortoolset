@@ -329,3 +329,45 @@ it("a late failReviewTranscode after Stop + Retry does not clobber a live proces
     taskHooks.activeTasks.clear();
   }
 }, 30_000);
+
+it("a late failReviewTranscode with an old taskId does not clobber a newly retried active offloaded task", async () => {
+  taskHooks.offload = true;
+  taskHooks.dropped.length = 0;
+  taskHooks.activeTasks.clear();
+  let nextTaskId = 705;
+  taskHooks.onStartTask = async () => ({ state: "queued", id: nextTaskId++ });
+
+  try {
+    const added = await addVersion(undefined, { owner: "ana", name: "TinyAcrobaticsOffloadRetry.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
+    const id = added!.meta.id;
+    await reviewJobsDone(); // offloaded as task 705
+
+    // Stop old task 705 and Retry into a new offloaded task 706
+    expect((await app.request(`/${id}/stop`, { method: "POST" })).status).toBe(200);
+    expect((await app.request(`/${id}/retry`, { method: "POST" })).status).toBe(200);
+    await reviewJobsDone(); // offloaded as task 706
+
+    const version = async () => ((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0];
+    expect((await version()).status).toBe("processing");
+
+    // Late failure callback from superseded task 705 must be ignored completely (keeping status=processing and offloaded tracking)
+    await failReviewTranscode(id, 1, "stale old task failure", 705);
+    expect((await version()).status).toBe("processing");
+    const { reviewWork } = await import("./review");
+    expect((await reviewWork("ana")).some((w) => w.id === `${id}/1`)).toBe(true);
+
+    // Completing the active task 706 transitions cleanly to ready
+    const fakeProxy = path.join(dataDir, "tiny-proxy-706.mp4");
+    writeFileSync(fakeProxy, "proxy-bytes");
+    taskHooks.onKeep = async (_src, dest) => writeFileSync(dest, "proxy-bytes");
+    await finishReviewTranscode(id, 1, fakeProxy, 706);
+    expect((await version()).status).toBe("ready");
+    expect((await reviewWork("ana")).some((w) => w.id === `${id}/1`)).toBe(false);
+  } finally {
+    taskHooks.offload = false;
+    taskHooks.onStartTask = null;
+    taskHooks.onKeep = null;
+    taskHooks.activeTasks.clear();
+  }
+}, 30_000);
+

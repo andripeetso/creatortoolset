@@ -183,7 +183,7 @@ describe("a recording dropped in the chat becomes a Video Note", () => {
   it("a note made on its own page says nothing in the chat", async () => {
     const cookie = await cookieOf("ana");
     const before = (await messagesOf(cookie)).length;
-    const { id } = (await (await app.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", headers: { cookie }, body: wav })).json()) as { id: string };
+    const { id } = (await (await app.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", headers: { cookie, "content-length": String(wav.length) }, body: wav })).json()) as { id: string };
     await macWrites(2);
     await vi.waitFor(async () => expect((await noteOf(cookie, id)).status).toBe("ready"), { timeout: 20_000, interval: 100 });
     expect((await messagesOf(cookie)).length).toBe(before);

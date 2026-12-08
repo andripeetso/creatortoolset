@@ -143,8 +143,9 @@ assistantFilesApp.post("/:id/parts/:partNumber", async (c) => {
 /** Told once a dropped file is whole: assistant.ts marks the messages that carry it, a plug-in starts what waited for it. */
 export const onFileIn: Array<(user: string, file: AssistantFile) => void> = [];
 
-const finishing = new Map<string, Promise<AssistantFile | { error: string; status: 400 | 409 | 507 }>>();
-export function finishUpload(user: string, id: string): Promise<AssistantFile | { error: string; status: 400 | 409 | 507 }> {
+type FinishUploadError = { error: string; status: 400 | 409 | 507; code?: string };
+const finishing = new Map<string, Promise<AssistantFile | FinishUploadError>>();
+export function finishUpload(user: string, id: string): Promise<AssistantFile | FinishUploadError> {
   const key = `${user}/${id}`;
   const running = finishing.get(key);
   if (running) return running;
@@ -157,8 +158,9 @@ export function finishUpload(user: string, id: string): Promise<AssistantFile | 
     try {
       await assembleParts(parts, fileOf(user, id), state, env.dataDir);
     } catch (e) {
-      const status = (e as { status?: number })?.status === 507 ? (507 as const) : (400 as const);
-      return { error: e instanceof Error ? e.message : String(e), status };
+      const err = e as { status?: number; code?: string };
+      const status = err?.status === 507 ? (507 as const) : (400 as const);
+      return { error: e instanceof Error ? e.message : String(e), status, ...(status === 507 ? { code: err.code ?? "disk_reserve" } : {}) };
     }
     const meta: AssistantFile = { id, name: state.name, mime: state.mime, size: state.total };
     await writeFile(path.join(dirOf(user, id), "meta.json"), JSON.stringify({ ...meta, at: Date.now() }), { mode: 0o600 });
@@ -235,14 +237,14 @@ uploadLinkApp.put("/:token/:partNumber", async (c) => {
   if (r.status !== 200) return r;
   if (await allPartsIn(link.user, link.id)) {
     const done = await finishUpload(link.user, link.id);
-    if ("error" in done) return c.json({ error: done.error }, done.status);
+    if ("error" in done) return c.json({ error: done.error, ...(done.code ? { code: done.code } : {}) }, done.status);
   }
   return r;
 });
 
 assistantFilesApp.post("/:id/complete", async (c) => {
   const r = await finishUpload(c.get("user").username, c.req.param("id"));
-  return "error" in r ? c.json({ error: r.error }, r.status) : c.json(r);
+  return "error" in r ? c.json({ error: r.error, ...(r.code ? { code: r.code } : {}) }, r.status) : c.json(r);
 });
 
 const TOOL_OF = { notes: "notes", review: "review", captions: "captions", library: "media" } as const;

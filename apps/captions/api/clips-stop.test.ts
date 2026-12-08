@@ -36,7 +36,7 @@ const ana = as("ana");
 
 describe("Video Notes Stop", () => {
   it("ends a note being made as Stopped and keeps its recording; another account gets 404", async () => {
-    const { id } = (await (await ana.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", body: new Uint8Array(64) })).json()) as { id: string };
+    const { id } = (await (await ana.request("/api/clips?name=Walk&mime=audio/wav", { method: "POST", headers: { "content-length": "64" }, body: new Uint8Array(64) })).json()) as { id: string };
     await vi.waitFor(async () => expect(((await (await ana.request(`/api/clips/${id}`)).json()) as { status: string }).status).toBe("processing"));
     expect((await as("bo").request(`/api/clips/${id}/stop`, { method: "POST" })).status).toBe(404);
     expect(await (await ana.request(`/api/clips/${id}/stop`, { method: "POST" })).json()).toEqual({ ok: true });
@@ -48,7 +48,7 @@ describe("Video Notes Stop", () => {
 
   // a note that waits for its computer, and the sound that computer sends back
   const waiting = async (name: string) => {
-    const { id } = (await (await ana.request(`/api/clips?name=${name}&mime=audio/wav`, { method: "POST", body: new Uint8Array(64) })).json()) as { id: string };
+    const { id } = (await (await ana.request(`/api/clips?name=${name}&mime=audio/wav`, { method: "POST", headers: { "content-length": "64" }, body: new Uint8Array(64) })).json()) as { id: string };
     await vi.waitFor(async () => expect(((await (await ana.request(`/api/clips/${id}`)).json()) as { status: string }).status).toBe("processing"));
     const sound = path.join(dataDir, `${id}-sound.wav`);
     writeFileSync(sound, new Uint8Array(64));

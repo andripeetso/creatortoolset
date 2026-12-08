@@ -367,6 +367,54 @@ class Copies(unittest.TestCase):
             helper.fcntl = saved_fcntl
             _ = real_flock
 
+    def test_claim_no_split_brain_and_save_checks_lease_holder(self):
+        self.job("check", init="1")
+        claim = f"{self.path(helper.LOCK)}.claim"
+        flock_claim = f"{self.path(helper.LOCK)}.claim.flock"
+
+        # 1. A live O_EXCL .claim blocks a flock peer (no split-brain) and does not leak flock
+        with open(claim, "w") as fp:
+            fp.write("")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Another computer"):
+                helper.Folder(self.root, ME).open()
+            # Flock was released on failure so a subsequent acquire after .claim goes away succeeds
+            self.assertTrue(os.path.exists(claim))
+        finally:
+            os.unlink(claim)
+
+        # 2. While a flock peer holds _claim_open(), both .claim.flock and .claim are held, blocking an O_EXCL-only peer,
+        #    and release() removes .claim cleanly
+        f_flock = helper.Folder(self.root, ME)
+        release = f_flock._claim_open()
+        try:
+            self.assertTrue(os.path.exists(flock_claim))
+            self.assertTrue(os.path.exists(claim))
+            saved_fcntl = helper.fcntl
+            helper.fcntl = None
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Another computer"):
+                    helper.Folder(self.root, "dev-excl-peer").open()
+            finally:
+                helper.fcntl = saved_fcntl
+        finally:
+            release()
+        self.assertFalse(os.path.exists(claim))
+
+        # 3. Folder.save() checks LOCK holder before writing MARKER and raises Lost() if taken over between heartbeats
+        f = helper.Folder(self.root, ME)
+        f.open()
+        try:
+            f.copy = "cp_1"
+            before = self.marker()
+            self.lock_as("dev-mac")
+            with self.assertRaises(helper.Lost):
+                f.save({"stolen": {"asset": "a1", "n": 1, "rel": "Stolen.mov", "size": 1, "sha256": "0" * 64}})
+            self.assertTrue(f.lost)
+            self.assertEqual(self.marker(), before)
+        finally:
+            f.drop()
+
     def test_beat_stops_a_job_taken_over(self):
         self.job("check", init="1")
         body = b"x" * (3 * helper.CHUNK)

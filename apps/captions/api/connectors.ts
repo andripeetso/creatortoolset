@@ -16,6 +16,7 @@ import { addLoginAccount, allAccounts } from "./instagram";
 import { accountProjects, getWorkspace } from "./lib/workshop/workspace";
 import { announce } from "./lib/sync";
 import { findUser, listUsers, LOCAL_USER, type SessionUser } from "./users";
+import { originOf } from "./sign-in";
 
 /**
  * Settings → Connectors: each person connects their own social accounts. Logins (Meta, Google,
@@ -39,11 +40,7 @@ const nobody = (u: SessionUser) => u.role === "visitor";
 
 /** Where a login sends people back: PUBLIC_ORIGIN in production (the apps register this exact URL), else this host. */
 function redirectFor(c: Context, kind: LoginKind): string {
-  // a proxy in front passes Host and X-Forwarded-Proto (not X-Forwarded-Host)
-  const url = new URL(c.req.url);
-  const proto = c.req.header("x-forwarded-proto") ?? url.protocol.replace(":", "");
-  const origin = process.env.PUBLIC_ORIGIN?.replace(/\/$/, "") || `${proto}://${url.host}`;
-  return `${origin}/api/connectors/callback/${kind}`;
+  return `${originOf(c)}/api/connectors/callback/${kind}`;
 }
 
 async function view(c: Context<{ Variables: AuthVars }>): Promise<ConnectorsView> {

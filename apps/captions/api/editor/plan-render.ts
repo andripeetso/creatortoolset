@@ -282,6 +282,34 @@ export function dissolveJoinFilter(opts: {
   return { filter, dissolveFrames: dFrames, totalFrames };
 }
 
+/**
+ * Builds an FFmpeg filter graph that cross-dissolves the final frame of an outgoing segment (`[0:v]`)
+ * into an incoming rendered segment (`[1:v][1:a]`) over `dissolveFrames`, keeping the outgoing segment
+ * untouched (O(1) per dissolve, no generational re-encoding) while preserving `nextFrames` exactly.
+ */
+export function dissolveInFilter(opts: {
+  nextFrames: number;
+  fps: number;
+  dissolveFrames?: number;
+}): { filter: string; dissolveFrames: number } | null {
+  const { nextFrames, fps } = opts;
+  if (nextFrames < 2 || !Number.isFinite(fps) || fps <= 0) return null;
+  if (opts.dissolveFrames !== undefined && !(opts.dissolveFrames >= 1)) return null;
+  const want = opts.dissolveFrames ?? Math.round(0.3 * fps);
+  const dFrames = Math.max(1, Math.min(want, nextFrames - 1));
+  const [num, den] = frameDuration(fps);
+  const secs = (frames: number) => (frames * num) / den;
+  const nextS = secs(nextFrames);
+  const dS = secs(dFrames);
+  const filter = [
+    `[0:v]reverse,select=eq(n\\,0),loop=loop=${dFrames}:size=1:start=0,setpts=PTS-STARTPTS,fps=${den}/${num},settb=${num}/${den},fps=${den}/${num},format=yuv420p[dv0]`,
+    `[1:v]fps=${den}/${num},settb=${num}/${den},fps=${den}/${num},format=yuv420p[dv1]`,
+    `[dv0][dv1]xfade=transition=fade:duration=${dS.toFixed(6)}:offset=0,fps=${den}/${num},trim=end_frame=${nextFrames},${TAIL}[v]`,
+    `[1:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,afade=t=in:st=0:d=${dS.toFixed(6)}:curve=qsin,apad=whole_dur=${nextS.toFixed(6)},atrim=0:${nextS.toFixed(6)},asetpts=PTS-STARTPTS[a]`,
+  ].join(";");
+  return { filter, dissolveFrames: dFrames };
+}
+
 /** atempo at `k` (ffmpeg takes 0.5 to 100 per stage; clamped to [0.05, 1000] to stay finite and bounded). */
 export function atempo(k: number): string[] {
   if (!Number.isFinite(k) || k <= 0) return [];
@@ -535,10 +563,9 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "asetpts=PTS-STARTPTS",
         ];
         const stillPrep = vStill ? "trim=end_frame=1,tpad=stop=-1:stop_mode=clone," : "";
-        const prevSeg = v.enter === "dissolve" && s.off === 0 && segs.length > 0 ? segs[segs.length - 1] : undefined;
-        const join = prevSeg
-          ? dissolveJoinFilter({
-              prevFrames: prevSeg.frames,
+        const prevSeg = v.enter === "dissolve" && s.off === 0 && segs.length > 0 && segs[segs.length - 1]!.frames >= 1 ? segs[segs.length - 1] : undefined;
+        const dissolveIn = prevSeg
+          ? dissolveInFilter({
               nextFrames: s.frames,
               fps: tl.fps,
               dissolveFrames: Math.max(1, Math.min(Math.round(0.3 * tl.fps), Math.floor(v.len / 2))),
@@ -548,7 +575,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           ...picture,
           ...sound,
           ...more,
-          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, safeStretch, at, { grade, texts, font, ...(under ? { under } : {}), crossfade: !!join })}` : "format=yuv420p"}[v]`,
+          "-filter_complex", `[0:v]${src.w ? `${stillPrep}${stretchFilter(tl, v, safeStretch, at, { grade, texts, font, ...(under ? { under } : {}), crossfade: !!dissolveIn })}` : "format=yuv420p"}[v]`,
           "-map", "[v]", "-map", "1:a:0",
           "-af", af.join(","),
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
@@ -561,14 +588,15 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "-c:a", "pcm_s16le",
           seg,
         ]);
-        if (join && prevSeg) {
-          const joined = path.join(parts, `${String(segSeq++).padStart(4, "0")}-xfade.mov`);
+        if (dissolveIn && prevSeg) {
+          const dissolved = path.join(parts, `${String(segSeq++).padStart(4, "0")}-xfade.mov`);
+          const tailSeek = Math.max(0, secs(Math.max(0, prevSeg.frames - 3))).toFixed(6);
           await ffmpeg([
-            "-i", prevSeg.file,
+            "-ss", tailSeek, "-i", prevSeg.file,
             "-i", seg,
-            "-filter_complex", join.filter,
+            "-filter_complex", dissolveIn.filter,
             "-map", "[v]", "-map", "[a]",
-            "-frames:v", String(join.totalFrames), "-t", secs(join.totalFrames).toFixed(6),
+            "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
             "-fps_mode", "cfr", "-video_track_timescale", "90000",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-maxrate", "6M", "-bufsize", "12M",
@@ -576,9 +604,9 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
             "-keyint_min", String(gop),
             "-sc_threshold", "0",
             "-c:a", "pcm_s16le",
-            joined,
+            dissolved,
           ]);
-          segs[segs.length - 1] = { file: joined, frames: join.totalFrames };
+          segs.push({ file: dissolved, frames: s.frames });
         } else {
           segs.push({ file: seg, frames: s.frames });
         }
