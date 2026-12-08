@@ -29,6 +29,19 @@ final class ImportTests: XCTestCase {
 
     private func at(_ relative: String) -> String { root.appendingPathComponent(relative).path }
 
+    /// A NAS marked away by one slow look (its drives napping) that answers now still takes a copy: the copy asks it again.
+    func testACopyAsksANappingShareAgainInsteadOfTrustingAnOldAway() throws {
+        try FileManager.default.createDirectory(atPath: at("FOOTAGE"), withIntermediateDirectories: true)
+        var wakes = false
+        let places = Places(diskList: { [PlaceDisk(path: "/", key: "system"), PlaceDisk(path: self.root.path, key: "smb://nas/share", network: true)] },
+                            lookup: { _ in wakes })
+        XCTAssertFalse(places.answers(root.path, fresh: true))
+        wakes = true
+        XCTAssertFalse(places.reachable(at("FOOTAGE")), "a quick look keeps the old answer")
+        XCTAssertNil(Imports.copyHolderError(at("FOOTAGE"), places: places))
+        XCTAssertTrue(places.reachable(at("FOOTAGE")))
+    }
+
     func testAsksParsed() {
         XCTAssertEqual(importAsk(#"import:copy:{"id":"c1","files":[{"from":"/a/b.mov","to":"/c/b.mov"}]}"#),
                        .copy(id: "c1", files: [ImportPair(from: "/a/b.mov", to: "/c/b.mov")], workspace: nil))

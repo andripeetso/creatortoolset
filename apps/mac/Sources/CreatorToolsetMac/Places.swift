@@ -379,11 +379,17 @@ final class Places: @unchecked Sendable {
         if !was { notify() }
     }
 
-    /// Whether `path`'s disk may be read now: a local disk always; a network disk when it answers.
-    func reachable(_ path: String) -> Bool {
+    /// Whether `path`'s disk may be read now: a local disk always; a network disk when it answers. `wake`: for something the
+    /// person asked for (a copy, a look in a folder), the share is asked again now and given that long: a NAS whose drives
+    /// napped answers late, and one slow look must not leave it "away" for what they do next.
+    func reachable(_ path: String, wake: TimeInterval? = nil) -> Bool {
         guard let disk = Self.disk(of: path, in: diskList()), disk.network else { return true }
-        return answers(disk.path)
+        guard let wake else { return answers(disk.path) }
+        return answers(disk.path, fresh: true, deadline: wake)
     }
+
+    /// How long a share is given to wake for something the person asked for (`reachable(_:wake:)`).
+    static let wakeDeadline: TimeInterval = 30
 
     /// Runs `body`, a file call on `path`. On a network disk: nil at once when the disk is away; else nil when the call
     /// takes longer than `deadline` (the quick look's by default), which marks the disk away (the call ends on its own;

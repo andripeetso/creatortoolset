@@ -32,10 +32,10 @@ afterEach(() => {
 });
 
 /** This computer's Source media rows, as the storage list has them (another computer's row is left out). */
-function storage(rows: { path: string; host?: string; role?: string; workspace?: string; leaveOut?: string[]; reach?: Record<string, { path: string; at: number }>; folderState?: string }[]) {
+function storage(rows: { path: string; host?: string; role?: string; workspace?: string; leaveOut?: string[]; reach?: Record<string, { path: string; at: number }> }[]) {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => new Response(JSON.stringify({ folders: rows.map((r) => ({ id: r.path, role: r.role ?? "footage", workspace: r.workspace, origin: { host: r.host ?? "mac_1", path: r.path }, reach: r.reach ?? {}, ...(r.leaveOut ? { leaveOut: r.leaveOut } : {}), ...(r.folderState ? { folderState: r.folderState } : {}) })) }))),
+    vi.fn(async () => new Response(JSON.stringify({ folders: rows.map((r) => ({ id: r.path, role: r.role ?? "footage", workspace: r.workspace, origin: { host: r.host ?? "mac_1", path: r.path }, reach: r.reach ?? {}, ...(r.leaveOut ? { leaveOut: r.leaveOut } : {}) })) }))),
   );
 }
 
@@ -342,8 +342,7 @@ describe("the import rule, with no question", () => {
     host = document.createElement("div");
     root = createRoot(host);
     await act(async () => root!.render(<Host />));
-    const outside = await q.outside(look as never, files);
-    return { result: await q.answer(look as never, outside, copy), onError, outside };
+    return { result: await q.answer(look as never, await q.outside(look as never, files), copy), onError };
   }
   const day = new Date().toISOString().slice(0, 10);
   const file = new File(["x"], "a.mp4");
@@ -368,13 +367,6 @@ describe("the import rule, with no question", () => {
         [inFolder, `/Volumes/Tiny/Footage/Imports/${day}/Shoot/b.mp4`],
       ]),
     );
-  });
-
-  it("skips a Media folder whose drive isn't connected: the copy goes into the next one, and the sheet names that one", async () => {
-    storage([{ path: "/Volumes/FOOTAGE/Media", folderState: "disk_away" }, { path: "/Volumes/Tiny/Footage", folderState: "ok" }]);
-    const { result, outside } = await answerWith(mac, [file]);
-    expect(outside.copyFolder).toBe("/Volumes/Tiny/Footage");
-    expect(result).toEqual(new Map([[file, `/Volumes/Tiny/Footage/Imports/${day}/a.mp4`]]));
   });
 
   it("copies nothing of a file inside a Media folder (any depth): it is indexed where it is", async () => {
