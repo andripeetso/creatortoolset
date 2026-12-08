@@ -1,5 +1,5 @@
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, type NetworkInterfaceInfo } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -7,7 +7,7 @@ process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdi
 process.env.APP_SECRET = "local-sign-in-test-secret";
 
 const app = (await import("./boot")).default;
-const { allowedPeer, endpoints, isLan, listensEverywhere } = await import("./descriptor");
+const { allowedPeer, endpoints, isLan, listensEverywhere, tailnetAddress } = await import("./descriptor");
 const { computerKey } = await import("./connect/keys");
 
 afterEach(() => vi.unstubAllEnvs());
@@ -120,5 +120,47 @@ describe("the private-address filter", () => {
     for (const a of ["203.0.113.9", "8.8.8.8", "172.32.0.1", "100.128.0.1", "100.63.255.255", "2001:db8::1", "::ffff:203.0.113.9", "", undefined]) {
       expect([a, allowedPeer(a)]).toEqual([a, false]);
     }
+  });
+});
+
+describe("tailnetAddress: explicit override and tunnel-interface preference", () => {
+  const iface = (address: string, internal = false): NetworkInterfaceInfo => ({
+    address,
+    netmask: "255.192.0.0",
+    family: "IPv4",
+    mac: "00:00:00:00:00:00",
+    internal,
+    cidr: `${address}/10`,
+  });
+
+  it("honors explicit preferredInterface / CT_TAILNET_INTERFACE when multiple 100.64.0.0/10 overlays exist", () => {
+    const interfaces = { eth0: [iface("100.64.0.5")], utun3: [iface("100.70.0.2")], wg0: [iface("100.98.1.2")] };
+    expect(tailnetAddress({ interfaces, preferredInterface: "wg0" })).toBe("100.98.1.2");
+    expect(tailnetAddress({ interfaces, preferredInterface: "missing0" })).toBeNull();
+    vi.stubEnv("CT_TAILNET_INTERFACE", "eth0");
+    expect(tailnetAddress({ interfaces })).toBe("100.64.0.5");
+  });
+
+  it("prefers tunnel interfaces (utun*/tun*/wg*) over non-tunnel interfaces, and ignores internal or non-tailnet IPs", () => {
+    expect(
+      tailnetAddress({
+        interfaces: { eth0: [iface("100.64.0.5")], utun3: [iface("100.70.0.2")] },
+      }),
+    ).toBe("100.70.0.2");
+    expect(
+      tailnetAddress({
+        interfaces: { eth0: [iface("100.64.0.5")], wg1: [iface("100.88.0.4")] },
+      }),
+    ).toBe("100.88.0.4");
+    expect(
+      tailnetAddress({
+        interfaces: { eth0: [iface("100.64.0.5")] },
+      }),
+    ).toBe("100.64.0.5");
+    expect(
+      tailnetAddress({
+        interfaces: { en0: [iface("198.51.100.10")], lo0: [iface("100.64.0.1", true)] },
+      }),
+    ).toBeNull();
   });
 });

@@ -5,6 +5,7 @@ import type { Browser } from "playwright-chromium";
 import { PICTURE_SIDE_MAX, type DesignPage, type PictureSpec } from "../../../contracts/design";
 import { installExportBrowser, rendererUrl } from "../../caption-frames";
 import { FETCHING, NO_BROWSER, type DesignPagesInput, type Look, type PagePicture } from "../../lib/design-picture";
+import { isMissingBrowserError } from "../../lib/playwright-error";
 import { ffmpeg } from "../../library/media/run";
 import { taskKind } from "../tasks";
 import { drawnPictures } from "../../../src/lib/design/paint";
@@ -78,8 +79,7 @@ async function draw(input: DesignPagesInput, dir: string, file: (name: string) =
     return { pictures };
   } catch (e) {
     const said = e instanceof Error ? e.message : String(e);
-    // ponytail: Playwright's missing-browser message (1.62), as api/caption-frames.ts reads it
-    if (said.includes("Executable doesn't exist")) {
+    if (isMissingBrowserError(e)) {
       // fetched once, behind this answer (askers while it runs share the one fetch): nobody waits for it, and one
       // that fails is tried again at the next look
       void installExportBrowser().catch(() => {});

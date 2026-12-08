@@ -86,6 +86,235 @@ pub fn temp_dir() -> std::path::PathBuf {
     if cfg!(target_arch = "wasm32") { std::path::PathBuf::from("/tmp") } else { std::env::temp_dir() }
 }
 
+/// A verified handle to the process's private temporary folder.
+///
+/// On Unix, holds an open directory file descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) so
+/// relative writes (`openat` / `mkdirat` / `renameat` with `O_NOFOLLOW`) cannot be redirected by a
+/// concurrent rename or symlink swap of the directory path between check and write.
+pub struct PrivateTempDir {
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl PrivateTempDir {
+    /// Path of this private temporary folder.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Consume the handle and return its path.
+    pub fn into_path(self) -> std::path::PathBuf {
+        self.path
+    }
+
+    /// Atomically write `data` to `rel` inside this private temporary folder, creating missing
+    /// owner-only subdirectories and refusing absolute paths, `..`, or symlinks at any component.
+    pub fn write_file(&self, rel: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+        let (dirs, name) = split_rel_path(rel)?;
+        #[cfg(unix)]
+        private_temp_unix::write_file_at(&self.fd, &dirs, &name, data)?;
+        #[cfg(not(unix))]
+        {
+            let mut dir = self.path.clone();
+            for part in &dirs {
+                dir.push(part);
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(&name), data)?;
+        }
+        Ok(self.path.join(rel))
+    }
+
+    /// Exclusively create a new owner-only (`0600`) file at `rel` inside this private temporary
+    /// folder, refusing symlinks and existing files.
+    pub fn create_file_new(&self, rel: &std::path::Path) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+        let (dirs, name) = split_rel_path(rel)?;
+        #[cfg(unix)]
+        let file = private_temp_unix::create_file_new_at(&self.fd, &dirs, &name)?;
+        #[cfg(not(unix))]
+        let file = {
+            let mut dir = self.path.clone();
+            for part in &dirs {
+                dir.push(part);
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name))?
+        };
+        Ok((file, self.path.join(rel)))
+    }
+}
+
+fn split_rel_path(rel: &std::path::Path) -> std::io::Result<(Vec<std::ffi::OsString>, std::ffi::OsString)> {
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(p) => parts.push(p.to_os_string()),
+            std::path::Component::CurDir => {}
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path must stay inside the private temp folder")),
+        }
+    }
+    let name = parts.pop().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty relative path"))?;
+    Ok((parts, name))
+}
+
+#[cfg(unix)]
+mod private_temp_unix {
+    use std::ffi::{OsStr, OsString};
+    use std::io::{self, Write as _};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, mkdirat, open, openat, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+
+    static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub fn open_dir_verified(path: &Path) -> io::Result<(OwnedFd, (u64, u64))> {
+        let fd = open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(io::Error::from)?;
+        let st = fstat(&fd).map_err(io::Error::from)?;
+        let mode = u32::from(st.st_mode);
+        let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+        let owner_ok = st.st_uid == rustix::process::geteuid().as_raw();
+        if !is_dir || (mode & 0o777) != 0o700 || !owner_ok || st.st_nlink == 0 {
+            return Err(io::Error::other("private temp folder failed ownership or mode verification"));
+        }
+        Ok((fd, (st.st_dev as u64, st.st_ino as u64)))
+    }
+
+    pub fn is_still_valid(path: &Path, fd: &OwnedFd, id: (u64, u64)) -> bool {
+        let alive = fstat(fd).is_ok_and(|st| st.st_nlink > 0);
+        alive && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == id)
+    }
+
+    fn open_subdir_chain(root: &OwnedFd, dirs: &[OsString]) -> io::Result<OwnedFd> {
+        let mut cur = root.try_clone()?;
+        for part in dirs {
+            match mkdirat(&cur, part.as_os_str(), Mode::from_bits_truncate(0o700)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(io::Error::from(e)),
+            }
+            cur = openat(&cur, part.as_os_str(), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+                .map_err(io::Error::from)?;
+        }
+        Ok(cur)
+    }
+
+    pub fn create_file_new_at(root: &OwnedFd, dirs: &[OsString], name: &OsStr) -> io::Result<std::fs::File> {
+        let parent = open_subdir_chain(root, dirs)?;
+        let fd = openat(&parent, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_bits_truncate(0o600))
+            .map_err(io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    pub fn write_file_at(root: &OwnedFd, dirs: &[OsString], name: &OsStr, data: &[u8]) -> io::Result<()> {
+        let parent = open_subdir_chain(root, dirs)?;
+        match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {}
+            Ok(_) => return Err(io::Error::other("refusing non-regular file in private temp folder")),
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
+        let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = format!(".tmp-{}-{n}", std::process::id());
+        let tmp_fd = openat(&parent, &tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_bits_truncate(0o600))
+            .map_err(io::Error::from)?;
+        let write_res = (|| -> io::Result<()> {
+            let mut file = std::fs::File::from(tmp_fd);
+            file.write_all(data)?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = unlinkat(&parent, &tmp, AtFlags::empty());
+            return Err(e);
+        }
+        if let Err(e) = renameat(&parent, &tmp, &parent, name) {
+            let _ = unlinkat(&parent, &tmp, AtFlags::empty());
+            return Err(io::Error::from(e));
+        }
+        Ok(())
+    }
+}
+
+/// Open a verified handle to the process's private temporary folder under [`temp_dir`].
+///
+/// Created fresh with owner-only permissions (`0700` on Unix) the first time it is asked for and
+/// reused while the same directory inode remains in place; replaced with a fresh private folder if
+/// removed or swapped. Prefer [`PrivateTempDir::write_file`] or [`PrivateTempDir::create_file_new`]
+/// for TOCTOU-free directory-handle I/O.
+pub fn open_private_temp_dir() -> std::io::Result<PrivateTempDir> {
+    use std::hash::{BuildHasher, Hasher};
+
+    #[cfg(unix)]
+    type Cached = (std::path::PathBuf, std::os::fd::OwnedFd, (u64, u64));
+    #[cfg(not(unix))]
+    type Cached = std::path::PathBuf;
+
+    static DIR: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+    let mut cached = DIR.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    if let Some((d, fd, id)) = cached.as_ref()
+        && private_temp_unix::is_still_valid(d, fd, *id)
+    {
+        return Ok(PrivateTempDir { path: d.clone(), fd: fd.try_clone()? });
+    }
+    #[cfg(not(unix))]
+    if let Some(d) = cached.as_ref().filter(|d| cfg!(target_arch = "wasm32") || std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())) {
+        return Ok(PrivateTempDir { path: d.clone() });
+    }
+    let mut last = None;
+    for _ in 0..16 {
+        let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let path = temp_dir().join(format!("FilmCraft-{nonce:016x}"));
+        #[cfg(target_arch = "wasm32")]
+        {
+            *cached = Some(path.clone());
+            return Ok(PrivateTempDir { path });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(unix)]
+            let dir = {
+                let mut dir = std::fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+                dir
+            };
+            #[cfg(not(unix))]
+            let dir = std::fs::DirBuilder::new();
+            // `create` fails when the name exists, so a folder someone else made is never accepted
+            match dir.create(&path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        match private_temp_unix::open_dir_verified(&path) {
+                            Ok((fd, id)) => {
+                                let out = fd.try_clone()?;
+                                *cached = Some((path.clone(), fd, id));
+                                return Ok(PrivateTempDir { path, fd: out });
+                            }
+                            Err(e) => last = Some(e),
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        *cached = Some(path.clone());
+                        return Ok(PrivateTempDir { path });
+                    }
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no private temp folder")))
+}
+
+/// Write `data` to `rel` inside the process's private temporary folder using directory-handle I/O.
+pub fn write_private_temp_file(rel: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    open_private_temp_dir()?.write_file(rel, data)
+}
+
 /// A folder under [`temp_dir`] that only this user can enter, created fresh the first time it is asked
 /// for and the same for the rest of the process (a new one if the cached folder was removed). Use it, not a fixed name in the shared temp folder:
 /// another local user can pre-create that name and plant links in it. An error when no folder could
@@ -93,58 +322,7 @@ pub fn temp_dir() -> std::path::PathBuf {
 /// would make it with the default mode. On wasm32 the virtual filesystem has no owner, so the path is
 /// returned as is.
 pub fn private_temp_dir() -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{BuildHasher, Hasher};
-    // The folder and, on unix, the (device, inode) it was created with.
-    static DIR: std::sync::Mutex<Option<(std::path::PathBuf, Option<(u64, u64)>)>> = std::sync::Mutex::new(None);
-    // Where a folder's identity cannot be read (non-unix) this is `None`, and the check below is only "still a real folder".
-    fn identity(p: &std::path::Path) -> Option<(u64, u64)> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = p;
-            None
-        }
-    }
-    let mut cached = DIR.lock().unwrap_or_else(|e| e.into_inner());
-    // A folder removed or swapped since (a temp cleaner, then another user's folder or link at the
-    // same name) is replaced by a new private one, not recreated by a caller with the default mode.
-    // shortcut: this is a check at reuse; a swap between the check and the write needs directory-handle I/O.
-    if let Some((d, _)) =
-        cached.as_ref().filter(|(d, id)| cfg!(target_arch = "wasm32") || (std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()) && identity(d) == *id))
-    {
-        return Ok(d.clone());
-    }
-    let mut last = None;
-    for _ in 0..16 {
-        let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
-        let path = temp_dir().join(format!("FilmCraft-{nonce:016x}"));
-        if cfg!(target_arch = "wasm32") {
-            *cached = Some((path.clone(), None));
-            return Ok(path);
-        }
-        // Owner-only on Unix. Elsewhere there's no mode to set, and a `mut` would be unused.
-        #[cfg(unix)]
-        let dir = {
-            let mut dir = std::fs::DirBuilder::new();
-            std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-            dir
-        };
-        #[cfg(not(unix))]
-        let dir = std::fs::DirBuilder::new();
-        // `create` fails when the name exists, so a folder someone else made is never accepted
-        match dir.create(&path) {
-            Ok(()) => {
-                *cached = Some((path.clone(), identity(&path)));
-                return Ok(path);
-            }
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("no private temp folder")))
+    open_private_temp_dir().map(PrivateTempDir::into_path)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1562,12 +1740,69 @@ mod wasm_clock_tests;
 
 #[cfg(all(test, unix))]
 mod private_temp_dir_tests {
+    use std::io::Write as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_private_temp_dir_is_new_owner_only_and_stable() {
-        use std::os::unix::fs::PermissionsExt;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = super::private_temp_dir().unwrap();
         assert!(d.is_dir());
         assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(d, super::private_temp_dir().unwrap());
+    }
+
+    #[test]
+    fn directory_handle_writes_ignore_path_swap_and_reject_symlinks() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = super::open_private_temp_dir().unwrap();
+        let original_path = handle.path().to_path_buf();
+
+        let decoy = tempfile::tempdir().unwrap();
+        let decoy_target = decoy.path().join("outside.txt");
+        std::fs::write(&decoy_target, b"untouched").unwrap();
+
+        // Simulate a TOCTOU swap between handle acquisition and write: move the directory away
+        // and replace its path with a symlink to `decoy`.
+        let moved = tempfile::tempdir().unwrap();
+        let moved_dir = moved.path().join("moved-private");
+        std::fs::rename(&original_path, &moved_dir).unwrap();
+        symlink(decoy.path(), &original_path).unwrap();
+
+        // Writing through the pinned handle writes into the original directory inode, never `decoy`.
+        handle.write_file(Path::new("nested/secret.txt"), b"pinned").unwrap();
+        assert!(!decoy.path().join("nested").exists(), "write must not follow swapped directory symlink");
+        let written = moved_dir.join("nested/secret.txt");
+        assert_eq!(std::fs::read(&written).unwrap(), b"pinned");
+        assert_eq!(std::fs::metadata(&written).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Exclusive creation also stays pinned to the original handle and rejects collisions.
+        let (mut f, _) = handle.create_file_new(Path::new("nested/once.txt")).unwrap();
+        f.write_all(b"first").unwrap();
+        drop(f);
+        assert_eq!(handle.create_file_new(Path::new("nested/once.txt")).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+
+        // Symlinks planted inside the directory (file or subdirectory) and `..` escapes are refused.
+        symlink(&decoy_target, moved_dir.join("inside-link.txt")).unwrap();
+        assert!(handle.write_file(Path::new("inside-link.txt"), b"overwrite").is_err());
+        assert_eq!(std::fs::read(&decoy_target).unwrap(), b"untouched");
+
+        symlink(decoy.path(), moved_dir.join("dir-link")).unwrap();
+        assert!(handle.write_file(Path::new("dir-link/escaped.txt"), b"nope").is_err());
+        assert!(!decoy.path().join("escaped.txt").exists());
+
+        assert_eq!(handle.write_file(Path::new("../escape.txt"), b"nope").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(handle.write_file(Path::new("/tmp/abs.txt"), b"nope").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        // Re-acquiring the process temp dir notices the swapped path and creates a fresh private folder.
+        let fresh = super::open_private_temp_dir().unwrap();
+        assert_ne!(fresh.path(), original_path);
+        assert!(fresh.path().is_dir());
+
+        let _ = std::fs::remove_file(&original_path);
     }
 }

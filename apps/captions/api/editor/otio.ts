@@ -112,6 +112,14 @@ function clip(tl: Timeline, i: Item, src: TimelineSource, file: string, video: b
 }
 
 const gap = (frames: number, fps: number) => ({ OTIO_SCHEMA: "Gap.1", metadata: {}, name: "", source_range: range(0, frames, fps), effects: [], markers: [], enabled: true });
+const transition = (inFrames: number, outFrames: number, fps: number) => ({
+  OTIO_SCHEMA: "Transition.1",
+  metadata: {},
+  name: "Cross Dissolve",
+  transition_type: "SMPTE_Dissolve",
+  in_offset: rt(Math.max(0, Math.round(inFrames)), fps),
+  out_offset: rt(Math.max(0, Math.round(outFrames)), fps),
+});
 
 /**
  * The draft as an OTIO object (JSON.stringify it to a .otio file); `files` maps each source key to its media path.
@@ -124,21 +132,28 @@ export function toOtio(tl: Timeline, files: Record<string, string>, grade?: Cdl)
     const video = id.startsWith("V");
     const children: object[] = [];
     let at = 0;
+    let prevLen = 0;
     for (const i of [...tr.items].sort((a, b) => a.rec - b.rec)) {
       if (i.rec < at) throw new Error(`${id}: the clip at ${i.rec} overlaps the one before`);
-      if (i.rec > at) children.push(gap(i.rec - at, tl.fps));
-      if (video && i.enter === "dissolve") {
-        // a cross dissolve centred on the cut (OTIO's own transition; the first shot's fades in from black)
-        // ponytail: OTIO's documented Transition.1, not yet checked in Resolve
-        const d = dissolveFrames(tl, i);
-        const half = i.rec ? Math.floor(d / 2) : 0;
-        children.push({ OTIO_SCHEMA: "Transition.1", metadata: {}, name: "Cross Dissolve", transition_type: "SMPTE_Dissolve", in_offset: rt(half, tl.fps), out_offset: rt(d - half, tl.fps) });
+      if (i.rec > at) {
+        const gapLen = i.rec - at;
+        children.push(gap(gapLen, tl.fps));
+        prevLen = gapLen;
+      }
+      if (video && i.enter === "dissolve" && tl.fps > 0) {
+        // OpenTimelineIO Transition.1 centred on the cut (the first shot fades in with in_offset 0),
+        // with non-negative RationalTime.1 offsets clamped to adjacent item durations.
+        const d = Math.max(0, dissolveFrames(tl, i));
+        const inFrames = i.rec > 0 ? Math.min(Math.floor(d / 2), prevLen) : 0;
+        const outFrames = Math.min(Math.max(0, d - inFrames), Math.max(0, i.len));
+        if (inFrames + outFrames > 0) children.push(transition(inFrames, outFrames, tl.fps));
       }
       const src = tl.sources[i.src];
       const file = files[i.src];
       if (!src || !file) throw new Error(`${id}: no media for ${i.src}`);
       // a take with no picture (a voice recording) is sound only: its place on the video track is a gap, its voice is on A1
       children.push(video && !src.w ? gap(i.len, tl.fps) : clip(tl, i, src, file, video, linkIds, id === "V1" ? grade : undefined));
+      prevLen = i.len;
       at = i.rec + i.len;
     }
     return {

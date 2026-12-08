@@ -6,6 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Browser, Page } from "playwright-chromium";
 import type { CaptionRenderSpec } from "../src/lib/types";
+import { isMissingBrowserError } from "./lib/playwright-error";
 
 interface RendererWindow {
   captionRenderer: {
@@ -99,8 +100,7 @@ export async function createCaptionFrameRenderer(
       ],
     });
   let browser: Browser | null = await launch().catch(async (e: unknown) => {
-    // ponytail: Playwright's missing-browser message (1.62); recheck it when Playwright is upgraded
-    if (!String((e as Error)?.message).includes("Executable doesn't exist")) throw e;
+    if (!isMissingBrowserError(e)) throw e;
     onDownload?.();
     await installExportBrowser();
     return launch();

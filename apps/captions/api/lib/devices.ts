@@ -370,9 +370,16 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
   const d = find(id);
   if (!d) return;
   // Two reporters post for one Mac (the Mac app and the editor worker, same token), and one may send no disk list.
-  // ponytail: an empty list from the only reporter keeps the old disks; add an explicit clear when a Mac really loses them all.
+  // Keep prior disks when omitted unless the reporter explicitly sets disksCleared: true.
   const kept = d.report?.machine?.disks;
-  if (r.machine && kept && !r.machine.disks) r.machine = { ...r.machine, disks: kept };
+  if (r.machine) {
+    const { disksCleared, ...rest } = r.machine;
+    if (disksCleared === true && (!rest.disks || rest.disks.length === 0)) {
+      r.machine = { ...rest, disks: [] };
+    } else {
+      r.machine = kept && !rest.disks ? { ...rest, disks: kept } : rest;
+    }
+  }
   // only the Mac app knows its Cache folder: the editor worker's report keeps it
   const cache = d.report?.machine?.cacheFolder;
   const picked = d.report?.machine?.cacheFolderPicked;
@@ -414,12 +421,14 @@ export function saveReport(id: string, r: MacReport, version?: string): void {
 
 /**
  * The machine block of a computer worker's work claim (api/work/machine.ts): its load and memory now, and the shares a
- * Linux computer has connected. A Mac's own report keeps its name, chip and disks; a claim that sends no disks keeps them.
+ * Linux computer has connected. A Mac's own report keeps its name, chip and disks; a claim that sends no disks keeps them
+ * unless `disksCleared: true` is set.
  */
 export function noteMachine(id: string, m: Machine): void {
   const d = find(id);
   if (!d) return;
   const old = d.report?.machine;
+  const clearDisks = m.disksCleared === true && (!m.disks || m.disks.length === 0);
   const machine: Machine = {
     ...m,
     ...old,
@@ -428,6 +437,7 @@ export function noteMachine(id: string, m: Machine): void {
     ...(m.freeGb !== undefined ? { freeGb: m.freeGb } : {}),
     ...(m.load !== undefined ? { load: m.load } : {}),
     ...(m.disks ? { disks: m.disks } : {}),
+    ...(clearDisks ? { disks: [], disksCleared: true } : {}),
   };
   saveReport(id, { ...(d.report ?? { drivers: [], homes: [] }), at: d.report?.at ?? Date.now(), machine });
 }

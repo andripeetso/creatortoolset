@@ -106,4 +106,48 @@ describe("library schema", () => {
     expect(() => db.prepare("INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_2', 'lib_none', 'video', 'x', 'u', 1)").run()).toThrow();
     db.close();
   });
+
+  it("deduplicates pre-existing duplicate smart folders and enforces uniqueness per (library_id, query)", () => {
+    const file = path.join(dir, "dup-smart.db");
+    const at = MIGRATIONS.findIndex((m) => m.includes("idx_collections_smart_query"));
+    expect(at).toBeGreaterThan(0);
+    const old = new DatabaseSync(file);
+    old.exec("PRAGMA foreign_keys = OFF;");
+    for (let i = 0; i < at; i++) old.exec(MIGRATIONS[i]!);
+    old.exec(`PRAGMA user_version = ${at}`);
+    old.exec(`
+      INSERT INTO libraries (id, workspace_id, name, storage_kind, created_at) VALUES ('lib_s', 'ws_1', 'Tiny Acrobatics', 'local', 1);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_1', 'lib_s', 'video', 'Clip 1', 'u', 1);
+      INSERT INTO assets (id, library_id, kind, title, created_by, created_at) VALUES ('ast_2', 'lib_s', 'video', 'Clip 2', 'u', 1);
+      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by)
+        VALUES ('col_keep', 'lib_s', NULL, 'A-roll', 'smart', '{"roll":"a"}', 10, 'u'),
+               ('col_dup',  'lib_s', NULL, 'A-roll', 'smart', '{"roll":"a"}', 20, 'u');
+      INSERT INTO collection_items (collection_id, asset_id, position, added_by, by_ai)
+        VALUES ('col_keep', 'ast_1', 1, 'u', 0),
+               ('col_dup',  'ast_1', 2, 'u', 0),
+               ('col_dup',  'ast_2', 3, 'u', 1);
+      INSERT INTO library_grants (collection_id, username, granted_by, created_at)
+        VALUES ('col_dup', 'sam', 'u', 5);
+      INSERT INTO pieces (id, library_id, collection_id, label, created_by, created_at)
+        VALUES ('pc_1', 'lib_s', 'col_dup', 'Cut', 'u', 5);
+    `);
+    old.close();
+
+    const db = openLibraryDb(file);
+    expect(version(db)).toBe(MIGRATIONS.length);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.prepare("SELECT id FROM collections WHERE library_id = 'lib_s' AND kind = 'smart'").all()).toEqual([{ id: "col_keep" }]);
+    expect(db.prepare("SELECT collection_id, asset_id FROM collection_items ORDER BY asset_id").all()).toEqual([
+      { collection_id: "col_keep", asset_id: "ast_1" },
+      { collection_id: "col_keep", asset_id: "ast_2" },
+    ]);
+    expect(db.prepare("SELECT collection_id, username FROM library_grants").all()).toEqual([{ collection_id: "col_keep", username: "sam" }]);
+    expect(db.prepare("SELECT collection_id FROM pieces WHERE id = 'pc_1'").get()).toEqual({ collection_id: "col_keep" });
+    expect(() =>
+      db
+        .prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_dup2', 'lib_s', NULL, 'A-roll', 'smart', '{\"roll\":\"a\"}', 30, 'u')")
+        .run(),
+    ).toThrow(/UNIQUE/);
+    db.close();
+  });
 });

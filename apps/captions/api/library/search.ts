@@ -24,7 +24,7 @@ import { enqueueJob, prepareFirst } from "./jobs";
 import { CARD, FINISHED, ftsQuery, indexAsset, markHere, parseSearch, rollClause, toCard, type CardRow } from "./query";
 import { filterClauses } from "./query";
 import { readerOf, viewerOf, visibleCards } from "./routes";
-import { assetRef, canSee, facetClauses } from "./sources";
+import { assetRef, canSee, facetClauses, libraryGatedByPlugin } from "./sources";
 import { segmentsOf } from "./transcribe";
 import { ratedLine } from "./look";
 import { lookable } from "./shots";
@@ -233,30 +233,73 @@ searchApp.get("/:id/search", async (c) => {
 
 // GET /api/library/:id/tags → { tags: [{ tag, count }] }: every tag on a clip in the library (not in the trash), most used
 // first, for the tag filter and the clip window's suggestions.
-// ponytail: counted over the whole library, not per viewer's policies; a plug-in that hides clips hides the whole library
 searchApp.get("/:id/tags", async (c) => {
   const libraryId = c.req.param("id");
-  if (!(await readerOf(c.get("user").username, libraryId))) return notFound(c);
-  const tags = db()
+  const viewer = await readerOf(c.get("user").username, libraryId);
+  if (!viewer) return notFound(c);
+  if ((viewer.role === "owner" || viewer.given === true) && !libraryGatedByPlugin()) {
+    const tags = db()
+      .prepare(
+        `SELECT t.tag, COUNT(*) AS count FROM asset_tags t JOIN assets a ON a.id = t.asset_id
+         WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 500`,
+      )
+      .all(libraryId) as { tag: string; count: number }[];
+    return c.json({ tags });
+  }
+  const rows = db()
     .prepare(
-      `SELECT t.tag, COUNT(*) AS count FROM asset_tags t JOIN assets a ON a.id = t.asset_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} GROUP BY t.tag ORDER BY count DESC, t.tag LIMIT 500`,
+      `SELECT a.id, a.current_version_id AS version_id, t.tag FROM asset_tags t JOIN assets a ON a.id = t.asset_id
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`,
     )
-    .all(libraryId) as { tag: string; count: number }[];
+    .all(libraryId) as { id: string; version_id: string | null; tag: string }[];
+  const visible = new Map<string, boolean>();
+  const counts = new Map<string, number>();
+  for (const r of rows) {
+    let ok = visible.get(r.id);
+    if (ok === undefined) {
+      ok = await canSee(viewer, assetRef(libraryId, r.id, r.version_id ?? ""));
+      visible.set(r.id, ok);
+    }
+    if (ok) counts.set(r.tag, (counts.get(r.tag) ?? 0) + 1);
+  }
+  const tags = [...counts.entries()]
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0))
+    .slice(0, 500);
   return c.json({ tags });
 });
 
 // GET /api/library/:id/countries → { places: [{ place, count }] }: the countries clips were filmed in, most clips first,
-// for the Where filter (…/places is where originals are, places.ts). ponytail: the whole library, as /tags above
+// for the Where filter (…/places is where originals are, places.ts).
 searchApp.get("/:id/countries", async (c) => {
   const libraryId = c.req.param("id");
-  if (!(await readerOf(c.get("user").username, libraryId))) return notFound(c);
-  const places = db()
+  const viewer = await readerOf(c.get("user").username, libraryId);
+  if (!viewer) return notFound(c);
+  if ((viewer.role === "owner" || viewer.given === true) && !libraryGatedByPlugin()) {
+    const places = db()
+      .prepare(
+        `SELECT json_extract(v.probe, '$.country') AS place, COUNT(*) AS count FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+         WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND place != '' GROUP BY place ORDER BY count DESC, place`,
+      )
+      .all(libraryId) as { place: string; count: number }[];
+    return c.json({ places });
+  }
+  const rows = db()
     .prepare(
-      `SELECT json_extract(v.probe, '$.country') AS place, COUNT(*) AS count FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND place != '' GROUP BY place ORDER BY count DESC, place`,
+      `SELECT a.id, a.current_version_id AS version_id, json_extract(v.probe, '$.country') AS place
+       FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED} AND place != ''`,
     )
-    .all(libraryId) as { place: string; count: number }[];
+    .all(libraryId) as { id: string; version_id: string | null; place: string }[];
+  const counts = new Map<string, number>();
+  for (const r of rows) {
+    if (await canSee(viewer, assetRef(libraryId, r.id, r.version_id ?? ""))) {
+      counts.set(r.place, (counts.get(r.place) ?? 0) + 1);
+    }
+  }
+  const places = [...counts.entries()]
+    .map(([place, count]) => ({ place, count }))
+    .sort((a, b) => b.count - a.count || (a.place < b.place ? -1 : a.place > b.place ? 1 : 0));
   return c.json({ places });
 });
 

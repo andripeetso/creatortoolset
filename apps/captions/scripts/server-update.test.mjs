@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -17,10 +17,24 @@ const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "u
 const change = (name) => (writeFileSync(path.join(origin, name), name), git(origin, "add", "."), git(origin, "commit", "-qm", name), git(origin, "rev-parse", "HEAD"));
 const hourNow = String(new Date().getHours());
 const run = (env = {}) =>
-  spawnSync("sh", [script], { encoding: "utf8", env: { ...process.env, PATH: `${path.join(root, "bin")}:${process.env.PATH}`, DATA_DIR: data, FAKE: root, CT_UPDATE_WAIT: "0", TMPDIR: root, ...env } });
+  spawnSync("sh", [script], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${path.join(root, "bin")}:${process.env.PATH}`,
+      DATA_DIR: data,
+      FAKE: root,
+      CT_UPDATE_WAIT: "0",
+      CT_UPDATE_START_TRIES: "2",
+      CT_UPDATE_START_SLEEP: "0",
+      TMPDIR: root,
+      ...env,
+    },
+  });
 const status = () => JSON.parse(readFileSync(path.join(data, "server-update", "status.json"), "utf8"));
 const request = path.join(data, "server-update", "request");
 const built = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l === "compose build").length : 0);
+const backups = () => (existsSync(path.join(data, "backups")) ? readdirSync(path.join(data, "backups")).sort() : []);
 
 beforeAll(() => {
   mkdirSync(path.join(root, "bin"), { recursive: true });
@@ -30,10 +44,34 @@ beforeAll(() => {
   git(root, "clone", "-q", origin, site);
   mkdirSync(path.dirname(script), { recursive: true });
   cpSync(path.join(APP, "scripts", "server-update.sh"), script);
-  // `node` is the app's health check: busy while $FAKE/busy exists
+  // `node` is the app's health check:
+  // - `idle` (h.answering) fails while $FAKE/busy exists
+  // - `up` (h.ok) fails while $FAKE/start-fails matches the checked-out commit in $FAKE/site
   writeFileSync(
     path.join(root, "bin", "docker"),
-    `#!/bin/sh\ncase "$2" in\n  build) echo "compose build" >> "$FAKE/docker.log"; [ ! -e "$FAKE/build-fails" ] ;;\n  up) echo "compose up" >> "$FAKE/docker.log" ;;\n  exec) shift 4; case "$1" in node) [ ! -e "$FAKE/busy" ] ;; *) exec "$@" ;; esac ;;\nesac\n`,
+    `#!/bin/sh
+case "$2" in
+  build) echo "compose build" >> "$FAKE/docker.log"; [ ! -e "$FAKE/build-fails" ] ;;
+  up) echo "compose up" >> "$FAKE/docker.log" ;;
+  exec)
+    shift 4
+    case "$1" in
+      node)
+        case "$3" in
+          *h.ok*)
+            if [ -e "$FAKE/start-fails" ] && [ "$(cat "$FAKE/start-fails")" = "$(git -C "$FAKE/site" rev-parse HEAD)" ]; then
+              exit 1
+            fi
+            exit 0
+            ;;
+          *) [ ! -e "$FAKE/busy" ] ;;
+        esac
+        ;;
+      *) exec "$@" ;;
+    esac
+    ;;
+esac
+`,
   );
   chmodSync(path.join(root, "bin", "docker"), 0o755);
 });
@@ -41,6 +79,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const drain = path.join(data, "server-update", "drain");
 const busy = path.join(root, "busy");
+const startFails = path.join(root, "start-fails");
 
 it("says what is waiting, updates on the button and at night, waits for running work, and leaves a failed build alone", () => {
   run();
@@ -99,4 +138,85 @@ it("says what is waiting, updates on the button and at night, waits for running 
   expect(built()).toBe(3);
   expect(status()).toMatchObject({ behind: 0, failed: false, waiting: false });
   expect(git(site, "config", "--get", "creatortoolset.running")).toBe(d);
+});
+
+it("rolls back to the previous commit when the updated container fails its startup health check, keeping the backup", () => {
+  const prev = git(site, "config", "--get", "creatortoolset.running");
+  const bad = change("e-bad-start");
+  writeFileSync(startFails, bad);
+  writeFileSync(path.join(data, "server-work.json"), '{"enabled":true}');
+  writeFileSync(request, "ada");
+  const buildsBefore = built();
+  const res = run();
+  expect(res.status).toBe(1);
+  // built once for the new commit and once for the rollback
+  expect(built()).toBe(buildsBefore + 2);
+  expect(git(site, "rev-parse", "HEAD")).toBe(prev);
+  expect(git(site, "config", "--get", "creatortoolset.running")).toBe(prev);
+  expect(git(site, "config", "--get", "creatortoolset.failed")).toBe(bad);
+  expect(existsSync(request)).toBe(false);
+  expect(existsSync(drain)).toBe(false);
+  expect(status()).toMatchObject({ behind: 1, failed: true, waiting: false });
+  // pre-update backup was kept intact
+  const kept = backups();
+  expect(kept.length).toBeGreaterThanOrEqual(1);
+  expect(existsSync(path.join(data, "backups", kept.at(-1), "server-work.json"))).toBe(true);
+
+  // a newer healthy commit can still fast-forward cleanly after rollback
+  rmSync(startFails);
+  const good = change("f-healthy");
+  writeFileSync(request, "ada");
+  expect(run().status).toBe(0);
+  expect(git(site, "rev-parse", "HEAD")).toBe(good);
+  expect(git(site, "config", "--get", "creatortoolset.running")).toBe(good);
+  expect(status()).toMatchObject({ behind: 0, failed: false, waiting: false });
+});
+
+it("keeps at most 5 backups by count and trims oldest beyond BACKUP_MAX_BYTES while always keeping at least the newest 1 backup", () => {
+  const backupRoot = path.join(data, "backups");
+  rmSync(backupRoot, { recursive: true, force: true });
+  mkdirSync(backupRoot, { recursive: true });
+  // Seed 6 older backups with 64 KiB each, plus a 64 KiB payload in DATA_DIR for the new backup
+  const payload = Buffer.alloc(64 * 1024, "x");
+  writeFileSync(path.join(data, "server-work.json"), payload);
+  for (const ts of [
+    "20250101T000001Z",
+    "20250101T000002Z",
+    "20250101T000003Z",
+    "20250101T000004Z",
+    "20250101T000005Z",
+    "20250101T000006Z",
+  ]) {
+    const dir = path.join(backupRoot, ts);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "server-work.json"), payload);
+  }
+
+  // Generous byte cap: count cap keeps only the newest 5 (4 seeded + 1 new)
+  change("g-count-cap");
+  writeFileSync(request, "ada");
+  expect(run().status).toBe(0);
+  const afterCountCap = backups();
+  expect(afterCountCap).toHaveLength(5);
+  expect(afterCountCap).not.toContain("20250101T000001Z");
+  expect(afterCountCap).not.toContain("20250101T000002Z");
+  expect(afterCountCap).toContain("20250101T000006Z");
+
+  // Cap at ~160 KiB: fits the newest 2 backups (~128-144 KiB on disk), trims older ones
+  change("h-size-cap");
+  writeFileSync(request, "ada");
+  expect(run({ BACKUP_MAX_BYTES: String(160 * 1024) }).status).toBe(0);
+  const afterSizeCap = backups();
+  expect(afterSizeCap).toHaveLength(2);
+  expect(afterSizeCap).not.toContain("20250101T000003Z");
+  expect(afterSizeCap).not.toContain("20250101T000004Z");
+  expect(afterSizeCap).not.toContain("20250101T000005Z");
+
+  // Cap smaller than a single backup (1 byte): must ALWAYS keep the newest 1 backup
+  change("i-keep-newest-one");
+  writeFileSync(request, "ada");
+  expect(run({ BACKUP_MAX_BYTES: "1" }).status).toBe(0);
+  const afterTinyCap = backups();
+  expect(afterTinyCap).toHaveLength(1);
+  expect(existsSync(path.join(backupRoot, afterTinyCap[0], "server-work.json"))).toBe(true);
 });

@@ -839,3 +839,79 @@ describe("the app's entry name in the AI tools", () => {
     expect(mcpName("/Users/sam/Library/Application Support/Creator Toolset (Fresh)/")).toBe("creator-toolset-fresh");
   });
 });
+
+describe("Muse Code credential discovery", () => {
+  it("checks explicit env overrides and documented candidate locations in order", () => {
+    const h = mkdtempSync(path.join(root, "muse-cred-"));
+    const savedEnv = {
+      MUSE_AUTH_FILE: process.env.MUSE_AUTH_FILE,
+      MUSE_CONFIG_DIR: process.env.MUSE_CONFIG_DIR,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    };
+    const restore = () => {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    };
+    try {
+      delete process.env.MUSE_AUTH_FILE;
+      delete process.env.MUSE_CONFIG_DIR;
+      delete process.env.XDG_CONFIG_HOME;
+
+      const signedIn = local.VENDOR_AIS.musecode!.signedIn;
+      expect(signedIn(h)).toBe(false);
+
+      // Candidate ordering with env overrides
+      const customFile = path.join(h, "custom", "my-auth.json");
+      const customDir = path.join(h, "muse-dir");
+      const xdg = path.join(h, "xdg");
+      process.env.MUSE_AUTH_FILE = customFile;
+      process.env.MUSE_CONFIG_DIR = customDir;
+      process.env.XDG_CONFIG_HOME = xdg;
+      expect(local.museAuthCandidates(h)).toEqual([
+        customFile,
+        path.join(customDir, "auth.json"),
+        path.join(xdg, "muse", "auth.json"),
+        path.join(h, ".config", "muse", "auth.json"),
+        path.join(h, ".muse", "auth.json"),
+        path.join(h, "Library", "Application Support", "muse", "auth.json"),
+      ]);
+
+      // MUSE_AUTH_FILE override
+      mkdirSync(path.dirname(customFile), { recursive: true });
+      writeFileSync(customFile, JSON.stringify({ providers: { meta: { access_token: "tok-file" } } }));
+      expect(signedIn(h)).toBe(true);
+      rmSync(customFile);
+      expect(signedIn(h)).toBe(false);
+
+      // MUSE_CONFIG_DIR override with camelCase token
+      mkdirSync(customDir, { recursive: true });
+      writeFileSync(path.join(customDir, "auth.json"), JSON.stringify({ providers: { meta: { accessToken: "tok-dir" } } }));
+      expect(signedIn(h)).toBe(true);
+      rmSync(path.join(customDir, "auth.json"));
+
+      // XDG_CONFIG_HOME candidate
+      mkdirSync(path.join(xdg, "muse"), { recursive: true });
+      writeFileSync(path.join(xdg, "muse", "auth.json"), JSON.stringify({ access_token: "tok-xdg" }));
+      expect(signedIn(h)).toBe(true);
+      rmSync(path.join(xdg, "muse", "auth.json"));
+
+      // ~/.muse/auth.json fallback
+      mkdirSync(path.join(h, ".muse"), { recursive: true });
+      writeFileSync(path.join(h, ".muse", "auth.json"), JSON.stringify({ providers: { meta: { token: "tok-dot" } } }));
+      expect(signedIn(h)).toBe(true);
+      rmSync(path.join(h, ".muse", "auth.json"));
+
+      // macOS Application Support fallback
+      const appSupport = path.join(h, "Library", "Application Support", "muse");
+      mkdirSync(appSupport, { recursive: true });
+      writeFileSync(path.join(appSupport, "auth.json"), JSON.stringify({ providers: { meta: { access_token: "" } } }));
+      expect(signedIn(h)).toBe(false);
+      writeFileSync(path.join(appSupport, "auth.json"), JSON.stringify({ accessToken: "tok-macos" }));
+      expect(signedIn(h)).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+});

@@ -809,9 +809,10 @@ final class RelayTests: XCTestCase {
         let seen = dir.appendingPathComponent("seen.txt")
         // a program that prints `help` for --help, and for a run writes its sign-in variables, its arguments, the token it was
         // given and the server file in its folder, then answers as Gemini or Grok does
-        func stub(_ name: String, help: String, answer: String) throws -> String {
+        func stub(_ name: String, help: String = "", version: String = "", answer: String) throws -> String {
             let file = dir.appendingPathComponent(name)
-            let script = "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo '\(help)'; exit 0; fi\ncat > /dev/null\n"
+            let script = "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo '\(help)'; exit 0; fi\n"
+                + "if [ \"$1\" = \"--version\" ]; then echo '\(version)'; exit 0; fi\ncat > /dev/null\n"
                 + "{ echo \"gca=$GOOGLE_GENAI_USE_GCA browser=$NO_BROWSER $* token=$\(codexTokenEnv)\"; cat .gemini/settings.json .grok/config.toml 2>/dev/null; } > '\(seen.path)'\n"
                 + "echo '\(answer)'\n"
             try script.write(to: file, atomically: true, encoding: .utf8)
@@ -821,8 +822,10 @@ final class RelayTests: XCTestCase {
         let token = "ctj_" + String(repeating: "c", count: 48)
         let mcp = #","mcp":{"url":"http://127.0.0.1:9/api/mcp","token":""# + token + #""}}"#
         let answer = (gemini: #"{"type":"message","role":"assistant","content":"ok"}"#, grok: #"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#)
-        for (driver, cli, old) in [("gemini", try stub("gemini", help: "  --policy  Additional policy files", answer: answer.gemini), try stub("gemini-old", help: "  --yolo", answer: answer.gemini)),
-                                   ("grok", try stub("grok", help: "", answer: answer.grok), nil)] {
+        for (driver, cli, old, tooOld) in [
+            ("gemini", try stub("gemini", help: "  --policy  Additional policy files", answer: answer.gemini), try stub("gemini-old", help: "  --yolo", answer: answer.gemini), geminiTooOld),
+            ("grok", try stub("grok", version: "grok 1.0.77", answer: answer.grok), try stub("grok-old", version: "grok 1.0.3", answer: answer.grok), grokTooOld),
+        ] {
             let req = request(#"{"id":"g9","system":"s","user":"u","driver":""# + driver + #"","effort":"low""# + mcp)
             let run = { (cli: String) in try runAnswer(req, try requestOptions(req), cli: cli, work: self.temp(), send: { _ in true }, step: { _ in }).text }
             XCTAssertEqual(try run(cli), "ok")
@@ -833,11 +836,11 @@ final class RelayTests: XCTestCase {
             XCTAssertEqual(now.components(separatedBy: token).count, 2, driver)   // in the environment only: no argument, no file
             XCTAssertTrue(now.contains("http://127.0.0.1:9/api/mcp"), driver)
             XCTAssertTrue(now.contains(driver == "gemini" ? "--allowed-mcp-server-names creator-toolset --policy" : "--allow MCPTool(creator-toolset__*)"), driver)
-            // a Gemini too old for a policy file is not run at all: nothing else holds its rules
-            if let old {
-                try FileManager.default.removeItem(at: seen)
-                XCTAssertThrowsError(try run(old)) { XCTAssertEqual(($0 as? ClaudeFailure)?.message, geminiTooOld) }
-                XCTAssertFalse(FileManager.default.fileExists(atPath: seen.path))
+            // a CLI too old for our rules is not run at all
+            try FileManager.default.removeItem(at: seen)
+            XCTAssertThrowsError(try run(old)) { XCTAssertEqual(($0 as? ClaudeFailure)?.message, tooOld) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: seen.path))
+            if driver == "gemini" {
                 // a current Gemini without the app's tools still gets the rules (no file writes), and no MCP server
                 let plain = request(#"{"id":"g8","system":"s","user":"u","driver":"gemini","effort":"low"}"#)
                 XCTAssertEqual(try runAnswer(plain, try requestOptions(plain), cli: cli, work: temp(), send: { _ in true }, step: { _ in }).text, "ok")
@@ -906,7 +909,7 @@ final class RelayTests: XCTestCase {
         let seen = dir.appendingPathComponent("seen.txt")
         let file = dir.appendingPathComponent("grok")
         // a program that writes where it runs, what is in that folder, its arguments and its prompt, then answers as Grok does
-        let script = "#!/bin/sh\nfor a in \"$@\"; do if [ \"$p\" = 1 ]; then f=\"$a\"; p=0; fi; [ \"$a\" = --prompt-file ] && p=1; done\n"
+        let script = "#!/bin/sh\n\(grokVersion)for a in \"$@\"; do if [ \"$p\" = 1 ]; then f=\"$a\"; p=0; fi; [ \"$a\" = --prompt-file ] && p=1; done\n"
             + "{ pwd; ls -A; echo \"ARGS $*\"; cat \"$f\"; } > '\(seen.path)'\n"
             + #"echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'"# + "\n"
         try script.write(to: file, atomically: true, encoding: .utf8)
@@ -930,6 +933,34 @@ final class RelayTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: seen.path))
     }
 
+    func testGrokVersionCheckParsesAndRefusesOlderCLI() throws {
+        XCTAssertTrue(grokVersionSupported("grok 1.0.4"))
+        XCTAssertTrue(grokVersionSupported("grok 1.0.77"))
+        XCTAssertTrue(grokVersionSupported("v1.0.4-rc.1"))
+        XCTAssertTrue(grokVersionSupported("1.1"))
+        XCTAssertTrue(grokVersionSupported("2.0.0"))
+        XCTAssertFalse(grokVersionSupported("grok 1.0.3"))
+        XCTAssertFalse(grokVersionSupported("grok 1.0"))
+        XCTAssertFalse(grokVersionSupported("grok 0.99.9"))
+        XCTAssertFalse(grokVersionSupported("no version here"))
+        XCTAssertFalse(grokVersionSupported(""))
+
+        let dir = temp()
+        func stub(_ name: String, version: String) throws -> String {
+            let file = dir.appendingPathComponent(name)
+            try "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '\(version)'; exit 0; fi\nexit 1\n".write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+            return file.path
+        }
+        XCTAssertEqual(grokSupportsRules(try stub("grok-104", version: "grok 1.0.4")), true)
+        XCTAssertEqual(grokSupportsRules(try stub("grok-old", version: "grok 1.0.3")), false)
+        // a missing Grok fails in runStream's words, not as a slow start
+        let req = request(#"{"id":"gm","system":"s","user":"u","driver":"grok","effort":"low"}"#)
+        XCTAssertThrowsError(try runAnswer(req, try requestOptions(req), cli: dir.appendingPathComponent("missing-grok").path, work: temp(), send: { _ in true }, step: { _ in })) {
+            XCTAssertTrue(($0 as? ClaudeFailure)?.message.contains("is not installed on this Mac") == true, "\($0)")
+        }
+    }
+
     /// Lines captured from grok on this Mac when it was not signed in: an init line, then the error result.
     func testGrokErrorResultIsTheFailureWithItsErrorsList() {
         let lines = [
@@ -949,11 +980,12 @@ final class RelayTests: XCTestCase {
     /// What a stand-in Codex says to `codex sandbox --help`, as a current one does (it names permission profiles): the first
     /// line of a stand-in's script, since a Codex without profiles is not run.
     private let codexHelp = "if [ \"$1\" = sandbox ]; then echo '  -P, --permission-profile <NAME>'; exit 0; fi\n"
+    private let grokVersion = "if [ \"$1\" = --version ]; then echo 'grok 1.0.77'; exit 0; fi\n"
 
     /// A stand-in CLI that ignores its arguments and prints `lines` (one per line) after reading its prompt.
     private func stubStreamCLI(_ name: String, _ lines: [String]) throws -> String {
         let file = temp().appendingPathComponent(name)
-        let script = "#!/bin/sh\n\(codexHelp)cat > /dev/null\ncat <<'STUBEOF'\n" + lines.joined(separator: "\n") + "\nSTUBEOF\n"
+        let script = "#!/bin/sh\n\(codexHelp)\(grokVersion)cat > /dev/null\ncat <<'STUBEOF'\n" + lines.joined(separator: "\n") + "\nSTUBEOF\n"
         try script.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         return file.path

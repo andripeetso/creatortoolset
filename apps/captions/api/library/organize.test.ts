@@ -27,7 +27,7 @@ delete process.env.ANTHROPIC_API_KEY;
 const { blobs, libraryDb } = await import("./db");
 const { libraryApp } = await import("./routes");
 const { enqueueJob } = await import("./jobs");
-const { fileInto, organizeOnProbe, rereadUploadedDates } = await import("./organize");
+const { fileInto, organizeOnProbe, rereadUploadedDates, smartFolder } = await import("./organize");
 const { tick } = await import("./worker");
 const { aiFor } = await import("../ai-complete");
 const { completeVisionWithFallback } = await import("../ai-vision");
@@ -198,5 +198,46 @@ describe("organize: kind folders", () => {
     expect(await rereadUploadedDates()).toBe(1);
     expect(probeOf()).toMatchObject({ capturedAt: Date.parse("2026-10-30T19:07:57Z"), tz: -360, camera: false });
     expect(await rereadUploadedDates()).toBe(0); // read once
+  });
+
+  it("smartFolder returns one row under repeated calls and resolves a concurrent first-time insert conflict cleanly", () => {
+    const d = libraryDb();
+    const query = '{"roll":"a"}';
+    const first = smartFolder(d, "lib_def", "A-roll", query, "local", 100);
+    const second = smartFolder(d, "lib_def", "A-roll", query, "local", 200);
+    expect(second).toBe(first);
+
+    // Simulate a concurrent first-time request: initial SELECT returns undefined, another request inserts
+    // the row before this call's INSERT runs -> ON CONFLICT DO NOTHING falls back to re-reading the winner.
+    const raceQuery = '{"roll":"b"}';
+    let winner = "";
+    let firstSelect = true;
+    const realPrepare = d.prepare.bind(d);
+    const racingDb = {
+      prepare(sql: string) {
+        const stmt = realPrepare(sql);
+        if (sql.startsWith("SELECT id FROM collections")) {
+          return {
+            get(...args: unknown[]) {
+              if (firstSelect) {
+                firstSelect = false;
+                // Concurrent request wins the insert right after our initial miss
+                winner = smartFolder(d, "lib_def", "B-roll", raceQuery, "local", 150);
+                return undefined;
+              }
+              return stmt.get(...(args as never[]));
+            },
+          };
+        }
+        return stmt;
+      },
+    } as unknown as typeof d;
+
+    const resolved = smartFolder(racingDb, "lib_def", "B-roll", raceQuery, "local", 160);
+    expect(winner).toBeTruthy();
+    expect(resolved).toBe(winner);
+    expect(
+      d.prepare("SELECT id FROM collections WHERE library_id = 'lib_def' AND kind = 'smart' AND query = ?").all(raceQuery),
+    ).toEqual([{ id: winner }]);
   });
 });

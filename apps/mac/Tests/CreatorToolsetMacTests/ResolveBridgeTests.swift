@@ -17,6 +17,11 @@ final class ResolveBridgeTests: XCTestCase {
         case "$CT_RESOLVE_NAME" in
           refuse*) printf 'noise\\nerror\\tResolve refused %s\\n' "$CT_RESOLVE_OTIO" ;;
           hang*) exec sleep 30 ;;
+          grandchild*)
+            sleep 30 &
+            if [ -n "$CT_RESOLVE_MEDIA" ]; then printf '%s' "$!" > "$CT_RESOLVE_MEDIA"; fi
+            exit 0
+            ;;
           *) if [ -n "$CT_RESOLVE_OUT" ] && grep -q EXPORT_OTIO "$3"; then printf '{"OTIO_SCHEMA":"Timeline.1"}' > "$CT_RESOLVE_OUT"; fi
              printf 'loading...\\nok\\t%s\\n' "$CT_RESOLVE_NAME" ;;
         esac
@@ -70,6 +75,37 @@ final class ResolveBridgeTests: XCTestCase {
             XCTFail("a hung Resolve must time out")
         } catch {
             XCTAssertEqual(error as? ResolveBridgeError, .timedOut)
+        }
+    }
+
+    /// A child that spawns a grandchild holding stdout open must still time out promptly (never hang waiting for EOF)
+    /// and the grandchild in the child's process group must be terminated cleanly.
+    func testTimeoutReturnsPromptlyWhenGrandchildHoldsStdoutOpen() async throws {
+        let (runner, dir) = try fakeRunner()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pidFile = dir.appendingPathComponent("grandchild.pid")
+        let started = Date()
+        do {
+            _ = try await ResolveBridge.run(
+                ResolveRequest(otioPath: "/tmp/x.otio", name: "grandchild", project: "p", mediaFolder: pidFile.path), runner: runner, timeout: 0.4)
+            XCTFail("a lingering grandchild holding stdout open must time out")
+        } catch {
+            XCTAssertEqual(error as? ResolveBridgeError, .timedOut)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(elapsed, 3.0, "timeout must return promptly without waiting for the 30s grandchild")
+        if let raw = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let childPid = pid_t(raw), childPid > 0 {
+            // Give the kernel a short window to reap the signalled grandchild.
+            var dead = false
+            for _ in 0..<20 {
+                if kill(childPid, 0) != 0 && errno == ESRCH { dead = true; break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if !dead { _ = kill(childPid, SIGKILL) }
+            XCTAssertTrue(dead, "grandchild process \(childPid) must be terminated on timeout")
+        } else {
+            XCTFail("expected grandchild pid file to be written")
         }
     }
 

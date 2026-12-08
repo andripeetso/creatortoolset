@@ -293,8 +293,8 @@ export const TOOL_GATES: [string, Tool[]][] = [
   ["/api/animator", ["animator"]],
 ];
 
-// Apps set to Read for an account (users.ts `read`): it opens them, but nothing but GET and HEAD reaches their routes.
-// ponytail: a route that reads with POST (a search) is refused too; give it a GET or list it as a read when one turns up.
+// Apps set to Read for an account (users.ts `read`): it opens them, but only GET, HEAD, and routes explicitly listed in
+// READ_POSTS reach their handlers.
 export const WRITE_GATES: [string, Tool][] = [
   ["/api/instagram", "instagram"],
   ["/api/workshop", "workshop"],
@@ -321,13 +321,28 @@ export const WRITE_GATES: [string, Tool][] = [
   ["/api/exports", "captions"],
 ];
 
-// NLE bridge POSTs enforce read-only per kind inside nle-bridge.ts (state/look are read-only; run checks mayChange("editor")).
-const NLE_BRIDGE_POST = /^\/api\/editor\/nle\/(?:wait|reply)$/;
+/**
+ * POST routes under WRITE_GATES that perform reads (or enforce write permission per request inside the handler).
+ * Keep this allowlist minimal: every other POST is treated as a write and refused in Read / view-only mode.
+ */
+export const READ_POSTS: readonly RegExp[] = [
+  // NLE bridge POSTs enforce read-only per kind inside nle-bridge.ts (state/look are read-only; run checks mayChange("editor")).
+  /^\/api\/editor\/nle\/(?:wait|reply)$/,
+];
+
+/** True when `method` + `p` is a read request: GET, HEAD, or a POST explicitly listed in `readPosts`. */
+export const isReadRequest = (method: string, p: string, readPosts: readonly RegExp[] = READ_POSTS): boolean =>
+  method === "GET" || method === "HEAD" || (method === "POST" && readPosts.some((r) => r.test(p)));
 
 /** The app a write would change, when the account or workspace role may only read it (WRITE_GATES); null for a read or an allowed write. */
-export function readOnlyFor(user: SessionUser, method: string, p: string, ws?: WorkspacePermissions | null): Tool | null {
-  if (method === "GET" || method === "HEAD") return null;
-  if (method === "POST" && NLE_BRIDGE_POST.test(p)) return null;
+export function readOnlyFor(
+  user: SessionUser,
+  method: string,
+  p: string,
+  ws?: WorkspacePermissions | null,
+  readPosts: readonly RegExp[] = READ_POSTS,
+): Tool | null {
+  if (isReadRequest(method, p, readPosts)) return null;
   const gate = WRITE_GATES.find(([g]) => p === g || p.startsWith(g + "/"));
   return gate && !mayChange(user, gate[1], ws) ? gate[1] : null;
 }
@@ -524,8 +539,7 @@ app.use("/api/*", async (c, next) => {
     return c.json({ error: "Your team signs in with Google or Apple: link one in Settings → Account", code: "LINK_SIGNIN" }, 403);
   }
   const gate = TOOL_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
-  const write = c.req.method !== "GET" && c.req.method !== "HEAD";
-  const writeGate = !write || (c.req.method === "POST" && NLE_BRIDGE_POST.test(c.req.path))
+  const writeGate = isReadRequest(c.req.method, c.req.path)
     ? undefined
     : WRITE_GATES.find(([p]) => c.req.path === p || c.req.path.startsWith(p + "/"));
   const wsPerms = gate || writeGate ? await activeWorkspacePerms(user) : null;

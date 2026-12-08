@@ -800,4 +800,67 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE assets ADD COLUMN upload TEXT;`,
   // copy_files lookups by version_id (trash.ts, copies.ts) scan copy_files without this index
   `CREATE INDEX IF NOT EXISTS copy_files_version ON copy_files(version_id);`,
+  // smart folders are unique per (library_id, query) (organize.ts smartFolder): deduplicate any pre-existing pairs
+  // (keeping the oldest by created_at, id) and reparent any references before adding the unique partial index
+  `INSERT OR IGNORE INTO collection_items (collection_id, asset_id, position, added_by, by_ai)
+    SELECT (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1),
+           i.asset_id, i.position, i.added_by, i.by_ai
+    FROM collection_items i JOIN collections d ON d.id = i.collection_id
+    WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1);
+  DELETE FROM collection_items WHERE collection_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  INSERT OR IGNORE INTO folder_out (collection_id, asset_id)
+    SELECT (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1),
+           f.asset_id
+    FROM folder_out f JOIN collections d ON d.id = f.collection_id
+    WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1);
+  DELETE FROM folder_out WHERE collection_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  INSERT OR IGNORE INTO library_grants (collection_id, username, granted_by, created_at)
+    SELECT (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1),
+           g.username, g.granted_by, g.created_at
+    FROM library_grants g JOIN collections d ON d.id = g.collection_id
+    WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1);
+  DELETE FROM library_grants WHERE collection_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  UPDATE pieces SET collection_id = (
+    SELECT k.id FROM collections d JOIN collections k ON k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query
+    WHERE d.id = pieces.collection_id ORDER BY k.created_at, k.id LIMIT 1
+  ) WHERE collection_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  UPDATE uploads SET collection_id = (
+    SELECT k.id FROM collections d JOIN collections k ON k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query
+    WHERE d.id = uploads.collection_id ORDER BY k.created_at, k.id LIMIT 1
+  ) WHERE collection_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  UPDATE shares SET target_id = (
+    SELECT k.id FROM collections d JOIN collections k ON k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query
+    WHERE d.id = shares.target_id ORDER BY k.created_at, k.id LIMIT 1
+  ) WHERE target_kind = 'collection' AND target_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  UPDATE collections SET parent_id = (
+    SELECT k.id FROM collections d JOIN collections k ON k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query
+    WHERE d.id = collections.parent_id ORDER BY k.created_at, k.id LIMIT 1
+  ) WHERE parent_id IN (
+    SELECT d.id FROM collections d WHERE d.kind = 'smart' AND d.query IS NOT NULL
+      AND d.id <> (SELECT k.id FROM collections k WHERE k.library_id = d.library_id AND k.kind = 'smart' AND k.query = d.query ORDER BY k.created_at, k.id LIMIT 1)
+  );
+  DELETE FROM collections WHERE kind = 'smart' AND query IS NOT NULL
+    AND id <> (SELECT k.id FROM collections k WHERE k.library_id = collections.library_id AND k.kind = 'smart' AND k.query = collections.query ORDER BY k.created_at, k.id LIMIT 1);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_smart_query ON collections(library_id, query) WHERE kind = 'smart' AND query IS NOT NULL;`,
 ];

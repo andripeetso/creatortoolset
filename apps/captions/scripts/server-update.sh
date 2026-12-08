@@ -7,8 +7,8 @@
 # An update never cuts work the server is doing: it asks the server to take no new job (server-update/drain), and
 # restarts only once nothing is running, however long that takes (each run looks again). Then it is step 10: pull,
 # build, restart. A build that fails is not tried again until an admin presses Retry or a newer change arrives.
-# ponytail: no rollback. If the new build does not start, the way back is step 10's: check out the previous commit,
-# build, up -d. Add one here when a failed start has cost someone a night.
+# If the new build fails to start or fails its startup health check, the script rolls back to the previous
+# running commit, rebuilds and starts it, keeps the pre-update backup intact, and marks the failed commit.
 set -eu
 cd "$(dirname "$0")/.."
 if command -v flock >/dev/null; then exec 9>"${TMPDIR:-/tmp}/creator-toolset-update.lock"; flock -n 9 || exit 0; fi
@@ -91,14 +91,43 @@ if ! data "b=\"\$DATA_DIR/backups/$stamp\"; mkdir -p \"\$b\" && for f in server-
   status "$behind" true
   exit 1
 fi
-# ponytail: the newest 5 backups are kept, by count (never by age); a size cap if a library.db grows past the disk's room
-data 'ls -1d "$DATA_DIR"/backups/*/ 2>/dev/null | sort | head -n -5 | while read -r o; do rm -rf "$o"; done'
-docker compose up -d
+# Keep the newest 5 backups by count (never by age) and trim oldest beyond BACKUP_MAX_BYTES while always keeping the newest 1.
+max_bytes=5368709120
+case "${BACKUP_MAX_BYTES:-}" in ""|*[!0-9]*) ;; *) max_bytes=$BACKUP_MAX_BYTES ;; esac
+data "ls -1d \"\$DATA_DIR\"/backups/*/ 2>/dev/null | sort -r | { count=0; total=0; trim=0; max=$max_bytes; while IFS= read -r o; do [ -n \"\$o\" ] || continue; count=\$((count + 1)); kb=\$(du -sk \"\$o\" 2>/dev/null); set -- \$kb; sz=\$((\${1:-0} * 1024)); if [ \"\$count\" -eq 1 ]; then total=\$sz; elif [ \"\$trim\" -eq 0 ] && [ \"\$count\" -le 5 ] && { [ \"\$max\" -eq 0 ] || [ \$((total + sz)) -le \"\$max\" ]; }; then total=\$((total + sz)); else trim=1; rm -rf \"\$o\"; fi; done; }"
+
+start_tries=40
+case "${CT_UPDATE_START_TRIES:-}" in ""|*[!0-9]*|0) ;; *) start_tries=$CT_UPDATE_START_TRIES ;; esac
+start_sleep=3
+case "${CT_UPDATE_START_SLEEP:-}" in ""|*[!0-9]*) ;; *) start_sleep=$CT_UPDATE_START_SLEEP ;; esac
+
+rollback() {
+  note "the new build did not start; rolling back to $(git rev-parse --short "$running")"
+  git config creatortoolset.failed "$new"
+  if git reset -q --hard "$running" && docker compose build && docker compose up -d; then
+    r=0
+    until up; do
+      r=$((r + 1))
+      [ "$r" -lt "$start_tries" ] || { note "rollback did not start (backup kept at backups/$stamp)"; exit 1; }
+      sleep "$start_sleep"
+    done
+    done_
+    status "$behind" true
+    note "rolled back to $(git rev-parse --short "$running") (backup kept at backups/$stamp)"
+  else
+    note "rollback failed (backup kept at backups/$stamp)"
+  fi
+  exit 1
+}
+
+if ! docker compose up -d; then
+  rollback
+fi
 n=0
 until up; do
   n=$((n + 1))
-  [ "$n" -lt 40 ] || { note "the new build did not start"; git config creatortoolset.failed "$new"; done_; exit 1; }
-  sleep 3
+  [ "$n" -lt "$start_tries" ] || rollback
+  sleep "$start_sleep"
 done
 git config creatortoolset.running "$new"
 git config --unset creatortoolset.failed || true

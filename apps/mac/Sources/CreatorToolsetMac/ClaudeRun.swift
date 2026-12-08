@@ -414,7 +414,11 @@ func grokAnswer(_ req: RelayRequest, _ opts: RelayOptions, cli: String, work: UR
     try prompt.write(to: promptFile, atomically: true, encoding: .utf8)
     // the assistant: the app's MCP server for this run, in that folder
     var env = driverEnv(base: ProcessInfo.processInfo.environment)
-    // ponytail: no version check; grok 1.0.4 and 1.0.77 measured. Add one like geminiTakesPolicy if an older grok turns up.
+    switch grokSupportsRules(cli) {
+    case .some(false): throw ClaudeFailure(message: grokTooOld)
+    case .none where FileManager.default.isExecutableFile(atPath: cli): throw ClaudeFailure(message: "Grok didn't start in time. Try again.")
+    default: break
+    }
     if let mcp = req.mcp {
         try runMcpFiles(driver: "grok", url: mcp.url, cwd: cwd)
         env.merge(runMcpEnv(driver: "grok", token: mcp.token)) { _, new in new }

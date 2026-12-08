@@ -424,6 +424,32 @@ const savedAt = (file: string, ...keys: string[]): boolean => {
   }
 };
 
+/** Candidate credential file locations for Muse Code, ordered from explicit env overrides to standard paths. */
+export function museAuthCandidates(home: string): string[] {
+  const candidates: string[] = [];
+  const add = (p?: string) => {
+    if (p && !candidates.includes(p)) candidates.push(p);
+  };
+  if (process.env.MUSE_AUTH_FILE?.trim()) add(process.env.MUSE_AUTH_FILE.trim());
+  if (process.env.MUSE_CONFIG_DIR?.trim()) add(path.join(process.env.MUSE_CONFIG_DIR.trim(), "auth.json"));
+  if (process.env.XDG_CONFIG_HOME?.trim()) add(path.join(process.env.XDG_CONFIG_HOME.trim(), "muse", "auth.json"));
+  add(path.join(home, ".config", "muse", "auth.json"));
+  add(path.join(home, ".muse", "auth.json"));
+  add(path.join(home, "Library", "Application Support", "muse", "auth.json"));
+  return candidates;
+}
+
+const MUSE_TOKEN_PATHS: ReadonlyArray<readonly string[]> = [
+  ["providers", "meta", "access_token"],
+  ["providers", "meta", "accessToken"],
+  ["providers", "meta", "token"],
+  ["access_token"],
+  ["accessToken"],
+];
+
+const museSignedIn = (home: string): boolean =>
+  museAuthCandidates(home).some((file) => MUSE_TOKEN_PATHS.some((keys) => savedAt(file, ...keys)));
+
 /**
  * The other AIs setup installs and signs in as it does the three CLIs: the vendor's own installer, the copy it leaves,
  * the vendor's browser sign-in, and the file that sign-in saves. A look reads only that file, never starts a program.
@@ -446,13 +472,11 @@ export const VENDOR_AIS: Partial<Record<Driver, { install: string; bin: (home: s
   },
   // Meta's installer puts a launcher at ~/.local/bin/muse and fetches the program (about 470 MB) through it; told not to
   // edit the shell profiles. Its sign-in prints Meta's page and a code to confirm there (museLoginPage), then waits.
-  // ponytail: where the sign-in is saved was read from the launcher's code and Muse Code 1.4.15's own notes, not seen
-  // after a real sign-in.
   musecode: {
     install: "curl -fsSL https://dev.meta.ai/install.sh | MUSE_NO_MODIFY_PATH=1 sh",
     bin: (h) => path.join(h, ".local", "bin", "muse"),
     login: ["login"],
-    signedIn: (h) => savedAt(path.join(process.env.XDG_CONFIG_HOME || path.join(h, ".config"), "muse", "auth.json"), "providers", "meta", "access_token"),
+    signedIn: museSignedIn,
   },
 };
 

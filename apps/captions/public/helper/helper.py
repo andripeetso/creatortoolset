@@ -1117,18 +1117,49 @@ class Folder:
     def write_lock(self):
         write_json(self.lock, {"device": self.device, "at": int(time.time())}, self.device)
 
+    def _claim_open(self):
+        """Acquire a short-lived exclusive claim file (O_CREAT|O_EXCL) so concurrent writers serialize lease checks."""
+        claim = f"{self.lock}.claim"
+        for attempt in range(2):
+            try:
+                fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    ino = os.fstat(fd).st_ino
+                finally:
+                    os.close(fd)
+                return claim, ino
+            except FileExistsError:
+                try:
+                    fresh = time.time() - os.stat(claim).st_mtime < LOCK_STALE_S
+                except FileNotFoundError:
+                    continue
+                if fresh or attempt > 0:
+                    raise RuntimeError("Another computer is writing to this folder now") from None
+                try:
+                    os.unlink(claim)
+                except FileNotFoundError:
+                    pass
+        raise RuntimeError("Another computer is writing to this folder now")
+
     def open(self):
-        """The folder as it is now (its st_dev), and its lease: taken when absent, stale (its file untouched on the share
-        for LOCK_STALE_S) or this computer's own; read back after it is written, and ours only if it names us."""
+        """The folder as it is now (its st_dev), and its lease: taken atomically when absent, stale (its file untouched
+        on the share for LOCK_STALE_S) or this computer's own; read back after it is written, and ours only if it names us."""
         self.dev = os.stat(self.root).st_dev
+        claim, ino = self._claim_open()
         try:
-            fresh = time.time() - os.stat(self.lock).st_mtime < LOCK_STALE_S
-        except FileNotFoundError:
-            fresh = False
-        if fresh and self.holder() != self.device:
-            raise RuntimeError("Another computer is writing to this folder now")
-        # ponytail: two writers that find the same stale lease at once may both take it; the read-back and the beats settle it
-        self.write_lock()
+            try:
+                fresh = time.time() - os.stat(self.lock).st_mtime < LOCK_STALE_S
+            except FileNotFoundError:
+                fresh = False
+            if fresh and self.holder() != self.device:
+                raise RuntimeError("Another computer is writing to this folder now")
+            self.write_lock()
+        finally:
+            try:
+                if os.stat(claim).st_ino == ino:
+                    os.unlink(claim)
+            except OSError:
+                pass
         if self.holder() != self.device:
             raise Lost()
         self.held = True

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -162,6 +162,81 @@ describe("usage and crash reports", () => {
     const member = `Bearer ${newApiKey(createUser("bo", "password1"), "full")}`;
     const r = await app.request("/api/telemetry", { method: "PUT", headers: { authorization: member, "content-type": "application/json" }, body: '{"on":false}' });
     expect(r.status).toBe(403);
+  });
+
+  it("merges new usage recorded while a check-in is in flight when the check-in retries", async () => {
+    process.env.CT_CHANNEL = "release";
+    await t.sendCheckin();
+    await t.sendEvents();
+    sent.length = 0;
+
+    t.track("ai run", { job: "Editor", model: "claude-sonnet-5-5", tokens: 1000, costUsd: 0.0125 }, 10_000);
+    t.track("export", { ok: true, seconds: 15 }, 11_000);
+
+    let finishRetry!: () => void;
+    const retryDone = new Promise<Response>((resolve) => {
+      finishRetry = () => resolve(new Response(null, { status: 503 }));
+    });
+    fakeFetch.mockImplementationOnce(() => retryDone);
+
+    const inflight = t.sendCheckin();
+    // New usage arrives while the first check-in request is still in flight
+    t.track("ai run", { job: "Editor", model: "claude-sonnet-5-5", tokens: 500, costUsd: 0.0075 }, 12_000);
+    t.track("ai run", { job: "Workshop", model: "gpt-5", tokens: 300, costUsd: 0.004 }, 13_000);
+    t.track("export", { ok: false, seconds: 5 }, 14_000);
+    finishRetry();
+    await inflight;
+
+    await t.sendCheckin();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body.used).toEqual({
+      models: {
+        "claude-sonnet-5-5": { runs: 2, tokens: 1500, costUsd: 0.02 },
+        "gpt-5": { runs: 1, tokens: 300, costUsd: 0.004 },
+      },
+      jobs: {
+        Editor: { runs: 2, tokens: 1500, costUsd: 0.02 },
+        Workshop: { runs: 1, tokens: 300, costUsd: 0.004 },
+      },
+      exports: { done: 1, failed: 1, seconds: 20 },
+    });
+  });
+
+  it("spools pending events in DATA_DIR so restarts do not lose them, and clears the spool on flush", async () => {
+    process.env.CT_CHANNEL = "release";
+    await t.sendEvents();
+    sent.length = 0;
+
+    const spool = path.join(process.env.DATA_DIR!, "events-pending.json");
+    expect(existsSync(spool)).toBe(false);
+
+    t.track("page", { page: "editor" }, 20_000);
+    expect(existsSync(spool)).toBe(true);
+    expect(JSON.parse(readFileSync(spool, "utf8"))).toEqual([{ name: "page", at: 20_000, props: { page: "editor" } }]);
+
+    // Retry keeps spool intact
+    fakeFetch.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+    await t.sendEvents();
+    expect(existsSync(spool)).toBe(true);
+
+    // Successful flush clears spool
+    await t.sendEvents();
+    expect(existsSync(spool)).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    // Simulated restart: spool file written by an earlier process is reloaded by loadPendingEvents()
+    sent.length = 0;
+    writeFileSync(spool, JSON.stringify([{ name: "export", at: 30_000, props: { ok: true, seconds: 9 } }, { bad: true }]));
+    expect(t.loadPendingEvents()).toBe(1);
+    await t.sendEvents();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body.events).toEqual([{ name: "export", at: 30_000, props: { ok: true, seconds: 9 } }]);
+    expect(existsSync(spool)).toBe(false);
+
+    // Corrupt spool file is safely discarded
+    writeFileSync(spool, "{not-valid-json");
+    expect(t.loadPendingEvents()).toBe(0);
+    expect(existsSync(spool)).toBe(false);
   });
 });
 

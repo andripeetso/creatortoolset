@@ -264,5 +264,64 @@ class Security(unittest.TestCase):
             self.assertEqual(json.load(f), {"token": "ctd_test"})
 
 
+class Lease(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(dir=SCRATCH)
+        self.lock = os.path.join(self.root, helper.LOCK)
+
+    def _stale_lock(self, device="dev-old"):
+        with open(self.lock, "w") as f:
+            json.dump({"device": device, "at": 1}, f)
+        stale = helper.time.time() - helper.LOCK_STALE_S - 60
+        os.utime(self.lock, (stale, stale))
+
+    def test_concurrent_stale_lease_has_single_winner(self):
+        import threading
+
+        for round_idx in range(15):
+            self._stale_lock(f"dev-old-{round_idx}")
+            barrier = threading.Barrier(2)
+            winners, errors = [], []
+            lock = threading.Lock()
+
+            def take(dev):
+                folder = helper.Folder(self.root, dev)
+                barrier.wait()
+                try:
+                    folder.open()
+                    with lock:
+                        winners.append(dev)
+                except (RuntimeError, helper.Lost) as e:
+                    with lock:
+                        errors.append(e)
+
+            threads = [threading.Thread(target=take, args=(f"dev-{i}",)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(len(winners), 1, f"round {round_idx}: winners={winners}, errors={errors}")
+            self.assertEqual(len(errors), 1, f"round {round_idx}: winners={winners}, errors={errors}")
+            self.assertEqual(helper.Folder(self.root, winners[0]).holder(), winners[0])
+            self.assertFalse(os.path.exists(f"{self.lock}.claim"))
+
+    def test_claim_blocks_while_fresh_and_recovers_when_stale(self):
+        self._stale_lock()
+        claim = f"{self.lock}.claim"
+        with open(claim, "w") as f:
+            f.write("")
+        with self.assertRaisesRegex(RuntimeError, "Another computer"):
+            helper.Folder(self.root, "dev-a").open()
+        stale = helper.time.time() - helper.LOCK_STALE_S - 60
+        os.utime(claim, (stale, stale))
+        folder = helper.Folder(self.root, "dev-a")
+        folder.open()
+        self.assertTrue(folder.held)
+        self.assertEqual(folder.holder(), "dev-a")
+        self.assertFalse(os.path.exists(claim))
+        folder.drop()
+
+
 if __name__ == "__main__":
     unittest.main()

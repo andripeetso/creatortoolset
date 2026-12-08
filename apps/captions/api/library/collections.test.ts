@@ -564,3 +564,39 @@ describe("piece merge and the Finals folder", () => {
     expect(list.collections.some((c: any) => c.id === f.id)).toBe(true);
   });
 });
+
+describe("counts respect viewer policies", () => {
+  it("excludes clips hidden by a library plug-in policy from /counts without leaking them", async () => {
+    const d = libraryDb();
+    seed("pc_a", "Policy A", "owner-a");
+    seed("pc_b", "Policy B", "owner-a");
+    seed("pc_img", "Policy Photo", "owner-a");
+    d.prepare("UPDATE assets SET roll = 'a' WHERE id = 'pc_a'").run();
+    d.prepare("UPDATE assets SET roll = 'b' WHERE id = 'pc_b'").run();
+    d.prepare("UPDATE assets SET kind = 'image' WHERE id = 'pc_img'").run();
+
+    const baseline = await data(call("owner-a", "GET", "/api/library/lib_a/counts"));
+    expect(baseline.a).toBeGreaterThanOrEqual(1);
+    expect(baseline.b).toBeGreaterThanOrEqual(1);
+    expect(baseline.image).toBeGreaterThanOrEqual(1);
+
+    const hidden = new Set(["pc_a", "pc_img"]);
+    registerLibrarySlot("test-counts-policy", {
+      policies: [{ sourceId: "library", canSee: (_v, a) => !hidden.has(a.assetId) }],
+    });
+    try {
+      const filtered = await data(call("owner-a", "GET", "/api/library/lib_a/counts"));
+      expect(filtered).toEqual({
+        a: baseline.a - 1,
+        b: baseline.b,
+        image: baseline.image - 1,
+        video: baseline.video - 1,
+      });
+    } finally {
+      resetLibrarySlots();
+    }
+
+    // once the restrictive policy is gone, fast-path counts match the baseline again
+    expect(await data(call("owner-a", "GET", "/api/library/lib_a/counts"))).toEqual(baseline);
+  });
+});

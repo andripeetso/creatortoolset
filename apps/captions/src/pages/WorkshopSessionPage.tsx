@@ -98,6 +98,7 @@ import {
 } from "@/lib/workshop";
 import { exportFilename } from "@/lib/workshop-markdown";
 import { enterFocus, useDeskLayout, visibleIslands } from "@/lib/workshop-desk";
+import { createPieceSaveQueue } from "@/lib/workshop-save-queue";
 import { useChatShown } from "@/lib/chat-mode";
 import { mineIndex } from "@/lib/mine";
 import { SharePopover } from "@/components/workshop/SharePopover";
@@ -168,7 +169,7 @@ export default function WorkshopSessionPage() {
   // What the next save of a piece was typed on, sent with it so the server keeps what a turn wrote meanwhile: the
   // copy it showed, or the last save itself while newer typing kept that save's answer off the screen.
   const based = useRef(new Map<string, DocumentBase>());
-  const savingDocs = useRef(new Map<string, number>());
+  const saveQueue = useRef(createPieceSaveQueue());
   // `held` changes only with a docs write, which changes the data
   const setDocsData = docsLoad.set;
   const docs = useMemo(() => (docsLoad.data ?? []).map((d) => held.current.get(d.id) ?? d), [docsLoad.data]);
@@ -436,52 +437,62 @@ export default function WorkshopSessionPage() {
   // ---- block edits: 700 ms debounce, flushed before a turn and when leaving
   // Resolves true once the server has the edits. A failed save puts the words back and retries a few times, quietly.
   const flushBlocks = useCallback((attempt = 0): Promise<boolean> => {
+    if (!sessionId) return Promise.resolve(true);
     const p = pendingBlocks.current;
-    if (!p || !sessionId) return Promise.resolve(true);
+    if (!p) return saveQueue.current.whenIdle();
     pendingBlocks.current = null;
     if (blockTimer.current) {
       window.clearTimeout(blockTimer.current);
       blockTimer.current = null;
     }
     setDocSaving(true);
-    const inFlight = (n: number) => savingDocs.current.set(p.docId, (savingDocs.current.get(p.docId) ?? 0) + n);
-    inFlight(1);
-    const shown = held.current.get(p.docId);
-    const base: DocumentBase | undefined =
-      based.current.get(p.docId) ??
-      (shown && {
-        blocks: shown.blocks.map((b) => ({ id: b.id, text: b.text })),
-        caption: shown.caption?.text ?? "",
-        pinned: shown.pinned?.text ?? "",
-        ...(shown.kind === "reel" ? { hooks: (shown.hooks ?? []).map((h) => ({ id: h.id, text: h.text })) } : {}),
+    return saveQueue.current
+      .enqueue(p.docId, () => {
+        const shown = held.current.get(p.docId);
+        const base: DocumentBase | undefined =
+          based.current.get(p.docId) ??
+          (shown && {
+            blocks: shown.blocks.map((b) => ({ id: b.id, text: b.text })),
+            caption: shown.caption?.text ?? "",
+            pinned: shown.pinned?.text ?? "",
+            ...(shown.kind === "reel" ? { hooks: (shown.hooks ?? []).map((h) => ({ id: h.id, text: h.text })) } : {}),
+          });
+        return patchDocument(sessionId, p.docId, {
+          blocks: p.blocks,
+          caption: p.caption,
+          pinned: p.pinned,
+          ...(p.hooks !== undefined ? { hooks: p.hooks } : {}),
+          ...(base ? { base } : {}),
+        })
+          .then((doc) => {
+            // the saved copy takes the server's; the piece on screen lets go of its own once no newer edit is waiting
+            const hasMore = pendingBlocks.current?.docId === doc.id || saveQueue.current.pendingCount(doc.id) > 1;
+            if (!hasMore) {
+              held.current.delete(doc.id);
+              based.current.delete(doc.id);
+            } else {
+              based.current.set(doc.id, { blocks: p.blocks, caption: p.caption, pinned: p.pinned, ...(p.hooks !== undefined ? { hooks: p.hooks } : {}) });
+            }
+            setDocs((ds) => ds.map((d) => (d.id === doc.id ? doc : d)));
+            return true;
+          })
+          .catch((e) => {
+            setError(e instanceof Error ? e.message : String(e));
+            const hasMore = pendingBlocks.current?.docId === p.docId || saveQueue.current.pendingCount(p.docId) > 1;
+            if (!hasMore && !pendingBlocks.current) {
+              pendingBlocks.current = p;
+              if (attempt < 3) window.setTimeout(() => void flushBlocks(attempt + 1), 5000);
+            }
+            return false;
+          });
+      })
+      .finally(() => {
+        if (saveQueue.current.totalPending() === 0) setDocSaving(false);
       });
-    return patchDocument(sessionId, p.docId, { blocks: p.blocks, caption: p.caption, pinned: p.pinned, ...(p.hooks !== undefined ? { hooks: p.hooks } : {}), ...(base ? { base } : {}) })
-      .then((doc) => {
-        inFlight(-1);
-        // the saved copy takes the server's; the piece on screen lets go of its own once no newer edit is waiting
-        if (pendingBlocks.current?.docId !== doc.id && !savingDocs.current.get(doc.id)) {
-          held.current.delete(doc.id);
-          based.current.delete(doc.id);
-        } else {
-          // ponytail: two saves in flight at once share one base; a queue per piece if a page's lines go missing that way
-          based.current.set(doc.id, { blocks: p.blocks, caption: p.caption, pinned: p.pinned, ...(p.hooks !== undefined ? { hooks: p.hooks } : {}) });
-        }
-        setDocs((ds) => ds.map((d) => (d.id === doc.id ? doc : d)));
-        return true;
-      })
-      .catch((e) => {
-        inFlight(-1);
-        setError(e instanceof Error ? e.message : String(e));
-        if (!pendingBlocks.current) {
-          pendingBlocks.current = p;
-          if (attempt < 3) window.setTimeout(() => void flushBlocks(attempt + 1), 5000);
-        }
-        return false;
-      })
-      .finally(() => setDocSaving(false));
   }, [sessionId, setDocs]);
 
   const onBlocks = (docId: string, blocks: BlockEdit[], companions: { caption: string; pinned: string; hooks?: BlockEdit[] }) => {
+    if (pendingBlocks.current && pendingBlocks.current.docId !== docId) void flushBlocks();
     const shown = docs.find((d) => d.id === docId);
     if (shown && !held.current.has(docId)) held.current.set(docId, shown);
     pendingBlocks.current = { docId, blocks, ...companions };

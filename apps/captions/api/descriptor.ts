@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { hostname, networkInterfaces } from "node:os";
+import { hostname, networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { routeAddress, type AuthVars } from "./auth";
 import { computerKey } from "./connect/keys";
 import { connectState } from "./connect/state";
@@ -51,6 +51,35 @@ const v4 = (a: string) => a.replace(/^::ffff:(?=\d+\.)/i, "");
 const TAILNET = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./; // 100.64.0.0/10
 
 /**
+ * Picks this machine's tailnet IPv4 address from network interfaces: honors `CT_TAILNET_INTERFACE` when set so
+ * multi-overlay hosts can disambiguate explicitly, otherwise prefers tunnel interfaces (`utun*`, `tun*`, `wg*`)
+ * before falling back to any non-internal `100.64.0.0/10` interface.
+ */
+export function tailnetAddress(opts?: {
+  interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>;
+  preferredInterface?: string;
+}): string | null {
+  const ifaces = opts?.interfaces ?? networkInterfaces();
+  const preferred = (opts?.preferredInterface ?? process.env.CT_TAILNET_INTERFACE ?? "").trim();
+  const candidates: { name: string; address: string }[] = [];
+  for (const [name, list] of Object.entries(ifaces)) {
+    for (const a of list ?? []) {
+      if (a && a.family === "IPv4" && !a.internal && TAILNET.test(a.address)) {
+        candidates.push({ name, address: a.address });
+      }
+    }
+  }
+  if (preferred) {
+    return candidates.find((c) => c.name === preferred)?.address ?? null;
+  }
+  return (
+    candidates.find((c) => /^(?:u?tun|wg)\d+$/i.test(c.name))?.address ??
+    candidates[0]?.address ??
+    null
+  );
+}
+
+/**
  * The addresses other machines can reach this server on: the default route's (LAN) and a tailnet one. Never loopback,
  * and none in hosted mode or on a Server with a public address: there it sits behind a reverse proxy or inside a
  * container, so its own interface addresses reach nobody (or only over a tailnet the phone may not have on).
@@ -60,12 +89,8 @@ export async function endpoints(port: string): Promise<ServerEndpoint[]> {
   const out: ServerEndpoint[] = [];
   const lan = await routeAddress();
   if (lan && isLan(lan)) out.push({ kind: "lan", httpBaseUrl: `http://${lan}:${port}` });
-  // shortcut: any 100.64.0.0/10 address counts as the tailnet one, without asking its daemon; good enough while no
-  // other overlay network is in use on these machines
-  const tail = Object.values(networkInterfaces())
-    .flat()
-    .find((a) => a && a.family === "IPv4" && !a.internal && TAILNET.test(a.address));
-  if (tail) out.push({ kind: "tailnet", httpBaseUrl: `http://${tail.address}:${port}` });
+  const tail = tailnetAddress();
+  if (tail) out.push({ kind: "tailnet", httpBaseUrl: `http://${tail}:${port}` });
   return out;
 }
 

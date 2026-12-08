@@ -6,14 +6,15 @@ import { env } from "./lib/env";
 import { connectState } from "./connect/state";
 import { getSessionUser, ruleFor } from "./auth";
 import { originOf } from "./sign-in";
-import { findUser, newAiKey } from "./users";
+import { findUser, newAiKey, type UserRecord } from "./users";
 
 /**
  * OAuth for the MCP server (/api/mcp), so an AI app (ChatGPT, Claude) connects by signing in instead of pasting a key.
  * The app registers itself (POST /api/oauth/register), sends the person to /oauth/authorize (sign in, then Allow), and
  * swaps the code for a token (POST /api/oauth/token, PKCE S256). The token is a named Full key (users.ts newAiKey): it
- * opens what a Full key does, shows under Settings → Headless access with the app's name, and Remove there ends it.
- * Pasted keys keep working beside it. Only on a server with accounts (APP_SECRET); without one /api/mcp is open anyway.
+ * opens what a Full key does, shows under Settings → Headless access with the app's name, and Remove there ends both
+ * the access token and its refresh token. Pasted keys keep working beside it. Only on a server with accounts
+ * (APP_SECRET); without one /api/mcp is open anyway.
  *
  * A client id carries what it was registered with (name, redirect links, auth method), signed with APP_SECRET, so
  * nothing is stored for it. Codes live in memory for CODE_MS and work once.
@@ -22,10 +23,13 @@ import { findUser, newAiKey } from "./users";
 const CODE_MS = 5 * 60_000;
 /** How long the Allow page's own form stays good. */
 const ASK_MS = 10 * 60_000;
+/** How long a refresh token stays good while its OAuth key is still active under Settings → Headless access. */
+const REFRESH_MS = 180 * 24 * 3600_000;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 type Client = { n: string; r: string[]; m: "none" | "client_secret_post" | "client_secret_basic" };
+type Refresh = { u: string; c: string; k: string; e: number };
 
 const mac = (what: string) => createHmac("sha256", env.appSecret).update(what).digest("base64url");
 const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -67,7 +71,7 @@ const metadata = (c: Context) => {
     token_endpoint: `${o}/api/oauth/token`,
     registration_endpoint: `${o}/api/oauth/register`,
     response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
     authorization_response_iss_parameter_supported: true,
@@ -133,7 +137,7 @@ oauthApp.post("/api/oauth/register", async (c) => {
       client_id_issued_at: Math.floor(Date.now() / 1000),
       client_name: name,
       redirect_uris: uris,
-      grant_types: ["authorization_code"],
+      grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: m,
     },
@@ -214,13 +218,32 @@ oauthApp.post("/oauth/authorize", async (c) => {
   return back(c, ask.r, { code, state: ask.s, iss: originOf(c) });
 });
 
+/**
+ * Mints a rotating OAuth access token (an expiring named AiKey in users.ts) paired with a signed refresh token bound to
+ * that key's id. Calling this again replaces the app's previous OAuth key, immediately revoking both the earlier access
+ * token and its refresh token; Remove in Settings → Headless access drops the key and ends both as well.
+ */
+const issueToken = (user: UserRecord, clientId: string, clientName: string) => {
+  const { id, key } = newAiKey(user, clientName, true);
+  const entry = user.aiKeys?.find((k) => k.id === id);
+  const expiresIn = entry?.expires ? Math.max(1, Math.round((entry.expires - Date.now()) / 1000)) : undefined;
+  const refreshToken = sign("refresh", { u: user.username, c: clientId, k: id, e: Date.now() + REFRESH_MS } satisfies Refresh);
+  return {
+    access_token: key,
+    token_type: "Bearer",
+    ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
+    refresh_token: refreshToken,
+  };
+};
+
 oauthApp.post("/api/oauth/token", async (c) => {
   c.header("Cache-Control", "no-store");
   const json = /^application\/json\b/i.test(c.req.header("content-type") ?? "");
   const b = (json ? await c.req.json().catch(() => ({})) : await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>;
   const s = (k: string) => (typeof b[k] === "string" ? (b[k] as string) : "");
   const refuse = (error: string, status: 400 | 401 = 400) => c.json({ error }, status);
-  if (s("grant_type") !== "authorization_code") return refuse("unsupported_grant_type");
+  const grantType = s("grant_type");
+  if (grantType !== "authorization_code" && grantType !== "refresh_token") return refuse("unsupported_grant_type");
   // a client registered with a secret sends it in the body or as Basic auth
   const basic = /^Basic (.+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
   let basicId: string | undefined;
@@ -236,6 +259,13 @@ oauthApp.post("/api/oauth/token", async (c) => {
   const client = clientOf(clientId);
   if (!client) return refuse("invalid_client", 401);
   if (client.m !== "none" && !same(s("client_secret") || basicSecret || "", secretOf(clientId))) return refuse("invalid_client", 401);
+  if (grantType === "refresh_token") {
+    const ref = unsign<Refresh>("refresh", s("refresh_token"));
+    const user = ref && ref.e > Date.now() && ref.c === clientId ? findUser(ref.u) : null;
+    const active = user?.aiKeys?.find((k) => k.id === ref!.k && k.oauth && k.name === client.n);
+    if (!user || !active || ruleFor(user.username)?.missing) return refuse("invalid_grant");
+    return c.json(issueToken(user, clientId, client.n));
+  }
   const hit = codes.get(s("code"));
   codes.delete(s("code")); // once, whatever happens next
   const verifier = s("code_verifier");
@@ -247,7 +277,6 @@ oauthApp.post("/api/oauth/token", async (c) => {
     VERIFIER.test(verifier) &&
     createHash("sha256").update(verifier).digest("base64url") === hit.challenge;
   const user = proved ? findUser(hit.username) : null;
-  if (!user) return refuse("invalid_grant");
-  // ponytail: a key that never expires, so no refresh tokens; Remove in Settings ends it
-  return c.json({ access_token: newAiKey(user, client.n, true).key, token_type: "Bearer" });
+  if (!user || ruleFor(user.username)?.missing) return refuse("invalid_grant");
+  return c.json(issueToken(user, clientId, client.n));
 });

@@ -214,6 +214,75 @@ final class ProjectTests: XCTestCase {
         XCTAssertEqual(asked, 4)
     }
 
+    /// Revoking a folder grant or switching the signed-in account invalidates ProjectScheme's gate cache immediately,
+    /// without waiting for the `gateKept` safety TTL to expire.
+    @MainActor
+    func testGateCacheInvalidatesImmediatelyOnGrantOrAccountChange() throws {
+        let footage = root.appendingPathComponent("Footage", isDirectory: true)
+        try FileManager.default.createDirectory(at: footage, withIntermediateDirectories: true)
+        let file = footage.appendingPathComponent("A001.MOV")
+        try Data(count: 1000).write(to: file)
+
+        let suite = "project-scheme-invalidation-\(UUID().uuidString)"
+        let savedDefaults = MediaFiles.defaults
+        MediaFiles.defaults = UserDefaults(suiteName: suite)!
+        let savedRelay = ProxyCache.relay
+        let relayRoot = root.appendingPathComponent("relay", isDirectory: true)
+        ProxyCache.relay = { _ in relayRoot }
+        let serverURL = URL(string: "https://studio.example.test")!
+        let serverKey = MediaFiles.serverKey(serverURL)
+        defer {
+            ProxyCache.remember(nil, for: serverURL)
+            ProxyCache.relay = savedRelay
+            MediaFiles.defaults = savedDefaults
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+
+        let folder = root!
+        var asked = 0
+        var granted = [footage.path]
+        let scheme = ProjectScheme(root: { folder }, granted: { _, _ in asked += 1; return granted })
+        scheme.gateKept = 60
+        let web = WKWebView(frame: .zero)
+        func get(_ what: String) -> WrittenTask {
+            let task = WrittenTask(MediaFiles.url(path: file.path), expectation(description: what), range: "bytes=0-9")
+            scheme.webView(web, start: task)
+            wait(for: [task.done], timeout: 10)
+            return task
+        }
+
+        // Warm the cache; second request is served from cache without re-asking the gate.
+        XCTAssertEqual(get("warm").status, 206)
+        XCTAssertEqual(get("cached").status, 206)
+        XCTAssertEqual(asked, 1)
+
+        // Instance invalidation forces the next request through the gate immediately.
+        granted = []
+        scheme.invalidateGateCache()
+        XCTAssertEqual(get("after-instance-invalidate").status, 403)
+        XCTAssertEqual(asked, 2)
+
+        // Folder removal via MediaFiles.remove immediately invalidates cached gate entries.
+        granted = [footage.path]
+        MediaFiles.add(footage.path, server: serverKey)
+        XCTAssertEqual(get("warm-folder").status, 206)
+        XCTAssertEqual(asked, 3)
+        granted = []
+        MediaFiles.remove(footage.path, server: serverKey)
+        XCTAssertEqual(get("after-folder-remove").status, 403)
+        XCTAssertEqual(asked, 4)
+
+        // Account switch via ProxyCache.remember immediately invalidates cached gate entries.
+        ProxyCache.remember("alice", for: serverURL)
+        granted = [footage.path]
+        XCTAssertEqual(get("warm-account").status, 206)
+        XCTAssertEqual(asked, 5)
+        granted = []
+        ProxyCache.remember("bob", for: serverURL)
+        XCTAssertEqual(get("after-account-switch").status, 403)
+        XCTAssertEqual(asked, 6)
+    }
+
     /// An empty file is a response with no piece, and a folder named as a file is not one.
     @MainActor
     func testAnEmptyFileAndAFolderNamedAsOne() throws {

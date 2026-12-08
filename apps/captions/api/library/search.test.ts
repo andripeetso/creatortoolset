@@ -289,3 +289,44 @@ describe("the clip's path on this computer", () => {
     }
   });
 });
+
+describe("tags and countries respect viewer policies", () => {
+  it("excludes tags and countries of clips hidden by a library plug-in policy", async () => {
+    const { registerLibrarySlot, resetLibrarySlots } = await import("./sources");
+    const d = libraryDb();
+    const v1 = await seed("ast-vis-1", "Visible clip");
+    const v2 = await seed("ast-hid-1", "Hidden clip");
+    d.prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES ('ast-vis-1', 'shared', 'user'), ('ast-vis-1', 'public-only', 'user')").run();
+    d.prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES ('ast-hid-1', 'shared', 'user'), ('ast-hid-1', 'secret-tag', 'user')").run();
+    d.prepare(`UPDATE asset_versions SET probe = '{"duration":10,"country":"EE"}' WHERE id = ?`).run(v1);
+    d.prepare(`UPDATE asset_versions SET probe = '{"duration":10,"country":"JP"}' WHERE id = ?`).run(v2);
+
+    // fast-path (no restrictive plug-in policy): both clips are counted
+    const allTags = (await (await get("local", "/api/library/lib_a/tags")).json()) as { tags: { tag: string; count: number }[] };
+    expect(allTags.tags).toEqual([
+      { tag: "shared", count: 2 },
+      { tag: "public-only", count: 1 },
+      { tag: "secret-tag", count: 1 },
+    ]);
+    const allCountries = (await (await get("local", "/api/library/lib_a/countries")).json()) as { places: { place: string; count: number }[] };
+    expect(allCountries.places).toEqual([
+      { place: "EE", count: 1 },
+      { place: "JP", count: 1 },
+    ]);
+
+    registerLibrarySlot("test-search-policy", {
+      policies: [{ sourceId: "library", canSee: (_v, a) => a.assetId !== "ast-hid-1" }],
+    });
+    try {
+      const filteredTags = (await (await get("local", "/api/library/lib_a/tags")).json()) as { tags: { tag: string; count: number }[] };
+      expect(filteredTags.tags).toEqual([
+        { tag: "public-only", count: 1 },
+        { tag: "shared", count: 1 },
+      ]);
+      const filteredCountries = (await (await get("local", "/api/library/lib_a/countries")).json()) as { places: { place: string; count: number }[] };
+      expect(filteredCountries.places).toEqual([{ place: "EE", count: 1 }]);
+    } finally {
+      resetLibrarySlots();
+    }
+  });
+});

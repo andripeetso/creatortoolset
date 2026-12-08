@@ -106,31 +106,130 @@ enum ResolveBridge {
         let script = dir.appendingPathComponent("resolve.lua")
         try text.write(to: script, atomically: true, encoding: .utf8)
 
-        let process = Process()
-        process.executableURL = runner
-        process.arguments = ["-l", "lua", script.path]
-        process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        let stopped = Flag()
-        try process.run()
-        // ponytail: one timer per run, stops the process and lets the pipe close; a Resolve child that keeps the pipe open would hold the read.
-        let timer = DispatchWorkItem {
-            if process.isRunning { stopped.set(); process.terminate() }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-        let handle = pipe.fileHandleForReading
-        let output = await Task.detached { handle.readDataToEndOfFile() }.value
-        process.waitUntilExit()
-        timer.cancel()
-
-        if stopped.value { throw ResolveBridgeError.timedOut }
+        let env = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        let (pid, readFD) = try spawnInOwnGroup(executable: runner.path, arguments: ["-l", "lua", script.path], environment: env)
+        let (output, status) = try await collectOutput(pid: pid, readFD: readFD, timeout: timeout)
         guard let reply = ResolveReply.parse(String(decoding: output, as: UTF8.self)) else {
-            throw ResolveBridgeError.noReply(status: process.terminationStatus)
+            throw ResolveBridgeError.noReply(status: status)
         }
         return reply
+    }
+
+    /// Spawns `executable` in its own process group (`pgid == pid`) with stdout connected to a non-blocking pipe
+    /// and stdin/stderr redirected to `/dev/null`, so a timeout can terminate both the child and any descendants.
+    private static func spawnInOwnGroup(executable: String, arguments: [String], environment: [String: String]) throws -> (pid_t, Int32) {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let readFD = fds[0]
+        let writeFD = fds[1]
+        _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(writeFD, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(readFD, F_SETFL, O_NONBLOCK)
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO)
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        posix_spawnattr_setpgroup(&attr, 0)
+
+        var argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
+        defer { for ptr in argv where ptr != nil { free(ptr) } }
+        var envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { for ptr in envp where ptr != nil { free(ptr) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, executable, &actions, &attr, &argv, &envp)
+        close(writeFD)
+        guard rc == 0 else {
+            close(readFD)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(rc))
+        }
+        return (pid, readFD)
+    }
+
+    /// Reads stdout from `readFD` until EOF and `pid` exits, or aborts immediately on `timeout` by closing the
+    /// read pipe and terminating the child's entire process group (`-pid`).
+    private static func collectOutput(pid: pid_t, readFD: Int32, timeout: TimeInterval) async throws -> (Data, Int32) {
+        try await withCheckedThrowingContinuation { continuation in
+            let q = DispatchQueue(label: "com.creatortoolset.resolve.run")
+            var output = Data()
+            var eof = false
+            var exitStatus: Int32?
+            var done = false
+            let reaped = Flag()
+
+            let readSource = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: q)
+            var timer: DispatchWorkItem?
+
+            func finish(_ result: Result<(Data, Int32), Error>) {
+                guard !done else { return }
+                done = true
+                timer?.cancel()
+                timer = nil
+                if !readSource.isCancelled { readSource.cancel() }
+                continuation.resume(with: result)
+            }
+
+            readSource.setCancelHandler {
+                close(readFD)
+            }
+
+            readSource.setEventHandler {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let n = read(readFD, &buf, buf.count)
+                    if n > 0 {
+                        output.append(buf, count: n)
+                    } else if n == 0 {
+                        eof = true
+                        if !readSource.isCancelled { readSource.cancel() }
+                        if let status = exitStatus { finish(.success((output, status))) }
+                        return
+                    } else if errno == EINTR {
+                        continue
+                    } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                        return
+                    } else {
+                        eof = true
+                        if !readSource.isCancelled { readSource.cancel() }
+                        if let status = exitStatus { finish(.success((output, status))) }
+                        return
+                    }
+                }
+            }
+
+            let work = DispatchWorkItem {
+                guard !done else { return }
+                _ = kill(-pid, SIGTERM)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
+                    if !reaped.value || kill(-pid, 0) == 0 {
+                        _ = kill(-pid, SIGKILL)
+                    }
+                }
+                finish(.failure(ResolveBridgeError.timedOut))
+            }
+            timer = work
+            q.asyncAfter(deadline: .now() + timeout, execute: work)
+            readSource.resume()
+
+            DispatchQueue.global(qos: .utility).async {
+                var raw: Int32 = 0
+                while waitpid(pid, &raw, 0) == -1 && errno == EINTR {}
+                reaped.set()
+                let status: Int32 = (raw & 0x7f) == 0 ? ((raw >> 8) & 0xff) : (raw & 0x7f)
+                q.async {
+                    exitStatus = status
+                    if eof { finish(.success((output, status))) }
+                }
+            }
+        }
     }
 }
 

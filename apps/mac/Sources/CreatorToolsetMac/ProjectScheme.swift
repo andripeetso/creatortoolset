@@ -64,18 +64,32 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         return liveLock.withLock { liveIds.contains(key) }
     }
 
-    /// A file the gate let through, kept for `gateKept` seconds by the page's server, the workspace and the URL. A
-    /// playing video asks for the same file about a hundred times a second, and the folder lists and the gate, read
-    /// anew for each, were three quarters of every answer (0.6 of 0.8 ms, the lists on the main thread). It is read
-    /// again only while the file there is still that one (`dev` and `ino` of the open file): moved, replaced, or on a
-    /// disk gone since, the gate answers. Never a file on a network disk, which the gate reads under a deadline.
-    // shortcut: a folder no longer allowed, or another account signed in, counts up to `gateKept` late; ask the gate
-    // for every request again (gateKept 0) if a second of that ever matters
-    private struct Passed { let real: String, type: String, dev: dev_t, ino: ino_t, at: CFAbsoluteTime }
+    /// A file the gate let through, kept for up to `gateKept` seconds (safety TTL) by the page's server, the workspace
+    /// and the URL. A playing video asks for the same file about a hundred times a second, and the folder lists and the
+    /// gate, read anew for each, were three quarters of every answer (0.6 of 0.8 ms, the lists on the main thread). It is
+    /// read again only while the file there is still that one (`dev` and `ino` of the open file) and no folder-grant or
+    /// account change invalidated the cache (`invalidateGateCache`). Never a file on a network disk, which the gate reads
+    /// under a deadline.
+    private struct Passed { let real: String, type: String, dev: dev_t, ino: ino_t, at: CFAbsoluteTime, gen: UInt64 }
     private var passed: [String: Passed] = [:]
     private let passedLock = NSLock()
+    private static let gateGenLock = NSLock()
+    private static var gateGeneration: UInt64 = 0
     /// (not private: the tests set their own)
     var gateKept: CFTimeInterval = 1
+
+    static var currentGateGeneration: UInt64 { gateGenLock.withLock { gateGeneration } }
+
+    /// Invalidates every `ProjectScheme`'s cached gate decisions immediately (called whenever allowed folders change or
+    /// the signed-in account switches).
+    static func invalidateGateCache() {
+        gateGenLock.withLock { gateGeneration &+= 1 }
+    }
+
+    /// Clears this scheme's cached gate decisions immediately.
+    func invalidateGateCache() {
+        passedLock.withLock { passed.removeAll() }
+    }
 
     /// This Mac's own local server stores Review renders under `<dataDir>/review`: allow reading them only when the
     /// page itself is served by This Mac (`127.0.0.1` / `localhost`), never for a remote server.
@@ -157,7 +171,8 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         // with the proxy cache of the account signed in on the page's own server (ProxyCache.swift)
         let workspace = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "ws" }?.value
         let key = url.host == MediaFiles.host && request.httpMethod == "GET" ? "\(MediaFiles.serverKey(webView.url))|\(workspace ?? "")|\(url.path)" : nil
-        if let key, let hit = passedLock.withLock({ passed[key] }), CFAbsoluteTimeGetCurrent() - hit.at < gateKept {
+        let gen = Self.currentGateGeneration
+        if let key, let hit = passedLock.withLock({ passed[key] }), hit.gen == gen, CFAbsoluteTimeGetCurrent() - hit.at < gateKept {
             let range = request.value(forHTTPHeaderField: "Range")
             nonisolated(unsafe) let webView = webView
             ioQueue.addOperation {
@@ -185,7 +200,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         let range = request.value(forHTTPHeaderField: "Range")
         ioQueue.addOperation {
             self.serve(url, method: method, range: range,
-                       root: root, granted: granted, cache: cache, ask: ask, key: key, task: task)
+                       root: root, granted: granted, cache: cache, ask: ask, key: key, gen: gen, task: task)
         }
     }
 
@@ -247,7 +262,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     }
 
     func serve(_ url: URL, method: String?, range: String?, root: URL, granted: [String], cache: String?,
-                       ask: (() async -> String?)? = nil, key: String? = nil, task: WKURLSchemeTask) {
+                       ask: (() async -> String?)? = nil, key: String? = nil, gen: UInt64 = ProjectScheme.currentGateGeneration, task: WKURLSchemeTask) {
         guard isLive(task) else { return }
         if method == "OPTIONS" { return reply(task, url, 204) }
         guard method == "GET" || method == "HEAD" else { return reply(task, url, 405, ["Allow": "GET, HEAD, OPTIONS"]) }
@@ -261,8 +276,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 nonisolated(unsafe) let task = task   // only answered through deliver, on the main thread
                 Task {
                     let cache = await ask!()
+                    let nextGen = Self.currentGateGeneration
                     self.ioQueue.addOperation {
-                        self.serve(url, method: method, range: range, root: root, granted: granted, cache: cache, key: key, task: task)
+                        self.serve(url, method: method, range: range, root: root, granted: granted, cache: cache, key: key, gen: nextGen, task: task)
                     }
                 }
                 return
@@ -278,7 +294,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
                 return
             case .file(let real, let type):
                 let cacheable = Self.mayCache(real, disks: Places.shared.diskList())
-                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: cacheable ? key : nil, headOnly: headOnly)
+                stream(URL(fileURLWithPath: real), type: type, url, range: range, task: task, keep: cacheable ? key : nil, gen: gen, headOnly: headOnly)
                 return
             }
         }
@@ -296,7 +312,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// that one. `keep`: the key the gate's answer is kept under (`passed`).
     @discardableResult
     private func stream(_ file: URL, type: String, _ url: URL, range: String?, task: WKURLSchemeTask,
-                        only: Passed? = nil, keep: String? = nil, headOnly: Bool = false) -> Bool {
+                        only: Passed? = nil, keep: String? = nil, gen: UInt64 = ProjectScheme.currentGateGeneration, headOnly: Bool = false) -> Bool {
         guard isLive(task) else { return true }
         var info = stat()
         guard let handle = try? FileHandle(forReadingFrom: file), fstat(handle.fileDescriptor, &info) == 0 else {
@@ -307,9 +323,12 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
         if let only, only.dev != info.st_dev || only.ino != info.st_ino { return false }
         if let keep, gateKept > 0 {
             let now = CFAbsoluteTimeGetCurrent()
+            let current = Self.currentGateGeneration
             passedLock.withLock {
-                passed = passed.filter { now - $0.value.at < gateKept }
-                passed[keep] = Passed(real: file.path, type: type, dev: info.st_dev, ino: info.st_ino, at: now)
+                passed = passed.filter { $0.value.gen == current && now - $0.value.at < gateKept }
+                if gen == current {
+                    passed[keep] = Passed(real: file.path, type: type, dev: info.st_dev, ino: info.st_ino, at: now, gen: gen)
+                }
             }
         }
         let size = Int64(info.st_size)

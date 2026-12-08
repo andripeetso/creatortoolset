@@ -1,6 +1,6 @@
 import type { ServerKind } from "../../contracts/work";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { env } from "./env";
 
@@ -307,29 +307,79 @@ const pause = new Int32Array(new SharedArrayBuffer(4));
 /** How long a change waits for the other server's write, blocking this one meanwhile: a write takes milliseconds. */
 export const LOCK_WAIT_MS = 250;
 
+/**
+ * Atomically clears `lock` only when it is still stale: an O_EXCL reaper file serializes stale
+ * inspection across waiters, re-checking `ino` and `mtimeMs` guarantees a late waiter never clears
+ * a fresh lock created meanwhile, and renaming to a unique per-waiter path claims the stale file
+ * before unlinking it.
+ */
+export function clearStaleLock(lock: string, staleMs = LOCK_STALE_MS): boolean {
+  let initial: ReturnType<typeof statSync>;
+  try {
+    initial = statSync(lock);
+  } catch {
+    return false;
+  }
+  if (Date.now() - initial.mtimeMs <= staleMs) return false;
+
+  const reap = `${lock}.reap`;
+  let reapFd: number;
+  try {
+    reapFd = openSync(reap, "wx", 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    try {
+      if (Date.now() - statSync(reap).mtimeMs > staleMs) {
+        const dead = `${reap}.${process.pid}.${randomUUID()}`;
+        renameSync(reap, dead);
+        rmSync(dead, { force: true });
+      }
+    } catch { /* gone already */ }
+    return false;
+  }
+  const reapIno = fstatSync(reapFd).ino;
+  closeSync(reapFd);
+  try {
+    const current = statSync(lock);
+    if (current.ino !== initial.ino || Date.now() - current.mtimeMs <= staleMs) return false;
+    const claimed = `${lock}.stale.${process.pid}.${randomUUID()}`;
+    renameSync(lock, claimed);
+    rmSync(claimed, { force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (statSync(reap).ino === reapIno) rmSync(reap, { force: true });
+    } catch { /* gone already */ }
+  }
+}
+
 /** Runs `fn` holding DATA_DIR/clients.json.lock (made with O_EXCL), so a change by one server never undoes another's. */
 function locked<T>(fn: () => T): T {
   mkdirSync(env.dataDir, { recursive: true });
   const lock = `${file()}.lock`;
+  let lockIno = -1;
   for (let tries = 0; ; tries++) {
     try {
-      closeSync(openSync(lock, "wx", 0o600));
+      const fd = openSync(lock, "wx", 0o600);
+      lockIno = fstatSync(fd).ino;
+      closeSync(fd);
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       // a write takes milliseconds: a lock this old was left by a server that died holding it
-      // shortcut: two waiters can both clear one stale lock; fine while a holder dying mid-write is the only way to leave one
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) rmSync(lock, { force: true });
-      } catch { /* gone already */ }
+      const cleared = clearStaleLock(lock);
       if (tries * 5 >= LOCK_WAIT_MS) throw new Error("clients.json stayed locked");
-      Atomics.wait(pause, 0, 0, 5);
+      if (!cleared) Atomics.wait(pause, 0, 0, 5);
     }
   }
   try {
     return fn();
   } finally {
-    rmSync(lock, { force: true });
+    try {
+      if (statSync(lock).ino === lockIno) rmSync(lock, { force: true });
+    } catch { /* gone already */ }
   }
 }
 

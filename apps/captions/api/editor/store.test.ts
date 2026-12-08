@@ -121,6 +121,30 @@ describe("why a step failed, as a person reads it", () => {
       expect(plainWhy(printed)).toBeNull();
     expect(plainWhy(null)).toBeNull();
   });
+
+  it("checks structured StepError / stepErrorKind before falling back to legacy text detection", async () => {
+    const { StepError, stepErrorKind } = await import("./store");
+    // Explicit user error is surfaced even when it mentions a path or technical word that PRINTED would filter
+    const userErr = new StepError("Reconnect /Volumes/TinyShoot before exporting");
+    expect(stepErrorKind(userErr)).toBe("user");
+    expect(plainWhy(userErr)).toBe("Reconnect /Volumes/TinyShoot before exporting");
+
+    // Explicit internal error is hidden even when its text looks plain
+    const internalErr = new StepError("worker scratch queue reset", "internal");
+    expect(stepErrorKind(internalErr)).toBe("internal");
+    expect(plainWhy(internalErr)).toBeNull();
+
+    // Tagged object property works the same way; blank user message still yields null
+    expect(plainWhy({ message: "  Check /Volumes/Drive/clip.mov  ", stepErrorKind: "user" })).toBe("Check /Volumes/Drive/clip.mov");
+    expect(plainWhy({ message: "Looks clean", stepErrorKind: "internal" })).toBeNull();
+    expect(plainWhy(new StepError("   ", "user"))).toBeNull();
+
+    // Untyped Error instances and historical log strings fall back to legacy PRINTED detection
+    expect(stepErrorKind(new Error("Write the script first"))).toBeNull();
+    expect(plainWhy(new Error("Write the script first"))).toBe("Write the script first");
+    expect(plainWhy(new TypeError("Cannot read properties of undefined"))).toBeNull();
+    expect(stepErrorKind("legacy log string")).toBeNull();
+  });
 });
 
 describe("chat-picked AI on edits", () => {

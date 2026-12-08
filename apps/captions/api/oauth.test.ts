@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 process.env.DATA_DIR = mkdtempSync(path.join(tmpdir(), "oauth-"));
 process.env.APP_SECRET = "oauth-test-secret";
 
-const { createUser, findUser, newAiKey, newApiKey } = await import("./users");
+const { createUser, dropAiKey, findUser, newAiKey, newApiKey } = await import("./users");
 const { mintJobToken } = await import("./auth");
 const app = (await import("./boot")).default;
 const { LABELLED } = await import("./mcp");
@@ -231,6 +231,96 @@ it("a sign-in's key lasts 90 days, then the AI app is challenged to sign in agai
   const late = await mcp(`Bearer ${key}`);
   expect(late.status).toBe(401);
   expect(late.headers.get("www-authenticate")).toBeTruthy();
+});
+
+describe("OAuth refresh tokens", () => {
+  const refresh = (body: Record<string, string>, headers: Record<string, string> = {}) =>
+    app.request("/api/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+      body: new URLSearchParams({ grant_type: "refresh_token", ...body }),
+    });
+
+  it("advertises refresh_token, rotates access and refresh tokens cleanly, and revokes on replay or Settings removal", async () => {
+    const meta = (await (await app.request("/.well-known/oauth-authorization-server")).json()) as { grant_types_supported: string[] };
+    expect(meta.grant_types_supported).toEqual(["authorization_code", "refresh_token"]);
+
+    const reg = (await (await register({ client_name: "Rotating App", redirect_uris: [REDIRECT] })).json()) as {
+      client_id: string;
+      grant_types: string[];
+    };
+    expect(reg.grant_types).toEqual(["authorization_code", "refresh_token"]);
+
+    const otherReg = (await (await register({ client_name: "Other App", redirect_uris: [REDIRECT] })).json()) as { client_id: string };
+
+    const { code, verifier } = await allow(reg.client_id);
+    const first = (await (await token({ code, client_id: reg.client_id, code_verifier: verifier })).json()) as {
+      access_token: string;
+      token_type: string;
+      expires_in: number;
+      refresh_token: string;
+    };
+    expect(first.token_type).toBe("Bearer");
+    expect(first.expires_in).toBeGreaterThan(89 * 24 * 3600);
+    expect(first.refresh_token).toBeTruthy();
+    expect((await mcp(`Bearer ${first.access_token}`)).status).toBe(200);
+
+    // another client cannot use this refresh token
+    const wrongClient = await refresh({ client_id: otherReg.client_id, refresh_token: first.refresh_token });
+    expect(wrongClient.status).toBe(400);
+    expect(await wrongClient.json()).toEqual({ error: "invalid_grant" });
+
+    // even after the access token expires, the refresh token rotates both tokens
+    const owner = findUser("oauthowner")!;
+    const firstEntry = owner.aiKeys!.find((k) => k.name === "Rotating App" && k.oauth)!;
+    firstEntry.expires = Date.now() - 1;
+    expect((await mcp(`Bearer ${first.access_token}`)).status).toBe(401);
+
+    const rotatedRes = await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token });
+    expect(rotatedRes.status).toBe(200);
+    const second = (await rotatedRes.json()) as {
+      access_token: string;
+      token_type: string;
+      expires_in: number;
+      refresh_token: string;
+    };
+    expect(second.access_token).not.toBe(first.access_token);
+    expect(second.refresh_token).not.toBe(first.refresh_token);
+    expect(second.expires_in).toBeGreaterThan(89 * 24 * 3600);
+    expect((await mcp(`Bearer ${second.access_token}`)).status).toBe(200);
+    expect((await mcp(`Bearer ${first.access_token}`)).status).toBe(401);
+
+    // replaying the old refresh token is refused
+    const replay = await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token });
+    expect(replay.status).toBe(400);
+    expect(await replay.json()).toEqual({ error: "invalid_grant" });
+
+    // Remove in Settings → Headless access (dropAiKey) ends both the access token and the refresh token
+    const currentEntry = owner.aiKeys!.find((k) => k.name === "Rotating App" && k.oauth)!;
+    dropAiKey(owner, currentEntry.id);
+    expect((await mcp(`Bearer ${second.access_token}`)).status).toBe(401);
+    const afterRemove = await refresh({ client_id: reg.client_id, refresh_token: second.refresh_token });
+    expect(afterRemove.status).toBe(400);
+    expect(await afterRemove.json()).toEqual({ error: "invalid_grant" });
+
+    // non-expiring installed AI keys stay unaffected
+    const installed = newAiKey(owner, "Installed Permanent");
+    expect(owner.aiKeys!.find((k) => k.id === installed.id)?.expires).toBeUndefined();
+    expect((await mcp(`Bearer ${installed.key}`)).status).toBe(200);
+  });
+
+  it("requires client_secret on refresh_token for confidential clients", async () => {
+    const reg = (await (await register({ client_name: "Secret Refresh", redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post" })).json()) as {
+      client_id: string;
+      client_secret: string;
+    };
+    const { code, verifier } = await allow(reg.client_id);
+    const first = (await (await token({ code, client_id: reg.client_id, client_secret: reg.client_secret, code_verifier: verifier })).json()) as {
+      refresh_token: string;
+    };
+    expect((await refresh({ client_id: reg.client_id, refresh_token: first.refresh_token })).status).toBe(401);
+    expect((await refresh({ client_id: reg.client_id, client_secret: reg.client_secret, refresh_token: first.refresh_token })).status).toBe(200);
+  });
 });
 
 describe("MCP tool labels", () => {

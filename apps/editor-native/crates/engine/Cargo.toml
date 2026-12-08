@@ -48,6 +48,10 @@ craft-docpath = { workspace = true }
 web-time = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 
+# Safe directory-handle I/O (`openat`/`mkdirat`/`renameat` with `O_NOFOLLOW`) for `private_temp_dir`.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
+
 [dev-dependencies]
 filmcraft-testkit = { workspace = true }
 tempfile = "3"

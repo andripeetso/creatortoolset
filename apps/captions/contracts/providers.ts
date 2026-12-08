@@ -261,6 +261,8 @@ export interface Machine {
   gpuFreeGb?: number;
   /** the disks it keeps files on: its system disk, external drives, network shares (with the machine they live on) */
   disks?: Disk[];
+  /** true when a reporter explicitly reports zero disks so stale disk records are cleared rather than preserved */
+  disksCleared?: boolean;
   /**
    * its Cache folder (Settings → Storage › This computer): where it keeps disposable working files shared by every
    * workspace, the AI Editor worker's work folder among them. "": none (its own defaults on the internal disk); absent:
@@ -324,6 +326,7 @@ export function parseMachine(v: unknown): Machine | undefined {
     return [out];
   });
   if (disks.length) m.disks = disks;
+  if (o.disksCleared === true && !disks.length) m.disksCleared = true;
   const cache = o.cacheFolder;
   if (cache === "" || (typeof cache === "string" && cache.startsWith("/") && cache.length <= 300 && !cache.split("/").includes(".."))) m.cacheFolder = cache;
   // only with the folder it describes: never a flag kept beside another report's folder

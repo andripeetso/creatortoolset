@@ -487,6 +487,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
         UserDefaults.standard.removeObject(forKey: profileKey)
         UserDefaults.standard.removeObject(forKey: providerKey)
         UserDefaults.standard.set(true, forKey: endedKey)
+        ProjectScheme.invalidateGateCache()
     }
 
     /// The stored token. One from an app before binding is bound to this Mac's key first, quietly, once a launch.
@@ -524,6 +525,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
         UserDefaults.standard.removeObject(forKey: profileKey)
         UserDefaults.standard.removeObject(forKey: providerKey)
         UserDefaults.standard.removeObject(forKey: endedKey)
+        ProjectScheme.invalidateGateCache()
         if let old {
             await leaving(old, nil)
             // the account server forgets the token too (best effort: offline, it is still gone from this Mac)

@@ -23,7 +23,8 @@ import {
   verifySharePassword,
 } from "./lib/share-auth";
 import { announce } from "./lib/sync";
-import { freeBytes, shortOfReserve } from "./lib/uploads";
+import { freeBytes } from "./lib/uploads";
+import { reserveUpload } from "./lib/upload-reserve";
 import { buildAnswerPrompt, listComments, type AnswerMessage, type AnswersFile } from "./lib/workshop/answers";
 import { inSlideOrder, storedZip, type Delivery } from "./lib/workshop/deliveries";
 import { docToMarkdown } from "./lib/workshop/doc";
@@ -467,44 +468,72 @@ export function createWorkshopShareApp(deps: WorkshopShareDeps): Hono<{ Variable
     const length = Number(c.req.header("content-length") ?? "0");
     if (!length) return c.json({ error: "Send the file as the request body" }, 411);
     if (length > DELIVERY_MAX) return c.json({ error: "A file can be up to 2 GB" }, 413);
-    const held = share.deliveries ?? [];
-    if (held.length >= DELIVERIES_MAX_FILES) return c.json({ error: `A share takes up to ${DELIVERIES_MAX_FILES} files` }, 413);
-    if (held.reduce((n, d) => n + d.size, 0) + length > DELIVERIES_MAX_BYTES) return c.json({ error: `This share is full (${DELIVERIES_MAX_BYTES / 1024 ** 3} GB)` }, 413);
+    const free = await freeBytes(env.dataDir);
+    const reserved = await chained("shares", async () => {
+      const current = (await readShares())[token];
+      if (!current) return { status: 404 as const, body: { error: "Not found" } };
+      const held = current.deliveries ?? [];
+      const guard = reserveUpload({
+        diskKey: env.dataDir,
+        bytes: length,
+        freeBytes: free,
+        quota: {
+          key: `workshop-share:${token}`,
+          currentCount: held.length,
+          maxCount: DELIVERIES_MAX_FILES,
+          currentBytes: held.reduce((n, d) => n + d.size, 0),
+          maxBytes: DELIVERIES_MAX_BYTES,
+        },
+      });
+      if (!guard.ok) {
+        if (guard.reason === "max_files") return { status: 413 as const, body: { error: `A share takes up to ${DELIVERIES_MAX_FILES} files` } };
+        if (guard.reason === "max_bytes") return { status: 413 as const, body: { error: `This share is full (${DELIVERIES_MAX_BYTES / 1024 ** 3} GB)` } };
+        return { status: 507 as const, body: { error: "Not enough free disk space for this file", code: "disk_reserve" } };
+      }
+      return { ok: true as const, release: guard.release };
+    });
+    if (!("ok" in reserved) || !reserved.release) return c.json("body" in reserved ? reserved.body : { error: "Upload reservation failed" }, "status" in reserved ? reserved.status : 500);
+    const release = reserved.release;
     const id = randomUUID();
     const name = cleanName(c.req.query("name") ?? "file");
     const dir = deliveryDir(meta.id, id);
-    // shortcut: two uploads started together each see the same count and free space; the caps are floors, not locks
-    if (shortOfReserve(await freeBytes(env.dataDir), length)) return c.json({ error: "Not enough free disk space for this file", code: "disk_reserve" }, 507);
-    await mkdir(dir, { recursive: true });
-    let size = 0;
-    const count = new Transform({
-      transform(chunk: Buffer, _enc, done) {
-        size += chunk.length;
-        done(size > DELIVERY_MAX ? new Error("A file can be up to 2 GB") : null, chunk);
-      },
-    });
+    let live: WorkshopShare | null = null;
+    let item!: Delivery;
     try {
-      await pipeline(Readable.fromWeb(c.req.raw.body as never), count, createWriteStream(path.join(dir, name)));
-    } catch (e) {
-      await rm(dir, { recursive: true, force: true });
-      return c.json({ error: errorMessage(e) }, 400);
+      await mkdir(dir, { recursive: true });
+      let size = 0;
+      const count = new Transform({
+        transform(chunk: Buffer, _enc, done) {
+          size += chunk.length;
+          done(size > DELIVERY_MAX ? new Error("A file can be up to 2 GB") : null, chunk);
+        },
+      });
+      try {
+        await pipeline(Readable.fromWeb(c.req.raw.body as never), count, createWriteStream(path.join(dir, name)));
+      } catch (e) {
+        await rm(dir, { recursive: true, force: true });
+        return c.json({ error: errorMessage(e) }, 400);
+      }
+      const by = (c.req.query("by") ?? "").trim().slice(0, 60);
+      const note = (c.req.query("note") ?? "").trim().slice(0, 500);
+      item = { id, name, size, type: c.req.header("content-type") ?? "application/octet-stream", ...(by ? { by } : {}), ...(note ? { note } : {}), at: Date.now() };
+      live = await chained("shares", async () => {
+        const shares = await readShares();
+        const current = shares[token];
+        if (!current) return null;
+        current.deliveries = [...(current.deliveries ?? []), item];
+        await writeJsonAtomic(SHARES_FILE, shares);
+        release();
+        return current;
+      });
+      if (!live) {
+        await rm(dir, { recursive: true, force: true });
+        return c.json({ error: "Not found" }, 404);
+      }
+    } finally {
+      release();
     }
-    const by = (c.req.query("by") ?? "").trim().slice(0, 60);
-    const note = (c.req.query("note") ?? "").trim().slice(0, 500);
-    const item = { id, name, size, type: c.req.header("content-type") ?? "application/octet-stream", ...(by ? { by } : {}), ...(note ? { note } : {}), at: Date.now() };
-    const live = await chained("shares", async () => {
-      const shares = await readShares();
-      const current = shares[token];
-      if (!current) return null;
-      current.deliveries = [...(current.deliveries ?? []), item];
-      await writeJsonAtomic(SHARES_FILE, shares);
-      return current;
-    });
-    if (!live) {
-      await rm(dir, { recursive: true, force: true });
-      return c.json({ error: "Not found" }, 404);
-    }
-    await notifyWorkshopOwner(share.owner, { kind: "delivered", by: by || "A freelancer", name: meta.title || share.title, text: name, href: `/workshop/sessions/${meta.id}`, ref: meta.id, workspace: meta.projectId });
+    await notifyWorkshopOwner(share.owner, { kind: "delivered", by: item.by || "A freelancer", name: meta.title || share.title, text: name, href: `/workshop/sessions/${meta.id}`, ref: meta.id, workspace: meta.projectId });
     announce(share.owner, "workshop", null, undefined, meta.projectId);
     if (live.progress?.state === "done") sendDeliveriesToFinals(token);
     return c.json(item);

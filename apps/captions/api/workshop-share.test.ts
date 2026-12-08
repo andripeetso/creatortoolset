@@ -183,6 +183,70 @@ describe("Workshop share progress and uploads", () => {
     }
   });
 
+  it("prevents concurrent delivery uploads from racing past the file-count or byte caps", async () => {
+    const token = await makeAll();
+    const seed = (deliveries: Array<{ size: number }>) => {
+      const shares = JSON.parse(readFileSync(sharesFile, "utf8")) as Shares;
+      shares[token]!.deliveries = deliveries.map((d, i) => ({ id: `x${i}`, name: `f${i}`, type: "text/plain", at: 1, ...d }) as never);
+      writeFileSync(sharesFile, JSON.stringify(shares));
+    };
+    const gatedUpload = (name: string, length: number) => {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      let started!: () => void;
+      const reading = new Promise<void>((r) => (started = r));
+      const body = new ReadableStream<Uint8Array>(
+        {
+          async pull(ctrl) {
+            started();
+            await gate;
+            ctrl.enqueue(new TextEncoder().encode("x"));
+            ctrl.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const req = app.request(`/api/workshop-share/${token}/deliveries?name=${name}`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", "Content-Length": String(length) },
+        body,
+        duplex: "half",
+      } as RequestInit);
+      return { req, reading, release };
+    };
+    process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    try {
+      // 99 existing files: first upload starts streaming, second concurrent upload must get 413
+      seed(Array.from({ length: 99 }, () => ({ size: 1 })));
+      const first = gatedUpload("last.txt", 1);
+      await first.reading;
+      const second = await app.request(`/api/workshop-share/${token}/deliveries?name=over.txt`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", "Content-Length": "1" },
+        body: "x",
+      });
+      expect(second.status).toBe(413);
+      first.release();
+      expect((await first.req).status).toBe(200);
+      expect((JSON.parse(readFileSync(sharesFile, "utf8")) as Shares)[token]!.deliveries).toHaveLength(100);
+
+      // Byte cap: 20 GB - 10 bytes used; two 8-byte uploads concurrently => second must get 413
+      seed([{ size: 20 * 1024 ** 3 - 10 }]);
+      const firstBytes = gatedUpload("fit.txt", 8);
+      await firstBytes.reading;
+      const overBytes = await app.request(`/api/workshop-share/${token}/deliveries?name=over-bytes.txt`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain", "Content-Length": "8" },
+        body: "12345678",
+      });
+      expect(overBytes.status).toBe(413);
+      firstBytes.release();
+      expect((await firstBytes.req).status).toBe(200);
+    } finally {
+      delete process.env.LIBRARY_DISK_RESERVE_GB;
+    }
+  });
+
   it("serializes parallel delivery uploads and progress updates without dropping entries", async () => {
     const token = await makeAll();
     const shares = JSON.parse(readFileSync(sharesFile, "utf8")) as Shares;

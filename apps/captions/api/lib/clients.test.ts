@@ -226,6 +226,99 @@ describe("two servers on one file (the no-downtime swap)", () => {
     }
   });
 
+  it("stale-lock takeover is atomic: at most one waiter clears a stale lock and a fresh lock is never removed", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const { pathToFileURL } = await import("node:url");
+    const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-stale-"));
+    try {
+      const lock = path.join(scratch, "clients.json.lock");
+      const reap = `${lock}.reap`;
+      const old = (Date.now() - c.LOCK_STALE_MS - 1000) / 1000;
+
+      // Fresh lock is never cleared
+      writeFileSync(lock, "");
+      expect(c.clearStaleLock(lock)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+
+      // While another waiter holds `.reap`, a concurrent waiter leaves the lock untouched
+      utimesSync(lock, old, old);
+      writeFileSync(reap, "");
+      expect(c.clearStaleLock(lock)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+
+      // A stale `.reap` left by a dead waiter is cleaned up so a later attempt can clear the stale lock
+      utimesSync(reap, old, old);
+      expect(c.clearStaleLock(lock)).toBe(false);
+      expect(existsSync(reap)).toBe(false);
+      expect(c.clearStaleLock(lock)).toBe(true);
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(reap)).toBe(false);
+
+      // Concurrent worker threads racing on the exact same stale lock:
+      // 1) Exactly one worker clears the stale lock via clearStaleLock
+      writeFileSync(lock, "");
+      utimesSync(lock, old, old);
+      const clientsUrl = pathToFileURL(path.resolve(import.meta.dirname, "clients.ts")).href;
+      const barrier = new Int32Array(new SharedArrayBuffer(4));
+      const count = 4;
+      const workerCode = `
+        import { parentPort, workerData } from "node:worker_threads";
+        const { register } = await import(workerData.tsxApiUrl);
+        register();
+        process.env.DATA_DIR = workerData.dir;
+        const mod = await import(workerData.clientsUrl);
+        const view = new Int32Array(workerData.barrier);
+        Atomics.add(view, 0, 1);
+        while (Atomics.load(view, 0) < workerData.count) { /* spin to synchronize start */ }
+        if (workerData.mode === "clear") {
+          parentPort.postMessage(mod.clearStaleLock(workerData.lock));
+        } else {
+          const g = mod.createGrant({ kind: "pairing", subject: "admin", scopes: ["read"], label: workerData.label });
+          parentPort.postMessage(g.link.id);
+        }
+      `;
+      const { createRequire } = await import("node:module");
+      const tsxApiUrl = pathToFileURL(createRequire(import.meta.url).resolve("tsx/esm/api")).href;
+      const runWorker = (workerData: Record<string, unknown>) =>
+        new Promise<unknown>((resolve, reject) => {
+          const w = new Worker(workerCode, {
+            eval: true,
+            workerData: { ...workerData, tsxApiUrl },
+          });
+          w.on("message", resolve);
+          w.on("error", reject);
+          w.on("exit", (code) => {
+            if (code !== 0) reject(new Error(`worker exited ${code}`));
+          });
+        });
+
+      const clearedResults = (await Promise.all(
+        Array.from({ length: count }, () =>
+          runWorker({ dir: scratch, clientsUrl, barrier: barrier.buffer, count, lock, mode: "clear" }),
+        ),
+      )) as boolean[];
+      expect(clearedResults.filter(Boolean)).toHaveLength(1);
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(reap)).toBe(false);
+
+      // 2) Concurrent createGrant calls racing on a stale lock preserve all writes without lost updates
+      writeFileSync(lock, "");
+      utimesSync(lock, old, old);
+      const barrier2 = new Int32Array(new SharedArrayBuffer(4));
+      const grantIds = (await Promise.all(
+        Array.from({ length: count }, (_, i) =>
+          runWorker({ dir: scratch, clientsUrl, barrier: barrier2.buffer, count, lock, mode: "grant", label: `w-${i}` }),
+        ),
+      )) as string[];
+      const saved = JSON.parse(readFileSync(path.join(scratch, "clients.json"), "utf8")) as { grants: { id: string }[] };
+      expect(saved.grants.map((g) => g.id).sort()).toEqual([...grantIds].sort());
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(reap)).toBe(false);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   it("an account's password change, sign-out or deletion signs out all its devices and drops its codes", () => {
     const mine = c.issueSession({ subject: "tiny-only", scopes: ["read"], client: { deviceType: "mobile" } });
     const other = c.issueSession({ subject: "admin", scopes: ["read"], client: { deviceType: "mobile" } });

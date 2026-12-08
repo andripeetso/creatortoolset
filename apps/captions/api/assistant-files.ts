@@ -7,7 +7,8 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
 import { env } from "./lib/env";
-import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, partsStatus, readUploadState, receivedParts, receivePart, shortOfReserve, startUpload } from "./lib/uploads";
+import { assembleParts, freeBytes, MAX_UPLOAD_BYTES, PART_SIZE, partCount, partsStatus, readUploadState, receivedParts, receivePart, startUpload } from "./lib/uploads";
+import { reserveUpload } from "./lib/upload-reserve";
 import { mayChange, mayUse, type SessionUser } from "./users";
 import { notesFromFile } from "./clips";
 import { probe } from "./library/media/probe";
@@ -96,14 +97,18 @@ assistantFilesApp.post("/", async (c) => {
   const mime = (typeof b?.mime === "string" ? b.mime : "").slice(0, 80);
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) return c.json({ error: "Invalid size" }, 400);
   if (!isMedia(mime, name)) return c.json({ error: `${name} isn't a video or a recording` }, 400);
-  // shortcut: uploads started together each see the same free space; the reserve is a floor, not a lock
-  if (shortOfReserve(await freeBytes(env.dataDir), size)) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
-  await sweep(user.username);
-  const id = randomUUID();
-  // the type it is kept and later served under: a footage type, else the name's (never what an upload claims, e.g. text/html)
-  const type = /^(video|audio)\/[\w.+-]+$/.test(mime) ? mime : mimeOf(name);
-  await startUpload(path.join(dirOf(user.username, id), "parts"), { total: size, partSize: PART_SIZE, name, mime: type, owner: user.username });
-  return c.json({ id, partSize: PART_SIZE });
+  const reserve = reserveUpload({ diskKey: env.dataDir, bytes: size, freeBytes: await freeBytes(env.dataDir) });
+  if (!reserve.ok) return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
+  try {
+    await sweep(user.username);
+    const id = randomUUID();
+    // the type it is kept and later served under: a footage type, else the name's (never what an upload claims, e.g. text/html)
+    const type = /^(video|audio)\/[\w.+-]+$/.test(mime) ? mime : mimeOf(name);
+    await startUpload(path.join(dirOf(user.username, id), "parts"), { total: size, partSize: PART_SIZE, name, mime: type, owner: user.username });
+    return c.json({ id, partSize: PART_SIZE });
+  } finally {
+    reserve.release();
+  }
 });
 
 /** The X on a file: its upload stops being kept, parts or the finished file (own account only). */

@@ -297,7 +297,13 @@ enum ProxyCache {
     }
 
     static func remember(_ account: String?, for server: URL) {
-        lock.withLock { accounts[key(server)] = account }
+        let changed = lock.withLock {
+            let k = key(server)
+            let prev = accounts[k]
+            accounts[k] = account
+            return prev != account
+        }
+        if changed { ProjectScheme.invalidateGateCache() }
     }
 
     /// The window's account on `site`'s server, asked of the server and remembered; when the server doesn't answer

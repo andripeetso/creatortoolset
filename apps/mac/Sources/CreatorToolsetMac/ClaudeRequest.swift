@@ -871,6 +871,34 @@ func grokArguments(cwd: String, model: String, effort: String, system: String, w
     return args
 }
 
+/// Oldest Grok CLI version measured with `--deny` and `--tools` (1.0.4 and 1.0.77).
+let grokMinVersion = (1, 0, 4)
+
+/// Whether a `grok --version` output names a version at least `grokMinVersion`.
+func grokVersionSupported(_ output: String) -> Bool {
+    let parts = versionNumbers(output)
+    guard parts.count >= 2 else { return false }
+    let v = (parts[0], parts[1], parts.count >= 3 ? parts[2] : 0)
+    return v >= grokMinVersion
+}
+
+/// Whether this Grok CLI is at least `grokMinVersion` (`grok --version`); an older one is not run (grokAnswer), since
+/// its deny rules and tool switches were measured from 1.0.4 on. Asked once per program file and mtime. nil: the ask
+/// got no answer (a busy Mac), which is not remembered and not "too old".
+func grokSupportsRules(_ cli: String) -> Bool? {
+    let key = cli + "@" + "\((try? FileManager.default.attributesOfItem(atPath: realPath(cli)))?[.modificationDate] ?? "")"
+    if let known = grokVersionLock.withLock({ grokVersionCLIs[key] }) { return known }
+    guard let version = runQuick(cli, ["--version"], seconds: 15) else { return nil }
+    let ok = grokVersionSupported(version)
+    grokVersionLock.withLock { grokVersionCLIs[key] = ok }
+    return ok
+}
+
+/// What a Grok CLI too old for our deny rules is answered with.
+let grokTooOld = "The Grok on this Mac is too old to run here. Update it."
+private let grokVersionLock = NSLock()
+private var grokVersionCLIs: [String: Bool] = [:]
+
 /// Gemini's sign-in for every run: its Google-account sign-in when the person's settings name no method. The app's own Google
 /// sign-in (`gemini --acp`'s authenticate) can leave the login file but no chosen method, and then every run stopped at
 /// "Please set an Auth method"; Gemini reads the method from GOOGLE_GENAI_USE_GCA then (before any API key). With NO_BROWSER a

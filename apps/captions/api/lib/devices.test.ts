@@ -95,6 +95,47 @@ describe("saveReport disks", () => {
     saveReport(device.id, report(5));
     expect(reportOf(device.id)?.machine?.cacheFolder).toBe("");
   });
+
+  it("clears stale disks when disksCleared is true while keeping existing safety when omitted", async () => {
+    const { parseMachine } = await import("../../contracts/providers");
+    const { noteMachine } = await import("./devices");
+    const { currentSeq } = await import("./sync");
+    const { device } = pairDevice("tinyacrobatics", "Tiny Explicit Clear");
+    const disk = { name: "NAS", path: "/Volumes/NAS", freeGb: 100, network: true as const };
+
+    saveReport(device.id, { at: 1, drivers: [], homes: [], machine: parseMachine({ cpus: 8, memGb: 16, disks: [disk] }) });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([disk]);
+
+    // An empty list without disksCleared through parseMachine preserves existing disks (secondary reporter safety)
+    saveReport(device.id, { at: 2, drivers: [], homes: [], machine: parseMachine({ cpus: 8, memGb: 16, disks: [] }) });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([disk]);
+
+    // disksCleared: false also preserves prior disks
+    saveReport(device.id, { at: 3, drivers: [], homes: [], machine: { cpus: 8, memGb: 16, disksCleared: false } });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([disk]);
+
+    // disksCleared: true with a non-empty disk list keeps the reported disks
+    saveReport(device.id, { at: 4, drivers: [], homes: [], machine: { cpus: 8, memGb: 16, disks: [disk], disksCleared: true } });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([disk]);
+    expect(reportOf(device.id)?.machine?.disksCleared).toBeUndefined();
+
+    // Explicit disksCleared: true through parseMachine clears stale disks and notifies share change
+    const seqBefore = currentSeq();
+    const parsedClear = parseMachine({ cpus: 8, memGb: 16, disks: [], disksCleared: true });
+    expect(parsedClear?.disksCleared).toBe(true);
+    saveReport(device.id, { at: 5, drivers: [], homes: [], machine: parsedClear });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([]);
+    expect(reportOf(device.id)?.machine?.disksCleared).toBeUndefined();
+    expect(currentSeq()).toBeGreaterThan(seqBefore);
+
+    // noteMachine also respects disksCleared: true when clearing stale disks
+    saveReport(device.id, { at: 6, drivers: [], homes: [], machine: { cpus: 8, memGb: 16, disks: [disk] } });
+    noteMachine(device.id, { cpus: 8, memGb: 16 });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([disk]);
+    noteMachine(device.id, { cpus: 8, memGb: 16, disksCleared: true });
+    expect(reportOf(device.id)?.machine?.disks).toEqual([]);
+    expect(reportOf(device.id)?.machine?.disksCleared).toBeUndefined();
+  });
 });
 
 // Disks are the owner's: another account that sees the Mac (an admin, for a workspace or another admin's Mac) gets none.

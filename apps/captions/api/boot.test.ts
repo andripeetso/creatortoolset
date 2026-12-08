@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
-import app, { cookieSiteWrites, ownFailure, readOnlyFor, TOOL_GATES } from "./boot";
+import app, { cookieSiteWrites, isReadRequest, ownFailure, READ_POSTS, readOnlyFor, TOOL_GATES } from "./boot";
 import { env } from "./lib/env";
 import type { SessionUser, Tool } from "./users";
 
@@ -30,6 +30,29 @@ describe("readOnlyFor: an app set to Read refuses writes, AI keys included", () 
     expect(TOOL_GATES.find(([p]) => p === "/api/folders/design")?.[1]).toEqual(["design"]);
     expect(readOnlyFor(account(["workshop"]), "POST", "/api/workshop-share/abc/answers/refresh")).toBe("workshop");
     expect(readOnlyFor(account(["workshop"]), "GET", "/api/workshop-share/abc")).toBeNull();
+  });
+
+  it("allows explicitly listed READ_POSTS in read-only and view-only mode without weakening write protection", () => {
+    const viewOnly: SessionUser = { username: "ana", role: "admin", cloud: true, off: [], viewOnly: true };
+    // built-in READ_POSTS: NLE bridge wait/reply POSTs pass the mount gate (handler checks write permission for kind=run)
+    expect(isReadRequest("POST", "/api/editor/nle/wait")).toBe(true);
+    expect(isReadRequest("POST", "/api/editor/nle/reply")).toBe(true);
+    expect(readOnlyFor(account(["editor"]), "POST", "/api/editor/nle/wait")).toBeNull();
+    expect(readOnlyFor(viewOnly, "POST", "/api/editor/nle/reply")).toBeNull();
+    // non-POST methods are still blocked even on an allowlisted path
+    expect(isReadRequest("DELETE", "/api/editor/nle/wait")).toBe(false);
+    expect(readOnlyFor(account(["editor"]), "DELETE", "/api/editor/nle/wait")).toBe("editor");
+    expect(readOnlyFor(account(["editor"]), "PATCH", "/api/editor/nle/reply")).toBe("editor");
+    // unlisted POSTs stay refused in read-only / view-only mode
+    expect(readOnlyFor(account(["editor"]), "POST", "/api/editor")).toBe("editor");
+    expect(readOnlyFor(account(["media"]), "POST", "/api/library/lib_1/collections")).toBe("media");
+    expect(readOnlyFor(viewOnly, "POST", "/api/library/lib_1/collections")).toBe("media");
+    // an explicitly allowlisted read-only POST (e.g. a search) passes for POST only, while other writes remain refused
+    const customAllowlist = [...READ_POSTS, /^\/api\/library\/[^/]+\/search$/];
+    expect(readOnlyFor(account(["media"]), "POST", "/api/library/lib_1/search", null, customAllowlist)).toBeNull();
+    expect(readOnlyFor(viewOnly, "POST", "/api/library/lib_1/search", null, customAllowlist)).toBeNull();
+    expect(readOnlyFor(account(["media"]), "DELETE", "/api/library/lib_1/search", null, customAllowlist)).toBe("media");
+    expect(readOnlyFor(account(["media"]), "POST", "/api/library/lib_1/collections", null, customAllowlist)).toBe("media");
   });
 });
 

@@ -1133,20 +1133,55 @@ interface JobDbRow {
   error: string | null;
 }
 
-// What a program printed, not a line a step wrote for a person: more than one line, a file path, a system or JavaScript
-// error's name, an encoder's and SQLite's own words.
-// shortcut: told by its looks; give the steps an error type for their own lines when one of those is taken for this
+export type StepErrorKind = "user" | "internal";
+
+export type StepErrorInput =
+  | string
+  | Error
+  | { message?: string | null; stepErrorKind?: StepErrorKind }
+  | null
+  | undefined;
+
+/**
+ * A step error with an explicit audience:
+ * - `"user"`: written for a person to read (always returned by `plainWhy`).
+ * - `"internal"`: program/runtime detail kept for logs only (always hidden by `plainWhy`).
+ */
+export class StepError extends Error {
+  readonly stepErrorKind: StepErrorKind;
+
+  constructor(message: string, kind: StepErrorKind = "user", options?: ErrorOptions) {
+    super(message, options);
+    this.name = "StepError";
+    this.stepErrorKind = kind;
+  }
+}
+
+/** Returns the structured error kind when present on an error object, or null for untyped errors/logs. */
+export function stepErrorKind(error: StepErrorInput): StepErrorKind | null {
+  if (!error || typeof error !== "object") return null;
+  const kind = (error as { stepErrorKind?: unknown }).stepErrorKind;
+  return kind === "user" || kind === "internal" ? kind : null;
+}
+
+// Legacy fallback for untyped errors and historical job logs: detects program output (multiple lines, file paths,
+// system/JS error names, encoder/SQLite diagnostics) rather than a user-facing line.
 const PRINTED =
   /\n|(^|[\s'"(:=])(\/|[A-Za-z]:\\)[\w.-]+[/\\]|\bE(NOENT|ACCES|PERM|EXIST|NOSPC|PIPE|CONN\w+|TIMEDOUT|MFILE|BUSY|ISDIR|NOTDIR|IO)\b|\b[A-Z][A-Za-z]*(Error|Exception)\b|SQLITE_|\[[^\]]* @ 0x|^\[|Unexpected (token|end|identifier)|Cannot read propert|is not (a function|iterable|defined|valid JSON)|constraint failed|database is locked|fetch failed|exited( with)?( code)? \d|Invalid (data|argument)|Conversion failed|Error (opening|while|initializing)|Unknown encoder|No such filter|does not contain any stream|Could not write header|Too many packets buffered|Broken pipe|moov atom not found/;
 
 /**
- * Why a step failed, as a person may read it: the line the step wrote for them, or null for what a program printed
- * (an encoder's lines, a path, a JavaScript error). That stays in the job's row for the log; the page and the chat say only
- * that the step failed.
+ * Why a step failed, as a person may read it: checks structured `stepErrorKind` first, then falls back to legacy
+ * text detection for untyped errors and historical rows. Program output stays in the job's row for the log; the page
+ * and chat say only that the step failed.
  */
-export function plainWhy(error: string | null | undefined): string | null {
-  const s = error?.trim();
-  return s && !PRINTED.test(s) ? s : null;
+export function plainWhy(error: StepErrorInput): string | null {
+  const kind = stepErrorKind(error);
+  const raw = typeof error === "string" ? error : error && typeof error === "object" ? error.message : null;
+  const s = raw?.trim();
+  if (!s) return null;
+  if (kind === "user") return s;
+  if (kind === "internal") return null;
+  return !PRINTED.test(s) ? s : null;
 }
 
 export function jobsOf(id: string): EditJob[] {

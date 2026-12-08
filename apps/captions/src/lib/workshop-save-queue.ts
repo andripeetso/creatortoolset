@@ -1,0 +1,63 @@
+/**
+ * Per-piece sequential save queue: concurrent saves for the same document run one at a time,
+ * so each save waits for the previous save to finish and advance its `base` before sending.
+ * Saves for different pieces run independently.
+ */
+export interface PieceSaveQueue {
+  /** Enqueues `run` behind any in-flight or queued save for `docId`. */
+  enqueue(docId: string, run: () => Promise<boolean>): Promise<boolean>;
+  /** Number of queued + in-flight saves for `docId`. */
+  pendingCount(docId: string): number;
+  /** Total queued + in-flight saves across all pieces. */
+  totalPending(): number;
+  /** Resolves once all currently queued saves for `docId` (or all pieces) have settled. */
+  whenIdle(docId?: string): Promise<boolean>;
+}
+
+export function createPieceSaveQueue(): PieceSaveQueue {
+  const tails = new Map<string, Promise<boolean>>();
+  const counts = new Map<string, number>();
+
+  const enqueue = (docId: string, run: () => Promise<boolean>): Promise<boolean> => {
+    counts.set(docId, (counts.get(docId) ?? 0) + 1);
+    const prev = tails.get(docId);
+    const started = prev
+      ? prev.catch(() => false).then(() => run())
+      : new Promise<boolean>((resolve, reject) => {
+          try {
+            run().then(resolve, reject);
+          } catch (e) {
+            reject(e);
+          }
+        });
+    const next = started.finally(() => {
+      const left = (counts.get(docId) ?? 1) - 1;
+      if (left <= 0) counts.delete(docId);
+      else counts.set(docId, left);
+      if (tails.get(docId) === next) tails.delete(docId);
+    });
+    tails.set(docId, next);
+    return next;
+  };
+
+  const pendingCount = (docId: string): number => counts.get(docId) ?? 0;
+
+  const totalPending = (): number => {
+    let total = 0;
+    for (const n of counts.values()) total += n;
+    return total;
+  };
+
+  const whenIdle = async (docId?: string): Promise<boolean> => {
+    if (docId !== undefined) {
+      const tail = tails.get(docId);
+      return tail ? tail : true;
+    }
+    const active = [...tails.values()];
+    if (!active.length) return true;
+    const results = await Promise.all(active);
+    return results.every(Boolean);
+  };
+
+  return { enqueue, pendingCount, totalPending, whenIdle };
+}

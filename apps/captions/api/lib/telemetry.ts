@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { arch, homedir, platform } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -48,6 +48,7 @@ const PAGES = new Set([
 export const telemetryBuild = () => process.env.CT_CHANNEL === "release" && process.env.CT_TELEMETRY !== "0";
 const offFile = () => path.join(env.dataDir, "no-ping");
 const crashFile = () => path.join(env.dataDir, "crash-pending.json");
+const eventsFile = () => path.join(env.dataDir, "events-pending.json");
 export const telemetryOn = () => telemetryBuild() && !existsSync(offFile());
 export const pingUrl = () => (process.env.CT_PING_URL || "https://creatortoolset.com/api/ping").replace(/\/$/, "");
 
@@ -136,7 +137,7 @@ export async function sendCheckin(): Promise<void> {
   if (sent !== "retry") return;
   putBackFailureCounts(took.failed);
   for (const [k, n] of Object.entries(took.actions)) actions[k] = (actions[k] ?? 0) + n;
-  used = took.used; // shortcut: what came in while this one was on its way is dropped; merge if it matters
+  mergeUsed(took.used);
   opened += took.opened; // not delivered: they go with the next one
   for (const [k, n] of Object.entries(took.pages)) pages[k] = (pages[k] ?? 0) + n;
 }
@@ -144,17 +145,62 @@ export async function sendCheckin(): Promise<void> {
 /* ---- events: one row per thing done, sent in batches ---- */
 
 type Props = Record<string, string | number | boolean>;
+type TelemetryEvent = { name: string; at: number; props: Props };
 const EVENTS_MAX = 1000;
 const EVENTS_MS = 5 * 60_000;
 const BATCH = 200;
-// shortcut: events wait in memory, so a quit loses up to 15 minutes of them; keep them on disk if the counts look low
-let events: Array<{ name: string; at: number; props: Props }> = [];
+let events: TelemetryEvent[] = [];
+let loadedPending = false;
+
+function isTelemetryEvent(v: unknown): v is TelemetryEvent {
+  if (!v || typeof v !== "object") return false;
+  const e = v as Record<string, unknown>;
+  return typeof e.name === "string" && typeof e.at === "number" && Number.isFinite(e.at) && !!e.props && typeof e.props === "object" && !Array.isArray(e.props);
+}
+
+function savePendingEvents(): void {
+  try {
+    const file = eventsFile();
+    if (events.length === 0) {
+      rmSync(file, { force: true });
+      return;
+    }
+    mkdirSync(env.dataDir, { recursive: true });
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, JSON.stringify(events));
+    renameSync(tmp, file);
+  } catch {
+    // disk full or unavailable: events remain in memory for this run
+  }
+}
+
+/** Loads any pending events spooled in DATA_DIR from an earlier run so restarts do not drop them. */
+export function loadPendingEvents(): number {
+  const file = eventsFile();
+  if (!existsSync(file)) return 0;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf-8"));
+    if (!Array.isArray(parsed)) {
+      rmSync(file, { force: true });
+      return 0;
+    }
+    const loaded = parsed.filter(isTelemetryEvent);
+    if (loaded.length > 0) events = [...loaded, ...events].slice(0, EVENTS_MAX);
+    return loaded.length;
+  } catch {
+    rmSync(file, { force: true });
+    return 0;
+  }
+}
 
 /** One thing done ("page", "ai run", "export"), with numbers and names only: never a person's words, file or account. */
 export function track(name: string, props: Props = {}, now = Date.now()): void {
   if (!telemetryOn()) return;
   tally(name, props);
-  if (events.length < EVENTS_MAX) events.push({ name, at: now, props });
+  if (events.length < EVENTS_MAX) {
+    events.push({ name, at: now, props });
+    savePendingEvents();
+  }
 }
 
 /* the same AI runs and exports as totals in the check-in, so the board has them with no event store */
@@ -177,6 +223,21 @@ function tally(name: string, p: Props): void {
   }
 }
 
+function mergeUsed(from: typeof used): void {
+  for (const [target, source] of [[used.models, from.models], [used.jobs, from.jobs]] as const) {
+    for (const [k, v] of Object.entries(source)) {
+      if (!(k in target) && Object.keys(target).length >= KEYS_MAX) continue;
+      const u = (target[k] ??= { runs: 0, tokens: 0, costUsd: 0 });
+      u.runs += v.runs;
+      u.tokens += v.tokens;
+      u.costUsd = Math.round((u.costUsd + v.costUsd) * 1e4) / 1e4;
+    }
+  }
+  used.exports.done += from.exports.done;
+  used.exports.failed += from.exports.failed;
+  used.exports.seconds += from.exports.seconds;
+}
+
 export async function sendEvents(): Promise<void> {
   if (!telemetryOn() || events.length === 0) return;
   const took = events;
@@ -184,8 +245,10 @@ export async function sendEvents(): Promise<void> {
   for (let i = 0; i < took.length; i += BATCH) {
     if ((await post(`${pingUrl()}/events`, { ...base(), events: took.slice(i, i + BATCH) })) !== "retry") continue;
     events = [...took.slice(i), ...events].slice(0, EVENTS_MAX); // not delivered: they go with the next batch
+    savePendingEvents();
     return;
   }
+  savePendingEvents();
 }
 
 /* ---- crashes ---- */
@@ -255,7 +318,12 @@ export function startTelemetry(): void {
   // the monitor only watches: Node still prints the error and stops, as it does without it
   process.on("uncaughtExceptionMonitor", keepFatal);
   sendKeptFatal();
+  if (!loadedPending) {
+    loadedPending = true;
+    loadPendingEvents();
+  }
   void sendCheckin();
+  void sendEvents();
   setInterval(() => void sendCheckin(), CHECKIN_MS).unref();
   setInterval(() => void sendEvents(), EVENTS_MS).unref();
 }
@@ -276,6 +344,8 @@ telemetryApp.put("/", async (c) => {
   else {
     mkdirSync(env.dataDir, { recursive: true });
     writeFileSync(offFile(), "");
+    events = [];
+    rmSync(eventsFile(), { force: true });
   }
   return c.json({ available: true, on: telemetryOn() });
 });

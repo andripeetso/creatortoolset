@@ -78,6 +78,7 @@ enum MediaFiles {
         // picked or dropped here: a Settings → Folders folder at or under it needs no OK (LocationAgent.swift)
         append(folder, server: server, to: pickedKey)
         addRootGrants(disks: Places.shared.diskList())
+        ProjectScheme.invalidateGateCache()
     }
 
     /// Every server's picks, once each.
@@ -154,6 +155,7 @@ enum MediaFiles {
             }))
         }
         encode(ok, allowedKey)
+        ProjectScheme.invalidateGateCache()
         return list
     }
 
@@ -184,6 +186,7 @@ enum MediaFiles {
         var ok: [String: [String]] = decoded(allowedKey)
         if ok[server]?.contains(folder.id) != true { ok[server, default: []].append(folder.id) }
         encode(ok, allowedKey)
+        ProjectScheme.invalidateGateCache()
         return true
     }
 
@@ -263,6 +266,7 @@ enum MediaFiles {
             saveRoots(rootGrants.filter { $0.path != folder })
             Imports.unchoose(folder)
         }
+        ProjectScheme.invalidateGateCache()
     }
 
     /// The folders allowed in this app's own open panel (Allow folder): a file inside one is imported where it is, never

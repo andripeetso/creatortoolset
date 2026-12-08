@@ -35,21 +35,21 @@ export function organizeOf(libraryId: string, d = libraryDb()): Organize | undef
 
 /** The smart folder over `query` (the exact JSON text), made on first use. The AI Editor's A-roll folder comes from here too. */
 export function smartFolder(d: DatabaseSync, libraryId: string, name: string, query: string, by: string, at = Date.now()): string {
-  const found = d.prepare("SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND query = ? ORDER BY created_at, id LIMIT 1").get(libraryId, query) as
-    | { id: string }
-    | undefined;
+  const select = d.prepare("SELECT id FROM collections WHERE library_id = ? AND kind = 'smart' AND query = ? ORDER BY created_at, id LIMIT 1");
+  const found = select.get(libraryId, query) as { id: string } | undefined;
   if (found) return found.id;
-  // ponytail: two first-time requests at once can make two; add a unique index when that shows up
   const made = id();
-  d.prepare("INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES (?, ?, NULL, ?, 'smart', ?, ?, ?)").run(
-    made,
-    libraryId,
-    name,
-    query,
-    at,
-    by,
-  );
-  return made;
+  const res = d
+    .prepare(
+      `INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by)
+       VALUES (?, ?, NULL, ?, 'smart', ?, ?, ?)
+       ON CONFLICT (library_id, query) WHERE kind = 'smart' AND query IS NOT NULL DO NOTHING`,
+    )
+    .run(made, libraryId, name, query, at, by);
+  if (res.changes > 0) return made;
+  const existing = select.get(libraryId, query) as { id: string } | undefined;
+  if (existing) return existing.id;
+  throw new Error(`Failed to create smart folder for library ${libraryId}`);
 }
 
 /** A plain top-level folder by name (the oldest when two share it), or null. */

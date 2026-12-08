@@ -22,7 +22,7 @@ import { withPinnedCache } from "./storage/cache";
 import { frameAt, frameWaits, whenFramed, type FrameInput } from "../lib/clip-frame";
 import { externalCanSee, externalRefById } from "./refs";
 import { FINISHED, KINDS, ROLL_SUBTREE } from "./query";
-import { assetRef, canSee } from "./sources";
+import { assetRef, canSee, libraryGatedByPlugin } from "./sources";
 import { ancestorRoll, fileFolderRoll, fileRoll, rollFolder, rollOf, sortRoll, unfileAssetsRoll, unfileFolderRoll } from "./roll";
 import { workspaceIdOf } from "./describe";
 import { workspaceContext } from "../lib/workshop/context";
@@ -450,19 +450,47 @@ collectionApp.post("/:id/collections/:cid/restore", (c) => {
 });
 
 // GET /api/library/:id/counts → { a, b, image, video }: the clips sorted A-roll and B-roll, the photos and the videos, for the tabs.
-// ponytail: counted over the whole library, as /tags is, not per viewer's policies
-collectionApp.get("/:id/counts", (c) => {
+collectionApp.get("/:id/counts", async (c) => {
   const libraryId = c.req.param("id");
-  if (!libraryRole(c.get("user").username, libraryId)) return notFound(c);
+  const viewer = await readerOf(c.get("user").username, libraryId);
+  if (!viewer) return notFound(c);
   const rollSql = inRoll();
-  const r = db()
+  if ((viewer.role === "owner" || viewer.given === true) && !libraryGatedByPlugin()) {
+    const r = db()
+      .prepare(
+        `SELECT SUM(${rollSql} AND NOT ${FINISHED}) AS a, SUM(${rollSql} AND NOT ${FINISHED}) AS b, SUM(a.kind = 'image' AND NOT ${FINISHED}) AS image,
+                SUM(a.kind = 'video' AND NOT ${FINISHED}) AS video
+         FROM assets a WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+      )
+      .get("a", libraryId, "b", libraryId, "a", "b", libraryId, "a", libraryId, "b", libraryId) as { a: number | null; b: number | null; image: number | null; video: number | null };
+    return c.json({ a: r.a ?? 0, b: r.b ?? 0, image: r.image ?? 0, video: r.video ?? 0 });
+  }
+  const rows = db()
     .prepare(
-      `SELECT SUM(${rollSql} AND NOT ${FINISHED}) AS a, SUM(${rollSql} AND NOT ${FINISHED}) AS b, SUM(a.kind = 'image' AND NOT ${FINISHED}) AS image,
-              SUM(a.kind = 'video' AND NOT ${FINISHED}) AS video
-       FROM assets a WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL`,
+      `SELECT a.id, a.current_version_id AS version_id, a.kind,
+              (${rollSql}) AS is_a, (${rollSql}) AS is_b
+       FROM assets a
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND NOT ${FINISHED}`,
     )
-    .get("a", libraryId, "b", libraryId, "a", "b", libraryId, "a", libraryId, "b", libraryId) as { a: number | null; b: number | null; image: number | null; video: number | null };
-  return c.json({ a: r.a ?? 0, b: r.b ?? 0, image: r.image ?? 0, video: r.video ?? 0 });
+    .all("a", libraryId, "b", libraryId, "a", "b", libraryId, "a", libraryId, "b", libraryId) as {
+    id: string;
+    version_id: string | null;
+    kind: string;
+    is_a: number;
+    is_b: number;
+  }[];
+  let a = 0;
+  let b = 0;
+  let image = 0;
+  let video = 0;
+  for (const row of rows) {
+    if (!(await canSee(viewer, assetRef(libraryId, row.id, row.version_id ?? "")))) continue;
+    if (row.is_a) a++;
+    if (row.is_b) b++;
+    if (row.kind === "image") image++;
+    else if (row.kind === "video") video++;
+  }
+  return c.json({ a, b, image, video });
 });
 
 // POST / DELETE /api/library/:id/collections/:cid/items { assetIds } → add or remove (manual collections; on an A-roll or
