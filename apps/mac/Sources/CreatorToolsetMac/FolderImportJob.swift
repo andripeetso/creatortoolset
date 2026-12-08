@@ -200,8 +200,8 @@ struct FolderImportJob {
                         }
                     }
                     let holder = mediaRoot ?? (opts.copyTo as NSString).deletingLastPathComponent
-                    guard Places.shared.reachable(holder), FileManager.default.fileExists(atPath: holder) else {
-                        throw Failure(message: "\((holder as NSString).lastPathComponent) isn't connected.")
+                    if let err = Imports.copyHolderError(holder) {
+                        throw Failure(message: err)
                     }
                     checkedCopyHolder = true
                 }

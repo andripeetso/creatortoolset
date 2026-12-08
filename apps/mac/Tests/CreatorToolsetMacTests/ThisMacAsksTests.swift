@@ -86,6 +86,15 @@ final class ThisMacAsksTests: XCTestCase {
         XCTAssertEqual(items.map { $0["path"] as? String }, [dir.path, file.path])
         XCTAssertEqual(items.map { $0["folder"] as? Bool }, [true, false])
         XCTAssertTrue(thisMacAsks.contains("dropped"))
+        // more than 50 dropped files are all kept (regression: .prefix(50) truncated bulk drops)
+        let many = try (0..<60).map { i -> NSURL in
+            let u = dir.appendingPathComponent("clip-\(i).mov")
+            try Data().write(to: u)
+            return u as NSURL
+        }
+        board.clearContents()
+        board.writeObjects(many)
+        XCTAssertEqual(droppedItems(board).count, 60)
     }
 
     func testThePageGetsADragsPathsOnlyOnceItIsDroppedAndOnlyOnce() {

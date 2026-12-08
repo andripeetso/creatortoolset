@@ -99,7 +99,7 @@ final class FolderImportJobTests: XCTestCase {
         ])
         XCTAssertThrowsError(try FolderImportJob.collect(opts, settleDelay: 0)) { error in
             let msg = (error as? FolderImportJob.Failure)?.message ?? error.localizedDescription
-            XCTAssertEqual(msg, "Media isn't connected.")
+            XCTAssertEqual(msg, "Media folder not found. Re-point it in Library settings.")
         }
     }
 

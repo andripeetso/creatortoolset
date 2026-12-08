@@ -60,7 +60,7 @@ export function FormDialog({ open, onOpenChange, title, description, submitLabel
       {/* no description: say so to Radix, or it logs a warning on every open */}
       <SettingsDialogContent {...(description ? {} : { "aria-describedby": undefined })} className={wide ? "max-h-[90vh] overflow-y-auto pb-0 sm:max-w-2xl" : "sm:max-w-md"}>
         <form
-          className="space-y-4"
+          className="min-w-0 space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
             if (!busy && !submitDisabled) void onSubmit();
@@ -70,7 +70,7 @@ export function FormDialog({ open, onOpenChange, title, description, submitLabel
             <DialogTitle>{title}</DialogTitle>
             {description && <DialogDescription>{description}</DialogDescription>}
           </DialogHeader>
-          <div className="space-y-3">{children}</div>
+          <div className="min-w-0 space-y-3">{children}</div>
           {error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
           {/* a long form scrolls under its buttons: they stay at the bottom of the dialog, never half under its edge */}
           <DialogFooter className={wide ? "sticky bottom-0 z-10 bg-background pt-2 pb-6" : undefined}>

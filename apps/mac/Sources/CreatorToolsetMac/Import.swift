@@ -83,7 +83,7 @@ func importAsk(_ ask: String) -> ImportAsk? {
         guard let folder = json["in"] as? String, let names = json["names"] as? [String], names.count <= 10 else { return nil }
         return .make(in: (folder as NSString).expandingTildeInPath, names: names)
     case "chosen":
-        guard let ws = json["workspace"] as? String, !ws.isEmpty, ws.count <= 200, let paths = json["paths"] as? [String], paths.count <= 500 else { return nil }
+        guard let ws = json["workspace"] as? String, !ws.isEmpty, ws.count <= 200, let paths = json["paths"] as? [String], paths.count <= 1000 else { return nil }
         return .chosen(workspace: ws, paths: paths)
     case "thumb":
         guard let path = json["path"] as? String else { return nil }
@@ -267,8 +267,8 @@ final class Imports: @unchecked Sendable {
                 failed.append(["from": f.from, "error": away.map { "Allow \($0) on this Mac in Settings → Folders first." } ?? "Not a folder this app copies into."]); continue
             }
             let holder = (root as NSString).deletingLastPathComponent
-            guard places.reachable(holder), FileManager.default.fileExists(atPath: holder) else {
-                failed.append(["from": f.from, "error": "\((holder as NSString).lastPathComponent) isn't connected."]); continue
+            if let err = Self.copyHolderError(holder, places: places) {
+                failed.append(["from": f.from, "error": err]); continue
             }
             // a name another copy is still writing (its part file there) is taken: this copy gets " 2"
             let name = Self.freeName(f.to, size: src.bytes) { size($0) ?? (FileManager.default.fileExists(atPath: Self.partPath($0)) ? -1 : nil) }
@@ -292,6 +292,23 @@ final class Imports: @unchecked Sendable {
         var reply: [String: Any] = ["copied": copied, "failed": failed]
         if stopped { reply["stopped"] = true }
         return reply
+    }
+
+    /// Checks that the Media folder holding an import copy destination is mounted, reachable, and present on disk.
+    /// Returns the user-facing error message when it cannot be copied into, or nil when ready.
+    static func copyHolderError(_ holder: String, places: Places = .shared) -> String? {
+        let disks = places.diskList()
+        if let disk = MediaFiles.unmountedDisk(holder, disks: disks) {
+            return "\(disk) isn't connected."
+        }
+        guard places.reachable(holder) else {
+            let name = Places.disk(of: holder, in: disks)?.name ?? (holder as NSString).lastPathComponent
+            return "\(name) isn't connected."
+        }
+        guard FileManager.default.fileExists(atPath: holder) else {
+            return "\((holder as NSString).lastPathComponent) folder not found. Re-point it in Library settings."
+        }
+        return nil
     }
 
     /// Where a copy is written until it is whole: a hidden file beside `to`, which a folder scan skips (LocationAgent.list),

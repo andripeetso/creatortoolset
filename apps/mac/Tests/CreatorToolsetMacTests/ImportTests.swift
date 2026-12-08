@@ -151,14 +151,19 @@ final class ImportTests: XCTestCase {
         let reply = Imports().copy(id: "m1", [ImportPair(from: a, to: into), ImportPair(from: a, to: at("Gone/Imports/Summer reel/A001.mov"))],
                                    sources: [at("Downloads")], destinations: MediaFiles.importsFolders(server: "s")) { _ in }
         XCTAssertEqual((reply["copied"] as? [[String: String]])?.map { $0["to"] }, [into])
-        XCTAssertEqual((reply["failed"] as? [[String: String]])?.map { $0["error"] }, ["Gone isn't connected."])
+        XCTAssertEqual((reply["failed"] as? [[String: String]])?.map { $0["error"] }, ["Gone folder not found. Re-point it in Library settings."])
         XCTAssertFalse(FileManager.default.fileExists(atPath: at("Gone")))
         XCTAssertNil(Imports.destination(media + "/A001.mov", MediaFiles.importsFolders(server: "s")))   // the Media folder itself: never
-        // a picked folder around a Media folder whose drive is away: still refused by the Media folder, never its parent
+        // a picked folder around a Media folder whose folder is missing: still refused by the Media folder, never its parent
         let picked = Imports().copy(id: "m2", [ImportPair(from: a, to: at("Gone/Imports/Summer reel/A001.mov"))],
                                     sources: [at("Downloads")], destinations: MediaFiles.importsFolders(server: "s") + [root.path]) { _ in }
-        XCTAssertEqual((picked["failed"] as? [[String: String]])?.map { $0["error"] }, ["Gone isn't connected."])
+        XCTAssertEqual((picked["failed"] as? [[String: String]])?.map { $0["error"] }, ["Gone folder not found. Re-point it in Library settings."])
         XCTAssertFalse(FileManager.default.fileExists(atPath: at("Gone")))
+        // an unmounted volume reports the drive itself isn't connected
+        let vol = "NoSuchDrive-\(UUID().uuidString)"
+        let unmounted = Imports().copy(id: "m3", [ImportPair(from: a, to: "/Volumes/\(vol)/FOOTAGE/Imports/a.mov")],
+                                       sources: [at("Downloads")], destinations: ["/Volumes/\(vol)/FOOTAGE/Imports"]) { _ in }
+        XCTAssertEqual((unmounted["failed"] as? [[String: String]])?.map { $0["error"] }, ["\(vol) isn't connected."])
     }
 
     /// Another workspace's or another signed-in server's footage is never copied into a library: a file inside any of

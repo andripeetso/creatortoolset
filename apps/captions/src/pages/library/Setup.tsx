@@ -14,7 +14,7 @@ import { faceBlurOn } from "./face-blur";
 import { currentProject, useWorkspace } from "@/lib/workspace";
 import { ModelRows } from "./settings/Models";
 import { HostedSwitches } from "./settings/Hosted";
-import { LibraryFolderBox, layoutIn, missingIn, type LibraryUse, type SummaryLine } from "./settings/LibraryFolder";
+import { LibraryFolderBox, layoutIn, libraryRootOf, missingIn, type LibraryUse, type SummaryLine } from "./settings/LibraryFolder";
 import { EffortCost, EffortStops } from "./settings/Effort";
 import { cn } from "@/lib/utils";
 import {
@@ -406,7 +406,8 @@ export function LibrarySetup({ library, inline = false, onDone, onClose }: { lib
                 {a.start === "scratch" ? (
                   <LibraryFolderBox
                     path={base}
-                    onPick={(f) => {
+                    onPick={(raw) => {
+                      const f = libraryRootOf(raw);
                       set({ base: f.path, names: f.children, sources: [], projects: "", exports: "" });
                       // a folder that has them opens on its rows: each one's path, to see and change
                       if (layoutIn("", f.children).some((l) => l.found)) setUnrolled(true);

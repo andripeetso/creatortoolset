@@ -28,17 +28,30 @@ export function layoutIn(base: string, names: readonly string[] | undefined): { 
 /** The names to make inside `base`: the uses not found there (all of them when nothing is known of it). */
 export const missingIn = (names: readonly string[] | undefined): string[] => layoutIn("", names).filter((l) => !l.found).map((l) => FOLDER_LABELS[l.use]);
 
+/**
+ * If the person picked one of a Library folder's own subfolders (e.g. Source media beside Project files or Final exports),
+ * snap up to its parent so changing the Library folder never creates nested Source media/Source media folders.
+ */
+export function libraryRootOf(picked: PickedFolder): PickedFolder {
+  const clean = picked.path.replace(/(.)\/+$/, "$1");
+  const slash = clean.lastIndexOf("/");
+  if (slash <= 0 || !picked.siblings?.length) return picked;
+  const base = clean.slice(slash + 1);
+  const ownUse = LIBRARY_USES.find((u) => foundFolder([base], u));
+  if (!ownUse) return picked;
+  const hasSiblingUse = LIBRARY_USES.some((u) => u !== ownUse && foundFolder(picked.siblings, u));
+  return hasSiblingUse ? { path: clean.slice(0, slash), children: picked.siblings } : picked;
+}
+
 const fold = "grid transition-[grid-template-rows] duration-[260ms] ease-out motion-reduce:transition-none";
 
-const wrapAtSlashes = (p: string) => p.replace(/\//g, "/​");
+const wrapAtSlashes = (p: string) => p.replace(/\//g, "/\u200b");
 
 /** One line of the summary: the use, the folder (its name inside the Library folder, else its full path), and a note. */
 export interface SummaryLine {
   use: LibraryUse;
   folder: string;
   note?: string;
-  /** a button on the line that picks this one folder by itself (the owner page: Set…, Change…, Add folder…) */
-  action?: { label: string; onClick: () => void };
 }
 
 /**
@@ -101,20 +114,13 @@ export function LibraryFolderBox({
             0fr row's content sizes the 1fr row, so the folded summary stood as tall as the rows (11-20) */}
         <div className={cn(fold, open ? "grid-rows-[0fr]" : "grid-rows-[1fr]")}>
           <div className="min-h-0 overflow-hidden" inert={open || undefined}>
-            <dl aria-label="The folders" className={cn("grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 px-3 pb-3 pt-1 text-xs transition-opacity motion-reduce:transition-none sm:px-4", open && "opacity-0")}>
+            <dl aria-label="The folders" className={cn("grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 px-3 pb-3 pt-1 text-xs transition-opacity motion-reduce:transition-none sm:px-4", open && "opacity-0")}>
               {lines.map((l) => (
                 <div key={l.use} className="contents">
                   <dt className="text-muted-foreground">{FOLDER_LABELS[l.use]}</dt>
-                  <dd className="flex min-w-0 items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate" title={l.folder}>
-                      {l.folder}
-                      {l.note && <span className="text-muted-foreground"> · {l.note}</span>}
-                    </span>
-                    {l.action && (
-                      <Button size="sm" variant="ghost" className="h-6 shrink-0 px-2 text-xs" onClick={l.action.onClick}>
-                        {l.action.label}
-                      </Button>
-                    )}
+                  <dd className="min-w-0 [overflow-wrap:anywhere]" title={l.folder}>
+                    {l.folder}
+                    {l.note && <span className="text-muted-foreground"> · {l.note}</span>}
                   </dd>
                 </div>
               ))}

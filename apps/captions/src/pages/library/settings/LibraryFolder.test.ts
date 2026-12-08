@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { foundFolder } from "@contracts/storage";
-import { layoutIn, missingIn } from "./LibraryFolder";
+import { layoutIn, libraryRootOf, missingIn } from "./LibraryFolder";
 
 // The Library folder's subfolders, found by their usual names in any case (11-19: Moo's FOOTAGE, PROJECTS, EXPORTS).
 
@@ -27,5 +27,25 @@ describe("layoutIn and missingIn", () => {
     expect(missingIn(["FOOTAGE", "EXPORTS"])).toEqual(["Project files"]);
     expect(missingIn(undefined)).toEqual(["Source media", "Project files", "Final exports"]);
     expect(missingIn(["media", "projects", "finals"])).toEqual([]);
+  });
+});
+
+describe("libraryRootOf", () => {
+  it("snaps up to the parent when a subfolder like Source media is picked beside sibling library folders", () => {
+    expect(
+      libraryRootOf({
+        path: "/Volumes/NAS/MOO/CREATOR TOOLSET/Source media",
+        children: ["Imports"],
+        siblings: ["Source media", "Project files", "Final exports"],
+      }),
+    ).toEqual({
+      path: "/Volumes/NAS/MOO/CREATOR TOOLSET",
+      children: ["Source media", "Project files", "Final exports"],
+    });
+  });
+
+  it("leaves a folder alone when its siblings are not library folders", () => {
+    const picked = { path: "/Volumes/NAS/Media", children: [], siblings: ["Photos", "Docs"] };
+    expect(libraryRootOf(picked)).toEqual(picked);
   });
 });

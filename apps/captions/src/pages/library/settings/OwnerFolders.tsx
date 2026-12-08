@@ -8,9 +8,10 @@ import { useCachedLoad } from "@/lib/local-cache";
 import { useProviders } from "@/lib/providers";
 import { getEstimate, getWatch, updateLibrary, useLibraryChanges } from "@/lib/library";
 import { AddFolderDialog, FolderRow, STORAGE_API, call, removeStorageFolder } from "@/components/settings/StorageRows";
+import { foldersChanged } from "@/lib/local-files";
 import { thisMacDevice } from "@/lib/providers";
 import { importMake, type PickedFolder } from "@/lib/thisMac";
-import { LibraryFolderBox, layoutIn, missingIn } from "./LibraryFolder";
+import { LibraryFolderBox, layoutIn, libraryRootOf, missingIn } from "./LibraryFolder";
 import { Card, ErrorRow, LoadingRow, Row, Status } from "@/components/settings/ui";
 
 type Role = AddFolderBody["role"];
@@ -29,7 +30,10 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
   const providers = useProviders();
   const store = useCachedLoad<StorageView>(STORAGE_API, () => call<StorageView>(STORAGE_API, "GET", undefined, workspace), { own: true, workspace: workspace ?? undefined });
   const [adding, setAdding] = useState<Role | null>(null);
-  const [unrolled, setUnrolled] = useState(false);
+  const [unrolled, setUnrolled] = useState<boolean | null>(null);
+  useEffect(() => {
+    setUnrolled(null);
+  }, [workspace]);
   // the folders this server reads, with how many files each still has to take in (a folder added indexes at once)
   const watch = useCachedLoad<WatchStatus>(`/api/library/${library.id}/watch`, () => getWatch(library.id));
   useLibraryChanges(() => void watch.refresh().catch(() => {}));
@@ -42,19 +46,33 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
     updateLibrary(library.id, { settings: { defaultFolders: on } })
       .then(onChange)
       .catch((e: unknown) => onError(e instanceof Error ? e.message : String(e)));
-  // another Library folder: its missing folders made on this Mac, then the three as this workspace's rows (Project files
-  // and Final exports take the place of the ones it had; Source media is added)
-  const moveTo = async (picked: PickedFolder) => {
+  const inWorkspace = (f: StorageFolder) => !workspace || f.workspace === EVERY_WORKSPACE || f.workspace === workspace || !!f.workspaces?.includes(workspace);
+  // another Library folder: snap up if a subfolder like Source media was picked, make missing subfolders, re-point a
+  // missing Source media row on this computer if present so existing clips relink, then register the three rows
+  const moveTo = async (rawPicked: PickedFolder) => {
     try {
+      const picked = libraryRootOf(rawPicked);
       const host = store.data?.here?.[0] ?? thisMacDevice();
       if (!host) throw new Error(LIBRARY_WORDS.folderInMacApp);
       // a Mac app from before has no such ask (and sends no names): the first copy into them makes them
       if (picked.children) await importMake(picked.path, missingIn(picked.children)).catch((e: unknown) => {
         if (!/latest Mac app|Not an import/i.test(e instanceof Error ? e.message : String(e))) throw e;
       });
-      for (const l of layoutIn(picked.path, picked.children)) await call(`${STORAGE_API}/folders`, "POST", { role: l.use, host, path: l.path }, workspace ?? undefined).catch((e: unknown) => {
-        if (!/already/i.test(e instanceof Error ? e.message : String(e))) throw e;
-      });
+      const allHostSources = (store.data?.folders ?? []).filter((f) => f.role === "footage" && f.origin.host === host);
+      const currentSources = allHostSources.filter(inWorkspace);
+      for (const l of layoutIn(picked.path, picked.children)) {
+        if (l.use === "footage") {
+          const dead = currentSources.find((f) => f.folderState === "not_found");
+          if (dead && !allHostSources.some((f) => f.origin.path === l.path)) {
+            await call(`${STORAGE_API}/folders/${encodeURIComponent(dead.id)}/re-point`, "POST", { path: l.path }, workspace ?? undefined);
+            continue;
+          }
+        }
+        await call(`${STORAGE_API}/folders`, "POST", { role: l.use, host, path: l.path }, workspace ?? undefined).catch((e: unknown) => {
+          if (!/already/i.test(e instanceof Error ? e.message : String(e))) throw e;
+        });
+      }
+      foldersChanged();
       refresh();
       if (!defaults) await setDefaults(true);
     } catch (e) {
@@ -64,15 +82,19 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
   if (!store.data) return <Card>{store.error ? <ErrorRow title="Could not load folders" retry={refresh} /> : <LoadingRow />}</Card>;
 
   const devices = providers.data?.devices ?? [];
-  const inWorkspace = (f: StorageFolder) => !workspace || f.workspace === EVERY_WORKSPACE || f.workspace === workspace || !!f.workspaces?.includes(workspace);
   const folders = store.data.folders.filter(inWorkspace);
   const sources = folders.filter((f) => f.role === "footage");
   // a Project files or Final exports folder inside a Source media folder on the same computer is not footage
   const inside = (f: StorageFolder) => sources.some((s) => s.origin.host === f.origin.host && f.origin.path.startsWith(`${s.origin.path.replace(/\/$/, "")}/`));
-  // the folder the three are in, when they are all in one (else none to name: Custom, or Not set before any is made)
+  // the folder the three are in, when Project files, Final exports, and at least one Source media share one parent on one host
   const parent = (f?: StorageFolder) => f?.origin.path.replace(/\/[^/]*\/?$/, "");
-  const three = ROLES.map((role) => folders.find((f) => f.role === role));
-  const base = three.every((f) => f && f.origin.host === three[0]!.origin.host && parent(f) === parent(three[0])) ? parent(three[0]) : undefined;
+  const exportsFolder = folders.find((f) => f.role === "library");
+  const projects = exportsFolder && folders.find((f) => f.role === "projects" && f.origin.host === exportsFolder.origin.host);
+  const shared = projects && exportsFolder && parent(projects) === parent(exportsFolder) ? parent(projects) : undefined;
+  const base = shared && sources.some((f) => f.origin.host === exportsFolder.origin.host && parent(f) === shared) ? shared : undefined;
+  // auto-unroll when any folder needs attention (not found, needs OK, drive away) so Re-point / Remove are immediately visible
+  const hasProblem = folders.some((f) => !!f.error || (!!f.folderState && f.folderState !== "ok"));
+  const open = unrolled ?? hasProblem;
 
   // the folders still being indexed, under the box in both its states
   const indexing = sources.flatMap((f) => {
@@ -93,10 +115,10 @@ export function OwnerFolders({ library, workspace, onChange, onError }: { librar
         head={base ? LIBRARY_WORDS.foldersInIt : LIBRARY_WORDS.foldersInUse}
         lines={ROLES.map((role) => {
           const mine = folders.filter((f) => f.role === role);
-          return { use: role as "footage" | "projects" | "library", folder: mine.length ? mine.map(nameOf).join(", ") : LIBRARY_WORDS.notSet, action: { label: buttonFor(role), onClick: () => setAdding(role) } };
+          return { use: role as "footage" | "projects" | "library", folder: mine.length ? mine.map(nameOf).join(", ") : LIBRARY_WORDS.notSet };
         })}
-        open={unrolled}
-        onToggle={() => setUnrolled((o) => !o)}
+        open={open}
+        onToggle={() => setUnrolled(!open)}
         below={indexing.map(({ f, count }) => (
           <IndexingLine
             key={f.id}

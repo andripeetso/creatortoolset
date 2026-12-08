@@ -125,7 +125,6 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
     private(set) var droppedPlaces: [URL] = []
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        drag.entered(droppedItems(sender.draggingPasteboard))
         dragFiles = fileURLs(sender.draggingPasteboard).map(\.path)
         dragOver = .nothing
         return dragMoved(sender)
@@ -173,6 +172,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
             return true
         }
         dragOver = .nothing
+        drag.entered(droppedItems(sender.draggingPasteboard))
         drag.dropped()
         return super.performDragOperation(sender)
     }
@@ -578,7 +578,7 @@ extension AppWebView {
         // a Settings → Folders folder just added on this page: the location agent reads the list again now, not at the next wake
         // an import's "Use where they are": only folders this Mac was given (a drop or a pick) go on the reading list
         if let paths = body["read"] as? [String] {
-            let added = MediaFiles.allowReadGiven(Array(paths.prefix(500)), server: server)
+            let added = MediaFiles.allowReadGiven(Array(paths.prefix(1000)), server: server)
             if !added.isEmpty { Places.shared.dropAnswers() }
             var reply: [String: Any] = MediaFiles.readList(server: server)
             reply["added"] = added
@@ -727,7 +727,7 @@ func fileURLs(_ board: NSPasteboard) -> [URL] {
 
 /// A drag's Finder files and folders: { path, folder } each (anything else on the pasteboard is left out).
 func droppedItems(_ board: NSPasteboard) -> [[String: Any]] {
-    return fileURLs(board).prefix(50).map { url in
+    return fileURLs(board).prefix(1000).map { url in
         let folder = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
         return ["path": url.path, "folder": folder]
     }
