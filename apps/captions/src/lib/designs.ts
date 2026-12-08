@@ -1,4 +1,4 @@
-import { DESIGN_GAP, DESIGN_LIMITS, type Design, type DesignListed, type DesignPage, type DesignStyles, type NewDesign, type SplitAnswer } from "@contracts/design";
+import { DESIGN_GAP, DESIGN_LIMITS, type Design, type DesignListed, type DesignPage, type DesignStyles, type NewDesign, type PictureCutoutRequest, type PictureEditAnswer, type PictureEditRequest, type PictureGenerateAnswer, type PictureGenerateRequest, type PictureSplitRequest, type PictureUpscaleAnswer, type PictureUpscaleRequest, type SplitAnswer } from "@contracts/design";
 import { bodyOf } from "@/lib/body";
 
 /** The designer's calls to api/designs.ts. */
@@ -42,10 +42,29 @@ export const saveDesign = (id: string, body: { name?: string; pages?: DesignPage
 export const deleteDesign = (id: string) => send<{ ok: true }>(base(id), "DELETE");
 export const pictureUrl = (id: string, picture: string) => `${base(id)}/pictures/${picture}`;
 
-/** One of the design's pictures with its background taken away, as a new picture of the design: its id. Cut by a Mac of the person's own; the error says what is missing when none is on. */
-export const cutOutPicture = async (id: string, picture: string, signal?: AbortSignal) => (await send<{ id: string }>(`${base(id)}/pictures/${picture}/cutout`, "POST", {}, signal)).id;
-/** The picture split by a Mac of the person's own: what is behind its words and pieces, each piece, and its lines (lib/design/split.ts makes them layers). */
-export const splitPicture = (id: string, picture: string, signal?: AbortSignal) => send<SplitAnswer>(`${base(id)}/pictures/${picture}/split`, "POST", {}, signal);
+/** One of the design's pictures with its background taken away (or a specific object extracted), as a new picture of the design: its id. */
+export const cutOutPicture = async (id: string, picture: string, optsOrSignal?: PictureCutoutRequest | AbortSignal, signal?: AbortSignal) => {
+  const isSig = optsOrSignal instanceof AbortSignal;
+  const body = isSig ? {} : (optsOrSignal ?? {});
+  const sig = isSig ? optsOrSignal : signal;
+  return (await send<{ id: string }>(`${base(id)}/pictures/${picture}/cutout`, "POST", body, sig)).id;
+};
+/** The picture split into editable layers (background, foreground pieces, and text lines). */
+export const splitPicture = (id: string, picture: string, optsOrSignal?: PictureSplitRequest | AbortSignal, signal?: AbortSignal) => {
+  const isSig = optsOrSignal instanceof AbortSignal;
+  const body = isSig ? {} : (optsOrSignal ?? {});
+  const sig = isSig ? optsOrSignal : signal;
+  return send<SplitAnswer>(`${base(id)}/pictures/${picture}/split`, "POST", body, sig);
+};
+/** Generate a new picture, transparent cutout, or layered SVG inside the design. */
+export const generateDesignPicture = (id: string, body: PictureGenerateRequest, signal?: AbortSignal) =>
+  send<PictureGenerateAnswer>(`${base(id)}/pictures/generate`, "POST", body, signal);
+/** Edit an existing picture with a prompt, optional binary mask, HEX colours, or references. */
+export const editDesignPicture = (id: string, picture: string, body: PictureEditRequest, signal?: AbortSignal) =>
+  send<PictureEditAnswer>(`${base(id)}/pictures/${picture}/edit`, "POST", body, signal);
+/** Upscale an existing picture to 2K, 4K, or 8K. */
+export const upscaleDesignPicture = (id: string, picture: string, body: PictureUpscaleRequest, signal?: AbortSignal) =>
+  send<PictureUpscaleAnswer>(`${base(id)}/pictures/${picture}/upscale`, "POST", body, signal);
 
 /**
  * A picture from this computer into the design's own folder, as it is (no shrinking, transparency kept); answers its

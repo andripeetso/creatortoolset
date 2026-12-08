@@ -719,8 +719,103 @@ export interface SplitLayout {
 /** POST /api/designs/:id/pictures/:pid/split: the picture with its words and pieces painted over, each piece, and the lines, all now pictures of the design. */
 export interface SplitAnswer {
   background: string;
-  pieces: (SplitBox & { picture: string })[];
+  pieces: (SplitBox & { picture: string; name?: string })[];
   lines: SplitLine[];
+}
+
+/** Supported aspect ratios for Gemini Nano Banana 3 (`gemini-nano-banana-3`). */
+export const NB3_ASPECT_RATIOS = ["1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9", "21:9", "4:1", "1:4", "8:1", "1:8"] as const;
+export type Nb3AspectRatio = (typeof NB3_ASPECT_RATIOS)[number];
+/** Output resolution tiers for Gemini Nano Banana 3. */
+export const NB3_SIZES = ["1K", "2K", "4K", "8K"] as const;
+export type Nb3Size = (typeof NB3_SIZES)[number];
+export type Nb3GenSize = "1K" | "2K" | "4K";
+export type Nb3UpscaleSize = "2K" | "4K" | "8K";
+
+/** POST /api/designs/:id/pictures/generate: make a new picture (or transparent cutout / layered SVG) inside the design. */
+export interface PictureGenerateRequest {
+  prompt: string;
+  transparent?: boolean;
+  aspectRatio?: Nb3AspectRatio;
+  size?: Nb3GenSize;
+  /** Up to 14 picture ids already in this design, held as character/object/style references. */
+  references?: string[];
+  /** Optional brand HEX colours ("#rrggbb") to weave into the generated picture. */
+  hexColors?: string[];
+  /** When true, generates a layered SVG (`task: "svg_layering"`) alongside its flattened PNG preview. */
+  svg?: boolean;
+  /** Multi-turn continuation id returned by a previous Nano Banana 3 call. */
+  previousInteractionId?: string;
+}
+
+/** A parsed layered SVG result: editable text lines, extracted raster pieces, and safe vector drawing. */
+export interface LayeredSvgParts {
+  background?: string;
+  pieces: (SplitBox & { picture: string; name?: string })[];
+  lines: SplitLine[];
+  /** Sanitized vector-only SVG (no text/images) when vector shapes were present and passed safeSvg. */
+  drawing?: string;
+  /** Raw SVG markup returned by the model, for download/export. */
+  rawSvg: string;
+}
+
+export interface PictureGenerateAnswer {
+  id: string;
+  width?: number;
+  height?: number;
+  interactionId?: string;
+  svg?: LayeredSvgParts;
+  updatedAt: number;
+  was: number;
+}
+
+/** POST /api/designs/:id/pictures/:pid/edit: edit an existing picture with a prompt, optional binary mask, HEX colours, or references. */
+export interface PictureEditRequest {
+  prompt: string;
+  /** Base64 PNG binary mask (white = edit, black = preserve) for pixel-locked inpainting. */
+  mask?: string;
+  transparent?: boolean;
+  size?: Nb3GenSize;
+  references?: string[];
+  hexColors?: string[];
+  previousInteractionId?: string;
+}
+
+export interface PictureEditAnswer {
+  id: string;
+  width?: number;
+  height?: number;
+  interactionId?: string;
+}
+
+/** POST /api/designs/:id/pictures/:pid/upscale: direct upsampling to 2K, 4K, or 8K. */
+export interface PictureUpscaleRequest {
+  size?: Nb3UpscaleSize;
+}
+
+export interface PictureUpscaleAnswer {
+  id: string;
+  width?: number;
+  height?: number;
+}
+
+/** POST /api/designs/:id/pictures/:pid/cutout: background removal or specific object extraction. */
+export interface PictureCutoutRequest {
+  engine?: "auto" | "mac" | "gemini";
+  /** Specific object to isolate onto a transparent background (e.g. "the coffee cup"). */
+  subject?: string;
+  /** When extracting an object, keep it at its original canvas position instead of centering. */
+  keepPosition?: boolean;
+}
+
+/** POST /api/designs/:id/pictures/:pid/split: separate a picture into editable layers. */
+export interface PictureSplitRequest {
+  engine?: "auto" | "mac" | "gemini";
+  /** Optional explicit list of foreground objects to separate onto their own transparent layers. */
+  layers?: string[];
+  /** When using Gemini split, extract editable text layers and remove text from raster layers (default true). */
+  extractText?: boolean;
+  size?: Nb3GenSize;
 }
 
 /** The most pixels a side of a page's picture (PictureSpec): 7680 is a UHD frame at twice its size; a browser's canvas tops out at 16384. */

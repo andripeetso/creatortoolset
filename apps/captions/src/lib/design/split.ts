@@ -1,4 +1,4 @@
-import { DESIGN_LIMITS, type DesignPage, type ImageLayer, type Layer, type SplitAnswer, type SplitBox, type SplitLine, type TextLayer } from "@contracts/design";
+import { DESIGN_LIMITS, type DesignPage, type ImageLayer, type Layer, type LayeredSvgParts, type SplitAnswer, type SplitBox, type SplitLine, type TextLayer } from "@contracts/design";
 import { everyLayer, freshLayerIds } from "./tree";
 
 /**
@@ -120,8 +120,51 @@ export function splitLayers(page: DesignPage, layerId: string, pic: { width: num
   const made: Layer[] = [
     ...(original ? [{ ...l, hidden: true, name: "Original" } as Layer] : []),
     { ...l, id: ids[0]!, picture: a.background, uncut: undefined, hidden: undefined, name: "Background" },
-    ...kept.map((p, n): Layer => ({ id: ids[1 + n]!, type: "image", picture: p.picture, fit: "contain", name: `Piece ${n + 1}`, ...rounded(turned(l, p.r)), ...(l.crop ? { crop: { x: 0, y: 0, w: 1, h: 1 } } : {}), ...(l.flipX ? { flipX: true } : {}), ...(l.flipY ? { flipY: true } : {}) })),
+    ...kept.map((p, n): Layer => ({ id: ids[1 + n]!, type: "image", picture: p.picture, fit: "contain", name: p.name?.trim() || `Piece ${n + 1}`, ...rounded(turned(l, p.r)), ...(l.crop ? { crop: { x: 0, y: 0, w: 1, h: 1 } } : {}), ...(l.flipX ? { flipX: true } : {}), ...(l.flipY ? { flipY: true } : {}) })),
     ...paras.slice(0, words).map((p, n) => textLayer(ids[1 + kept.length + n]!, p, l)),
   ];
   return { ...page, layers: [...page.layers.slice(0, at), ...made, ...page.layers.slice(at + 1)] };
+}
+
+/** Build editable Designer layers from a Nano Banana 3 layered SVG placed into `box`. */
+export function layeredSvgLayers(
+  box: Rect,
+  previewId: string,
+  svg: LayeredSvgParts,
+  ids: readonly string[],
+): Layer[] {
+  const anchor: ImageLayer = { id: "svg", type: "image", picture: previewId, fit: "contain", ...box };
+  const place = (b: SplitBox): Rect => ({ x: box.x + b.x * box.w, y: box.y + b.y * box.h, w: b.w * box.w, h: b.h * box.h });
+  const paras = paragraphs(svg.lines.map((q) => ({ ...q, r: place(q) })));
+  const out: Layer[] = [];
+  let cursor = 0;
+  const take = () => ids[cursor++];
+
+  // If neither vector shapes nor decomposed raster layers came back, place the flattened preview directly
+  if (!svg.drawing && !svg.background && !svg.pieces.length && !paras.length) {
+    const id = take();
+    return id ? [{ id, type: "image", picture: previewId, fit: "contain", name: "Generated graphic", ...rounded(box) }] : [];
+  }
+  const origId = take();
+  if (origId) out.push({ id: origId, type: "image", picture: previewId, fit: "contain", hidden: true, name: "Preview", ...rounded(box) });
+  if (svg.background) {
+    const id = take();
+    if (id) out.push({ id, type: "image", picture: svg.background, fit: "cover", name: "Background", ...rounded(box) });
+  }
+  if (svg.drawing) {
+    const id = take();
+    if (id) out.push({ id, type: "drawing", svg: svg.drawing, name: "Vector art", ...rounded(box) });
+  }
+  for (let i = 0; i < svg.pieces.length; i++) {
+    const p = svg.pieces[i]!;
+    const id = take();
+    if (!id) break;
+    out.push({ id, type: "image", picture: p.picture, fit: "contain", name: p.name?.trim() || `Layer ${i + 1}`, ...rounded(place(p)) });
+  }
+  for (const p of paras) {
+    const id = take();
+    if (!id) break;
+    out.push(textLayer(id, p, anchor));
+  }
+  return out;
 }

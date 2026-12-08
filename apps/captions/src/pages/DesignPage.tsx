@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
-import { ArrowRight, Circle, Download, Frame, Hand, ImagePlus, MousePointer2, PenTool, Redo2, Square, Star, Triangle, Type, Undo2, X } from "lucide-react";
-import { DESIGN_BOOLEANS, DESIGN_LIMITS, type Design, type DesignBoolean, type DesignStyles, type DesignPage as Page, type GroupLayer, type Layer, type TextLayer } from "@contracts/design";
+import { ArrowRight, Brush, Circle, Download, Frame, Hand, ImagePlus, MousePointer2, PenTool, Redo2, Square, Star, Triangle, Type, Undo2, X } from "lucide-react";
+import { DESIGN_BOOLEANS, DESIGN_LIMITS, type Design, type DesignBoolean, type DesignStyles, type DesignPage as Page, type GroupLayer, type Layer, type Nb3UpscaleSize, type PictureGenerateAnswer, type SplitAnswer, type TextLayer } from "@contracts/design";
 import { STYLE_NAME_MAX, type AnimationStyle, type AnimationStylesView } from "@contracts/editor-styles";
 import { AppBar } from "@/components/AppBar";
 import { CtMark } from "@/components/CtMark";
 import { FramePresets } from "@/components/design/FramePresets";
 import { Inspector, type ExportAs } from "@/components/design/Inspector";
+import { PictureStudioDialog, type PictureStudioMode } from "@/components/design/PictureStudioDialog";
 import { usePageNeeds } from "@/lib/chat-mode";
 import { canChange, useMe } from "@/lib/auth";
 import { LayersPanel } from "@/components/design/LayersPanel";
@@ -29,8 +30,8 @@ import { useAidPrefs } from "@/lib/design/aids";
 import { coloursOn } from "@/lib/design/colour";
 import { inPixels, refit } from "@/lib/design/path";
 import { mergeDesign, settles, withSent, type SentSave } from "@/lib/design/hands";
-import { addPicture, cutOutPicture, DesignChanged, getDesign, isPicture, pictureFrames, pictureId, pictureUrl, saveDesign, splitPicture, type SendError } from "@/lib/designs";
-import { splitLayers } from "@/lib/design/split";
+import { addPicture, cutOutPicture, DesignChanged, getDesign, isPicture, pictureFrames, pictureId, pictureUrl, saveDesign, splitPicture, upscaleDesignPicture, type SendError } from "@/lib/designs";
+import { layeredSvgLayers, splitLayers } from "@/lib/design/split";
 import { onThisMac } from "@/lib/thisMac";
 import { downloadBlob } from "@/lib/download";
 import { addStylePictures, createAnimationStyle, listAnimationStyles } from "@/lib/editor";
@@ -151,6 +152,7 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
   /** The picture layer being moved inside its box, and whether a picture's background is being cut away. */
   const [cropping, setCropping] = useState<string | null>(null);
   const [cutting, setCutting] = useState(false);
+  const [studio, setStudio] = useState<PictureStudioMode | null>(null);
   /** A layer's handles and its width and height keep its shape, until unlocked. */
   const [ratio, setRatio] = useState(true);
   /** Moves when the menu's Rename is chosen: the layers list types in the picked row's name. */
@@ -1107,7 +1109,30 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     }
   };
 
-  /** The picked picture split into layers by a Mac of the person's own (lib/design/split.ts): one step ⌘Z takes back. */
+  const addPictures = (ids: string[]) => {
+    if (!ids.length) return;
+    setDesign((d) => {
+      if (!d) return d;
+      const seen = new Set(d.pictures);
+      const fresh = ids.filter((id) => !seen.has(id));
+      return fresh.length ? { ...d, pictures: [...d.pictures, ...fresh] } : d;
+    });
+  };
+
+  /** Apply a split answer onto picture layer `layerId` inside frame `onto`. */
+  const applySplitResult = (onto: string, layerId: string, pic: { width: number; height: number }, a: SplitAnswer) => {
+    addPictures([a.background, ...a.pieces.map((p) => p.picture)]);
+    const real = latest.current.find((p) => p.id === onto);
+    const page = real && inScope(real, scopeOf(real.layers, [layerId]));
+    if (real && page?.layers.some((x) => x.id === layerId && x.type === "image")) {
+      const next = splitLayers(page, layerId, pic, a, real.layers);
+      setPage(next);
+      setSelected(next.layers.filter((x) => !page.layers.some((y) => y.id === x.id)).map((x) => x.id));
+      if (!a.lines.length && !a.pieces.length) setError("No words or objects found in this picture: it is one layer named Background");
+    }
+  };
+
+  /** The picked picture split into layers (Mac or Nano Banana 3 fallback): one step ⌘Z takes back. */
   const split = async () => {
     if (locked) return;
     const l = mine.length === 1 ? mine[0]! : null;
@@ -1120,17 +1145,97 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
     try {
       const a = await withMac((signal) => splitPicture(design.id, l.picture, signal));
       if (!a) return;
-      setDesign((d) => (d ? { ...d, pictures: [...d.pictures, a.background, ...a.pieces.map((p) => p.picture)] } : d));
-      // onto the frame as it is by now: the Mac took a while
-      // among the layers of the container it lies in (tree.ts inScope), its new layers' ids the frame's own
-      const real = latest.current.find((p) => p.id === onto);
-      const page = real && inScope(real, scopeOf(real.layers, [l.id]));
-      if (real && page?.layers.some((x) => x.id === l.id && x.type === "image")) {
-        const next = splitLayers(page, l.id, { width: img.naturalWidth, height: img.naturalHeight }, a, real.layers);
-        setPage(next);
-        setSelected(next.layers.filter((x) => !page.layers.some((y) => y.id === x.id)).map((x) => x.id));
-        if (!a.lines.length && !a.pieces.length) setError("No words or objects found in this picture: it is one layer named Background");
+      applySplitResult(onto, l.id, { width: img.naturalWidth, height: img.naturalHeight }, a);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setCutting(false);
+    }
+  };
+
+  /** Replace the selected image layer's picture non-destructively (keeps `uncut` for restore / ⌘Z). */
+  const applyLayerPicture = (pictureId: string) => {
+    if (locked || !base) return;
+    const l = mine.length === 1 ? mine[0]! : null;
+    if (l?.type !== "image") return;
+    addPictures([pictureId]);
+    const page = latest.current.find((p) => p.id === base.id);
+    const now = page && findLayer(page.layers, l.id);
+    if (page && now?.type === "image") {
+      setPage({
+        ...page,
+        layers: mapLayers(page.layers, (x) => (x.id === l.id ? { ...now, picture: pictureId, uncut: now.uncut ?? now.picture } : x)),
+      });
+    }
+  };
+
+  /** Place a generated picture, transparent cutout, or layered SVG onto the active frame (or loose on empty canvas). */
+  const placeGenerated = (answer: PictureGenerateAnswer, transparent: boolean) => {
+    if (locked || !design) return;
+    if (server.current.at === answer.was) server.current = { ...server.current, at: answer.updatedAt };
+    addPictures([
+      answer.id,
+      ...(answer.svg?.background ? [answer.svg.background] : []),
+      ...(answer.svg?.pieces.map((p) => p.picture) ?? []),
+    ]);
+    const pw = answer.width || design.width || 1024;
+    const ph = answer.height || design.height || 1024;
+    const hasFrame = !!base && !base.loose && !!here;
+    const putSvg = (to: number, box: Rect) => {
+      const cap = 2 + (answer.svg!.background ? 1 : 0) + (answer.svg!.drawing ? 1 : 0) + answer.svg!.pieces.length + answer.svg!.lines.length;
+      const probe = layeredSvgLayers(box, answer.id, answer.svg!, Array.from({ length: cap }, (_, i) => `p${i}`));
+      if (!probe.length) return;
+      put(to, probe.length, (ids) => layeredSvgLayers(box, answer.id, answer.svg!, ids));
+    };
+    if (!hasFrame) {
+      const v = view.aim();
+      const spot = { x: ((room?.w ?? 0) / 2 - v.x) / v.z, y: ((room?.h ?? 0) / 2 - v.y) / v.z };
+      if (answer.svg) {
+        const kScale = Math.min(1, DESIGN_LIMITS.frameMax / Math.max(pw, ph));
+        const w = Math.max(DESIGN_LIMITS.frameMin, Math.round(pw * kScale));
+        const h = Math.max(DESIGN_LIMITS.frameMin, Math.round(ph * kScale));
+        putSvg(-1, { x: Math.round(spot.x - w / 2), y: Math.round(spot.y - h / 2), w, h });
+      } else {
+        const fresh = pictureFrames([{ picture: answer.id, w: pw, h: ph }], spot.x, spot.y, [`p${Date.now().toString(36)}`]).map((p) => ({ ...p, loose: true as const }));
+        const from = latest.current.length;
+        change((all) => [...all, ...fresh]);
+        setTool("move");
+        pick(from, fresh[0]!.layers.map((l) => l.id));
       }
+      return;
+    }
+    const fitRatio = transparent ? 0.65 : 0.85;
+    const scale = Math.min((here!.w * fitRatio) / pw, (here!.h * fitRatio) / ph, 1);
+    const w = Math.max(40, Math.round(pw * scale));
+    const h = Math.max(40, Math.round(ph * scale));
+    const box = { x: Math.round((here!.w - w) / 2), y: Math.round((here!.h - h) / 2), w, h };
+    if (answer.svg) {
+      putSvg(k, box);
+    } else {
+      put(k, 1, ([id]) => [{ id: id!, type: "image", picture: answer.id, fit: transparent ? "contain" : "cover", ...box }]);
+    }
+  };
+
+  /** Direct upscaling via Nano Banana 3 (`task: "upscale"` to 2K, 4K, or 8K). */
+  const upscale = async (tier: Nb3UpscaleSize) => {
+    if (locked) return;
+    const l = mine.length === 1 ? mine[0]! : null;
+    if (!design || !base || l?.type !== "image" || cutting) return;
+    const onto = base.id;
+    setCutting(true);
+    setError(null);
+    try {
+      const out = await upscaleDesignPicture(design.id, l.picture, { size: tier });
+      addPictures([out.id]);
+      const page = latest.current.find((p) => p.id === onto);
+      const now = page && findLayer(page.layers, l.id);
+      if (page && now?.type === "image") {
+        setPage({
+          ...page,
+          layers: mapLayers(page.layers, (x) => (x.id === l.id ? { ...now, picture: out.id, uncut: now.uncut ?? now.picture } : x)),
+        });
+      }
+      toast(out.width && out.height ? `Upscaled to ${tier} (${out.width} × ${out.height})` : `Upscaled to ${tier}`);
     } catch (e) {
       setError(message(e));
     } finally {
@@ -1442,11 +1547,32 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
                   {mine.length === 1 && mine[0]!.type === "image" && (
                     <>
                       <ContextMenuSeparator />
-                      {/* the AI makes the layers: its mark where a shortcut would be */}
+                      <ContextMenuItem disabled={cutting} onSelect={() => setStudio("edit")}>
+                        Edit picture
+                        <Brush className="ml-auto size-3.5 text-muted-foreground" />
+                      </ContextMenuItem>
+                      <ContextMenuItem disabled={cutting} onSelect={() => setStudio("extract")}>
+                        Extract object
+                      </ContextMenuItem>
                       <ContextMenuItem disabled={cutting} onSelect={() => void split()}>
                         {cutting ? "Working…" : "Split into layers"}
                         <CtMark className="ml-auto size-4 text-violet-500" />
                       </ContextMenuItem>
+                      <ContextMenuItem disabled={cutting} onSelect={() => setStudio("split")}>
+                        Layer split options
+                      </ContextMenuItem>
+                      <ContextMenuSub>
+                        <ContextMenuSubTrigger disabled={cutting} className="data-[disabled]:pointer-events-none data-[disabled]:opacity-50">
+                          Upscale
+                        </ContextMenuSubTrigger>
+                        <ContextMenuSubContent className="w-32">
+                          {(["2K", "4K", "8K"] as const).map((tier) => (
+                            <ContextMenuItem key={tier} disabled={cutting} onSelect={() => void upscale(tier)}>
+                              {tier}
+                            </ContextMenuItem>
+                          ))}
+                        </ContextMenuSubContent>
+                      </ContextMenuSub>
                     </>
                   )}
                   <ContextMenuSeparator />
@@ -1646,9 +1772,18 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
                 <ImagePlus className="h-4 w-4" />
               </button>
             </Tip>}
-            {/* one picture picked: what the AI can make of it, in a pill of its own beside the tools, so they never move */}
+            {!locked && <Tip label="Generate picture">
+              <button type="button" aria-label="Generate picture" onClick={(e) => (setStudio("generate"), e.currentTarget.blur())} className="flex h-8 w-8 items-center justify-center rounded-md hover:bg-zinc-500/15">
+                <CtMark className="h-4 w-4 text-violet-500" />
+              </button>
+            </Tip>}
+            {/* one picture picked: quick edit and layer split actions in a pill beside the tools, so the tools never move */}
             {!locked && mine.length === 1 && mine[0]!.type === "image" && (
-              <div className={cn("absolute left-full top-1/2 ml-2 flex -translate-y-1/2 rounded-xl border p-1.5 shadow-lg", BAR)}>
+              <div className={cn("absolute left-full top-1/2 ml-2 flex -translate-y-1/2 items-center gap-1 rounded-xl border p-1.5 shadow-lg", BAR)}>
+                <button type="button" disabled={cutting} onClick={(e) => (setStudio("edit"), e.currentTarget.blur())} className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm enabled:hover:bg-zinc-500/15 disabled:opacity-50">
+                  <Brush className="h-4 w-4 text-violet-500" />
+                  Edit picture
+                </button>
                 <button type="button" disabled={cutting} onClick={(e) => (void split(), e.currentTarget.blur())} className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-sm enabled:hover:bg-zinc-500/15 disabled:opacity-50">
                   <CtMark className="h-4 w-4 text-violet-500" />
                   {cutting ? "Working…" : "Split into layers"}
@@ -1696,6 +1831,10 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
           }}
           onCutOut={() => void cutOut()}
           onSplit={() => void split()}
+          onEditPicture={() => setStudio("edit")}
+          onExtractObject={() => setStudio("extract")}
+          onDeepSplit={() => setStudio("split")}
+          onUpscale={(tier) => void upscale(tier)}
           onGroup={() => group()}
           onUngroup={ungroup}
           onAutoLayout={autoLayout}
@@ -1728,6 +1867,27 @@ function DesignPage({ id, onDone }: { id: string; onDone?: () => void }) {
         )}
       </div>
     </div>
+    {!locked && (
+      <PictureStudioDialog
+        open={studio !== null}
+        mode={studio ?? "generate"}
+        design={design}
+        targetPicture={mine.length === 1 && mine[0]!.type === "image" ? mine[0]!.picture : undefined}
+        frameSize={here && !base?.loose ? { w: here.w, h: here.h } : { w: design.width, h: design.height }}
+        colours={colours}
+        onClose={() => setStudio(null)}
+        onPictureAdded={addPictures}
+        onPlaceGenerated={placeGenerated}
+        onApplyPicture={applyLayerPicture}
+        onApplySplit={(answer) => {
+          const l = mine.length === 1 ? mine[0]! : null;
+          if (!base || l?.type !== "image") return;
+          const img = loaded.get(sourceOf(l) ?? "") as HTMLImageElement | undefined;
+          const dims = img?.naturalWidth && img?.naturalHeight ? { width: img.naturalWidth, height: img.naturalHeight } : { width: l.w, height: l.h };
+          applySplitResult(base.id, l.id, dims, answer);
+        }}
+      />
+    )}
     </DesignStylesContext.Provider>
   );
 }

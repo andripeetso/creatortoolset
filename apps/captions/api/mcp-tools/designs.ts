@@ -135,28 +135,53 @@ export const designTools: ToolModule = {
       // a name first: the answer and the card under the reply carry it
       const named = typeof a.name === "string" && a.name.trim() ? await ctx.json<Design>(at, "PUT", { name: a.name }) : null;
       // a picture first: it is in the design before the frames that may show it are checked
-      const picture = a.picture ? (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", a.picture)).id : "";
-      const added = picture ? { picture_added: picture } : {};
+      let picture = "";
+      let pictureExtra: Args = {};
+      if (a.picture && typeof a.picture === "object") {
+        const picArg = a.picture as Args;
+        if (picArg.generate && typeof picArg.generate === "object") {
+          const gen = await ctx.json<{ id: string; width?: number; height?: number; interactionId?: string; svg?: unknown }>(`${at}/pictures/generate`, "POST", picArg.generate);
+          picture = gen.id;
+          pictureExtra = {
+            ...(gen.width && gen.height ? { picture_size: { w: gen.width, h: gen.height } } : {}),
+            ...(gen.interactionId ? { interaction_id: gen.interactionId } : {}),
+            ...(gen.svg ? { svg: gen.svg } : {}),
+          };
+        } else {
+          picture = (await ctx.json<{ id: string }>(`${at}/pictures`, "POST", picArg)).id;
+        }
+      }
+      const added = picture ? { picture_added: picture, ...pictureExtra } : {};
       const copies = !!a.sizes || !!a.fill;
       if (picture && !a.frames && !a.changes && !copies && !a.styles) return { id: a.id, ...added };
       if (named && !a.frames && !a.changes && !copies && !a.styles) return about(ctx.origin, named, named.pages.filter((p) => !p.loose).length);
-      // a change that asks for a cut-out: the picture is cut first (a new picture of the design), and the change becomes
-      // a plain one that shows it and remembers the picture it was cut from
+      // changes that transform a picture layer (cutout / edit / upscale) run first and rewrite into plain set changes
       const changes = Array.isArray(a.changes) ? (a.changes as Args[]) : undefined;
-      const cuts = (changes ?? []).filter((c) => c && c.cutout === true);
-      if (cuts.length) {
+      const picOps = (changes ?? []).filter((c) => c && (c.cutout === true || (c.cutout && typeof c.cutout === "object") || (c.edit && typeof c.edit === "object") || c.upscale));
+      if (picOps.length) {
         const now = await ctx.json<Design>(at);
-        for (const c of cuts) {
+        for (const c of picOps) {
           const layer = findLayer(now.pages.find((p) => p.id === c.frame)?.layers ?? [], String(c.layer));
-          if (layer?.type !== "image") throw new ToolError(`A cut-out is of a picture layer: ${String(c.frame)} has no picture layer ${String(c.layer)}.`);
-          // refused (no Mac of theirs on, a picture with no subject): its reason, and what that means for the person
-          const cut = (
-            await ctx.json<{ id: string }>(`${at}/pictures/${enc(layer.picture)}/cutout`, "POST", {}).catch((e: unknown) => {
-              throw new ToolError(`${e instanceof Error ? e.message : String(e)}. A picture's background is cut out by the Creator Toolset app on the user's own Mac, so that Mac has to be on with the app open. Nothing was changed.`);
-            })
-          ).id;
-          c.set = { ...(c.set as Args | undefined), picture: cut, uncut: layer.uncut ?? layer.picture };
-          delete c.cutout;
+          if (layer?.type !== "image") throw new ToolError(`A picture operation is of a picture layer: ${String(c.frame)} has no picture layer ${String(c.layer)}.`);
+          if (c.cutout) {
+            const payload = typeof c.cutout === "object" ? c.cutout : {};
+            const cut = (
+              await ctx.json<{ id: string }>(`${at}/pictures/${enc(layer.picture)}/cutout`, "POST", payload).catch((e: unknown) => {
+                throw new ToolError(`${e instanceof Error ? e.message : String(e)}. A picture's background is cut out by the Creator Toolset app on the user's own Mac, so that Mac has to be on with the app open. Nothing was changed.`);
+              })
+            ).id;
+            c.set = { ...(c.set as Args | undefined), picture: cut, uncut: layer.uncut ?? layer.picture };
+            delete c.cutout;
+          } else if (c.edit && typeof c.edit === "object") {
+            const edited = await ctx.json<{ id: string }>(`${at}/pictures/${enc(layer.picture)}/edit`, "POST", c.edit);
+            c.set = { ...(c.set as Args | undefined), picture: edited.id, uncut: layer.uncut ?? layer.picture };
+            delete c.edit;
+          } else if (c.upscale) {
+            const size = c.upscale === "2K" || c.upscale === "4K" || c.upscale === "8K" ? c.upscale : "4K";
+            const up = await ctx.json<{ id: string }>(`${at}/pictures/${enc(layer.picture)}/upscale`, "POST", { size });
+            c.set = { ...(c.set as Args | undefined), picture: up.id };
+            delete c.upscale;
+          }
         }
       }
       const { design, notes, touched, wrote, named: renamed } = await ctx.json<DesignAnswer & { touched: string[]; wrote: { frame: string; isNew: boolean; layers: string[] }[]; named?: Record<string, string> }>(`${at}/pages`, "POST", { frames: a.frames, changes: changes ?? a.changes, sizes: a.sizes, fill: a.fill, styles: a.styles });

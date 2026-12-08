@@ -15,6 +15,7 @@ import {
   AlignVerticalJustifyEnd,
   AlignVerticalJustifyStart,
   AlignVerticalSpaceAround,
+  Brush,
   Check,
   ChevronDown,
   Crop,
@@ -23,6 +24,7 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   Italic,
+  Layers,
   Strikethrough,
   Underline,
   GripVertical,
@@ -32,6 +34,7 @@ import {
   Plus,
   RotateCcw,
   Scan,
+  Scissors,
   SlidersHorizontal,
   Ungroup,
   Unlink2,
@@ -44,7 +47,7 @@ import {
   SquaresUnite,
 } from "lucide-react";
 import { CtMark } from "@/components/CtMark";
-import type { AutoLayout, Design, DesignBoolean, DesignPage, Effect, GradientStop, Layer, Paint, PaintLook, Pin, Stroke, TextLayer } from "@contracts/design";
+import type { AutoLayout, Design, DesignBoolean, DesignPage, Effect, GradientStop, Layer, Nb3UpscaleSize, Paint, PaintLook, Pin, Stroke, TextLayer } from "@contracts/design";
 import { fixedBy, flows, padOf, withSizing, withoutLayout } from "@/lib/design/layout";
 import { toast } from "sonner";
 import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_BOOLEANS, DESIGN_EFFECTS, DESIGN_FORMATS, DESIGN_GRADIENTS, DESIGN_HEADS, DESIGN_LIMITS, DESIGN_PICTURE_MODES, DESIGN_SHAPES, EFFECT_PRESETS, EFFECTS_MAX } from "@contracts/design";
@@ -868,6 +871,10 @@ export function Inspector({
   onRatio: onRatioProp,
   onCutOut: onCutOutProp,
   onSplit: onSplitProp,
+  onEditPicture: onEditPictureProp,
+  onExtractObject: onExtractObjectProp,
+  onDeepSplit: onDeepSplitProp,
+  onUpscale: onUpscaleProp,
   cutting,
   onGroup: onGroupProp,
   onUngroup: onUngroupProp,
@@ -913,10 +920,18 @@ export function Inspector({
   /** a layer's width and height keep its shape (the canvas's handles too), and the switch for it */
   ratio: boolean;
   onRatio: (on: boolean) => void;
-  /** the picked picture's background taken away (a Mac of the person's own cuts it out); `cutting`: one is being cut */
+  /** the picked picture's background taken away (Mac or Gemini cuts it out); `cutting`: one is being processed */
   onCutOut: () => void;
-  /** the picked picture split into its words, its pieces and what is behind them (a Mac of the person's own does it) */
+  /** the picked picture split into its words, its pieces and what is behind them */
   onSplit: () => void;
+  /** open the picture editor (prompt / painted mask inpainting / HEX recolouring) */
+  onEditPicture?: () => void;
+  /** open specific object extraction onto a transparent background */
+  onExtractObject?: () => void;
+  /** open Nano Banana 3 layer decomposition with optional object list */
+  onDeepSplit?: () => void;
+  /** upscale the picked picture directly to 2K, 4K, or 8K */
+  onUpscale?: (size: Nb3UpscaleSize) => void;
   cutting: boolean;
   /** the picked layers made one group, and the groups they are in taken apart */
   onGroup: () => void;
@@ -947,6 +962,10 @@ export function Inspector({
   const onRatio = locked ? noop : onRatioProp;
   const onCutOut = locked ? noop : onCutOutProp;
   const onSplit = locked ? noop : onSplitProp;
+  const onEditPicture = locked ? undefined : onEditPictureProp;
+  const onExtractObject = locked ? undefined : onExtractObjectProp;
+  const onDeepSplit = locked ? undefined : onDeepSplitProp;
+  const onUpscale = locked ? undefined : onUpscaleProp;
   const onGroup = locked ? noop : onGroupProp;
   const onUngroup = locked ? noop : onUngroupProp;
   const onAutoLayout = locked ? noop : onAutoLayoutProp;
@@ -1287,6 +1306,12 @@ export function Inspector({
                   </div>
                 ))}
               </div>
+              {one?.type === "image" && onEditPictureProp && (
+                <button type="button" disabled={locked || cutting} onClick={onEditPicture} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
+                  <Brush className="size-3.5" />
+                  Edit picture
+                </button>
+              )}
               {one?.type === "image" &&
                 (one.uncut ? (
                   <button type="button" disabled={locked} onClick={() => !locked && onPatch((l) => (l.type === "image" && l.uncut ? { ...l, picture: l.uncut, uncut: undefined } : l))} className="flex h-7 items-center justify-center rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
@@ -1298,11 +1323,44 @@ export function Inspector({
                     {cutting ? "Working…" : "Remove background"}
                   </button>
                 ))}
-              {one?.type === "image" && (
-                <button type="button" disabled={locked || cutting} onClick={onSplit} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
-                  <CtMark className="size-3.5" />
-                  Split into layers
+              {one?.type === "image" && onExtractObjectProp && (
+                <button type="button" disabled={locked || cutting} onClick={onExtractObject} className="flex h-7 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
+                  <Scissors className="size-3.5" />
+                  Extract object
                 </button>
+              )}
+              {one?.type === "image" && (
+                <div className="flex gap-1.5">
+                  <button type="button" disabled={locked || cutting} onClick={onSplit} className="flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[5px] border border-[#e6e6e6] px-1.5 hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
+                    <CtMark className="size-3.5 shrink-0" />
+                    <span className="truncate">Split into layers</span>
+                  </button>
+                  {onDeepSplitProp && (
+                    <Tip label="Layer split with Nano Banana 3">
+                      <button type="button" aria-label="Layer split options" disabled={locked || cutting} onClick={onDeepSplit} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]">
+                        <Layers className="size-3.5" />
+                      </button>
+                    </Tip>
+                  )}
+                </div>
+              )}
+              {one?.type === "image" && onUpscaleProp && (
+                <div className="flex items-center gap-1.5">
+                  <span className={cn("shrink-0", DIM)}>Upscale</span>
+                  <div className="grid flex-1 grid-cols-3 gap-1">
+                    {(["2K", "4K", "8K"] as const).map((tier) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        disabled={locked || cutting}
+                        onClick={() => onUpscale?.(tier)}
+                        className="flex h-6 items-center justify-center rounded-[5px] border border-[#e6e6e6] hover:bg-zinc-500/10 disabled:opacity-50 dark:border-[#4d4d4d]"
+                      >
+                        {tier}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </Section>
           )}

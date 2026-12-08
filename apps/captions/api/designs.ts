@@ -2,7 +2,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
-import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type SplitAnswer, type TextLayer } from "../contracts/design";
+import { DESIGN_ADJUST, DESIGN_BLENDS, DESIGN_HEADS, DESIGN_FORMATS, DESIGN_GAP, DESIGN_PINS_X, DESIGN_PINS_Y, DESIGN_LIMITS, DESIGN_SAFE, DESIGN_SHAPES, DESIGN_TEXT_ROLES, formatOf, NB3_ASPECT_RATIOS, PICTURE_SIDE_MAX, type Design, type DesignAnswer, type DesignFont, type DesignListed, type DesignPage, type DesignSummary, type DesignTextRole, type Layer, type LayeredSvgParts, type Nb3AspectRatio, type Nb3GenSize, type Nb3UpscaleSize, type PictureEditAnswer, type PictureGenerateAnswer, type PictureUpscaleAnswer, type SplitAnswer, type TextLayer } from "../contracts/design";
+import { CUTOUT_KIND, SPLIT_KIND } from "../contracts/devices";
 import { DESIGN_FONTS, weightsOf } from "../src/lib/design/fonts";
 import { fillRow, fitContents, placeLayers, sizedCopy, type Placed } from "../src/lib/design/resize";
 import { carrySettled, flows, settleAt, settledBoxes } from "../src/lib/design/layout";
@@ -15,10 +16,11 @@ import { animationStyles, carouselApp, carouselStyles } from "./editor/animation
 import { stylePictures } from "./editor/cards/step";
 import { sourcesWorkspace } from "./editor/store";
 import { frameAt, pictureInto } from "./lib/clip-frame";
-import { cutOut, NoMac, splitPicture } from "./lib/cutouts";
+import { cutOut, cutoutMissing, NoMac, splitPicture } from "./lib/cutouts";
 import { cleanPages, cleanStyles, coverPage, inWords, isDecorativeChrome, plainPages, slideWords, withFrames } from "./lib/design-check";
 import { STYLE_KINDS, styled } from "../src/lib/design/styles";
 import { pagePictures } from "./lib/design-picture";
+import { cutOutWithGemini, decomposeWithGemini, editPicture, GeminiKeyError, generateLayeredSvgPicture, generatePicture, hasGeminiKey, imageMime, NanoBananaError, upscaleWithGemini, type RawImage } from "./lib/nano-banana";
 import { smallJpeg } from "./lib/small-jpeg";
 import { FontError, fontFaces } from "./lib/font-file";
 import { env } from "./lib/env";
@@ -410,10 +412,11 @@ To change a design, give either or both of:
 - A frame's aids, set like its background (shown to the user on the canvas, never in the PNG): "guides":[{"axis":"x|y","at":<pixels from the frame's left (x: an up-and-down line) or top (y)>}], "grids":[{"kind":"columns|rows","count":4,"gutter":24,"margin":80,"color":"#ff0000"} or {"kind":"grid","size":8,"color":"#ff0000"}] (layout grids) and "safe":[${DESIGN_SAFE.map((z) => `"${z.id}"`).join(",")}] (where platforms cut or cover the frame: ${DESIGN_SAFE.map((z) => `${z.id} = ${z.name.toLowerCase()}`).join(", ")}). Layers the user moves catch on guides and grids. Keep words and faces out of a frame's covered parts; [] takes a list off.
 - "changes": for one layer at a time, without sending the rest: {"frame":"<id>","layer":"<layer id>","set":{…the fields to change…}}, {"frame":"<id>","layer":"<layer id>","remove":true}, {"frame":"<id>","layer":"<layer id>","order":"front|back"}, or {"frame":"<id>","add":{…a new layer…},"as":"<a name of yours>"} (on top; with "at":"back", under the others; a later change in the same call names it by "as" as its "layer", and "named" in the answer gives the id a name became when it is another). A layer inside a group is named by its id as any other ("layer" finds it however deep). An "add" with "in":"<group id>" goes into that group, its "x" and "y" then counted from the group's top left corner. {"frame":"<id>","layer":"<layer id>","in":"<group id>"} moves a layer into a group and "in":"frame" out to the frame's own layers, staying where it is on the frame (a "set" in the same change then places it in its new home's pixels). {"frame":"<id>","layer":"<group id>","ungroup":true} takes a group apart: its layers stay where they are on the frame. A plain group left with no layer is gone. The layers already there keep their ids whatever is added, removed or reordered. Whatever a change does not name stays as it is, inside "adjust", "shadow" and the like too: {"set":{"adjust":{"warmth":20}}} leaves the other adjustments, and null takes a field off. A list ("effects", "marks", "points") is replaced whole.
 - "canvas" (in this answer when there is any): layers lying on the canvas outside every frame, where the user keeps things aside. Their "x" and "y" are in the canvas's own pixels, as each frame's "x" and "y" are; they are in no PNG and in no picture of a frame you are shown. A change with "frame":"canvas" sets, adds (give "x", "y", "w" and "h"), removes or reorders one of them as on a frame. {"frame":"<a frame's id or canvas>","layer":"<layer id>","to":"<another frame's id or canvas>"} moves that layer there, staying where it is on the canvas (it leaves its group); a "set" in the same change then places it, its "x" and "y" counted from that frame's top left corner (on the canvas: in the canvas's pixels). A frame with "clip":false shows the parts of its layers past its edges on the canvas (never in its PNG); without it they are hidden.
-- A change {"frame":"<id>","layer":"<a picture layer's id>","cutout":true} takes the picture's background away (the user's own Mac cuts it out, which takes some seconds; the answer says so when no Mac of theirs is on). {"set":{"picture":"<its 'uncut' id>","uncut":null}} puts the background back.
+- A change {"frame":"<id>","layer":"<a picture layer's id>","cutout":true} (or {"cutout":{"subject":"the coffee cup"}} to isolate one object) takes the picture's background away. {"set":{"picture":"<its 'uncut' id>","uncut":null}} puts the background back.
+- A change {"frame":"<id>","layer":"<a picture layer's id>","edit":{"prompt":"…","hexColors":["#ff5500"],"transparent":false,"references":["<picture id>"]}} edits that picture in place with Nano Banana 3, and {"upscale":"2K|4K|8K"} upscales it.
 - "sizes": {"frames":["<frame id>",…],"to":["square","cover",{"name":"Feed","w":1080,"h":1350}]}: a copy of each frame (all of them without "frames") in each size, its layers placed by their pins and words set again to fit (a text with "fit":"shrink" fits itself). "to" takes ${DESIGN_FORMATS.map((f) => `"${f.id}" (${f.w} × ${f.h})`).join(", ")} or any {"w","h"}. The copies go under the frames, a row a size. One call turns a carousel into its feed, story and square sizes.
 - "fill": {"frame":"<frame id>","rows":[{"name":"02 Proof","Headline":"…","Badge":{"visible":false}},…],"sizes":[…as in "sizes"…]}: one copy of that frame a row, in a row to its right (with "sizes": one a size, under each other). Each key of a row names layers by their "name" and gives a text's words, or {"text":"…","visible":true|false,"color":"#rrggbb"}; "name" names the copy. Name the layers to fill first.
-- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, or {"version":"<id>","t":<seconds>} for a video moment: copied into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
+- "picture": {"version":"<a library asset's version id, as media_search gives it>"} for a library photo, {"version":"<id>","t":<seconds>} for a video moment, or {"generate":{"prompt":"…","transparent":true,"aspectRatio":"4:5","size":"2K","references":["<picture id>"],"hexColors":["#ff5500"],"svg":false}} to generate a new picture (or transparent cutout / layered graphic) with Nano Banana 3: saved into the design's pictures, and the answer gives its id for an image layer in your next change. The user can also add pictures of their own in the designer.
 
 Changes are made in the order given: "frames", then "changes", then "sizes" and "fill" (which may name a frame made in the same call by its "as"). One that cannot be made is left out and the rest are made: "notes" names each by where it was given ("changes[3]", "frames[0].layers[2]", "sizes.to[1]", "fill.rows"), its frame and layer, and why, so send that one again fixed, never the whole call.
 
@@ -1490,16 +1493,221 @@ const fromMac = async <T>(ask: Promise<T>): Promise<T> => {
   }
 };
 
-// A picture of the design with its background taken away, as a new picture of the design (the first one stays: the
-// layer that shows the cut-out names it, so the background can be put back). The cutting is done by a Mac of the
-// person's own (lib/cutouts.ts): nothing leaves their machines, and without such a Mac the answer says what is missing.
+/** What Gemini Nano Banana 3 was asked for, translated into a clean DesignError. */
+const fromGemini = async <T>(ask: Promise<T>): Promise<T> => {
+  try {
+    return await ask;
+  } catch (e) {
+    if (e instanceof GeminiKeyError) throw new DesignError(e.message, 400, { code: "needs_key" });
+    if (e instanceof NanoBananaError) throw new DesignError(e.message, e.status === 502 ? 502 : 400);
+    throw new DesignError(e instanceof Error ? e.message : String(e));
+  }
+};
+
+/** Read an existing picture of `d` as raw bytes + MIME type. */
+async function readDesignPicture(d: Design, pid: string): Promise<RawImage> {
+  if (!PICTURE.test(pid) || !d.pictures.includes(pid)) throw new DesignError("Not found", 404);
+  const bytes = await readFile(path.join(picturesOf(d.owner, d.id), pid));
+  return { bytes, mime: imageMime(bytes) };
+}
+
+/** Read up to `max` reference pictures that exist on `d`. */
+async function readReferences(d: Design, ids: unknown, max = 14): Promise<RawImage[]> {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set<string>();
+  const out: RawImage[] = [];
+  for (const raw of ids) {
+    if (out.length >= max) break;
+    if (typeof raw !== "string" || !PICTURE.test(raw) || seen.has(raw) || !d.pictures.includes(raw)) continue;
+    seen.add(raw);
+    const bytes = await readFile(path.join(picturesOf(d.owner, d.id), raw)).catch(() => null);
+    if (bytes) out.push({ bytes, mime: imageMime(bytes) });
+  }
+  return out;
+}
+
+const genSizeOf = (v: unknown): Nb3GenSize => (v === "1K" || v === "2K" || v === "4K" ? v : "2K");
+const upscaleSizeOf = (v: unknown): Nb3UpscaleSize => (v === "2K" || v === "4K" || v === "8K" ? v : "4K");
+const aspectRatioOf = (v: unknown): Nb3AspectRatio | undefined =>
+  typeof v === "string" && (NB3_ASPECT_RATIOS as readonly string[]).includes(v) ? (v as Nb3AspectRatio) : undefined;
+const hexListOf = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && /^#[0-9a-f]{6}$/i.test(x.trim())).slice(0, 8) : [];
+
+// Generate a new picture, transparent cutout, or layered SVG inside the design via Gemini Nano Banana 3.
+designsApp.post("/:id/pictures/generate", (c) =>
+  answer(c, async (): Promise<PictureGenerateAnswer> => {
+    const d = await mine(c);
+    if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const b = await body(c);
+    const prompt = typeof b.prompt === "string" ? b.prompt.trim().slice(0, 4000) : "";
+    if (!prompt) throw new DesignError("Describe the picture to generate");
+    const size = genSizeOf(b.size);
+    const aspectRatio = aspectRatioOf(b.aspectRatio);
+    const hexColors = hexListOf(b.hexColors);
+    const previousInteractionId = typeof b.previousInteractionId === "string" && b.previousInteractionId.trim() ? b.previousInteractionId.trim().slice(0, 200) : undefined;
+    const tmp = path.join(picturesOf(d.owner, d.id), `.gen-${randomBytes(6).toString("hex")}.png`);
+    try {
+      if (b.svg === true) {
+        const made = await fromGemini(
+          generateLayeredSvgPicture(d.owner, { prompt, aspectRatio, size, hexColors, signal: c.req.raw.signal }),
+        );
+        const preview = await keepable(made.previewPng, tmp, "The generated graphic");
+        const bgBytes = made.background ? await keepable(made.background, tmp, "The background") : undefined;
+        const pieceBufs: Buffer[] = [];
+        for (const p of made.pieces) pieceBufs.push(await keepable(p.png, tmp, "A layer"));
+        return await designTurn(c)(async (): Promise<PictureGenerateAnswer> => {
+          const now = await read(d.owner, d.id);
+          if (!now) throw new DesignError("Not found", 404);
+          if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+          const had = now.pictures.length;
+          try {
+            const id = await addPicture(now, preview, "png");
+            const background = bgBytes && now.pictures.length < DESIGN_LIMITS.pictures ? await addPicture(now, bgBytes, "png") : undefined;
+            const pieces: LayeredSvgParts["pieces"] = [];
+            for (let i = 0; i < made.pieces.length && now.pictures.length < DESIGN_LIMITS.pictures; i++) {
+              const p = made.pieces[i]!;
+              pieces.push({ ...p.box, picture: await addPicture(now, pieceBufs[i]!, "png"), ...(p.name ? { name: p.name } : {}) });
+            }
+            const was = now.updatedAt;
+            const updatedAt = stamp(now);
+            await save({ ...now, updatedAt });
+            return {
+              id,
+              width: made.width,
+              height: made.height,
+              interactionId: made.interactionId,
+              svg: { background, pieces, lines: made.lines, ...(made.drawing ? { drawing: made.drawing } : {}), rawSvg: made.rawSvg },
+              updatedAt,
+              was,
+            };
+          } catch (e) {
+            await Promise.all(now.pictures.slice(had).map((pid) => rm(path.join(picturesOf(now.owner, now.id), pid), { force: true })));
+            throw e;
+          }
+        });
+      }
+
+      const references = await readReferences(d, b.references, 14);
+      const made = await fromGemini(
+        generatePicture(d.owner, {
+          prompt,
+          transparent: b.transparent === true,
+          aspectRatio,
+          size,
+          references,
+          hexColors,
+          previousInteractionId,
+          signal: c.req.raw.signal,
+        }),
+      );
+      const kept = await keepable(made.png, tmp, "The generated picture");
+      return await designTurn(c)(async (): Promise<PictureGenerateAnswer> => {
+        const now = await read(d.owner, d.id);
+        if (!now) throw new DesignError("Not found", 404);
+        if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+        const id = await addPicture(now, kept, "png");
+        const was = now.updatedAt;
+        const updatedAt = stamp(now);
+        await save({ ...now, updatedAt });
+        return { id, width: made.width, height: made.height, interactionId: made.interactionId, updatedAt, was };
+      });
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  }),
+);
+
+// Edit an existing design picture with a prompt, optional binary mask PNG, HEX colours, or reference pictures.
+designsApp.post("/:id/pictures/:pid/edit", (c) =>
+  answer(c, async (): Promise<PictureEditAnswer> => {
+    const d = await mine(c);
+    if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const pid = c.req.param("pid");
+    const base = await readDesignPicture(d, pid);
+    const b = await body(c);
+    const prompt = typeof b.prompt === "string" ? b.prompt.trim().slice(0, 4000) : "";
+    if (!prompt) throw new DesignError("Describe the edit to make");
+    let maskPng: Buffer | undefined;
+    if (typeof b.mask === "string" && b.mask.trim()) {
+      const stripped = b.mask.replace(/^data:image\/png;base64,/i, "").trim();
+      if (stripped.length > 34_000_000) throw new DesignError("The mask is too large");
+      maskPng = Buffer.from(stripped, "base64");
+    }
+    const references = await readReferences(d, b.references, 12);
+    const hexColors = hexListOf(b.hexColors);
+    const size = genSizeOf(b.size);
+    const previousInteractionId = typeof b.previousInteractionId === "string" && b.previousInteractionId.trim() ? b.previousInteractionId.trim().slice(0, 200) : undefined;
+    const tmp = path.join(picturesOf(d.owner, d.id), `.edit-${randomBytes(6).toString("hex")}.png`);
+    try {
+      const made = await fromGemini(
+        editPicture(d.owner, base, {
+          prompt,
+          maskPng,
+          transparent: b.transparent === true,
+          size,
+          references,
+          hexColors,
+          previousInteractionId,
+          signal: c.req.raw.signal,
+        }),
+      );
+      const kept = await keepable(made.png, tmp, "The edited picture");
+      return await designTurn(c)(async (): Promise<PictureEditAnswer> => {
+        const now = await read(d.owner, d.id);
+        if (!now) throw new DesignError("Not found", 404);
+        if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+        const id = await addPicture(now, kept, "png");
+        await save({ ...now, updatedAt: stamp(now) });
+        return { id, width: made.width, height: made.height, interactionId: made.interactionId };
+      });
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  }),
+);
+
+// Direct upsampling (2K / 4K / 8K) via Gemini Nano Banana 3 (`task: "upscale"`).
+designsApp.post("/:id/pictures/:pid/upscale", (c) =>
+  answer(c, async (): Promise<PictureUpscaleAnswer> => {
+    const d = await mine(c);
+    if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const pid = c.req.param("pid");
+    const base = await readDesignPicture(d, pid);
+    const b = await body(c);
+    const size = upscaleSizeOf(b.size);
+    const made = await fromGemini(upscaleWithGemini(d.owner, base, size, c.req.raw.signal));
+    // Preserve full upscaled detail up to 4x pictureBytes; only reject truly enormous files
+    if (made.png.length > 4 * DESIGN_LIMITS.pictureBytes) throw new DesignError("The upscaled picture is too large to keep in a design");
+    return await designTurn(c)(async (): Promise<PictureUpscaleAnswer> => {
+      const now = await read(d.owner, d.id);
+      if (!now) throw new DesignError("Not found", 404);
+      if (now.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+      const id = await addPicture(now, made.png, "png");
+      await save({ ...now, updatedAt: stamp(now) });
+      return { id, width: made.width, height: made.height };
+    });
+  }),
+);
+
+// A picture of the design with its background taken away (or a named object extracted), as a new picture of the design.
+// Uses a paired Mac when available (`engine: "mac"` or `"auto"`), or Gemini Nano Banana 3 (`engine: "gemini"`, when
+// `subject` is specified, or automatically when no Mac is online and a Gemini key is configured).
 designsApp.post("/:id/pictures/:pid/cutout", (c) =>
   answer(c, async () => {
     const d = await mine(c);
     if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const b = await body(c);
+    const engine = b.engine === "mac" || b.engine === "gemini" ? b.engine : "auto";
+    const subject = typeof b.subject === "string" ? b.subject.trim().slice(0, 300) : "";
+    const keepPosition = b.keepPosition !== false;
+    const pid = c.req.param("pid");
+    const useGemini = engine === "gemini" || !!subject || (engine === "auto" && !!cutoutMissing(d.owner, CUTOUT_KIND) && hasGeminiKey(d.owner));
     const tmp = path.join(picturesOf(d.owner, d.id), `.cut-${randomBytes(6).toString("hex")}.png`);
     try {
-      const cut = await keepable(await fromMac(cutOut(d.owner, await forMac(d, c.req.param("pid"), tmp))), tmp, "The cut-out");
+      const raw = useGemini
+        ? (await fromGemini(cutOutWithGemini(d.owner, await readDesignPicture(d, pid), { subject: subject || undefined, keepPosition, signal: c.req.raw.signal }))).png
+        : await fromMac(cutOut(d.owner, await forMac(d, pid, tmp)));
+      const cut = await keepable(raw, tmp, "The cut-out");
       // onto the design as it is now, in its turn: the cutting took a while (outside it), and a hand or an AI may have changed it meanwhile
       return await designTurn(c)(async () => {
         const now = await read(d.owner, d.id);
@@ -1517,24 +1725,34 @@ designsApp.post("/:id/pictures/:pid/cutout", (c) =>
 );
 
 /**
- * A picture split into what a design is made of, by a Mac of the person's own (lib/cutouts.ts): what is left behind its
- * words and pieces, and each piece, become pictures of the design; the lines come back as the Mac read them. Which
- * layers they make is the page's to say (src/lib/design/split.ts). The biggest pieces are kept when the design has no
- * room for all of them.
+ * A picture split into editable layers: either by a Mac of the person's own (lib/cutouts.ts) or by Gemini Nano Banana 3
+ * layer decomposition (lib/nano-banana.ts) with inpainted background, named transparent layers, and editable text.
  */
 designsApp.post("/:id/pictures/:pid/split", (c) =>
   answer(c, async (): Promise<SplitAnswer> => {
     const d = await mine(c);
     if (d.pictures.length >= DESIGN_LIMITS.pictures) throw new DesignError(`A design holds up to ${DESIGN_LIMITS.pictures} pictures: remove one first`);
+    const b = await body(c);
+    const engine = b.engine === "mac" || b.engine === "gemini" ? b.engine : "auto";
+    const layers = Array.isArray(b.layers) ? b.layers.filter((x): x is string => typeof x === "string" && !!x.trim()).slice(0, 5) : [];
+    const extractText = b.extractText !== false;
+    const size = genSizeOf(b.size);
+    const pid = c.req.param("pid");
+    const useGemini = engine === "gemini" || layers.length > 0 || (engine === "auto" && !!cutoutMissing(d.owner, SPLIT_KIND) && hasGeminiKey(d.owner));
     const tmp = path.join(picturesOf(d.owner, d.id), `.split-${randomBytes(6).toString("hex")}.png`);
     try {
-      const made = await fromMac(splitPicture(d.owner, await forMac(d, c.req.param("pid"), tmp)));
+      let made: { layout: { lines: SplitAnswer["lines"]; pieces: { x: number; y: number; w: number; h: number }[] }; background: Buffer; pieces: Buffer[]; names?: string[] };
+      if (useGemini) {
+        made = await fromGemini(decomposeWithGemini(d.owner, await readDesignPicture(d, pid), { layers, extractText, size, signal: c.req.raw.signal }));
+      } else {
+        made = await fromMac(splitPicture(d.owner, await forMac(d, pid, tmp)));
+      }
       // made small enough to keep outside the turn (making a picture smaller takes a while): the biggest pieces there may be room for
-      const bySize = made.layout.pieces.map((b, n) => ({ ...b, n })).sort((a, b) => b.w * b.h - a.w * a.h);
+      const bySize = made.layout.pieces.map((box, n) => ({ ...box, n })).sort((a, b2) => b2.w * b2.h - a.w * a.h);
       const behind = await keepable(made.background, tmp, "The picture behind");
       const kept: Buffer[] = [];
       for (const { n } of bySize.slice(0, Math.max(0, DESIGN_LIMITS.pictures - 1 - d.pictures.length))) kept[n] = await keepable(made.pieces[n]!, tmp, "A piece");
-      // onto the design as it is now, in its turn (the Mac's work stays outside it)
+      // onto the design as it is now, in its turn (the Mac/Gemini work stays outside it)
       return await designTurn(c)(async (): Promise<SplitAnswer> => {
         const now = await read(d.owner, d.id);
         // deleted while it was being split: it stays deleted
@@ -1544,10 +1762,13 @@ designsApp.post("/:id/pictures/:pid/split", (c) =>
         try {
           const background = await addPicture(now, behind, "png");
           const room = DESIGN_LIMITS.pictures - now.pictures.length;
-          const biggest = bySize.slice(0, room).sort((a, b) => a.n - b.n);
+          const biggest = bySize.slice(0, room).sort((a, b2) => a.n - b2.n);
           const pieces: SplitAnswer["pieces"] = [];
           // (room made meanwhile: those pieces are made small enough here, in the turn; rare)
-          for (const { n, ...box } of biggest) pieces.push({ ...box, picture: await addPicture(now, (kept[n] ??= await keepable(made.pieces[n]!, tmp, "A piece")), "png") });
+          for (const { n, ...box } of biggest) {
+            const name = made.names?.[n];
+            pieces.push({ ...box, picture: await addPicture(now, (kept[n] ??= await keepable(made.pieces[n]!, tmp, "A piece")), "png"), ...(name ? { name } : {}) });
+          }
           await save({ ...now, updatedAt: stamp(now) });
           return { background, pieces, lines: made.layout.lines };
         } catch (e) {
