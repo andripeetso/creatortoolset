@@ -57,7 +57,8 @@ export type FrameWorkerOut =
   | { type: "ready"; fps: number; turn: number; kw: number; kh: number }
   | { type: "frame"; us: number; bitmap: ImageBitmap }
   | { type: "failed" }
-  | { type: "fallback" };
+  | { type: "fallback" }
+  | { type: "disposed" };
 
 /** Minimal Worker interface so callers/tests can inject a custom worker implementation. */
 export interface FrameWorkerLike {
@@ -340,19 +341,29 @@ export class FrameSource {
     const w = this.worker;
     if (!w) return;
     this.worker = null;
+    w.onerror = null;
+    // frames the worker sent before the dispose are still queued here: close them until its "disposed" ack (sent last),
+    // then terminate. The timeout is for a worker that never answers; terminate() ends delivery, so it must come after.
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+    };
+    const timer = setTimeout(end, 500);
     w.onmessage = (ev) => {
       if (ev.data?.type === "frame") ev.data.bitmap.close();
+      else if (ev.data?.type === "disposed") end();
     };
-    w.onerror = null;
     try {
       w.postMessage({ type: "dispose" });
     } catch {
-      // ignore
-    }
-    try {
-      w.terminate();
-    } catch {
-      // ignore
+      end();
     }
   }
 

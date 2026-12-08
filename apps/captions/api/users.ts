@@ -471,6 +471,8 @@ export interface AiKey {
   usedAt?: number;
   /** made by an AI app's sign-in (api/oauth.ts), not by Install: a name it chose itself never touches Install's keys */
   oauth?: true;
+  /** the OAuth client (the AI app's registration) that signed in: its next sign-in replaces this key, other clients' keys stay */
+  client?: string;
   /** when it stops working (a sign-in's key: OAUTH_KEY_MS, the app signs in again); unset = never */
   expires?: number;
 }
@@ -479,18 +481,23 @@ export interface AiKey {
 const OAUTH_KEY_MS = 90 * 24 * 3600_000;
 
 /** A new Full key for one AI app (`name` is what the page lists, e.g. "Claude Code"); shown once, stored hashed. */
-export function newAiKey(user: UserRecord, name: string, oauth = false, replaceKeyId?: string): { id: string; key: string } {
+export function newAiKey(user: UserRecord, name: string, oauth = false, replaceKeyId?: string, client?: string): { id: string; key: string } {
   const key = `ctk_${randomBytes(24).toString("hex")}`;
   const id = randomBytes(6).toString("hex");
   const norm = name.trim().slice(0, 60).trim() || "AI app";
   const now = Date.now();
   const same = (k: AiKey) => k.name === norm && !!k.oauth === oauth;
-  // Install / sign-in: an unused (or expired) key of the same name goes; active used keys on other devices stay unless rotated by replaceKeyId.
+  // Install / sign-in: a key of the same OAuth client goes; another client's key stays until it expires. A key without a
+  // client keeps the old rule: an unused (or expired) key of the same name goes. replaceKeyId rotates exactly one key.
   const kept =
     replaceKeyId !== undefined
       ? (user.aiKeys ?? []).filter((k) => k.id !== replaceKeyId)
-      : (user.aiKeys ?? []).filter((k) => !same(k) || (Boolean(k.usedAt) && (!k.expires || k.expires > now)));
-  user.aiKeys = [...kept, { id, name: norm, hash: sha256(key), at: now, last4: key.slice(-4), ...(oauth ? { oauth: true as const, expires: now + OAUTH_KEY_MS } : {}) }];
+      : (user.aiKeys ?? []).filter((k) =>
+          client !== undefined && k.client !== undefined
+            ? k.client !== client && (!k.expires || k.expires > now)
+            : !same(k) || (Boolean(k.usedAt) && (!k.expires || k.expires > now)),
+        );
+  user.aiKeys = [...kept, { id, name: norm, hash: sha256(key), at: now, last4: key.slice(-4), ...(oauth ? { oauth: true as const, expires: now + OAUTH_KEY_MS } : {}), ...(client !== undefined ? { client } : {}) }];
   persist();
   return { id, key };
 }

@@ -58,6 +58,8 @@ type BridgeReply = { result?: unknown; error?: string };
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 /** Fallback in-memory queue when no disk DB is available or transiently busy. */
 const memQueued = new Map<string, MemAsk[]>();
+/** How soon a fallback ask retries its row, so other workers can see it */
+const MEM_PERSIST_RETRY_MS = 200;
 /** request id → its caller in this process, while it waits */
 const waiting = new Map<string, { username: string; done: (r: BridgeReply) => void }>();
 
@@ -160,19 +162,46 @@ export function resetNleBridgeForTest(): void {
   }
 }
 
+function insertQueuedAsk(d: DatabaseSync, username: string, client: string, ask: Ask, createdAt: number, expiresAt: number): void {
+  d.prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)").run(
+    ask.id,
+    username,
+    client,
+    JSON.stringify(ask),
+    createdAt,
+    expiresAt,
+  );
+}
+
+/**
+ * A fallback ask stays in memory only until its row lands, so another worker's /pending can deliver it.
+ * Stops once the ask is claimed here, answered or expired.
+ */
+function persistMemAskSoon(username: string, client: string, item: MemAsk): void {
+  const timer = setTimeout(() => {
+    const key = `${username}\0${client}`;
+    if (!(memQueued.get(key) ?? []).includes(item) || item.expiresAt <= Date.now()) return;
+    try {
+      const d = openBridgeDb();
+      if (!d) throw new Error("bridge database unavailable");
+      insertQueuedAsk(d, username, client, item.ask, item.createdAt, item.expiresAt);
+    } catch {
+      persistMemAskSoon(username, client, item);
+      return;
+    }
+    const left = (memQueued.get(key) ?? []).filter((a) => a !== item);
+    if (left.length) memQueued.set(key, left);
+    else memQueued.delete(key);
+  }, MEM_PERSIST_RETRY_MS);
+  timer.unref?.();
+}
+
 function enqueueAsk(username: string, client: string, ask: Ask, now: number, expiresAt: number): DatabaseSync | null {
   const d = openBridgeDb(now);
   if (d) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        d.prepare("INSERT INTO nle_asks (id, username, client, payload, state, created_at, expires_at) VALUES (?, ?, ?, ?, 'queued', ?, ?)").run(
-          ask.id,
-          username,
-          client,
-          JSON.stringify(ask),
-          now,
-          expiresAt,
-        );
+        insertQueuedAsk(d, username, client, ask, now, expiresAt);
         return d;
       } catch (e) {
         if (!isSqliteBusy(e)) throw e;
@@ -185,7 +214,9 @@ function enqueueAsk(username: string, client: string, ask: Ask, now: number, exp
     }
   }
   const key = `${username}\0${client}`;
-  memQueued.set(key, [...(memQueued.get(key) ?? []), { ask, createdAt: now, expiresAt }]);
+  const item: MemAsk = { ask, createdAt: now, expiresAt };
+  memQueued.set(key, [...(memQueued.get(key) ?? []), item]);
+  persistMemAskSoon(username, client, item);
   return null;
 }
 

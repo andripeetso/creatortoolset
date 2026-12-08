@@ -151,7 +151,7 @@ final class ProxyCacheTests: XCTestCase {
         ProxyCache.remember("alice", for: site.url)
         let scheme = ProjectScheme(root: { self.root })
         var asks = 0
-        let served = run(scheme, bobs, cache: ProxyCache.allowed(page: page)) {
+        let served = run(scheme, bobs, cache: ProxyCache.allowed(page: page), page: page) {
             asks += 1
             return await ProxyCache.allowed(page: page) { Site(base: page, cookies: []) }
         }
@@ -186,7 +186,7 @@ final class ProxyCacheTests: XCTestCase {
 
         let scheme = ProjectScheme(root: { self.root })
         var asks = 0
-        let served = run(scheme, orig, cache: nil) {
+        let served = run(scheme, orig, cache: nil, page: page) {
             asks += 1
             return await ProxyCache.allowed(page: page) { Site(base: page, cookies: []) }
         }
@@ -228,15 +228,21 @@ final class ProxyCacheTests: XCTestCase {
 
     /// `path` asked of `scheme` as WebKit would, with the page's cache folder `cache`; waits for the answer to end, or
     /// `settle` seconds when none is expected.
+    /// `page`: re-read the account's folder after the ask, as the web view's own wiring does (the ask's account change
+    /// starts a new gate generation, which an answer judged before it is refused under).
     private func run(_ scheme: ProjectScheme, _ path: String, cache: String?, task: FakeTask? = nil, settle: TimeInterval? = nil,
-                     ask: @escaping () async -> String?) -> FakeTask {
+                     page: URL? = nil, ask: @escaping () async -> String?) -> FakeTask {
         let task = task ?? FakeTask(MediaFiles.url(path: path))
         scheme.live[ObjectIdentifier(task)] = task
         let done = expectation(description: "answered")
         if settle != nil { done.isInverted = true }
         task.ended = { done.fulfill() }
         DispatchQueue.global().async {
-            scheme.serve(task.request.url!, method: "GET", range: nil, root: self.root, granted: [], cache: cache, ask: ask, task: task)
+            scheme.serve(task.request.url!, method: "GET", range: nil, root: self.root, granted: [], cache: cache, ask: ask,
+                         refreshAfterAsk: page.map { page in
+                             { ProjectScheme.RefreshedGate(root: self.root, granted: [], cache: ProxyCache.allowed(page: page), gen: ProjectScheme.currentGateGeneration) }
+                         },
+                         task: task)
         }
         wait(for: [done], timeout: settle ?? 5)
         return task

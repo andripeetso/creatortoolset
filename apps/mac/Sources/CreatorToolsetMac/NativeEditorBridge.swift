@@ -1507,7 +1507,7 @@ final class NativeEditorBridge {
         }
         guard !remaining.isEmpty else { return (hints, localOnly) }
 
-        let device = deviceIdForServer?(site.base) ?? DeviceVault.deviceID(for: site.base.host ?? "")
+        let device = deviceIdForServer?(site.base) ?? DeviceVault.deviceID(for: site.base)
         guard let device, !device.isEmpty else {
             AppLog.write("[native-editor] places skipped: no device id for \(MediaFiles.serverKey(site.base))")
             return (hints, localOnly)
@@ -1604,7 +1604,7 @@ final class NativeEditorBridge {
     /// talking to This Mac's own local server, matching Shell.swift's `runsHere` rule).
     nonisolated static func isOwnFolderHost(_ host: String, device: String, siteBase: URL) -> Bool {
         if host == device { return true }
-        let localServer = siteBase.host == "127.0.0.1" || siteBase.host == "localhost"
+        let localServer = isLocalServerHostKey(HostSwitches.hostKey(for: siteBase), localURL: LocalServer.currentURL)
         return localServer && host == "this-computer"
     }
 

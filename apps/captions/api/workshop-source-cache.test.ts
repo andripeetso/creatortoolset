@@ -259,5 +259,27 @@ describe("workshop source cache", () => {
     });
     expect(resolvedForLegacy?.["context/routine.md"]).toBe(wellFormed(script));
   });
+
+  it("fails the dispatch instead of sending a sha256 pointer to a Mac that cannot fetch it once the text is evicted", async () => {
+    const { prepareWorkshopFilesForMac } = await import("./workshop-source-cache");
+    const modern = pairDevice("tinyacrobatics", "Modern Mac").device;
+    const legacy = pairDevice("tinyacrobatics", "Legacy Mac").device;
+    touchDevice(modern.id);
+    touchDevice(legacy.id);
+    noteDeviceBlobSupport(modern.id, true);
+
+    const text = largeText("chapter-evicted");
+    const encoded = encodeSourcesForMac(
+      { "sources/chapter.md": text },
+      { owner: "tinyacrobatics", deviceId: modern.id, fixed: true },
+    );
+    expect(encoded["sources/chapter.md"]).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // the LRU drops it before the turn reaches the legacy failover Mac (no disk file behind it)
+    trimWorkshopSourceCache(0, 0);
+    await expect(
+      prepareWorkshopFilesForMac(encoded, legacy.id, { actor: "tinyacrobatics" }),
+    ).rejects.toThrow(/no longer available/);
+  });
 });
 

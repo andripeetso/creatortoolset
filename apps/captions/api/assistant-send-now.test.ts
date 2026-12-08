@@ -531,11 +531,11 @@ describe("the phone's contract", () => {
     expect((await clip.part()).status).toBe(200);
     const one = await job;
     expect(one.user).toContain("One");
-    // the join is done: no upload in progress any more, /complete still answers with the file
-    expect((await app.request(`/api/assistant/files/${clip.id}/parts`, { headers: { cookie: p.cookie } })).status).toBe(404);
+    // the join is done: the parts still list (a tab that closed before /complete goes straight to it), /complete answers with the file
+    expect((await app.request(`/api/assistant/files/${clip.id}/parts`, { headers: { cookie: p.cookie } })).status).toBe(200);
     const again = await clip.part();
-    expect(again.status).toBe(409);
-    expect(((await again.json()) as { error: string }).error).toBe("No upload in progress");
+    // a part sent again after the join is taken as landed: the file is whole
+    expect(again.status).toBe(200);
     const done = await clip.complete();
     expect(done.status).toBe(200);
     expect(((await done.json()) as { id: string }).id).toBe(clip.id);

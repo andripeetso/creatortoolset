@@ -190,7 +190,7 @@ describe("similar", () => {
     expect(similarTo("owner-a", [h1]).matches).toEqual([]);
     expect(similarTo("owner-a", [h2]).matches.map((m) => m.assetId)).toEqual(["rowid_tail"]);
 
-    // Separate SQLite connection modifying the fingerprint bumps PRAGMA data_version and refreshes cached index
+    // Separate SQLite connection modifying the fingerprint bumps its blob_gen row and refreshes cached index
     const external = openLibraryDb(path.join(dir, "library", "library.db"));
     try {
       external.prepare("UPDATE derivatives SET inline = ? WHERE version_id = 'v-rowid_tail' AND kind = 'fingerprint'").run(JSON.stringify({ phash: [h3] }));

@@ -120,16 +120,25 @@ assistantFilesApp.post("/", async (c) => {
 /** The X on a file: its upload stops being kept, parts or the finished file (own account only). */
 assistantFilesApp.delete("/:id", async (c) => ((await removeFile(c.get("user").username, c.req.param("id"))) ? c.json({ ok: true }) : c.json({ error: "Not found" }, 404)));
 
-assistantFilesApp.get("/:id/parts", (c) => {
+assistantFilesApp.get("/:id/parts", async (c) => {
   const id = c.req.param("id");
   if (!UUID.test(id)) return c.json({ error: "Not found" }, 404);
-  return partsStatus(c, path.join(dirOf(c.get("user").username, id), "parts"), c.get("user"));
+  const user = c.get("user").username;
+  // joined already (the tab closed before /complete): every part is in, so a browser resuming goes straight to /complete
+  const whole = await readFileMeta(user, id);
+  if (whole) return c.json({ partSize: PART_SIZE, parts: Array.from({ length: partCount(whole.size, PART_SIZE) }, (_, i) => i + 1) });
+  return partsStatus(c, path.join(dirOf(user, id), "parts"), c.get("user"));
 });
 
 assistantFilesApp.post("/:id/parts/:partNumber", async (c) => {
   const id = c.req.param("id");
   if (!UUID.test(id)) return c.json({ error: "Invalid part" }, 400);
   const user = c.get("user").username;
+  // a part sent again after the file is whole (its answer was lost): nothing is left to take, so it is answered as taken
+  if (await readFileMeta(user, id)) {
+    await c.req.arrayBuffer().catch(() => {});
+    return c.json({ ok: true, partNumber: Number(c.req.param("partNumber")) });
+  }
   const r = await receivePart(c, path.join(dirOf(user, id), "parts"), c.get("user"), false, env.dataDir);
   // the last part joins the file: a phone locked before it can say /complete still gets its video in
   if (r.status === 200 && (await allPartsIn(user, id))) {

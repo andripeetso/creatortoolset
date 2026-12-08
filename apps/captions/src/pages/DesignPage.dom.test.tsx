@@ -62,6 +62,7 @@ const design: Design = {
 };
 
 let fontMultiplier = 8;
+let measured = 0;
 const saveDesign = vi.fn(async () => {
   throw Object.assign(new Error("Forbidden"), { status: 403 });
 });
@@ -72,7 +73,10 @@ vi.mock("@/lib/design/draw", async (real) => {
   const actual = await real<typeof import("@/lib/design/draw")>();
   return {
     ...actual,
-    measureWords: (_font: string, s: string) => s.length * fontMultiplier,
+    measureWords: (_font: string, s: string) => {
+      measured++;
+      return s.length * fontMultiplier;
+    },
     forgetWords: () => {},
   };
 });
@@ -102,11 +106,17 @@ const { DesignEditor } = await import("./DesignPage");
 
 let root: Root | undefined;
 let host: HTMLDivElement | undefined;
-let resolveFonts!: () => void;
+// one resolver per document.fonts.load call: DesignPage asks for every app font, and all must settle for the relayout
+let fontLoads: Array<() => void> = [];
+const resolveFonts = () => {
+  for (const r of fontLoads.splice(0)) r();
+};
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: false });
   fontMultiplier = 8;
+  measured = 0;
+  fontLoads = [];
   saveDesign.mockClear();
   toastSpy.mockClear();
   // Read-only viewer (plain browser viewOnly / Read access to Designer -> canChange(me, "design") === false -> locked === true)
@@ -119,7 +129,7 @@ beforeEach(() => {
     value: {
       load: () =>
         new Promise<unknown[]>((r) => {
-          resolveFonts = () => r([]);
+          fontLoads.push(() => r([]));
         }),
     },
   });
@@ -152,13 +162,16 @@ describe("DesignPage read-only (locked) auto-save prevention", () => {
     expect(document.body.textContent).toContain("Tiny Acrobatics Poster");
     expect(saveDesign).not.toHaveBeenCalled();
 
-    // Fonts finish loading with wider glyphs -> layoutPages updates hist.now
+    // Fonts finish loading with wider glyphs -> the words are measured again and the layout updates hist.now
     fontMultiplier = 22;
+    const before = measured;
     await act(async () => {
       resolveFonts();
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(fontLoads).toHaveLength(0);
+    expect(measured).toBeGreaterThan(before);
 
     // Advance well past the 700ms auto-save debounce
     await act(async () => {

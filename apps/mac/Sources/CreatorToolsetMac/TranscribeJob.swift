@@ -197,7 +197,9 @@ struct TranscribeJob {
         }
         if halt() { throw TranscribeGone() }
         guard let proxies, let want = Int64(o["proxy"] ?? ""), want >= 0 else { return nil }
-        let cached = proxies.appendingPathComponent("\(version).mp4")
+        // a proxy with no size from the server is kept under its own name: a `version.mp4` cached before sizes were
+        // checked (a0d67aa81) may be truncated, and the folder is shared with ProxyCache, so it is left alone, not trusted
+        let cached = proxies.appendingPathComponent(want == 0 ? "\(version).unsized.mp4" : "\(version).mp4")
         if let have = Self.size(cached.path) {
             if have > 0 && (want == 0 || have == want) { return cached }
             try? FileManager.default.removeItem(at: cached)
@@ -205,7 +207,10 @@ struct TranscribeJob {
         try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
         let part = proxies.appendingPathComponent("\(version).mp4.part")
         let downloaded = try downloadProxy("\(base)/proxy", to: part, expectedBytes: want, halt: halt)
-        if downloaded.status == 401 || downloaded.status == 404 { throw TranscribeGone() }
+        if downloaded.status == 401 || downloaded.status == 404 {
+            try? FileManager.default.removeItem(at: part)
+            throw TranscribeGone()
+        }
         let gotBytes = Self.size(part.path) ?? 0
         let expectedTotal = want > 0 ? want : downloaded.totalBytes
         guard (downloaded.status == 200 || downloaded.status == 206),

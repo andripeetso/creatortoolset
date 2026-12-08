@@ -340,12 +340,10 @@ export async function prepareWorkshopFilesForMac(
       continue;
     }
     const inline = await readBlobWithCheck(sha, callerAllowed);
-    if (inline !== null) {
-      out[k] = inline;
-      changed = true;
-    } else {
-      out[k] = v;
-    }
+    // shortcut: a text evicted from the LRU with no disk file fails this dispatch; it is not kept for the whole turn, upgrade if that shows up
+    if (inline === null) throw new Error("A Workshop source is no longer available for this computer; run it again.");
+    out[k] = inline;
+    changed = true;
   }
   return changed ? out : files;
 }

@@ -879,4 +879,39 @@ export const MIGRATIONS: string[] = [
   ALTER TABLE asset_versions ADD COLUMN root_tried_report TEXT;
   ALTER TABLE assets ADD COLUMN has_review INTEGER;
   `,
+  // 44: a generation per version's picture vectors, embeddings and fingerprint, bumped on every insert or update. The
+  // vector and fingerprint indexes compare it instead of hashing blobs on each query (vector-store.ts, similar.ts). Rowids
+  // repeat across the server's Node workers, so a rewrite in place must bump it, not a count or rowid change
+  `
+  CREATE TABLE blob_gen (
+    space TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    gen INTEGER NOT NULL,
+    PRIMARY KEY (space, version_id)
+  );
+  CREATE TRIGGER blob_gen_pictures_ins AFTER INSERT ON pictures BEGIN
+    INSERT INTO blob_gen (space, version_id, gen) VALUES ('pictures', NEW.version_id, 1)
+      ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
+  END;
+  CREATE TRIGGER blob_gen_pictures_upd AFTER UPDATE ON pictures BEGIN
+    INSERT INTO blob_gen (space, version_id, gen) VALUES ('pictures', NEW.version_id, 1)
+      ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
+  END;
+  CREATE TRIGGER blob_gen_embeddings_ins AFTER INSERT ON embeddings BEGIN
+    INSERT INTO blob_gen (space, version_id, gen) VALUES ('embeddings', NEW.version_id, 1)
+      ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
+  END;
+  CREATE TRIGGER blob_gen_embeddings_upd AFTER UPDATE ON embeddings BEGIN
+    INSERT INTO blob_gen (space, version_id, gen) VALUES ('embeddings', NEW.version_id, 1)
+      ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
+  END;
+  CREATE TRIGGER blob_gen_fingerprint_ins AFTER INSERT ON derivatives WHEN NEW.kind = 'fingerprint' BEGIN
+    INSERT INTO blob_gen (space, version_id, gen) VALUES ('fingerprint', NEW.version_id, 1)
+      ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
+  END;
+  CREATE TRIGGER blob_gen_fingerprint_upd AFTER UPDATE ON derivatives WHEN NEW.kind = 'fingerprint' BEGIN
+    INSERT INTO blob_gen (space, version_id, gen) VALUES ('fingerprint', NEW.version_id, 1)
+      ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
+  END;
+  `,
 ];

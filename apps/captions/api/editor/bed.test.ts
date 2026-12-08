@@ -32,14 +32,12 @@ function cut(): Timeline {
 const sound = (id: string, type: SfxSound["type"], durS = 1.5): SfxSound => ({ type, src: src(id, durS, 0) });
 
 describe("the sound of a cut around speech", () => {
-  it("marks a B-roll run where it comes in and where it leaves, a card where it comes in, never the cut's start or end", () => {
+  it("marks a card where it comes in and leaves B-roll cutaways silent", () => {
     const tl = cut();
     expect(cutEnd(tl)).toBe(20 * FPS);
-    const at = cutMoments(tl).map((m) => [Math.round(m.at * 100) / 100, m.types[0]]);
-    // 4-8 s is one run (a frame apart); the last run ends at the cut's end, so it has no leaving whoosh
-    expect(at).toEqual([[4, "whoosh"], [8.03, "whoosh"], [12, "pop"], [17, "whoosh"]]);
-    tl.tracks.V2.items[0]!.enabled = false;
-    expect(cutMoments(tl)[0]!.at).toBeCloseTo((6 * FPS + 1) / FPS);
+    expect(cutMoments(tl).map((m) => [m.at, m.types[0]])).toEqual([[12, "pop"]]);
+    tl.tracks.V2.items[2]!.enabled = false;
+    expect(cutMoments(tl)).toEqual([]);
   });
 
   it("lays the bed on A2 with dynamic gain_db ducking keyframes under speech and fading out", () => {
@@ -108,10 +106,9 @@ describe("the sound of a cut around speech", () => {
 
   it("lays sound effects on A3 at the moments, and layers overlapping cues across A3..A9 respecting sfxStyle", () => {
     const tl = laySfx(cut(), [sound("w1", "whoosh"), sound("w2", "whoosh"), sound("p1", "pop")]);
-    expect(tl.tracks.A3.items.map((i) => [i.src, i.rec, i.gainDb])).toEqual([
-      ["w1", 4 * FPS, SFX_DB], ["w2", Math.round(8.03 * FPS), SFX_DB], ["p1", 12 * FPS, SFX_DB], ["w1", 17 * FPS, SFX_DB],
-    ]);
-    expect(Object.keys(tl.sources)).toEqual(expect.arrayContaining(["w1", "w2", "p1"]));
+    expect(tl.tracks.A3.items.map((i) => [i.src, i.rec, i.gainDb])).toEqual([["p1", 12 * FPS, SFX_DB]]);
+    expect(Object.keys(tl.sources)).toContain("p1");
+    expect(Object.keys(tl.sources)).not.toContain("w1");
     expect(laySfx(cut(), [sound("x", "hit")]).tracks.A3.items).toEqual([]); // no sound of a type a moment takes: none
 
     // Layered riser (6 s on A3) + impact hit at 5.8 s (on A4) with cinematic gain

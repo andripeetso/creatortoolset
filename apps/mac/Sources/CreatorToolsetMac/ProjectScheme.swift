@@ -111,9 +111,9 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     }
 
     /// This Mac's own local server stores Review renders under `<dataDir>/review`: allow reading them only when the
-    /// page itself is served by This Mac (`127.0.0.1` / `localhost`), never for a remote server.
+    /// page itself is served by This Mac (its host and port), never for a remote server (a tunnel on 127.0.0.1 too).
     static func localReviewFolder(page: URL?) -> String? {
-        guard let host = page?.host, host == "127.0.0.1" || host == "localhost" else { return nil }
+        guard let page, isLocalServerHostKey(HostSwitches.hostKey(for: page), localURL: LocalServer.currentURL) else { return nil }
         return LocalServer.currentDataDir.appendingPathComponent("review").path
     }
 

@@ -23,11 +23,6 @@ extension HostRelay {
 
 extension RelayRunner: HostRelay {}
 
-/// The servers whose runner runs: switched on, paired (a token), and This Mac's own server only while it runs.
-func runnerHosts(listed: [URL], on: (String) -> Bool, hasToken: (String) -> Bool, localHost: String?, localRunning: Bool) -> Set<String> {
-    Set(listed.compactMap(\.host).filter { on($0) && hasToken($0) && ($0 != localHost || localRunning) })
-}
-
 /// "Take work from this server", per server. The old one switch for all servers is the default of a server first
 /// paired after this version; the servers paired before it keep its value.
 struct HostSwitches {
@@ -55,9 +50,6 @@ struct HostSwitches {
     }
 
     func aiOn(_ host: String) -> Bool { on[host] ?? aiDefault }
-    /// Whether the server gets a runner now.
-    func runs(_ host: String) -> Bool { aiOn(host) && !pairFailed.contains(host) }
-
     mutating func set(_ host: String, _ value: Bool) {
         on[host] = value
         defaults.set(on, forKey: Self.key)
@@ -77,20 +69,21 @@ struct HostSwitches {
 
     static func hostKey(for url: URL) -> String { environmentKey(for: url) }
 
-    /// Per-environment `aiOn` lookup with fallback to legacy bare-host preference and frozen global default.
-    func aiOn(for url: URL) -> Bool {
+    /// Per-environment `aiOn` lookup with fallback to legacy bare-host preference (only where `servers` makes that host
+    /// unambiguous) and frozen global default.
+    func aiOn(for url: URL, among servers: [URL] = []) -> Bool {
         let env = Self.environmentKey(for: url)
         guard !env.isEmpty else { return aiDefault }
         if let explicit = on[env] { return explicit }
-        if let host = url.host?.lowercased(), host != env, let legacy = on[host] { return legacy }
+        if let host = url.host?.lowercased(), host != env, DeviceVault.allowsLegacyBareHost(for: url, among: servers), let legacy = on[host] {
+            return legacy
+        }
         return aiDefault
     }
 
     /// Whether the server environment at `url` gets a runner now.
-    func runs(for url: URL) -> Bool {
-        let env = Self.environmentKey(for: url)
-        let host = url.host?.lowercased() ?? ""
-        return aiOn(for: url) && !pairFailed.contains(env) && !pairFailed.contains(host)
+    func runs(for url: URL, among servers: [URL] = []) -> Bool {
+        aiOn(for: url, among: servers) && !pairFailed.contains(Self.environmentKey(for: url))
     }
 
     mutating func set(for url: URL, _ value: Bool) {
@@ -101,7 +94,6 @@ struct HostSwitches {
 
     mutating func clearPairFailed(for url: URL) {
         pairFailed.remove(Self.environmentKey(for: url))
-        if let host = url.host?.lowercased() { pairFailed.remove(host) }
     }
 }
 
@@ -118,7 +110,7 @@ func wantedRunnerURLs(
     for url in urls {
         let hostKey = HostSwitches.hostKey(for: url)
         guard !hostKey.isEmpty, wanted[hostKey] == nil else { continue }
-        guard switches.runs(for: url), token(url) != nil else { continue }
+        guard switches.runs(for: url, among: urls), token(url) != nil else { continue }
         if hostKey == localKey && !localRunning { continue }
         wanted[hostKey] = url
     }

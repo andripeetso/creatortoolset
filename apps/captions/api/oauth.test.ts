@@ -262,6 +262,33 @@ it("names a known app's key after its Settings row, and connecting again replace
   expect((await mcp(`Bearer ${installed}`)).status).toBe(200);
 });
 
+it("a sign-in replaces only its own client's earlier key: another device's key of the same app stays, and a refresh rotates just its key", async () => {
+  const owner = findUser("oauthowner")!;
+  const signIn = async (clientId: string) => {
+    const { code, verifier } = await allow(clientId);
+    return (await (await token({ code, client_id: clientId, code_verifier: verifier })).json()) as { access_token: string; refresh_token: string };
+  };
+  const mine = (await (await register({ client_name: "Scoped App", redirect_uris: [REDIRECT] })).json()) as { client_id: string };
+  const theirs = (await (await register({ client_name: "Scoped App", redirect_uris: [REDIRECT, "https://other.example.com/oauth/callback"] })).json()) as { client_id: string };
+  const a1 = await signIn(mine.client_id);
+  const b1 = await signIn(theirs.client_id);
+  expect((await mcp(`Bearer ${a1.access_token}`)).status).toBe(200);
+  expect((await mcp(`Bearer ${b1.access_token}`)).status).toBe(200);
+
+  const a2 = await signIn(mine.client_id);
+  expect((await mcp(`Bearer ${a1.access_token}`)).status).toBe(401);
+  expect((await mcp(`Bearer ${a2.access_token}`)).status).toBe(200);
+  expect((await mcp(`Bearer ${b1.access_token}`)).status).toBe(200);
+
+  const refreshed = (await (
+    await token({ grant_type: "refresh_token", client_id: mine.client_id, refresh_token: a2.refresh_token })
+  ).json()) as { access_token: string };
+  expect((await mcp(`Bearer ${a2.access_token}`)).status).toBe(401);
+  expect((await mcp(`Bearer ${refreshed.access_token}`)).status).toBe(200);
+  expect((await mcp(`Bearer ${b1.access_token}`)).status).toBe(200);
+  expect(owner.aiKeys!.filter((k) => k.oauth && k.name === "Scoped App")).toHaveLength(2);
+});
+
 it("a sign-in's key lasts 90 days, then the AI app is challenged to sign in again", async () => {
   const owner = findUser("oauthowner")!;
   const key = newAiKey(owner, "Expiring app", true).key;

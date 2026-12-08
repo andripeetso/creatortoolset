@@ -88,7 +88,7 @@ final class RunnersTests: XCTestCase {
         var switches = HostSwitches(defaults: defaults, paired: [])
         switches.set("a.example.com", true)
         switches.set("b.example.com", true)
-        let want = { [a, b] in ["a.example.com": a, "b.example.com": b].filter { switches.runs($0.key) } }
+        let want = { [a, b] in ["a.example.com": a, "b.example.com": b].filter { switches.runs(for: $0.value, among: [a, b]) } }
         r.sync(want(), token: { tokens[$0] })
 
         // A refused: only A stops and goes off
@@ -115,7 +115,7 @@ final class RunnersTests: XCTestCase {
         switches.set("a.example.com", true)
         r.sync(want(), token: { tokens[$0] })
         switches.pairFailed.insert("b.example.com")
-        let hosts = { runnerHosts(listed: [self.a, self.b], on: switches.runs, hasToken: { tokens[$0] != nil }, localHost: nil, localRunning: false) }
+        let hosts = { Set(wantedRunnerURLs(listed: [self.a, self.b], switches: switches, localURL: nil, localRunning: false, token: { tokens[$0.host ?? ""] }).keys) }
         XCTAssertEqual(hosts(), ["a.example.com"])
         XCTAssertEqual(switches.on["b.example.com"], true)
         r.sync(want(), token: { tokens[$0] })
@@ -138,7 +138,7 @@ final class RunnersTests: XCTestCase {
 
         let tokens = ["a.example.com": "tA", "b.example.com": "tB", "c.example.com": "tC"]
         let hosts = { (listed: [URL], localRunning: Bool) in
-            runnerHosts(listed: listed, on: switches.runs, hasToken: { tokens[$0] != nil }, localHost: "127.0.0.1", localRunning: localRunning)
+            Set(wantedRunnerURLs(listed: listed, switches: switches, localURL: nil, localRunning: localRunning, token: { tokens[$0.host ?? ""] }).keys)
         }
         switches.set("a.example.com", false)
         XCTAssertEqual(hosts([a, b], false), ["b.example.com"])
@@ -156,9 +156,9 @@ final class RunnersTests: XCTestCase {
         XCTAssertEqual(hosts([URL(string: "https://d.example.com")!], false), [])
         // This Mac's own server only while it runs
         let local = URL(string: "http://127.0.0.1:43128")!
-        let localSwitch = runnerHosts(listed: [local], on: { _ in true }, hasToken: { _ in true }, localHost: "127.0.0.1", localRunning: false)
-        XCTAssertEqual(localSwitch, [])
-        XCTAssertEqual(runnerHosts(listed: [local], on: { _ in true }, hasToken: { _ in true }, localHost: "127.0.0.1", localRunning: true), ["127.0.0.1"])
+        let localSwitch = wantedRunnerURLs(listed: [local], switches: switches, localURL: local, localRunning: false, token: { _ in "t" })
+        XCTAssertEqual(localSwitch.keys.sorted(), [])
+        XCTAssertEqual(wantedRunnerURLs(listed: [local], switches: switches, localURL: local, localRunning: true, token: { _ in "t" }).keys.sorted(), ["127.0.0.1:43128"])
 
         // a token change restarts that server's runner, and only that one
         let r = runners()
@@ -266,6 +266,10 @@ final class RunnersTests: XCTestCase {
         sw.set(for: stagingPort, false)
         XCTAssertFalse(sw.aiOn(for: stagingPort))
         XCTAssertTrue(sw.aiOn("staging.example.com"))
+        // a sibling port on the same host, with two environments on it, does not inherit the bare-host switch
+        let sibling = try XCTUnwrap(URL(string: "https://staging.example.com:9443"))
+        XCTAssertTrue(sw.aiOn(for: sibling))
+        XCTAssertFalse(sw.aiOn(for: sibling, among: [stagingPort, sibling]))
     }
 
     func testHostPortScopingIsolatesDeviceVaultLocationAgentsAndWantedRunners() throws {

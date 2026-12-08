@@ -28,7 +28,8 @@ const REFRESH_MS = 180 * 24 * 3600_000;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
-type Client = { n: string; r: string[]; m: "none" | "client_secret_post" | "client_secret_basic" };
+/** `i`: a random tag per registration, so two installs of one app are two clients (their sign-ins replace only their own keys). */
+type Client = { n: string; r: string[]; m: "none" | "client_secret_post" | "client_secret_basic"; i?: string };
 type Refresh = { u: string; c: string; k: string; e: number };
 
 const mac = (what: string) => createHmac("sha256", env.appSecret).update(what).digest("base64url");
@@ -129,7 +130,7 @@ oauthApp.post("/api/oauth/register", async (c) => {
   const isLinkedBroker = !!brokerUrl && (uris as string[]).every((u) => u === `${brokerUrl}/oauth/computer/callback`);
   const asked = typeof b?.client_name === "string" ? b.client_name.trim().slice(0, 60).trim() : "";
   const name = known ?? (asked && (isLinkedBroker || !RESERVED_NAMES.has(asked.toLowerCase())) ? asked : hosts[0]!.slice(0, 60));
-  const id = sign("client", { n: name, r: uris, m } satisfies Client);
+  const id = sign("client", { n: name, r: uris, m, i: randomBytes(8).toString("base64url") } satisfies Client);
   return c.json(
     {
       client_id: id,
@@ -220,11 +221,11 @@ oauthApp.post("/oauth/authorize", async (c) => {
 
 /**
  * Mints a rotating OAuth access token (an expiring named AiKey in users.ts) paired with a signed refresh token bound to
- * that key's id. Refreshing replaces only the refreshed key (`replaceKeyId`); a new sign-in drops only unused/expired keys
- * of the same client so active sessions on other devices keep working.
+ * that key's id. Refreshing replaces only the refreshed key (`replaceKeyId`); a new sign-in replaces only this client's own
+ * earlier key, so the same app's session on another device keeps working.
  */
 const issueToken = (user: UserRecord, clientId: string, clientName: string, replaceKeyId?: string) => {
-  const { id, key } = newAiKey(user, clientName, true, replaceKeyId);
+  const { id, key } = newAiKey(user, clientName, true, replaceKeyId, clientId);
   const entry = user.aiKeys?.find((k) => k.id === id);
   const expiresIn = entry?.expires ? Math.max(1, Math.round((entry.expires - Date.now()) / 1000)) : undefined;
   const refreshToken = sign("refresh", { u: user.username, c: clientId, k: id, e: Date.now() + REFRESH_MS } satisfies Refresh);

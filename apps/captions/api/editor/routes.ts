@@ -2299,17 +2299,13 @@ editorApp.get("/:id/drafts/:name/history", async (c) => {
     return Number.isInteger(n) && n >= 1 ? n : "invalid";
   };
   const limit = parsePositiveInt(c.req.query("limit"));
-  const revLimit = parsePositiveInt(c.req.query("revLimit"));
-  const filedLimit = parsePositiveInt(c.req.query("filedLimit"));
-  if (limit === "invalid" || revLimit === "invalid" || filedLimit === "invalid") {
-    return c.json({ error: "limit, revLimit, and filedLimit must be positive integers", code: "invalid" }, 400);
+  if (limit === "invalid") {
+    return c.json({ error: "limit must be a positive integer", code: "invalid" }, 400);
   }
-  const paginated = rawCursor !== undefined || limit !== undefined || revLimit !== undefined || filedLimit !== undefined;
+  const paginated = rawCursor !== undefined || limit !== undefined;
   const page = listDraftHistoryPage(r.e.id, name, {
     ...(rawCursor !== undefined ? { cursor: rawCursor } : {}),
     ...(limit !== undefined ? { limit } : {}),
-    ...(revLimit !== undefined ? { revLimit } : {}),
-    ...(filedLimit !== undefined ? { filedLimit } : {}),
   });
   return c.json({
     history: page.entries,

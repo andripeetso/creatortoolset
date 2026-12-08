@@ -1,7 +1,7 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import type { Timeline } from "../../contracts/editor";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-store-"));
@@ -94,6 +94,25 @@ describe("AI Editor draft revisions", () => {
     expect(reviews).toHaveLength(20);
     expect(reviews[0]!.reviewVersion).toBe(25);
     expect(reviews.at(-1)!.reviewVersion).toBe(6);
+  });
+
+  it("a history page parses only the entries it returns, and skips unreadable ones", async () => {
+    const { listDraftHistoryPage } = await import("./store");
+    const id = "0b1f7c2e-3d4a-4b5c-8d6e-7f8091a2b3d0";
+    for (let i = 1; i <= 120; i++) {
+      await saveDraft(id, "v1", { timeline: draft(`rev-${i}`), notes: [] });
+    }
+    // r119 is mid-write: the page must skip it and fill from the next revisions
+    writeFileSync(path.join(editDir(id), "drafts", "v1.r119.json"), "{");
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const page = listDraftHistoryPage(id, "v1", { limit: 5 });
+      expect(page.entries.map((e) => e.rev)).toEqual([118, 117, 116, 115, 114]);
+      expect(page.hasMore).toBe(true);
+      expect(parse.mock.calls.length).toBeLessThan(20);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it("listRevs and listDraftHistoryPage paginate past MAX_HISTORY_REVS and MAX_HISTORY_FILED with zero duplicates or gaps", async () => {

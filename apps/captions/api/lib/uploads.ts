@@ -7,7 +7,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { requestBodyStream } from "./incoming";
-import { reserveUpload, reservedDiskBytes, type ReserveQuota } from "./upload-reserve";
+import { reserveUpload, type ReserveQuota } from "./upload-reserve";
 
 /**
  * Resumable chunked uploads (Video Notes, Review): the browser POSTs 16 MB
@@ -299,7 +299,10 @@ export async function receivePart(
   }
   const key = diskKey || defaultDiskKey(dir);
   const free = await freeBytes(key).catch(() => freeBytes(dir));
-  if (shortOfReserve(free, contentLength, reservedDiskBytes(key))) {
+  // held while the part's bytes stream in: parallel parts can't all pass the same free-space check. Free space is
+  // read from the disk, so bytes already written by this upload are not counted again here.
+  const reserve = reserveUpload({ diskKey: key, bytes: contentLength, freeBytes: free });
+  if (!reserve.ok) {
     return c.json({ error: "Not enough free disk space for this upload", code: "disk_reserve" }, 507);
   }
   const finalPath = path.join(dir, String(partNumber));
@@ -319,6 +322,8 @@ export async function receivePart(
       return c.json({ error: e.message, code: e.code }, e.status);
     }
     return c.json({ error: e instanceof Error ? e.message : String(e) }, 500);
+  } finally {
+    reserve.release();
   }
 }
 

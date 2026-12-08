@@ -66,12 +66,13 @@ enum AssistantUpload {
         var errorDescription: String? { "\(name) can no longer be read: take it back and add it again" }
     }
 
-    /// The connection dropped or the server is restarting: the upload carries on by itself later, from
-    /// the parts the server has. Anything else (the copy is gone, a refusal, a server that never answers
-    /// a part) would fail again: the message is marked Not sent.
+    /// The connection dropped, the server is restarting, or a part's answer came too late (408: the server
+    /// takes the last part and joins the file, which can outlast the request): the upload carries on by
+    /// itself later, from the parts the server has. Anything else (the copy is gone, a refusal) would fail
+    /// again: the message is marked Not sent.
     static func waits(_ error: Error) -> Bool {
         guard let failure = error as? ToolsetAPI.Failure else { return false }
-        return failure.status == 0 || failure.status >= 500
+        return failure.status == 0 || failure.status == 408 || failure.status >= 500
     }
 
     struct Started: Decodable, Equatable {

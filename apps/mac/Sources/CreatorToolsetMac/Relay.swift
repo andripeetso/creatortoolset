@@ -177,14 +177,6 @@ enum DeviceVault {
     static func remove(for host: String, service: String = DeviceVault.service) {
         KeychainItem.delete(service: service, account: host)
     }
-
-    static func deviceID(for host: String) -> String? {
-        UserDefaults.standard.string(forKey: "deviceID.\(host)")
-    }
-
-    static func setDeviceID(_ id: String?, for host: String) {
-        UserDefaults.standard.set(id, forKey: "deviceID.\(host)")
-    }
 }
 
 /// What the menu shows about the runner.

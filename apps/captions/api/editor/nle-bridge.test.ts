@@ -626,6 +626,53 @@ describe("SQLite-backed NLE bridge queue", () => {
     }
   });
 
+  it("a fallback ask lands in SQLite soon after, so another worker's /pending can deliver it without this worker polling", async () => {
+    const { renameSync, rmSync, writeFileSync } = await import("node:fs");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { reconcileNleBridge, resetNleBridgeForTest } = await import("./nle-bridge");
+
+    const editorDir = path.join(process.env.DATA_DIR!, "editor");
+    const backupDir = path.join(process.env.DATA_DIR!, "editor-backup-persist-soon");
+    const token = await turnFrom("/editor/edit-mem-persist/v1");
+
+    reconcileNleBridge(); // creates the editor directory the test moves aside
+    resetNleBridgeForTest();
+    renameSync(editorDir, backupDir);
+    writeFileSync(editorDir, "blocked");
+    try {
+      const waitResPromise = Promise.resolve(
+        app.request("/api/editor/nle/wait", json({ kind: "state" }, { cookie, authorization: token })),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      rmSync(editorDir, { force: true });
+      renameSync(backupDir, editorDir);
+
+      // no /pending on this worker: the row must appear on its own
+      await new Promise((r) => setTimeout(r, 600));
+      const dbPath = path.join(process.env.DATA_DIR!, "editor", "nle-bridge.db");
+      const inspect = new DatabaseSync(dbPath);
+      try {
+        const row = inspect.prepare("SELECT state FROM nle_asks WHERE username = ? AND client = ? AND state = 'queued'").get("nle-ana", CLIENT);
+        expect(row).toBeDefined();
+      } finally {
+        inspect.close();
+      }
+
+      const pendingRes = (await (
+        await app.request(`/api/editor/nle/pending?client=${CLIENT}`, { headers: { cookie } })
+      ).json()) as { requests: Array<{ id: string }> };
+      expect(pendingRes.requests).toHaveLength(1);
+      expect((await reply({ id: pendingRes.requests[0]!.id, result: { length: 3 } })).status).toBe(204);
+      expect(await (await waitResPromise).json()).toMatchObject({ status: "done", result: { length: 3 } });
+    } finally {
+      rmSync(editorDir, { force: true, recursive: true });
+      if (await import("node:fs").then((fs) => fs.existsSync(backupDir))) {
+        renameSync(backupDir, editorDir);
+      }
+      resetNleBridgeForTest();
+    }
+  });
+
   it("enforces per-edit workspace RBAC on /nle/wait and resolves POST /wait when another process writes the reply to SQLite", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { DatabaseSync } = await import("node:sqlite");

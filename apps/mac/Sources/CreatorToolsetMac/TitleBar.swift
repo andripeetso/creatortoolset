@@ -662,7 +662,7 @@ extension AppWebView {
             guard let origin = ThumbCache.origin(page) else {
                 return replyHandler(ReviewCache.Status.error("invalid origin").dictionary(), nil)
             }
-            if origin.host == "127.0.0.1" || origin.host == "localhost" {
+            if isLocalServerHostKey(HostSwitches.hostKey(for: origin), localURL: LocalServer.currentURL) {
                 return replyHandler(["state": "local_server"], nil)
             }
             if DownloadLocation.chosen() != nil && DownloadLocation.path() == nil {
@@ -700,7 +700,7 @@ extension AppWebView {
             guard let origin = ThumbCache.origin(page) else {
                 return replyHandler(["queued": 0], nil)
             }
-            if origin.host == "127.0.0.1" || origin.host == "localhost" {
+            if isLocalServerHostKey(HostSwitches.hostKey(for: origin), localURL: LocalServer.currentURL) {
                 return replyHandler(["queued": 0], nil)
             }
             if DownloadLocation.chosen() != nil && DownloadLocation.path() == nil {

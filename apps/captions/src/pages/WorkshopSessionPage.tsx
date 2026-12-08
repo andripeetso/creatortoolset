@@ -244,6 +244,8 @@ export default function WorkshopSessionPage() {
     saveComposerContext(`${draftKey}:ctx`, { pinned, quotes, deep, mine: wordsOnly });
   }, [draftKey, pinned, quotes, deep, wordsOnly]);
   const [docSaving, setDocSaving] = useState(false);
+  // the piece being reverted: locked, and its edits are dropped until the revert lands
+  const [revertingDoc, setRevertingDoc] = useState<string | null>(null);
   const [docPreview, setDocPreview] = useState(false);
   const [visualize, setVisualize] = useState(false);
   // "Not mine": mark the AI's words you never said in this session (kept per browser)
@@ -597,6 +599,7 @@ export default function WorkshopSessionPage() {
   }, [queueFor, sessionId, setDocs]);
 
   const onBlocks = (docId: string, blocks: BlockEdit[], companions: { caption: string; pinned: string; hooks?: BlockEdit[] }) => {
+    if (docId === revertingDoc) return;
     for (const [otherId, other] of pendingBlocks.current) {
       if (other.sessionId !== sessionId) pendingBlocks.current.delete(otherId);
       else if (otherId !== docId && !other.attempt) void flushBlocks(otherId);
@@ -846,20 +849,24 @@ export default function WorkshopSessionPage() {
     }
   };
   const revertTo = async (docId: string, versionId: string) => {
-    if (!session) return;
-    if (!(await flushBlocks())) return;
-    const rt = retryTimers.current.get(docId);
-    if (rt !== undefined) {
-      window.clearTimeout(rt);
-      retryTimers.current.delete(docId);
-    }
+    if (!session || revertingDoc) return;
+    setRevertingDoc(docId);
     try {
-      const doc = await revertDocument(session.id, docId, versionId);
+      if (!(await flushBlocks())) return;
+      const rt = retryTimers.current.get(docId);
+      if (rt !== undefined) {
+        window.clearTimeout(rt);
+        retryTimers.current.delete(docId);
+      }
+      // dropped before the round trip, so no save of this piece can land after the revert
       clearDocPending(docId);
+      const doc = await revertDocument(session.id, docId, versionId);
       replaceDoc(doc);
       setActiveDocId(doc.id);
     } catch (e) {
       fail(e);
+    } finally {
+      setRevertingDoc(null);
     }
   };
   const bringBackCaption = async (docId: string, versionId: string) => {
@@ -1531,7 +1538,7 @@ export default function WorkshopSessionPage() {
                     <DocumentEditor
                       key={activeDoc.id}
                       doc={activeDoc}
-                      locked={!fresh || readOnly}
+                      locked={!fresh || readOnly || revertingDoc === activeDoc.id}
                       writing={thinking || captionSending}
                       quiet={!thinking}
                       saving={docSaving}

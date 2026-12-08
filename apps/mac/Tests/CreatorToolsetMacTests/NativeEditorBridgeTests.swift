@@ -1782,8 +1782,8 @@ final class NativeEditorBridgeTests: XCTestCase {
     }
 
     func testIsOwnFolderHostRestrictsThisComputerToLoopback() {
-        let local127 = URL(string: "http://127.0.0.1:4173")!
-        let localHost = URL(string: "http://localhost:4173")!
+        let local127 = LocalServer.currentURL
+        let tunnel = URL(string: "http://127.0.0.1:9000")!
         let remote = URL(string: "https://studio.example.com")!
 
         // Exact device match is allowed on both local and remote servers
@@ -1792,7 +1792,8 @@ final class NativeEditorBridgeTests: XCTestCase {
 
         // "this-computer" only matches loopback servers, never a remote server
         XCTAssertTrue(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: local127))
-        XCTAssertTrue(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: localHost))
+        // a tunnelled server on another 127.0.0.1 port is not This Mac's server
+        XCTAssertFalse(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: tunnel))
         XCTAssertFalse(NativeEditorBridge.isOwnFolderHost("this-computer", device: "mac_1", siteBase: remote))
 
         // Other device ids are never matched

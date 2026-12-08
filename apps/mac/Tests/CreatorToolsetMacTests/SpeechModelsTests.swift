@@ -566,6 +566,29 @@ final class SpeechModelsTests: XCTestCase {
         XCTAssertTrue(dedicatedUnloaded, "dedicated transcriber is unloaded on pressure and completion")
     }
 
+    /// A copy cached under the old name by a build that didn't check sizes is not served when the size is unknown (the
+    /// refused download throws instead), and a proxy the server refuses leaves no `.part` behind.
+    func testAnUnsizedOldCopyIsNotTrustedAndARefusedProxyLeavesNoPart() async throws {
+        let dir = testFolder("speech-proxy-stale")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let proxies = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
+        let speech = SpeechLink(claim: { [:] }, answered: { _, _ in false }, transcribe: { _, _, _, _ in ([], nil) })
+        let stale = proxies.appendingPathComponent("v_stale.mp4")
+        try Data(repeating: 1, count: 100).write(to: stale)
+        let site = FakeSite()
+        site.answer = { _ in (401, "") }
+        let job = TranscribeJob(
+            api: DeviceAPI(base: site.url, token: "ctd_test"),
+            step: EditorJob(id: 25, kind: transcribeKind, options: ["version": "v_stale", "proxy": "0"]),
+            speech: speech,
+            proxies: proxies,
+            granted: [dir.path]
+        )
+        XCTAssertThrowsError(try job.ownCopy("/api/devices/relay/transcribe/25"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: proxies.appendingPathComponent("v_stale.mp4.part").path))
+    }
+
     func testProxyCacheRejectsZeroByteFilesInvalid206ContentRangeAndTruncatedBodiesAndCancelsTranscript() async throws {
         let dir = testFolder("speech-proxy-guards")
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }

@@ -2021,6 +2021,32 @@ export const fitLine = (project: string) =>
 export const projectLine = (project: { id: string; name: string }) =>
   `The user's current workspace is ${JSON.stringify(project.name.replace(/\s+/g, " ").trim().slice(0, 60))} (id ${project.id}). Work in it unless they name another: give this id to a tool that takes a workspace (the API calls it a project).`;
 
+/**
+ * The user's own open comments on the newest version of the Review videos this chat made (newest first, still in play),
+ * word for word. A message about something else never leaves them undone: a comment is only counted in the chat's cut
+ * marks, and a reply that only did what the message named made a draft that ignored them.
+ */
+export function openNotes(username: string, messages: AssistantMessage[]): string {
+  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut ? [v.cut.asset] : []))).reverse())];
+  const out: string[] = [];
+  for (const asset of assets) {
+    const meta = readMetaSync(asset);
+    if (!meta || meta.deletedAt || meta.approval?.status === "rejected" || meta.approval?.status === "approved") continue;
+    const n = Math.max(0, ...meta.versions.filter((x) => !x.removed).map((x) => x.n));
+    const own = readCommentsSync(asset).filter((c) => c.version === n && !c.parentId && !c.resolved && c.user === username && c.text.trim());
+    if (!own.length) continue;
+    out.push(`- Draft ${n} of ${JSON.stringify(meta.name)} (/review/${asset}?v=${n}):`);
+    for (const c of own.slice(0, 20)) {
+      const at = typeof c.t === "number" && Number.isFinite(c.t) ? `at ${Math.floor(c.t / 60)}:${String(Math.floor(c.t % 60)).padStart(2, "0")}: ` : "";
+      out.push(`  - ${c.id}, ${at}${JSON.stringify(c.text.trim())}`);
+    }
+    if (out.length >= 60) break;
+  }
+  return out.length
+    ? `The user's open comments in Review on the newest draft of the videos this chat made. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`
+    : "";
+}
+
 /** The prompt: the recent messages, persisted working state, what came with the newest message, and the live clock at the dynamic tail. */
 export function promptFor(
   username: string,
@@ -2048,6 +2074,7 @@ export function promptFor(
     earlier,
     lines.join("\n\n"),
     working,
+    openNotes(username, done),
     facts.length ? facts.join("\n") : "",
     clock ? `${clock}\n\nAnswer the user's last message.` : "Answer the user's last message.",
   ].filter(Boolean);

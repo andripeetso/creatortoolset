@@ -420,21 +420,27 @@ export async function runScrubbedMediaTool(
         const killChild = (reason: Error) => {
           if (!termReason) termReason = reason;
           if (killTimer) return;
+          // Settle with the abort or timeout reason even when kill throws or 'close' never comes: the job must not hang
+          const giveUp = () => finish(termReason ?? undefined);
           try {
             child.kill("SIGTERM");
-            killTimer = setTimeout(() => {
-              if (child.exitCode === null && child.signalCode === null) {
-                try {
-                  child.kill("SIGKILL");
-                } catch {
-                  /* ignore */
-                }
-              }
-            }, 2000);
-            killTimer.unref();
           } catch {
-            /* ignore */
+            giveUp();
+            return;
           }
+          killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                /* ignore */
+              }
+            }
+            // 'close' normally settles first (finish clears this timer); the fallback covers a child that never closes
+            killTimer = setTimeout(giveUp, 1000);
+            killTimer.unref();
+          }, 2000);
+          killTimer.unref();
         };
         const onAbort = () =>
           killChild(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("Sandbox media process aborted"));

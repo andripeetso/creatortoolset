@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLibraryDb } from "./db";
 import {
   invalidateVectors,
@@ -298,7 +298,7 @@ describe("vector-store", () => {
       expect(store.searchTop(db1, "embeddings", "lib_a", basis(10), { model, top: 5, floor: 0.5 })).toEqual([]);
       expect(store.searchTop(db1, "embeddings", "lib_a", basis(11), { model, top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v_last"]);
 
-      // Cross-connection write bumps PRAGMA data_version on db1 and invalidates stale cached partitions
+      // Cross-connection write bumps the version's blob_gen row, so db1 refetches it
       db2.prepare("UPDATE embeddings SET vec = ? WHERE version_id = 'v_last'").run(bytesOf(basis(12)));
       expect(store.searchTop(db1, "embeddings", "lib_a", basis(11), { model, top: 5, floor: 0.5 })).toEqual([]);
       expect(store.searchTop(db1, "embeddings", "lib_a", basis(12), { model, top: 5, floor: 0.5 }).map((r) => r.version_id)).toEqual(["v_last"]);
@@ -307,5 +307,46 @@ describe("vector-store", () => {
       db2.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("returns every version of a library even past the cache cap", () => {
+    const db = setupDb();
+    const model = "cap-model";
+    const insPic = db.prepare("INSERT INTO pictures (version_id, seg, start_s, model, vec) VALUES (?, 0, 0, ?, ?)");
+    const count = 4_100; // above MAX_PARTITION_VERSIONS (4000)
+    db.exec("BEGIN");
+    for (let i = 0; i < count; i++) {
+      const vid = `v_${String(i).padStart(5, "0")}`;
+      addAssetVersion(db, "lib_a", `a_${i}`, vid);
+      insPic.run(vid, model, bytesOf(i === 0 ? new Float32Array([1, 0, 0, 0]) : new Float32Array([0, 0, 0, 1])));
+    }
+    db.exec("COMMIT");
+
+    // v_00000 is the oldest by id, so the cache drops it first while one sync fills it
+    const hits = vectorStore(db).searchTop(db, "pictures", "lib_a", new Float32Array([1, 0, 0, 0]), { model, top: 1, floor: 0.5 });
+    expect(hits.map((r) => r.version_id)).toEqual(["v_00000"]);
+    db.close();
+  });
+
+  it("answers a warm query without reading or hashing vector blobs", () => {
+    const db = setupDb();
+    const model = "warm-model";
+    addAssetVersion(db, "lib_a", "a1", "v1");
+    addAssetVersion(db, "lib_a", "a2", "v2");
+    const insPic = db.prepare("INSERT INTO pictures (version_id, seg, start_s, model, vec) VALUES (?, 0, 0, ?, ?)");
+    insPic.run("v1", model, bytesOf(new Float32Array([1, 0, 0, 0])));
+    insPic.run("v2", model, bytesOf(new Float32Array([0, 1, 0, 0])));
+    const store = vectorStore(db);
+    const query = new Float32Array([1, 0, 0, 0]);
+    const opts = { model, top: 5, floor: 0.5 };
+    expect(store.searchTop(db, "pictures", "lib_a", query, opts).map((r) => r.version_id)).toEqual(["v1"]);
+
+    const prepare = vi.spyOn(db, "prepare");
+    expect(store.searchTop(db, "pictures", "lib_a", query, opts).map((r) => r.version_id)).toEqual(["v1"]);
+    const sqls = prepare.mock.calls.map((c) => String(c[0]));
+    prepare.mockRestore();
+    expect(sqls.length).toBeGreaterThan(0);
+    expect(sqls.some((s) => /ct_blob_sig|\bvec FROM\b/.test(s))).toBe(false);
+    db.close();
   });
 });

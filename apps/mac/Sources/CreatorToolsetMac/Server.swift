@@ -264,7 +264,7 @@ final class LocalServer: ObservableObject {
     /// The owner account the server makes on its first start (api/users.ts bootstrap, ADMIN_USERNAME unset).
     static let ownerName = "admin"
 
-    private let portKey = "serverPort"
+    private static let portKey = "serverPort"
     var process: Process?
     private var input: Pipe?
     private var stopping = false
@@ -279,14 +279,19 @@ final class LocalServer: ObservableObject {
 
     /// This Mac can change it (stop first); saved phone and browser addresses carry it, so it never hops by itself.
     var port: Int {
-        get {
-            let saved = UserDefaults.standard.integer(forKey: portKey)
-            return (1024...65535).contains(saved) ? saved : AppIdentity.port()
-        }
-        set { UserDefaults.standard.set(newValue, forKey: portKey) }
+        get { Self.currentPort }
+        set { UserDefaults.standard.set(newValue, forKey: Self.portKey) }
     }
 
-    var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
+    var url: URL { Self.currentURL }
+
+    /// The saved port (or the app's default), for code with no LocalServer at hand (ProjectScheme, TitleBar).
+    nonisolated static var currentPort: Int {
+        let saved = UserDefaults.standard.integer(forKey: portKey)
+        return (1024...65535).contains(saved) ? saved : AppIdentity.port()
+    }
+
+    nonisolated static var currentURL: URL { URL(string: "http://127.0.0.1:\(currentPort)")! }
 
     static let defaultDataDir = appSupport.appendingPathComponent("data")
 

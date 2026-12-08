@@ -8,7 +8,6 @@ import { homeOf, libraryRole } from "./access";
 import { libraryDb } from "./db";
 import type { Fingerprint } from "./fingerprint";
 import type { TimedWord } from "./transcribe";
-import { ensureBlobSigFn } from "./vector-store";
 
 /**
  * The duplicate check (tasks/media-library-plan.md, section 10): which videos in the caller's libraries share
@@ -63,7 +62,7 @@ interface IndexedVersion {
   title: string;
   fRowid: number;
   inlineLen: number;
-  inlineSig?: string;
+  inlineGen?: number;
   jobDoneAt?: number;
   hi: Uint32Array;
   lo: Uint32Array;
@@ -116,7 +115,7 @@ export class PhashIndex {
       title: string;
       fRowid: number;
       inlineLen: number;
-      inlineSig?: string;
+      inlineGen?: number;
       jobDoneAt?: number;
     },
     phashes: string[],
@@ -230,15 +229,10 @@ export class PhashIndex {
 }
 
 interface WorkspaceCache {
-  dataVersion: number;
   indices: Map<string, PhashIndex>;
 }
 
 const workspaceIndices = new WeakMap<DatabaseSync, WorkspaceCache>();
-
-function readDataVersion(d: DatabaseSync): number {
-  return (d.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined)?.data_version ?? 0;
-}
 
 /** Invalidates cached pHash index entries for `versionId` (or all workspaces) on `d`. */
 export function invalidatePhashIndex(d: DatabaseSync, versionId?: string): void {
@@ -252,15 +246,10 @@ export function invalidatePhashIndex(d: DatabaseSync, versionId?: string): void 
 }
 
 function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
-  ensureBlobSigFn(d);
-  const dv = readDataVersion(d);
   let state = workspaceIndices.get(d);
   if (!state) {
-    state = { dataVersion: dv, indices: new Map() };
+    state = { indices: new Map() };
     workspaceIndices.set(d, state);
-  } else if (state.dataVersion !== dv) {
-    state.dataVersion = dv;
-    state.indices.clear();
   }
   let index = state.indices.get(workspaceId);
   if (!index) {
@@ -271,7 +260,8 @@ function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
   const meta = d
     .prepare(
       `SELECT a.id AS asset_id, a.library_id, a.title, v.id AS version_id,
-              f.rowid AS f_rowid, length(f.inline) AS inline_len, ct_blob_sig(f.inline) AS inline_sig,
+              f.rowid AS f_rowid, length(f.inline) AS inline_len,
+              (SELECT COALESCE(g.gen, 0) FROM blob_gen g WHERE g.space = 'fingerprint' AND g.version_id = v.id) AS gen,
               IFNULL(j.done_at, 0) AS job_done_at
        FROM assets a
        JOIN libraries l ON l.id = a.library_id
@@ -287,7 +277,7 @@ function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
     version_id: string;
     f_rowid: number;
     inline_len: number;
-    inline_sig: string;
+    gen: number;
     job_done_at: number;
   }[];
 
@@ -300,7 +290,7 @@ function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
       !cur ||
       cur.fRowid !== r.f_rowid ||
       cur.inlineLen !== r.inline_len ||
-      cur.inlineSig !== r.inline_sig ||
+      cur.inlineGen !== r.gen ||
       cur.jobDoneAt !== r.job_done_at
     ) {
       stale.push(r);
@@ -334,7 +324,7 @@ function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
             title: m.title,
             fRowid: m.f_rowid,
             inlineLen: m.inline_len,
-            inlineSig: m.inline_sig,
+            inlineGen: m.gen,
             jobDoneAt: m.job_done_at,
           },
           theirs,

@@ -291,7 +291,7 @@ extension Shell {
             "computer": Host.current().localizedName ?? macHostName(),
             "host": macHostName(),
             // this Mac's device id on the open server: the page's Connect binds its AI to it (setup's AI step)
-            "device": DeviceVault.deviceID(for: base.host ?? "") ?? NSNull(),
+            "device": deviceID(for: base) ?? NSNull(),
             "problem": problem ?? NSNull(),
             "servers": listed.map { ["id": $0.id, "name": $0.name, "url": $0.url, "current": $0.id == current] as [String: Any] },
             // the recording shortcut as shown ("" = none) and the plan-limits switch (Settings → General, Usage)

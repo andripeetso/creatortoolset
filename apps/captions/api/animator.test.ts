@@ -865,6 +865,13 @@ describe("standalone Animator API", () => {
     ).toBe(403);
     expect((await call("team_b", "PATCH", `/api/animator/${item.id}`, { linkedEdit: null })).status).toBe(403);
 
+    // a teammate who only views the workspace may not link their animation to its edit
+    await login("team_d");
+    addMember(ws, "team_d", { rbacRole: "viewer", workspaces: [projectId] });
+    expect(
+      (await call("team_d", "POST", "/api/animator", { name: "Viewer Linked", text: "Hi", linkedEdit: { editId: edit!.id, draft: "v1" } })).status,
+    ).toBe(403);
+
     // Unrelated user C outside the workspace gets 404 on GET and PATCH
     expect((await call("outsider_c", "GET", `/api/animator/${item.id}`)).status).toBe(404);
     expect((await call("outsider_c", "PATCH", `/api/animator/${item.id}`, { name: "Blocked" })).status).toBe(404);

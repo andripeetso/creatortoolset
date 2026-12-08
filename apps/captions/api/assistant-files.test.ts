@@ -152,6 +152,79 @@ describe("disk reserve enforcement on assistant file uploads", () => {
     }
   });
 
+  it("a part's bytes are held while it streams: a part is refused when the held bytes leave no room for it", async () => {
+    const app = (await import("./boot")).default;
+    const { freeBytes, PART_SIZE } = await import("./lib/uploads");
+    const { reserveUpload } = await import("./lib/upload-reserve");
+    const freeNow = await freeBytes(dataDir);
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    let held: ReturnType<typeof reserveUpload> | undefined;
+    try {
+      const totalSize = PART_SIZE + 1024;
+      const init = await app.request("/api/assistant/files", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "held.mp4", mime: "video/mp4", size: totalSize }),
+      });
+      const { id } = (await init.json()) as { id: string };
+      // another part still streaming in: its bytes are more than the disk has left
+      held = reserveUpload({ diskKey: dataDir, bytes: freeNow + 10 * 1024 ** 2, freeBytes: freeNow + 10 * 1024 ** 2 + 1 });
+      expect(held.ok).toBe(true);
+      const part = () =>
+        app.request(`/api/assistant/files/${id}/parts/2`, {
+          method: "POST",
+          headers: { "upload-length": String(totalSize), "upload-part-size": String(PART_SIZE), "content-length": "1024" },
+          body: new Uint8Array(1024),
+        });
+      expect((await part()).status).toBe(507);
+      if (held.ok) held.release();
+      held = undefined;
+      expect((await part()).status).toBe(200);
+      expect((await app.request(`/api/assistant/files/${id}`, { method: "DELETE" })).status).toBe(200);
+    } finally {
+      if (held?.ok) held.release();
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+
+  it("a tab that closed after the last part finds the file whole: parts lists them all, a repeated part is taken, complete joins once", async () => {
+    const app = (await import("./boot")).default;
+    const { PART_SIZE } = await import("./lib/uploads");
+    const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
+    process.env.LIBRARY_DISK_RESERVE_GB = "0";
+    try {
+      const totalSize = PART_SIZE + 1024;
+      const init = await app.request("/api/assistant/files", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "whole.mp4", mime: "video/mp4", size: totalSize }),
+      });
+      const { id } = (await init.json()) as { id: string };
+      writeFileSync(path.join(dataDir, "assistant", "files", "local", id, "parts", "1"), Buffer.alloc(PART_SIZE));
+      const last = () =>
+        app.request(`/api/assistant/files/${id}/parts/2`, {
+          method: "POST",
+          headers: { "upload-length": String(totalSize), "upload-part-size": String(PART_SIZE), "content-length": "1024" },
+          body: new Uint8Array(1024),
+        });
+      expect((await last()).status).toBe(200);
+      const parts = await app.request(`/api/assistant/files/${id}/parts`);
+      expect(parts.status).toBe(200);
+      expect(await parts.json()).toEqual({ partSize: PART_SIZE, parts: [1, 2] });
+      // the last part again (its answer was lost): taken, not an error
+      expect((await last()).status).toBe(200);
+      const done = await app.request(`/api/assistant/files/${id}/complete`, { method: "POST" });
+      expect(done.status).toBe(200);
+      expect(await done.json()).toMatchObject({ id, size: totalSize });
+      expect((await app.request(`/api/assistant/files/${id}`, { method: "DELETE" })).status).toBe(200);
+    } finally {
+      if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
+      else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
+    }
+  });
+
   it("propagates finishUpload errors (e.g. 507) from PUT /api/upload/:token/:partNumber on the final part", async () => {
     const app = (await import("./boot")).default;
     const { env } = await import("./lib/env");

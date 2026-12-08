@@ -1250,24 +1250,19 @@ class Folder:
                         and (time.time() - st2.st_mtime) >= LOCK_STALE_S
                     )
                     if not same_stale:
-                        restored = False
+                        # we moved a fresh claim a peer made since we looked: put it back, never over a claim that exists now.
+                        # A claim is empty, so without hard links an exclusive create restores an equivalent one.
                         try:
                             os.link(stale, claim)
-                            restored = True
-                        except FileExistsError:
-                            restored = True
                         except OSError:
                             try:
-                                if not os.path.exists(claim):
-                                    os.rename(stale, claim)
-                                    stale = None
+                                os.close(os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
                             except OSError:
                                 pass
-                        if stale is not None and (restored or os.path.exists(claim)):
-                            try:
-                                os.unlink(stale)
-                            except OSError:
-                                pass
+                        try:
+                            os.unlink(stale)
+                        except OSError:
+                            pass
                         raise RuntimeError("Another computer is writing to this folder now") from None
                     try:
                         os.unlink(stale)

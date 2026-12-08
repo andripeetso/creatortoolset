@@ -400,11 +400,11 @@ final class AssistantTests: XCTestCase {
         outbox.add(QueuedMessage(text: "one", videos: [up("Clip.mov", "c1")]))
         outbox.add(QueuedMessage(text: "two"))
         var moved = 0
-        outbox.upload(.init(begin: { _ in "f1" }, send: { _, _, _ in throw ToolsetAPI.Failure(status: 408, message: "No answer from the server") }),
+        outbox.upload(.init(begin: { _ in "f1" }, send: { _, _, _ in throw ToolsetAPI.Failure(status: 400, message: "Part refused") }),
                       moved: { moved += 1 })
         await outbox.settled()
         // marked Not sent, with the reason, and out of the way
-        XCTAssertEqual(outbox.items[0].failed, "No answer from the server")
+        XCTAssertEqual(outbox.items[0].failed, "Part refused")
         XCTAssertEqual(moved, 2)
         XCTAssertEqual(outbox.shown.map(\.text), ["one", "two"])
         await outbox.drain { posted.post($0) }
@@ -460,8 +460,10 @@ final class AssistantTests: XCTestCase {
     func testWhatWaitsAndWhatFails() throws {
         XCTAssertTrue(AssistantUpload.waits(ToolsetAPI.Failure(status: 0, message: "No connection to Creator Toolset")))
         XCTAssertTrue(AssistantUpload.waits(ToolsetAPI.Failure(status: 502, message: "HTTP 502")))
-        // a part that never gets an answer (an older server), a refusal, a copy that is gone: Not sent
-        XCTAssertFalse(AssistantUpload.waits(ToolsetAPI.Failure(status: 408, message: "No answer from the server")))
+        // a part whose answer came late (the server is still joining the file) carries on from the parts it has
+        XCTAssertTrue(AssistantUpload.waits(ToolsetAPI.Failure(status: 408, message: "No answer from the server")))
+        // a refusal, a copy that is gone: Not sent
+        XCTAssertFalse(AssistantUpload.waits(ToolsetAPI.Failure(status: 400, message: "Part refused")))
         XCTAssertFalse(AssistantUpload.waits(ToolsetAPI.Failure(status: 401, message: "Sign in again")))
         XCTAssertFalse(AssistantUpload.waits(AssistantUpload.Unreadable(name: "Clip.mov")))
         XCTAssertFalse(AssistantUpload.waits(CocoaError(.fileReadNoSuchFile)))
@@ -1139,8 +1141,8 @@ final class AssistantTests: XCTestCase {
         XCTAssertEqual((came(503) as? ToolsetAPI.Failure)?.message, "Upload failed (HTTP 503)")
         XCTAssertTrue(AssistantUpload.waits(came(503)!))
         XCTAssertTrue(AssistantUpload.waits(came(0, URLError(.networkConnectionLost))!))
-        // all of it sent and never answered, or out of time: Not sent, with the reason
-        XCTAssertFalse(AssistantUpload.waits(came(0, URLError(.cancelled), unanswered: true)!))
+        // all of it sent and not answered in time: the server may still be joining the file, so it waits and asks again
+        XCTAssertTrue(AssistantUpload.waits(came(0, URLError(.cancelled), unanswered: true)!))
         XCTAssertEqual(came(0, URLError(.timedOut))?.localizedDescription, "No answer from the server")
         // ended because the video was taken off: nothing to say
         XCTAssertTrue(came(0, URLError(.cancelled)) is CancellationError)

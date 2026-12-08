@@ -131,6 +131,53 @@ describe("opening an account", () => {
   });
 });
 
+describe("opening an account is read-only", () => {
+  it("links its posts in the view only: their meta.json and the account's stored catalog are not rewritten", async () => {
+    const { existsSync } = await import("node:fs");
+    const viewer = account("tinyviewer");
+    const postId = randomUUID();
+    const postDir = path.join(dataDir, "instagram", postId);
+    mkdirSync(postDir, { recursive: true });
+    const metaPath = path.join(postDir, "meta.json");
+    writeFileSync(
+      metaPath,
+      JSON.stringify({
+        id: postId,
+        owner: "test",
+        status: "ready",
+        progress: 1,
+        input: "https://www.instagram.com/p/TINYVIEW/",
+        url: "https://www.instagram.com/p/TINYVIEW/",
+        shortcode: "TINYVIEW",
+        mediaId: "9992",
+        kind: "reel",
+        creator: { id: "998", username: "tinyviewer" },
+        takenAt: 1_700_000_000_000,
+        caption: "Opened, not written",
+        counts: { likes: 1, comments: 0, fetchedAt: 1 },
+        comments: { status: "skipped", count: 0, replies: 0 },
+        bytes: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        recipe: { preset: "watch", jobs: ["info"] },
+        jobs: [{ type: "info", status: "done" }],
+        slides: [],
+        tags: [],
+      }),
+    );
+    const before = readFileSync(metaPath, "utf-8");
+
+    const full = (await (await app.request(`/accounts/${viewer}`)).json()) as { catalog: Array<{ shortcode?: string }> };
+    expect(full.catalog.some((r) => r.shortcode === "TINYVIEW")).toBe(true);
+    expect(readFileSync(metaPath, "utf-8")).toBe(before);
+    expect(existsSync(path.join(accountDir(viewer), "catalog.json"))).toBe(false);
+
+    const one = (await (await app.request(`/${postId}`)).json()) as { accountId?: string };
+    expect(one.accountId).toBe(viewer);
+    expect(readFileSync(metaPath, "utf-8")).toBe(before);
+  });
+});
+
 describe("listing posts is read-only", () => {
   it("never creates creator account folders or rewrites post meta.json on GET /", async () => {
     const { readdirSync } = await import("node:fs");

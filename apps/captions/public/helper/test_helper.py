@@ -356,6 +356,45 @@ class Lease(unittest.TestCase):
 
 
 
+    def test_stale_claim_restore_without_hard_links_never_overwrites(self):
+        self._stale_lock()
+        claim = f"{self.lock}.claim"
+        with open(claim, "w") as f:
+            f.write("")
+        stale = helper.time.time() - helper.LOCK_STALE_S - 60
+        os.utime(claim, (stale, stale))
+
+        real_rename = helper.os.rename
+        raced = []
+        third = []
+
+        def racing_rename(src, dst):
+            # a peer's fresh claim takes the stale one's place just before we move it
+            if src == claim and not raced:
+                raced.append(True)
+                os.unlink(claim)
+                os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            return real_rename(src, dst)
+
+        def no_hard_links(src, dst):
+            # no hard links here, and a third peer has made its claim since we moved the peer's away
+            os.close(os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            third.append(os.stat(dst).st_ino)
+            raise OSError(1, "no hard links")
+
+        import unittest.mock
+        with unittest.mock.patch.object(helper.os, "rename", side_effect=racing_rename), unittest.mock.patch.object(
+            helper.os, "link", side_effect=no_hard_links
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Another computer is writing to this folder now"):
+                helper.Folder(self.root, "dev-b").open()
+
+        self.assertTrue(raced)
+        self.assertEqual(len(third), 1)
+        self.assertEqual(os.stat(claim).st_ino, third[0], "the claim a peer made is still there, not overwritten")
+        self.assertEqual([n for n in os.listdir(self.root) if ".stale." in n], [])
+
+
 class ParakeetChunking(unittest.TestCase):
     def test_splits_at_silence_gap_instead_of_mid_speech(self):
         sr = 1000  # lightweight rate for fast exact testing

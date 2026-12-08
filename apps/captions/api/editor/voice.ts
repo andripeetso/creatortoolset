@@ -13,6 +13,7 @@ import { resolveProjectId } from "../lib/workshop/workspace";
 import { saveToLibrary } from "../library/routes";
 import { recordService } from "../lib/service-usage";
 import { keyFor } from "../my-keys";
+import { workspacePermissionsOf } from "../lib/workspaces";
 import { mayChange } from "../users";
 import { change, read } from "./styles";
 
@@ -127,6 +128,10 @@ export async function makeVoice(
   // in a workspace whose Media Library is a plug-in's source, the storage library is never shown: nothing goes where nobody looks
   const main = await mainSourceFor(user.username, input.projectId);
   if (main) throw new VoiceError(`In this workspace the Media Library is the ${main.label}: a voice cannot be added to it`);
+  // the workspace's viewers and reviewers do not add media to it (the same rule as the AI Editor's routes)
+  if (input.projectId && !mayChange(user, "media", workspacePermissionsOf(user.username, input.projectId))) {
+    throw new VoiceError("Only the workspace's editors add a voice to its Media Library");
+  }
   const text = input.text.trim();
   if (!text) throw new VoiceError("Give the text the voice says.");
   if (text.length > MAX_VOICE_CHARS) throw new VoiceError(`The text is ${text.length.toLocaleString("en-US")} characters, and one voice recording takes up to ${MAX_VOICE_CHARS.toLocaleString("en-US")}: shorten it, or make it in parts.`);

@@ -580,8 +580,6 @@ export interface DraftHistoryCursor {
 export interface DraftHistoryPageOptions {
   cursor?: string;
   limit?: number;
-  revLimit?: number;
-  filedLimit?: number;
 }
 
 export interface DraftHistoryPage {
@@ -658,8 +656,12 @@ function cursorFromEntry(e: DraftHistoryEntry): DraftHistoryCursor {
     : { at: e.at, k: "f", id: `${e.assetId!}.${e.reviewVersion!}` };
 }
 
-function readAllDraftHistoryStreams(id: string, variant: string): { revs: DraftHistoryEntry[]; filed: DraftHistoryEntry[] } {
-  const revs: DraftHistoryEntry[] = [];
+/** A history point as listed from its file name and mtime; the JSON is only read for the entries a page returns. */
+type DraftHistoryRef = HistorySortKey & { file: string };
+
+/** Lists every archived revision (newest rev first) and Review-filed snapshot (current asset first, then newest) without reading them. */
+function draftHistoryRefs(id: string, variant: string): { revs: DraftHistoryRef[]; filed: DraftHistoryRef[] } {
+  const revs: DraftHistoryRef[] = [];
   const draftsDir = path.join(editDir(id), "drafts");
   const revRe = new RegExp(`^${variant}\\.r(\\d+)\\.json$`);
   try {
@@ -671,27 +673,18 @@ function readAllDraftHistoryStreams(id: string, variant: string): { revs: DraftH
       })
       .sort((a, b) => b.rev - a.rev);
     for (const { f, rev } of revFiles) {
-      const filePath = path.join(draftsDir, f);
+      const file = path.join(draftsDir, f);
       try {
-        const at = Math.round(statSync(filePath).mtimeMs);
-        const d = JSON.parse(readFileSync(filePath, "utf8")) as DraftFile;
-        revs.push({
-          kind: "revision",
-          rev,
-          at,
-          durationS: timelineDurationS(d.timeline),
-          notes: Array.isArray(d.notes) ? d.notes : [],
-          handCut: cutByHand(d),
-        });
+        revs.push({ kind: "revision", rev, at: Math.round(statSync(file).mtimeMs), file });
       } catch {
-        /* skip unreadable or mid-write revision */
+        /* vanished mid-list */
       }
     }
   } catch {
     /* no drafts directory yet */
   }
 
-  const filed: DraftHistoryEntry[] = [];
+  const filed: DraftHistoryRef[] = [];
   const filedDir = path.join(editDir(id), "filed");
   const currentAssetId = readStep(id, "review")?.[variant]?.assetId;
   try {
@@ -706,21 +699,11 @@ function readAllDraftHistoryStreams(id: string, variant: string): { revs: DraftH
       })
       .sort((a, b) => b.isCurrent - a.isCurrent || b.n - a.n || (a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0));
     for (const { f, assetId, n } of filedFiles) {
-      const filePath = path.join(filedDir, f);
+      const file = path.join(filedDir, f);
       try {
-        const at = Math.round(statSync(filePath).mtimeMs);
-        const cut = JSON.parse(readFileSync(filePath, "utf8")) as FiledCut;
-        if (cut.variant !== variant) continue;
-        filed.push({
-          kind: "review",
-          assetId,
-          reviewVersion: n,
-          at,
-          durationS: timelineDurationS(cut.timeline),
-          notes: Array.isArray(cut.notes) ? cut.notes : [],
-        });
+        filed.push({ kind: "review", assetId, reviewVersion: n, at: Math.round(statSync(file).mtimeMs), file });
       } catch {
-        /* skip unreadable filed snapshot */
+        /* vanished mid-list */
       }
     }
   } catch {
@@ -728,6 +711,46 @@ function readAllDraftHistoryStreams(id: string, variant: string): { revs: DraftH
   }
 
   return { revs, filed };
+}
+
+/** Reads one listed point; undefined when the file is unreadable, mid-write or a Review snapshot of another variant. */
+function readDraftHistoryEntry(ref: DraftHistoryRef, variant: string): DraftHistoryEntry | undefined {
+  try {
+    if (ref.kind === "revision") {
+      const d = JSON.parse(readFileSync(ref.file, "utf8")) as DraftFile;
+      return {
+        kind: "revision",
+        rev: ref.rev,
+        at: ref.at,
+        durationS: timelineDurationS(d.timeline),
+        notes: Array.isArray(d.notes) ? d.notes : [],
+        handCut: cutByHand(d),
+      };
+    }
+    const cut = JSON.parse(readFileSync(ref.file, "utf8")) as FiledCut;
+    if (cut.variant !== variant) return undefined;
+    return {
+      kind: "review",
+      assetId: ref.assetId,
+      reviewVersion: ref.reviewVersion,
+      at: ref.at,
+      durationS: timelineDurationS(cut.timeline),
+      notes: Array.isArray(cut.notes) ? cut.notes : [],
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads refs in order until `cap` readable entries are found; refs past that point are never opened. */
+function readDraftHistoryEntries(refs: DraftHistoryRef[], cap: number, variant: string): DraftHistoryEntry[] {
+  const entries: DraftHistoryEntry[] = [];
+  for (const ref of refs) {
+    if (entries.length >= cap) break;
+    const entry = readDraftHistoryEntry(ref, variant);
+    if (entry) entries.push(entry);
+  }
+  return entries;
 }
 
 /**
@@ -742,20 +765,18 @@ export function listDraftHistoryPage(id: string, variant: string, opts: DraftHis
     return { entries: [], nextCursor: null, hasMore: false };
   }
 
-  const revCap = typeof opts.revLimit === "number" && Number.isFinite(opts.revLimit) && opts.revLimit >= 1 ? Math.floor(opts.revLimit) : MAX_HISTORY_REVS;
-  const filedCap = typeof opts.filedLimit === "number" && Number.isFinite(opts.filedLimit) && opts.filedLimit >= 1 ? Math.floor(opts.filedLimit) : MAX_HISTORY_FILED;
   const pageLimit =
-    typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit >= 1
-      ? Math.floor(opts.limit)
-      : revCap + filedCap;
+    typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit >= 1 ? Math.floor(opts.limit) : MAX_HISTORY_REVS + MAX_HISTORY_FILED;
 
-  const { revs, filed } = readAllDraftHistoryStreams(id, variant);
+  const { revs, filed } = draftHistoryRefs(id, variant);
   const merged = [...revs, ...filed].sort(compareHistoryKeys);
   const curKey = parsedCursor ? cursorSortKey(parsedCursor) : null;
-  const afterCursor = curKey ? merged.filter((entry) => compareHistoryKeys(entry, curKey) > 0) : merged;
+  const afterCursor = curKey ? merged.filter((ref) => compareHistoryKeys(ref, curKey) > 0) : merged;
 
-  const hasMore = afterCursor.length > pageLimit;
-  const entries = afterCursor.slice(0, pageLimit);
+  // one extra readable entry tells whether there is a next page
+  const read = readDraftHistoryEntries(afterCursor, pageLimit + 1, variant);
+  const hasMore = read.length > pageLimit;
+  const entries = read.slice(0, pageLimit);
   const nextCursor = hasMore && entries.length > 0 ? encodeHistoryCursor(cursorFromEntry(entries[entries.length - 1]!)) : null;
   return { entries, nextCursor, hasMore };
 }
@@ -763,17 +784,15 @@ export function listDraftHistoryPage(id: string, variant: string, opts: DraftHis
 /**
  * Lists restorable historical points for `variant`: newest archived draft revisions (`drafts/<variant>.r<k>.json`)
  * and Review-filed timeline snapshots (`filed/<assetId>.<n>.json` for `variant`), sorted newest first (`b.at - a.at`).
- * Preserves default per-stream caps (`MAX_HISTORY_REVS` / `MAX_HISTORY_FILED`) when unpaginated; use `listDraftHistoryPage` to paginate further.
+ * Unpaginated, it keeps the newest `MAX_HISTORY_REVS` revisions and `MAX_HISTORY_FILED` snapshots; with `cursor` or `limit` it pages.
  */
 export function listDraftHistory(id: string, variant: string, opts?: DraftHistoryPageOptions): DraftHistoryEntry[] {
   if (!DRAFT.test(variant)) return [];
   if (opts?.cursor !== undefined || opts?.limit !== undefined) {
     return listDraftHistoryPage(id, variant, opts).entries;
   }
-  const revCap = typeof opts?.revLimit === "number" && Number.isFinite(opts.revLimit) && opts.revLimit >= 1 ? Math.floor(opts.revLimit) : MAX_HISTORY_REVS;
-  const filedCap = typeof opts?.filedLimit === "number" && Number.isFinite(opts.filedLimit) && opts.filedLimit >= 1 ? Math.floor(opts.filedLimit) : MAX_HISTORY_FILED;
-  const { revs, filed } = readAllDraftHistoryStreams(id, variant);
-  return [...revs.slice(0, revCap), ...filed.slice(0, filedCap)].sort(compareHistoryKeys);
+  const { revs, filed } = draftHistoryRefs(id, variant);
+  return [...readDraftHistoryEntries(revs, MAX_HISTORY_REVS, variant), ...readDraftHistoryEntries(filed, MAX_HISTORY_FILED, variant)].sort(compareHistoryKeys);
 }
 
 /**
@@ -868,9 +887,10 @@ function rebuildDirtyEditsIndex(): void {
   const persistedDirty =
     (db.prepare("SELECT value FROM edits_index_meta WHERE key = 'dirty'").get() as { value: string } | undefined)?.value === "1";
   if (!editsIndexDirty && !persistedDirty) return;
-  const items = scanEditsFromDisk() as unknown as Parameters<typeof upsertEditIndex>[0][];
   db.exec("BEGIN IMMEDIATE");
   try {
+    // scanned inside the transaction: a mark made by another process after the scan would otherwise be cleared at commit
+    const items = scanEditsFromDisk() as unknown as Parameters<typeof upsertEditIndex>[0][];
     db.prepare("DELETE FROM edits_index").run();
     for (const item of items) upsertEditIndex(item, db);
     db.prepare(

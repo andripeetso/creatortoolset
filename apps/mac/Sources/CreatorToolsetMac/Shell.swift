@@ -54,7 +54,7 @@ final class Shell: NSObject, ObservableObject {
     /// "Take work from this server", per server; a change starts or stops that server's runner.
     private var switches: HostSwitches {
         didSet {
-            aiOn = hasServer && switches.aiOn(for: base)
+            aiOn = hasServer && switches.aiOn(for: base, among: knownServerURLs)
             syncRunners()
         }
     }
@@ -412,7 +412,7 @@ final class Shell: NSObject, ObservableObject {
             MainActor.assumeIsolated { self?.serverChanged(state) }
         }
         server?.onReady = { [weak self] in self?.serverReady() }
-        aiOn = hasServer && switches.aiOn(for: base)
+        aiOn = hasServer && switches.aiOn(for: base, among: knownServerURLs)
         pluginCount = PluginRecord.live.load().on.count
         markDevice()
         let back = UserDefaults.standard.url(forKey: pageBeforeUpdateKey).flatMap { isSite($0, base) ? $0 : nil }
@@ -620,7 +620,7 @@ final class Shell: NSObject, ObservableObject {
             if !(webView.url.map { isSite($0, base) } ?? false) {
                 if let back, isSite(back, base) { webView.load(URLRequest(url: back)) } else { open("/") }
             }
-            if let localURL = server?.url, startsAIWhenReady(aiOn: switches.aiOn(for: localURL), running: runner != nil) { startAI() }
+            if let localURL = server?.url, startsAIWhenReady(aiOn: switches.aiOn(for: localURL, among: knownServerURLs), running: runner != nil) { startAI() }
         }
     }
 
@@ -832,15 +832,16 @@ final class Shell: NSObject, ObservableObject {
             server.port = port
             let newURL = server.url
             let urls = knownServerURLs
-            if let oldToken {
+            // a port another paired server already holds keeps its entries: this Mac's own are left where they are
+            if let oldToken, DeviceVault.token(for: newURL, among: urls, allowLegacyHostFallback: false) == nil {
                 _ = DeviceVault.save(oldToken, for: newURL)
                 DeviceVault.remove(for: oldURL, among: urls, allowLegacyHostFallback: false)
             }
-            if let oldDeviceID {
+            if let oldDeviceID, DeviceVault.deviceID(for: newURL, among: urls, allowLegacyHostFallback: false) == nil {
                 DeviceVault.setDeviceID(oldDeviceID, for: newURL, among: urls)
                 DeviceVault.setDeviceID(nil, for: oldURL, among: urls, allowLegacyHostFallback: false)
             }
-            if let hadExplicitSwitch {
+            if let hadExplicitSwitch, switches.on[HostSwitches.hostKey(for: newURL)] == nil {
                 switches.set(for: newURL, hadExplicitSwitch)
             }
             LocationAgents.shared.poke()

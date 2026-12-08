@@ -278,15 +278,16 @@ final class MediaFilesGateTests: XCTestCase {
         }
         // With extraGranted (local server review folder), it also reports here
         XCTAssertEqual(MediaFiles.placeState(preview, server: "127.0.0.1:4173", roots: [], extraGranted: [reviews.path], places: places).state, "here")
-        // ProjectScheme.localReviewFolder only grants This Mac's review folder to localhost/127.0.0.1 pages, never remote hosts
-        XCTAssertEqual(ProjectScheme.localReviewFolder(page: URL(string: "http://127.0.0.1:4173/review/a")),
+        // ProjectScheme.localReviewFolder only grants This Mac's review folder to This Mac's own server (host and port)
+        let mine = LocalServer.currentURL.appendingPathComponent("review/a")
+        XCTAssertEqual(ProjectScheme.localReviewFolder(page: mine),
                        LocalServer.currentDataDir.appendingPathComponent("review").path)
-        XCTAssertEqual(ProjectScheme.localReviewFolder(page: URL(string: "http://localhost:4173/review/a")),
-                       LocalServer.currentDataDir.appendingPathComponent("review").path)
+        XCTAssertNil(ProjectScheme.localReviewFolder(page: URL(string: "http://localhost:\(LocalServer.currentPort)/review/a")))
+        XCTAssertNil(ProjectScheme.localReviewFolder(page: URL(string: "http://127.0.0.1:9000/review/a")))
         XCTAssertNil(ProjectScheme.localReviewFolder(page: URL(string: "https://studio.example.com/review/a")))
         // ProjectScheme.extraGranted keeps placesState and defaultGranted in sync: assistant folder + local review (loopback only)
         let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
-        let localPage = URL(string: "http://127.0.0.1:4173/review/a")
+        let localPage = mine
         let remotePage = URL(string: "https://studio.example.com/review/a")
         let localExtra = ProjectScheme.extraGranted(page: localPage, home: fakeHome)
         let remoteExtra = ProjectScheme.extraGranted(page: remotePage, home: fakeHome)

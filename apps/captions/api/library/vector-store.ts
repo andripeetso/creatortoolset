@@ -92,7 +92,7 @@ interface VersionBucket {
   count: number;
   sizeSum: number;
   rowidSum: number;
-  sig: string;
+  gen: number;
   items: IndexedItem[];
 }
 
@@ -101,7 +101,6 @@ interface PartitionIndex {
 }
 
 interface DbCache {
-  dataVersion: number;
   partitions: Map<string, PartitionIndex>;
 }
 
@@ -110,11 +109,7 @@ interface MetaRow {
   cnt: number;
   size_sum: number;
   rowid_sum: number;
-  sig: string;
-}
-
-function readDataVersion(db: DatabaseSync): number {
-  return (db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined)?.data_version ?? 0;
+  gen: number;
 }
 
 const toFloat32 = (b: Uint8Array): Float32Array => new Float32Array(Uint8Array.from(b).buffer);
@@ -171,26 +166,9 @@ function upperBound(uQuery: Float32Array | null, item: IndexedItem): number {
   return item.scale * dot + item.eps + EPS_GUARD;
 }
 
-const sigDbs = new WeakSet<DatabaseSync>();
-
-/** Registers deterministic `ct_blob_sig(val)` on `db` once per connection so SQLite computes 64-bit content digests in-place. */
-export function ensureBlobSigFn(db: DatabaseSync): void {
-  if (sigDbs.has(db)) return;
-  sigDbs.add(db);
-  if (typeof db.function !== "function") return;
-  db.function("ct_blob_sig", { deterministic: true }, (v) => {
-    if (v === null || v === undefined) return "";
-    const bytes = typeof v === "string" ? Buffer.from(v, "utf8") : (v as Uint8Array);
-    let h1 = 0x811c9dc5;
-    let h2 = 0x9e3779b9;
-    for (let i = 0; i < bytes.length; i++) {
-      const b = bytes[i]!;
-      h1 = Math.imul(h1 ^ b, 0x01000193);
-      h2 = Math.imul(h2 ^ ((b + i) & 0xff), 0x85ebca6b);
-    }
-    return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
-  });
-}
+/** A version's write generation (`blob_gen`, bumped by triggers): changes whenever its vectors are rewritten. */
+const GEN_SQL = (space: VectorSpace, alias: string) =>
+  `(SELECT COALESCE(g.gen, 0) FROM blob_gen g WHERE g.space = '${space}' AND g.version_id = ${alias}.version_id)`;
 
 function readMeta(
   db: DatabaseSync,
@@ -199,14 +177,13 @@ function readMeta(
   model: string,
   where: WhereClause[] = [],
 ): MetaRow[] {
-  ensureBlobSigFn(db);
   const wSql = where.map((w) => ` AND ${w.sql}`).join("");
   const wParams = where.flatMap((w) => w.params);
   if (space === "pictures") {
     return db
       .prepare(
         `SELECT p.version_id, COUNT(*) AS cnt, SUM(length(p.vec)) AS size_sum, SUM(p.rowid) AS rowid_sum,
-                group_concat(p.seg || ':' || p.start_s || ':' || ct_blob_sig(p.vec), ',') AS sig
+                ${GEN_SQL("pictures", "p")} AS gen
          FROM pictures p JOIN assets a ON a.current_version_id = p.version_id
          WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.model = ? AND length(p.vec) > 0${wSql}
          GROUP BY p.version_id
@@ -217,7 +194,7 @@ function readMeta(
   return db
     .prepare(
       `SELECT e.version_id, COUNT(*) AS cnt, SUM(e.dims) AS size_sum, SUM(e.rowid) AS rowid_sum,
-              group_concat(e.chunk || ':' || e.start_s || ':' || ct_blob_sig(e.vec), ',') AS sig
+              ${GEN_SQL("embeddings", "e")} AS gen
        FROM embeddings e JOIN assets a ON a.current_version_id = e.version_id
        WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND e.model = ? AND e.dims > 0${wSql}
        GROUP BY e.version_id
@@ -227,12 +204,11 @@ function readMeta(
 }
 
 function readVersionMeta(db: DatabaseSync, space: VectorSpace, model: string, versionId: string): MetaRow | undefined {
-  ensureBlobSigFn(db);
   if (space === "pictures") {
     return db
       .prepare(
         `SELECT p.version_id, COUNT(*) AS cnt, SUM(length(p.vec)) AS size_sum, SUM(p.rowid) AS rowid_sum,
-                group_concat(p.seg || ':' || p.start_s || ':' || ct_blob_sig(p.vec), ',') AS sig
+                ${GEN_SQL("pictures", "p")} AS gen
          FROM pictures p
          WHERE p.version_id = ? AND p.model = ? AND length(p.vec) > 0
          GROUP BY p.version_id`,
@@ -242,7 +218,7 @@ function readVersionMeta(db: DatabaseSync, space: VectorSpace, model: string, ve
   return db
     .prepare(
       `SELECT e.version_id, COUNT(*) AS cnt, SUM(e.dims) AS size_sum, SUM(e.rowid) AS rowid_sum,
-              group_concat(e.chunk || ':' || e.start_s || ':' || ct_blob_sig(e.vec), ',') AS sig
+              ${GEN_SQL("embeddings", "e")} AS gen
        FROM embeddings e
        WHERE e.version_id = ? AND e.model = ? AND e.dims > 0
        GROUP BY e.version_id`,
@@ -299,16 +275,11 @@ export class IndexedVectorBackend implements VectorBackend {
   private misses = 0;
 
   private dbState(db: DatabaseSync): DbCache {
-    ensureBlobSigFn(db);
-    const dv = readDataVersion(db);
     let state = this.store.get(db);
     if (!state) {
-      state = { dataVersion: dv, partitions: new Map() };
+      state = { partitions: new Map() };
       this.store.set(db, state);
       this.dbs.add(new WeakRef(db));
-    } else if (state.dataVersion !== dv) {
-      state.dataVersion = dv;
-      state.partitions.clear();
     }
     return state;
   }
@@ -348,15 +319,18 @@ export class IndexedVectorBackend implements VectorBackend {
       return { buckets: [], metaCount: 0 };
     }
     const stale: MetaRow[] = [];
+    // This query's buckets, held here: the capped cache may evict one of them while this sync fills it
+    const current = new Map<string, VersionBucket>();
     const seen = where.length ? null : new Set<string>();
     for (const m of meta) {
       seen?.add(m.version_id);
       const cur = part.versions.get(m.version_id);
-      if (!cur || cur.count !== m.cnt || cur.sizeSum !== m.size_sum || cur.rowidSum !== m.rowid_sum || cur.sig !== m.sig) {
+      if (!cur || cur.count !== m.cnt || cur.sizeSum !== m.size_sum || cur.rowidSum !== m.rowid_sum || cur.gen !== m.gen) {
         stale.push(m);
         if (space === "embeddings") this.misses++;
-      } else if (space === "embeddings") {
-        this.hits++;
+      } else {
+        current.set(m.version_id, cur);
+        if (space === "embeddings") this.hits++;
       }
     }
     if (seen) {
@@ -372,20 +346,19 @@ export class IndexedVectorBackend implements VectorBackend {
         stale.map((m) => m.version_id),
       );
       for (const m of stale) {
-        this.setBucket(part, m.version_id, {
+        const bucket: VersionBucket = {
           count: m.cnt,
           sizeSum: m.size_sum,
           rowidSum: m.rowid_sum,
-          sig: m.sig,
+          gen: m.gen,
           items: fetched.get(m.version_id) ?? [],
-        });
+        };
+        this.setBucket(part, m.version_id, bucket);
+        current.set(m.version_id, bucket);
       }
     }
     const buckets: VersionBucket[] = [];
-    for (const m of meta) {
-      const b = part.versions.get(m.version_id);
-      if (b) buckets.push(b);
-    }
+    for (const m of meta) buckets.push(current.get(m.version_id)!);
     return { buckets, metaCount: meta.length };
   }
 
@@ -402,7 +375,7 @@ export class IndexedVectorBackend implements VectorBackend {
       count: m.cnt,
       sizeSum: m.size_sum,
       rowidSum: m.rowid_sum,
-      sig: m.sig,
+      gen: m.gen,
       items: fetched.get(versionId) ?? [],
     });
   }

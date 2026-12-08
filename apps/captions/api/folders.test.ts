@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -308,6 +308,40 @@ describe("folders in the tools with none of their own", () => {
       ro.close();
     }
     expect((await sharedFolder("notes", token))?.folder.id).toBe(folder.id);
+  });
+
+  it("an unreadable file marked dirty does not keep the share index retrying every 50 ms", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { vi } = await import("vitest");
+    const { backfillToolShareIndex, initFolderShareIndexes } = await import("./folders");
+
+    await initFolderShareIndexes();
+    const dbPath = path.join(process.env.DATA_DIR!, "folders", "share-index.db");
+    const file = path.join(process.env.DATA_DIR!, "folders", "notes", "ana.json");
+    const original = readFileSync(file, "utf-8");
+    const triggerDb = new DatabaseSync(dbPath);
+    triggerDb.exec("CREATE TRIGGER fail_share_insert_unreadable BEFORE INSERT ON folder_shares BEGIN SELECT RAISE(ABORT, 'simulated share error'); END;");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // a failed index write marks ana dirty and schedules a recovery
+      const folder = (await (await send(ana, "POST", "/api/folders/notes", { name: "Tiny Acrobatics Unreadable" })).json()) as Folders["folders"][number];
+      await send(ana, "POST", `/api/folders/notes/${folder.id}/share`);
+      triggerDb.exec("DROP TRIGGER IF EXISTS fail_share_insert_unreadable;");
+      // then her file becomes unreadable
+      rmSync(file);
+      mkdirSync(file);
+      await vi.runOnlyPendingTimersAsync();
+      await backfillToolShareIndex("notes");
+      // nothing is left scheduled: the tool is no longer dirty, so no recovery loop
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+      triggerDb.close();
+      rmSync(file, { recursive: true, force: true });
+      writeFileSync(file, original);
+    }
   });
 });
 

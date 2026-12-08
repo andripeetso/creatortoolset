@@ -66,3 +66,40 @@ describe("a replaced shot keeps the story's order", () => {
     expect(spare({ sources: [pour, clip("serve", 4)] } as unknown as FootageIndex, used, 3, [], { id: "pour", inS: 10, after: 8, before: 15 }, true)).toMatchObject({ source: { id: "pour" }, inS: 15 });
   });
 });
+
+describe("a replaced shot that had to be slowed stays inside its replacement's source", () => {
+  it("no speed fits the moment left in the replacement, so the shot is left out instead of running past the source's end", () => {
+    // 0.05 s shots; the first 0.2 s of serve is dark junk, so only the 0.2-0.3 s window is clean
+    const short = (id: string, dur: number, action: number, junkUntil = 0): IndexSource => ({
+      id,
+      title: id,
+      dur,
+      fps: 25,
+      w: 1920,
+      h: 1080,
+      speech: false,
+      sound: true,
+      shots: Array.from({ length: Math.round(dur / 0.05) }, (_, i) => ({
+        a: i * 0.05,
+        b: (i + 1) * 0.05,
+        motion: 0.3,
+        action,
+        clear: true,
+        desc: `${id} ${i}`,
+        ...(i * 0.05 < junkUntil - 1e-9 ? { junk: "dark" } : {}),
+      })),
+    });
+    const idx = { sources: [short("pour", 0.1, 1), short("serve", 0.3, 4, 0.2)] } as unknown as FootageIndex;
+    const { plan } = repairPlan(
+      { kind: "story", lead: "sources", shots: [{ src: "S1", in: 0, dur: 3 }, { src: "S1", in: 0, dur: 3 }] },
+      { index: idx, targetS: 0, size: { w: 1080, h: 1920, fps: 25 }, fixedSize: true, gen: [] },
+    );
+    const durOf = { pour: 0.1, serve: 0.3 } as Record<string, number>;
+    for (const shot of plan.shots) {
+      const src = shot.src as { source?: string; inS: number };
+      if (!src.source) continue;
+      const end = src.inS + shot.dur * (shot.speed ?? 1);
+      expect(end).toBeLessThanOrEqual(durOf[src.source]! + 0.011);
+    }
+  });
+});

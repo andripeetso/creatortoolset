@@ -18,6 +18,8 @@ const { ensureLibrary } = await import("../library/access");
 const { registerLibrarySlot, resetLibrarySlots } = await import("../library/sources");
 const { saveMyKey } = await import("../my-keys");
 const { MAX_VOICE_CHARS } = await import("./voice");
+const { addMember, createWorkspace, setMemberWorkspaceRole, workspaceOf } = await import("../lib/workspaces");
+const { findUser } = await import("../users");
 
 const cookies: Record<string, string> = {};
 const keys: Record<string, string> = {};
@@ -189,5 +191,18 @@ describe.skipIf(rootReplaced)("AI Editor: a voice made from text", () => {
     } finally {
       resetLibrarySlots();
     }
+  });
+
+  it("a workspace's viewer adds no voice to its Media Library: the answer says so and nothing is spoken", async () => {
+    const ws = ((await read<{ id: string }>(call("jordan", "POST", "/api/workshop/projects", { name: "Tiny Acrobatics Voice Viewer" }))).body).id;
+    const team = workspaceOf("jordan") ?? createWorkspace("jordan", "Tiny Acrobatics Voice Team");
+    addMember(team, "robin", { workspaces: [ws] });
+    setMemberWorkspaceRole(team, "robin", "owner", ws, { role: "viewer" });
+    // the route checks the session's own workspace first, so this asks makeVoice directly for a workspace the session is not in
+    const { makeVoice, VoiceError } = await import("./voice");
+    const robin = findUser("robin")!;
+    await expect(makeVoice(robin, { text: "Hello", voice: "Sam", projectId: ws })).rejects.toThrow(VoiceError);
+    await expect(makeVoice(robin, { text: "Hello", voice: "Sam", projectId: ws })).rejects.toThrow("Only the workspace's editors add a voice to its Media Library");
+    expect(calls).toEqual([]);
   });
 });

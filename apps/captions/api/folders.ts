@@ -200,8 +200,10 @@ export async function backfillToolShareIndex(tool: FolderTool): Promise<void> {
         }
         insFile.run(tool, item.username);
       }
-      const clean = !unreadableForced && (dirtyToolGen.get(tool) ?? 0) === gen;
-      if (clean) {
+      // a write that failed during this backfill keeps the tool dirty; an unreadable file is left unindexed, so it does not
+      // (its lookups scan the disk) and the startup flag stays unset so the next startup backfill reads it again
+      const clean = (dirtyToolGen.get(tool) ?? 0) === gen;
+      if (clean && !unreadableForced) {
         db.prepare(
           "INSERT INTO folder_index_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
         ).run(`bootstrapped:${tool}`);

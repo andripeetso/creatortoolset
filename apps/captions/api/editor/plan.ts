@@ -1448,7 +1448,8 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
           Infinity,
         );
         const near = { id: source.id, inS, after, before };
-        const fitOtherSpeed = (cand: { source: IndexSource; inS: number }): { source: IndexSource; inS: number } => {
+        // undefined when no scale fits the candidate: the speed and span stay as they were, the caller picks another
+        const fitOtherSpeed = (cand: { source: IndexSource; inS: number }): { source: IndexSource; inS: number } | undefined => {
           if (isStill(cand.source)) {
             speed = 1;
             ramp = undefined;
@@ -1501,6 +1502,14 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
               hi = mid;
             }
           }
+          if (bestScale === undefined) {
+            // the bisection never lands on its lower bound, the one scale the candidate was picked for
+            const hit = tryScale(lo);
+            if (hit !== undefined) {
+              bestScale = lo;
+              bestIn = hit;
+            }
+          }
           if (bestScale !== undefined && bestIn !== undefined) {
             speed = Math.max(0.05, r3(origSpeed * bestScale));
             ramp = origRamp?.map((p) => ({ ...p, speed: Math.max(0.05, r3(p.speed * bestScale)) }));
@@ -1508,7 +1517,7 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
             slowedThisShot = true;
             return { source: cand.source, inS: bestIn };
           }
-          return cand;
+          return undefined;
         };
         const findOther = (preferLogged: boolean): { source: IndexSource; inS: number } | undefined => {
           const pick = (wantSpan: number) =>
@@ -1569,6 +1578,8 @@ export function repairPlan(raw: Record<string, unknown>, c: RepairContext): { pl
               shotFrames = retryFrames;
               dur = r3(shotFrames / fps);
               const fitted = fitOtherSpeed(retry);
+              // nothing fits the retry at any speed: the shot is left out rather than run past the end of its source
+              if (!fitted) return false;
               ({ source, inS } = fitted);
               if (source.sound === false) sound = "off";
             } else {

@@ -200,7 +200,7 @@ describe("WorkshopSessionPage revertTo flush guard and per-doc epoch guard", () 
     expect(document.body.textContent).toContain("Save failed (500)");
   });
 
-  it("drops stale in-flight patchDocument completions and failures that settle after revertTo replaces the piece", async () => {
+  it("sends no save for the piece while it is reverted: edits typed during the revert are dropped, and none follows it", async () => {
     let resolveRevert!: (d: WorkshopDocument) => void;
     revertDocument.mockImplementation(
       () =>
@@ -208,22 +208,6 @@ describe("WorkshopSessionPage revertTo flush guard and per-doc epoch guard", () 
           resolveRevert = r;
         }),
     );
-
-    let resolveStaleSave!: (d: WorkshopDocument) => void;
-    let rejectSecondStaleSave!: (e: Error) => void;
-    patchDocument
-      .mockImplementationOnce(
-        () =>
-          new Promise<WorkshopDocument>((r) => {
-            resolveStaleSave = r;
-          }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise<WorkshopDocument>((_r, rej) => {
-            rejectSecondStaleSave = rej;
-          }),
-      );
 
     await mountPage();
 
@@ -234,15 +218,15 @@ describe("WorkshopSessionPage revertTo flush guard and per-doc epoch guard", () 
     });
     expect(revertDocument).toHaveBeenCalledTimes(1);
 
-    // 2) While revertDocument is in-flight, an edit debounces and dispatches patchDocument S1
+    // 2) An edit that reaches the page during the round trip is dropped, not debounced into a patch
     await act(async () => {
       editorHarness.onChange!([{ id: "b1", text: "Stale pre-revert edit" }], { caption: "", pinned: "" });
       vi.advanceTimersByTime(700);
       await Promise.resolve();
     });
-    expect(patchDocument).toHaveBeenCalledTimes(1);
+    expect(patchDocument).not.toHaveBeenCalled();
 
-    // 3) revertDocument resolves FIRST -> bumps docEpoch and installs revertedDoc
+    // 3) revertDocument resolves -> the reverted piece is on screen
     await act(async () => {
       resolveRevert(revertedDoc);
       await Promise.resolve();
@@ -250,42 +234,12 @@ describe("WorkshopSessionPage revertTo flush guard and per-doc epoch guard", () 
     });
     expect(editorHarness.latestDoc?.blocks[0]?.text).toBe("Reverted v1 slide");
 
-    // 4) Stale S1 resolves AFTER revert -> ignored, revertedDoc stays intact
-    await act(async () => {
-      resolveStaleSave({ ...initialDoc, blocks: [{ id: "b1", text: "Stale pre-revert edit", author: "user", at: 1 }], updatedAt: 4 });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(editorHarness.latestDoc?.blocks[0]?.text).toBe("Reverted v1 slide");
-
-    // 5) Same race when stale S2 REJECTS after revert -> does not re-queue or retry 5s later
-    await act(async () => {
-      editorHarness.onRevert!("doc-1", "v1");
-      await Promise.resolve();
-    });
-    await act(async () => {
-      editorHarness.onChange!([{ id: "b1", text: "Stale failing edit" }], { caption: "", pinned: "" });
-      vi.advanceTimersByTime(700);
-      await Promise.resolve();
-    });
-    expect(patchDocument).toHaveBeenCalledTimes(2);
-
-    await act(async () => {
-      resolveRevert(revertedDoc);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      rejectSecondStaleSave(new Error("Transient network error"));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    // Advance past the 5000ms retry window: no stale retry fires
+    // 4) Nothing from before or during the revert is sent afterwards either
     await act(async () => {
       vi.advanceTimersByTime(6000);
       await Promise.resolve();
     });
-    expect(patchDocument).toHaveBeenCalledTimes(2);
+    expect(patchDocument).not.toHaveBeenCalled();
     expect(editorHarness.latestDoc?.blocks[0]?.text).toBe("Reverted v1 slide");
   });
 

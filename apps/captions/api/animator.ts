@@ -66,7 +66,7 @@ import { fixPrompt, makePrompt, parseScript } from "./editor/cards/prompts";
 import { SCRIPT_MAX, STILLS, type PlannedCard } from "./editor/cards/state";
 import { answer, macStatus, MAKE_PICTURES, stylePictures, withdraw } from "./editor/cards/step";
 import { escapeUntrusted, UNTRUSTED_BEGIN, UNTRUSTED_END } from "./editor/revise";
-import { DRAFT, editRole, ownerOf, plainWhy, readDraft, readEdit, seesEdit, type EditMeta } from "./editor/store";
+import { DRAFT, editRole, editWorkspacePerms, ownerOf, plainWhy, readDraft, readEdit, seesEdit, type EditMeta } from "./editor/store";
 import { wakeEditorPolls } from "./lib/mac-claude";
 import { FILE_HEADERS, sendFile } from "./lib/send-file";
 import { announce } from "./lib/sync";
@@ -75,7 +75,7 @@ import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { workspacePermissionsOf, workspacesOf } from "./lib/workspaces";
 import { libraryDb } from "./library/db";
 import { enqueueJob } from "./library/jobs";
-import { mayChange } from "./users";
+import { canWorkspaceRoleWrite, mayChange } from "./users";
 
 /**
  * Standalone Animator HTTP routes (`/api/animator`):
@@ -149,7 +149,9 @@ async function authorizeLinkedEdit(
 ): Promise<{ ok: true; edit: EditMeta } | { ok: false; status: 403 | 404; error: string }> {
   const edit = readEdit(link.editId);
   if (!edit) return { ok: false, status: 404, error: "Linked edit not found" };
-  if (!(await editRole(owner, edit)) || !(await seesEdit(owner, edit))) {
+  // linking changes the edit's animations, so a workspace viewer or reviewer may not (the editor routes' rule)
+  const { perms } = await editWorkspacePerms(owner, edit);
+  if (!(await editRole(owner, edit)) || !(await seesEdit(owner, edit)) || (perms && !canWorkspaceRoleWrite(perms.role, "editor"))) {
     return { ok: false, status: 403, error: "You do not have access to this linked edit" };
   }
   return { ok: true, edit };

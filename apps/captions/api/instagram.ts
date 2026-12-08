@@ -4473,15 +4473,12 @@ instagramApp.get("/accounts/:id", async (c) => {
   const user = c.get("user");
   const meta = await ownedAccount(c.req.param("id"), user);
   if (!meta) return c.json({ error: "Not found" }, 404);
-  const posts = (await allMetas()).filter((m) => listedFor(m, user) && accountOwnsPost(meta, m));
+  // a read never writes: the posts are linked to this account in the view only (ingest links and saves them)
+  const posts = (await allMetas())
+    .filter((m) => listedFor(m, user) && accountOwnsPost(meta, m))
+    .map((m) => (m.accountId === meta.id ? m : { ...m, accountId: meta.id }));
   posts.sort((a, b) => (b.takenAt || b.createdAt) - (a.takenAt || a.createdAt));
-  for (const p of posts) {
-    if (p.accountId === meta.id) continue;
-    p.accountId = meta.id;
-    await persist(p);
-  }
   const catalog = mergeLibraryIntoCatalog(await loadCatalog(meta.id), posts);
-  await saveCatalog(meta.id, catalog);
   const snapshots = await loadSnapshots(accountSnapshotsPath(meta.id));
   const library = (await allMetas()).filter((m) => listedFor(m, user));
   const cadence = postingCadence([
@@ -4720,10 +4717,7 @@ instagramApp.get("/:id", async (c) => {
   if (!meta) return c.json({ error: "Not found" }, 404);
   if (!meta.accountId && (meta.creator.id || meta.creator.username)) {
     const acc = await findAccount(user, meta.creator.id, meta.creator.username);
-    if (acc) {
-      meta.accountId = acc.id;
-      await persist(meta);
-    }
+    if (acc) meta.accountId = acc.id;
   }
   return c.json(publicMeta(meta), 200, { "Cache-Control": "no-store" });
 });

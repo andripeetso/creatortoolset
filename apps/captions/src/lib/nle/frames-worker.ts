@@ -231,5 +231,8 @@ scope.onmessage = (ev) => {
   else if (msg.type === "evict") {
     const idx = keptUs.indexOf(msg.us);
     if (idx >= 0) keptUs.splice(idx, 1);
-  } else if (msg.type === "dispose") disposeAll();
+  } else if (msg.type === "dispose") {
+    disposeAll();
+    send({ type: "disposed" });
+  }
 };

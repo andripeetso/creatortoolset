@@ -226,8 +226,11 @@ describe("off-main-thread Web Worker decode path and seamless fallback", () => {
 
     src.dispose();
     expect(fw.sent.at(-1)).toEqual({ type: "dispose" });
-    expect(fw.isTerminated()).toBe(true);
     expect(src.usingWorker).toBe(false);
+    // terminated only once the worker acknowledges the dispose, so its last frames are received and closed first
+    expect(fw.isTerminated()).toBe(false);
+    fw.emit({ type: "disposed" });
+    expect(fw.isTerminated()).toBe(true);
   });
 
   it("falls back to main-thread open when the worker requests fallback or errors, and honors useWorker: false", async () => {
@@ -238,6 +241,7 @@ describe("off-main-thread Web Worker decode path and seamless fallback", () => {
     fw.emit({ type: "fallback" });
     await opening;
     // Main-thread fallback runs (and marks failed in jsdom where VideoDecoder is absent)
+    fw.emit({ type: "disposed" });
     expect(fw.isTerminated()).toBe(true);
     expect(src.usingWorker).toBe(false);
     expect(src.failed).toBe(true);
@@ -278,7 +282,7 @@ describe("off-main-thread Web Worker decode path and seamless fallback", () => {
     src.dispose();
   });
 
-  it("drains and closes already-queued ImageBitmaps arriving after stopWorker", async () => {
+  it("closes ImageBitmaps already queued before the dispose ack, then terminates", async () => {
     const fw = fakeWorker();
     const host: import("./frames").FrameHost = { keep: () => null, maxSide: () => 960, changed: () => {} };
     const src = new FrameSource("http://localhost/api/library/media/e/play", host, { createWorker: () => fw.w });
@@ -287,11 +291,31 @@ describe("off-main-thread Web Worker decode path and seamless fallback", () => {
     await opening;
 
     src.dispose();
-    expect(fw.isTerminated()).toBe(true);
-
-    // Simulate a transferred ImageBitmap message already queued on the main-thread event loop before terminate()
+    // a transferred ImageBitmap the worker sent before it got the dispose: still queued on the main thread
     const closeQueued = vi.fn();
     fw.emit({ type: "frame", us: 120_000, bitmap: { width: 3840, height: 2160, close: closeQueued } as unknown as ImageBitmap });
     expect(closeQueued).toHaveBeenCalledOnce();
+    expect(fw.isTerminated()).toBe(false);
+    fw.emit({ type: "disposed" });
+    expect(fw.isTerminated()).toBe(true);
+  });
+
+  it("terminates a worker that never acknowledges the dispose after a short wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const fw = fakeWorker();
+      const host: import("./frames").FrameHost = { keep: () => null, maxSide: () => 960, changed: () => {} };
+      const src = new FrameSource("http://localhost/api/library/media/f/play", host, { createWorker: () => fw.w });
+      const opening = src.open();
+      fw.emit({ type: "ready", fps: 25, turn: 0, kw: 960, kh: 540 });
+      await opening;
+
+      src.dispose();
+      expect(fw.isTerminated()).toBe(false);
+      vi.advanceTimersByTime(500);
+      expect(fw.isTerminated()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
