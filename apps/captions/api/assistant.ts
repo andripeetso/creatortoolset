@@ -16,7 +16,7 @@ import { env, hasTeam, serverKind } from "./lib/env";
 import { instanceIn, limitFallbacks, MODEL_RE, routeFor, routeForInstance, runFields, type Route } from "./lib/providers";
 import { EFFORTS, type Selection } from "../contracts/providers";
 import { validTimezone } from "../contracts/automations";
-import { adoptKept, adoptMacClaude, dropUnowned, keptOpen, MacClaudeError, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus } from "./lib/mac-claude";
+import { adoptKept, adoptMacClaude, dropUnowned, keptOpen, MacClaudeError, onAdopt, SILENT_MS, streamMacClaude, usageIn, type MacAsk, type MacAskStatus, type MacSession } from "./lib/mac-claude";
 import { announce, onLeave } from "./lib/sync";
 import { dockSkills, skillLines } from "./lib/skills";
 import { slug } from "./lib/workshop/folder";
@@ -331,6 +331,16 @@ interface Chat {
   ledger?: ChatLedger;
   /** Last known lightweight page context (path/timezone/mac) so auto-resumes and edit turns stay scoped. */
   context?: AssistantContext;
+  /** The Claude session its replies keep on the Mac (reopen). */
+  claude?: KeptSession;
+}
+
+/** A chat's Claude session: kept by `instance` on `device`, holding the chat up to `seen` (the last reply it wrote). */
+export interface KeptSession {
+  id: string;
+  instance: string;
+  device: string;
+  seen: string;
 }
 
 const keptContext = (c?: AssistantContext): AssistantContext | undefined =>
@@ -346,6 +356,7 @@ const kept = (c: Omit<Chat, "id" | "messages" | "made">) => ({
   pendingWake: c.pendingWake,
   ledger: c.ledger,
   context: c.context,
+  claude: c.claude,
 });
 
 interface Conv {
@@ -364,6 +375,7 @@ interface Conv {
   pendingWake?: true;
   ledger?: ChatLedger;
   context?: AssistantContext;
+  claude?: KeptSession;
   messages: AssistantMessage[];
   /** One key asked for (ask_secret), account-wide; `turn` is the reply that asked (its chat shows the box). */
   pending?: { env: string; why: string; at: number; turn?: string };
@@ -437,7 +449,7 @@ function archive(username: string, conv: Conv): void {
   // a page this chat asked for goes with it; one another chat asked for waits for that chat
   if (!conv.navigateChat || conv.navigateChat === conv.id) conv.navigate = conv.navigateChat = undefined;
   conv.id = randomUUID();
-  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = conv.ledger = conv.context = undefined;
+  conv.title = conv.task = conv.settled = conv.seen = conv.pinned = conv.snooze = conv.workspace = conv.ai = conv.edit = conv.pendingResume = conv.pendingWake = conv.ledger = conv.context = conv.claude = undefined;
   conv.messages = [];
 }
 
@@ -2060,6 +2072,9 @@ export async function answerWithTools(
     memory?: string;
     /** The person's own skills, a line each (lib/skills.ts skillLines): a dock turn's alone, "" with none on. */
     skills?: string;
+    /** A Claude turn keeps its chat's session on the Mac (reopen): `resume` is the one it reopens, with `prompt` holding only
+     *  what came after it; `full` is the whole chat's prompt, for a fallback provider or a session the Mac no longer has. */
+    session?: { key: string; resume?: string; full: string };
   },
 ): Promise<string> {
   // Claude Code, Codex, Gemini CLI, Grok and Antigravity get Creator Toolset's MCP tools (under a job token for this answer); only Claude
@@ -2070,8 +2085,9 @@ export async function answerWithTools(
   const here = await (workspace ? workspaceScope.run({ id: workspace }, () => guideHere(username)) : guideHere(username));
   const fullGuide = SYSTEM + installGuide + (here ? `\n\n${here}` : "");
 
-  const runOn = async (r: Route): Promise<string> => {
+  const runOn = async (r: Route, text = prompt, session?: { key: string; resume?: string }): Promise<string> => {
     const isClaude = r.instance.driver === "claude";
+    let kept: MacSession | undefined;
     const rToken = hasTools(r) ? (token ??= mintJobToken(username, opts.turn)) : undefined;
     const includeMac = isClaude && (opts.macNote ?? !opts.background);
     let system = !rToken ? NO_TOOLS_SYSTEM + NO_TOOLS_NOTE : includeMac ? fullGuide + MAC_NOTE : fullGuide;
@@ -2082,7 +2098,7 @@ export async function answerWithTools(
     const permissionMode = permPref === "allow" ? "bypassPermissions" : permPref === "auto" ? "auto" : undefined;
     let hadDelta = false;
     try {
-      return await usageIn(workspace, () => streamMacClaude(system + (opts.memory ?? ""), prompt, opts.cancel, (t) => {
+      const answer = await usageIn(workspace, () => streamMacClaude(system + (opts.memory ?? ""), text, opts.cancel, (t) => {
         if (t.length > 0) hadDelta = true;
         touchJobTokens(opts.turn);
         opts.onDelta?.(t);
@@ -2097,8 +2113,11 @@ export async function answerWithTools(
         timeoutMs: ASSISTANT_TIMEOUT_MS,
         // what the reply needs to go on after a restart of the server (onAdopt below)
         keep: { kind: "assistant", username, turn: opts.turn, asks: !!asks, mac: fromMac.has(opts.turn), place: places.get(opts.turn) ?? 0 },
+        ...(session ? { session, onSession: (s: MacSession) => (kept = s) } : {}),
         ...hooksFor(username, opts.turn, asks),
       }));
+      if (kept) keepSession(username, opts.turn, r, kept.id);
+      return answer;
     } catch (e) {
       if (hadDelta) Object.assign(e as object, { __hadDelta: true });
       throw e;
@@ -2108,8 +2127,15 @@ export async function answerWithTools(
   return ended(
     opts.turn,
     (async () => {
+      const s = opts.session;
       try {
-        return await runOn(route);
+        try {
+          return await runOn(route, prompt, s && { key: s.key, ...(s.resume ? { resume: s.resume } : {}) });
+        } catch (e) {
+          // the Mac no longer has the session (another computer, cleared): this turn starts a new one from the whole chat
+          if (!s?.resume || !(e instanceof MacClaudeError) || e.kind !== "gone" || opts.cancel?.aborted) throw e;
+          return await runOn(route, s.full, { key: s.key });
+        }
       } catch (e) {
         // On a usage limit before any text streamed, fail over to the next runnable provider of the same owner before falling back to the delayed CONTINUE timer.
         if (e instanceof MacClaudeError && e.kind === "limit" && !(e as { __hadDelta?: boolean }).__hadDelta && !opts.cancel?.aborted) {
@@ -2126,7 +2152,7 @@ export async function answerWithTools(
             };
             try {
               console.warn(`[assistant] ${route.instance.id} hit its usage limit: trying fallback ${fb.instance.id}`);
-              return await runOn(fbRoute);
+              return await runOn(fbRoute, s?.full ?? prompt);
             } catch (fbErr) {
               if (fbErr instanceof MacClaudeError && fbErr.kind === "limit" && !(fbErr as { __hadDelta?: boolean }).__hadDelta) continue;
               throw fbErr;
@@ -2140,6 +2166,26 @@ export async function answerWithTools(
 }
 
 /** What a reply hears from the Mac's run, the same for a new answer and for one taken up after a restart. */
+/**
+ * The Claude session a turn reopens: its chat's, when the turn runs on the same provider and computer and the chat still
+ * has the reply that session last wrote. `since`: the chat's messages after that reply, which is all the turn is sent.
+ * While another reply in the chat is being written both would write into one session, so the turn starts a new one.
+ */
+export function reopen(kept: KeptSession | undefined, route: Pick<Route, "instance" | "device">, messages: AssistantMessage[], reply: string): { id: string; since: AssistantMessage[] } | undefined {
+  if (!kept || kept.instance !== route.instance.id || kept.device !== route.device) return undefined;
+  const at = messages.findIndex((m) => m.id === kept.seen);
+  if (at < 0 || messages.some((m) => m.status === "thinking" && m.id !== reply)) return undefined;
+  return { id: kept.id, since: messages.slice(at + 1) };
+}
+
+/** A Claude turn's session, kept with its chat for the next turn (reopen). */
+function keepSession(username: string, turn: string, r: Route, id: string): void {
+  const chat = chatWithTurn(username, turn);
+  if (!chat) return;
+  chat.claude = { id, instance: r.instance.id, device: r.device, seen: turn };
+  save(username);
+}
+
 const hooksFor = (username: string, turn: string, onAsk?: (ask: MacAsk) => MacAskStatus) => ({
   // a turn waiting for an approval isn't counted toward its time limit (mac-claude.ts), so its token waits too
   onAsk: onAsk && ((ask: MacAsk) => {
@@ -2223,12 +2269,12 @@ async function turnKnows(username: string, reply: string): Promise<{ memory: str
 }
 
 /** One turn of the dock, told what it knows (above) once that is read. `internal`: automated server turns (directorPass, revisePrompt, auto-resumes) keep MAC_NOTE + MCP tools when supported, while never getting Mac Bash/Edit/Write asks or bypassPermissions. */
-const runTurn = (username: string, replyId: string, route: Route, url: string, prompt: string, knows: ReturnType<typeof turnKnows>, files?: Record<string, string>, internal = false): Promise<void> =>
+const runTurn = (username: string, replyId: string, route: Route, url: string, prompt: string, knows: ReturnType<typeof turnKnows>, files?: Record<string, string>, internal = false, session?: { key: string; resume?: string; full: string }): Promise<void> =>
   runReply(username, replyId, async (run) => {
     const known = await knows;
     // stopped while that was read: nothing is asked of the Mac
     if (run.cancel.aborted) throw new Error("Stopped");
-    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(internal ? { onAsk: undefined, macNote: true } : {}) });
+    return answerWithTools(username, route, url, prompt, { label: "Assistant", turn: replyId, files, ...known, ...run, ...(internal ? { onAsk: undefined, macNote: true } : {}), ...(session ? { session } : {}) });
   });
 
 /** The server restarted under a reply and it could not go on (nothing was running on the Mac yet, or the Mac is gone too). */
@@ -2853,7 +2899,12 @@ function startHeld(
   const keeps = true;
   const ownerChat = chatForList(conv, list);
   const hasReadTool = route.instance.driver === "claude";
-  void runTurn(username, reply.id, route, h.url, promptFor(username, chat, input, keeps, { ledger: ownerChat?.ledger, hasReadTool }), knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal).then(() => {
+  const full = promptFor(username, chat, input, keeps, { ledger: ownerChat?.ledger, hasReadTool });
+  // Claude keeps the chat in a session on the Mac: a turn that reopens it is sent only what came after its last reply
+  const again = hasReadTool ? reopen(ownerChat?.claude, route, chat, reply.id) : undefined;
+  const session = hasReadTool ? { key: ownerChat?.id ?? reply.id, ...(again ? { resume: again.id } : {}), full } : undefined;
+  const prompt = again ? promptFor(username, again.since, input, keeps, { hasReadTool }) : full;
+  void runTurn(username, reply.id, route, h.url, prompt, knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal, session).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
     if (!messageOf(username, reply.id)?.limit?.until) return;
     const ctx = keptContext(h.context);
