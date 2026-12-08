@@ -362,14 +362,14 @@ describe("sorting the clips in a library", () => {
     expect(rollOf(delClip)).toBe("a");
 
     // 7. Deleting a smart A-roll folder itself unfiles clips inside its promoted child folders
-    d().exec(`
-      INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES
-        ('col_a_temp', 'lib_r', NULL, 'A-roll Temp', 'smart', '{"roll":"a"}', 0, 'ana'),
-        ('col_a_temp_child', 'lib_r', 'col_a_temp', 'Child Shoot', 'manual', NULL, 0, 'ana');
-    `);
+    d()
+      .prepare(
+        "INSERT INTO collections (id, library_id, parent_id, name, kind, query, created_at, created_by) VALUES ('col_a_temp_child', 'lib_r', ?, 'Child Shoot', 'manual', NULL, 0, 'ana')",
+      )
+      .run(aroll);
     const childClip = clip("video", probe(12, false), "col_a_temp_child");
     expect(rollOf(childClip)).toBe("a");
-    const delSmart = await app.request("/api/library/lib_r/collections/col_a_temp", { method: "DELETE" });
+    const delSmart = await app.request(`/api/library/lib_r/collections/${aroll}`, { method: "DELETE" });
     expect(delSmart.status).toBe(200);
     expect(rollOf(childClip)).toBe("b");
   });

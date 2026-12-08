@@ -1,8 +1,8 @@
-import { createRequire } from "node:module";
+import module from "node:module";
 import { describe, expect, it } from "vitest";
 import { isMissingBrowserError, VERIFIED_PLAYWRIGHT_VERSION } from "./playwright-error";
 
-const require = createRequire(import.meta.url);
+const require = module.createRequire(import.meta.url);
 
 describe("isMissingBrowserError", () => {
   it("matches Playwright missing-browser error messages", () => {

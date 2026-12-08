@@ -552,7 +552,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       { tempDir: parts, durationS: total, signal },
     );
     const postMixGainDb = !heard && sfx && hasActiveMusicBed(a2Tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
-    const mix = `${masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb }).filter};[a]atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS[a_out]`;
+    const mix = `${masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb }).filter};[a]asetpts=PTS-STARTPTS,apad=whole_dur=${total.toFixed(6)},atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS[a_out]`;
     // the B-roll's inputs come after the joined shots (0) and the mixed sound (A2 + A3)
     const v2First = 1 + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
     const v2 = v2OverlayFilter(tl, files, v2First);
