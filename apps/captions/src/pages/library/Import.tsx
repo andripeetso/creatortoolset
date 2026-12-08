@@ -56,13 +56,15 @@ export async function sourceRowsHere(workspace?: string): Promise<string[]> {
 }
 
 /**
- * The Source media rows here (`rows`: copies go under the first) and every folder a file added from this Mac is used
+ * The Source media rows here (`rows`: the connected ones, copies go under the first) and every folder a file added from this Mac is used
  * where it is from (`inPlace`): those rows and the folders allowed on this Mac in its open panel (Allow folder, Settings
  * → Folders' Allowed folders). A drop or a pick (a card, Downloads) is not one of them: its files are copied.
  */
 export async function readFoldersHere(workspace?: string, copyImports = false): Promise<{ rows: string[]; inPlace: string[]; readGiven: boolean }> {
-  const [rows, mac] = await Promise.all([sourceRowsHere(workspace), copyImports ? Promise.resolve(null) : macReadFolders()]);
-  return { rows, inPlace: [...rows, ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
+  const [folders, mac] = await Promise.all([sourceFoldersHere(workspace), copyImports ? Promise.resolve(null) : macReadFolders()]);
+  // a Media folder whose drive is unplugged (or gone) can't take a copy: copies go to the next one, or one chosen now
+  const rows = folders.filter((f) => f.folderState !== "disk_away" && f.folderState !== "not_found").map((f) => f.origin.path);
+  return { rows, inPlace: [...folders.map((f) => f.origin.path), ...(mac?.reads ?? [])], readGiven: !!mac?.readGiven };
 }
 
 /**
