@@ -908,9 +908,9 @@ fn raw_frames_taken_from_the_cache_come_out_rotated() {
             assert_eq!(f.to_rgba8()[..4], [i as u8, 0, 0, 255], "intra {intra} frame {i}");
         }
         // left to the caller, the turn is not done: frame 3 comes as decoded, then turned on request
-        let (f, turns) = c.frame_late_unturned(&s, 3000, None).expect("frame");
-        assert_eq!((f.width, f.height, turns), (2, 1, 1), "intra {intra}");
-        assert_eq!((c.frame(&s, 3000).expect("frame").width, turns), (1, 1), "intra {intra}");
+        let (f, display) = c.frame_late_unturned(&s, 3000, None).expect("frame");
+        assert_eq!((f.width, f.height, display.crop, display.turns), (2, 1, None, 1), "intra {intra}");
+        assert_eq!((c.frame(&s, 3000).expect("frame").width, display.turns), (1, 1), "intra {intra}");
     }
 }
 
@@ -961,6 +961,42 @@ fn crop_and_rotation_compose_on_raw_frames() {
     let c = GopCache::new(None).with_crop(Some(Region { x: 2, y: 0, w: 2, h: 2 })).with_rotation(1);
     let f = c.frame(&s, 4_000).expect("frame");
     assert!((0..2).all(|x| (0..2).all(|y| px(&f, x, y) == [255; 4])));
+}
+
+/// `frame_late_unturned` leaves both clean-aperture crop and display rotation to the GPU caller
+/// when the cached frame is raw, matches CPU `frame()` when applied, and never double-applies
+/// after a CPU `frame()` finishes the cache entry.
+#[test]
+fn unturned_defers_clean_aperture_crop_and_rotation_with_cpu_parity() {
+    let region = Region { x: 0, y: 0, w: 2, h: 2 };
+    for intra in [false, true] {
+        let s = Wide(samples(30, 30, 0, intra), 4, 2);
+        let c = GopCache::new(None).with_crop(Some(region)).with_rotation(1);
+
+        // GPU path gets raw 4×2 frame plus deferred DisplayTransform (no CPU crop or turn yet).
+        let (raw, display) = c.frame_late_unturned(&s, 3000, None).expect("unturned frame");
+        assert_eq!((raw.width, raw.height), (4, 2), "intra {intra}");
+        assert_eq!(display, filmcraft_media::DisplayTransform { crop: Some(region), turns: 1 }, "intra {intra}");
+
+        // Applying DisplayTransform matches CPU fallback `frame()` pixel-for-pixel.
+        let manual = raw.cropped(display.crop.expect("crop")).rotated(display.turns);
+        let cpu = c.frame(&s, 3000).expect("cpu frame");
+        assert_eq!((manual.width, manual.height), (cpu.width, cpu.height), "intra {intra}");
+        assert_eq!(manual.to_rgba8(), cpu.to_rgba8(), "intra {intra}");
+
+        // Once CPU `frame()` finished and replaced the cache entry, `frame_late_unturned` returns
+        // the finished frame with an empty DisplayTransform (no double crop or turn).
+        let (done, after) = c.frame_late_unturned(&s, 3000, None).expect("finished unturned");
+        assert_eq!((done.width, done.height), (2, 2), "intra {intra}");
+        assert_eq!(after, filmcraft_media::DisplayTransform::default(), "intra {intra}");
+    }
+
+    // A full-frame clean aperture collapses to `crop: None` while keeping rotation.
+    let s = Wide(samples(30, 30, 0, false), 4, 2);
+    let c = GopCache::new(None).with_crop(Some(Region { x: 0, y: 0, w: 4, h: 2 })).with_rotation(3);
+    let (raw, display) = c.frame_late_unturned(&s, 2000, None).expect("full-frame crop");
+    assert_eq!((raw.width, raw.height), (4, 2));
+    assert_eq!(display, filmcraft_media::DisplayTransform { crop: None, turns: 3 });
 }
 
 /// #3467: a raw frame decoded as a draft is still a draft once finished, and no exact request is

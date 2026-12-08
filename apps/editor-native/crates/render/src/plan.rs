@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use filmcraft_frame::VideoFrame;
+use filmcraft_frame::{Region, VideoFrame};
 use filmcraft_geom::Affine;
 use filmcraft_media::FrameRequest;
 use filmcraft_project::{ItemId, ItemKind, Project, Sequence, TrackItem};
@@ -36,8 +36,11 @@ const MAX_PLAN_LAYERS: usize = 4096;
 #[derive(Clone)]
 pub struct PlanLayer {
     pub frame: Arc<VideoFrame>,
-    /// Maps frame pixels (0..w, 0..h) to output pixels — or, with [`fx`](Self::fx), working-image
-    /// pixels (0..fx.size).
+    /// Optional clean-aperture crop in `frame` coordinates (None: the whole frame). Applied before
+    /// [`fx`](Self::fx) (when effects run) and before [`matrix`](Self::matrix).
+    pub crop: Option<Region>,
+    /// Maps frame pixels (0..w, 0..h) — or cropped pixels when [`crop`](Self::crop) is set, or
+    /// working-image pixels (0..fx.size) when [`fx`](Self::fx) is set — to output pixels.
     pub matrix: Affine,
     pub opacity: f32,
     /// How the layer combines with what is under it ([`crate::blend::composite`]).
@@ -68,14 +71,18 @@ pub struct LayerFx {
 impl PlanLayer {
     /// A layer drawing `frame` directly.
     pub fn new(frame: Arc<VideoFrame>, matrix: Affine, opacity: f32, blend: Blend) -> Self {
-        Self { frame, matrix, opacity, blend, fx: None, input: None }
+        Self { frame, crop: None, matrix, opacity, blend, fx: None, input: None }
     }
 
-    /// Size of the picture the matrix places: the working image with effects, else the frame.
+    /// Size of the picture the matrix places: the working image with effects, else the cropped
+    /// (or full) frame.
     pub fn size(&self) -> (u32, u32) {
         match &self.fx {
             Some(fx) => fx.size,
-            None => (self.frame.width, self.frame.height),
+            None => match self.crop.and_then(|r| self.frame.crop_region(r)) {
+                Some(r) => (r.w as u32, r.h as u32),
+                None => (self.frame.width, self.frame.height),
+            },
         }
     }
 }
@@ -583,10 +590,20 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
         let want = (lin * opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
         let time = crate::video_source_time(item, t, src.info().frame_rate());
-        // The GPU turns the frame as decoded, the container's display rotation folded into the
-        // layer's matrix or its effect stage: turning a 4K frame on the CPU is too slow to play (#3467).
-        let Ok((frame, turns)) = src.video_frame_unturned(FrameRequest { time, scale: want }) else { return };
-        let upright = |f: &VideoFrame| if turns % 2 == 1 { (f.height, f.width) } else { (f.width, f.height) };
+        // The GPU crops and turns the frame as decoded, folding the container's clean aperture and
+        // display rotation into the layer's sampling and placement: cropping or turning a 4K frame
+        // on the CPU is too slow to play (#3467).
+        let Ok((frame, display)) = src.video_frame_unturned(FrameRequest { time, scale: want }) else { return };
+        let crop = display.crop.and_then(|r| frame.crop_region(r));
+        let turns = display.turns;
+        let cropped_size = |f: &VideoFrame| match crop {
+            Some(r) => (r.w as u32, r.h as u32),
+            None => (f.width, f.height),
+        };
+        let upright = |f: &VideoFrame| {
+            let (w, h) = cropped_size(f);
+            if turns % 2 == 1 { (h, w) } else { (w, h) }
+        };
         let cs = crate::colorman::source_space(project, item.item, &frame);
         // HDR and wide-gamut media on a Rec. 709 sequence is converted on the GPU too (#965); log
         // media and other pipelines are converted on the CPU (below), and so are blended
@@ -622,7 +639,7 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                     .then_apply(&motion)
                     .then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
                 let fx = LayerFx { size: (lw as u32, lh as u32), decimation: n as u32, turns, ops };
-                out.push(PlanLayer { frame, matrix: m, opacity: op * extra_opacity, blend: bl, fx: Some(Arc::new(fx)), input });
+                out.push(PlanLayer { frame, crop, matrix: m, opacity: op * extra_opacity, blend: bl, fx: Some(Arc::new(fx)), input });
                 return;
             }
         } else if plain {
@@ -630,17 +647,18 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
             // drawn instead of the full picture (a quarter at 1/2, a sixteenth at 1/4 of the
             // upload and sampling). The mean is taken over Y'CbCr codes, not linear light as
             // the shader's supersampling does, so this stays limited to the opt-in draft mode.
-            let n = if filmcraft_media::cancel::draft() { crate::decimation(upright(&frame).0 as f32, size.0 as f32 * want) } else { 1 };
+            let n = if filmcraft_media::cancel::draft() && crop.is_none() { crate::decimation(upright(&frame).0 as f32, size.0 as f32 * want) } else { 1 };
             let frame = match frame.box_decimated(n) {
                 Some(small) => Arc::new(small),
                 None => frame,
             };
+            let (cw, ch) = cropped_size(&frame);
             let px_scale = upright(&frame).0 as f64 / size.0.max(1) as f64;
             let m = Affine::scale(opts.scale as f64, opts.scale as f64)
                 .then_apply(&motion)
                 .then_apply(&Affine::scale(1.0 / px_scale, 1.0 / px_scale))
-                .then_apply(&quarter_turns(turns, frame.width as f64, frame.height as f64));
-            out.push(PlanLayer { input, ..PlanLayer::new(frame, m, op * extra_opacity, bl) });
+                .then_apply(&quarter_turns(turns, cw as f64, ch as f64));
+            out.push(PlanLayer { crop, input, ..PlanLayer::new(frame, m, op * extra_opacity, bl) });
             return;
         }
     }
@@ -674,7 +692,26 @@ pub fn effect_image(frame: &VideoFrame, fx: &LayerFx) -> crate::Image {
 
 /// [`effect_image`] of a colour-managed layer ([`PlanLayer::input`]).
 pub fn effect_image_with(frame: &VideoFrame, fx: &LayerFx, input: Option<&filmcraft_color::InputTransform>) -> crate::Image {
-    let mut img = turned(linear_image(frame, fx.decimation.max(1) as usize, input), fx.turns);
+    effect_image_cropped(frame, None, fx, input)
+}
+
+/// [`effect_image_with`] with an optional clean-aperture crop ([`PlanLayer::crop`]) applied
+/// before decimation and rotation.
+pub fn effect_image_cropped(
+    frame: &VideoFrame,
+    crop: Option<Region>,
+    fx: &LayerFx,
+    input: Option<&filmcraft_color::InputTransform>,
+) -> crate::Image {
+    let cropped;
+    let src = match crop.and_then(|r| frame.crop_region(r)) {
+        Some(r) => {
+            cropped = frame.cropped(r);
+            &cropped
+        }
+        None => frame,
+    };
+    let mut img = turned(linear_image(src, fx.decimation.max(1) as usize, input), fx.turns);
     for op in &fx.ops {
         op.apply(&mut img);
     }
@@ -751,8 +788,11 @@ fn execute_layers(canvas: &mut crate::Image, layers: &[PlanLayer]) {
     let (width, height) = (canvas.w, canvas.h);
     for l in layers {
         let src = match &l.fx {
-            Some(fx) => effect_image_with(&l.frame, fx, l.input.as_deref()),
-            None => linear_image(&l.frame, 1, l.input.as_deref()),
+            Some(fx) => effect_image_cropped(&l.frame, l.crop, fx, l.input.as_deref()),
+            None => match l.crop.and_then(|r| l.frame.crop_region(r)) {
+                Some(r) => linear_image(&l.frame.cropped(r), 1, l.input.as_deref()),
+                None => linear_image(&l.frame, 1, l.input.as_deref()),
+            },
         };
         let placed = if l.matrix == Affine::scale(width as f64, height as f64) && src.w == 1 && src.h == 1 {
             crate::Image::filled(width, height, src.get(0, 0))
@@ -784,6 +824,44 @@ mod tests {
             let frame24 = VideoFrame::rgba_f32(3, 2, (0..24).map(|i| i as f32).collect()).rotated(q);
             let filmcraft_frame::PixelData::RgbaF32(px) = &frame24.data else { panic!("rgba f32") };
             assert_eq!((img.w as u32, img.h as u32, &img.px[..]), (frame24.width, frame24.height, &px[..]), "q = {q}");
+        }
+    }
+
+    #[test]
+    fn clean_aperture_crop_and_quarter_turns_match_cpu_cropped_rotated() {
+        // 6×5 frame with bright red overscan border outside the 3×2 clean aperture at (2, 1)
+        let (fw, fh) = (6usize, 5usize);
+        let crop = Region { x: 2, y: 1, w: 3, h: 2 };
+        let mut px = Vec::with_capacity(fw * fh * 4);
+        for y in 0..fh {
+            for x in 0..fw {
+                let inside = x >= crop.x && x < crop.x + crop.w && y >= crop.y && y < crop.y + crop.h;
+                if inside {
+                    px.extend_from_slice(&[(x - crop.x + 1) as f32 / 8.0, (y - crop.y + 1) as f32 / 8.0, 0.25, 1.0]);
+                } else {
+                    px.extend_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        let frame = Arc::new(VideoFrame::rgba_f32(fw as u32, fh as u32, px));
+        let plain_layer = PlanLayer { crop: Some(crop), ..PlanLayer::new(frame.clone(), Affine::IDENTITY, 1.0, Blend::Normal) };
+        assert_eq!(plain_layer.size(), (3, 2));
+
+        for q in 0..4u8 {
+            let upright = Arc::new(frame.cropped(crop).rotated(q));
+            let (w, h) = (upright.width as usize, upright.height as usize);
+            let want = execute_cpu(&FramePlan::Layers { width: w, height: h, layers: vec![PlanLayer::new(upright, Affine::IDENTITY, 1.0, Blend::Normal)] });
+            let m = quarter_turns(q, crop.w as f64, crop.h as f64);
+            let got = execute_cpu(&FramePlan::Layers {
+                width: w,
+                height: h,
+                layers: vec![PlanLayer { crop: Some(crop), ..PlanLayer::new(frame.clone(), m, 1.0, Blend::Normal) }],
+            });
+            assert_eq!(got.px, want.px, "plain crop + turn q = {q}");
+
+            let fx = LayerFx { size: (w as u32, h as u32), decimation: 1, turns: q, ops: Vec::new() };
+            let got_fx = effect_image_cropped(&frame, Some(crop), &fx, None);
+            assert_eq!((got_fx.w, got_fx.h, &got_fx.px), (want.w, want.h, &want.px), "fx crop + turn q = {q}");
         }
     }
 

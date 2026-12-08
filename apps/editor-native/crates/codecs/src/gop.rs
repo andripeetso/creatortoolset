@@ -851,14 +851,24 @@ impl GopCache {
         }
     }
 
-    /// [`Self::frame_late`] leaving the display rotation to the caller: the frame comes with the
-    /// clockwise quarter turns still to apply (0 when it is already upright). The GPU compositor
-    /// folds them into the layer's placement for free, where turning a 4K frame on the CPU at
-    /// every frame of playback is too slow (#3467).
-    pub fn frame_late_unturned(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<(Arc<VideoFrame>, u8)> {
+    /// [`Self::frame_late`] leaving the clean aperture and display rotation to the caller: the
+    /// frame comes with the [`filmcraft_media::DisplayTransform`] still to apply (empty when the
+    /// cached frame is already finished). The GPU compositor folds both into the layer's sampling
+    /// and placement for free, where cropping and turning a 4K frame on the CPU at every frame of
+    /// playback is too slow (#3467).
+    pub fn frame_late_unturned(
+        &self,
+        s: &dyn VideoSamples,
+        target: i64,
+        late_before: Option<i64>,
+    ) -> crate::Result<(Arc<VideoFrame>, filmcraft_media::DisplayTransform)> {
         let r = self.frame_late_locked(s, target, late_before).map(|t| {
-            // shortcut: a clean aperture is still cut and turned on the CPU; rare outside camera files
-            if !t.raw || self.crop.is_some() { (self.finished(t), 0) } else { (t.frame, self.rotation) }
+            if !t.raw {
+                (t.frame, filmcraft_media::DisplayTransform::default())
+            } else {
+                let crop = self.crop.and_then(|r| t.frame.crop_region(r));
+                (t.frame, filmcraft_media::DisplayTransform { crop, turns: self.rotation })
+            }
         });
         self.after_request();
         r
@@ -1074,7 +1084,7 @@ impl GopCache {
             st.spare.push(dec);
         }
         // cached raw: the request that takes a frame crops and turns it off the lock, or leaves
-        // the turn to the GPU (`frame_late_unturned`)
+        // the crop and turn to the GPU (`frame_late_unturned`)
         // what this decode produced, kept apart from the cache: a concurrent request can move the pin and
         // have the cache evict this frame before it is read back
         let mut mine: Option<Taken> = None;

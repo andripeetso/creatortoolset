@@ -510,9 +510,9 @@ impl MediaSource for Mp4Source {
         Ok(f)
     }
 
-    /// The frame as decoded, with the display matrix's rotation left to the caller (#3467). The
-    /// time lookup is `video_at`'s.
-    fn video_frame_unturned(&self, req: FrameRequest) -> Result<(Arc<VideoFrame>, u8), MediaError> {
+    /// The frame as decoded, with the clean aperture and display matrix's rotation left to the
+    /// caller (#3467). The time lookup is `video_at`'s.
+    fn video_frame_unturned(&self, req: FrameRequest) -> Result<(Arc<VideoFrame>, filmcraft_media::DisplayTransform), MediaError> {
         let ti = self.vtrack.ok_or_else(|| CodecError::Unsupported("no video".into()))?;
         let t = req.time.max(Tick::ZERO);
         let ts = self.file.tracks[ti].timescale as i64;

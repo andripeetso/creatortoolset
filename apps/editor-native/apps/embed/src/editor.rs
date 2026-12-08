@@ -1,9 +1,11 @@
 //! One editor that draws into a surface its host made: what eframe's window loop does for the desktop app, driven by the
 //! host's events and frames instead.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu::{RenderState, RendererOptions, ScreenDescriptor, WgpuConfiguration, WgpuSetup};
@@ -16,6 +18,94 @@ use serde_json::json;
 
 use crate::input::{HostEvent, Translator};
 use filmcraft::{control_server, host};
+
+/// Cap each single `wait_timeout` slice so huge delays cannot overflow platform `timespec` limits.
+const MAX_TIMER_WAIT: Duration = Duration::from_secs(3600);
+
+struct TimerState {
+    deadlines: BinaryHeap<Reverse<Instant>>,
+    closed: bool,
+}
+
+/// Cloneable handle that schedules delayed repaints onto [`WakeTimer`]'s background thread.
+#[derive(Clone)]
+struct WakeHandle {
+    shared: Arc<(Mutex<TimerState>, Condvar)>,
+}
+
+impl WakeHandle {
+    /// Schedules a wake after `delay`. Overflowing delays (e.g. `Duration::MAX`) are ignored.
+    fn schedule(&self, delay: Duration) {
+        let Some(deadline) = Instant::now().checked_add(delay) else { return };
+        let (lock, condvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        let earlier = state.deadlines.peek().is_none_or(|&Reverse(earliest)| deadline < earliest);
+        state.deadlines.push(Reverse(deadline));
+        if earlier {
+            condvar.notify_one();
+        }
+    }
+}
+
+/// Single reusable background timer-heap thread (`embed-wake`) that shuts down cleanly on drop.
+struct WakeTimer {
+    shared: Arc<(Mutex<TimerState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WakeTimer {
+    fn new(wake: Arc<dyn Fn() + Send + Sync>) -> (Self, WakeHandle) {
+        let shared = Arc::new((Mutex::new(TimerState { deadlines: BinaryHeap::new(), closed: false }), Condvar::new()));
+        let bg = Arc::clone(&shared);
+        let thread = std::thread::Builder::new().name("embed-wake".into()).spawn(move || run_wake_timer(bg, wake)).ok();
+        let handle = WakeHandle { shared: Arc::clone(&shared) };
+        (Self { shared, thread }, handle)
+    }
+}
+
+impl Drop for WakeTimer {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state.deadlines.clear();
+        }
+        condvar.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_wake_timer(shared: Arc<(Mutex<TimerState>, Condvar)>, wake: Arc<dyn Fn() + Send + Sync>) {
+    let (lock, condvar) = &*shared;
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if state.closed {
+            break;
+        }
+        let Some(&Reverse(next)) = state.deadlines.peek() else {
+            state = condvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        let now = Instant::now();
+        if next > now {
+            let wait = next.saturating_duration_since(now).min(MAX_TIMER_WAIT);
+            (state, _) = condvar.wait_timeout(state, wait).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        while state.deadlines.peek().is_some_and(|&Reverse(d)| d <= now) {
+            state.deadlines.pop();
+        }
+        drop(state);
+        wake();
+        state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
 
 /// `fc_embed_create`'s `config_json`.
 #[derive(Debug, Deserialize)]
@@ -86,6 +176,8 @@ pub struct Editor {
     clipboard: Option<arboard::Clipboard>,
     /// Ends the control server with the editor, so a host can close one editor and start another.
     _control: Option<control_server::StopServer>,
+    /// Stops and joins the reusable delayed-repaint timer thread when the editor closes.
+    _wake_timer: WakeTimer,
 }
 
 impl Editor {
@@ -106,7 +198,8 @@ impl Editor {
         // no OS windows of its own: a panel that floats does so inside the view
         filmcraft_ui_egui::framework::install_headless(&ctx);
         filmcraft_ui_egui::install_ime_reset_callbacks(&ctx);
-        let waker = Arc::new(wake);
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (wake_timer, wake_handle) = WakeTimer::new(Arc::clone(&waker));
         let ui_thread = std::thread::current().id();
         let in_frame = Arc::new(AtomicBool::new(false));
         let framing = Arc::clone(&in_frame);
@@ -124,12 +217,7 @@ impl Editor {
             if from_ui && framing.load(Ordering::Relaxed) {
                 return;
             }
-            // shortcut: a thread per delayed request made between frames; a timer wheel if that ever shows in a profile
-            let waker = Arc::clone(&waker);
-            let _ = std::thread::Builder::new().name("embed-wake".into()).spawn(move || {
-                std::thread::sleep(info.delay);
-                waker();
-            });
+            wake_handle.schedule(info.delay);
         });
 
         let mut app = FilmcraftApp::new(Session::default());
@@ -183,6 +271,7 @@ impl Editor {
             hidden: hiding,
             clipboard: arboard::Clipboard::new().ok(),
             _control: control,
+            _wake_timer: wake_timer,
         };
         editor.configure();
         Ok(editor)
@@ -430,3 +519,96 @@ fn cursor(icon: egui::CursorIcon) -> &'static str {
         _ => "default",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    use super::WakeTimer;
+
+    #[test]
+    fn earlier_deadline_preempts_later_deadline_in_order() {
+        let (tx, rx) = mpsc::channel();
+        let (_timer, handle) = WakeTimer::new(Arc::new(move || {
+            let _ = tx.send(Instant::now());
+        }));
+        let start = Instant::now();
+        // Schedule the later deadline first, then a much earlier deadline.
+        handle.schedule(Duration::from_millis(120));
+        handle.schedule(Duration::from_millis(20));
+
+        let first = rx.recv_timeout(Duration::from_secs(2)).expect("first wake");
+        let second = rx.recv_timeout(Duration::from_secs(2)).expect("second wake");
+        assert!(first >= start + Duration::from_millis(15), "first fired too early: {:?}", first - start);
+        assert!(first < start + Duration::from_millis(95), "earlier deadline must preempt later one: {:?}", first - start);
+        assert!(second >= start + Duration::from_millis(105), "second fired too early: {:?}", second - start);
+        assert!(second > first, "deadlines fire in chronological order");
+    }
+
+    #[test]
+    fn repeated_delayed_requests_reuse_single_background_thread() {
+        let threads: Arc<Mutex<HashSet<ThreadId>>> = Arc::default();
+        let seen = Arc::clone(&threads);
+        let (tx, rx) = mpsc::channel();
+        let (_timer, handle) = WakeTimer::new(Arc::new(move || {
+            seen.lock().unwrap().insert(std::thread::current().id());
+            let _ = tx.send(());
+        }));
+        let caller = std::thread::current().id();
+        for _ in 0..8 {
+            handle.schedule(Duration::from_millis(5));
+            rx.recv_timeout(Duration::from_secs(2)).expect("wake");
+        }
+        let ids = threads.lock().unwrap();
+        assert_eq!(ids.len(), 1, "all delayed wakes must run on one reusable background thread");
+        assert!(!ids.contains(&caller), "wakes run on the background timer thread, not the caller");
+    }
+
+    #[test]
+    fn drop_cancels_pending_timers_and_joins_promptly() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&count);
+        let (timer, handle) = WakeTimer::new(Arc::new(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+        }));
+        handle.schedule(Duration::from_secs(60));
+        handle.schedule(Duration::MAX);
+
+        let drop_start = Instant::now();
+        drop(timer);
+        assert!(drop_start.elapsed() < Duration::from_millis(500), "drop must wake and join immediately");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "cancelled future timers must not fire");
+
+        // Scheduling through a cloned handle after drop is a safe no-op.
+        handle.schedule(Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reentrant_schedule_from_wake_callback_does_not_deadlock() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let slot: Arc<Mutex<Option<super::WakeHandle>>> = Arc::default();
+        let slot_cb = Arc::clone(&slot);
+        let hits = Arc::clone(&count);
+        let (_timer, handle) = WakeTimer::new(Arc::new(move || {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1
+                && let Some(h) = slot_cb.lock().unwrap().as_ref()
+            {
+                h.schedule(Duration::from_millis(10));
+            } else {
+                let _ = tx.send(n);
+            }
+        }));
+        *slot.lock().unwrap() = Some(handle.clone());
+        handle.schedule(Duration::from_millis(5));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).expect("second wake"), 2);
+    }
+}
+

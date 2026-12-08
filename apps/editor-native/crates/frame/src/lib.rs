@@ -184,11 +184,10 @@ impl VideoFrame {
         Some(VideoFrame { width: ow as u32, height: oh as u32, data, color: self.color, par: self.par, pts: self.pts })
     }
 
-    /// The part of the frame inside `region` (a container's clean aperture). The region is clipped
-    /// to the frame; on Y'CbCr frames its corner is moved up / left onto the chroma grid (at most
-    /// one sample, keeping its size where the frame allows), so chroma is cut where luma is. An empty
-    /// region, or one covering the whole frame, leaves the frame as it is.
-    pub fn cropped(&self, region: Region) -> VideoFrame {
+    /// The effective clean-aperture rectangle [`Self::cropped`] applies to this frame: clipped to
+    /// the frame and aligned up/left onto the chroma grid (on Y'CbCr frames), or `None` when empty
+    /// or covering the whole frame.
+    pub fn crop_region(&self, region: Region) -> Option<Region> {
         let (w, h) = (self.width as usize, self.height as usize);
         let (sx, sy) = match &self.data {
             PixelData::Yuv8 { chroma, .. } | PixelData::Yuv16 { chroma, .. } => chroma.shifts(),
@@ -197,19 +196,38 @@ impl VideoFrame {
         let (mx, my) = ((1usize << sx) - 1, (1usize << sy) - 1);
         let (x, y) = (region.x.min(w) & !mx, region.y.min(h) & !my);
         let r = Region { x, y, w: region.w, h: region.h }.clip(w, h);
-        if r.w == 0 || r.h == 0 || (r.w == w && r.h == h) {
-            return self.clone();
-        }
-        let chroma_rect = |cw: usize, ch: usize| {
-            (r.x >> sx, r.y >> sy, r.w.div_ceil(1 << sx).min(cw - (r.x >> sx).min(cw)), r.h.div_ceil(1 << sy).min(ch - (r.y >> sy).min(ch)))
+        if r.w == 0 || r.h == 0 || (r.w == w && r.h == h) { None } else { Some(r) }
+    }
+
+    /// Chroma-plane sub-rectangle matching an aligned luma crop `r` (from [`Self::crop_region`]).
+    /// For RGBA frames, returns `r` unchanged.
+    pub fn chroma_crop(&self, r: Region) -> Region {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (sx, sy) = match &self.data {
+            PixelData::Yuv8 { chroma, .. } | PixelData::Yuv16 { chroma, .. } => chroma.shifts(),
+            PixelData::Rgba8(_) | PixelData::RgbaF32(_) => return r,
         };
+        let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
+        let (cx, cy) = (r.x >> sx, r.y >> sy);
+        Region { x: cx, y: cy, w: r.w.div_ceil(1 << sx).min(cw - cx.min(cw)), h: r.h.div_ceil(1 << sy).min(ch - cy.min(ch)) }
+    }
+
+    /// The part of the frame inside `region` (a container's clean aperture). The region is clipped
+    /// to the frame; on Y'CbCr frames its corner is moved up / left onto the chroma grid (at most
+    /// one sample, keeping its size where the frame allows), so chroma is cut where luma is. An empty
+    /// region, or one covering the whole frame, leaves the frame as it is.
+    pub fn cropped(&self, region: Region) -> VideoFrame {
+        let Some(r) = self.crop_region(region) else {
+            return self.clone();
+        };
+        let (w, h) = (self.width as usize, self.height as usize);
+        let c = self.chroma_crop(r);
         let data = match &self.data {
             PixelData::Rgba8(d) => PixelData::Rgba8(Arc::new(crop_plane(d, w, h, 4, r))),
             PixelData::RgbaF32(d) => PixelData::RgbaF32(Arc::new(crop_plane(d, w, h, 4, r))),
             PixelData::Yuv8 { planes, chroma, alpha } => {
+                let (sx, sy) = chroma.shifts();
                 let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
-                let (cx, cy, cr_w, cr_h) = chroma_rect(cw, ch);
-                let c = Region { x: cx, y: cy, w: cr_w, h: cr_h };
                 PixelData::Yuv8 {
                     planes: [
                         Arc::new(crop_plane(&planes[0], w, h, 1, r)),
@@ -221,9 +239,8 @@ impl VideoFrame {
                 }
             }
             PixelData::Yuv16 { planes, chroma, bits, alpha } => {
+                let (sx, sy) = chroma.shifts();
                 let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
-                let (cx, cy, cr_w, cr_h) = chroma_rect(cw, ch);
-                let c = Region { x: cx, y: cy, w: cr_w, h: cr_h };
                 PixelData::Yuv16 {
                     planes: [
                         Arc::new(crop_plane(&planes[0], w, h, 1, r)),

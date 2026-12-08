@@ -241,15 +241,25 @@ impl FrameRequest {
     }
 }
 
+/// Container display geometry still to apply to a raw decoded frame: clean-aperture crop (in
+/// stored picture coordinates) followed by clockwise quarter turns (`0..4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayTransform {
+    /// Clean aperture to cut from the stored picture before rotation (`None`: the whole frame).
+    pub crop: Option<filmcraft_frame::Region>,
+    /// Clockwise quarter turns (`0..4`) to apply after `crop`.
+    pub turns: u8,
+}
+
 pub trait MediaSource: Send + Sync {
     fn info(&self) -> &MediaInfo;
     /// The frame displayed at media time `req.time`.
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>>;
-    /// Like [`video_frame`](Self::video_frame), but a source may leave the container's display
-    /// rotation to the caller: the frame comes with the clockwise quarter turns still to apply
-    /// to it (0: upright, as `video_frame` returns it).
-    fn video_frame_unturned(&self, req: FrameRequest) -> Result<(Arc<VideoFrame>, u8)> {
-        self.video_frame(req).map(|f| (f, 0))
+    /// Like [`video_frame`](Self::video_frame), but a source may leave the container's clean
+    /// aperture and display rotation to the caller: the frame comes with the [`DisplayTransform`]
+    /// still to apply to it (default: no crop and 0 turns, as `video_frame` returns it).
+    fn video_frame_unturned(&self, req: FrameRequest) -> Result<(Arc<VideoFrame>, DisplayTransform)> {
+        self.video_frame(req).map(|f| (f, DisplayTransform::default()))
     }
     /// `frames` audio frames starting at sample index `start` (at `sample_rate`, media time).
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer>;

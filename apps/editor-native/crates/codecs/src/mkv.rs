@@ -645,8 +645,9 @@ impl MediaSource for MkvSource {
         Ok(self.video.frame_late(&MkvVideo { src: self, track: ti }, target, late)?)
     }
 
-    /// The frame as decoded, with the track's display rotation left to the caller (#3467).
-    fn video_frame_unturned(&self, req: FrameRequest) -> Result<(Arc<VideoFrame>, u8), MediaError> {
+    /// The frame as decoded, with the track's clean aperture and display rotation left to the
+    /// caller (#3467).
+    fn video_frame_unturned(&self, req: FrameRequest) -> Result<(Arc<VideoFrame>, filmcraft_media::DisplayTransform), MediaError> {
         let ti = self.vtrack.ok_or(MediaError::NoStream("video"))?;
         let t = req.time.max(Tick::ZERO);
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();

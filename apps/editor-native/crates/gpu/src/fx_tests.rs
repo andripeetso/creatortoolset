@@ -732,6 +732,7 @@ fn gpu_effect_layers_match_cpu_plan() {
                 // YUV source decoded at half size (decimation 2) with effects, filling the output
                 PlanLayer {
                     frame: yuv_frame(640, 360),
+                    crop: None,
                     matrix: Affine::IDENTITY,
                     opacity: 1.0,
                     blend: Blend::Normal,
@@ -740,6 +741,7 @@ fn gpu_effect_layers_match_cpu_plan() {
                 },
                 PlanLayer {
                     frame: ramp.clone(),
+                    crop: None,
                     matrix: Affine::motion(Vec2::new(170.0, 95.0), Vec2::new(1.1, 1.1), 17.0, Vec2::new(80.0, 60.0)),
                     opacity: 0.8,
                     blend: mode,
@@ -749,6 +751,7 @@ fn gpu_effect_layers_match_cpu_plan() {
                 PlanLayer::new(ramp.clone(), Affine::translate(10.0, 20.0), 0.5, Blend::Normal),
                 PlanLayer {
                     frame: yuv_frame(320, 180),
+                    crop: None,
                     matrix: Affine::motion(Vec2::new(250.0, 70.0), Vec2::new(0.45, 0.45), -9.0, Vec2::new(160.0, 90.0)),
                     opacity: 0.7,
                     blend: mode,
@@ -926,6 +929,43 @@ fn effect_source_integer_decimation_preserves_cpu_box_oracle() {
             assert_eq!((gw as usize, gh as usize, gpu.len()), (ow, oh, cpu.len()));
             let (worst, flips) = compare(&cpu, &gpu);
             assert!(worst <= EXACT && flips == 0.0, "{w}x{h} n{n} source box: {worst}, {flips}");
+        }
+    }
+}
+
+/// A clean-aperture crop combined with decimation and display rotation in the effect stage
+/// matches CPU `effect_image_cropped` without bleeding overscan pixels outside the aperture.
+#[test]
+fn effect_source_clean_aperture_crop_and_turns_match_the_cpu() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (96u32, 64u32);
+    let crop = filmcraft_frame::Region { x: 14, y: 10, w: 67, h: 41 };
+    // Bright magenta overscan outside the clean aperture; distinct ramp inside.
+    let mut px = picture(w, h);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let inside = x >= crop.x && x < crop.x + crop.w && y >= crop.y && y < crop.y + crop.h;
+            if !inside {
+                let at = (y * w as usize + x) * 4;
+                px[at..at + 4].copy_from_slice(&[1.0, 0.0, 1.0, 1.0]);
+            }
+        }
+    }
+    let frame = VideoFrame::rgba_f32(w, h, px);
+    for n in [1u32, 2, 4] {
+        for turns in 0..4u8 {
+            let (dw, dh) = (crop.w / n as usize, crop.h / n as usize);
+            let size = if turns % 2 == 1 { (dh as u32, dw as u32) } else { (dw as u32, dh as u32) };
+            let fx = LayerFx { size, decimation: n, turns, ops: vec![FxOp::BlackWhite] };
+            let cpu = filmcraft_render::plan::effect_image_cropped(&frame, Some(crop), &fx, None);
+            let (gw, gh, gpu) = c.effect_image_cropped(&frame, Some(crop), &fx).expect("cropped effect image");
+            assert_eq!((gw as usize, gh as usize, gpu.len()), (cpu.w, cpu.h, cpu.px.len()));
+            let (worst, flips) = compare(&cpu.px, &gpu);
+            assert!(worst <= EXACT && flips == 0.0, "crop n{n} turns{turns}: {worst}, {flips}");
         }
     }
 }

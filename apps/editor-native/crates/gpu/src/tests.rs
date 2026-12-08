@@ -17,6 +17,7 @@ fn yuv_code_range_uniforms() {
                 alpha: 0.0,
                 chroma: (1, 1),
                 size: (1, 1),
+                crop_origin: (0, 0, 0, 0),
                 color: filmcraft_color::ColorInfo { range, ..filmcraft_color::ColorInfo::REC709 },
                 input: None,
             };
@@ -163,15 +164,8 @@ fn gpu_matches_cpu_plan() {
         width: w,
         height: h,
         layers: vec![
-            PlanLayer { frame: yuv_frame(640, 360), matrix: Affine::scale(0.5, 0.5), opacity: 1.0, blend: Blend::Normal, fx: None, input: None },
-            PlanLayer {
-                frame: rgba,
-                matrix: Affine::motion(Vec2::new(200.0, 100.0), Vec2::new(0.4, 0.4), 12.0, Vec2::new(160.0, 90.0)),
-                opacity: 0.7,
-                blend: Blend::Normal,
-                fx: None,
-                input: None,
-            },
+            PlanLayer::new(yuv_frame(640, 360), Affine::scale(0.5, 0.5), 1.0, Blend::Normal),
+            PlanLayer::new(rgba, Affine::motion(Vec2::new(200.0, 100.0), Vec2::new(0.4, 0.4), 12.0, Vec2::new(160.0, 90.0)), 0.7, Blend::Normal),
         ],
     };
     let cpu = execute_cpu(&plan).over_black_rgba8();
@@ -329,8 +323,8 @@ fn prepared_upload_matches_inline_conversion() {
         width: w as usize,
         height: h as usize,
         layers: vec![
-            PlanLayer { frame: yuv16, matrix: Affine::IDENTITY, opacity: 1.0, blend: Blend::Normal, fx: None, input: None },
-            PlanLayer { frame: rgbaf, matrix: Affine::scale(0.5, 0.5), opacity: 0.8, blend: Blend::Normal, fx: None, input: None },
+            PlanLayer::new(yuv16, Affine::IDENTITY, 1.0, Blend::Normal),
+            PlanLayer::new(rgbaf, Affine::scale(0.5, 0.5), 0.8, Blend::Normal),
         ],
     };
     let image = FramePlan::Image(filmcraft_render::Image { w: w as usize, h: h as usize, px: f32_layer });
@@ -372,7 +366,7 @@ fn upload_cache_keeps_buffers_alive() {
     let plan = FramePlan::Layers {
         width: 16,
         height: 8,
-        layers: vec![PlanLayer { frame, matrix: Affine::IDENTITY, opacity: 1.0, blend: Blend::Normal, fx: None, input: None }],
+        layers: vec![PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal)],
     };
     c.composite(&plan);
     drop(plan);
@@ -523,8 +517,8 @@ fn gpu_draws_yuv_alpha_plane_like_the_cpu() {
             width: w,
             height: h,
             layers: vec![
-                PlanLayer { frame: background.clone(), matrix: Affine::IDENTITY, opacity: 1.0, blend: Blend::Normal, fx: None, input: None },
-                PlanLayer { frame: yuv_alpha_frame(320, 180, bits), matrix: Affine::IDENTITY, opacity: 0.9, blend: Blend::Normal, fx: None, input: None },
+                PlanLayer::new(background.clone(), Affine::IDENTITY, 1.0, Blend::Normal),
+                PlanLayer::new(yuv_alpha_frame(320, 180, bits), Affine::IDENTITY, 0.9, Blend::Normal),
             ],
         };
         let cpu = execute_cpu(&plan).over_black_rgba8();
@@ -540,7 +534,7 @@ fn gpu_draws_yuv_alpha_plane_like_the_cpu() {
         let bg = execute_cpu(&FramePlan::Layers {
             width: w,
             height: h,
-            layers: vec![PlanLayer { frame: background.clone(), matrix: Affine::IDENTITY, opacity: 1.0, blend: Blend::Normal, fx: None, input: None }],
+            layers: vec![PlanLayer::new(background.clone(), Affine::IDENTITY, 1.0, Blend::Normal)],
         })
         .over_black_rgba8();
         let (l, r, b0) = (at(&gpu, 1), at(&gpu, w - 2), at(&bg, 1));
@@ -941,4 +935,134 @@ fn output_readback_retires_after_failed_wait_and_recovers() {
     prime_buf(&mut compositor);
     assert!(compositor.map_output_with_wait((u32::MAX, u32::MAX, 256), wait_mapped).is_none());
     assert_recovers(&mut compositor);
+}
+
+/// GPU-side clean-aperture crop + display rotation matches CPU `cropped().rotated()` across
+/// RGBA and subsampled Y'CbCr formats, all 4 quarter turns, and minification, with zero bleed
+/// from overscan pixels outside the clean aperture.
+#[test]
+fn gpu_clean_aperture_crop_and_rotation_match_cpu_fallback() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (fw, fh) = (80u32, 56u32);
+    let crop = Region { x: 12, y: 8, w: 52, h: 36 };
+    let inside = |x: usize, y: usize| x >= crop.x && x < crop.x + crop.w && y >= crop.y && y < crop.y + crop.h;
+
+    let rgba8 = {
+        let mut px = Vec::with_capacity((fw * fh * 4) as usize);
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                if inside(x, y) {
+                    px.extend_from_slice(&[((x * 3) % 200) as u8, ((y * 4) % 200) as u8, 80, 255]);
+                } else {
+                    px.extend_from_slice(&[255, 0, 255, 255]);
+                }
+            }
+        }
+        Arc::new(VideoFrame::rgba8(fw, fh, px))
+    };
+
+    let yuv420 = {
+        let mut y_plane = vec![235u8; (fw * fh) as usize];
+        let (cw, ch) = ((fw / 2) as usize, (fh / 2) as usize);
+        let mut cb = vec![240u8; cw * ch];
+        let mut cr = vec![240u8; cw * ch];
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                if inside(x, y) {
+                    y_plane[y * fw as usize + x] = (40 + ((x - crop.x) * 140 / crop.w)) as u8;
+                }
+            }
+        }
+        for cy in 0..ch {
+            for cx in 0..cw {
+                if inside(cx * 2, cy * 2) {
+                    cb[cy * cw + cx] = (90 + (cx * 60 / cw)) as u8;
+                    cr[cy * cw + cx] = (100 + (cy * 50 / ch)) as u8;
+                }
+            }
+        }
+        Arc::new(VideoFrame {
+            width: fw,
+            height: fh,
+            data: PixelData::Yuv8 { planes: [Arc::new(y_plane), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C420, alpha: None },
+            color: filmcraft_color::ColorInfo::REC709,
+            par: (1, 1),
+            pts: Default::default(),
+        })
+    };
+
+    let yuv16_422 = {
+        let mut y_plane = vec![940u16; (fw * fh) as usize];
+        let (cw, ch) = ((fw / 2) as usize, fh as usize);
+        let mut cb = vec![960u16; cw * ch];
+        let mut cr = vec![960u16; cw * ch];
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                if inside(x, y) {
+                    y_plane[y * fw as usize + x] = (160 + ((x - crop.x) * 560 / crop.w)) as u16;
+                }
+            }
+        }
+        for cy in 0..ch {
+            for cx in 0..cw {
+                if inside(cx * 2, cy) {
+                    cb[cy * cw + cx] = (360 + (cx * 240 / cw)) as u16;
+                    cr[cy * cw + cx] = (400 + (cy * 200 / ch)) as u16;
+                }
+            }
+        }
+        Arc::new(VideoFrame {
+            width: fw,
+            height: fh,
+            data: PixelData::Yuv16 { planes: [Arc::new(y_plane), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C422, bits: 10, alpha: None },
+            color: filmcraft_color::ColorInfo::REC709,
+            par: (1, 1),
+            pts: Default::default(),
+        })
+    };
+
+    for (name, frame) in [("rgba8", rgba8), ("yuv8_420", yuv420), ("yuv16_422", yuv16_422)] {
+        for turns in 0..4u8 {
+            let upright = Arc::new(frame.cropped(crop).rotated(turns));
+            let (uw, uh) = (upright.width as usize, upright.height as usize);
+            for &(scale_name, scale) in &[("1x", 1.0f64), ("half", 0.5f64)] {
+                let (ow, oh) = ((uw as f64 * scale).round() as usize, (uh as f64 * scale).round() as usize);
+                let scale_m = Affine::scale(scale, scale);
+
+                // GPU path with deferred clean-aperture crop + rotation.
+                let deferred_m = scale_m.then_apply(&filmcraft_render::plan::quarter_turns(turns, crop.w as f64, crop.h as f64));
+                let gpu_plan = FramePlan::Layers {
+                    width: ow,
+                    height: oh,
+                    layers: vec![PlanLayer { crop: Some(crop), ..PlanLayer::new(frame.clone(), deferred_m, 1.0, Blend::Normal) }],
+                };
+                c.composite(&gpu_plan);
+                let (_, _, gpu_deferred) = c.read_output().expect("deferred readback");
+
+                // CPU-cropped & CPU-rotated fallback rendered on the GPU.
+                let ref_plan = FramePlan::Layers {
+                    width: ow,
+                    height: oh,
+                    layers: vec![PlanLayer::new(upright.clone(), scale_m, 1.0, Blend::Normal)],
+                };
+                c.composite(&ref_plan);
+                let (_, _, gpu_precropped) = c.read_output().expect("precropped readback");
+
+                // CPU executor oracle of the deferred plan.
+                let cpu_oracle = execute_cpu(&gpu_plan).over_black_rgba8();
+
+                let max_vs_precropped = gpu_deferred.iter().zip(&gpu_precropped).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                let max_vs_cpu = gpu_deferred.iter().zip(&cpu_oracle).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                assert!(
+                    max_vs_precropped <= 2,
+                    "{name} turns={turns} {scale_name}: GPU deferred differs from pre-cropped/rotated by {max_vs_precropped}"
+                );
+                assert!(max_vs_cpu <= 3, "{name} turns={turns} {scale_name}: GPU deferred differs from CPU oracle by {max_vs_cpu}");
+            }
+        }
+    }
 }

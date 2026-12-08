@@ -34,7 +34,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use filmcraft_color::{Matrix, Range, Transfer};
-use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+use filmcraft_frame::{Chroma, PixelData, Region, VideoFrame};
 use filmcraft_render::Blend;
 use filmcraft_render::plan::{DeviceCaps, FramePlan, PlanLayer, PlanStep};
 
@@ -730,33 +730,31 @@ impl GpuCompositor {
         }
     }
 
-    /// The source description of an uploaded frame.
-    fn src_info(&self, f: &VideoFrame, key: (usize, u32, u32)) -> Option<SrcInfo> {
+    /// The source description of an uploaded frame, with optional clean-aperture crop applied.
+    fn src_info(&self, f: &VideoFrame, key: (usize, u32, u32), crop: Option<Region>) -> Option<SrcInfo> {
         let up = self.uploads.get(&key)?;
         let code_levels = match &f.data {
             PixelData::Yuv8 { .. } => 256.0,
             PixelData::Yuv16 { bits, .. } => (*bits as f32).exp2(),
             _ => 1.0,
         };
-        Some(SrcInfo {
-            kind: up.kind,
-            code_scale: up.code_scale,
-            code_levels,
-            alpha: up.alpha_scale,
-            chroma: up.chroma,
-            size: (f.width, f.height),
-            color: f.color,
-            input: None,
-        })
+        let (size, chroma, crop_origin) = match crop.and_then(|r| f.crop_region(r)) {
+            Some(r) => {
+                let c = f.chroma_crop(r);
+                ((r.w as u32, r.h as u32), (c.w as u32, c.h as u32), (r.x as u32, r.y as u32, c.x as u32, c.y as u32))
+            }
+            None => ((f.width, f.height), up.chroma, (0, 0, 0, 0)),
+        };
+        Some(SrcInfo { kind: up.kind, code_scale: up.code_scale, code_levels, alpha: up.alpha_scale, chroma, size, crop_origin, color: f.color, input: None })
     }
 
-    /// The uniforms drawing `frame` onto `fx`'s working image: box-decimated, then turned.
-    fn fx_source_uniforms(src: &SrcInfo, frame: &VideoFrame, fx: &filmcraft_render::plan::LayerFx) -> [f32; UNIFORM_FLOATS] {
+    /// The uniforms drawing `src` onto `fx`'s working image: cropped, box-decimated, then turned.
+    fn fx_source_uniforms(src: &SrcInfo, fx: &filmcraft_render::plan::LayerFx) -> [f32; UNIFORM_FLOATS] {
         let n = fx.decimation.max(1) as f64;
         let m = filmcraft_geom::Affine::scale(1.0 / n, 1.0 / n).then_apply(&filmcraft_render::plan::quarter_turns(
             fx.turns,
-            frame.width as f64,
-            frame.height as f64,
+            src.size.0 as f64,
+            src.size.1 as f64,
         ));
         let mut su = Self::uniforms(src, &m, 1.0, Blend::Normal, (fx.size.0.max(1), fx.size.1.max(1)));
         // Effect sources use the working pixel center, avoiding interpolated vertex coordinates.
@@ -841,7 +839,8 @@ impl GpuCompositor {
         ];
         let mut u = [0.0; UNIFORM_FLOATS];
         u[..28].copy_from_slice(&base);
-        u[28..].copy_from_slice(&q);
+        u[28..52].copy_from_slice(&q);
+        u[52..56].copy_from_slice(&[src.crop_origin.0 as f32, src.crop_origin.1 as f32, src.crop_origin.2 as f32, src.crop_origin.3 as f32]);
         u
     }
 
@@ -883,8 +882,7 @@ impl GpuCompositor {
                     },
                     None => VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px.clone()),
                 };
-                owned =
-                    [PlanLayer { frame: Arc::new(frame), matrix: filmcraft_geom::Affine::IDENTITY, opacity: 1.0, blend: Blend::Normal, fx: None, input: None }];
+                owned = [PlanLayer::new(Arc::new(frame), filmcraft_geom::Affine::IDENTITY, 1.0, Blend::Normal)];
                 (img.w as u32, img.h as u32, &owned[..])
             }
             FramePlan::Composite { width, height, steps } => return self.composite_steps(*width, *height, steps, prep, resolve),
@@ -907,7 +905,7 @@ impl GpuCompositor {
                 if self.fx.is_some() && lfx.size.0.max(lfx.size.1) <= max_side {
                     return None;
                 }
-                let img = filmcraft_render::plan::effect_image(&l.frame, lfx);
+                let img = filmcraft_render::plan::effect_image_cropped(&l.frame, l.crop, lfx, l.input.as_deref());
                 Some(PlanLayer::new(Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), l.matrix, l.opacity, l.blend))
             })
             .collect();
@@ -933,13 +931,14 @@ impl GpuCompositor {
         }
         for (l, k) in layers.iter().zip(&keys) {
             // (every frame was just uploaded; a missing upload draws transparent texels)
-            let src = self.src_info(&l.frame, *k).unwrap_or(SrcInfo {
+            let src = self.src_info(&l.frame, *k, l.crop).unwrap_or(SrcInfo {
                 kind: 1,
                 code_scale: 1.0,
                 code_levels: 1.0,
                 alpha: 0.0,
                 chroma: (1, 1),
                 size: (l.frame.width, l.frame.height),
+                crop_origin: (0, 0, 0, 0),
                 color: l.frame.color,
                 input: None,
             });
@@ -948,8 +947,8 @@ impl GpuCompositor {
             let views = self.uploads.get(k).map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
             let job = match &l.fx {
                 Some(lfx) => {
-                    // the source drawn onto the working image (box-decimated by n, as the CPU decodes)
-                    let su = Self::fx_source_uniforms(&src, &l.frame, lfx);
+                    // the source drawn onto the working image (cropped, box-decimated by n, then turned)
+                    let su = Self::fx_source_uniforms(&src, lfx);
                     let sbuf = self.uniform_buffer(&su);
                     let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("fx-source"),
@@ -972,8 +971,17 @@ impl GpuCompositor {
             // what the layer draws: the effect result (linear premultiplied RGBA) or the frame
             let (u, tex) = match &job {
                 Some(j) => {
-                    let s =
-                        SrcInfo { kind: 1, code_scale: 1.0, code_levels: 1.0, alpha: 0.0, chroma: l.size(), size: l.size(), color: l.frame.color, input: None };
+                    let s = SrcInfo {
+                        kind: 1,
+                        code_scale: 1.0,
+                        code_levels: 1.0,
+                        alpha: 0.0,
+                        chroma: l.size(),
+                        size: l.size(),
+                        crop_origin: (0, 0, 0, 0),
+                        color: l.frame.color,
+                        input: None,
+                    };
                     (Self::uniforms(&s, &l.matrix, l.opacity, l.blend, (w, h)), [j.result.clone(), self.dummy.clone(), self.dummy.clone(), self.dummy.clone()])
                 }
                 None => {
@@ -985,8 +993,8 @@ impl GpuCompositor {
                             let n = 1.0 / lfx.decimation.max(1) as f64;
                             l.matrix.then_apply(&filmcraft_geom::Affine::scale(n, n)).then_apply(&filmcraft_render::plan::quarter_turns(
                                 lfx.turns,
-                                l.frame.width as f64,
-                                l.frame.height as f64,
+                                src.size.0 as f64,
+                                src.size.1 as f64,
                             ))
                         }
                         None => l.matrix,
@@ -1180,6 +1188,7 @@ impl GpuCompositor {
             alpha: 0.0,
             chroma: (w, h),
             size: (w, h),
+            crop_origin: (0, 0, 0, 0),
             color: filmcraft_color::ColorInfo::SRGB_FULL,
             input: None,
         };
@@ -1244,11 +1253,17 @@ impl GpuCompositor {
     /// applied, read back as linear premultiplied RGBA f32 (what `LayerFx` ops produce on the
     /// CPU from the same frame). None when the working image does not fit in a texture.
     pub fn effect_image(&mut self, frame: &VideoFrame, fx: &filmcraft_render::plan::LayerFx) -> Option<(u32, u32, Vec<f32>)> {
+        self.effect_image_cropped(frame, None, fx)
+    }
+
+    /// [`Self::effect_image`] with an optional clean-aperture crop applied in the shader before
+    /// decimation, rotation and effects.
+    pub fn effect_image_cropped(&mut self, frame: &VideoFrame, crop: Option<Region>, fx: &filmcraft_render::plan::LayerFx) -> Option<(u32, u32, Vec<f32>)> {
         let key = self.upload(frame, None);
-        let src = self.src_info(frame, key)?;
+        let src = self.src_info(frame, key, crop)?;
         let views = self.uploads.get(&key)?.views.clone();
         let (w, h) = (fx.size.0.max(1), fx.size.1.max(1));
-        let su = Self::fx_source_uniforms(&src, frame, fx);
+        let su = Self::fx_source_uniforms(&src, fx);
         let sbuf = self.uniform_buffer(&su);
         let sbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fx-source"),
@@ -1612,13 +1627,15 @@ struct SrcInfo {
     alpha: f32,
     chroma: (u32, u32),
     size: (u32, u32),
+    /// Clean-aperture crop origin `(luma_x, luma_y, chroma_x, chroma_y)` in the uploaded textures.
+    crop_origin: (u32, u32, u32, u32),
     color: filmcraft_color::ColorInfo,
     /// Colour management beyond the default decode (a Y'CbCr layer's [`PlanLayer::input`]).
     input: Option<filmcraft_color::GpuInputParams>,
 }
 
-/// Floats in a layer's uniform block (`U` in `composite.wgsl`: 13 vec4).
-const UNIFORM_FLOATS: usize = 52;
+/// Floats in a layer's uniform block (`U` in `composite.wgsl`: 14 vec4).
+const UNIFORM_FLOATS: usize = 56;
 
 /// Poll a future once: wgpu's native error scopes resolve immediately. `None` if it is still
 /// pending (then the caller assumes the worst).

@@ -22,6 +22,8 @@ struct U {
     q3: vec4<f32>,   // gamut matrix row 1, tone-mapping source peak cd/m²
     q4: vec4<f32>,   // gamut matrix row 2, tone-mapping target peak cd/m²
     q5: vec4<f32>,   // desaturation luma weights, desaturation on
+    // Clean-aperture crop origin in the uploaded textures (0 when uncropped):
+    crop: vec4<f32>, // luma_x luma_y chroma_x chroma_y
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -50,18 +52,20 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     return out;
 }
 
-fn load4(t: texture_2d<f32>, p: vec2<f32>) -> vec4<f32> {
+fn load4_rect(t: texture_2d<f32>, p: vec2<f32>, origin: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     let d = vec2<i32>(textureDimensions(t));
+    let lo = clamp(origin, vec2(0), d - 1);
+    let hi = clamp(origin + size - 1, lo, d - 1);
     var q = p - 0.5;
     let rq = round(q);
     if abs(q.x - rq.x) < 1e-4 { q.x = rq.x; }
     if abs(q.y - rq.y) < 1e-4 { q.y = rq.y; }
-    let i = vec2<i32>(floor(q));
+    let i = vec2<i32>(floor(q)) + origin;
     let f = q - floor(q);
-    let a = textureLoad(t, clamp(i, vec2(0), d - 1), 0);
-    let b = textureLoad(t, clamp(i + vec2(1, 0), vec2(0), d - 1), 0);
-    let cc = textureLoad(t, clamp(i + vec2(0, 1), vec2(0), d - 1), 0);
-    let dd = textureLoad(t, clamp(i + vec2(1, 1), vec2(0), d - 1), 0);
+    let a = textureLoad(t, clamp(i, lo, hi), 0);
+    let b = textureLoad(t, clamp(i + vec2(1, 0), lo, hi), 0);
+    let cc = textureLoad(t, clamp(i + vec2(0, 1), lo, hi), 0);
+    let dd = textureLoad(t, clamp(i + vec2(1, 1), lo, hi), 0);
     return mix(mix(a, b, f.x), mix(cc, dd, f.x), f.y);
 }
 
@@ -168,22 +172,26 @@ fn managed(rgb: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-// One linear premultiplied sample at source position p.
+// One linear premultiplied sample at source position p (in cropped coordinates 0..u.src.xy).
 fn sample(p: vec2<f32>) -> vec4<f32> {
     let kind = u32(u.p0.y);
+    let lo = vec2<i32>(u.crop.xy);
+    let sz = vec2<i32>(u.src.xy);
     if kind == 0u {
         // rgba8 sRGB texture: loads are already linear, straight alpha
-        let c = load4(tex0, p);
+        let c = load4_rect(tex0, p, lo, sz);
         return vec4(c.rgb * c.a, c.a);
     }
     if kind == 1u {
-        return load4(tex0, p);
+        return load4_rect(tex0, p, lo, sz);
     }
     let cs = u.p2.z;
-    let yc = load4(tex0, p).r * cs;
+    let yc = load4_rect(tex0, p, lo, sz).r * cs;
     let cp = p * u.src.zw / u.src.xy;
-    let cb = load4(tex1, cp).r * cs;
-    let cr = load4(tex2, cp).r * cs;
+    let clo = vec2<i32>(u.crop.zw);
+    let csz = vec2<i32>(u.src.zw);
+    let cb = load4_rect(tex1, cp, clo, csz).r * cs;
+    let cr = load4_rect(tex2, cp, clo, csz).r * cs;
     let y = (yc - u.p1.x) / u.p1.y;
     let b = (cb - u.p1.z) / u.p1.w;
     let r = (cr - u.p1.z) / u.p1.w;
@@ -194,7 +202,7 @@ fn sample(p: vec2<f32>) -> vec4<f32> {
     // straight alpha from the alpha plane (full resolution, like luma), premultiplied here
     var a = 1.0;
     if u.p3.y > 0.0 {
-        a = clamp(load4(tex3, p).r * u.p3.y, 0.0, 1.0);
+        a = clamp(load4_rect(tex3, p, lo, sz).r * u.p3.y, 0.0, 1.0);
     }
     var lin = to_linear(vec3(R, G, B));
     if u.q0.x > 0.5 { lin = managed(vec3(R, G, B)); }
