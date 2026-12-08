@@ -15,6 +15,8 @@ struct EditorSummary: Codable, Hashable, Identifiable {
     let usage: EditorUsage?
     /// "editing", "toPost" or "published".
     var stage: String?
+    /// Millisecond timestamp when the newest cut finished (nil on older servers; unchanged by renames).
+    var lastCutCompletedAt: Double?
 }
 
 struct EditorUsage: Codable, Hashable {
@@ -217,9 +219,10 @@ enum EditorChats {
             let review = todo.review.filter { $0.ai?.edit == edit.id }
             let failed = todo.failed.filter { $0.edit == edit.id }
             let keys = (sheets.map(\.key) + review.map(\.key) + failed.map(\.key))
+            let waitTimestamps = Dictionary(sheets.map { ($0.key, Int64($0.at.rounded())) }, uniquingKeysWith: { max($0, $1) })
             func row(_ detail: String, _ status: RowStatus, error: Bool = false, shelf: ChatRow.Shelf = .active, finished: Date? = nil) -> ChatRow {
                 ChatRow(id: "/editor/\(edit.id)", route: .edit(edit.id), title: edit.name, detail: detail, detailIsError: error,
-                        status: status, at: when, shelf: shelf, keys: keys, finished: finished)
+                        status: status, at: when, shelf: shelf, keys: keys, waitTimestamps: waitTimestamps, finished: finished)
             }
             if let job = sheets.first(where: { $0.ask != nil }) {
                 return row(job.message ?? "What language do you speak in these clips?", .yourGo)
@@ -241,8 +244,8 @@ enum EditorChats {
             }
             let cuts = edit.drafts == 0 ? "" : "\(edit.drafts) cut\(edit.drafts == 1 ? "" : "s")"
             if edit.stage == "published" || edit.stage == "toPost" { return row(cuts, .time(when), shelf: .done) }
-            // ponytail: "finished" is the edit's last change with cuts and nothing running; a rename on the Mac reads as Done once more
-            return row(cuts, .time(when), finished: edit.drafts > 0 ? when : nil)
+            let cutCompleted = edit.lastCutCompletedAt.map { date(ms: $0) }
+            return row(cuts, .time(when), finished: edit.drafts > 0 ? (cutCompleted ?? when) : nil)
         }
     }
 }

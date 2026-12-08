@@ -382,4 +382,82 @@ final class ChatAddsTests: XCTestCase {
         AssistantAdd.photo(.init(name: "Photo 1.jpg", jpeg: Data(), copy: copy), api: nil)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
     }
+
+    // MARK: Event-driven upload queue observation
+
+    func testAssistantAddWaitWakesImmediatelyOnStoreMutationsWithoutPollingDelay() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("chat-adds-events-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = UploadStore(file: folder.appendingPathComponent("uploads.json"))
+        store.throttle = 0.01
+
+        // 1. Wakes immediately when uploadId is set (much faster than the old 500ms poll interval)
+        let id = UUID()
+        store.add(UploadItem(id: id, filename: "Clip.mov", size: 1000, server: "s", state: .sending))
+        let start = ContinuousClock.now
+        let waiter = Task { @MainActor in
+            try await AssistantAdd.wait(for: id, name: "Clip.mov", in: store) { $0.uploadId }
+        }
+        for _ in 0..<5 { await Task.yield() }
+        store.update(id) { $0.uploadId = "up-fast" }
+        let uploadId = try await waiter.value
+        let elapsed = ContinuousClock.now - start
+        XCTAssertEqual(uploadId, "up-fast")
+        XCTAssertLessThan(elapsed, .milliseconds(250))
+
+        // 2. Wakes on liveBytes changes as well as state changes
+        let seenLock = NSLock()
+        var fractions: [Double] = []
+        let transfers = Transfers(configuration: .ephemeral)
+        defer { transfers.session.invalidateAndCancel() }
+        let engine = UploadEngine(transfers: transfers, store: store)
+        let video = QueuedMessage.Video(id: id.uuidString, name: "Clip.mov", copy: "c", file: "up-fast", add: true)
+        let sendTask = Task { @MainActor in
+            try await AssistantAdd.send(video, engine: engine) { value in
+                seenLock.lock()
+                fractions.append(value)
+                seenLock.unlock()
+            }
+        }
+        for _ in 0..<5 { await Task.yield() }
+        store.liveBytes[id] = 500
+        for _ in 0..<5 { await Task.yield() }
+        store.move(id, to: .done) { $0.sent = 1000 }
+        let finished = try await sendTask.value
+        XCTAssertEqual(finished, "up-fast")
+        seenLock.lock()
+        let recorded = fractions
+        seenLock.unlock()
+        XCTAssertTrue(recorded.contains(where: { abs($0 - 0.5) < 0.01 }))
+        XCTAssertEqual(recorded.last, 1.0)
+
+        // 3. Throws promptly when failed or removed, and cancels cleanly
+        let failId = UUID()
+        store.add(UploadItem(id: failId, filename: "Bad.mov", size: 100, server: "s", state: .sending))
+        let failTask = Task { @MainActor in
+            try await AssistantAdd.wait(for: failId, name: "Bad.mov", in: store) { $0.uploadId }
+        }
+        for _ in 0..<5 { await Task.yield() }
+        store.move(failId, to: .failed) { $0.note = "Disk full" }
+        do {
+            _ = try await failTask.value
+            XCTFail("Expected failure error")
+        } catch let failure as ToolsetAPI.Failure {
+            XCTAssertEqual(failure.status, 400)
+            XCTAssertEqual(failure.message, "Disk full")
+        }
+
+        let cancelId = UUID()
+        store.add(UploadItem(id: cancelId, filename: "Cancel.mov", size: 100, server: "s", state: .sending))
+        let cancelTask = Task { @MainActor in
+            try await AssistantAdd.wait(for: cancelId, name: "Cancel.mov", in: store) { $0.uploadId }
+        }
+        for _ in 0..<5 { await Task.yield() }
+        cancelTask.cancel()
+        do {
+            _ = try await cancelTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+    }
 }

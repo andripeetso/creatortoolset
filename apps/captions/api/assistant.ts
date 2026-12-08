@@ -3888,6 +3888,46 @@ assistantApp.post("/sends/:reply", async (c) => {
   return c.json(view(u.username, u.role === "admin"));
 });
 
+/** Re-binds waiting messages and held turns from a lost upload id to its restarted replacement id. */
+assistantApp.post("/rebind", async (c) => {
+  const u = c.get("user");
+  const b = (await c.req.json().catch(() => null)) as { from?: unknown; to?: unknown } | null;
+  const from = typeof b?.from === "string" ? b.from.trim() : "";
+  const to = typeof b?.to === "string" ? b.to.trim() : "";
+  if (!from || !to || from === to) return c.json({ error: "from and to upload ids are required" }, 400);
+  const target = await uploadOf(u.username, to);
+  if (!target) return c.json({ error: "Upload not found" }, 400);
+  const conv = load(u.username);
+  let changed = false;
+  for (const h of Object.values(conv.held ?? {})) {
+    if (h.files.includes(from)) {
+      h.files = [...new Set(h.files.map((id) => (id === from ? to : id)))];
+      changed = true;
+    }
+  }
+  const done = "file" in target;
+  for (const m of everyChat(conv).flat()) {
+    for (const f of m.files ?? []) {
+      if (f.id === from) {
+        f.id = to;
+        if (done) delete f.uploading;
+        else f.uploading = true;
+        changed = true;
+      }
+    }
+    if (m.send?.id === from) {
+      m.send.id = to;
+      changed = true;
+    }
+  }
+  if (changed) {
+    save(u.username);
+    tell(u.username);
+    await pump(u.username);
+  }
+  return c.json({ ok: true, rebound: changed });
+});
+
 /** The user closed the secure box without saving. */
 assistantApp.post("/cancel", (c) => {
   const u = c.get("user");

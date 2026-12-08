@@ -84,15 +84,23 @@ enum AssistantAdd {
 
     /// Waits for what the upload has to tell (`done` answers once it does). A failed upload, or one taken off the
     /// queue, throws; with no connection it waits, as the upload does.
-    private static func wait<T>(for id: UUID, name: String, in store: UploadStore,
-                                _ done: (UploadItem) throws -> T?) async throws -> T {
-        while true {
+    static func wait<T>(for id: UUID, name: String, in store: UploadStore,
+                        _ done: (UploadItem) throws -> T?) async throws -> T {
+        func evaluate() throws -> T? {
             try Task.checkCancellation()
             guard let item = store.item(id) else { throw takenOff(name) }
             if let value = try done(item) { return value }
             if item.state == .failed { throw ToolsetAPI.Failure(status: 400, message: item.note ?? "Could not upload \(name)") }
-            // shortcut: the queue is asked twice a second; follow its changes if a chat ever sends hundreds of files
-            try await Task.sleep(for: .milliseconds(500))
+            return nil
         }
+        if let value = try evaluate() { return value }
+        let stream = store.changes()
+        if let value = try evaluate() { return value }
+        for await _ in stream {
+            if let value = try evaluate() { return value }
+        }
+        try Task.checkCancellation()
+        if let value = try evaluate() { return value }
+        throw takenOff(name)
     }
 }

@@ -10,9 +10,15 @@ import type { ServerDescriptor, ServerEndpoint } from "./lib/clients";
 /** Who this server is, for a phone to check before it sends a code or a token. Public: it holds nothing secret. */
 export function descriptor(): ServerDescriptor {
   let label = hostname().replace(/\.local$/, "");
-  if (hasTeam() && process.env.PUBLIC_ORIGIN) {
+  let publicUrl: string | undefined;
+  const rawOrigin = process.env.PUBLIC_ORIGIN?.trim();
+  if (rawOrigin) {
     try {
-      label = new URL(process.env.PUBLIC_ORIGIN).hostname;
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        publicUrl = parsed.origin;
+        if (hasTeam()) label = parsed.hostname;
+      }
     } catch { /* not a URL: the machine's name */ }
   }
   return {
@@ -23,6 +29,7 @@ export function descriptor(): ServerDescriptor {
     version: process.env.CT_VERSION ?? "",
     protocol: 1,
     capabilities: { pairing: true, dpop: true, connect: !!connectState(), account: !!accountTicketHost() },
+    ...(publicUrl ? { publicUrl } : {}),
   };
 }
 

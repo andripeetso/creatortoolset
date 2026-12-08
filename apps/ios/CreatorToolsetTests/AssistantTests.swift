@@ -1270,4 +1270,194 @@ final class AssistantTests: XCTestCase {
         XCTAssertEqual(odd.card?.title, "Set up this workspace's Media Library on your computer")
         XCTAssertEqual(odd.card?.page, "/settings/library")
     }
+
+    // MARK: Upload rebind, bounded concurrent parts, and background handover
+
+    func testRestartAndRebindRebindsHeldIdBeforeCommittingNewId() async throws {
+        var events: [String] = []
+        // Fresh upload (no previous id): skips rebind and commits new id
+        let fresh = try await AssistantUpload.restartAndRebind(
+            from: nil,
+            begin: {
+                events.append("begin")
+                return .init(id: "f-fresh", partSize: 1024)
+            },
+            rebind: { old, new in
+                events.append("rebind:\(old)->\(new)")
+            },
+            begun: { id in
+                events.append("begun:\(id)")
+            }
+        )
+        XCTAssertEqual(fresh.id, "f-fresh")
+        XCTAssertEqual(events, ["begin", "begun:f-fresh"])
+
+        // Restart after server lost the old upload id: rebinds before committing new id
+        events.removeAll()
+        let rebound = try await AssistantUpload.restartAndRebind(
+            from: "f-old",
+            begin: {
+                events.append("begin")
+                return .init(id: "f-new", partSize: 2048)
+            },
+            rebind: { old, new in
+                events.append("rebind:\(old)->\(new)")
+            },
+            begun: { id in
+                events.append("begun:\(id)")
+            }
+        )
+        XCTAssertEqual(rebound.id, "f-new")
+        XCTAssertEqual(events, ["begin", "rebind:f-old->f-new", "begun:f-new"])
+
+        // Older server without /rebind (404): falls back gracefully and commits new id
+        events.removeAll()
+        let legacy = try await AssistantUpload.restartAndRebind(
+            from: "f-old",
+            begin: { .init(id: "f-legacy", partSize: 1024) },
+            rebind: { _, _ in throw ToolsetAPI.Failure(status: 404, message: "Not Found") },
+            begun: { events.append("begun:\($0)") }
+        )
+        XCTAssertEqual(legacy.id, "f-legacy")
+        XCTAssertEqual(events, ["begun:f-legacy"])
+
+        // Transient error during rebind (503): throws before begun so old id is preserved for retry
+        events.removeAll()
+        do {
+            _ = try await AssistantUpload.restartAndRebind(
+                from: "f-old",
+                begin: { .init(id: "f-lost", partSize: 1024) },
+                rebind: { _, _ in throw ToolsetAPI.Failure(status: 503, message: "Restarting") },
+                begun: { events.append("begun:\($0)") }
+            )
+            XCTFail("expected transient rebind failure to throw")
+        } catch let failure as ToolsetAPI.Failure {
+            XCTAssertEqual(failure.status, 503)
+            XCTAssertTrue(events.isEmpty)
+        }
+    }
+
+    func testUploadPartsCapsConcurrencyReportsMonotonicProgressAndStopsOn409() async throws {
+        final class Tracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var active = 0
+            private(set) var peak = 0
+            private(set) var completed: [Int] = []
+            private(set) var fractions: [Double] = []
+
+            func enter() {
+                lock.lock()
+                active += 1
+                peak = max(peak, active)
+                lock.unlock()
+            }
+
+            func exit(_ part: Int) {
+                lock.lock()
+                active -= 1
+                completed.append(part)
+                lock.unlock()
+            }
+
+            func record(_ fraction: Double) {
+                lock.lock()
+                fractions.append(fraction)
+                lock.unlock()
+            }
+        }
+
+        let tracker = Tracker()
+        let partSize = 100
+        let total = 800
+        try await AssistantUpload.uploadParts(
+            Array(1...8),
+            total: total,
+            partSize: partSize,
+            alreadyDone: 0,
+            concurrency: AssistantUpload.maxConcurrentParts,
+            progress: { tracker.record($0) }
+        ) { part, sent in
+            tracker.enter()
+            sent(50)
+            try await Task.sleep(for: .milliseconds(20))
+            sent(100)
+            tracker.exit(part)
+        }
+        XCTAssertEqual(AssistantUpload.maxConcurrentParts, 3)
+        XCTAssertGreaterThan(tracker.peak, 1)
+        XCTAssertLessThanOrEqual(tracker.peak, 3)
+        XCTAssertEqual(Set(tracker.completed), Set(1...8))
+        XCTAssertEqual(tracker.fractions.last ?? 0, 1.0, accuracy: 0.0001)
+        for i in 1..<tracker.fractions.count {
+            XCTAssertGreaterThanOrEqual(tracker.fractions[i], tracker.fractions[i - 1])
+        }
+
+        // 409 short-circuits cleanly without throwing and stops remaining queued parts
+        let started409 = Tracker()
+        try await AssistantUpload.uploadParts(
+            Array(1...6),
+            total: 600,
+            partSize: 100,
+            alreadyDone: 0,
+            concurrency: 2,
+            progress: { _ in }
+        ) { part, _ in
+            started409.enter()
+            defer { started409.exit(part) }
+            if part == 1 {
+                throw ToolsetAPI.Failure(status: 409, message: "No upload in progress")
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertLessThan(started409.completed.count, 6)
+    }
+
+    func testLeavingPreallocatesUnbegunVideosAndWaitsForPendingPhotosExport() async {
+        final class Seen {
+            var begun: [String] = []
+            var handed: [[String]] = []
+        }
+        let seen = Seen()
+        let sendGate = Gate()
+        let outbox = AssistantOutbox()
+        outbox.pendingExportWait = .seconds(2)
+
+        // Message 1 has a ready video with no upload id yet; Message 2 has a pending Photos export
+        let pendingVideo = QueuedMessage.Video.coming()
+        outbox.add(QueuedMessage(text: "one", videos: [up("Ready.mov", "r1")]))
+        outbox.add(QueuedMessage(text: "two", videos: [pendingVideo]))
+
+        // Wire uploader where begin works immediately, while foreground send pauses on gate
+        outbox.upload(.init(begin: { video in
+            seen.begun.append(video.copy)
+            return "id-" + video.copy
+        }, send: { video, _, _ in
+            await sendGate.pass()
+            return video.file ?? ""
+        }, handOver: { @MainActor videos in
+            seen.handed.append(videos.compactMap(\.file))
+        }), moved: {})
+
+        // Even before foreground finishes, leave() pre-allocates Ready.mov and waits for pendingVideo
+        outbox.leave()
+        while seen.handed.isEmpty { await Task.yield() }
+        XCTAssertEqual(seen.handed[0], ["id-r1"])
+
+        // Now Photos finishes exporting the pending video while in the background task window
+        let exported = AssistantPickedVideo(url: AssistantPickedVideo.folder.appendingPathComponent("test-bg/Exported.MOV"))
+        outbox.handed(pendingVideo.id, exported)
+        await outbox.leaveSettled()
+
+        // The newly exported video was allocated and handed to iOS too
+        XCTAssertEqual(seen.handed, [["id-r1"], ["id-test-bg"]])
+        // Ready.mov was not allocated twice despite foreground + leave running concurrently
+        XCTAssertEqual(seen.begun.filter { $0 == "r1" }.count, 1)
+
+        // Clean up the foreground upload task (both videos pass through sendGate)
+        for _ in 0..<2 {
+            while sendGate.waiting == nil { await Task.yield() }
+            sendGate.open()
+        }
+        await outbox.settled()
+    }
 }

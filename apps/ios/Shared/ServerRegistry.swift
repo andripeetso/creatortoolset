@@ -49,6 +49,8 @@ struct ServerEntry: Codable, Identifiable, Hashable {
     var kindName: String? { kind.flatMap { ["mac": "This Mac", "server": "Server", "cloud": "Creator Toolset Cloud"][$0] } }
     /// The route the app last connected over: the Share extension uses it.
     var activeRouteId: String?
+    /// Canonical public origin reported by the server's descriptor, when configured.
+    var publicUrl: URL? = nil
     /// The address it was first added by. Other parts of the app know the server by it (`Server.id`), so it never
     /// changes while the server stays saved, whichever route is in use.
     var home: URL

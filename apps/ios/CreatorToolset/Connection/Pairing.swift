@@ -15,23 +15,44 @@ struct ServerDescriptor: Codable, Equatable {
     let version: String?
     let protocolVersion: Int
     var capabilities: Capabilities?
+    /// Canonical public origin advertised by the server (nil on older servers or when unset).
+    var publicUrl: String?
 
     /// `account`: a hosted server that takes the account's ticket, so the phone opens it with no sign-in of its own.
     struct Capabilities: Codable, Equatable { var account: Bool? }
 
     enum CodingKeys: String, CodingKey {
-        case serverId, label, platform, kind, version, capabilities
+        case serverId, label, platform, kind, version, capabilities, publicUrl
         case protocolVersion = "protocol"
     }
 
     init(serverId: String, label: String, platform: String? = nil, version: String? = nil, protocolVersion: Int = supportedProtocol,
-         capabilities: Capabilities? = nil) {
+         capabilities: Capabilities? = nil, publicUrl: String? = nil) {
         self.serverId = serverId
         self.label = label
         self.platform = platform
         self.version = version
         self.protocolVersion = protocolVersion
         self.capabilities = capabilities
+        self.publicUrl = publicUrl
+    }
+
+    /// Validated `http`/`https` canonical origin from `publicUrl`, or nil if absent/invalid.
+    var canonicalPublicUrl: URL? {
+        Self.canonicalOrigin(publicUrl)
+    }
+
+    static func canonicalOrigin(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host(), !host.isEmpty, !host.hasSuffix(".invalid") else { return nil }
+        var parts = URLComponents()
+        parts.scheme = scheme
+        parts.host = host
+        parts.port = url.port
+        parts.path = "/"
+        return parts.url
     }
 
     var takesAccount: Bool { platform == "hosted" && capabilities?.account == true }

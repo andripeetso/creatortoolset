@@ -801,10 +801,11 @@ final class Connections: ObservableObject {
             if let username { saved.servers[i].username = username }
             saved.servers[i].updateRequired = updateRequired ? true : nil
             saved.servers[i].unsupportedReason = nil
+            if let publicUrl = descriptor?.canonicalPublicUrl { saved.servers[i].publicUrl = publicUrl }
         } else {
             saved.servers.append(ServerEntry(serverId: serverId, label: label, routes: [route], updateRequired: updateRequired ? true : nil,
                                              username: username, version: descriptor?.version, platform: descriptor?.platform,
-                                             kind: descriptor?.kind, home: route.url))
+                                             kind: descriptor?.kind, publicUrl: descriptor?.canonicalPublicUrl, home: route.url))
         }
         if let credential { ServerRegistry.setCredential(serverId, routeId: route.authorization == .account ? Route.accountId : route.id, credential) }
         if shown || !saved.servers.contains(where: { $0.key == saved.currentKey }) { saved.currentKey = entry(serverId)?.key }
@@ -886,6 +887,7 @@ final class Connections: ObservableObject {
             $0.version = d.version
             $0.platform = d.platform
             $0.kind = d.kind
+            $0.publicUrl = d.canonicalPublicUrl
             $0.updateRequired = d.protocolVersion < ServerDescriptor.supportedProtocol ? true : nil
         }
     }
@@ -1042,6 +1044,7 @@ extension API {
         if credential?.kind != .cookie { api.credential = credential }
         api.unrouted = route == nil
         api.key = entry.key
+        api.publicUrl = entry.publicUrl
         // the phone's own pick of workspace on this server (`WorkspacePick`), on every request
         api.workspace = WorkspacePick.get(server: entry.key, username: entry.username)
         return api

@@ -132,11 +132,41 @@ enum PhoneMade {
         return nil
     }
 
+    /// Target even dimensions for a 720p proxy: keeps the short side at `targetShortSide` (720) while preserving
+    /// aspect ratio, even on wider-than-16:9 clips. Never upscales when the source short side is already <= `targetShortSide`.
+    static func proxyDimensions(width: Int, height: Int, targetShortSide: Int = 720) -> (width: Int, height: Int) {
+        let w = max(2, width)
+        let h = max(2, height)
+        func even(_ value: Double) -> Int {
+            max(2, Int((value / 2.0).rounded()) * 2)
+        }
+        let short = min(w, h)
+        if short <= targetShortSide {
+            return (even(Double(w)), even(Double(h)))
+        }
+        let scale = Double(targetShortSide) / Double(short)
+        let evenShort = even(Double(targetShortSide))
+        if w <= h {
+            return (evenShort, even(Double(h) * scale))
+        } else {
+            return (even(Double(w) * scale), evenShort)
+        }
+    }
+
     /// A 720p H.264 copy (the short side 720, never upscaled; every sound track kept, in AAC) at `to`.
-    /// ponytail: the 1280x720 preset fits the frame in 1280x720, so a wider-than-16:9 clip's short side ends under 720.
     static func proxy(_ url: URL, to: URL) async throws {
         try? FileManager.default.removeItem(at: to)
-        guard let session = AVAssetExportSession(asset: AVURLAsset(url: url), presetName: AVAssetExportPreset1280x720) else {
+        let asset = AVURLAsset(url: url)
+        if let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
+           let (naturalSize, preferredTransform) = try? await videoTrack.load(.naturalSize, .preferredTransform) {
+            let upright = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+            let target = proxyDimensions(width: Int(abs(upright.width).rounded()), height: Int(abs(upright.height).rounded()))
+            if max(target.width, target.height) > 1280 {
+                try await exportCustomProxy(asset: asset, videoTrack: videoTrack, naturalSize: naturalSize, preferredTransform: preferredTransform, target: target, to: to)
+                return
+            }
+        }
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1280x720) else {
             throw NoCopy()
         }
         session.outputURL = to
@@ -154,6 +184,133 @@ enum PhoneMade {
             }
         } onCancel: {
             session.cancelExport()
+        }
+    }
+
+    /// Exports H.264 + AAC at exact `target` dimensions for wider-than-16:9 (or taller-than-9:16) clips where
+    /// `AVAssetExportPreset1280x720` would shrink the short side below 720.
+    private static func exportCustomProxy(
+        asset: AVURLAsset,
+        videoTrack: AVAssetTrack,
+        naturalSize: CGSize,
+        preferredTransform: CGAffineTransform,
+        target: (width: Int, height: Int),
+        to: URL
+    ) async throws {
+        let duration = try await asset.load(.duration)
+        let nominalFps = (try? await videoTrack.load(.nominalFrameRate)) ?? 30
+        let fps = max(1, Int32(nominalFps > 0 ? nominalFps.rounded() : 30))
+
+        let rect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+        guard rect.width > 0, rect.height > 0 else { throw NoCopy() }
+        let upright = preferredTransform.concatenating(CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y))
+        let scale = CGAffineTransform(scaleX: CGFloat(target.width) / rect.width, y: CGFloat(target.height) / rect.height)
+        let transform = upright.concatenating(scale)
+
+        let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+        layer.setTransform(transform, at: .zero)
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
+        instruction.layerInstructions = [layer]
+        let composition = AVMutableVideoComposition()
+        composition.renderSize = CGSize(width: target.width, height: target.height)
+        composition.frameDuration = CMTime(value: 1, timescale: fps)
+        composition.instructions = [instruction]
+
+        let reader = try AVAssetReader(asset: asset)
+        let writer = try AVAssetWriter(outputURL: to, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let videoOutput = AVAssetReaderVideoCompositionOutput(
+            videoTracks: [videoTrack],
+            videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        videoOutput.videoComposition = composition
+        videoOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOutput) else { throw NoCopy() }
+        reader.add(videoOutput)
+
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: target.width,
+            AVVideoHeightKey: target.height,
+        ])
+        videoInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(videoInput) else { throw NoCopy() }
+        writer.add(videoInput)
+
+        var audioPairs: [(output: AVAssetReaderTrackOutput, input: AVAssetWriterInput)] = []
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        for track in audioTracks {
+            let audioOutput = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+            ])
+            audioOutput.alwaysCopiesSampleData = false
+            let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVNumberOfChannelsKey: 2,
+                AVSampleRateKey: 44_100,
+                AVEncoderBitRateKey: 128_000,
+            ])
+            audioInput.expectsMediaDataInRealTime = false
+            if reader.canAdd(audioOutput), writer.canAdd(audioInput) {
+                reader.add(audioOutput)
+                writer.add(audioInput)
+                audioPairs.append((audioOutput, audioInput))
+            }
+        }
+
+        guard reader.startReading(), writer.startWriting() else {
+            throw reader.error ?? writer.error ?? NoCopy()
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let allPairs: [(output: AVAssetReaderOutput, input: AVAssetWriterInput)] = [(videoOutput, videoInput)] + audioPairs.map { ($0.output, $0.input) }
+        try await withTaskCancellationHandler {
+            await withTaskGroup(of: Void.self) { group in
+                for (index, pair) in allPairs.enumerated() {
+                    group.addTask {
+                        let queue = DispatchQueue(label: "PhoneMade.proxy.\(index)", qos: .userInitiated)
+                        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                            var finished = false
+                            pair.input.requestMediaDataWhenReady(on: queue) {
+                                while !finished, pair.input.isReadyForMoreMediaData {
+                                    if Task.isCancelled {
+                                        pair.input.markAsFinished()
+                                        finished = true
+                                        continuation.resume()
+                                        return
+                                    }
+                                    if let sample = pair.output.copyNextSampleBuffer() {
+                                        if !pair.input.append(sample) {
+                                            pair.input.markAsFinished()
+                                            finished = true
+                                            continuation.resume()
+                                            return
+                                        }
+                                    } else {
+                                        pair.input.markAsFinished()
+                                        finished = true
+                                        continuation.resume()
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if Task.isCancelled {
+                reader.cancelReading()
+                writer.cancelWriting()
+                throw CancellationError()
+            }
+            await writer.finishWriting()
+            if reader.status == .failed { throw reader.error ?? NoCopy() }
+            if writer.status != .completed { throw writer.error ?? NoCopy() }
+        } onCancel: {
+            reader.cancelReading()
+            writer.cancelWriting()
         }
     }
 

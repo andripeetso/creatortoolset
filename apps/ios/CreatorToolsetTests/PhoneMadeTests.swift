@@ -111,29 +111,76 @@ final class PhoneMadeTests: XCTestCase {
         XCTAssertEqual((again["proxy"] as? [String: Any])?["size"] as? Int64, size)
         XCTAssertEqual(engine.store.item(copied)?.size, onDisk)
     }
+    func testProxyDimensionsPreserveShortSideAndAspectRatio() {
+        // 16:9 landscape and 9:16 portrait fit 1280x720 exactly
+        let landscape = PhoneMade.proxyDimensions(width: 1920, height: 1080)
+        XCTAssertEqual(landscape.width, 1280)
+        XCTAssertEqual(landscape.height, 720)
+        let portrait = PhoneMade.proxyDimensions(width: 1080, height: 1920)
+        XCTAssertEqual(portrait.width, 720)
+        XCTAssertEqual(portrait.height, 1280)
+
+        // Ultrawide 21:9 (2560x1080): short side stays 720, long side exceeds 1280 (even)
+        let ultrawide = PhoneMade.proxyDimensions(width: 2560, height: 1080)
+        XCTAssertEqual(ultrawide.height, 720)
+        XCTAssertEqual(ultrawide.width, 1706)
+        XCTAssertEqual(ultrawide.width % 2, 0)
+        XCTAssertEqual(ultrawide.height % 2, 0)
+
+        // Tall screen recording (1080x2400): short side stays 720, height becomes 1600
+        let tall = PhoneMade.proxyDimensions(width: 1080, height: 2400)
+        XCTAssertEqual(tall.width, 720)
+        XCTAssertEqual(tall.height, 1600)
+
+        // Square 1080x1080 -> 720x720
+        let square = PhoneMade.proxyDimensions(width: 1080, height: 1080)
+        XCTAssertEqual(square.width, 720)
+        XCTAssertEqual(square.height, 720)
+
+        // Already <= 720p: never upscaled (rounded to even)
+        let small = PhoneMade.proxyDimensions(width: 640, height: 360)
+        XCTAssertEqual(small.width, 640)
+        XCTAssertEqual(small.height, 360)
+    }
+
+    func testUltrawideProxyKeepsShortSideAt720p() async throws {
+        let wide = scratch("ultrawide.mov")
+        let out = scratch("ultrawide-720p.mp4")
+        defer {
+            try? FileManager.default.removeItem(at: wide)
+            try? FileManager.default.removeItem(at: out)
+        }
+        try await writeNoise(to: wide, width: 2560, height: 1080, frames: 6, bitrate: 10_000_000)
+        try await PhoneMade.proxy(wide, to: out)
+        let probeRead = await PhoneMade.probe(out)
+        let probe = try XCTUnwrap(probeRead)
+        XCTAssertEqual(probe.vcodec, "h264")
+        XCTAssertEqual(min(probe.width, probe.height), 720)
+        XCTAssertEqual(max(probe.width, probe.height), 1706)
+    }
 }
 
-/// A second of 1080x1920 noise at 40 Mbit/s: heavier than its 720p copy, as a phone's own clip is.
-private func writeNoise(to url: URL) async throws {
+/// Synthetic H.264 noise clip: defaults to a second of 1080x1920 at 40 Mbit/s (heavier than its 720p copy).
+private func writeNoise(to url: URL, width: Int = 1080, height: Int = 1920, frames: Int = 30, bitrate: Int = 40_000_000) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
     let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-        AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1080, AVVideoHeightKey: 1920,
-        AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 40_000_000],
+        AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
+        AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate],
     ])
     let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 1080, kCVPixelBufferHeightKey as String: 1920,
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
     ])
     writer.add(input)
     writer.startWriting()
     writer.startSession(atSourceTime: .zero)
     var seed: UInt64 = 1
-    for frame in 0..<30 {
+    for frame in 0..<frames {
         while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
         var buffer: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
         let pixels = try XCTUnwrap(buffer)
         CVPixelBufferLockBaseAddress(pixels, [])
-        let words = CVPixelBufferGetBytesPerRow(pixels) * 1920 / 8
+        let words = CVPixelBufferGetBytesPerRow(pixels) * height / 8
         let base = CVPixelBufferGetBaseAddress(pixels)!.bindMemory(to: UInt64.self, capacity: words)
         for i in 0..<words {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407

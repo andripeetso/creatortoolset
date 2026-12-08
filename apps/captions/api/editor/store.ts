@@ -220,6 +220,20 @@ export function newestDraft(id: string, names = draftNames(id).filter((n) => n.s
   return [...names].reverse().sort((a, b) => at.get(b)! - at.get(a)!)[0];
 }
 
+/** Millisecond timestamp of the most recently written draft cut for this edit (undefined when it has no drafts). */
+export function lastCutCompletedAt(id: string, names = draftNames(id)): number | undefined {
+  let latest = 0;
+  for (const n of names) {
+    try {
+      const mtime = statSync(path.join(editDir(id), "drafts", `${n}.json`)).mtimeMs;
+      if (mtime > latest) latest = mtime;
+    } catch {
+      /* saveDraft moves <name>.json aside before writing its replacement */
+    }
+  }
+  return latest > 0 ? Math.round(latest) : undefined;
+}
+
 /** What the steps found, each in its own file beside edit.json, so a step never overwrites a change the user made meanwhile. */
 export interface StepFiles {
   /** `eyeline`: per source version, the eye line found on this computer (eyeline.ts) */
@@ -1216,8 +1230,11 @@ export function summaryOf(e: EditMeta, drafts?: string[]): EditSummary {
   const costUsd = Object.values(readStep(e.id, "usage") ?? {}).reduce((n, u) => n + u.costUsd, 0);
   // every run starts with analyze: a version with none was cut by hand on an empty timeline
   const analyzed = row?.kind === "analyze" || (!!row && !!libraryDb().prepare("SELECT 1 FROM edit_jobs WHERE edit_id = ? AND kind = 'analyze' LIMIT 1").get(e.id));
-  const handMade = !analyzed && (drafts ?? draftNames(e.id)).length > 0;
-  return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}), ...(handMade ? { handMade: true as const } : {}) };
+  const allDrafts = drafts ?? draftNames(e.id);
+  const handMade = !analyzed && allDrafts.length > 0;
+  const activeDrafts = allDrafts.filter((n) => !e.marks?.[n]?.trashedAt);
+  const cutAt = lastCutCompletedAt(e.id, activeDrafts);
+  return { id: e.id, name: e.name, createdBy: e.createdBy, ...makerOf(e), createdAt: e.createdAt, updatedAt: e.updatedAt, sources: e.sources, ...(e.uploads ? { uploads: e.uploads } : {}), last, ...(costUsd ? { costUsd } : {}), ...(handMade ? { handMade: true as const } : {}), ...(cutAt !== undefined ? { lastCutCompletedAt: cutAt } : {}) };
 }
 
 /** Who made it, by name and picture, where the edit's workspace has a team: one person's own edits carry none. */

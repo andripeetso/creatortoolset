@@ -143,6 +143,8 @@ struct API {
     /// No route was checked yet (`ServerEntry.activeRoute` is nil): every request goes nowhere, so neither a sign-in nor
     /// footage reaches whatever answers at a saved plain-HTTP address on another network.
     var unrouted = false
+    /// Canonical public origin advertised by the server's descriptor, used when generating shareable links.
+    var publicUrl: URL? = nil
 
     /// A host that never resolves (RFC 2606): a request to it fails as no connection.
     static let nowhere = URL(string: "https://unrouted.invalid/")!
@@ -165,8 +167,23 @@ struct API {
     /// rides on it goes anywhere else.
     func url(_ path: String) -> URL {
         guard !unrouted else { return Self.nowhere }
-        guard let made = URL(string: path.hasPrefix("/") ? String(path.dropFirst()) : path, relativeTo: server)?.absoluteURL,
-              made.scheme == server.scheme, made.host() == server.host(), made.port == server.port else { return server }
+        return Self.resolve(path, against: server)
+    }
+
+    /// A shareable link to `path`: prefers the server's canonical `publicUrl` when advertised, falling back to the
+    /// reached route (`server`). Returns nil if the resolved host is unroutable (`.invalid`).
+    func linkURL(_ path: String) -> URL? {
+        if let base = publicUrl, base.host?.hasSuffix(".invalid") != true {
+            let resolved = Self.resolve(path, against: base)
+            return resolved.host?.hasSuffix(".invalid") == true ? nil : resolved
+        }
+        let resolved = url(path)
+        return resolved.host?.hasSuffix(".invalid") == true ? nil : resolved
+    }
+
+    private static func resolve(_ path: String, against base: URL) -> URL {
+        guard let made = URL(string: path.hasPrefix("/") ? String(path.dropFirst()) : path, relativeTo: base)?.absoluteURL,
+              made.scheme == base.scheme, made.host() == base.host(), made.port == base.port else { return base }
         return made
     }
 

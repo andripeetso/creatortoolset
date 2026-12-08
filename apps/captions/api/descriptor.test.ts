@@ -21,6 +21,20 @@ describe("the public descriptor", () => {
     expect(d.serverId).toMatch(/^[0-9a-f]{32}$/);
     expect(["mac", "linux", "hosted"]).toContain(d.platform);
   });
+
+  it("advertises publicUrl only when PUBLIC_ORIGIN is a valid http(s) origin", async () => {
+    vi.stubEnv("PUBLIC_ORIGIN", "");
+    const without = (await (await app.request("http://localhost/.well-known/creator-toolset/server")).json()) as { publicUrl?: string };
+    expect(without.publicUrl).toBeUndefined();
+
+    vi.stubEnv("PUBLIC_ORIGIN", "https://studio.example.com/nested/");
+    const withValid = (await (await app.request("http://localhost/.well-known/creator-toolset/server")).json()) as { publicUrl?: string };
+    expect(withValid.publicUrl).toBe("https://studio.example.com");
+
+    vi.stubEnv("PUBLIC_ORIGIN", "not-a-url");
+    const withBad = (await (await app.request("http://localhost/.well-known/creator-toolset/server")).json()) as { publicUrl?: string };
+    expect(withBad.publicUrl).toBeUndefined();
+  });
 });
 
 describe("the iPhone app's link file", () => {

@@ -176,3 +176,28 @@ describe("analysisStale", () => {
     expect(analysisStale(edit, { sentences: [], notes: [], sources: ["v1"], pairsV: PAIRS_VERSION })).toBe(true);
   });
 });
+
+describe("EditSummary.lastCutCompletedAt", () => {
+  it("reports the latest draft completion time and does not advance when the edit is renamed", async () => {
+    const { createEdit, readEdit, saveEdit, summaryOf } = await import("./store");
+    const edit = await createEdit("alex", { name: "Original title" }, false, undefined, "alex");
+    expect(edit).not.toBeNull();
+    // Before any drafts exist, lastCutCompletedAt is absent
+    expect(summaryOf(edit!).lastCutCompletedAt).toBeUndefined();
+
+    // Save a draft and record its completion timestamp
+    await saveDraft(edit!.id, "v1", { timeline: draft("first cut"), notes: [] });
+    const afterCut = summaryOf(edit!);
+    expect(typeof afterCut.lastCutCompletedAt).toBe("number");
+    const cutAt = afterCut.lastCutCompletedAt!;
+
+    // Wait briefly and rename the edit: updatedAt advances, lastCutCompletedAt stays unchanged
+    await new Promise((r) => setTimeout(r, 25));
+    const current = readEdit(edit!.id)!;
+    await saveEdit({ ...current, name: "Renamed title", updatedAt: Date.now() });
+    const renamed = readEdit(edit!.id)!;
+    const afterRename = summaryOf(renamed);
+    expect(afterRename.updatedAt).toBeGreaterThan(afterCut.updatedAt);
+    expect(afterRename.lastCutCompletedAt).toBe(cutAt);
+  });
+});

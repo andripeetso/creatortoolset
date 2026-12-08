@@ -31,6 +31,8 @@ export interface ServerDescriptor {
   protocol: 1;
   /** `account`: takes an account ticket at /oauth/token (a hosted server that names an account sign-in service). */
   capabilities: { pairing: boolean; dpop: boolean; connect: boolean; account: boolean };
+  /** Canonical public origin (from PUBLIC_ORIGIN) when configured, so phones can share desktop-matching links. */
+  publicUrl?: string;
 }
 
 export interface PairingLinkUrl {

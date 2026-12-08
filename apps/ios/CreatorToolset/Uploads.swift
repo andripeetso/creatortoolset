@@ -141,12 +141,37 @@ struct UploadItem: Codable, Identifiable, Hashable {
 @MainActor
 final class UploadStore: ObservableObject {
     @Published private(set) var items: [UploadItem] = [] {
-        didSet { byAsset = Self.byAsset(items) }
+        didSet {
+            byAsset = Self.byAsset(items)
+            notifyObservers()
+        }
     }
     /// Bytes of the chunk in flight, for the progress bar only (not saved).
-    @Published var liveBytes: [UUID: Int64] = [:]
+    @Published var liveBytes: [UUID: Int64] = [:] {
+        didSet { notifyObservers() }
+    }
     /// The newest upload of each camera-roll clip, per server (`key(asset:server:)`).
     private(set) var byAsset: [String: UploadItem] = [:]
+    private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    /// Yields whenever `items` or `liveBytes` changes; buffered to the latest signal so observers wake immediately without polling.
+    func changes() -> AsyncStream<Void> {
+        let token = UUID()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            observers[token] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.observers[token] = nil
+                }
+            }
+        }
+    }
+
+    private func notifyObservers() {
+        for continuation in observers.values {
+            continuation.yield(())
+        }
+    }
 
     let file: URL
     var throttle: TimeInterval = 1

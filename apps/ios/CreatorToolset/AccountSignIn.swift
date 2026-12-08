@@ -330,43 +330,119 @@ enum SheetEnd: Equatable {
     }
 }
 
+/// Serializes sheet presentations so a new sheet never starts while the previous one is still dismissing.
+/// Each slot stays held until `onDismiss` signals that the dismissal transition finished.
+@MainActor
+final class SheetPresentationQueue {
+    private var busy = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    /// Acquires the presentation slot, waiting until any prior sheet has finished dismissing.
+    func acquire() async throws {
+        if !busy {
+            busy = true
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiters.append((id, continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let index = self.waiters.firstIndex(where: { $0.id == id }) else { return }
+                let waiter = self.waiters.remove(at: index)
+                waiter.continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    /// Signals that the active sheet has finished dismissing (`onDismiss`), advancing the next queued sheet.
+    func didDismiss() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+            return
+        }
+        busy = false
+    }
+}
+
 /// The system's sign-in sheet. It shares the phone's browser sign-ins, so Apple or Google asks once for the account
 /// and not again for a hosted server.
 @MainActor
 final class WebSheet: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = WebSheet()
-    private var session: ASWebAuthenticationSession?
+
+    typealias SessionRunner = @MainActor (URL, @escaping @MainActor (Result<URL?, Error>) -> Void) -> (() -> Void)?
+    typealias DismissalWaiter = @MainActor () async -> Void
+
+    private let queue = SheetPresentationQueue()
+    private let runSession: SessionRunner?
+    private let awaitDismissal: DismissalWaiter?
+    private var cancelActive: (() -> Void)?
     private var current: UUID?
     private var done: CheckedContinuation<URL?, Error>?
-    private var closedAt = Date.distantPast
+
+    override init() {
+        self.runSession = nil
+        self.awaitDismissal = nil
+        super.init()
+    }
+
+    init(runSession: @escaping SessionRunner, awaitDismissal: @escaping DismissalWaiter) {
+        self.runSession = runSession
+        self.awaitDismissal = awaitDismissal
+        super.init()
+    }
 
     /// The one-time code the sign-in ended with; nil when the person closed the sheet. The server's `?error=` words
     /// are thrown.
     func open(_ url: URL, ends what: String) async throws -> String? {
-        // ponytail: a sheet opened while the one before is still sliding away may not show; 0.6 s is a guess, tune on a phone
-        let wait = 0.6 - Date().timeIntervalSince(closedAt)
-        if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
-        let back: URL? = try await withCheckedThrowingContinuation { continuation in
-            session?.cancel()
-            finish(.success(nil))   // a sheet still open gives way to this one
-            let id = UUID()
-            current = id
-            done = continuation
-            let sheet = ASWebAuthenticationSession(url: url, callbackURLScheme: "creatortoolset") { [weak self] url, error in
-                Task { @MainActor in
+        // If a sheet is actively open, cancel it first so its dismissal completes and releases the queue.
+        if current != nil {
+            cancelActive?()
+            finish(.success(nil))
+        }
+        try await queue.acquire()
+        let id = UUID()
+        let back: URL? = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                current = id
+                done = continuation
+                let complete: @MainActor (Result<URL?, Error>) -> Void = { [weak self] result in
                     guard let self, self.current == id else { return }
-                    if let url {
-                        self.finish(.success(url))
-                    } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
-                        self.finish(.success(nil))
-                    } else {
-                        self.finish(.failure(error ?? AccountError.refused("The sign-in didn't finish")))
+                    self.finish(result)
+                }
+                if let runSession {
+                    cancelActive = runSession(url, complete)
+                } else {
+                    let sheet = ASWebAuthenticationSession(url: url, callbackURLScheme: "creatortoolset") { url, error in
+                        Task { @MainActor in
+                            if let url {
+                                complete(.success(url))
+                            } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                                complete(.success(nil))
+                            } else {
+                                complete(.failure(error ?? AccountError.refused("The sign-in didn't finish")))
+                            }
+                        }
                     }
+                    sheet.presentationContextProvider = self
+                    cancelActive = { sheet.cancel() }
+                    if !sheet.start() { complete(.failure(AccountError.refused("The sign-in sheet didn't open"))) }
                 }
             }
-            sheet.presentationContextProvider = self
-            session = sheet
-            if !sheet.start() { finish(.failure(AccountError.refused("The sign-in sheet didn't open"))) }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.current == id else { return }
+                self.cancelActive?()
+                self.finish(.failure(CancellationError()))
+            }
         }
         guard let back else { return nil }
         switch SheetEnd(back, what) {
@@ -376,19 +452,54 @@ final class WebSheet: NSObject, ASWebAuthenticationPresentationContextProviding 
         }
     }
 
-    /// Answers the sign-in that is waiting, once.
+    /// Answers the sign-in that is waiting, once, and releases the presentation queue once dismissal finishes.
     private func finish(_ result: Result<URL?, Error>) {
+        guard done != nil || current != nil else { return }
         done?.resume(with: result)
         done = nil
-        session = nil
+        cancelActive = nil
         current = nil
-        closedAt = Date()
+        let waiter = awaitDismissal ?? { [weak self] in
+            guard let self else { return }
+            await Self.waitForWindowDismissal(self.keyWindow())
+        }
+        Task { @MainActor [weak self] in
+            await waiter()
+            self?.queue.didDismiss()
+        }
+    }
+
+    private func keyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+    }
+
+    /// Waits for UIKit's active dismissal transition (if any) on the window's top view controller to complete.
+    private static func waitForWindowDismissal(_ window: UIWindow?) async {
+        guard let root = window?.rootViewController else { return }
+        func activeCoordinator() -> UIViewControllerTransitionCoordinator? {
+            var top = root
+            while let presented = top.presentedViewController { top = presented }
+            return top.transitionCoordinator ?? top.presentingViewController?.transitionCoordinator
+        }
+        if let coordinator = activeCoordinator() {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                coordinator.animate(alongsideTransition: nil) { _ in continuation.resume() }
+            }
+            return
+        }
+        // If dismissal starts on the next runloop turn, yield once and observe its coordinator if present.
+        await Task.yield()
+        if let coordinator = activeCoordinator() {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                coordinator.animate(alongsideTransition: nil) { _ in continuation.resume() }
+            }
+        }
     }
 
     /// Asked on the main thread.
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         MainActor.assumeIsolated {
-            UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? ASPresentationAnchor()
+            keyWindow() ?? ASPresentationAnchor()
         }
     }
 }

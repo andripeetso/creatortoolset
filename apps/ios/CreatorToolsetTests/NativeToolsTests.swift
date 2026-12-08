@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import CreatorToolset
 
@@ -546,6 +547,83 @@ final class NativeToolsTests: XCTestCase {
         XCTAssertFalse(redirect)
         XCTAssertFalse(nonDescriptor)
         XCTAssertTrue(provisionalOk)
+    }
+
+    func testSecondWaitOnSameJobNotifiesAgainWhilePreservingRawReadKeys() throws {
+        let edits: [EditorSummary] = try decode(Self.edits)
+        var todo: EditorTodo = try decode(Self.todo)
+        let rawJobKey = todo.sheets[0].key
+
+        let firstRows = ChatList.arrange(rows: EditorChats.rows(edits: edits, todo: todo))
+        let tummyRow = try XCTUnwrap(firstRows.first { $0.title == "Tummy time: 3 mistakes" })
+        // Raw keys are untouched so POST /api/editor/todo/read receives the exact server key
+        XCTAssertTrue(tummyRow.keys.contains(rawJobKey))
+        XCTAssertFalse(tummyRow.keys.contains { $0.contains("@") })
+
+        let first = AppNotifications.fresh(firstRows, shown: [])
+        XCTAssertTrue(first.notes.contains { $0.title == "Tummy time: 3 mistakes" })
+        // Same wait timestamp stays suppressed
+        XCTAssertTrue(AppNotifications.fresh(firstRows, shown: first.shown).notes.isEmpty)
+
+        // Same job enters a second wait (newer `at` timestamp): notifies again
+        todo.sheets[0].at += 60_000
+        let secondRows = ChatList.arrange(rows: EditorChats.rows(edits: edits, todo: todo))
+        let second = AppNotifications.fresh(secondRows, shown: first.shown)
+        XCTAssertEqual(second.notes.map(\.title), ["Tummy time: 3 mistakes"])
+        // And stays suppressed on subsequent polls at the same timestamp
+        XCTAssertTrue(AppNotifications.fresh(secondRows, shown: second.shown).notes.isEmpty)
+    }
+
+    @MainActor
+    func testCutPlayerPoolBoundsCapacityEvictsAndCleansUp() throws {
+        let clip = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "tiny", withExtension: "mp4"))
+        let pool = CutPlayerPool(capacity: 2)
+
+        let p1 = pool.player(for: "e1/V1A-1") { AVPlayer(url: clip) }
+        let p2 = pool.player(for: "e1/V1A-2") { AVPlayer(url: clip) }
+        XCTAssertEqual(pool.count, 2)
+        XCTAssertEqual(pool.keys, ["e1/V1A-1", "e1/V1A-2"])
+        XCTAssertNotNil(p1.currentItem)
+        XCTAssertNotNil(p2.currentItem)
+
+        // Accessing e1/V1A-1 refreshes its LRU position so e1/V1A-2 is evicted next
+        let p1Again = pool.player(for: "e1/V1A-1") { XCTFail("should reuse cached player"); return AVPlayer() }
+        XCTAssertTrue(p1 === p1Again)
+        XCTAssertEqual(pool.keys, ["e1/V1A-2", "e1/V1A-1"])
+
+        let p3 = pool.player(for: "e1/V1A-3") { AVPlayer(url: clip) }
+        XCTAssertEqual(pool.count, 2)
+        XCTAssertEqual(pool.keys, ["e1/V1A-1", "e1/V1A-3"])
+        XCTAssertNil(p2.currentItem) // evicted player had its item cleared
+        XCTAssertNotNil(p3.currentItem)
+
+        // Marking e1/V1A-3 as active updates activeKey and promotes recency
+        pool.didStartPlaying("e1/V1A-3")
+        XCTAssertEqual(pool.activeKey, "e1/V1A-3")
+        XCTAssertEqual(p1.rate, 0)
+
+        // Releasing all tears down every remaining player item
+        pool.releaseAll()
+        XCTAssertEqual(pool.count, 0)
+        XCTAssertNil(pool.activeKey)
+        XCTAssertNil(p1.currentItem)
+        XCTAssertNil(p3.currentItem)
+    }
+
+    func testDoneStatusUsesLastCutCompletedAtAndFallsBackForOlderServers() throws {
+        let emptyTodo: EditorTodo = try decode(Data("{}".utf8))
+        let renamedWithCut: [EditorSummary] = try decode(Data(#"""
+        [
+          {"id":"e1","name":"Renamed edit","updatedAt":1794499999000,"lastCutCompletedAt":1794417379000,"drafts":2,"busy":false,"waiting":0},
+          {"id":"e2","name":"Legacy server edit","updatedAt":1794499999000,"drafts":1,"busy":false,"waiting":0},
+          {"id":"e3","name":"No cuts yet","updatedAt":1794499999000,"drafts":0,"busy":false,"waiting":0}
+        ]
+        """#.utf8))
+
+        let rows = EditorChats.rows(edits: renamedWithCut, todo: emptyTodo)
+        XCTAssertEqual(rows[0].finished, Date(timeIntervalSince1970: 1_794_417_379))
+        XCTAssertEqual(rows[1].finished, Date(timeIntervalSince1970: 1_794_499_999))
+        XCTAssertNil(rows[2].finished)
     }
 }
 

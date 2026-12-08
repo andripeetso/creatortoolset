@@ -210,6 +210,40 @@ describe("a message sent while its video uploads", () => {
     expect(last).toMatchObject({ status: "error", text: `"Lost.mp4" was not uploaded, so this message got no reply: add it again and send the message again.` });
     expect(heard).toMatchObject([{ username: "yul", kind: "failed", reply: last.id, title: "Here" }]);
   });
+
+  it("rebinds a held turn when a restarted upload replaces the original upload id", async () => {
+    const p = await person("zoe");
+    const original = await p.upload("Retake.mp4");
+    expect((await p.send({ text: "Use the retake", files: [original.id] })).status).toBe(202);
+    const job = p.claim();
+    expect(await stillWaiting(job)).toBe(true);
+
+    // Client restarts upload with a new id and rebinds the held turn from original.id -> fresh.id
+    const fresh = await p.upload("Retake.mp4");
+    const rebind = await app.request("/api/assistant/rebind", {
+      method: "POST",
+      ...json({ from: original.id, to: fresh.id }, { cookie: p.cookie }),
+    });
+    expect(rebind.status).toBe(200);
+    expect(await rebind.json()).toEqual({ ok: true, rebound: true });
+
+    // Completing the new upload unblocks the held turn with the new file id
+    expect((await fresh.part()).status).toBe(200);
+    const got = await job;
+    expect(got.user).toContain(`file id ${fresh.id}`);
+    expect(got.user).not.toContain(`file id ${original.id}`);
+    await p.answer(got.id, "Got the rebound video.");
+    const done = await settled(p);
+    expect(done.messages.at(-2)!.files).toEqual([{ id: fresh.id, name: "Retake.mp4" }]);
+    expect(done.messages.at(-1)).toMatchObject({ text: "Got the rebound video.", status: "done" });
+
+    // Rejects unknown target upload id
+    const bad = await app.request("/api/assistant/rebind", {
+      method: "POST",
+      ...json({ from: original.id, to: "00000000-0000-4000-8000-000000000000" }, { cookie: p.cookie }),
+    });
+    expect(bad.status).toBe(400);
+  });
 });
 
 describe("a message sent with later: the phone keeps uploading after the reply", () => {

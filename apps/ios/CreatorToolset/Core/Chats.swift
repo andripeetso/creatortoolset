@@ -19,6 +19,8 @@ struct ChatRow: Identifiable, Hashable {
     /// The server's own names for what waits on the person in it right now. A name not seen
     /// before is news (a notification); "Mark read" hands them back to where the row came from.
     var keys: [String] = []
+    /// Wait timestamps (ms since 1970) keyed by waiting item key, so a second wait on the same job notifies again.
+    var waitTimestamps: [String: Int64] = [:]
     /// When its work last ended with nothing left to ask: the row says Done until it is opened.
     var finished: Date?
     /// A New edit made on this phone (`PhoneEdit.id`): the phone keeps its row, and a swipe removes it.
@@ -508,13 +510,15 @@ final class ChatsModel: ObservableObject {
         return ChatList.text(view.messages)
     }
 
-    /// The chat's address on its server, as the desktop's Copy → Chat link gives it.
+    /// The chat's address on its server, as the desktop's Copy → Chat link gives it: uses the server's
+    /// canonical public address when advertised by its descriptor, falling back to the reached address.
     func link(of id: String) -> String? {
-        guard let api = ToolsetAPI.current, let id = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return nil }
-        let url = api.url("/?chat=\(id)")
-        // shortcut: the address this phone reaches the server at; one only the phone uses (a LAN or relay route) can differ
-        // from the desktop's. Upgrade when the server says its own public address.
-        return url.host?.hasSuffix(".invalid") == true ? nil : url.absoluteString
+        Self.link(of: id, api: ToolsetAPI.current)
+    }
+
+    static func link(of id: String, api: ToolsetAPI?) -> String? {
+        guard let api, let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return nil }
+        return api.linkURL("/?chat=\(encoded)")?.absoluteString
     }
 
     enum ChatAction { case settle(Bool), pin(Bool, at: Double? = nil), snooze(Date?), rename(String), unread, delete }

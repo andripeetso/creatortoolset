@@ -242,6 +242,8 @@ export interface EditSummary {
   costUsd?: number;
   /** GET /api/editor only: something of it waits for the person's go (a held pass, a cards look sheet: GET /api/editor/todo) */
   waits?: "go";
+  /** Millisecond timestamp when the newest draft cut was written (unchanged by renames); absent when there are no cuts. */
+  lastCutCompletedAt?: number;
 }
 
 /** One spoken sentence of the footage (analyze): numbered from 1 across every source, in recording order. */

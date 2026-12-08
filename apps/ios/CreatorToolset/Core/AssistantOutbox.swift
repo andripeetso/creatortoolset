@@ -100,6 +100,11 @@ final class AssistantOutbox: ObservableObject {
     private var uploader: Uploader?
     private var uploading: Task<Void, Never>?
     private var beginning: Task<Void, Never>?
+    private var beginningIds: Set<String> = []
+    private var leaving: Task<Void, Never>?
+    private var pendingWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// Maximum time `leave()` waits for in-flight Photos exports within the background-task window.
+    var pendingExportWait: Duration = .seconds(15)
     /// The video going up, by its id.
     private var going: String?
     private var moment = UIBackgroundTaskIdentifier.invalid
@@ -120,16 +125,113 @@ final class AssistantOutbox: ObservableObject {
         }
     }
 
-    /// The app leaves the front (he locks the phone, opens another app): every video that has the server's
-    /// id is handed to iOS as it stands, oldest message first, and goes on up without the app.
-    // ponytail: a video with no id yet, or still coming from Photos, is not handed over: it goes when the app is open again
+    /// The app leaves the front (he locks the phone, opens another app): pre-allocates upload IDs for ready
+    /// videos without one, hands all ready videos to iOS oldest message first, and waits within the background
+    /// task window for any in-flight Photos exports to finish so they can be allocated and handed over too.
     func leave() {
-        let videos = items.filter { $0.failed == nil }.flatMap { $0.videos ?? [] }.filter { $0.file != nil }
-        guard let uploader, !videos.isEmpty else { return }
-        let moment = UIApplication.shared.beginBackgroundTask()
-        Task {
-            await uploader.handOver(videos)
-            UIApplication.shared.endBackgroundTask(moment)
+        let active = activeVideos
+        guard let uploader, !active.isEmpty else { return }
+        leaving?.cancel()
+        var bgTask = UIBackgroundTaskIdentifier.invalid
+        let task = Task { [weak self] in
+            defer {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
+            guard let self else { return }
+            // 1. Pre-allocate upload IDs for ready videos that do not have one yet.
+            await self.preallocateForLeave(using: uploader)
+            guard !Task.isCancelled else { return }
+            // 2. Hand over every ready video with a server upload ID immediately.
+            let ready = self.activeVideos.filter { $0.file != nil }
+            var handedIds = Set(ready.map(\.id))
+            if !ready.isEmpty {
+                await uploader.handOver(ready)
+            }
+            // 3. Wait (within the background task window) for any in-flight Photos exports to finish.
+            let deadline = ContinuousClock.now + self.pendingExportWait
+            while !Task.isCancelled, self.hasPendingVideos {
+                let remaining = deadline - ContinuousClock.now
+                guard remaining > .zero else { break }
+                await self.waitForPendingChange(timeout: remaining)
+                guard !Task.isCancelled else { break }
+                await self.preallocateForLeave(using: uploader)
+                guard !Task.isCancelled else { break }
+                let newlyReady = self.activeVideos.filter { $0.file != nil && !handedIds.contains($0.id) }
+                if !newlyReady.isEmpty {
+                    for v in newlyReady { handedIds.insert(v.id) }
+                    await uploader.handOver(newlyReady)
+                }
+            }
+        }
+        bgTask = UIApplication.shared.beginBackgroundTask {
+            task.cancel()
+        }
+        leaving = task
+    }
+
+    /// All videos on non-failed messages, oldest message first.
+    private var activeVideos: [QueuedMessage.Video] {
+        items.filter { $0.failed == nil }.flatMap { $0.videos ?? [] }
+    }
+
+    private var hasPendingVideos: Bool {
+        activeVideos.contains { $0.pending == true }
+    }
+
+    /// Allocates server upload IDs for ready videos that don't have one yet, awaiting any in-flight `begin`
+    /// first so a video mid-allocation when the app backgrounds is still included in the handover.
+    private func preallocateForLeave(using uploader: Uploader) async {
+        if let running = beginning {
+            await running.value
+        }
+        while !Task.isCancelled,
+              let video = activeVideos.first(where: { $0.file == nil && $0.pending != true && !beginningIds.contains($0.id) }) {
+            beginningIds.insert(video.id)
+            let result: Result<String, Error>
+            do { result = .success(try await uploader.begin(video)) } catch { result = .failure(error) }
+            beginningIds.remove(video.id)
+            if Task.isCancelled { return }
+            guard went(result, video, done: { self.begun(video.id, as: $0) }) else { break }
+        }
+    }
+
+    /// Suspends until a pending Photos export resolves (via `handed`) or `timeout` elapses.
+    private func waitForPendingChange(timeout: Duration) async {
+        let token = UUID()
+        let timer = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.resumePendingWaiter(token)
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || !hasPendingVideos {
+                    continuation.resume()
+                    return
+                }
+                pendingWaiters[token] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumePendingWaiter(token)
+            }
+        }
+        timer.cancel()
+    }
+
+    private func resumePendingWaiter(_ token: UUID) {
+        if let continuation = pendingWaiters.removeValue(forKey: token) {
+            continuation.resume()
+        }
+    }
+
+    private func notifyPendingChanged() {
+        let waiters = pendingWaiters
+        pendingWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume()
         }
     }
 
@@ -175,6 +277,10 @@ final class AssistantOutbox: ObservableObject {
         stopUploading()
         beginning?.cancel()
         beginning = nil
+        beginningIds.removeAll()
+        leaving?.cancel()
+        leaving = nil
+        notifyPendingChanged()
         serverWaits = false
         self.file = file
         guard let file, let data = try? Data(contentsOf: file),
@@ -206,6 +312,7 @@ final class AssistantOutbox: ObservableObject {
     func remove(_ id: String) {
         items.removeAll { $0.id == id }
         save()
+        notifyPendingChanged()
     }
 
     /// A video that left the box with its message before Photos had handed it over: now it has (it can go
@@ -226,6 +333,7 @@ final class AssistantOutbox: ObservableObject {
                 queued.failed = "A video could not be read: add it again"
             }
         }
+        notifyPendingChanged()
     }
 
     /// A message marked "Not sent" goes back in line. A Media Library add is asked for again: its upload may have
@@ -291,8 +399,10 @@ final class AssistantOutbox: ObservableObject {
         if beginning == nil, unbegun != nil {
             beginning = Task { [weak self] in
                 while let self, !Task.isCancelled, let video = self.unbegun {
+                    self.beginningIds.insert(video.id)
                     let result: Result<String, Error>
                     do { result = .success(try await uploader.begin(video)) } catch { result = .failure(error) }
+                    self.beginningIds.remove(video.id)
                     if Task.isCancelled { return }
                     guard self.went(result, video, done: { self.begun(video.id, as: $0) }) else { break }
                     self.sendParts(uploader, moved: moved)
@@ -310,6 +420,11 @@ final class AssistantOutbox: ObservableObject {
             await beginning?.value
             await uploading?.value
         }
+    }
+
+    /// Waits until the most recent `leave()` handover task finishes (for a test).
+    func leaveSettled() async {
+        await leaving?.value
     }
 
     private func sendParts(_ uploader: Uploader, moved: @escaping () -> Void) {
@@ -374,7 +489,7 @@ final class AssistantOutbox: ObservableObject {
     /// One Photos is still handing over has to wait for that.
     private var unbegun: QueuedMessage.Video? {
         for message in items where message.failed == nil {
-            if let video = message.videos?.first(where: { $0.file == nil && $0.pending != true }) { return video }
+            if let video = message.videos?.first(where: { $0.file == nil && $0.pending != true && !beginningIds.contains($0.id) }) { return video }
         }
         return nil
     }

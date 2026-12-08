@@ -395,4 +395,28 @@ final class ChatsTests: XCTestCase {
         let manyActive = ChatsModel.pruneOpened(opened, active: ["row-1", "row-2", "row-3", "row-4"], limit: 3)
         XCTAssertEqual(Set(manyActive.keys), Set(["row-1", "row-2", "row-3", "row-4"]))
     }
+
+    func testChatLinkUsesCanonicalPublicUrlWhenAdvertisedAndFallsBackToReachedUrl() throws {
+        // ServerDescriptor decodes optional publicUrl and normalizes valid origins
+        let withPublic = try decode(Data(#"{"serverId":"srv1","label":"Mac","protocol":1,"publicUrl":"https://studio.example.com/extra?x=1"}"#.utf8), as: ServerDescriptor.self)
+        XCTAssertEqual(withPublic.canonicalPublicUrl?.absoluteString, "https://studio.example.com/")
+        let withoutPublic = try decode(Data(#"{"serverId":"srv1","label":"Mac","protocol":1}"#.utf8), as: ServerDescriptor.self)
+        XCTAssertNil(withoutPublic.canonicalPublicUrl)
+        let badPublic = try decode(Data(#"{"serverId":"srv1","label":"Mac","protocol":1,"publicUrl":"javascript:alert(1)"}"#.utf8), as: ServerDescriptor.self)
+        XCTAssertNil(badPublic.canonicalPublicUrl)
+
+        // When reached over LAN/relay but descriptor advertised canonical publicUrl, share link uses publicUrl
+        var lanWithPublic = API(server: URL(string: "http://192.0.2.42:3000/")!, cookie: "c", username: "sam")
+        lanWithPublic.publicUrl = withPublic.canonicalPublicUrl
+        XCTAssertEqual(ChatsModel.link(of: "chat-42", api: lanWithPublic), "https://studio.example.com/?chat=chat-42")
+
+        // When server doesn't advertise publicUrl (older server), falls back to reached server URL
+        let lanOnly = API(server: URL(string: "http://192.0.2.42:3000/")!, cookie: "c", username: "sam")
+        XCTAssertEqual(ChatsModel.link(of: "chat-42", api: lanOnly), "http://192.0.2.42:3000/?chat=chat-42")
+
+        // Unrouted without publicUrl returns nil (never exposes .invalid host)
+        var unrouted = API(server: URL(string: "http://192.0.2.42:3000/")!, cookie: "c", username: "sam")
+        unrouted.unrouted = true
+        XCTAssertNil(ChatsModel.link(of: "chat-42", api: unrouted))
+    }
 }

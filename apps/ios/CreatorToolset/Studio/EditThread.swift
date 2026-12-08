@@ -419,6 +419,7 @@ struct EditThreadView: View {
     /// Request changes: the box takes the keyboard.
     @State private var focus = 0
     @StateObject private var voice = VoiceInput()
+    @State private var playerPool = CutPlayerPool(capacity: 4)
 
     init(id: String) {
         self.id = id
@@ -453,7 +454,10 @@ struct EditThreadView: View {
             .confirmationDialog("Open \(model.edit?.drafts.last?.name ?? "the cut") in Resolve on the Mac?", isPresented: $askResolve, titleVisibility: .visible) {
                 Button("Open in Resolve") { Task { await model.openInResolve() } }
             }
-            .onDisappear { voice.cancel() }
+            .onDisappear {
+                voice.cancel()
+                playerPool.releaseAll()
+            }
             .task {
                 ChatsModel.shared.watch()
                 await model.load()
@@ -531,7 +535,7 @@ struct EditThreadView: View {
             .foregroundStyle(.red)
             .frame(maxWidth: .infinity, alignment: .leading)
         case .cut(let draft):
-            CutCard(editId: id, draft: draft, api: model.api) { await model.sendToReview(draft) }
+            CutCard(editId: id, draft: draft, api: model.api, pool: playerPool) { await model.sendToReview(draft) }
         case .said(_, let text):
             UserBubble(text: text)
         case .reply(_, let text, let steps, let failed):
@@ -575,11 +579,7 @@ struct EditThreadView: View {
                          working: model.turn != nil, sending: model.sending || model.busy, autofocus: focus > 0,
                          mic: ComposerMic(phase: voice.phase, status: voice.status) {
                              // the cut waits, and the note says the moment it was spoken at
-                             let at = CutCard.playing.flatMap { player -> Double? in
-                                 player.pause()
-                                 let t = player.currentTime().seconds
-                                 return t.isFinite && t > 0 ? t : nil
-                             }
+                             let at = playerPool.pauseAndTimestamp()
                              voice.toggle { words in text = VoiceInput.appended(at.map { "At \(clock($0)): \(words)" } ?? words, to: text) }
                          },
                          onSend: send) { EmptyView() }
@@ -626,7 +626,7 @@ struct EditThreadView: View {
                     .foregroundStyle(Color("AccentColor"))
                 }
             }
-            CutCard(editId: id, draft: draft, api: model.api) { await model.sendToReview(draft) }
+            CutCard(editId: id, draft: draft, api: model.api, pool: playerPool) { await model.sendToReview(draft) }
             if let ref = draft.review, status != .approved, model.running == nil, model.queued.isEmpty {
                 HStack(spacing: 10) {
                     WideButton(title: ReviewAsset.approveTitle(model.review?.latest?.next), systemImage: "checkmark") {
@@ -666,18 +666,129 @@ struct EditThreadView: View {
     }
 }
 
-/// The newest cut's preview, playing in place (its name, state and Review › are the line above it); Send to Review
+/// Capped LRU pool of `AVPlayer` instances keyed by cut card ID (`"\(editId)/\(draft.name)"`).
+/// Pauses other pooled players when one starts playing, tracks the active player for voice-note
+/// timestamps, and cleans up evicted players by pausing and detaching their items.
+@MainActor
+final class CutPlayerPool {
+    private struct Entry {
+        let key: String
+        let player: AVPlayer
+        var rateObservation: NSKeyValueObservation?
+    }
+
+    let capacity: Int
+    /// Ordered from least-recently-used (front) to most-recently-used (back).
+    private var entries: [Entry] = []
+    /// Most recently active (playing or accessed) card key.
+    private(set) var activeKey: String?
+
+    init(capacity: Int = 4) {
+        self.capacity = max(1, capacity)
+    }
+
+    var count: Int { entries.count }
+    var keys: [String] { entries.map(\.key) }
+
+    /// Returns a pooled player for `key` (updating LRU recency) or creates one via `make`,
+    /// evicting and cleaning up least-recently-used player(s) above `capacity`.
+    @discardableResult
+    func player(for key: String, make: () -> AVPlayer) -> AVPlayer {
+        if let index = entries.firstIndex(where: { $0.key == key }) {
+            let entry = entries.remove(at: index)
+            entries.append(entry)
+            if activeKey == nil { activeKey = key }
+            return entry.player
+        }
+        let player = make()
+        let observation = player.observe(\.rate, options: [.new]) { [weak self] _, change in
+            guard let rate = change.newValue, rate > 0 else { return }
+            Task { @MainActor [weak self] in
+                self?.didStartPlaying(key)
+            }
+        }
+        entries.append(Entry(key: key, player: player, rateObservation: observation))
+        if activeKey == nil { activeKey = key }
+        evictIfNeeded(protecting: key)
+        return player
+    }
+
+    /// Marks `key` as active and pauses every other player in the pool.
+    func didStartPlaying(_ key: String) {
+        guard let index = entries.firstIndex(where: { $0.key == key }) else { return }
+        let entry = entries.remove(at: index)
+        entries.append(entry)
+        activeKey = key
+        for other in entries where other.key != key {
+            other.player.pause()
+        }
+    }
+
+    /// Pauses the player for `key` without evicting it (e.g. when its card scrolls offscreen).
+    func pause(_ key: String) {
+        entries.first { $0.key == key }?.player.pause()
+    }
+
+    /// Pauses all pooled players and returns the current timestamp (in seconds) of the playing or most recently active cut.
+    func pauseAndTimestamp() -> Double? {
+        let chosen = entries.first(where: { $0.player.rate > 0 })
+            ?? activeKey.flatMap { key in entries.first(where: { $0.key == key }) }
+            ?? entries.last
+        for entry in entries {
+            entry.player.pause()
+        }
+        guard let player = chosen?.player else { return nil }
+        let t = player.currentTime().seconds
+        return t.isFinite && t > 0 ? t : nil
+    }
+
+    /// Evicts and cleans up a specific card's player.
+    func release(_ key: String) {
+        guard let index = entries.firstIndex(where: { $0.key == key }) else { return }
+        let removed = entries.remove(at: index)
+        cleanup(removed)
+        if activeKey == key { activeKey = entries.last?.key }
+    }
+
+    /// Evicts and cleans up all pooled players.
+    func releaseAll() {
+        for entry in entries {
+            cleanup(entry)
+        }
+        entries.removeAll()
+        activeKey = nil
+    }
+
+    private func evictIfNeeded(protecting protectedKey: String) {
+        while entries.count > capacity {
+            let candidate = entries.firstIndex(where: { $0.key != protectedKey && $0.player.rate == 0 })
+                ?? entries.firstIndex(where: { $0.key != protectedKey })
+            guard let index = candidate else { break }
+            let evicted = entries.remove(at: index)
+            cleanup(evicted)
+            if activeKey == evicted.key { activeKey = entries.last?.key }
+        }
+    }
+
+    private func cleanup(_ entry: Entry) {
+        entry.rateObservation?.invalidate()
+        entry.player.pause()
+        entry.player.replaceCurrentItem(with: nil)
+    }
+}
+
+/// A cut's preview card, playing in place via a shared LRU `CutPlayerPool`; Send to Review
 /// under it while it is not there.
 private struct CutCard: View {
     let editId: String
     let draft: EditorProject.Draft
     let api: API?
+    let pool: CutPlayerPool
     let sendToReview: () async -> Void
     @State private var player: AVPlayer?
     @State private var busy = false
-    /// The cut on the page: the note box's mic pauses it.
-    /// shortcut: one cut plays on the page (the newest); a list of players needs one per card
-    static weak var playing: AVPlayer?
+
+    private var cardKey: String { "\(editId)/\(draft.name)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -689,12 +800,13 @@ private struct CutCard: View {
                 .frame(width: 180, height: 320)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
                 .onAppear {
-                    if player == nil, let api {
-                        player = api.player("/api/editor/\(editId)/drafts/\(pathPiece(draft.name))/preview")
+                    if let api {
+                        player = pool.player(for: cardKey) {
+                            api.player("/api/editor/\(editId)/drafts/\(pathPiece(draft.name))/preview")
+                        }
                     }
-                    Self.playing = player
                 }
-                .onDisappear { player?.pause() }
+                .onDisappear { pool.pause(cardKey) }
             }
             if draft.review == nil, draft.preview == true {
                 Button {

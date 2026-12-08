@@ -161,4 +161,105 @@ final class AccountSignInTests: XCTestCase {
         XCTAssertEqual(AccountError.unreachable("creatortoolset.com").localizedDescription, "Can't reach creatortoolset.com. Check the connection and try again.")
         XCTAssertEqual(AccountError.refused("There is no account here for that sign-in").localizedDescription, "There is no account here for that sign-in")
     }
+
+    @MainActor func testSheetPresentationQueueAdvancesStrictlyOnDismissAndHandlesCancellation() async throws {
+        let queue = SheetPresentationQueue()
+        var order: [String] = []
+
+        // First sheet acquires immediately
+        try await queue.acquire()
+        order.append("acquired-1")
+
+        // Second and third sheets wait in FIFO order until didDismiss() fires
+        let second = Task { @MainActor in
+            try await queue.acquire()
+            order.append("acquired-2")
+        }
+        let cancelled = Task { @MainActor in
+            try await queue.acquire()
+            order.append("acquired-cancelled")
+        }
+        let third = Task { @MainActor in
+            try await queue.acquire()
+            order.append("acquired-3")
+        }
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(order, ["acquired-1"])
+
+        // Cancel middle waiter before first dismisses
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        // First sheet dismisses -> second acquires immediately
+        queue.didDismiss()
+        try await second.value
+        XCTAssertEqual(order, ["acquired-1", "acquired-2"])
+
+        // Third still waits until second dismisses
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(order, ["acquired-1", "acquired-2"])
+
+        queue.didDismiss()
+        try await third.value
+        XCTAssertEqual(order, ["acquired-1", "acquired-2", "acquired-3"])
+
+        queue.didDismiss()
+        // Queue is idle again: next acquire proceeds immediately without waiting
+        try await queue.acquire()
+        order.append("acquired-4")
+        XCTAssertEqual(order, ["acquired-1", "acquired-2", "acquired-3", "acquired-4"])
+        queue.didDismiss()
+    }
+
+    @MainActor func testWebSheetWaitsForPriorDismissalNotHardcodedSleep() async throws {
+        var events: [String] = []
+        var releaseFirstDismissal: CheckedContinuation<Void, Never>?
+        var dismissalCount = 0
+
+        let sheet = WebSheet(
+            runSession: { url, complete in
+                events.append("start:\(url.path)")
+                let code = url.path.replacingOccurrences(of: "/", with: "")
+                let what = code == "first" ? "account" : "signin"
+                complete(.success(URL(string: "creatortoolset://\(what)?code=\(code)-ok")!))
+                return nil
+            },
+            awaitDismissal: {
+                dismissalCount += 1
+                if dismissalCount == 1 {
+                    await withCheckedContinuation { continuation in
+                        releaseFirstDismissal = continuation
+                    }
+                    events.append("dismissed:first")
+                } else {
+                    events.append("dismissed:second")
+                }
+            }
+        )
+
+        let firstCode = try await sheet.open(URL(string: "https://example.test/first")!, ends: "account")
+        XCTAssertEqual(firstCode, "first-ok")
+        // Wait until first dismissal waiter is registered
+        while releaseFirstDismissal == nil { await Task.yield() }
+
+        // Start second sheet immediately while first is still dismissing
+        let startedAt = ContinuousClock.now
+        let secondTask = Task { @MainActor in
+            try await sheet.open(URL(string: "https://example.test/second")!, ends: "signin")
+        }
+        for _ in 0..<10 { await Task.yield() }
+        // Second sheet must not start before first finishes dismissing
+        XCTAssertEqual(events, ["start:/first"])
+
+        // Signal dismissal completion -> second sheet starts immediately (well under the old 0.6s guess)
+        releaseFirstDismissal?.resume()
+        let secondCode = try await secondTask.value
+        let elapsed = ContinuousClock.now - startedAt
+        XCTAssertEqual(secondCode, "second-ok")
+        XCTAssertEqual(events.prefix(3), ["start:/first", "dismissed:first", "start:/second"])
+        XCTAssertLessThan(elapsed, .milliseconds(400))
+    }
 }

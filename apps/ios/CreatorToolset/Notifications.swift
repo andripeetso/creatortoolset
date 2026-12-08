@@ -57,9 +57,15 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
             case .failed: body = "Failed: \(row.detail)"
             default: body = sentences(row.detail)
             }
-            // a failure has its own name: the same job that waited and later failed is news twice
-            let failed = row.status == .failed ? "#failed" : ""
-            return Note(key: (row.keys.isEmpty ? [row.id] : row.keys).map { $0 + failed }.joined(separator: " "),
+            // a failure has its own name: the same job that waited and later failed is news twice;
+            // a wait includes its timestamp so a second wait on the same job (e.g. another look sheet) notifies again
+            let baseKeys = row.keys.isEmpty ? [row.id] : row.keys
+            let noteKeys = baseKeys.map { key -> String in
+                if row.status == .failed { return key + "#failed" }
+                if let at = row.waitTimestamps[key], at > 0 { return "\(key)@\(at)" }
+                return key
+            }
+            return Note(key: noteKeys.joined(separator: " "),
                         title: row.title, body: body, path: row.id)
         }
     }
@@ -70,8 +76,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// What to tell now: the rows with something he has not been shown, and `shown` with their names added (capped,
-    /// oldest out). Each thing is told once: a Review version, or a job's wait or failure, is never told again.
-    /// shortcut: the same job waiting twice (a second look sheet) is told once; key a wait by its time if that matters.
+    /// oldest out). Each thing is told once: a Review version, or a job's wait (at its timestamp) or failure, is never told again.
     nonisolated static func fresh(_ rows: [ChatRow], shown: [String]) -> (notes: [Note], shown: [String]) {
         let told = Set(shown)
         let new = notes(rows).filter { !told.isSuperset(of: $0.key.components(separatedBy: " ")) }

@@ -74,7 +74,7 @@ enum AssistantUpload {
         return failure.status == 0 || failure.status >= 500
     }
 
-    private struct Started: Decodable {
+    struct Started: Decodable, Equatable {
         let id: String
         let partSize: Int
     }
@@ -135,14 +135,21 @@ enum AssistantUpload {
         return started
     }
 
+    /// Maximum number of parts uploaded in parallel while the app is in the foreground.
+    static let maxConcurrentParts = 3
+
     /// Uploads the file and answers its id. With `resuming` (the id of an upload begun before) only the
     /// parts the server lacks go. `begun` hears the id as soon as the server gives it; `progress` 0…1 as the bytes go.
     static func send(_ file: URL, name: String, resuming known: String?, api: ToolsetAPI,
                      begun: @escaping @MainActor (String) -> Void,
                      progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         let total = try size(file)
-        guard let handle = try? FileHandle(forReadingFrom: file) else { throw Unreadable(name: file.lastPathComponent) }
-        defer { try? handle.close() }
+        do {
+            let check = try FileHandle(forReadingFrom: file)
+            try? check.close()
+        } catch {
+            throw Unreadable(name: file.lastPathComponent)
+        }
         var have: Set<Int> = []
         let started: Started
         if let known, let parts = try await parts(of: known, api: api) {
@@ -155,33 +162,157 @@ enum AssistantUpload {
             progress(1)
             return known
         } else {
-            // ponytail: an upload the server no longer holds starts again under a new id; a message the server
-            // already took waits for the old one until the server gives up on it (12 hours)
-            started = try await begin(file, name: name, api: api)
-            await begun(started.id)
+            started = try await restartAndRebind(
+                from: known,
+                begin: { try await begin(file, name: name, api: api) },
+                rebind: { old, new in _ = try await api.send("/api/assistant/rebind", json: ["from": old, "to": new]) },
+                begun: begun
+            )
         }
         let base = "/api/assistant/files/\(started.id)"
-        // ponytail: one part at a time in front; three at once, as Caption Studio sends, if phone videos upload too slowly
-        // iOS sends the parts it was handed in any order: how far it is counts every part the server has
-        var done = have.reduce(0) { $0 + partLength($1, total: total, partSize: started.partSize) }
-        for n in 1...max(1, partCount(total: total, partSize: started.partSize)) where !have.contains(n) {
-            try Task.checkCancellation()
+        let alreadyDone = have.reduce(0) { $0 + partLength($1, total: total, partSize: started.partSize) }
+        let missing = (1...max(1, partCount(total: total, partSize: started.partSize))).filter { !have.contains($0) }
+        try await uploadParts(
+            missing,
+            total: total,
+            partSize: started.partSize,
+            alreadyDone: alreadyDone,
+            concurrency: maxConcurrentParts,
+            progress: progress
+        ) { n, sent in
             // a debug build can go slowly, to watch a message wait for its video: -AssistantSlowParts <seconds>
             if let pause = debugArg("AssistantSlowParts").flatMap(Double.init) { try await Task.sleep(for: .seconds(pause)) }
-            let before = done
-            progress(Double(before) / Double(total))
-            do {
-                try await sendPart(.init(upload: started.id, number: n), of: handle, total: total, partSize: started.partSize, api: api) { sent in
-                    progress(Double(before + Int(sent)) / Double(total))
-                }
-                done += partLength(n, total: total, partSize: started.partSize)
-            } catch let failure as ToolsetAPI.Failure where failure.status == 409 {
-                break   // the server holds no such upload any more: joined already (complete says so), or gone
-            }
+            try await sendPart(.init(upload: started.id, number: n), of: file, total: total, partSize: started.partSize, api: api, sent: sent)
         }
         _ = try await api.data(api.request("\(base)/complete", method: "POST"), session: ToolsetAPI.slow)
         progress(1)
         return started.id
+    }
+
+    /// Starts a fresh upload and, if replacing an upload id the server lost (`known`), rebinds any held
+    /// server turn from `known` to the new id before notifying `begun`. Older servers without `/rebind`
+    /// (HTTP 404/405) are ignored; transient errors throw before `begun` so the old id is preserved for retry.
+    static func restartAndRebind(
+        from known: String?,
+        begin: () async throws -> Started,
+        rebind: (String, String) async throws -> Void,
+        begun: @escaping @MainActor (String) -> Void
+    ) async throws -> Started {
+        let started = try await begin()
+        if let known, known != started.id {
+            do {
+                try await rebind(known, started.id)
+            } catch let failure as ToolsetAPI.Failure where failure.status == 404 || failure.status == 405 {
+                // Older server without /api/assistant/rebind: fall back cleanly.
+            }
+        }
+        await begun(started.id)
+        return started
+    }
+
+    /// Uploads `missing` parts with up to `concurrency` parts in flight at once, keeping progress monotonic
+    /// and stopping cleanly if the server answers 409 (already joined or gone).
+    static func uploadParts(
+        _ missing: [Int],
+        total: Int,
+        partSize: Int,
+        alreadyDone: Int,
+        concurrency: Int = maxConcurrentParts,
+        progress: @escaping @Sendable (Double) -> Void,
+        upload: @escaping @Sendable (Int, @escaping @Sendable (Int64) -> Void) async throws -> Void
+    ) async throws {
+        guard !missing.isEmpty else { return }
+        let limit = max(1, min(concurrency, missing.count))
+        let tracker = PartProgress(total: total, completed: alreadyDone, report: progress)
+        tracker.emitInitial()
+
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            var next = missing.makeIterator()
+            var stopped = false
+
+            func enqueue(_ n: Int) {
+                let length = partLength(n, total: total, partSize: partSize)
+                group.addTask {
+                    try Task.checkCancellation()
+                    do {
+                        try await upload(n) { sent in
+                            tracker.update(part: n, sent: Int(sent))
+                        }
+                        tracker.finish(part: n, length: length)
+                        return false
+                    } catch let failure as ToolsetAPI.Failure where failure.status == 409 {
+                        return true   // the server holds no such upload any more: joined already (complete says so), or gone
+                    }
+                }
+            }
+
+            for _ in 0..<limit {
+                if let n = next.next() { enqueue(n) }
+            }
+
+            while true {
+                let hit409: Bool
+                do {
+                    guard let result = try await group.next() else { break }
+                    hit409 = result
+                } catch is CancellationError where stopped {
+                    continue
+                }
+                if hit409 {
+                    stopped = true
+                    group.cancelAll()
+                } else if !stopped, let n = next.next() {
+                    enqueue(n)
+                }
+            }
+        }
+    }
+
+    /// Thread-safe progress aggregator across concurrent in-flight parts.
+    /// Emits updates while holding `lock` so observers receive strictly monotonic progress in order.
+    private final class PartProgress: @unchecked Sendable {
+        private let lock = NSLock()
+        private let total: Int
+        private let report: @Sendable (Double) -> Void
+        private var completed: Int
+        private var inFlight: [Int: Int] = [:]
+        private var peak: Double
+
+        init(total: Int, completed: Int, report: @escaping @Sendable (Double) -> Void) {
+            self.total = max(1, total)
+            self.completed = completed
+            self.report = report
+            self.peak = min(1, max(0, Double(completed) / Double(max(1, total))))
+        }
+
+        func emitInitial() {
+            lock.lock()
+            let value = peak
+            report(value)
+            lock.unlock()
+        }
+
+        func update(part: Int, sent: Int) {
+            lock.lock()
+            inFlight[part] = max(inFlight[part] ?? 0, max(0, sent))
+            emitLocked()
+            lock.unlock()
+        }
+
+        func finish(part: Int, length: Int) {
+            lock.lock()
+            inFlight.removeValue(forKey: part)
+            completed += length
+            emitLocked()
+            lock.unlock()
+        }
+
+        private func emitLocked() {
+            let bytes = completed + inFlight.values.reduce(0, +)
+            let value = min(1, Double(bytes) / Double(total))
+            if value > peak { peak = value }
+            report(peak)
+        }
     }
 
     /// The parts the server has of an upload begun before; nil when it holds no such upload (finished, or gone).
@@ -233,15 +364,21 @@ enum AssistantUpload {
         return try handle.read(upToCount: partLength(n, total: total, partSize: partSize)) ?? Data()
     }
 
+    private static func partBody(_ file: URL, _ n: Int, total: Int, partSize: Int) throws -> Data {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { throw Unreadable(name: file.lastPathComponent) }
+        defer { try? handle.close() }
+        return try partBody(handle, n, total: total, partSize: partSize)
+    }
+
     /// One part, tried three times: a refusal (4xx) or no answer stops at once, a busy server is tried
     /// again. A part iOS was handed before is waited for, not sent twice.
-    private static func sendPart(_ part: AssistantTransfers.Part, of handle: FileHandle, total: Int, partSize: Int, api: ToolsetAPI,
+    private static func sendPart(_ part: AssistantTransfers.Part, of file: URL, total: Int, partSize: Int, api: ToolsetAPI,
                                  sent: @escaping @Sendable (Int64) -> Void) async throws {
         var attempt = 0
         while true {
             attempt += 1
             do {
-                let body = try await AssistantTransfers.shared.needs(part) ? partBody(handle, part.number, total: total, partSize: partSize) : nil
+                let body = try await AssistantTransfers.shared.needs(part) ? partBody(file, part.number, total: total, partSize: partSize) : nil
                 try await AssistantTransfers.shared.send(part, request(part, total: total, partSize: partSize, api: api), body: body, sent: sent)
                 return
             } catch let failure as ToolsetAPI.Failure where failure.status >= 500 && attempt < 3 {
