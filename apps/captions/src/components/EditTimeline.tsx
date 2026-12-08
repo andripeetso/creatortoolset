@@ -533,13 +533,13 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
       ?? (e.key === "_" ? "zoomOut" : null);
     const near = group.length ? group : underPlayhead();
     let done = true;
-    // ⌘+ / ⌘- stay the browser's page zoom here; Review has no markers, so ⇧↑ / ⇧↓ jump cuts as ↑ / ↓ do
+    // ⌘+ / ⌘- stay the browser's page zoom here; ⇧↑ / ⇧↓ go on to the page, where Review's markers are its comments
     if (mod && (a === "zoomIn" || a === "zoomOut" || a === "zoomFit")) done = false;
     else if (a === "zoomIn") zoomBy(1.5);
     else if (a === "zoomOut") zoomBy(1 / 1.5);
     else if (a === "zoomFit") zoomTo(1);
-    else if (a === "prevEdit" || a === "prevMarker") jumpCut(-1);
-    else if (a === "nextEdit" || a === "nextMarker") jumpCut(1);
+    else if (a === "prevEdit") jumpCut(-1);
+    else if (a === "nextEdit") jumpCut(1);
     else if (!edit) done = false;
     else if (a === "split") splitHere();
     else if (a === "selectAll") selectAll();

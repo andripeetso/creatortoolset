@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { jobTurn, type AuthVars } from "./auth";
@@ -49,6 +49,8 @@ import { addRole, ensureLibrary, homeOf } from "./library/access";
 import { blobs, libraryDb, serverBucket, serverStore, setHasReview } from "./library/db";
 import { enqueueJob } from "./library/jobs";
 import { ebmlDocType, probe as probeSummary } from "./library/media/probe";
+import { makeSprite } from "./library/media/sprite";
+import { jpegSize } from "./library/pictures";
 import { indexAsset } from "./library/query";
 import { deleteAssets } from "./library/trash";
 import { emitEvent } from "./lib/events";
@@ -60,6 +62,7 @@ import { importTimeline, MAX_TIMELINE_BYTES, TimelineError, timelineSources, typ
 import { payloadError } from "../contracts/review-payload";
 import type { Critique } from "../contracts/edit-plan";
 import type { ClosedGenerator } from "../contracts/closed-manifest";
+import { SPRITE_FRAMES } from "../contracts/library";
 import { writeJsonAtomic as writeJsonRaw } from "./lib/write-json";
 import {
   createBoundedPool,
@@ -102,6 +105,7 @@ export { sendFile };
  *   <id>/v<n>/source     the upload as-is
  *   <id>/v<n>/proxy.mp4  H.264 copy when browsers can't play the source
  *   <id>/v<n>/thumb.jpg
+ *   <id>/v<n>/sprite.jpg the scrub bar's strip (Version.sprite)
  *   <id>/v<n>/refs/<ref>  a reference attached to a comment, with <ref>.json
  *                         and <ref>.jpg (what an AI reads of it)
  *   uploads/<uploadId>/  chunked upload parts (resumable; swept after UPLOAD_DAYS)
@@ -123,6 +127,7 @@ export const reviewVersionDir = versionDir;
 export const sourcePath = (id: string, n: number) => path.join(versionDir(id, n), "source");
 const proxyPath = (id: string, n: number) => path.join(versionDir(id, n), "proxy.mp4");
 const thumbPath = (id: string, n: number) => path.join(versionDir(id, n), "thumb.jpg");
+const spritePath = (id: string, n: number) => path.join(versionDir(id, n), "sprite.jpg");
 const peaksPath = (id: string, n: number) => path.join(versionDir(id, n), "peaks.json");
 const wavePath = (id: string, n: number) => path.join(versionDir(id, n), "wave.json");
 const refsDir = (id: string, n: number) => path.join(versionDir(id, n), "refs");
@@ -179,6 +184,8 @@ interface Version {
   /** A relay upload whose file is not in yet: the relay and its video, so a restart copies the file again. */
   relay?: { id: string; vid: string; bytes: number };
   proxy?: boolean;
+  /** Its scrub strip (sprite.jpg): `frames` frames of `w` × `h` side by side, frame i the i-th share of its length (as the library's). */
+  sprite?: { w: number; h: number; frames: number };
   captions?: CaptionsLink;
   /** Captions are burned into this file (it skipped Caption Studio). */
   captioned?: boolean;
@@ -794,6 +801,44 @@ interface Probe {
   vcodec: string;
   pixFmt: string;
   acodec: string;
+  bitRate?: number;
+  faststart?: boolean;
+}
+
+/** Checks top-level MP4/MOV box headers without reading payloads: false when `mdat` precedes `moov`. */
+export async function mp4Faststart(file: string): Promise<boolean | undefined> {
+  let fh;
+  try {
+    fh = await open(file, "r");
+    const st = await fh.stat();
+    const total = st.size;
+    const hdr = Buffer.alloc(16);
+    let pos = 0;
+    for (let boxes = 0; boxes < 64 && pos + 8 <= total; boxes++) {
+      const { bytesRead } = await fh.read(hdr, 0, Math.min(16, total - pos), pos);
+      if (bytesRead < 8) break;
+      let size = hdr.readUInt32BE(0);
+      const type = hdr.toString("latin1", 4, 8);
+      if (type === "moov") return true;
+      if (type === "mdat") return false;
+      if (size === 1) {
+        if (bytesRead < 16) break;
+        const big = hdr.readBigUInt64BE(8);
+        if (big < 16n || big > BigInt(total)) break;
+        size = Number(big);
+      } else if (size === 0) {
+        break;
+      } else if (size < 8) {
+        break;
+      }
+      pos += size;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
 }
 
 async function probe(file: string): Promise<Probe | null> {
@@ -801,7 +846,7 @@ async function probe(file: string): Promise<Probe | null> {
     const p = spawn("ffprobe", [
       "-v", "error",
       "-show_entries",
-      "format=duration,format_name:stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate",
+      "format=duration,format_name,bit_rate:stream=codec_type,codec_name,pix_fmt,width,height,bit_rate,avg_frame_rate,r_frame_rate",
       "-of", "json",
       file,
     ]);
@@ -824,6 +869,9 @@ async function probe(file: string): Promise<Probe | null> {
   if (parsed?.format === "matroska,webm") {
     const doc = await ebmlDocType(file);
     if (doc) parsed.format = doc;
+  } else if (parsed?.format.includes("mp4")) {
+    const fast = await mp4Faststart(file);
+    if (fast !== undefined) parsed.faststart = fast;
   }
   return parsed;
 }
@@ -835,11 +883,12 @@ const rate = (r: unknown) => {
 };
 
 export function parseProbe(json: {
-  format?: { duration?: string; format_name?: string };
+  format?: { duration?: string; format_name?: string; bit_rate?: string };
   streams?: Record<string, unknown>[];
 }): Probe {
   const v = json.streams?.find((s) => s.codec_type === "video");
   const a = json.streams?.find((s) => s.codec_type === "audio");
+  const bitRate = Number(json.format?.bit_rate) || Number(v?.bit_rate) || 0;
   return {
     duration: Number(json.format?.duration) || 0,
     fps: v ? rate(v.avg_frame_rate) || rate(v.r_frame_rate) : 0,
@@ -849,20 +898,24 @@ export function parseProbe(json: {
     vcodec: String(v?.codec_name ?? ""),
     pixFmt: String(v?.pix_fmt ?? ""),
     acodec: String(a?.codec_name ?? ""),
+    ...(bitRate > 0 ? { bitRate } : {}),
   };
 }
 
-/** Plays in every current browser without a proxy. */
+/** Plays and scrubs cleanly in every current browser without a proxy: at most 1080p and about 12 Mbps, `moov` first. */
 export function browserPlayable(p: Probe): boolean {
   const audioOk = !p.acodec || ["aac", "mp3", "opus", "vorbis"].includes(p.acodec);
   const pixOk = !p.vcodec || ["yuv420p", "yuvj420p"].includes(p.pixFmt);
+  // a heavier file streams and seeks slowly from a server: its short-keyframe proxy scrubs (processVersion)
+  const sizeOk = Math.max(p.width, p.height) <= 1920;
+  const rateOk = (p.bitRate ?? 0) <= 12_500_000;
   // never AV1: Safari and the Mac and iPhone apps play it only on a chip that decodes it (M3, A17 Pro and later), so
   // on any other the clip stood as Media Offline with no proxy ever made
-  const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec);
+  const mp4 = p.format.includes("mp4") && ["h264", ""].includes(p.vcodec) && p.faststart !== false;
   // WebM holds Opus or Vorbis alone: with any other sound it is a Matroska file (ffprobe names both "matroska,webm"),
   // which Safari and the Mac and iPhone apps don't play
   const webm = p.format.includes("webm") && ["vp8", "vp9"].includes(p.vcodec) && ["", "opus", "vorbis"].includes(p.acodec);
-  return audioOk && pixOk && (mp4 || webm);
+  return audioOk && pixOk && sizeOk && rateOk && (mp4 || webm);
 }
 
 const children = new Map<string, ChildProcess>();
@@ -1035,6 +1088,13 @@ async function processVersion(id: string, n: number): Promise<void> {
       ]).catch(() => {});
     }
     halt();
+    // the scrub bar's strip, as the library's (one seek a frame); given with an AI Editor preview from a computer, kept
+    if (info.vcodec && info.duration > 0) {
+      if (!existsSync(spritePath(id, n))) await makeSprite(src, spritePath(id, n), info.duration).catch(() => {});
+      const cells = existsSync(spritePath(id, n)) ? jpegSize(await readFile(spritePath(id, n))) : null;
+      if (cells) await jobVersion(id, n, { sprite: { w: Math.round(cells.w / SPRITE_FRAMES), h: cells.h, frames: SPRITE_FRAMES } });
+    }
+    halt();
     if (!browserPlayable(info)) {
       const meta = await readMeta(id);
       const workspace = meta ? ((await workspaceOfVideo(meta)) ?? null) : null;
@@ -1066,13 +1126,13 @@ async function processVersion(id: string, n: number): Promise<void> {
       }
       halt();
       let last = 0;
-      const gop = String(Math.max(15, Math.round(info.fps || 30)));
+      const gop = String(Math.max(12, Math.round((info.fps || 30) / 2)));
       await ffmpeg(
         key,
         [
           "-i", src,
           "-map", "0:v:0?", "-map", "0:a:0?",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+          "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "21",
           "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
           "-vf", "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))',format=yuv420p",
           "-c:a", "aac", "-b:a", "192k",
@@ -1828,6 +1888,7 @@ function publicAsset(m: Meta, manage: boolean, download = manage || !!m.share?.d
         ? { local: v.local, ...(v.localDeviceId ? { localDeviceId: v.localDeviceId } : {}) }
         : {}),
       ...(v.stems && !v.removed ? { stems: v.stems } : {}),
+      ...(v.sprite ? { sprite: v.sprite } : {}),
       ...(v.notBlurred ? { notBlurred: true } : {}),
       ...(v.blurred ? { blurred: true } : {}),
       ...(v.asFilmed ? { asFilmed: true } : {}),
@@ -3896,7 +3957,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     return c.json({ error: "Not found" }, 404);
   });
 
-  reviewApp.get(`${base}/v/:n/:file{play|thumb|download}`, async (c) => {
+  reviewApp.get(`${base}/v/:n/:file{play|thumb|sprite|download}`, async (c) => {
     const v = await viewer(c);
     const n = Number(c.req.param("n"));
     const version = v?.meta.versions.find((x) => x.n === n);
@@ -3906,7 +3967,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
     // a thumb is made once per version and its address carries the version's createdAt (src/lib/review.ts mediaUrl). Kept
     // for good only by its managers: a teammate's copy is asked for again, as Blur faces may hide it later (the Mac app's
     // ThumbCache.keeps reads this)
-    if (file === "thumb") return sendFile(c, thumbPath(id, n), "image/jpeg", undefined, v.manage && c.req.query("c") ? "private, max-age=31536000, immutable" : undefined);
+    if (file === "thumb" || file === "sprite") return sendFile(c, file === "thumb" ? thumbPath(id, n) : spritePath(id, n), "image/jpeg", undefined, v.manage && c.req.query("c") ? "private, max-age=31536000, immutable" : undefined);
     if (version.removed) return c.json(REMOVED, 410);
     if (file === "download") {
       if (!v.download) return c.json({ error: "Downloads are off" }, 403);

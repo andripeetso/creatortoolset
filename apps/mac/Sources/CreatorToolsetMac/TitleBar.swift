@@ -27,6 +27,9 @@ func titleBarScript(fullScreen: Bool) -> String {
 final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
     private var lastMouseDown: NSEvent?
     private var observers: [NSObjectProtocol] = []
+    /// This window's own key to the loopback media server (LocalMediaServer.swift) and its base URL there.
+    private let localToken = LocalMediaServer.randomToken()
+    private var localHttp: String?
     private var fullScreen = false
     /// This Mac's device id on the open server, for the page's AI line (html data-mac-device); nil when not paired.
     var macDevice: String? {
@@ -86,12 +89,30 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: self, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.placeEditor() }
         }
+        localHttp = LocalMediaServer.shared.register(token: localToken) { [weak self] workspace in
+            guard let self else { return (nil, [], nil, nil) }
+            let page = self.url
+            let granted = ProjectScheme.defaultGranted(page: page, workspace: workspace)
+            let cache = ProxyCache.allowed(page: page)
+            let ask: (@Sendable () async -> String?)? = page.map { page in
+                { [weak self] in
+                    await ProxyCache.allowed(page: page) { @MainActor in
+                        guard let store = self?.configuration.websiteDataStore.httpCookieStore else { return Site(base: page, cookies: []) }
+                        let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
+                        return Site(base: page, cookies: cookies(for: page, in: all))
+                    }
+                }
+            }
+            return (page, granted, cache, ask)
+        }
         installScripts()
         _ = chatWave   // its shader compiles now, not on the first switch
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    deinit { LocalMediaServer.shared.unregister(token: localToken) }
 
     /// A press on a window in the background does what it presses at once: the top bar moves it, a button, slider or
     /// timeline takes it. The web view's own answer is no for nearly everything, which made the first press after
@@ -250,6 +271,7 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         wheelSnaps = false
         glide.stop()
         editorViewport = EditorViewport()   // nor where its slot for the editor is: the editor is hidden until it does
+        ProjectScheme.invalidateGateCache()
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -472,11 +494,16 @@ final class AppWebView: WKWebView, WKScriptMessageHandler, WKScriptMessageHandle
         // recording's files one after another instead. '3': it also serves ctlocal://media/ (an edit's originals from
         // the granted folders, MediaFiles.swift). src/lib/local-files.ts
         scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macLocalFiles = '3';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        // on-demand local caching of Review videos into the account's .reviews/ cache (ReviewCache.swift): src/lib/local-files.ts
-        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macReviewCache = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        if let localHttp,
+           let encoded = String(data: (try? JSONEncoder().encode(localHttp)) ?? Data(), encoding: .utf8) {
+            scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macLocalHttp = \(encoded);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        // on-demand local caching of Review videos into the account's .reviews/ cache (ReviewCache.swift), and background
+        // pre-caching of the ones waiting for review (the "reviewPrefetch" ask): src/lib/local-files.ts
+        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macReviewCache = '1'; document.documentElement.dataset.macReviewPrefetch = '1';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // the Media Library's thumbs and sprites from this Mac's cache (ThumbCache.swift, ctlocal://thumb/): src/lib/local-thumbs.ts.
-        // '2': Review's thumbs too
-        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macLocalThumbs = '2';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // '2': Review's thumbs too; '3': Review's scrubber sprites too
+        scripts.addUserScript(WKUserScript(source: "document.documentElement.dataset.macLocalThumbs = '3';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // a library clip's Show in Finder (the "reveal:" ask, Reveal.swift): src/pages/library/clip.ts canReveal. '2': on a
         // server elsewhere it needs no granted folder (the page asks for none first). '3': the ask may name a version (a
         // clip's original beside its blurred copy)
@@ -653,6 +680,41 @@ extension AppWebView {
                     )
                     DispatchQueue.main.async { replyHandler(status.dictionary(), nil) }
                 }
+            }
+            return
+        }
+        if let rawItems = body["reviewPrefetch"] as? [[String: Any]] {
+            guard let origin = ThumbCache.origin(page) else {
+                return replyHandler(["queued": 0], nil)
+            }
+            if origin.host == "127.0.0.1" || origin.host == "localhost" {
+                return replyHandler(["queued": 0], nil)
+            }
+            if DownloadLocation.chosen() != nil && DownloadLocation.path() == nil {
+                return replyHandler(["queued": 0], nil)
+            }
+            let items: [ReviewCache.PrefetchItem] = rawItems.prefix(24).compactMap { row in
+                guard let target = row["target"] as? String else { return nil }
+                let bytes = (row["bytes"] as? NSNumber)?.int64Value ?? 0
+                return ReviewCache.PrefetchItem(target: target, expectedBytes: bytes)
+            }
+            guard !items.isEmpty else {
+                return replyHandler(["queued": 0], nil)
+            }
+            let store = configuration.websiteDataStore.httpCookieStore
+            Task { @MainActor in
+                let all = await withCheckedContinuation { c in store.getAllCookies { c.resume(returning: $0) } }
+                let jar = cookies(for: origin, in: all)
+                var folderPath = ProxyCache.allowed(page: page)
+                if folderPath == nil {
+                    folderPath = await ProxyCache.allowed(page: page) { Site(base: origin, cookies: jar) }
+                }
+                guard let folderPath else {
+                    return replyHandler(["queued": 0], nil)
+                }
+                let accountFolder = URL(fileURLWithPath: folderPath, isDirectory: true)
+                ReviewCache.shared.prefetch(accountFolder: accountFolder, origin: origin, items: items, cookies: jar)
+                replyHandler(["queued": items.count], nil)
             }
             return
         }

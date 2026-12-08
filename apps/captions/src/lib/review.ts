@@ -6,6 +6,8 @@ import type { Critique } from "@contracts/edit-plan";
 import type { SymbolicMeta } from "@contracts/closed-manifest";
 import { whenSaid } from "./when-said";
 import { localThumb } from "./local-thumbs";
+import { requestReviewPrefetch } from "./local-files";
+import { isLocalOnThisMac } from "./providers";
 
 /** Review — Frame.io-style video review. Server: api/review.ts. */
 
@@ -30,6 +32,8 @@ export type StemSet = { groups: { key: string; label: string; mix: number }[]; f
 export interface ReviewVersion {
   n: number;
   name: string;
+  /** The scrub strip at `v/<n>/sprite`: `frames` cells of w×h side by side across the video (newer versions only). */
+  sprite?: { w: number; h: number; frames: number };
   duration: number;
   fps: number;
   width: number;
@@ -243,7 +247,26 @@ const send = (method: string, body?: unknown): RequestInit => ({
   body: body === undefined ? undefined : JSON.stringify(body),
 });
 
-export const listReviewAssets = () => call<ReviewAsset[]>("/api/review");
+export const listReviewAssets = () =>
+  call<ReviewAsset[]>("/api/review").then((list) => {
+    cacheWaiting(list);
+    return list;
+  });
+
+/**
+ * In the Mac app, the newest videos waiting for review download to this Mac in the background (ReviewCache.swift), newest
+ * first, so opening one plays and scrubs off disk at once. Each list read sends the whole queue again.
+ */
+export function cacheWaiting(list: ReviewAsset[]): void {
+  const items = list
+    .filter((a) => a.approval.status === "needs_review")
+    .map((a) => ({ a, v: a.versions.filter((v) => v.status === "ready" && !v.removed).at(-1) }))
+    .filter((x): x is { a: ReviewAsset; v: ReviewVersion } => !!x.v && !isLocalOnThisMac(x.v))
+    .sort((x, y) => y.v.createdAt - x.v.createdAt)
+    .slice(0, 12)
+    .map(({ a, v }) => ({ target: mediaUrl(`/api/review/assets/${a.id}`, v, "play"), bytes: v.bytes }));
+  requestReviewPrefetch(items);
+}
 /** Stop: the video's versions being prepared end now; the uploaded files stay. */
 export const stopReview = (assetId: string) => call<{ ok: true }>(`/api/review/${assetId}/stop`, send("POST"));
 /** Retry: the video's versions that ended in an error are prepared again. */
@@ -537,7 +560,7 @@ export const openInCaptionStudio = (assetId: string, n: number) =>
 export function reviewApi(base: string) {
   return {
     get: () => call<ReviewView>(base),
-    media: (v: FileRef, file: "play" | "thumb" | "download") => mediaUrl(base, v, file),
+    media: (v: FileRef, file: "play" | "thumb" | "sprite" | "download") => mediaUrl(base, v, file),
     stem: (v: FileRef, file: string) => mediaUrl(base, v, `stems/${file}`),
     /** The version's timeline (tracks, clips, markers), or 404 when it has none. */
     timeline: (n: number) => call<TimelineView>(`${base}/v/${n}/timeline`),

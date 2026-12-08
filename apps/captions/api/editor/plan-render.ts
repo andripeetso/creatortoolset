@@ -502,7 +502,7 @@ export async function soundless(tl: Timeline, files: Record<string, string>): Pr
 export async function renderPlanPreview(tl: Timeline, files: Record<string, string>, out: string, signal?: AbortSignal, grade?: Cdl): Promise<void> {
   const [num, den] = frameDuration(tl.fps);
   const secs = (frames: number) => (frames * num) / den;
-  const gop = Math.max(15, Math.round(tl.fps || 30));
+  const gop = Math.max(12, Math.round((tl.fps || 30) / 2));
   const parts = `${out}.parts`;
   await rm(parts, { recursive: true, force: true });
   await mkdir(parts, { recursive: true });
@@ -585,7 +585,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
           "-af", af.join(","),
           "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
           "-fps_mode", "cfr", "-video_track_timescale", "90000",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+          "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "23",
           "-maxrate", "6M", "-bufsize", "12M",
           "-g", String(gop),
           "-keyint_min", String(gop),
@@ -603,7 +603,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
             "-map", "[v]", "-map", "[a]",
             "-frames:v", String(s.frames), "-t", secs(s.frames).toFixed(6),
             "-fps_mode", "cfr", "-video_track_timescale", "90000",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "23",
             "-maxrate", "6M", "-bufsize", "12M",
             "-g", String(gop),
             "-keyint_min", String(gop),
@@ -667,7 +667,7 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
       ...(v2
         ? [
             "-fps_mode", "cfr", "-video_track_timescale", "90000",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "23",
             "-maxrate", "6M", "-bufsize", "12M",
             "-g", String(gop), "-keyint_min", String(gop), "-sc_threshold", "0",
           ]

@@ -206,6 +206,7 @@ async function applyNow(jobId: number, deviceId: string, r: WorkResult): Promise
     await fileInReview(edit, rv.variant, d.timeline, rv.fails as Critique["fails"], job.actor, {
       thumb: given(rv.thumb),
       wave: given(rv.wave),
+      ...(rv.sprite ? { sprite: given(rv.sprite) } : {}),
       ...(local ? { local, localDeviceId: deviceId } : {}),
     });
   }

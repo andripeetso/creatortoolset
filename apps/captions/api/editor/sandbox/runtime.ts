@@ -585,6 +585,7 @@ export async function executeSandboxRecipe(opts: {
     const vMap = spec.videoMap?.trim() || "[v]";
     const aMap = spec.audioMap?.trim();
     graphHasAudio = Boolean(aMap);
+    const gop = String(Math.max(12, Math.round((recipe.fps || 30) / 2)));
     await runScrubbedMediaTool(
       [
         "-y",
@@ -596,6 +597,10 @@ export async function executeSandboxRecipe(opts: {
         "-r", String(recipe.fps),
         "-c:v", "libx264",
         "-preset", "veryfast",
+        "-bf", "0",
+        "-g", gop,
+        "-keyint_min", gop,
+        "-sc_threshold", "0",
         "-crf", "20",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
@@ -685,6 +690,7 @@ export async function executeSandboxRecipe(opts: {
     }
     compFilters.push(`${curPad}tpad=stop_mode=clone:stop_duration=${recipe.durationS.toFixed(4)},trim=0:${recipe.durationS.toFixed(4)},setpts=PTS-STARTPTS,format=yuv420p[vout]`);
 
+    const gop = String(Math.max(12, Math.round((recipe.fps || 30) / 2)));
     await runScrubbedMediaTool(
       [
         "-y",
@@ -696,6 +702,10 @@ export async function executeSandboxRecipe(opts: {
         "-r", String(recipe.fps),
         "-c:v", "libx264",
         "-preset", "veryfast",
+        "-bf", "0",
+        "-g", gop,
+        "-keyint_min", gop,
+        "-sc_threshold", "0",
         "-crf", "20",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",

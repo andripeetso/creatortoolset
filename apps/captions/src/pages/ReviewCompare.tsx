@@ -4,6 +4,7 @@ import { HomeLink } from "@/components/HomeLink";
 import { frameAt, frameTime, timecode, versionLabel, type ReviewVersion } from "@/lib/review";
 import { cn } from "@/lib/utils";
 import { useReviewPlay } from "@/lib/play-here";
+import { requestReviewPrefetch } from "@/lib/local-files";
 import { isLocalOnThisMac } from "@/lib/providers";
 
 type Mode = "side" | "wipe" | "diff";
@@ -76,8 +77,13 @@ export function ReviewCompare({
     return isLocalOnThisMac(v) && v?.local ? { path: v.local, bytes: v.bytes } : undefined;
   };
   const bytesOf = (n: number) => versions.find((x) => x.n === n)?.bytes ?? 0;
-  const playA = useReviewPlay(media(left), fileOf(left), { bytes: bytesOf(left), checkOnly: true });
-  const playB = useReviewPlay(media(right), fileOf(right), { bytes: bytesOf(right), checkOnly: true });
+  // both sides queue for this Mac's cache (one download at a time) and switch to it when paused
+  const playA = useReviewPlay(media(left), fileOf(left), { bytes: bytesOf(left), checkOnly: true, video: a });
+  const playB = useReviewPlay(media(right), fileOf(right), { bytes: bytesOf(right), checkOnly: true, video: b });
+  useEffect(() => {
+    requestReviewPrefetch([left, right].filter((n) => !fileOf(n)).map((n) => ({ target: media(n), bytes: bytesOf(n) })));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the two versions on screen
+  }, [left, right]);
 
   // the right player follows the left one's clock; run rAF only while playing so paused compare sits idle
   useEffect(() => {

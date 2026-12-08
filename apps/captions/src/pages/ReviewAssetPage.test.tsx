@@ -480,9 +480,9 @@ describe("Open in Editor for symbolic vs materialized versions", () => {
 });
 
 describe("Review playback speed keys (1/2/3) and stability", () => {
-  const mountPlayer = async () => {
+  const mountPlayer = async (shown: ReviewView = view) => {
     useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
-    h.view = view;
+    h.view = shown;
     host = document.createElement("div");
     document.body.append(host);
     root = createRoot(host);
@@ -512,7 +512,7 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     return { video, playSpy, pauseSpy };
   };
 
-  it("handles 1 (0.5x/1x toggle), 2 (1x normal without pausing), 3 (1.5x/2x toggle), and caps L at 2x", async () => {
+  it("handles 1 (0.5x/1x toggle), 2 (1x normal without pausing), 3 (1.5x/2x toggle), and ramps L to 8x", async () => {
     const { video, playSpy, pauseSpy } = await mountPlayer();
     const press = async (key: string) => {
       await act(async () => {
@@ -543,13 +543,15 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     await press("1");
     expect(video.playbackRate).toBe(1);
 
-    // L forward shuttle caps at 2x (never 4x or 8x)
-    await press("l");
-    expect(video.playbackRate).toBe(1.5);
+    // L while playing at 1x ramps the shuttle 2x, 4x, 8x and holds there
     await press("l");
     expect(video.playbackRate).toBe(2);
     await press("l");
-    expect(video.playbackRate).toBe(2);
+    expect(video.playbackRate).toBe(4);
+    await press("l");
+    expect(video.playbackRate).toBe(8);
+    await press("l");
+    expect(video.playbackRate).toBe(8);
   });
 
   it("defers playbackRate writes while seeking and coalesces rapid seeks until seeked", async () => {
@@ -702,16 +704,65 @@ describe("Review playback speed keys (1/2/3) and stability", () => {
     expect(video.playbackRate).toBe(3);
   });
 
+  it("jumps to the start and end, nudges by 1 and 5 frames, and goes comment to comment with ⇧↑ / ⇧↓", async () => {
+    const at = (id: string, t: number) => ({ id, version: 1, t, text: id, author: "owner", createdAt: t, resolved: false });
+    const { video } = await mountPlayer({ ...view, comments: [at("late", 5), at("early", 2)] } as ReviewView);
+    Element.prototype.scrollIntoView ??= () => {};
+    Object.defineProperty(video, "seeking", { configurable: true, get: () => false });
+    Object.defineProperty(video, "readyState", { configurable: true, get: () => 4 });
+    let cur = 3;
+    Object.defineProperty(video, "currentTime", { configurable: true, get: () => cur, set: (v: number) => void (cur = v) });
+    const press = async (key: string, code = key, shiftKey = false) => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key, code, shiftKey, bubbles: true }));
+      });
+    };
+    await press("Home");
+    expect(cur).toBe(0);
+    await press("End");
+    expect(cur).toBeCloseTo(8, 2);
+    await press("ArrowUp", "ArrowUp", true);
+    expect(cur).toBe(5);
+    await press("ArrowUp", "ArrowUp", true);
+    expect(cur).toBe(2);
+    await press("ArrowDown", "ArrowDown", true);
+    expect(cur).toBe(5);
+    const frame = () => Math.floor(cur * 25 + 1e-6);
+    await press(".", "Period");
+    expect(frame()).toBe(126);
+    await press(">", "Period", true);
+    expect(frame()).toBe(131);
+    await press(",", "Comma");
+    expect(frame()).toBe(130);
+  });
+
+  it("shows the scrub strip's frame under the pointer above the scrubber", async () => {
+    const withStrip = { ...view, asset: { ...view.asset, versions: [{ ...version, sprite: { w: 256, h: 144, frames: 20 } }] } };
+    await mountPlayer(withStrip as ReviewView);
+    const tip = [...host!.querySelectorAll<HTMLDivElement>("div[aria-hidden]")].find((d) => d.style.backgroundImage.includes("/v/1/sprite"))!;
+    expect(tip).toBeDefined();
+    const bar = tip.parentElement!;
+    bar.getBoundingClientRect = () => ({ left: 0, width: 200, top: 0, height: 36, right: 200, bottom: 36, x: 0, y: 0, toJSON() {} });
+    await act(async () => {
+      bar.dispatchEvent(new PointerEvent("pointermove", { clientX: 100, bubbles: true }));
+    });
+    expect(tip.style.display).toBe("block");
+    expect(tip.style.left).toBe("100px");
+    expect(tip.style.backgroundPosition).toBe(`${(10 / 19) * 100}% 0px`);
+  });
+
   it("clears an active shuttle and returns focus to the player when picking a speed from the menu", async () => {
     const { video } = await mountPlayer();
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true }));
-    });
-    expect(video.playbackRate).toBe(1.5);
-    expect(host!.textContent).toContain("▶▶ 1.5×");
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "l", bubbles: true }));
+      });
+    }
+    expect(video.playbackRate).toBe(2);
+    expect(host!.textContent).toContain("▶▶ 2×");
 
     const trigger = [...host!.querySelectorAll<HTMLButtonElement>("button")].find(
-      (b) => b.getAttribute("aria-haspopup") === "menu" && b.textContent?.trim() === "1.5×",
+      (b) => b.getAttribute("aria-haspopup") === "menu" && b.textContent?.trim() === "2×",
     )!;
     expect(trigger).toBeDefined();
     trigger.focus();

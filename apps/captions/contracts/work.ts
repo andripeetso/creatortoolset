@@ -297,8 +297,8 @@ export interface WorkResult {
   effects: {
     /** rows the step added to the local edit_jobs: this edit's versions and core kinds only */
     queue?: { version: string; kind: string }[];
-    /** file the uploaded preview in Review, with the thumbnail and waveform made here, and an optional local cached copy on this computer */
-    review?: { variant: string; fails: unknown[]; thumb: string; wave: string; local?: string };
+    /** file the uploaded preview in Review, with the thumbnail, sprite strip and waveform made here, and an optional local cached copy on this computer */
+    review?: { variant: string; fails: unknown[]; thumb: string; wave: string; sprite?: string; local?: string };
   };
 }
 

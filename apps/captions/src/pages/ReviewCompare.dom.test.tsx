@@ -107,8 +107,8 @@ describe("ReviewCompare", () => {
     });
     // Left is v1 (mac-a -> matches), right is v2 (mac-b -> skipped)
     expect(playFromCalls).toEqual([
-      { url: "/api/review/assets/a1/v/1/play", file: { path: "/Users/alice/v1.mp4", bytes: 1000 }, opts: { bytes: 1000, checkOnly: true } },
-      { url: "/api/review/assets/a1/v/2/play", file: undefined, opts: { bytes: 1000, checkOnly: true } },
+      { url: "/api/review/assets/a1/v/1/play", file: { path: "/Users/alice/v1.mp4", bytes: 1000 }, opts: expect.objectContaining({ bytes: 1000, checkOnly: true }) },
+      { url: "/api/review/assets/a1/v/2/play", file: undefined, opts: expect.objectContaining({ bytes: 1000, checkOnly: true }) },
     ]);
   });
 

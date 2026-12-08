@@ -126,7 +126,8 @@ import { keyAction } from "@/lib/nle/keys";
 import { isPhoneHub } from "@/lib/mobile";
 import { webPlugins } from "@/plugins.gen";
 import { canReveal, revealReviewFile } from "./library/clip";
-import { useReviewPlay } from "@/lib/play-here";
+import { isLocalSrc, useReviewPlay } from "@/lib/play-here";
+import { localThumb } from "@/lib/local-thumbs";
 import { isLocalOnThisMac } from "@/lib/providers";
 export { isLocalOnThisMac };
 
@@ -149,6 +150,12 @@ const typing = (e: KeyboardEvent) => {
  * screen, the server decides who may do what. ?v=<n>&c=<comment> (from a
  * notification) opens that version at that comment.
  */
+/** A drag's seek: a jump of more than half a second skims to the nearest keyframe (the exact frame comes on release). */
+function skimTo(el: HTMLVideoElement, t: number, dragging: boolean) {
+  if (dragging && typeof el.fastSeek === "function" && Math.abs(el.currentTime - t) > 0.5) el.fastSeek(t);
+  else el.currentTime = t;
+}
+
 export default function ReviewAssetPage() {
   const { assetId, token, ptoken } = useParams();
   const base = ptoken
@@ -268,6 +275,7 @@ function Review({
     {
       bytes: version.bytes,
       enabled: version.status === "ready" && !version.removed,
+      video,
       onBeforeUpgrade: () => {
         const el = video.current;
         if (!el || el.readyState < 1) return;
@@ -384,7 +392,7 @@ function Review({
   };
   // a plug-in's preview (ReviewPlayPlan, lib/review-play.ts): the player skips, holds and follows it while it plays
   const plan = bridge.plan();
-  // 1/2/3 control playback speed (1 toggles 0.5×/1×, 2 resets to 1×, 3 toggles 1.5×/2×); J/K/L shuttle safely up to 2×
+  // 1/2/3 control playback speed (1 toggles 0.5×/1×, 2 resets to 1×, 3 toggles 1.5×/2×); J/L shuttle 1×, 2×, 4×, 8× each way
   const [shuttle, setShuttle] = useState(0);
   const effectiveSpeed = shuttle > 0 ? shuttle : speed;
   const targetRateRef = useRef(1);
@@ -400,7 +408,7 @@ function Review({
   const pf = time * fps;
   const frameNow = plan?.frames.find((r) => pf >= r.from && pf < r.to);
   const lookNow = plan?.looks?.find((r) => pf >= r.from && pf < r.to);
-  const clampRate = (rate: number) => Math.min(2, Math.max(0.25, Number.isFinite(rate) ? rate : 1));
+  const clampRate = (rate: number) => Math.min(8, Math.max(0.25, Number.isFinite(rate) ? rate : 1));
   const syncVideoRate = (el: HTMLVideoElement, rate = targetRateRef.current) => {
     const base = clampRate(rate);
     const shot = plan ? rateAt(plan, el.currentTime * (plan.fps || 25)) : 1;
@@ -425,6 +433,7 @@ function Review({
       void el.play().catch(() => {});
     }
   };
+  const rampUp = (x: number) => (x >= 4 ? 8 : x >= 2 ? 4 : x >= 1 ? 2 : 1);
   const shuttleTo = (n: number) => {
     endHold();
     resumeSound();
@@ -438,7 +447,7 @@ function Review({
       if (el.paused) void el.play().catch(() => {});
     } else {
       targetRateRef.current = speed;
-      setShuttle(n < 0 ? Math.max(-2, n) : 0);
+      setShuttle(n < 0 ? Math.max(-8, n) : 0);
       pause();
       syncVideoRate(el, speed);
     }
@@ -463,7 +472,11 @@ function Review({
       at = Math.max(0, at - ((now - last) / 1000) * -shuttle);
       last = now;
       paintClock(at);
-      if (!el.seeking && el.readyState >= 1) el.currentTime = at; // the decoder shows the frames it keeps up with
+      // the decoder shows the frames it keeps up with; at 4× and up only keyframes
+      if (!el.seeking && el.readyState >= 1) {
+        if (shuttle <= -4 && typeof el.fastSeek === "function") el.fastSeek(at);
+        else el.currentTime = at;
+      }
       if (at <= 0 || now - lastReact >= 200) {
         lastReact = now;
         setTime(at);
@@ -497,6 +510,9 @@ function Review({
   const seekWatchdog = useRef<number | null>(null);
   const lastScrubSync = useRef(-1e9);
   const scrubTimer = useRef<number | null>(null);
+  /** Where a drag last asked to be: the clock shows it while the picture skims keyframes (fastSeek). */
+  const scrubTarget = useRef<number | null>(null);
+
   const scrubWaveHold = useRef<{ release: () => void; timer: number } | null>(null);
   const scrubPointerCleanup = useRef<(() => void) | null>(null);
   const lastVfc = useRef(0);
@@ -527,6 +543,13 @@ function Review({
     }
     scrubbingRef.current = false;
     releaseScrubWaves(150);
+    const target = scrubTarget.current;
+    scrubTarget.current = null;
+    const settle = video.current;
+    if (target !== null && settle) {
+      if (settle.seeking) pendingSeek.current = target;
+      else if (Math.abs(settle.currentTime - target) > 0.5 / (clockMeta.current.fps || 30)) settle.currentTime = target;
+    }
     if (scrubWasPlaying.current) {
       scrubWasPlaying.current = false;
       const v = video.current;
@@ -597,6 +620,7 @@ function Review({
       }
       const maxD = Number.isFinite(duration) && duration > 0 ? duration : Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
       const clamped = Math.max(0, maxD > 0 ? Math.min(t, Math.max(0, maxD - 0.001)) : t);
+      scrubTarget.current = scrub ? clamped : null;
       paintClock(clamped);
       if (el.seeking) {
         // Coalesce rapid clicks and drags instead of aborting in-flight AVFoundation seeks/range reads
@@ -615,7 +639,7 @@ function Review({
       } else {
         clearSeekWatchdog();
         pendingSeek.current = el.readyState < 1 ? clamped : null;
-        if (Math.abs(el.currentTime - clamped) > 0.005) el.currentTime = clamped;
+        if (Math.abs(el.currentTime - clamped) > 0.005) skimTo(el, clamped, scrubbingRef.current);
       }
       if (!scrub) {
         if (scrubTimer.current !== null) {
@@ -634,7 +658,7 @@ function Review({
           scrubTimer.current = window.setTimeout(() => {
             scrubTimer.current = null;
             lastScrubSync.current = performance.now();
-            setTime(pendingSeek.current ?? el.currentTime);
+            setTime(scrubTarget.current ?? pendingSeek.current ?? el.currentTime);
           }, 60);
         }
       }
@@ -663,7 +687,7 @@ function Review({
         stuck = 0;
         return;
       }
-      const localReady = el.readyState >= 2 && !!play.src?.startsWith("ctlocal:");
+      const localReady = el.readyState >= 2 && isLocalSrc(play.src);
       if (el.readyState < 3 && !localReady) {
         stuck = 0;
         return;
@@ -769,8 +793,20 @@ function Review({
     const second = Math.max(1, Math.round(fps || 30));
     if (a === "play") toggle();
     else if (a === "stop") shuttleTo(0);
-    else if (a === "forward") shuttleTo(shuttle > 0 ? 2 : 1.5);
-    else if (a === "reverse") shuttleTo(shuttle < 0 ? -2 : -1);
+    else if (a === "forward") {
+      const now = shuttle > 0 ? shuttle : playing ? speed : 0;
+      shuttleTo(now > 0 ? rampUp(now) : 1);
+    } else if (a === "reverse") shuttleTo(shuttle < 0 ? -rampUp(-shuttle) : -1);
+    else if (a === "start" || a === "end") seek(a === "start" ? 0 : duration);
+    else if (a === "nudgeBack" || a === "nudgeBack5") step(a === "nudgeBack" ? -1 : -5);
+    else if (a === "nudgeOn" || a === "nudgeOn5") step(a === "nudgeOn" ? 1 : 5);
+    else if (a === "prevMarker" || a === "nextMarker") { // the comments are Review's markers
+      const now = pendingSeek.current ?? video.current?.currentTime ?? time;
+      const half = 0.5 / (fps || 30);
+      const timed = shown.filter((c) => c.t !== undefined);
+      const to = a === "nextMarker" ? timed.find((c) => c.t! > now + half) : [...timed].reverse().find((c) => c.t! < now - half);
+      if (to) focusComment(to);
+    }
     else if (a === "frameBack" || a === "secondBack") step(a === "frameBack" ? -1 : -second);
     else if (a === "frameOn" || a === "secondOn") step(a === "frameOn" ? 1 : second);
     else if (k === "m") setMuted((m) => !m);
@@ -1265,8 +1301,8 @@ function Review({
                 onPointerCancel={() => (panFrom.current = null)}>
                 <video
                   ref={video}
-                  // the Mac app's files are another origin: set crossOrigin before src so WebKit opens ctlocal:// with CORS enabled
-                  crossOrigin={play.src?.startsWith("ctlocal:") ? "anonymous" : undefined}
+                  // the Mac app's files are another origin: set crossOrigin before src so WebKit opens them with CORS enabled
+                  crossOrigin={isLocalSrc(play.src) ? "anonymous" : undefined}
                   src={play.src}
                   onError={() => {
                     setBuffering(false);
@@ -1301,9 +1337,11 @@ function Review({
                     if (saved) {
                       upgradeResume.current = null;
                       if (saved.forKey === versionKey) {
+                        // a seek made while the cached copy loaded (a drag, a click) is newer than the saved place
+                        const to = pendingSeek.current ?? saved.time;
                         pendingSeek.current = null;
-                        if (saved.time > 0 && (!Number.isFinite(el.duration) || saved.time < el.duration)) {
-                          el.currentTime = saved.time;
+                        if (to > 0 && (!Number.isFinite(el.duration) || to < el.duration)) {
+                          el.currentTime = to;
                         }
                         syncVideoRate(el);
                         if (saved.playing) void el.play().catch(() => {});
@@ -1334,12 +1372,12 @@ function Review({
                     if (next !== null) {
                       pendingSeek.current = null;
                       if (Math.abs(el.currentTime - next) > 0.005) {
-                        el.currentTime = next;
+                        skimTo(el, next, scrubbingRef.current);
                         return;
                       }
                     }
                     syncVideoRate(el);
-                    const t = el.currentTime;
+                    const t = scrubTarget.current ?? el.currentTime; // a skim lands on a keyframe: the clock stays on the cursor
                     paintClock(t);
                     setTime(t);
                   }}
@@ -1439,6 +1477,7 @@ function Review({
             rangeOut={rangeOut}
             fillRef={fillEl}
             headRef={headEl}
+            sprite={version.sprite && { url: api.media(version, "sprite"), ...version.sprite }}
             onSeek={(t, scrub) => {
               setSelected(null);
               seek(t, scrub);
@@ -1465,6 +1504,12 @@ function Review({
               <span className="ml-2 hidden items-center gap-1 text-xs text-emerald-500/90 sm:inline-flex" title="Playing from local cache on this Mac">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 Local
+              </span>
+            )}
+            {play.cacheStatus?.state === "ready" && (
+              <span className="ml-2 hidden items-center gap-1 text-xs text-emerald-500/90 sm:inline-flex" title="Saved on this Mac: plays from here when you pause">
+                <span className="h-1.5 w-1.5 rounded-full border border-emerald-500" />
+                Cached
               </span>
             )}
             {play.cacheStatus?.state === "caching" && (
@@ -2306,6 +2351,7 @@ function Timeline({
   inset,
   fillRef,
   headRef,
+  sprite,
   onSeek,
   onPick,
 }: {
@@ -2319,10 +2365,28 @@ function Timeline({
   inset?: { left: number; right: number };
   fillRef?: React.RefObject<HTMLDivElement | null>;
   headRef?: React.RefObject<HTMLDivElement | null>;
+  /** The version's scrub strip: the frame under the pointer shows above it while hovering or dragging. */
+  sprite?: { url: string; w: number; h: number; frames: number };
   onSeek: (t: number, scrub?: boolean) => void;
   onPick: (c: ReviewComment) => void;
 }) {
   const bar = useRef<HTMLDivElement>(null);
+  const tip = useRef<HTMLDivElement>(null);
+  // moved by hand, not by state: a pointer move re-renders nothing
+  const showTip = (e: ReactPointerEvent) => {
+    const el = tip.current;
+    if (!el || !sprite || !duration) return;
+    const r = bar.current!.getBoundingClientRect();
+    const x = Math.min(Math.max(0, e.clientX - r.left), r.width);
+    const i = Math.min(sprite.frames - 1, Math.floor((x / r.width) * sprite.frames));
+    el.style.left = `${x}px`;
+    el.style.backgroundPosition = `${sprite.frames > 1 ? (i / (sprite.frames - 1)) * 100 : 0}% 0`;
+    el.style.display = "block";
+  };
+  const hideTip = () => {
+    if (tip.current) tip.current.style.display = "none";
+  };
+  const tipH = sprite && sprite.w >= sprite.h ? 72 : 112;
   const dragging = useRef(false);
   const moved = useRef(false);
   const pct = (t: number) => `${duration ? Math.min(100, (t / duration) * 100) : 0}%`;
@@ -2342,11 +2406,14 @@ function Timeline({
           onSeek(at(e), false);
         }}
         onPointerMove={(e) => {
+          showTip(e);
           if (!dragging.current || e.buttons !== 1) return;
           moved.current = true;
           onSeek(at(e), true);
         }}
+        onPointerLeave={hideTip}
         onPointerUp={(e) => {
+          if (e.pointerType !== "mouse") hideTip();
           if (!dragging.current) return;
           dragging.current = false;
           if (moved.current) onSeek(at(e), false);
@@ -2357,6 +2424,20 @@ function Timeline({
           moved.current = false;
         }}
       >
+        {sprite && (
+          <div
+            ref={tip}
+            aria-hidden
+            className="pointer-events-none absolute bottom-full z-20 mb-1 hidden -translate-x-1/2 rounded border border-white/20 bg-black bg-no-repeat shadow-lg"
+            // the strip loads the first time this shows (display none until then)
+            style={{
+              height: tipH,
+              width: Math.round((tipH * sprite.w) / sprite.h),
+              backgroundImage: `url("${localThumb(sprite.url) ?? sprite.url}")`,
+              backgroundSize: `${sprite.frames * 100}% 100%`,
+            }}
+          />
+        )}
         {/* markers */}
         {threads.map((c) =>
           c.t === undefined ? null : (

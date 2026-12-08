@@ -4,8 +4,8 @@
 // (a library version's places answer, lib/here.ts). A path plays here only when the server would serve this person the
 // same file (one byte is asked for), so nothing plays locally that the server keeps from them (Blur faces, say).
 
-import { useEffect, useRef, useState } from "react";
-import { localMediaFiles, localMediaUrl, macReviewCache, placesState, requestReviewCache } from "@/lib/local-files";
+import { type RefObject, useEffect, useRef, useState } from "react";
+import { fastLocalUrl, localMediaFiles, localMediaUrl, loopbackFailedOn, macReviewCache, placesState, requestReviewCache } from "@/lib/local-files";
 import { onDisk, type Exists } from "@/lib/relink";
 import { macPlaces } from "@/lib/thisMac";
 
@@ -156,78 +156,127 @@ export function usePlayFrom(server: string, local: Local | undefined | (() => Pr
   return { src, onError: () => src && src !== server && setGot({ key, src: server }) };
 }
 
-export type ReviewCacheStatus = { state: "local" } | { state: "caching"; pct: number | null } | null;
+export type ReviewCacheStatus = { state: "local" } | { state: "ready" } | { state: "caching"; pct: number | null } | null;
+
+/** A src this Mac serves (ctlocal:// or the window's loopback media server), not the server's. */
+export function isLocalSrc(src: string | undefined): boolean {
+  const base = typeof document === "undefined" ? undefined : document.documentElement.dataset.macLocalHttp;
+  return !!src && (src.startsWith("ctlocal:") || (!!base && src.startsWith(`${base}/`)));
+}
 
 /**
  * Review playback on Mac: uses `usePlayFrom` for a version rendered on this Mac, and otherwise asks the Mac app's
- * on-demand ReviewCache (`ReviewCache.swift`) to cache the video under the account's `.reviews/` folder. Plays
- * immediately off disk (`ctlocal://media/...`) when cached, or streams from `server` while caching in the background
- * and calls `onBeforeUpgrade` right before swapping to `ctlocal://` so the player preserves position and play state.
+ * on-demand ReviewCache (`ReviewCache.swift`) to cache the video under the account's `.reviews/` folder. A cached video
+ * plays off disk at once (checked with the server alongside, as playFrom does, and moved back to `server` if refused).
+ * One that finishes caching while it streams switches only when the player pauses or ends (`video`), never mid-play:
+ * `onBeforeUpgrade` runs right before so the player keeps its place.
  */
 export function useReviewPlay(
   server: string,
   local: Local | undefined,
-  opts: { bytes: number; enabled?: boolean; checkOnly?: boolean; onBeforeUpgrade?: () => void; serves?: typeof servedTo },
+  opts: {
+    bytes: number;
+    enabled?: boolean;
+    checkOnly?: boolean;
+    onBeforeUpgrade?: () => void;
+    serves?: typeof servedTo;
+    video?: RefObject<HTMLVideoElement | null>;
+  },
 ): { src: string | undefined; onError: () => void; cacheStatus: ReviewCacheStatus } {
   const base = usePlayFrom(server, local);
   const canCache = (opts.enabled ?? true) && macReviewCache() && localMediaFiles() && server.startsWith("/api/review/assets/");
   const needCache = canCache && base.src === server;
   const cacheKey = `${server}\n${opts.bytes}\n${opts.checkOnly ? "1" : "0"}`;
   const [cached, setCached] = useState<{ key: string; src: string; status: ReviewCacheStatus; failed?: boolean }>();
+  const [, setLoopbackOff] = useState(false);
   const upgradeRef = useRef(opts.onBeforeUpgrade);
   upgradeRef.current = opts.onBeforeUpgrade;
   const servesRef = useRef(opts.serves ?? servedTo);
   servesRef.current = opts.serves ?? servedTo;
+  const videoRef = useRef(opts.video);
+  videoRef.current = opts.video;
 
   useEffect(() => {
     if (!needCache) return;
     let live = true;
     let timer = 0;
     let wasStreaming = false;
+    let unwait = () => {};
     const ctl = new AbortController();
+    const keep = (next: { src: string; status: ReviewCacheStatus }) =>
+      setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, ...next }));
     const poll = async () => {
       const ans = await requestReviewCache(server, opts.bytes, opts.checkOnly === true);
       if (!live) return;
       if (ans?.state === "ready") {
-        // Confirm the server still serves this version to this account before playing the local copy (same rule as playFrom).
-        const allowed = await Promise.resolve(servesRef.current(server, ctl.signal)).catch(() => false);
-        if (!live) return;
-        if (!allowed) {
-          setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: server, status: null }));
+        const here = localMediaUrl(ans.path);
+        if (!wasStreaming) {
+          // it was cached for this account: it plays at once, and goes back to the server's copy if the server now refuses it
+          keep({ src: here, status: { state: "local" } });
+          const allowed = await Promise.resolve(servesRef.current(server, ctl.signal)).catch(() => false);
+          if (live && !allowed) keep({ src: server, status: null });
           return;
         }
-        if (wasStreaming) upgradeRef.current?.();
-        setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: localMediaUrl(ans.path), status: { state: "local" } }));
+        // streaming now: switching src reloads the player, so that waits for a pause (or the end)
+        const swap = () => {
+          unwait();
+          if (!live) return;
+          upgradeRef.current?.();
+          keep({ src: here, status: { state: "local" } });
+        };
+        const el = videoRef.current?.current;
+        if (!el || el.paused || el.ended) return swap();
+        keep({ src: server, status: { state: "ready" } });
+        el.addEventListener("pause", swap);
+        el.addEventListener("ended", swap);
+        unwait = () => {
+          el.removeEventListener("pause", swap);
+          el.removeEventListener("ended", swap);
+        };
         return;
       }
       if (ans?.state === "downloading") {
         wasStreaming = true;
         const pct = ans.total > 0 ? Math.min(99, Math.round((ans.received / ans.total) * 100)) : null;
-        setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: server, status: { state: "caching", pct } }));
+        keep({ src: server, status: { state: "caching", pct } });
         timer = window.setTimeout(() => void poll(), 1000);
         return;
       }
-      const status: ReviewCacheStatus = ans?.state === "local_server" ? { state: "local" } : null;
-      setCached((prev) => (prev?.key === cacheKey && prev.failed ? prev : { key: cacheKey, src: server, status }));
+      if (ans?.state === "idle") {
+        // checkOnly: another download or the background queue may cache it yet; asked again until then
+        wasStreaming = true;
+        timer = window.setTimeout(() => void poll(), 2000);
+      }
+      keep({ src: server, status: ans?.state === "local_server" ? { state: "local" } : null });
     };
     void poll();
     return () => {
       live = false;
+      unwait();
       ctl.abort();
       window.clearTimeout(timer);
     };
   }, [needCache, cacheKey, server, opts.bytes, opts.checkOnly]);
 
+  // a loopback src that fails once (an older WebKit, say) plays from ctlocal:// for the rest of the page's life
+  const offLoopback = (src: string | undefined) => {
+    if (!loopbackFailedOn(src)) return false;
+    setLoopbackOff(true);
+    return true;
+  };
   if (base.src?.startsWith("ctlocal:")) {
-    return { src: base.src, onError: base.onError, cacheStatus: { state: "local" } };
+    const src = fastLocalUrl(base.src);
+    return { src, onError: () => offLoopback(src) || base.onError(), cacheStatus: { state: "local" } };
   }
   if (!needCache) {
     return { src: base.src, onError: base.onError, cacheStatus: null };
   }
   const active = cached?.key === cacheKey ? cached : undefined;
+  const src = active?.src && fastLocalUrl(active.src);
   return {
-    src: active?.src,
+    src,
     onError: () => {
+      if (offLoopback(src)) return;
       if (active && active.src !== server) {
         setCached({ key: cacheKey, src: server, status: null, failed: true });
       } else {

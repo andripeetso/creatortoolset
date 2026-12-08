@@ -94,6 +94,7 @@ final class ProjectScheme: NSObject, WKURLSchemeHandler {
     /// the signed-in account switches).
     static func invalidateGateCache() {
         gateGenLock.withLock { gateGeneration &+= 1 }
+        LocalMediaServer.shared.invalidateCache()
     }
 
     /// Clears this scheme's cached gate decisions immediately.

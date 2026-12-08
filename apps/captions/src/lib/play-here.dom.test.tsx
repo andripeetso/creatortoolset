@@ -70,7 +70,62 @@ describe("useReviewPlay on-demand Mac caching", () => {
   afterEach(() => {
     delete document.documentElement.dataset.macLocalFiles;
     delete document.documentElement.dataset.macReviewCache;
+    delete document.documentElement.dataset.macLocalHttp;
     delete (window as unknown as { webkit?: unknown }).webkit;
+  });
+
+  const answering = (replies: unknown[]) => {
+    let calls = 0;
+    (window as unknown as { webkit?: unknown }).webkit = {
+      messageHandlers: { mediaAccess: { postMessage: async () => replies[Math.min(calls++, replies.length - 1)] } },
+    };
+  };
+
+  it("waits for a pause before switching a playing stream to the cached copy", async () => {
+    const { useReviewPlay } = await import("./play-here");
+    const { localMediaUrl } = await import("./local-files");
+    document.documentElement.dataset.macLocalFiles = "3";
+    document.documentElement.dataset.macReviewCache = "1";
+    answering([{ state: "downloading", received: 10, total: 100 }, { state: "ready", path: "/r/.reviews/dl-p.mp4" }]);
+    const el = document.createElement("video");
+    Object.defineProperty(el, "paused", { configurable: true, get: () => false });
+    let state!: ReturnType<typeof useReviewPlay>;
+    let upgraded = 0;
+    function ReviewPlayer() {
+      state = useReviewPlay("/api/review/assets/a1/v/3/play", undefined, {
+        bytes: 100, video: { current: el }, onBeforeUpgrade: () => upgraded++, serves: async () => true,
+      });
+      return null;
+    }
+    await act(async () => root.render(<ReviewPlayer />));
+    await act(async () => new Promise<void>((r) => setTimeout(r, 1100)));
+    expect(state.src).toBe("/api/review/assets/a1/v/3/play");
+    expect(state.cacheStatus).toEqual({ state: "ready" });
+    expect(upgraded).toBe(0);
+    await act(async () => void el.dispatchEvent(new Event("pause")));
+    expect(upgraded).toBe(1);
+    expect(state.src).toBe(localMediaUrl("/r/.reviews/dl-p.mp4"));
+  });
+
+  it("plays a cached copy from the window's loopback server, and from ctlocal:// once that fails", async () => {
+    const { useReviewPlay } = await import("./play-here");
+    const { localMediaUrl } = await import("./local-files");
+    document.documentElement.dataset.macLocalFiles = "3";
+    document.documentElement.dataset.macReviewCache = "1";
+    document.documentElement.dataset.macLocalHttp = "http://127.0.0.1:5000/tok";
+    answering([{ state: "ready", path: "/r/.reviews/dl-q.mp4" }]);
+    let state!: ReturnType<typeof useReviewPlay>;
+    function ReviewPlayer() {
+      state = useReviewPlay("/api/review/assets/a1/v/4/play", undefined, { bytes: 100, serves: async () => true });
+      return null;
+    }
+    await act(async () => root.render(<ReviewPlayer />));
+    await flush();
+    const ctl = localMediaUrl("/r/.reviews/dl-q.mp4");
+    expect(state.src).toBe(`http://127.0.0.1:5000/tok/media/${ctl.slice("ctlocal://media/".length)}`);
+    expect(state.cacheStatus).toEqual({ state: "local" });
+    act(() => void state.onError());
+    expect(state.src).toBe(ctl);
   });
 
   it("streams while downloading, invokes onBeforeUpgrade before switching to ctlocal://, and falls back on local error", async () => {
@@ -118,7 +173,7 @@ describe("useReviewPlay on-demand Mac caching", () => {
     expect(state.src).toBe(serverUrl);
     expect(state.cacheStatus).toBeNull();
 
-    // Cached file whose server access was revoked never plays locally
+    // Cached file whose server access was revoked goes back to the server's copy once the server answers
     const revokedUrl = "/api/review/assets/a1/v/2/play?c=2";
     await act(async () => root.render(<ReviewPlayer server={revokedUrl} allowed={false} />));
     await flush();

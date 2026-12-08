@@ -230,6 +230,161 @@ final class ReviewCacheTests: XCTestCase {
         let remaining = (try? FileManager.default.contentsOfDirectory(atPath: reviewsDir.path)) ?? []
         XCTAssertFalse(remaining.contains(where: { $0.hasSuffix(".part") }), "leaked .part: \(remaining)")
     }
+
+    func testResumablePartFileResumesWith206RangeAfterSwitch() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-resume-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let origin = URL(string: "https://studio.example.com")!
+        let targetA = "/api/review/assets/a1/v/10/play?c=10"
+        let targetB = "/api/review/assets/a1/v/11/play?c=11"
+
+        let fullA = Data((0..<200).map { UInt8($0 & 0xff) })
+        let fullB = Data(repeating: 0x77, count: 64)
+        let aFirstStarted = expectation(description: "A initial chunk sent")
+        let aFirstStopped = expectation(description: "A cancelled on switch")
+        let rangeLock = NSLock()
+        var seenRangeOnResume: String?
+
+        StubReviewProtocol.reset { proto, req in
+            let url = req.url!
+            if url.path.contains("/v/10/") {
+                if let range = req.value(forHTTPHeaderField: "Range") {
+                    rangeLock.withLock { seenRangeOnResume = range }
+                    let tail = fullA.subdata(in: 80..<fullA.count)
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 206,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "video/mp4",
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": "bytes 80-199/200",
+                            "Content-Length": "\(tail.count)",
+                        ]
+                    )!
+                    proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    proto.client?.urlProtocol(proto, didLoad: tail)
+                    proto.client?.urlProtocolDidFinishLoading(proto)
+                } else {
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "video/mp4",
+                            "Accept-Ranges": "bytes",
+                            "Content-Length": "\(fullA.count)",
+                        ]
+                    )!
+                    proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    proto.client?.urlProtocol(proto, didLoad: fullA.subdata(in: 0..<80))
+                    aFirstStarted.fulfill()
+                    proto.onStop = { aFirstStopped.fulfill() }
+                }
+            } else {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "video/mp4", "Content-Length": "\(fullB.count)"]
+                )!
+                proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                proto.client?.urlProtocol(proto, didLoad: fullB)
+                proto.client?.urlProtocolDidFinishLoading(proto)
+            }
+        }
+        defer { StubReviewProtocol.reset(nil) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+
+        _ = cache.ensure(accountFolder: tmp, origin: origin, target: targetA, expectedBytes: Int64(fullA.count), cookies: [])
+        wait(for: [aFirstStarted], timeout: 5)
+
+        let destA = ReviewCache.file(in: tmp, target: targetA)
+        let partA = ReviewCache.partFile(for: destA)
+        let partDeadline = Date().addingTimeInterval(3)
+        while Date() < partDeadline {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: partA.path),
+               (attrs[.size] as? NSNumber)?.intValue == 80 { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        // Switch to targetB; resumable .part for targetA should stay on disk.
+        _ = cache.ensure(accountFolder: tmp, origin: origin, target: targetB, expectedBytes: Int64(fullB.count), cookies: [])
+        wait(for: [aFirstStopped], timeout: 5)
+
+        let destB = ReviewCache.file(in: tmp, target: targetB)
+        let bDeadline = Date().addingTimeInterval(5)
+        while Date() < bDeadline && !FileManager.default.fileExists(atPath: destB.path) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partA.path))
+
+        // Switch back to targetA: must send Range: bytes=80- and assemble the exact 200-byte file.
+        _ = cache.ensure(accountFolder: tmp, origin: origin, target: targetA, expectedBytes: Int64(fullA.count), cookies: [])
+        let aDeadline = Date().addingTimeInterval(5)
+        while Date() < aDeadline && !FileManager.default.fileExists(atPath: destA.path) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        XCTAssertEqual(rangeLock.withLock { seenRangeOnResume }, "bytes=80-")
+        XCTAssertEqual(try Data(contentsOf: destA), fullA)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partA.path))
+    }
+
+    func testPrefetchCachesItemsInBackground() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("review-prefetch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let origin = URL(string: "https://studio.example.com")!
+        let t1 = "/api/review/assets/a1/v/21/play?c=21"
+        let t2 = "/api/review/assets/a1/v/22/play?c=22"
+        let body1 = Data(repeating: 0x31, count: 48)
+        let body2 = Data(repeating: 0x32, count: 64)
+
+        StubReviewProtocol.reset { proto, req in
+            let url = req.url!
+            let payload = url.path.contains("/v/21/") ? body1 : body2
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "video/mp4", "Accept-Ranges": "bytes", "Content-Length": "\(payload.count)"]
+            )!
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didLoad: payload)
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+        defer { StubReviewProtocol.reset(nil) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubReviewProtocol.self]
+        let cache = ReviewCache(configuration: config)
+
+        cache.prefetch(
+            accountFolder: tmp,
+            origin: origin,
+            items: [
+                ReviewCache.PrefetchItem(target: t1, expectedBytes: Int64(body1.count)),
+                ReviewCache.PrefetchItem(target: t2, expectedBytes: Int64(body2.count)),
+            ],
+            cookies: []
+        )
+
+        let f1 = ReviewCache.file(in: tmp, target: t1)
+        let f2 = ReviewCache.file(in: tmp, target: t2)
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: f1.path) && FileManager.default.fileExists(atPath: f2.path) {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: f1), body1)
+        XCTAssertEqual(try Data(contentsOf: f2), body2)
+    }
 }
 
 private final class StubReviewProtocol: URLProtocol {

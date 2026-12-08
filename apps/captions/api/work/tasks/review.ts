@@ -288,7 +288,7 @@ export function transcodeProxy(
   killGraceMs = TRANSCODE_KILL_GRACE_MS,
 ): Promise<void> {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  const gop = String(Math.max(15, Math.round(fps || 30)));
+  const gop = String(Math.max(12, Math.round((fps || 30) / 2)));
   return ffmpegSlot(
     () =>
       new Promise<void>((resolve, reject) => {
@@ -300,7 +300,7 @@ export function transcodeProxy(
           "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
           "-i", src,
           "-map", "0:v:0?", "-map", "0:a:0?",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+          "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "21",
           "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
           "-vf", "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))',format=yuv420p",
           "-c:a", "aac", "-b:a", "192k",

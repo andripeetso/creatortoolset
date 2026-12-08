@@ -22,6 +22,34 @@ export const localMediaFiles = () => localFilesMark() >= 3;
 export const macReviewCache = () =>
   typeof document !== "undefined" && document.documentElement.dataset.macReviewCache === "1";
 
+/** This app also pre-caches Review videos in the background (the "reviewPrefetch" ask, ReviewCache.swift). */
+export const macReviewPrefetch = () =>
+  typeof document !== "undefined" && document.documentElement.dataset.macReviewPrefetch === "1";
+
+/** Queues Review videos (their /play paths, most wanted first) to cache on this Mac before they're opened. */
+export function requestReviewPrefetch(items: { target: string; bytes: number }[]): void {
+  if (macReviewPrefetch() && items.length) void askMac({ reviewPrefetch: items });
+}
+
+let loopbackFailed = false;
+/**
+ * A ctlocal://media URL as this window's loopback media server serves it (LocalMediaServer.swift): the player reads it
+ * without a trip through the app's main thread. Unchanged outside the Mac app, in older apps, or after it failed once.
+ */
+export function fastLocalUrl(url: string): string {
+  const base = typeof document === "undefined" ? undefined : document.documentElement.dataset.macLocalHttp;
+  if (!base || loopbackFailed || !url.startsWith("ctlocal://media/")) return url;
+  return `${base}/media/${url.slice("ctlocal://media/".length)}`;
+}
+
+/** A loopback URL failed to play: this page keeps to ctlocal:// from now on. True when `url` was one. */
+export function loopbackFailedOn(url: string | undefined): boolean {
+  const base = typeof document === "undefined" ? undefined : document.documentElement.dataset.macLocalHttp;
+  if (!base || !url?.startsWith(`${base}/`)) return false;
+  loopbackFailed = true;
+  return true;
+}
+
 /** The ctlocal:// URL of an original media file at an absolute path on this Mac. */
 export function localMediaUrl(path: string): string {
   let binary = "";

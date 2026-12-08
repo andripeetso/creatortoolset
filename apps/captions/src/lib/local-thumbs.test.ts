@@ -33,6 +33,14 @@ describe("localThumb", () => {
     for (const other of ["/api/review/assets/a1/v/1/play?c=1", "/api/review/trash/a1/thumb", "/api/review/s/tok/v/1/thumb?c=1"]) expect(localThumb(other)).toBe(other);
   });
 
+  it("turns a Review scrub sprite from mark 3 on only", () => {
+    const url = "/api/review/assets/a1/v/2/sprite?c=1";
+    inMacApp("2");
+    expect(localThumb(url)).toBe(url);
+    inMacApp("3");
+    expect(localThumb(url)).toMatch(/^ctlocal:\/\/thumb\//);
+  });
+
   it("leaves every other path as it is, even in the Mac app", () => {
     inMacApp("1");
     for (const url of [

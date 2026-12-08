@@ -50,7 +50,7 @@ const DECODERS: Record<string, string> = {
   "api/effectcraft.ts": "EffectCraft local CLI/GUI runner (gated off on Cloud via isCloud(); runs only where EffectCraft is installed locally)",
   // processing with no gate yet: the phase that moves it to a computer
   "api/caption-frames.ts": "the frame browser, used only by the export and design-pages tasks (work/tasks.ts mayRunHere)",
-  "api/review.ts": "serving (decision 5): the Review upload transcode",
+  "api/review.ts": "serving (decision 5): the Review upload transcode, thumb and scrub strip (a computer's AI Editor preview brings both)",
   "api/work/tasks/review.ts": "computer task (work/tasks.ts mayRunHere)",
   "api/enhance.ts": "runStep only: the spawn a plug-in engine runs its own pass's commands with (enhanceHost); the host's own steps (finish, the blend) are computer tasks",
   "api/lib/device-transcribe.ts": "the speech model: deviceTranscribes = This Mac only (work/place.ts mayRunHere rule 1)",

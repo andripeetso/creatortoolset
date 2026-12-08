@@ -36,7 +36,7 @@ enum ThumbCache {
     }
 
     /// Only a Media Library thumb or sprite of one version, /api/library/media/<id>/(thumb|sprite), or a Review version's
-    /// thumb, /api/review/assets/<id>/v/<n>/thumb, and after a `?` only plain query characters. Nothing else reaches the
+    /// thumb or sprite, /api/review/assets/<id>/v/<n>/(thumb|sprite), and after a `?` only plain query characters. Nothing else reaches the
     /// server through this scheme.
     static func accepts(_ target: String) -> Bool {
         let parts = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
@@ -46,7 +46,7 @@ enum ThumbCache {
         guard s.count >= 6, s[0].isEmpty, s[1] == "api" else { return false }
         if s.count == 6 { return s[2] == "library" && s[3] == "media" && id(s[4]) && (s[5] == "thumb" || s[5] == "sprite") }
         return s.count == 8 && s[2] == "review" && s[3] == "assets" && id(s[4]) && s[5] == "v"
-            && !s[6].isEmpty && s[6].allSatisfy({ $0.isASCII && $0.isNumber }) && s[7] == "thumb"
+            && !s[6].isEmpty && s[6].allSatisfy({ $0.isASCII && $0.isNumber }) && (s[7] == "thumb" || s[7] == "sprite")
     }
 
     /// The page's server as an origin (scheme, host, port): the base the target is asked of.

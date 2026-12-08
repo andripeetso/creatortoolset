@@ -19,6 +19,7 @@ final class ThumbCacheTests: XCTestCase {
         XCTAssertTrue(ThumbCache.accepts("/api/library/media/v1-abc/sprite"))
         XCTAssertTrue(ThumbCache.accepts(thumb))
         XCTAssertTrue(ThumbCache.accepts("/api/review/assets/3f2a-b_c/v/12/thumb?c=1763840000000"))
+        XCTAssertTrue(ThumbCache.accepts("/api/review/assets/3f2a-b_c/v/12/sprite?c=1763840000000"))
         for bad in [
             "/api/review/assets/a1/v/1/play",
             "/api/review/assets/a1/v/x/thumb",

@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { ffmpegCommand } from "../ffmpeg-runtime";
@@ -17,6 +18,7 @@ import { readable, safeEditFile } from "./media";
 import { libraryRole } from "../library/access";
 import { ffmpeg, ffmpegSlot, ffmpegTo } from "../library/media/run";
 import { detectVideoColor, hdrTonemapFilter, isHdrTransfer, probe } from "../library/media/probe";
+import { makeSprite } from "../library/media/sprite";
 import { makeThumb } from "../library/media/thumb";
 import { makeWave } from "../library/media/wave";
 import { ask, onComputer, pathOf } from "../work/on-computer";
@@ -1084,7 +1086,7 @@ export async function renderPreview(
       ...(still ? ["-i", file] : ["-ss", Math.max(0, atSec).toFixed(6), "-i", file]),
     ];
 
-    const gop = Math.max(15, Math.round(tl.fps || 30));
+    const gop = Math.max(12, Math.round((tl.fps || 30) / 2));
     // When the local segment cache is active, cache each piece individually (transition pairs still stay together via transFromPrev)
     // so editing one shot reuses every unchanged shot's cached segment; non-cached renders batch up to CHUNK_CLIPS pieces per pass.
     const chunks = planRenderChunks(allPieces, cache ? 1 : CHUNK_CLIPS);
@@ -1294,7 +1296,7 @@ export async function renderPreview(
         "-map", "[vout]", "-map", `[${finalA}]`,
         "-frames:v", String(chunkFrames), "-t", secs(chunkFrames),
         "-fps_mode", "cfr", "-video_track_timescale", "90000",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-crf", "23",
         "-maxrate", "6M", "-bufsize", "12M",
         "-g", String(gop),
         "-keyint_min", String(gop),
@@ -1786,6 +1788,7 @@ export async function transcodeOverlayWebmToMp4(
   fps: number,
   seconds: number,
 ): Promise<void> {
+  const gop = String(Math.max(12, Math.round((fps || 30) / 2)));
   await ffmpeg([
     "-y",
     "-c:v", "libvpx-vp9",
@@ -1793,7 +1796,9 @@ export async function transcodeOverlayWebmToMp4(
     "-f", "lavfi", "-i", `color=c=#111318:s=${width}x${height}:r=${fps}:d=${seconds}`,
     "-filter_complex", "[1:v][0:v]overlay=shortest=1:format=auto,format=yuv420p[v]",
     "-map", "[v]",
-    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    "-c:v", "libx264", "-preset", "veryfast", "-bf", "0",
+    "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
     outMp4,
   ]);
 }
@@ -1809,19 +1814,28 @@ export async function resolveSourceKeyLocalFile(sourceKey: string): Promise<stri
  * made). It is filed in the Review of the edit's workspace (ownerOf), so its owner sees and comments on a teammate's
  * edit as on their own; `by`: who asked for this version, kept on it.
  */
-export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { thumb?: string; wave?: string; local?: string; localDeviceId?: string } = {}): Promise<void> {
+export async function fileInReview(edit: EditMeta, variant: string, timeline: Timeline, fails: Critique["fails"] = [], by?: string | null, given: { thumb?: string; wave?: string; sprite?: string; local?: string; localDeviceId?: string } = {}): Promise<void> {
   const out = previewFile(edit.id, variant);
-  // on a computer: the server files it (work/result.ts), with Review's thumbnail and the library's waveform made here
+  // on a computer: the server files it (work/result.ts), with Review's thumbnail, sprite strip and the library's waveform made here
   if (onComputer.on) {
     const p = await probe(out);
     const thumb = out.replace(/\.mp4$/, ".jpg");
+    const sprite = out.replace(/\.mp4$/, ".sprite.jpg");
     const wave = out.replace(/\.mp4$/, ".wave.json");
     await makeThumb(out, thumb, p.duration);
+    await makeSprite(out, sprite, p.duration).catch(() => {});
     await makeWave(out, wave, !!p.acodec);
     // keep a copy in this account's cache so Review plays off disk on this computer instead of streaming back from the server
     const local = await keepReviewPreview(edit.id, variant, out);
     // paths relative to the data folder, as the result's uploads are (work/result.ts)
-    onComputer.server!.review({ variant, fails, thumb: path.relative(env.dataDir, thumb), wave: path.relative(env.dataDir, wave), ...(local ? { local } : {}) });
+    onComputer.server!.review({
+      variant,
+      fails,
+      thumb: path.relative(env.dataDir, thumb),
+      wave: path.relative(env.dataDir, wave),
+      ...(existsSync(sprite) ? { sprite: path.relative(env.dataDir, sprite) } : {}),
+      ...(local ? { local } : {}),
+    });
     return;
   }
   // a moment of a long recording is filed under its own title, so twenty of them in Review can be told apart
@@ -1843,6 +1857,7 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
     await rm(previewSigPath(edit.id, variant), { force: true }).catch(() => {});
     const dir = path.dirname(dest);
     if (given.thumb) await rename(given.thumb, path.join(dir, "thumb.jpg"));
+    if (given.sprite && existsSync(given.sprite)) await rename(given.sprite, path.join(dir, "sprite.jpg"));
     if (given.wave) {
       const waveOut = path.join(dir, "wave.json");
       await rename(given.wave, waveOut);
