@@ -154,6 +154,27 @@ describe("uploadFile from the Mac app on its own server", () => {
     vi.stubGlobal("document", { documentElement: { dataset: { macReveal: "1" } } });
     vi.stubGlobal("fetch", libs("none"));
     expect(await macIndexOnly("other_lib")).toBe(false);
+    // a pre-fetched LibrarySummary skips refetching /api/library
+    const noFetch = libs("none");
+    vi.stubGlobal("fetch", noFetch);
+    expect(await macIndexOnly({ id: "lib_1", settings: { upload: "none" } } as unknown as LibrarySummary)).toBe(true);
+    expect(noFetch).not.toHaveBeenCalled();
+  });
+
+  it("forwards X-CT-Workspace on /in-place and /uploads when opts.workspace is given", async () => {
+    mac(picked);
+    const seen: Record<string, string | undefined> = {};
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      seen[url] = headers?.["X-CT-Workspace"];
+      if (url.endsWith("/in-place")) return new Response(JSON.stringify({ code: "forbidden" }), { status: 403 });
+      return new Response(JSON.stringify({ assetId: "a1", sent: true }));
+    });
+    expect(await uploadFile("lib_1", clip(), () => {}, undefined, "/Volumes/Card/C0001.MP4", { workspace: "ws_1" })).toEqual({ assetId: "a1" });
+    expect(seen).toEqual({
+      "/api/library/lib_1/in-place": "ws_1",
+      "/api/library/lib_1/uploads": "ws_1",
+    });
   });
 
   it("a member's add is refused only with Hosted media Off; the owner's is never refused", () => {

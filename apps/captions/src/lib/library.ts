@@ -57,11 +57,12 @@ export const listLibraries = (workspace?: string) =>
  * The Mac app on a server elsewhere, and the library's Upload is none: a file dropped or picked here is indexed where it is,
  * never sent to the server (local-first R-A1). The Mac app's bridge is the marker; a browser is never this case.
  */
-export async function macIndexOnly(libraryId: string): Promise<boolean> {
+export async function macIndexOnly(library: string | LibrarySummary, workspace?: string): Promise<boolean> {
   if (!macPageMarked()) return false;
-  const libs = await listLibraries().catch(() => [] as LibrarySummary[]);
   // a library the list does not have (or none, when it fails) is not index-in-place: the upload goes as before
-  const lib = libs.find((l) => l.id === libraryId);
+  const lib = typeof library === "string"
+    ? (await listLibraries(workspace).catch(() => [] as LibrarySummary[])).find((l) => l.id === library)
+    : library;
   return !!lib && !hostsOriginals(uploadSent(lib.settings)) && !hostsProxies(uploadSent(lib.settings));
 }
 
@@ -433,11 +434,11 @@ const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
  * A file the Mac app knows the place of, added where it is (api/library/routes.ts in-place): asked again while the
  * server is still reading it. null when this server or library cannot take it in place: it is uploaded instead.
  */
-async function addInPlace(libraryId: string, where: string, size: number, collectionId?: string, asFilmed = false, askBlur = false, proxy?: "yes" | "no", finals = false): Promise<UploadResult | null> {
+async function addInPlace(libraryId: string, where: string, size: number, collectionId?: string, asFilmed = false, askBlur = false, proxy?: "yes" | "no", finals = false, workspace?: string): Promise<UploadResult | null> {
   for (let again = false; ; again = true) {
     const r = await fetch(`/api/library/${libraryId}/in-place`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(workspace ? { "X-CT-Workspace": workspace } : {}) },
       body: JSON.stringify({ path: where, size, collectionId, ...(!collectionId && finals ? { finals: true } : {}), again, ...blurAsked(asFilmed, askBlur, proxy) }),
     });
     if (r.status === 202) continue;
@@ -561,7 +562,7 @@ export async function uploadFile(
    * no byte of it is sent; with no known path it is refused, never uploaded. `blur`: the library has Blur faces on;
    * `asFilmed`: the person unticked Blur faces for this import, the file's blur answer is no (contracts Blur).
    */
-  opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no"; finals?: boolean } = {},
+  opts: { signal?: AbortSignal; onMac?: boolean; macImage?: boolean; blur?: boolean; asFilmed?: boolean; askBlur?: boolean; proxy?: "yes" | "no"; upload?: "no"; finals?: boolean; workspace?: string } = {},
 ): Promise<UploadResult> {
   const { signal, onMac } = opts;
   const where = knownPath ?? (await pathOnMac(file));
@@ -573,10 +574,10 @@ export async function uploadFile(
       onProgress(sent, true, thumb);
     };
     // camera RAW is always indexed on the Mac (server's /in-place and /uploads refuse it with RAW_FROM_COMPUTER)
-    if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload, onIndexProgress);
-    const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy, opts.finals);
+    if (RAW_FILE.test(file.name)) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, opts.workspace, opts.upload, onIndexProgress);
+    const kept = await addInPlace(libraryId, where, file.size, collectionId, opts.asFilmed, opts.askBlur, opts.proxy, opts.finals, opts.workspace);
     if (kept) return kept;
-    if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, undefined, opts.upload, onIndexProgress);
+    if (onMac || opts.macImage) return indexOnMac(libraryId, file, where, collectionId, signal, opts.blur && !opts.asFilmed, opts.asFilmed, opts.askBlur, opts.proxy, opts.workspace, opts.upload, onIndexProgress);
     onProgress(0, false);
   }
   if (onMac) throw new NotUploaded("Not added: where it is on this Mac is unknown. Drop it from Finder");
@@ -588,7 +589,7 @@ export async function uploadFile(
   const quick = where && fromDevice ? await quickPrint(file) : undefined;
   const init = await fetch(`/api/library/${libraryId}/uploads`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(opts.workspace ? { "X-CT-Workspace": opts.workspace } : {}) },
     body: JSON.stringify({
       filename: file.name,
       size: file.size,

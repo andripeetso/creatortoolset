@@ -15,11 +15,15 @@ import {
 import { ScreenRecordingEditor, type EditorAction } from "@/components/ScreenRecordingEditor";
 import { askSavePlace, canAskSavePlace, canRecordScreen, savedOnMac, tellRecorder, throwAwayRecording, useLocalRecordings, type ShareDest } from "@/lib/mac-record";
 import { uploadReviewFile } from "@/lib/review";
-import { canUse, useMe } from "@/lib/auth";
+import type { FootageTarget } from "@contracts/editor";
+import type { LibrarySummary } from "@contracts/library";
+import { canChange, canUse, useMe } from "@/lib/auth";
+import { currentWorkspace } from "@/lib/current-workspace";
 import { alertDialog } from "@/lib/dialogs";
 import { footageTarget } from "@/lib/editor";
-import { changeFolderItems, getAsset, macIndexOnly, uploadFile } from "@/lib/library";
+import { addRefused, changeFolderItems, getAsset, listLibraries, macIndexOnly, uploadFile } from "@/lib/library";
 import type { Picked } from "@/pages/EditorPage";
+import { clipHref } from "@/pages/library/folders";
 import { openLocalRecording } from "@/lib/screen-source";
 import { useMacRecorder } from "@/components/settings/ThisMacSection";
 
@@ -29,10 +33,109 @@ const SHARES: { dest: ShareDest; label: string }[] = [
   { dest: "guide", label: "Send to Guide Builder" },
 ];
 
+export type ScreenPart = { blob: Blob; name: string; path?: string };
+export type LibraryTarget = { libraryId: string; library?: LibrarySummary };
+
+/** The workspace library a screen recording can be added to, or throws why it cannot. */
+export function targetLibrary(libs: LibrarySummary[]): LibrarySummary {
+  const lib = libs[0];
+  if (!lib || (lib.readOnly && !lib.canAdd)) throw new Error("No Media Library to add to in this workspace");
+  if (addRefused(lib)) throw new Error("Upload is off for this workspace, so files cannot be added from this computer.");
+  return lib;
+}
+
+/** Uploads (or indexes in place) each video into `libraryId`, returning their asset ids in order. */
+export async function uploadScreenParts(
+  libraryId: string,
+  parts: ScreenPart[],
+  onPct: (pct: number) => void,
+  opts: { collectionId?: string; onMac?: boolean; workspace?: string; signal?: AbortSignal } = {},
+): Promise<string[]> {
+  const total = parts.reduce((n, p) => n + p.blob.size, 0) || 1;
+  const onMac = opts.onMac ?? (await macIndexOnly(libraryId, opts.workspace));
+  const ids: string[] = [];
+  let done = 0;
+  for (const p of parts) {
+    const file = new File([p.blob], p.name, { type: "video/mp4" });
+    const up = await uploadFile(libraryId, file, (sent) => onPct(Math.round(((done + sent) / total) * 100)), opts.collectionId, onMac ? p.path : undefined, {
+      onMac,
+      workspace: opts.workspace,
+      signal: opts.signal,
+    });   // a path only where the library reads files in place: elsewhere it is a copy (a recording thrown away must not take the clip with it)
+    const assetId = up.assetId ?? up.duplicateOf;
+    if (!assetId) throw new Error(`${p.name} was not added to the Media Library`);
+    ids.push(assetId);
+    done += p.blob.size;
+  }
+  return ids;
+}
+
 /**
- * One recording on this Mac (`/record/<id>`, app only): its editor on the local file. Export saves the edited video
- * or uploads it to Review (with no background: saves a see-through video, which the app makes from the download); the menu beside it sends the recording as it was made, or shows its file; the bin throws
- * the recording away (the app asks once, then it is in the Trash) and goes back to the recordings.
+ * An Export dialog action that puts the made video into a Media Library. A library that reads files in place
+ * (uploads off) gets it from a file: where it is saved is asked first, and it is added from there.
+ */
+export function makeLibraryAction<T extends LibraryTarget>(cfg: {
+  label: string;
+  title: string;
+  errorTitle: string;
+  step: string;
+  recName?: string;
+  resolve: () => Promise<T>;
+  saveMade: (blob: Blob, fileName: string, signal: AbortSignal) => Promise<string | void | null>;
+  saveCamera: (camera: Blob, signal: AbortSignal, reveal?: boolean) => Promise<string | undefined | false>;
+  finish: (
+    target: T,
+    parts: ScreenPart[],
+    onPct: (pct: number) => void,
+    opts: { onMac: boolean; workspace?: string; signal: AbortSignal },
+  ) => Promise<void>;
+}): EditorAction {
+  let target: T;
+  let saveFirst = false;
+  let workspace: string | undefined;
+  return {
+    label: cfg.label,
+    title: cfg.title,
+    before: async (name) => {
+      try {
+        workspace = currentWorkspace() ?? undefined;
+        target = await cfg.resolve();
+        saveFirst = await macIndexOnly(target.library ?? target.libraryId, workspace);
+      } catch (e) {
+        await alertDialog({ title: cfg.errorTitle, body: e instanceof Error ? e.message : String(e) });
+        return false;
+      }
+      if (!saveFirst) return true;
+      if (canAskSavePlace()) return askSavePlace(`${name}.mp4`, false);
+      await alertDialog({ title: cfg.errorTitle, body: "This library adds files where they are on this Mac. Update the app to send a video made here, or Export it and add the file in the Media Library." });
+      return false;
+    },
+    run: async ({ blob, name, camera }, progress, signal) => {
+      const fileName = `${name}.mp4`;
+      const parts: ScreenPart[] = [{ blob, name: fileName }];
+      if (saveFirst) {
+        progress("Saving", 0);
+        parts[0].path = (await cfg.saveMade(blob, fileName, signal)) ?? undefined;
+      }
+      if (camera) {
+        const part: ScreenPart = { blob: camera, name: `${cfg.recName ?? name} (camera).mp4` };
+        if (saveFirst) {
+          const path = await cfg.saveCamera(camera, signal, false);
+          if (path === false) return;   // Cancel on where the camera goes: nothing is sent
+          part.path = path;
+        }
+        parts.push(part);
+      }
+      await cfg.finish(target, parts, (pct) => progress(cfg.step, pct), { onMac: saveFirst, workspace, signal });
+    },
+  };
+}
+
+/**
+ * One recording on this Mac (`/record/<id>`, app only): its editor on the local file. Export saves the edited video,
+ * sends it to the Media Library or Editor, or uploads it to Review (with no background: saves a see-through video,
+ * which the app makes from the download); the menu beside it sends the recording as it was made, or shows its file;
+ * the bin throws the recording away (the app asks once, then it is in the Trash) and goes back to the recordings.
  */
 export default function ScreenProjectPage() {
   const { id = "" } = useParams();
@@ -111,23 +214,25 @@ export default function ScreenProjectPage() {
    * them picked. `onPct`: how far the upload is (0–100). A part's `path` (where it is on this Mac) lets a library that
    * reads files in place add it; without one such a library refuses it.
    */
-  const toEditorWith = async (parts: { blob: Blob; name: string; path?: string }[], onPct: (pct: number) => void, signal?: AbortSignal) => {
-    const total = parts.reduce((n, p) => n + p.blob.size, 0) || 1;
-    const target = await footageTarget();
+  const toEditorWith = async (
+    parts: ScreenPart[],
+    onPct: (pct: number) => void,
+    opts: { target?: FootageTarget; onMac?: boolean; workspace?: string; signal?: AbortSignal } = {},
+  ) => {
+    const target = opts.target ?? (await footageTarget());
+    const ids = await uploadScreenParts(target.libraryId, parts, onPct, {
+      collectionId: target.collectionId,
+      onMac: opts.onMac,
+      workspace: opts.workspace,
+      signal: opts.signal,
+    });
     const pick: Picked[] = [];
-    let done = 0;
-    for (const p of parts) {
-      const file = new File([p.blob], p.name, { type: "video/mp4" });
-      const onMac = await macIndexOnly(target.libraryId);
-      const up = await uploadFile(target.libraryId, file, (sent) => onPct(Math.round(((done + sent) / total) * 100)), target.collectionId, onMac ? p.path : undefined, { onMac, signal });   // a path only where the library reads files in place: elsewhere it is a copy (a recording thrown away must not take the clip with it)
-      const assetId = up.assetId ?? up.duplicateOf;
-      if (!assetId) throw new Error(`${p.name} was not added to the Media Library`);
+    for (const assetId of ids) {
       await changeFolderItems(target.libraryId, target.collectionId, [assetId], true);
       const asset = await getAsset(target.libraryId, assetId);
       pick.push({ versionId: asset.versionId, title: asset.title });
-      done += p.blob.size;
     }
-    signal?.throwIfAborted();   // Stop while it was filed: the person stays here
+    opts.signal?.throwIfAborted();   // Stop while it was filed: the person stays here
     const editorUrl = `/editor?new=1&name=${encodeURIComponent(rec?.name ?? "")}`;
     if (window.location.pathname === `/record/${rec?.id}`) navigate(editorUrl, { state: { pick } });
     else toast.success("Ready for the AI Editor", { action: { label: "Open", onClick: () => navigate(editorUrl, { state: { pick } }) } });
@@ -137,57 +242,16 @@ export default function ScreenProjectPage() {
     if (!rec || !source || toEditor !== null) return;
     setToEditor(0);
     try {
+      const workspace = currentWorkspace() ?? undefined;
       const read = (blob: Blob | undefined, url: string) => (blob ? Promise.resolve(blob) : fetch(url).then((r) => r.blob()));
       const parts = [{ blob: await read(source.file, source.url), name: `${rec.name} (screen).mp4`, path: rec.screenPath }];
       if (source.cameraUrl) parts.push({ blob: await read(source.cameraFile, source.cameraUrl), name: `${rec.name} (camera).mp4`, path: rec.cameraPath ?? undefined });
-      await toEditorWith(parts, setToEditor);
+      await toEditorWith(parts, setToEditor, { workspace });
     } catch (e) {
       await alertDialog({ title: "Could not send to the Editor", body: e instanceof Error ? e.message : String(e) });
     } finally {
       setToEditor(null);
     }
-  };
-
-  /**
-   * The Export dialog's Send to Editor: the video made with the chosen look and settings. A library that reads files in
-   * place (uploads off) gets it from a file: where it is saved is asked first, and it is added from there.
-   */
-  const editorWay = (): EditorAction => {
-    let saveFirst = false;
-    return {
-      label: "Send to Editor",
-      title: "Makes the video with this look and starts a new AI Editor project with it",
-      before: async (name) => {
-        try {
-          saveFirst = await macIndexOnly((await footageTarget()).libraryId);
-        } catch (e) {
-          await alertDialog({ title: "Could not send to the Editor", body: e instanceof Error ? e.message : String(e) });
-          return false;
-        }
-        if (!saveFirst) return true;
-        if (canAskSavePlace()) return askSavePlace(`${name}.mp4`, false);
-        await alertDialog({ title: "Could not send to the Editor", body: "This library adds files where they are on this Mac. Update the app to send a video made here, or Export it and add the file in the Media Library." });
-        return false;
-      },
-      run: async ({ blob, name, camera }, progress, signal) => {
-        const fileName = `${name}.mp4`;
-        const parts: { blob: Blob; name: string; path?: string }[] = [{ blob, name: fileName }];
-        if (saveFirst) {
-          progress("Saving", 0);
-          parts[0].path = (await saveMade(blob, fileName, signal)) ?? undefined;
-        }
-        if (camera) {
-          const part: (typeof parts)[number] = { blob: camera, name: `${rec?.name ?? name} (camera).mp4` };
-          if (saveFirst) {
-            const path = await saveCamera(camera, signal, false);
-            if (path === false) return;   // Cancel on where the camera goes: nothing is sent
-            part.path = path;
-          }
-          parts.push(part);
-        }
-        await toEditorWith(parts, (pct) => progress("Sending to the Editor", pct), signal);
-      },
-    };
   };
 
   const actions: EditorAction[] = [
@@ -203,7 +267,45 @@ export default function ScreenProjectPage() {
         if (camera) await saveCamera(camera, signal);
       },
     },
-    ...(canUse(me, "editor") ? [editorWay()] : []),
+    ...(canChange(me, "media")
+      ? [
+          makeLibraryAction({
+            label: "Send to Media Library",
+            title: "Makes the video with this look and adds it to the Media Library",
+            errorTitle: "Could not send to the Media Library",
+            step: "Sending to the Media Library",
+            recName: rec?.name,
+            saveMade,
+            saveCamera,
+            resolve: async () => {
+              const library = targetLibrary(await listLibraries());
+              return { libraryId: library.id, library };
+            },
+            finish: async ({ libraryId }, parts, onPct, { onMac, workspace, signal }) => {
+              const ids = await uploadScreenParts(libraryId, parts, onPct, { onMac, workspace, signal });
+              signal.throwIfAborted();
+              const url = clipHref(libraryId, ids[0]);
+              if (window.location.pathname === `/record/${rec?.id}`) navigate(url);
+              else toast.success("Sent to the Media Library", { action: { label: "Open", onClick: () => navigate(url) } });
+            },
+          }),
+        ]
+      : []),
+    ...(canUse(me, "editor")
+      ? [
+          makeLibraryAction({
+            label: "Send to Editor",
+            title: "Makes the video with this look and starts a new Editor project with it",
+            errorTitle: "Could not send to the Editor",
+            step: "Sending to the Editor",
+            recName: rec?.name,
+            saveMade,
+            saveCamera,
+            resolve: footageTarget,
+            finish: (target, parts, onPct, opts) => toEditorWith(parts, onPct, { target, ...opts }),
+          }),
+        ]
+      : []),
     {
       label: "Upload to Review",
       title: "Makes the video with this look and uploads it to Review as a new video",

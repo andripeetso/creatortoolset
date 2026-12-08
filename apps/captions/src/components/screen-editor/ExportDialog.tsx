@@ -196,7 +196,7 @@ export function ExportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="border-zinc-800 bg-zinc-950 text-zinc-200 sm:max-w-lg">
+      <DialogContent className="border-zinc-800 bg-zinc-950 text-zinc-200 sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>Export video</DialogTitle>
           <DialogDescription className="truncate text-zinc-400">{name}</DialogDescription>
@@ -324,7 +324,7 @@ export function ExportDialog({
 
         <p className="text-[11px] tabular-nums text-zinc-500">{summary.join(" · ")}</p>
 
-        <DialogFooter className="gap-2 sm:justify-end">
+        <DialogFooter className="gap-2 sm:flex-wrap sm:justify-end">
           {sorted.map((w) => (
             <Button
               key={w.label}
