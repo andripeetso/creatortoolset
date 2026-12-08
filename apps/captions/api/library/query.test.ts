@@ -281,5 +281,47 @@ describe("parseProbeMeta and probeMetaForVersions", () => {
       fileSizeBytes: 4096,
     });
   });
+
+  it("serves card.review from indexed assets.has_review and syncs with disk review/ folders", async () => {
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const path = await import("node:path");
+    const { backfillHasReview, setHasReview, syncHasReview } = await import("./db");
+
+    const dataDir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "query-review-"));
+    try {
+      const db = seed();
+      // Active review folder for a1 and trashed review folder for a2 (both count as inReview, matching review.ts)
+      mkdirSync(path.join(dataDir, "review", "a1"), { recursive: true });
+      writeFileSync(path.join(dataDir, "review", "a1", "meta.json"), "{}");
+      mkdirSync(path.join(dataDir, "review", "trash", "a2"), { recursive: true });
+      writeFileSync(path.join(dataDir, "review", "trash", "a2", "meta.json"), "{}");
+
+      // Backfill populates has_review = 1 for a1 & a2 and 0 for a3
+      backfillHasReview(db, dataDir);
+      const cardsAfterBackfill = page(db, "lib_a").items;
+      expect(cardsAfterBackfill.map((c) => [c.id, !!c.review])).toEqual([
+        ["a3", false],
+        ["a2", true],
+        ["a1", true],
+      ]);
+
+      // Direct setHasReview updates card output immediately without disk scans
+      setHasReview("a3", true, db);
+      expect(page(db, "lib_a").items.find((c) => c.id === "a3")?.review).toBe(true);
+
+      // Removing a2 from review/trash + marking a row NULL triggers syncHasReview to resync with disk
+      rmSync(path.join(dataDir, "review", "trash", "a2"), { recursive: true, force: true });
+      db.prepare("UPDATE assets SET has_review = NULL WHERE id = 'a2'").run();
+      syncHasReview(db, dataDir);
+      const cardsAfterSync = page(db, "lib_a").items;
+      expect(cardsAfterSync.find((c) => c.id === "a1")?.review).toBe(true);
+      expect(cardsAfterSync.find((c) => c.id === "a2")?.review).toBeUndefined();
+      expect(cardsAfterSync.find((c) => c.id === "a3")?.review).toBeUndefined();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });
+
 

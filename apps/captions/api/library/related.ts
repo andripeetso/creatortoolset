@@ -2,11 +2,12 @@ import { Hono } from "hono";
 import type { AuthVars } from "../auth";
 import type { AssetCard, SearchHit } from "../../contracts/library";
 import { libraryDb, librarySetting } from "./db";
-import { cosine, floorOf } from "./embed";
+import { floorOf } from "./embed";
 import { alikeHits } from "./pictures";
 import { CARD, toCard, type CardRow } from "./query";
 import { readerOf, visibleCards } from "./routes";
 import { assetRef, canSee } from "./sources";
+import { vectorStore } from "./vector-store";
 
 /**
  * Clips close in meaning to one clip, from the vectors search by meaning already keeps (embed.ts): no new AI call. A
@@ -31,25 +32,11 @@ export function closestVersions(libraryId: string, versionId: string): { version
   if (!mine.length || !librarySetting(libraryId, "embed")) return [];
   const model = mine[0]!.model;
   const own = mine.filter((r) => r.model === model).map((r) => vecOf(r.vec));
-  // ponytail: every chunk of the library read and compared with each of this clip's chunks; fine to about 100k chunks, then sqlite-vec
-  const rows = db
-    .prepare(
-      `SELECT e.version_id, e.model, e.vec FROM embeddings e JOIN assets a ON a.current_version_id = e.version_id
-       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND e.model = ? AND e.dims > 0 AND e.version_id != ?`,
-    )
-    .all(libraryId, model, versionId) as Row[];
-  const best = new Map<string, number>();
-  for (const r of rows) {
-    const v = vecOf(r.vec);
-    if (v.length !== own[0]!.length) continue;
-    const s = Math.max(...own.map((o) => cosine(o, v)));
-    if (s > (best.get(r.version_id) ?? -1)) best.set(r.version_id, s);
-  }
-  const floor = floorOf(model);
-  return [...best]
-    .filter(([, s]) => s >= floor)
-    .sort((a, b) => b[1] - a[1])
-    .map(([id, score]) => ({ versionId: id, score }));
+  return vectorStore(db).searchClosestVersions(db, "embeddings", libraryId, own, {
+    model,
+    floor: floorOf(model),
+    excludeVersionId: versionId,
+  });
 }
 
 // GET /api/library/:id/assets/:assetId/related → { related: AssetCard[] }: up to 8 clips closest in meaning

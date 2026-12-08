@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, type Dirent } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { env } from "../lib/env";
@@ -15,6 +15,80 @@ import { hostsOriginals, hostsProxies, LIBRARY_UPLOADS, lookLevelOf, proxyQualit
  * Docker image is node:22; the dev machine runs 22.18). Node prints a one-line experimental warning on first use.
  */
 
+const reviewSyncStamp = new WeakMap<DatabaseSync, string>();
+
+function dirMtimeKey(dataDir: string): string {
+  const m = (dir: string) => {
+    try {
+      const s = statSync(dir);
+      return `${s.mtimeMs}:${s.ctimeMs}`;
+    } catch {
+      return "none";
+    }
+  };
+  return `${dataDir}\0${m(path.join(dataDir, "review"))}\0${m(path.join(dataDir, "review", "trash"))}`;
+}
+
+function reviewIdsOnDisk(dataDir: string): Set<string> {
+  const ids = new Set<string>();
+  for (const dir of [path.join(dataDir, "review"), path.join(dataDir, "review", "trash")]) {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === "trash") continue;
+      if (existsSync(path.join(dir, e.name, "meta.json"))) ids.add(e.name);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Backfills `assets.has_review` from `$DATA_DIR/review` and `$DATA_DIR/review/trash` in one scan.
+ * Called on startup (openLibraryDb) and lazily by syncHasReview when review directories change or NULL rows appear.
+ */
+export function backfillHasReview(db: DatabaseSync, dataDir = env.dataDir): void {
+  const stamp = dirMtimeKey(dataDir);
+  const ids = [...reviewIdsOnDisk(dataDir)];
+  db.exec("SAVEPOINT backfill_has_review");
+  try {
+    if (ids.length) {
+      const jsonIds = JSON.stringify(ids);
+      db.prepare("UPDATE assets SET has_review = 1 WHERE (has_review IS NULL OR has_review = 0) AND id IN (SELECT value FROM json_each(?))").run(jsonIds);
+      db.prepare("UPDATE assets SET has_review = 0 WHERE (has_review IS NULL OR has_review = 1) AND id NOT IN (SELECT value FROM json_each(?))").run(jsonIds);
+    } else {
+      db.prepare("UPDATE assets SET has_review = 0 WHERE has_review IS NULL OR has_review = 1").run();
+    }
+    db.exec("RELEASE SAVEPOINT backfill_has_review");
+    reviewSyncStamp.set(db, stamp);
+  } catch (e) {
+    db.exec("ROLLBACK TO SAVEPOINT backfill_has_review");
+    db.exec("RELEASE SAVEPOINT backfill_has_review");
+    throw e;
+  }
+}
+
+/**
+ * Keeps `assets.has_review` current with O(1) steady-state cost: two directory stats plus a partial-index probe for NULL rows.
+ * Only scans the review folders when a directory's mtime changed or an unpopulated (NULL) row was inserted.
+ */
+export function syncHasReview(db: DatabaseSync, dataDir = env.dataDir): void {
+  const stamp = dirMtimeKey(dataDir);
+  if (reviewSyncStamp.get(db) === stamp) {
+    const hasNull = db.prepare("SELECT 1 FROM assets WHERE has_review IS NULL LIMIT 1").get();
+    if (!hasNull) return;
+  }
+  backfillHasReview(db, dataDir);
+}
+
+/** Updates `assets.has_review` directly for one asset (called when review membership changes or is observed). */
+export function setHasReview(assetId: string, hasReview: boolean, db: DatabaseSync = libraryDb()): void {
+  db.prepare("UPDATE assets SET has_review = ? WHERE id = ?").run(hasReview ? 1 : 0, assetId);
+}
+
 /**
  * Ensures hot lookup indexes exist on the library SQLite database. Idempotent (`IF NOT EXISTS`),
  * safe to call on any already-migrated DB without altering `PRAGMA user_version`.
@@ -26,11 +100,16 @@ export function ensureLibraryIndexes(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_assets_lib_trashed_created ON assets(library_id, trashed_at, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_assets_lib_kind_trashed ON assets(library_id, kind, trashed_at);
     CREATE INDEX IF NOT EXISTS idx_assets_current_version ON assets(current_version_id);
+    CREATE INDEX IF NOT EXISTS idx_assets_has_review ON assets(library_id, has_review) WHERE has_review = 1;
+    CREATE INDEX IF NOT EXISTS idx_assets_has_review_null ON assets(id) WHERE has_review IS NULL;
     CREATE INDEX IF NOT EXISTS idx_versions_state ON asset_versions(state);
     CREATE INDEX IF NOT EXISTS idx_versions_full_sha ON asset_versions(full_sha256) WHERE full_sha256 IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_versions_unrooted ON asset_versions(root_tried_report, mac_device, from_device, created_by) WHERE root IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_versions_root_created_id ON asset_versions(root, created_at DESC, id DESC) WHERE root IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_jobs_state_kind_run ON jobs(state, kind, run_after);
     CREATE INDEX IF NOT EXISTS idx_jobs_library_state ON jobs(library_id, state);
     CREATE INDEX IF NOT EXISTS idx_embeddings_model_version ON embeddings(model, version_id);
+    CREATE INDEX IF NOT EXISTS idx_pictures_model_version ON pictures(model, version_id);
     CREATE INDEX IF NOT EXISTS idx_collections_lib_parent ON collections(library_id, parent_id);
     CREATE INDEX IF NOT EXISTS idx_uploads_lib_state_exp ON uploads(library_id, state, expires_at);
     CREATE INDEX IF NOT EXISTS idx_watch_seen_lib_ver ON watch_seen(library_id, version_id);
@@ -64,6 +143,7 @@ export function openLibraryDb(file: string): DatabaseSync {
   }
   ensureLibraryIndexes(db);
   db.exec("PRAGMA foreign_keys = ON");
+  if (file !== ":memory:") backfillHasReview(db);
   return db;
 }
 

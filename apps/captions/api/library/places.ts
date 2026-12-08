@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import type { AuthVars } from "../auth";
 import { hostsOriginals, hostsProxies } from "../../contracts/library";
 import type { LibrarySource, LibraryViewer } from "../../contracts/library-source";
-import { derivedMove, joinRoot, PLACES_MAX, rootKey, type GoneVersion, type PathMove, type PlaceMove, type PlaceOn, type PlacesAnswer, type PlacesReportAnswer, type RootLabel, type VersionPlaces } from "../../contracts/places";
+import { derivedMove, joinRoot, PLACES_MAX, rootKey, type GoneAnswer, type GoneVersion, type PathMove, type PlaceMove, type PlaceOn, type PlacesAnswer, type PlacesReportAnswer, type RootLabel, type VersionPlaces } from "../../contracts/places";
 import type { Device } from "../../contracts/providers";
 import type { Disk, StorageFolder } from "../../contracts/storage";
 import { deviceOf, listDevices } from "../lib/devices";
@@ -210,7 +211,7 @@ export async function confirmPlaces(
     const at = rootAt(x.path, disks);
     const onRoot = !!at && at.key === v.root;
     if (at && !v.root && (verified || listed)) {
-      d.prepare("UPDATE asset_versions SET root = ?, root_rel = ? WHERE id = ? AND root IS NULL").run(at.key, at.rel, v.id);
+      d.prepare("UPDATE asset_versions SET root = ?, root_rel = ?, root_tried_report = NULL WHERE id = ? AND root IS NULL").run(at.key, at.rel, v.id);
     } else if (shared && at && onRoot && verified && at.rel !== v.root_rel?.normalize("NFC")) {
       // moved on its own root: the same for every computer
       d.prepare("UPDATE asset_versions SET root_rel = ? WHERE id = ?").run(at.rel, v.id);
@@ -245,30 +246,102 @@ export async function confirmPlaces(
   return answer;
 }
 
+const BACKFILL_BATCH = 500;
+
+/**
+ * Deterministic stamp of the disk report used to resolve roots for `(device, owner)`: changes whenever the
+ * device's report timestamp or reported disks change (or an uploader's network disks change when `device` is null),
+ * so unresolved versions are skipped until a newer report arrives and automatically retried when one does.
+ */
+function reportStateFor(device: string | null, owner: string): { stamp: string; disks: Disk[] } {
+  if (device) {
+    const dev = deviceOf(device);
+    const at = dev?.report?.at ?? 0;
+    const disks = dev?.report?.machine?.disks ?? [];
+    const sig = JSON.stringify({
+      device,
+      at,
+      disks: disks.map((k) => [k.path, k.uuid ?? "", k.fs ?? "", k.server ?? "", k.share ?? "", !!k.away, !!k.network]),
+    });
+    return { stamp: `d:${createHash("sha256").update(sig).digest("hex").slice(0, 16)}`, disks };
+  }
+  const devs = listDevices((x) => x.owner === owner).sort((a, b) => a.id.localeCompare(b.id));
+  const disks = devs.flatMap((x) => (x.report?.machine?.disks ?? []).filter((k) => k.network));
+  const sig = JSON.stringify(
+    devs.map((x) => [
+      x.id,
+      x.report?.at ?? 0,
+      (x.report?.machine?.disks ?? [])
+        .filter((k) => k.network)
+        .map((k) => [k.path, k.uuid ?? "", k.fs ?? "", k.server ?? "", k.share ?? "", !!k.away]),
+    ]),
+  );
+  return { stamp: `o:${createHash("sha256").update(sig).digest("hex").slice(0, 16)}`, disks };
+}
+
 /**
  * Lazily, while the library's files lane is idle (worker.ts): versions indexed on a computer, or uploaded from one, with no
  * root yet get the one their origin computer's last reported disks put them on, so every computer that has the same share
  * connected finds the file there by itself (no folder to add first). An upload whose computer was not named takes the
- * root from its uploader's computers that hold that path. 500 a turn, through every such version and round again (one
- * whose computer never said its disks, or whose disk names no root, waits for that). True when it set any.
+ * root from its uploader's computers that hold that path. At most 500 untried versions a turn; versions that remain
+ * unresolved are tagged with `root_tried_report` so they are not re-read on subsequent rounds until a newer report arrives.
+ * True when it set any.
  */
-// ponytail: a version that never gets a root is read again every round (500 a turn); mark it tried per report if that shows
-let rootsAfter = 0;
 export function backfillRoots(): boolean {
   const d = libraryDb();
-  const rows = d
+  // Read only distinct (device, owner, tried_stamp) groups from unrooted rows; skip groups already tried for the current report.
+  const groups = d
     .prepare(
-      `SELECT rowid, id, COALESCE(mac_path, from_path) AS path, COALESCE(mac_device, from_device) AS device, created_by FROM asset_versions
-       WHERE root IS NULL AND COALESCE(mac_path, from_path) IS NOT NULL AND rowid > ? ORDER BY rowid LIMIT 500`,
+      `SELECT DISTINCT COALESCE(mac_device, from_device) AS device, created_by, root_tried_report
+       FROM asset_versions
+       WHERE root IS NULL AND COALESCE(mac_path, from_path) IS NOT NULL`,
     )
-    .all(rootsAfter) as { rowid: number; id: string; path: string; device: string | null; created_by: string }[];
-  rootsAfter = rows.at(-1)?.rowid ?? 0;
+    .all() as { device: string | null; created_by: string; root_tried_report: string | null }[];
+
+  const todo = new Map<string, { device: string | null; owner: string; stamp: string; disks: Disk[] }>();
+  for (const g of groups) {
+    const key = `${g.device ?? ""}\0${g.created_by}`;
+    if (todo.has(key)) continue;
+    const state = reportStateFor(g.device, g.created_by);
+    if (g.root_tried_report !== state.stamp) {
+      todo.set(key, { device: g.device, owner: g.created_by, ...state });
+    }
+  }
+  if (!todo.size) return false;
+
+  const setRoot = d.prepare("UPDATE asset_versions SET root = ?, root_rel = ?, root_tried_report = NULL WHERE id = ? AND root IS NULL");
+  const markTried = d.prepare("UPDATE asset_versions SET root_tried_report = ? WHERE id = ? AND root IS NULL");
+  let remaining = BACKFILL_BATCH;
   let n = 0;
-  for (const r of rows) {
-    // the root key is the same from every computer that has the share (rootKey), so any of theirs that holds the path names it
-    const disks = r.device ? disksOf(r.device) : listDevices((x) => x.owner === r.created_by).flatMap((x) => disksOf(x.id).filter((k) => k.network));
-    const at = rootAt(r.path, disks);
-    if (at) n += Number(d.prepare("UPDATE asset_versions SET root = ?, root_rel = ? WHERE id = ? AND root IS NULL").run(at.key, at.rel, r.id).changes);
+
+  d.exec("SAVEPOINT backfill_roots");
+  try {
+    for (const g of todo.values()) {
+      if (remaining <= 0) break;
+      const rows = d
+        .prepare(
+          `SELECT id, COALESCE(mac_path, from_path) AS path FROM asset_versions
+           WHERE root IS NULL
+             AND COALESCE(mac_path, from_path) IS NOT NULL
+             AND COALESCE(mac_device, from_device) IS ?
+             AND created_by = ?
+             AND root_tried_report IS NOT ?
+           ORDER BY rowid
+           LIMIT ?`,
+        )
+        .all(g.device, g.owner, g.stamp, remaining) as { id: string; path: string }[];
+      for (const r of rows) {
+        const at = rootAt(r.path, g.disks);
+        if (at) n += Number(setRoot.run(at.key, at.rel, r.id).changes);
+        else markTried.run(g.stamp, r.id);
+      }
+      remaining -= rows.length;
+    }
+    d.exec("RELEASE SAVEPOINT backfill_roots");
+  } catch (e) {
+    d.exec("ROLLBACK TO SAVEPOINT backfill_roots");
+    d.exec("RELEASE SAVEPOINT backfill_roots");
+    throw e;
   }
   return n > 0;
 }
@@ -361,35 +434,75 @@ placesApp.post("/:id/places", async (c) => {
   return c.json(await confirmPlaces(a.libraryId, a.viewer, a.dev, list, gone));
 });
 
+const GONE_AWAY_DEFAULT_LIMIT = 20_000;
+
+function parseGoneCursor(raw: string | undefined): { createdAt: number; id: string } | null {
+  if (!raw) return null;
+  const i = raw.lastIndexOf(":");
+  if (i <= 0 || i >= raw.length - 1) return null;
+  const createdAt = Number(raw.slice(0, i));
+  const id = raw.slice(i + 1);
+  return Number.isFinite(createdAt) && id ? { createdAt, id } : null;
+}
+
 /**
- * GET /api/library/:id/places/gone?device[&away=1] → GoneAnswer: what that computer last found gone, with a fingerprint to
- * search by; `away=1` (Find missing files pressed) also the clips whose root isn't connected there (copies on another disk).
+ * GET /api/library/:id/places/gone?device[&away=1][&cursor=<created_at:id>][&limit=<n>] → GoneAnswer:
+ * what that computer last found gone, with a fingerprint to search by; `away=1` (Find missing files pressed) also lists
+ * clips whose root isn't connected there (keyset-paginated over `(created_at DESC, id DESC)` with optional `next` cursor).
  */
 placesApp.get("/:id/places/gone", async (c) => {
   const a = await asked(c.get("user"), c.req.param("id"), c.req.query("device"));
   if ("error" in a) return c.json(a.error, a.status);
-  const ids = (libraryDb()
-    .prepare(
-      `SELECT DISTINCT p.version_id AS id FROM version_places p JOIN asset_versions v ON v.id = p.version_id JOIN assets a ON a.id = v.asset_id
-       WHERE p.device = ? AND p.kind = 'original' AND p.state = 'gone' AND a.library_id = ? AND v.quick IS NOT NULL AND v.quick != ''`,
-    )
-    .all(a.dev.id, a.libraryId) as { id: string }[]).map((r) => r.id);
-  // ponytail: the newest 20,000 away; a bigger library away from its share lists the rest after those are found
-  const away =
-    c.req.query("away") === "1"
-      ? (libraryDb()
+  const cursorRaw = c.req.query("cursor");
+  const cursor = cursorRaw ? parseGoneCursor(cursorRaw) : null;
+  if (cursorRaw && !cursor) return c.json({ error: "Invalid cursor", code: "invalid" }, 400);
+  const limitRaw = c.req.query("limit");
+  const parsedLimit = limitRaw !== undefined && limitRaw.trim() !== "" ? Number(limitRaw) : GONE_AWAY_DEFAULT_LIMIT;
+  const limit = Number.isFinite(parsedLimit) ? Math.min(GONE_AWAY_DEFAULT_LIMIT, Math.max(1, Math.floor(parsedLimit))) : GONE_AWAY_DEFAULT_LIMIT;
+
+  const d = libraryDb();
+  const ids = cursor
+    ? []
+    : (
+        d
           .prepare(
-            `SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
-             WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.root IS NOT NULL AND v.root NOT IN (SELECT value FROM json_each(?))
-               AND v.quick IS NOT NULL AND v.quick != '' ORDER BY v.created_at DESC LIMIT 20000`,
+            `SELECT DISTINCT p.version_id AS id FROM version_places p JOIN asset_versions v ON v.id = p.version_id JOIN assets a ON a.id = v.asset_id
+             WHERE p.device = ? AND p.kind = 'original' AND p.state = 'gone' AND a.library_id = ? AND v.quick IS NOT NULL AND v.quick != ''`,
           )
-          .all(a.libraryId, JSON.stringify(rootsOn(a.dev.id))) as { id: string }[]).map((r) => r.id)
-      : [];
-  const gone: GoneVersion[] = (await versionsOf(a.libraryId, a.viewer, a.dev.id, [...new Set([...ids, ...away])])).map((v) => {
+          .all(a.dev.id, a.libraryId) as { id: string }[]
+      ).map((r) => r.id);
+
+  let awayIds: string[] = [];
+  let next: string | undefined;
+  if (c.req.query("away") === "1") {
+    const cursorSql = cursor ? " AND (v.created_at < ? OR (v.created_at = ? AND v.id < ?))" : "";
+    const cursorParams = cursor ? [cursor.createdAt, cursor.createdAt, cursor.id] : [];
+    const awayRows = d
+      .prepare(
+        `SELECT v.id, v.created_at FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+         WHERE a.library_id = ? AND a.trashed_at IS NULL AND v.root IS NOT NULL AND v.root NOT IN (SELECT value FROM json_each(?))
+           AND v.quick IS NOT NULL AND v.quick != ''
+           AND NOT EXISTS (SELECT 1 FROM version_places p WHERE p.version_id = v.id AND p.device = ? AND p.kind = 'original' AND p.state = 'gone')${cursorSql}
+         ORDER BY v.created_at DESC, v.id DESC LIMIT ?`,
+      )
+      .all(a.libraryId, JSON.stringify(rootsOn(a.dev.id)), a.dev.id, ...cursorParams, limit + 1) as { id: string; created_at: number }[];
+    if (awayRows.length > limit) {
+      awayRows.length = limit;
+      const last = awayRows[limit - 1]!;
+      next = `${last.created_at}:${last.id}`;
+    }
+    awayIds = awayRows.map((r) => r.id);
+  }
+
+  const orderedIds = [...new Set([...ids, ...awayIds])];
+  const byId = new Map((await versionsOf(a.libraryId, a.viewer, a.dev.id, orderedIds)).map((v) => [v.id, v]));
+  const gone: GoneVersion[] = orderedIds.flatMap((id) => {
+    const v = byId.get(id);
+    if (!v) return [];
     const path = v.own ?? v.gone_path ?? (v.mac_device === a.dev.id ? v.mac_path : null) ?? "";
-    return { versionId: v.id, bytes: v.bytes, quick: v.quick!, root: v.root, rootRel: v.root_rel, path, name: path ? base(path) : v.title };
+    return [{ versionId: v.id, bytes: v.bytes, quick: v.quick!, root: v.root, rootRel: v.root_rel, path, name: path ? base(path) : v.title }];
   });
-  return c.json({ gone });
+  return c.json({ gone, ...(next ? { next } : {}) } satisfies GoneAnswer);
 });
 
 /** GET /api/library/:id/places/moves → MovesAnswer: moves on a root (everybody's), and copies the caller's computers found. */

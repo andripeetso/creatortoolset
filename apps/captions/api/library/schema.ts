@@ -874,4 +874,9 @@ export const MIGRATIONS: string[] = [
   );
   ALTER TABLE assets ADD COLUMN workspace_id TEXT;
   `,
+  // 43: per-report root backfill tracking on asset_versions and indexed review membership on assets
+  `
+  ALTER TABLE asset_versions ADD COLUMN root_tried_report TEXT;
+  ALTER TABLE assets ADD COLUMN has_review INTEGER;
+  `,
 ];

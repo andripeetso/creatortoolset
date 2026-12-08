@@ -14,7 +14,7 @@ const PIECE = 200;
 /** A library id, bare or at the end of the app's own link to the post. */
 const OWN_ID = /(?:^|\/(?:instagram|analyzer)\/)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 const SHORTCODE = /^[A-Za-z0-9_-]{5,40}$/;
-/** A link without its scheme, query or last slash, to compare a pasted link with a saved one. */
+/** A link without its scheme, query or last slash, for compact card details. */
 const bare = (u: unknown) => String(u ?? "").trim().split(/[?#]/)[0]!.replace(/^https?:\/\/(?:www\.|m\.)?/i, "").replace(/\/$/, "");
 
 /** Where a saved post stands: being read now, failed, saved for later, or ready. */
@@ -59,31 +59,26 @@ async function savedPost(given: string, ctx: ToolContext): Promise<Args> {
   if (!given) throw new ToolError("Give the post: its library id, its link or its shortcode.");
   const own = OWN_ID.exec(given.split(/[?#]/)[0]!);
   if (own) return ctx.json(`/api/instagram/${own[1]}`);
-  let match: (p: Args) => boolean;
-  if (SHORTCODE.test(given)) match = (p) => p.shortcode === given || p.shortcode === `yt-${given}` || p.id === given;
-  else {
+  let query: string;
+  if (SHORTCODE.test(given)) {
+    query = `shortcode=${encodeURIComponent(given)}`;
+  } else {
     try {
       const yt = parseYoutubeUrl(given);
       const ig = yt ? null : parseInstagramUrl(given);
       if (ig?.kind === "profile") throw new ToolError(`That is an account, not a post: instagram_posts lists @${ig.username}'s posts.`);
-      const code = yt ? `yt-${yt.videoId}` : ig?.kind === "post" ? ig.shortcode : "";
-      // reading a post replaces a share link's code with the post's own: such a post is found by the link it was saved with
-      const link = ig ? bare(ig.kind === "share" ? ig.url : given) : "";
-      match = (p) => (!!code && p.shortcode === code) || (!!link && [p.url, p.input].some((u) => bare(u) === link));
     } catch (e) {
       if ((e instanceof InstagramUrlError || e instanceof YoutubeUrlError) && isHttpUrl(given)) {
-        const norm = (u: unknown) => String(u ?? "").trim().replace(/#.*$/, "").replace(/^https?:\/\/(?:www\.|m\.)?/i, "").replace(/\/+$/, "").toLowerCase();
-        const link = norm(given);
-        match = (p) => !!link && [p.url, p.input].some((u) => norm(u) === link);
+        // generic web link: resolved by normalized URL on the route
       } else if (e instanceof InstagramUrlError || e instanceof YoutubeUrlError) {
         throw new ToolError(`"${given}" is not a post's library id, link or shortcode.`);
       } else {
         throw e;
       }
     }
+    query = `link=${encodeURIComponent(given)}`;
   }
-  // ponytail: the whole library list is read to find one post; a lookup by shortcode on the route when libraries get big
-  const found = (await ctx.json<Args[]>("/api/instagram?shelf=all")).find(match);
+  const [found] = await ctx.json<Args[]>(`/api/instagram?shelf=all&${query}`);
   if (!found) throw new ToolError("That post is not in the library: instagram_save saves it by its link.");
   return found;
 }

@@ -2,12 +2,15 @@ import { existsSync } from "node:fs";
 import { readdir, rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../lib/env";
-import { blobs, libraryDb } from "./db";
+import { blobs, backfillHasReview, libraryDb, setHasReview, syncHasReview } from "./db";
 import { sweepPlayCopies } from "../lib/play-copies";
 import { dropMacFrames } from "./on-mac";
 import { assetsCopiesLack, copiesNotice } from "./copies";
 import { dropPulls } from "./held";
 import { dropMacLook } from "./mac-look";
+import { invalidateVectors } from "./vector-store";
+
+export { backfillHasReview, setHasReview, syncHasReview };
 
 /**
  * The library's trash: an asset stays in it until the library's owner empties it (Empty trash), never for its age
@@ -126,6 +129,7 @@ function deleteVersionDependents(d: ReturnType<typeof libraryDb>, versions: stri
     for (const t of VERSION_TABLES) d.prepare(`DELETE FROM ${t} WHERE version_id IN (${V})`).run(...chunk);
     d.prepare(`DELETE FROM derived_from WHERE version_id IN (${V}) OR source_version_id IN (${V})`).run(...chunk, ...chunk);
     d.prepare(`DELETE FROM shares WHERE target_kind = 'version' AND target_id IN (${V})`).run(...chunk);
+    for (const vid of chunk) invalidateVectors(d, undefined, vid);
   }
 }
 

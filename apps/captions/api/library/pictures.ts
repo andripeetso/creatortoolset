@@ -14,12 +14,12 @@ import { serverKind } from "../lib/env";
 import { wakeEditorPolls } from "../lib/mac-claude";
 import { blobs, libraryDb, librarySetting, SINCE } from "./db";
 import { whoFor } from "./describe";
-import { cosineTop } from "./embed";
 import { firstClips } from "./jobs";
 import { ffmpegSlot } from "./media/run";
 import { CARD, toCard, type CardRow } from "./query";
 import { keptSheets, middleCrop, type LookSheet } from "./shots";
 import { stretchesOf } from "./stretches";
+import { invalidateVectors, vectorStore } from "./vector-store";
 
 /**
  * Search by picture: a vector of what each shot shows (lib/device-picture.ts), so a typed search, the AI Editor's B-roll
@@ -113,6 +113,7 @@ export function storePictures(db: DatabaseSync, versionId: string, rows: { seg: 
     const put = db.prepare("INSERT OR REPLACE INTO pictures (version_id, seg, start_s, model, vec) VALUES (?, ?, ?, ?, ?)");
     for (const r of rows) put.run(versionId, r.seg, r.start, PICTURE_MODEL, r.vec ? new Uint8Array(r.vec.buffer, r.vec.byteOffset, r.vec.byteLength) : new Uint8Array());
     db.exec("COMMIT");
+    invalidateVectors(db, "pictures", versionId);
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;
@@ -246,19 +247,6 @@ export function startPictureCatchUp(): () => void {
   return () => clearInterval(t);
 }
 
-/** The library's picture vectors of today's model, narrowed by `where` (clauses on the asset `a`, as a search's). */
-function libraryRows(libraryId: string, where: { sql: string; params: (string | number)[] }[] = []): Row[] {
-  // ponytail: every vector of the library read and scanned per search, as search by meaning; sqlite-vec past ~100k shots
-  return (
-    libraryDb()
-      .prepare(
-        `SELECT p.version_id, p.seg, p.start_s, p.vec FROM pictures p JOIN assets a ON a.current_version_id = p.version_id
-         WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.model = ? AND length(p.vec) > 0${where.map((w) => ` AND ${w.sql}`).join("")}`,
-      )
-      .all(libraryId, PICTURE_MODEL, ...where.flatMap((w) => w.params)) as (Omit<Row, "vec"> & { vec: Uint8Array })[]
-  ).map((r) => ({ ...r, vec: vecOf(r.vec) }));
-}
-
 /** Rows as search hits, in order: a card picture is the clip, a shot opens at its start with its line when it has one. */
 function hitsOf(rows: Omit<Row, "vec">[]): SearchHit[] {
   if (!rows.length) return [];
@@ -350,8 +338,9 @@ export async function pictureHits(
   where: { sql: string; params: (string | number)[] }[] = [],
 ): Promise<{ hits: SearchHit[] | null; pending?: true }> {
   if (!searchable(libraryId)) return { hits: null };
-  const rows = libraryRows(libraryId, where);
-  if (!rows.length) return { hits: null };
+  const db = libraryDb();
+  const store = vectorStore(db);
+  if (!store.hasVectors(db, "pictures", libraryId, PICTURE_MODEL, where)) return { hits: null };
   // the text side not in memory: loaded now, and the page asks again (it never waits for a load or a download)
   const text = pictureText();
   if (text !== "ready") return text === "loading" ? { hits: null, pending: true } : { hits: null };
@@ -359,7 +348,13 @@ export async function pictureHits(
   if (words === "pending") return { hits: null, pending: true };
   const [qv] = words ? await embedPictureQuery([words]).catch(() => [undefined]) : [undefined];
   if (!qv) return { hits: null };
-  return { hits: hitsOf(cosineTop(qv, rows, TOP, PICTURE_FLOOR)) };
+  const matches = store.searchTop(db, "pictures", libraryId, qv, {
+    model: PICTURE_MODEL,
+    top: TOP,
+    floor: PICTURE_FLOOR,
+    where,
+  });
+  return { hits: hitsOf(matches.map((m) => ({ version_id: m.version_id, seg: m.slot, start_s: m.start_s }))) };
 }
 
 /**
@@ -368,14 +363,19 @@ export async function pictureHits(
  */
 export function alikeHits(libraryId: string, versionId: string, at?: number): SearchHit[] {
   if (!librarySetting(libraryId, "pictures")) return [];
-  const rows = libraryRows(libraryId);
-  const own = rows.filter((r) => r.version_id === versionId);
-  const shot = at === undefined ? undefined : own.filter((r) => r.seg >= 0 && r.start_s <= at).sort((x, y) => y.start_s - x.start_s)[0];
-  const from = shot ?? own.find((r) => r.seg === CARD_SEG) ?? own[0];
+  const db = libraryDb();
+  const store = vectorStore(db);
+  const own = store.vectorsForVersion(db, "pictures", libraryId, PICTURE_MODEL, versionId);
+  const shot = at === undefined ? undefined : own.filter((r) => r.slot >= 0 && r.start_s <= at).sort((x, y) => y.start_s - x.start_s)[0];
+  const from = shot ?? own.find((r) => r.slot === CARD_SEG) ?? own[0];
   if (!from) return [];
   // its own card picture is the same moment as one of its shots: never listed for it
-  const others = rows.filter((r) => r !== from && !(r.version_id === versionId && r.seg === CARD_SEG));
-  return hitsOf(cosineTop(from.vec, others, ALIKE));
+  const matches = store.searchTop(db, "pictures", libraryId, from.vec, {
+    model: PICTURE_MODEL,
+    top: ALIKE,
+    exclude: (e) => e.version_id === versionId && (e.slot === from.slot || e.slot === CARD_SEG),
+  });
+  return hitsOf(matches.map((m) => ({ version_id: m.version_id, seg: m.slot, start_s: m.start_s })));
 }
 
 /**

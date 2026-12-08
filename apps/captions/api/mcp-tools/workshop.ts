@@ -73,15 +73,20 @@ async function sources(a: Args, ctx: ToolContext) {
       if (!id || !session.sources.some((s) => s.postId === id)) throw new ToolError(`${ref} is not one of this project's sources.`);
       out.add(id);
     }
-    // ponytail: a link is matched against the whole library list (no route finds a post by its link); a by-link route when libraries get big
-    let library: Post[] | undefined;
+    const byLink = new Map<string, string | undefined>();
     const kept = session.sources.filter((s) => !out.has(s.postId));
     for (const ref of add) {
       let id: string | undefined;
       if (UUID.test(ref)) id = await ctx.api(`/api/instagram/${ref}`).then(() => ref, () => undefined);
       else {
         const code = codeOf(ref);
-        if (code) id = (library ??= await ctx.json<Post[]>("/api/instagram")).find((p) => p.shortcode === code)?.id;
+        if (code) {
+          if (!byLink.has(code)) {
+            const [hit] = await ctx.json<Post[]>(`/api/instagram?link=${encodeURIComponent(ref)}`);
+            byLink.set(code, hit?.id);
+          }
+          id = byLink.get(code);
+        }
       }
       if (!id) throw notSaved(ref);
       // the order the page keeps: what is there stays where it is, with its note; a new one goes to the end

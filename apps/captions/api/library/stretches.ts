@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { CAMERA_MOVES, STRETCH_TEXT_MAX, type CameraMove, type LookLevel, type PictureSignal, type Stretch } from "../../contracts/library";
 import { CUTS_BY_MODEL, cutsFromModel } from "./cuts";
 import { shotsOf } from "./look";
+import { invalidateVectors } from "./vector-store";
 
 const cameraVal = (v: string | null | undefined): CameraMove | undefined =>
   v && (CAMERA_MOVES as readonly string[]).includes(v) ? (v as CameraMove) : undefined;
@@ -104,6 +105,7 @@ export function storeStretches(db: DatabaseSync, versionId: string, found: Found
     found.forEach((s, seg) => add.run(versionId, seg, s.a, s.b, s.motion, s.ph || null, s.quality ?? null, s.flaws?.length ? JSON.stringify(s.flaws) : null, s.camera ?? null, now));
     indexStretches(db, versionId);
     db.exec("COMMIT");
+    invalidateVectors(db, "pictures", versionId);
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;

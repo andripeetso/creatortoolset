@@ -19,7 +19,7 @@ import { currentWorkspaceId } from "../lib/workspace-scope";
 import { sharedHere, workspaceScope } from "../lib/workshop/workspace";
 import { expandCollection } from "./collections";
 import { libraryMade, makeMissing, retryFailed, retryUnreadable, stopBroll, stopQueued, unreadableOf } from "./made";
-import { blobs, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, uploadOf } from "./db";
+import { blobs, BLUR_SQL, blursFaces, proxyAsked, type ProxyAnswer, finalsUpload, isBlurred, keepsOnlyOriginals, libraryDb, makesProxyOf, librarySetting, libraryStore, libraryUpload, meter, newLibrarySettings, proxiesInCloud, SETTING_DEFAULTS, SINCE, syncHasReview, uploadOf } from "./db";
 import { estimate, libraryStatus, progress } from "./estimate";
 import { sendFile } from "../lib/send-file";
 import { emitEvent, notifyLibraryChanges } from "../lib/events";
@@ -164,7 +164,7 @@ export function recordVersion(
   const linked = !o.assetId && o.blurredOf ? originalClipOf(d, o.libraryId, o.blurredOf) : undefined;
   const assetId = o.assetId ?? linked ?? randomUUID();
   if (!o.assetId && !linked) {
-    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, blur, proxy, upload) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)").run(
+    d.prepare("INSERT INTO assets (id, library_id, kind, title, current_version_id, created_by, created_at, blur, proxy, upload, has_review) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0)").run(
       assetId,
       o.libraryId,
       kindOf(o.filename),
@@ -1550,6 +1550,7 @@ libraryApp.get("/:id/assets", async (c) => {
   }
   const query = expandCollection(libraryId, parseSearch(c.req.query(), user.username));
   if (!query) return c.json({ error: "Not found", code: "not_found" }, 404);
+  syncHasReview(db());
   const { sql, params, limit } = buildAssetQuery(libraryId, query);
   const page = pageOf(db().prepare(sql).all(...params) as unknown as CardRow[], limit);
   return c.json({ ...page, items: await markHere(db(), await visibleCards(viewer, libraryId, page.items), query.device) });

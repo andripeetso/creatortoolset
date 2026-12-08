@@ -135,3 +135,115 @@ describe("Instagram post transcript language persistence (askIn)", () => {
     expect(getPostTranscriptLanguages("post_unknown")).toBeUndefined();
   });
 });
+
+describe("Direct GET /api/instagram?shortcode= and ?link= lookup", () => {
+  it("resolves Instagram, YouTube (without query collision), and web posts directly with owner and shelf scoping", async () => {
+    const { randomUUID } = await import("node:crypto");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { Hono } = await import("hono");
+    const { instagramApp } = await import("./instagram");
+
+    const igRoot = path.join(dir, "instagram");
+    const writePost = (opts: {
+      owner: string;
+      code: string;
+      url: string;
+      platform?: "instagram" | "youtube" | "web";
+      shelf?: "saved" | "mine" | "reference";
+      source?: string;
+    }): string => {
+      const id = randomUUID();
+      const postFolder = path.join(igRoot, id);
+      mkdirSync(postFolder, { recursive: true });
+      const meta = {
+        id,
+        owner: opts.owner,
+        platform: opts.platform ?? "instagram",
+        shortcode: opts.code,
+        url: opts.url,
+        ...(opts.source ? { input: opts.source } : {}),
+        kind: "reel",
+        createdAt: 1000,
+        pulledAt: 1000,
+        status: "done",
+        accountId: "acc_tiny",
+        creator: { username: "tinyacrobatics" },
+        caption: `Tiny Acrobatics ${opts.code}`,
+        slides: [],
+        comments: { status: "done", count: 0 },
+        jobs: [],
+        keep: opts.shelf === "reference" ? "reference" : undefined,
+        mine: opts.shelf === "mine" ? true : undefined,
+      };
+      writeFileSync(path.join(postFolder, "meta.json"), JSON.stringify(meta));
+      return id;
+    };
+
+    const igId = writePost({
+      owner: "ana",
+      code: "DTinyReel01",
+      url: "https://www.instagram.com/reel/DTinyReel01/",
+      source: "https://www.instagram.com/share/reel/abc123",
+    });
+    const ytId1 = writePost({
+      owner: "ana",
+      platform: "youtube",
+      code: "yt-dQw4w9WgXcQ",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    const ytId2 = writePost({
+      owner: "ana",
+      platform: "youtube",
+      code: "yt-9bZkp7q19f0",
+      url: "https://www.youtube.com/watch?v=9bZkp7q19f0",
+    });
+    const webId = writePost({
+      owner: "ana",
+      platform: "web",
+      code: "web_article_1",
+      url: "https://tinyacrobatics.example/posts?id=42",
+    });
+    const otherOwnerId = writePost({
+      owner: "bo",
+      code: "DBoSecret99",
+      url: "https://www.instagram.com/reel/DBoSecret99/",
+    });
+
+    const app = new Hono<{ Variables: { user: { username: string; role: string } } }>();
+    app.use("*", async (c, next) => {
+      c.set("user", { username: c.req.header("x-user") ?? "ana", role: "user" });
+      await next();
+    });
+    app.route("/api/instagram", instagramApp);
+
+    const query = async (qs: string, user = "ana") => {
+      const res = await app.request(`/api/instagram?${qs}`, { headers: { "x-user": user } });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { id: string; code: string }[];
+    };
+
+    // Shortcode lookup matches IG post directly
+    expect((await query("shelf=all&shortcode=DTinyReel01")).map((p) => p.id)).toEqual([igId]);
+
+    // IG link lookup matches canonical URL and share source URL even with tracking query params
+    expect((await query(`shelf=all&link=${encodeURIComponent("https://www.instagram.com/reel/DTinyReel01/?igsh=xyz")}`)).map((p) => p.id)).toEqual([igId]);
+    expect((await query(`shelf=all&link=${encodeURIComponent("https://www.instagram.com/share/reel/abc123?utm_source=ig")}`)).map((p) => p.id)).toEqual([igId]);
+
+    // YouTube link lookup matches ONLY the exact videoId (never collides with another youtube.com/watch?v=...)
+    expect((await query(`shelf=all&link=${encodeURIComponent("https://youtu.be/dQw4w9WgXcQ?t=10")}`)).map((p) => p.id)).toEqual([ytId1]);
+    expect((await query(`shelf=all&link=${encodeURIComponent("https://www.youtube.com/watch?v=9bZkp7q19f0")}`)).map((p) => p.id)).toEqual([ytId2]);
+    expect(await query(`shelf=all&link=${encodeURIComponent("https://www.youtube.com/watch?v=zzzzzzzzzzz")}`)).toEqual([]);
+
+    // Generic web link lookup preserves query string and strips hash
+    expect((await query(`shelf=all&link=${encodeURIComponent("https://tinyacrobatics.example/posts?id=42#top")}`)).map((p) => p.id)).toEqual([webId]);
+    expect(await query(`shelf=all&link=${encodeURIComponent("https://tinyacrobatics.example/posts?id=99")}`)).toEqual([]);
+
+    // Owner isolation: ana cannot see bo's post, bo can
+    expect(await query("shelf=all&shortcode=DBoSecret99", "ana")).toEqual([]);
+    expect((await query("shelf=all&shortcode=DBoSecret99", "bo")).map((p) => p.id)).toEqual([otherOwnerId]);
+
+    // Missing post returns empty array
+    expect(await query("shelf=all&shortcode=NoSuchCode")).toEqual([]);
+  });
+});
+

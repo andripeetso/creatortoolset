@@ -1,0 +1,506 @@
+import { createRequire } from "node:module";
+import type { DatabaseSync } from "node:sqlite";
+
+function cosine(a: Float32Array, b: Float32Array): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i]! * b[i]!;
+    na += a[i]! * a[i]!;
+    nb += b[i]! * b[i]!;
+  }
+  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+}
+
+/**
+ * Vector search store for library picture vectors (`pictures`) and semantic embedding vectors (`embeddings`).
+ *
+ * Uses a clean `VectorBackend` abstraction:
+ * - Attempts optional dynamic loading of `sqlite-vec` when available on a `DatabaseSync` supporting `loadExtension`,
+ *   without requiring any native dependency at install time.
+ * - Falls back to `IndexedVectorBackend`, which caches per-(db, space, library, model) partitions in memory using a
+ *   metadata-only SQLite sync (dual-read / incremental backfill: BLOBs are read only for added or changed versions)
+ *   and prunes candidates via Int8 max-abs quantized unit vectors with an exact Cauchy-Schwarz error bound before
+ *   evaluating exact Float32 `cosine()` on surviving candidates — guaranteeing 100% exact-recall parity with brute force.
+ */
+
+export type VectorSpace = "pictures" | "embeddings";
+
+export interface WhereClause {
+  sql: string;
+  params: (string | number)[];
+}
+
+export interface VectorEntry {
+  version_id: string;
+  slot: number; // `seg` for pictures, `chunk` for embeddings
+  start_s: number;
+  vec: Float32Array;
+}
+
+export interface VectorMatch {
+  version_id: string;
+  slot: number;
+  start_s: number;
+  score: number;
+}
+
+export interface SearchTopOptions {
+  model: string;
+  top: number;
+  floor?: number;
+  where?: WhereClause[];
+  exclude?: (entry: Pick<VectorEntry, "version_id" | "slot">) => boolean;
+}
+
+export interface SearchClosestOptions {
+  model: string;
+  floor: number;
+  excludeVersionId?: string;
+  where?: WhereClause[];
+}
+
+export interface VectorBackend {
+  readonly name: string;
+  hasVectors(db: DatabaseSync, space: VectorSpace, libraryId: string, model: string, where?: WhereClause[]): boolean;
+  vectorsForVersion(db: DatabaseSync, space: VectorSpace, libraryId: string, model: string, versionId: string): VectorEntry[];
+  searchTop(db: DatabaseSync, space: VectorSpace, libraryId: string, query: Float32Array, opts: SearchTopOptions): VectorMatch[];
+  searchClosestVersions(
+    db: DatabaseSync,
+    space: VectorSpace,
+    libraryId: string,
+    queries: Float32Array[],
+    opts: SearchClosestOptions,
+  ): { versionId: string; score: number }[];
+  invalidate(db: DatabaseSync, space?: VectorSpace, versionId?: string): void;
+  clear(db?: DatabaseSync): void;
+}
+
+const SQL_IN_BATCH = 500;
+const EPS_GUARD = 1e-5;
+
+interface IndexedItem {
+  version_id: string;
+  slot: number;
+  start_s: number;
+  raw: Float32Array;
+  dims: number;
+  norm: number;
+  scale: number;
+  q: Int8Array;
+  eps: number;
+}
+
+interface VersionBucket {
+  count: number;
+  sizeSum: number;
+  rowidSum: number;
+  items: IndexedItem[];
+}
+
+interface PartitionIndex {
+  versions: Map<string, VersionBucket>;
+}
+
+interface MetaRow {
+  version_id: string;
+  cnt: number;
+  size_sum: number;
+  rowid_sum: number;
+}
+
+const toFloat32 = (b: Uint8Array): Float32Array => new Float32Array(Uint8Array.from(b).buffer);
+
+/** Quantizes a vector to unit-length Int8 with an exact L2 error bound `eps` for Cauchy-Schwarz pruning. */
+function indexItem(version_id: string, slot: number, start_s: number, raw: Float32Array): IndexedItem {
+  const dims = raw.length;
+  let normSq = 0;
+  for (let i = 0; i < dims; i++) normSq += raw[i]! * raw[i]!;
+  const norm = Math.sqrt(normSq);
+  const q = new Int8Array(dims);
+  if (norm === 0 || dims === 0) {
+    return { version_id, slot, start_s, raw, dims, norm: 0, scale: 0, q, eps: 0 };
+  }
+  const invNorm = 1 / norm;
+  let maxAbs = 0;
+  for (let i = 0; i < dims; i++) {
+    const a = Math.abs(raw[i]! * invNorm);
+    if (a > maxAbs) maxAbs = a;
+  }
+  const scale = maxAbs / 127;
+  if (scale === 0) {
+    return { version_id, slot, start_s, raw, dims, norm, scale: 0, q, eps: 0 };
+  }
+  const invScale = 1 / scale;
+  let errSq = 0;
+  for (let i = 0; i < dims; i++) {
+    const u = raw[i]! * invNorm;
+    const qi = Math.max(-127, Math.min(127, Math.round(u * invScale)));
+    q[i] = qi;
+    const diff = u - qi * scale;
+    errSq += diff * diff;
+  }
+  return { version_id, slot, start_s, raw, dims, norm, scale, q, eps: Math.sqrt(errSq) };
+}
+
+function unitOf(v: Float32Array): Float32Array | null {
+  let normSq = 0;
+  for (let i = 0; i < v.length; i++) normSq += v[i]! * v[i]!;
+  const norm = Math.sqrt(normSq);
+  if (norm === 0) return null;
+  const inv = 1 / norm;
+  const u = new Float32Array(v.length);
+  for (let i = 0; i < v.length; i++) u[i] = v[i]! * inv;
+  return u;
+}
+
+/** Exact upper bound on `cosine(q, item.raw)` via Int8 dot product + Cauchy-Schwarz error bound. */
+function upperBound(uQuery: Float32Array | null, item: IndexedItem): number {
+  if (!uQuery || item.norm === 0 || item.scale === 0) return 0;
+  const q = item.q;
+  let dot = 0;
+  for (let i = 0; i < q.length; i++) dot += uQuery[i]! * q[i]!;
+  return item.scale * dot + item.eps + EPS_GUARD;
+}
+
+function readMeta(
+  db: DatabaseSync,
+  space: VectorSpace,
+  libraryId: string,
+  model: string,
+  where: WhereClause[] = [],
+): MetaRow[] {
+  const wSql = where.map((w) => ` AND ${w.sql}`).join("");
+  const wParams = where.flatMap((w) => w.params);
+  if (space === "pictures") {
+    return db
+      .prepare(
+        `SELECT p.version_id, COUNT(*) AS cnt, SUM(length(p.vec)) AS size_sum, SUM(p.rowid) AS rowid_sum
+         FROM pictures p JOIN assets a ON a.current_version_id = p.version_id
+         WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.model = ? AND length(p.vec) > 0${wSql}
+         GROUP BY p.version_id
+         ORDER BY p.version_id`,
+      )
+      .all(libraryId, model, ...wParams) as unknown as MetaRow[];
+  }
+  return db
+    .prepare(
+      `SELECT e.version_id, COUNT(*) AS cnt, SUM(e.dims) AS size_sum, SUM(e.rowid) AS rowid_sum
+       FROM embeddings e JOIN assets a ON a.current_version_id = e.version_id
+       WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND e.model = ? AND e.dims > 0${wSql}
+       GROUP BY e.version_id
+       ORDER BY e.version_id`,
+    )
+    .all(libraryId, model, ...wParams) as unknown as MetaRow[];
+}
+
+function fetchVersionBlobs(
+  db: DatabaseSync,
+  space: VectorSpace,
+  model: string,
+  versionIds: string[],
+): Map<string, IndexedItem[]> {
+  const grouped = new Map<string, IndexedItem[]>();
+  for (let i = 0; i < versionIds.length; i += SQL_IN_BATCH) {
+    const batch = versionIds.slice(i, i + SQL_IN_BATCH);
+    const placeholders = batch.map(() => "?").join(",");
+    const rows =
+      space === "pictures"
+        ? (db
+            .prepare(
+              `SELECT version_id, seg AS slot, start_s, vec FROM pictures
+               WHERE model = ? AND length(vec) > 0 AND version_id IN (${placeholders})
+               ORDER BY version_id, seg`,
+            )
+            .all(model, ...batch) as { version_id: string; slot: number; start_s: number; vec: Uint8Array }[])
+        : (db
+            .prepare(
+              `SELECT version_id, chunk AS slot, start_s, vec FROM embeddings
+               WHERE model = ? AND dims > 0 AND version_id IN (${placeholders})
+               ORDER BY version_id, chunk`,
+            )
+            .all(model, ...batch) as { version_id: string; slot: number; start_s: number; vec: Uint8Array }[]);
+    for (const r of rows) {
+      const list = grouped.get(r.version_id) ?? [];
+      list.push(indexItem(r.version_id, r.slot, r.start_s, toFloat32(r.vec)));
+      grouped.set(r.version_id, list);
+    }
+  }
+  return grouped;
+}
+
+/**
+ * Default in-process indexed vector backend: zero native dependencies, incremental metadata-only sync,
+ * and Int8 quantized Cauchy-Schwarz upper-bound pruning with exact Float32 cosine scoring.
+ */
+export class IndexedVectorBackend implements VectorBackend {
+  readonly name = "indexed";
+  private readonly store = new WeakMap<DatabaseSync, Map<string, PartitionIndex>>();
+
+  private partition(db: DatabaseSync, space: VectorSpace, libraryId: string, model: string): PartitionIndex {
+    let byKey = this.store.get(db);
+    if (!byKey) {
+      byKey = new Map();
+      this.store.set(db, byKey);
+    }
+    const key = `${space}\0${libraryId}\0${model}`;
+    let part = byKey.get(key);
+    if (!part) {
+      part = { versions: new Map() };
+      byKey.set(key, part);
+    }
+    return part;
+  }
+
+  /** Syncs only new/changed versions into the partition index and returns the active buckets for `where`. */
+  private sync(
+    db: DatabaseSync,
+    space: VectorSpace,
+    libraryId: string,
+    model: string,
+    where: WhereClause[] = [],
+  ): { buckets: VersionBucket[]; metaCount: number } {
+    const meta = readMeta(db, space, libraryId, model, where);
+    const part = this.partition(db, space, libraryId, model);
+    if (!meta.length) {
+      if (!where.length) part.versions.clear();
+      return { buckets: [], metaCount: 0 };
+    }
+    const stale: MetaRow[] = [];
+    const seen = where.length ? null : new Set<string>();
+    for (const m of meta) {
+      seen?.add(m.version_id);
+      const cur = part.versions.get(m.version_id);
+      if (!cur || cur.count !== m.cnt || cur.sizeSum !== m.size_sum || cur.rowidSum !== m.rowid_sum) {
+        stale.push(m);
+      }
+    }
+    if (seen) {
+      for (const vid of part.versions.keys()) {
+        if (!seen.has(vid)) part.versions.delete(vid);
+      }
+    }
+    if (stale.length) {
+      const fetched = fetchVersionBlobs(
+        db,
+        space,
+        model,
+        stale.map((m) => m.version_id),
+      );
+      for (const m of stale) {
+        part.versions.set(m.version_id, {
+          count: m.cnt,
+          sizeSum: m.size_sum,
+          rowidSum: m.rowid_sum,
+          items: fetched.get(m.version_id) ?? [],
+        });
+      }
+    }
+    const buckets: VersionBucket[] = [];
+    for (const m of meta) {
+      const b = part.versions.get(m.version_id);
+      if (b) buckets.push(b);
+    }
+    return { buckets, metaCount: meta.length };
+  }
+
+  hasVectors(db: DatabaseSync, space: VectorSpace, libraryId: string, model: string, where: WhereClause[] = []): boolean {
+    const wSql = where.map((w) => ` AND ${w.sql}`).join("");
+    const wParams = where.flatMap((w) => w.params);
+    if (space === "pictures") {
+      return !!db
+        .prepare(
+          `SELECT 1 FROM pictures p JOIN assets a ON a.current_version_id = p.version_id
+           WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND p.model = ? AND length(p.vec) > 0${wSql}
+           LIMIT 1`,
+        )
+        .get(libraryId, model, ...wParams);
+    }
+    return !!db
+      .prepare(
+        `SELECT 1 FROM embeddings e JOIN assets a ON a.current_version_id = e.version_id
+         WHERE a.library_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND e.model = ? AND e.dims > 0${wSql}
+         LIMIT 1`,
+      )
+      .get(libraryId, model, ...wParams);
+  }
+
+  vectorsForVersion(db: DatabaseSync, space: VectorSpace, libraryId: string, model: string, versionId: string): VectorEntry[] {
+    const { buckets } = this.sync(db, space, libraryId, model, [
+      { sql: "a.current_version_id = ?", params: [versionId] },
+    ]);
+    const out: VectorEntry[] = [];
+    for (const b of buckets) {
+      for (const it of b.items) {
+        out.push({ version_id: it.version_id, slot: it.slot, start_s: it.start_s, vec: it.raw });
+      }
+    }
+    return out;
+  }
+
+  searchTop(db: DatabaseSync, space: VectorSpace, libraryId: string, query: Float32Array, opts: SearchTopOptions): VectorMatch[] {
+    const top = Math.max(0, Math.floor(opts.top));
+    if (top === 0) return [];
+    const floor = opts.floor ?? -1;
+    const { buckets } = this.sync(db, space, libraryId, opts.model, opts.where);
+    if (!buckets.length) return [];
+
+    const dims = query.length;
+    const uQuery = unitOf(query);
+    // Keep top-K candidates in a sorted small array (top <= 50) to tighten the pruning threshold dynamically.
+    const best: { item: IndexedItem; score: number }[] = [];
+    let cutoff = floor;
+
+    for (const bucket of buckets) {
+      for (const item of bucket.items) {
+        if (item.dims !== dims) continue;
+        if (opts.exclude?.(item)) continue;
+        // Exact upper-bound pruning: when the top-K buffer is full, skip items that cannot possibly enter top-K.
+        const bound = upperBound(uQuery, item);
+        if (bound < cutoff) continue;
+        const score = cosine(query, item.raw);
+        if (score < floor) continue;
+        if (best.length === top && score <= best[top - 1]!.score) continue;
+        // Binary-insert descending (preserving insertion order on ties).
+        let lo = 0;
+        let hi = best.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (best[mid]!.score >= score) lo = mid + 1;
+          else hi = mid;
+        }
+        best.splice(lo, 0, { item, score });
+        if (best.length > top) best.pop();
+        if (best.length === top && best[top - 1]!.score > cutoff) {
+          cutoff = best[top - 1]!.score;
+        }
+      }
+    }
+
+    return best.map(({ item, score }) => ({
+      version_id: item.version_id,
+      slot: item.slot,
+      start_s: item.start_s,
+      score,
+    }));
+  }
+
+  searchClosestVersions(
+    db: DatabaseSync,
+    space: VectorSpace,
+    libraryId: string,
+    queries: Float32Array[],
+    opts: SearchClosestOptions,
+  ): { versionId: string; score: number }[] {
+    if (!queries.length) return [];
+    const { buckets } = this.sync(db, space, libraryId, opts.model, opts.where);
+    if (!buckets.length) return [];
+
+    const dims = queries[0]!.length;
+    const unitQueries = queries.map(unitOf);
+    const floor = opts.floor;
+    const out: { versionId: string; score: number }[] = [];
+
+    for (const bucket of buckets) {
+      if (!bucket.items.length) continue;
+      const versionId = bucket.items[0]!.version_id;
+      if (opts.excludeVersionId && versionId === opts.excludeVersionId) continue;
+      let bestForVersion = -1;
+      let threshold = floor;
+
+      for (const item of bucket.items) {
+        if (item.dims !== dims) continue;
+        for (let qi = 0; qi < queries.length; qi++) {
+          const bound = upperBound(unitQueries[qi]!, item);
+          if (bound < threshold) continue;
+          const s = cosine(queries[qi]!, item.raw);
+          if (s > bestForVersion) {
+            bestForVersion = s;
+            if (s > threshold) threshold = s;
+          }
+        }
+      }
+      if (bestForVersion >= floor) {
+        out.push({ versionId, score: bestForVersion });
+      }
+    }
+
+    out.sort((a, b) => b.score - a.score);
+    return out;
+  }
+
+  invalidate(db: DatabaseSync, space?: VectorSpace, versionId?: string): void {
+    const byKey = this.store.get(db);
+    if (!byKey) return;
+    for (const [key, part] of byKey) {
+      if (space && !key.startsWith(`${space}\0`)) continue;
+      if (versionId) part.versions.delete(versionId);
+      else part.versions.clear();
+    }
+  }
+
+  clear(db?: DatabaseSync): void {
+    if (db) this.store.delete(db);
+  }
+}
+
+interface SqliteVecExtension {
+  load(db: DatabaseSync): void;
+}
+
+const sqliteVecLoaded = new WeakMap<DatabaseSync, boolean>();
+let sqliteVecModule: SqliteVecExtension | null | undefined;
+
+/**
+ * Attempts to dynamically load the optional `sqlite-vec` extension into `db`.
+ * Returns `false` cleanly when `sqlite-vec` is not installed or `db.loadExtension` is unavailable.
+ */
+export function tryLoadSqliteVec(db: DatabaseSync): boolean {
+  const cached = sqliteVecLoaded.get(db);
+  if (cached !== undefined) return cached;
+  if (typeof (db as DatabaseSync & { loadExtension?: unknown }).loadExtension !== "function") {
+    sqliteVecLoaded.set(db, false);
+    return false;
+  }
+  if (sqliteVecModule === undefined) {
+    try {
+      const req = createRequire(import.meta.url);
+      const mod = req("sqlite-vec") as Partial<SqliteVecExtension>;
+      sqliteVecModule = typeof mod?.load === "function" ? (mod as SqliteVecExtension) : null;
+    } catch {
+      sqliteVecModule = null;
+    }
+  }
+  if (!sqliteVecModule) {
+    sqliteVecLoaded.set(db, false);
+    return false;
+  }
+  try {
+    sqliteVecModule.load(db);
+    sqliteVecLoaded.set(db, true);
+    return true;
+  } catch {
+    sqliteVecLoaded.set(db, false);
+    return false;
+  }
+}
+
+const defaultBackend = new IndexedVectorBackend();
+let activeBackend: VectorBackend = defaultBackend;
+
+/** Returns the active `VectorBackend` for `db` (allows optional sqlite-vec integration or test overrides). */
+export function vectorStore(db?: DatabaseSync): VectorBackend {
+  if (db) tryLoadSqliteVec(db);
+  return activeBackend;
+}
+
+/** Overrides the active vector backend (primarily for tests or custom native extensions). Pass `null` to restore default. */
+export function setVectorBackend(backend: VectorBackend | null): void {
+  activeBackend = backend ?? defaultBackend;
+}
+
+/** Invalidates cached vector entries for `versionId` (or the whole `space`) on `db`. */
+export function invalidateVectors(db: DatabaseSync, space?: VectorSpace, versionId?: string): void {
+  activeBackend.invalidate(db, space, versionId);
+}

@@ -3406,8 +3406,103 @@ instagramApp.delete("/apify", async (c) => {
 
 /* ---- routes: library ---- */
 
+const bareLinkUrl = (u: unknown) =>
+  String(u ?? "").trim().split(/[?#]/)[0]!.replace(/^https?:\/\/(?:www\.|m\.)?/i, "").replace(/\/$/, "");
+const normLinkUrl = (u: unknown) =>
+  String(u ?? "").trim().replace(/#.*$/, "").replace(/^https?:\/\/(?:www\.|m\.)?/i, "").replace(/\/+$/, "").toLowerCase();
+
+interface LookupIndexEntry {
+  id: string;
+  mtimeMs: number;
+  size: number;
+  shortcode: string;
+  url: string;
+  input: string;
+}
+
+/** Lightweight mtime-validated lookup index so ?shortcode= and ?link= avoid re-reading or returning the whole library. */
+const postLookupIndex = new Map<string, LookupIndexEntry>();
+
+async function syncLookupIndex(): Promise<LookupIndexEntry[]> {
+  const ids = await allIds();
+  const active = new Set<string>();
+  const entries: LookupIndexEntry[] = [];
+  await Promise.all(
+    ids.map(async (id) => {
+      const file = metaPath(id);
+      active.add(file);
+      let st: { mtimeMs: number; size: number };
+      try {
+        st = await stat(file);
+      } catch {
+        postLookupIndex.delete(file);
+        return;
+      }
+      const cached = postLookupIndex.get(file);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        entries.push(cached);
+        return;
+      }
+      const meta = await readMeta(id);
+      if (!meta) {
+        postLookupIndex.delete(file);
+        return;
+      }
+      const fresh: LookupIndexEntry = {
+        id: meta.id,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        shortcode: meta.shortcode || "",
+        url: meta.url || "",
+        input: meta.input || "",
+      };
+      postLookupIndex.set(file, fresh);
+      entries.push(fresh);
+    }),
+  );
+  for (const key of postLookupIndex.keys()) {
+    if (!active.has(key)) postLookupIndex.delete(key);
+  }
+  return entries;
+}
+
+function lookupMatcher(shortcode: string, link: string): (e: Pick<LookupIndexEntry, "id" | "shortcode" | "url" | "input">) => boolean {
+  const checks: Array<(e: Pick<LookupIndexEntry, "id" | "shortcode" | "url" | "input">) => boolean> = [];
+  if (shortcode) {
+    checks.push((e) => e.shortcode === shortcode || e.shortcode === `yt-${shortcode}` || e.id === shortcode);
+  }
+  if (link) {
+    let code = "";
+    let bare = "";
+    let parsedSocial = false;
+    try {
+      const yt = parseYoutubeUrl(link);
+      if (yt) {
+        parsedSocial = true;
+        code = `yt-${yt.videoId}`;
+      } else {
+        const ig = parseInstagramUrl(link);
+        parsedSocial = true;
+        if (ig.kind === "post") code = ig.shortcode;
+        bare = bareLinkUrl(ig.kind === "share" ? ig.url : link);
+      }
+    } catch {
+      parsedSocial = false;
+    }
+    if (parsedSocial) {
+      checks.push((e) => (!!code && e.shortcode === code) || (!!bare && (bareLinkUrl(e.url) === bare || bareLinkUrl(e.input) === bare)));
+    } else {
+      const norm = normLinkUrl(link);
+      checks.push((e) => !!norm && (normLinkUrl(e.url) === norm || normLinkUrl(e.input) === norm));
+    }
+  }
+  return (e) => checks.every((fn) => fn(e));
+}
+
 instagramApp.get("/", async (c) => {
   const user = c.get("user");
+  const shortcode = (c.req.query("shortcode") || "").trim();
+  const link = (c.req.query("link") || "").trim();
   const q = (c.req.query("q") || "").trim();
   const account = (c.req.query("account") || "").trim();
   const tag = (c.req.query("tag") || "").trim().toLowerCase();
@@ -3423,6 +3518,29 @@ instagramApp.get("/", async (c) => {
       ? await ownedAccount(account, user)
       : await findAccount(user, "", account.replace(/^@/, ""))
     : null;
+
+  if (shortcode || link) {
+    const match = lookupMatcher(shortcode, link);
+    const candidates = (await syncLookupIndex()).filter(match);
+    if (!candidates.length) return c.json([]);
+    const scope = await projectScope(user, projectId);
+    const loaded = (await Promise.all(candidates.map((e) => readMeta(e.id)))).filter(
+      (m): m is PostMeta =>
+        !!m &&
+        onShelf(m, shelf) &&
+        listedFor(m, user) &&
+        scope.postIn(m) &&
+        postInProject(m, projectId, { focus: focus && { ...focus, mine: isMine(focus, scope.links) }, mine: scope.mine }),
+    );
+    for (const m of loaded) {
+      if (!m.accountId && (m.creator.id || m.creator.username)) {
+        await ensureAccountForCreator(m, user);
+        await persist(m);
+      }
+    }
+    return c.json(loaded.map(publicMeta));
+  }
+
   const metas = await metasInProject(user, projectId, focus, shelf);
   for (const m of metas) {
     if (!m.accountId && (m.creator.id || m.creator.username)) {

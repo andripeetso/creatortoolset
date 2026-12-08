@@ -368,3 +368,92 @@ describe("a library source's items", () => {
     expect(rows()).toBe(before);
   });
 });
+
+describe("backfillRoots per-report tracking and gone keyset pagination", () => {
+  it("stamps root_tried_report so unresolvable versions are skipped until a new disk report arrives", async () => {
+    const unrootedMac = pairDevice("ana", "Mobile").device.id;
+    saveReport(unrootedMac, { at: 100, drivers: [], homes: [], machine: { cpus: 8, memGb: 16, disks: [travel] } });
+    add("unrooted", { bytes: 123, quick: q("9"), mac: "/Volumes/TinySSD/2026/flip.mov", device: unrootedMac });
+
+    // First backfill tries and cannot resolve a root (TinySSD not mounted), so it records the report stamp
+    await backfillRoots();
+    const afterFirst = d.prepare("SELECT root, root_tried_report FROM asset_versions WHERE id = 'unrooted'").get() as {
+      root: string | null;
+      root_tried_report: string | null;
+    };
+    expect(afterFirst.root).toBeNull();
+    expect(afterFirst.root_tried_report).toBeTruthy();
+
+    // Second backfill with the same report skips it (stamp unchanged, still null root)
+    await backfillRoots();
+    const afterSecond = d.prepare("SELECT root, root_tried_report FROM asset_versions WHERE id = 'unrooted'").get() as {
+      root: string | null;
+      root_tried_report: string | null;
+    };
+    expect(afterSecond).toEqual(afterFirst);
+
+    // When a new disk report mounts TinySSD, the stamp changes and backfillRoots resolves and clears root_tried_report
+    saveReport(unrootedMac, {
+      at: 200,
+      drivers: [],
+      homes: [],
+      machine: {
+        cpus: 8,
+        memGb: 16,
+        disks: [travel, { name: "TinySSD", path: "/Volumes/TinySSD", freeGb: 50, uuid: "cccc0000-0000-4000-8000-00000000000c" }],
+      },
+    });
+    await backfillRoots();
+    const afterNewReport = d.prepare("SELECT root, root_rel, root_tried_report FROM asset_versions WHERE id = 'unrooted'").get() as {
+      root: string | null;
+      root_rel: string | null;
+      root_tried_report: string | null;
+    };
+    expect(afterNewReport).toEqual({
+      root: "vol:CCCC0000-0000-4000-8000-00000000000C",
+      root_rel: "2026/flip.mov",
+      root_tried_report: null,
+    });
+  });
+
+  it("paginates away versions on GET /:id/places/gone with keyset cursor and omits next on the last page", async () => {
+    const awayRoot = "smb://tiny-nas/archive";
+    const createdIds = ["pg1", "pg2", "pg3", "pg4", "pg5"];
+    for (let i = 0; i < createdIds.length; i++) {
+      const id = createdIds[i]!;
+      add(id, { bytes: 100 + i, quick: q(String(i + 3)), root: awayRoot, rel: `2026/${id}.mov` });
+      // Stagger created_at, with two sharing a timestamp to test the (created_at DESC, id DESC) tie-breaker
+      d.prepare("UPDATE asset_versions SET created_at = ? WHERE id = ?").run(i < 2 ? 5000 : 5000 + i, id);
+    }
+
+    // Invalid cursor returns 400
+    expect((await call("bo", `/api/library/lib/places/gone?device=${boMac}&away=1&cursor=not-a-cursor`)).status).toBe(400);
+
+    // Default (no limit) returns everything in one page without `next`
+    const full = await call<GoneAnswer>("bo", `/api/library/lib/places/gone?device=${boMac}&away=1`);
+    expect(full.status).toBe(200);
+    expect(full.json.next).toBeUndefined();
+    const expectedIds = full.json.gone.map((g) => g.versionId);
+    for (const id of createdIds) expect(expectedIds).toContain(id);
+
+    // Paginate with limit=2 and walk all pages via `next`
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const url = `/api/library/lib/places/gone?device=${boMac}&away=1&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const res = await call<GoneAnswer>("bo", url);
+      expect(res.status).toBe(200);
+      collected.push(...res.json.gone.map((g) => g.versionId));
+      cursor = res.json.next;
+      pages++;
+    } while (cursor && pages < 20);
+
+    expect(cursor).toBeUndefined();
+    expect(pages).toBeGreaterThanOrEqual(3);
+    // No duplicates and exact parity with full unpaginated list
+    expect(new Set(collected).size).toBe(collected.length);
+    expect(collected).toEqual(expectedIds);
+  });
+});
+

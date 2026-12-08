@@ -720,6 +720,10 @@ void resumeMissingProxies();
    pre-account projects so legacy saves stay reachable) */
 projectsApp.get("/", async (c) => {
   const user = c.get("user");
+  const includeClips = c.req.query("includeClips") === "1";
+  const clipsLimitRaw = c.req.query("clipsLimit");
+  const clipsLimitParsed = clipsLimitRaw !== undefined && clipsLimitRaw.trim() !== "" ? Number(clipsLimitRaw) : NaN;
+  const clipsLimit = Number.isFinite(clipsLimitParsed) && clipsLimitParsed >= 0 ? Math.floor(clipsLimitParsed) : Infinity;
   let ids: string[] = [];
   try {
     ids = (await readdir(PROJECTS_DIR, { withFileTypes: true }))
@@ -745,18 +749,52 @@ projectsApp.get("/", async (c) => {
       (!here || here(m.projectId)),
   );
   metas.sort((a, b) => b.updatedAt - a.updatedAt);
-  return c.json(
-    metas.map((m) => ({
-      id: m.id,
-      name: m.name,
-      createdAt: m.createdAt,
-      updatedAt: m.updatedAt,
-      duration: m.duration,
-      clipCount: m.clips.length,
-      /** First clip — the client builds its thumbnail URL from this. */
-      thumbClipId: m.clips[0]?.id ?? null,
-    })),
+  if (!includeClips) {
+    return c.json(
+      metas.map((m) => ({
+        id: m.id,
+        name: m.name,
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt,
+        duration: m.duration,
+        clipCount: m.clips.length,
+        /** First clip — the client builds its thumbnail URL from this. */
+        thumbClipId: m.clips[0]?.id ?? null,
+      })),
+    );
+  }
+  const rows = await Promise.all(
+    metas.map(async (m, idx) => {
+      const base = {
+        id: m.id,
+        name: m.name,
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt,
+        duration: m.duration,
+        clipCount: m.clips.length,
+        thumbClipId: m.clips[0]?.id ?? null,
+      };
+      if (idx >= clipsLimit) return base;
+      const clips = await Promise.all(
+        m.clips.map(async (cm) => {
+          let hasCaptions = false;
+          try {
+            const clipData = JSON.parse(await readFile(clipDataPath(m.id, cm.id), "utf-8")) as { cues?: unknown[] };
+            hasCaptions = Array.isArray(clipData.cues) && clipData.cues.length > 0;
+          } catch {
+            // clip uploaded but never saved yet
+          }
+          return { id: cm.id, name: cm.name, duration: cm.duration, hasCaptions };
+        }),
+      );
+      return {
+        ...base,
+        clips,
+        ...(captioning.has(m.id) ? { captioning: captioning.get(m.id) } : {}),
+      };
+    }),
   );
+  return c.json(rows);
 });
 
 projectsApp.get("/trash", async (c) => {

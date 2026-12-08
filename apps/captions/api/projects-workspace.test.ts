@@ -56,3 +56,82 @@ it("keeps folders to their workspace, and none is lost on a change in another", 
   expect(await list("second")).toEqual(["B roll"]);
   expect(await list("first")).toEqual(["Reels"]);
 });
+
+it("keeps default GET /api/projects lean and hydrates clips + hasCaptions only when includeClips=1", async () => {
+  const projA = randomUUID();
+  const projB = randomUUID();
+  const clipCaptioned = randomUUID();
+  const clipEmpty = randomUUID();
+  const clipB = randomUUID();
+
+  mkdirSync(path.join(dataDir, "projects", projA, "clips", clipCaptioned), { recursive: true });
+  mkdirSync(path.join(dataDir, "projects", projA, "clips", clipEmpty), { recursive: true });
+  writeFileSync(
+    path.join(dataDir, "projects", projA, "meta.json"),
+    JSON.stringify({
+      id: projA,
+      name: "Tiny Acrobatics Reel A",
+      owner: "ana",
+      projectId: "first",
+      createdAt: 100,
+      updatedAt: 300,
+      duration: 18,
+      clips: [
+        { id: clipCaptioned, name: "Intro", duration: 10 },
+        { id: clipEmpty, name: "Outro", duration: 8 },
+      ],
+    }),
+  );
+  writeFileSync(
+    path.join(dataDir, "projects", projA, "clips", clipCaptioned, "data.json"),
+    JSON.stringify({ cues: [{ start: 0, end: 2, text: "Hello Tiny Acrobatics" }] }),
+  );
+  writeFileSync(
+    path.join(dataDir, "projects", projA, "clips", clipEmpty, "data.json"),
+    JSON.stringify({ cues: [] }),
+  );
+
+  mkdirSync(path.join(dataDir, "projects", projB, "clips", clipB), { recursive: true });
+  writeFileSync(
+    path.join(dataDir, "projects", projB, "meta.json"),
+    JSON.stringify({
+      id: projB,
+      name: "Tiny Acrobatics Reel B",
+      owner: "ana",
+      projectId: "first",
+      createdAt: 100,
+      updatedAt: 200,
+      duration: 6,
+      clips: [{ id: clipB, name: "Solo", duration: 6 }],
+    }),
+  );
+
+  // Default list response must NOT include `clips`
+  const plain = (await (await call("/api/projects", "first")).json()) as Record<string, unknown>[];
+  expect(plain.length).toBeGreaterThanOrEqual(2);
+  for (const row of plain) expect(row).not.toHaveProperty("clips");
+
+  // includeClips=1 returns clips with hasCaptions for every project
+  const full = (await (await call("/api/projects?includeClips=1", "first")).json()) as {
+    id: string;
+    clips?: { id: string; name: string; duration: number; hasCaptions: boolean }[];
+  }[];
+  const rowA = full.find((p) => p.id === projA)!;
+  const rowB = full.find((p) => p.id === projB)!;
+  expect(rowA.clips).toEqual([
+    { id: clipCaptioned, name: "Intro", duration: 10, hasCaptions: true },
+    { id: clipEmpty, name: "Outro", duration: 8, hasCaptions: false },
+  ]);
+  expect(rowB.clips).toEqual([{ id: clipB, name: "Solo", duration: 6, hasCaptions: false }]);
+
+  // includeClips=1&clipsLimit=1 preserves full list length while hydrating only the newest project
+  const capped = (await (await call("/api/projects?includeClips=1&clipsLimit=1", "first")).json()) as {
+    id: string;
+    clips?: unknown[];
+  }[];
+  expect(capped.length).toBe(full.length);
+  expect(capped[0]!.id).toBe(projA);
+  expect(capped[0]!.clips).toHaveLength(2);
+  expect(capped[1]).not.toHaveProperty("clips");
+});
+

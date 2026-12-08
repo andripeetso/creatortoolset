@@ -145,7 +145,7 @@ export const CARD = `a.id AS id, a.library_id AS library_id, a.kind AS kind, a.t
   (SELECT d.cell_w || 'x' || d.cell_h FROM derivatives d WHERE d.version_id = v.id AND d.kind = 'sprite') AS sprite_cell,
   (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags,
   (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id AND t.source = 'ai') AS ai_tags,
-  ${SHOWN("v.id")} AS description, CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll, ${FINISHED} AS finished, COALESCE(v.source_path, v.mac_path, v.from_path) IS NOT NULL AS in_place, v.mac_path AS mac_path, v.mac_device AS mac_device,
+  ${SHOWN("v.id")} AS description, CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll, ${FINISHED} AS finished, a.has_review AS has_review, COALESCE(v.source_path, v.mac_path, v.from_path) IS NOT NULL AS in_place, v.mac_path AS mac_path, v.mac_device AS mac_device,
   (SELECT j.kind || char(31) || j.state FROM jobs j WHERE j.version_id = v.id AND j.state IN ('queued', 'running')
     ORDER BY j.state = 'running' DESC, instr('send probe thumb wave proxy sprite fingerprint transcribe describe look embed', j.kind) LIMIT 1) AS preparing,
   (SELECT j.kind || char(31) || IFNULL(j.error, '') FROM jobs j WHERE j.version_id = v.id AND j.state = 'failed'
@@ -185,6 +185,8 @@ export interface CardRow {
   failed?: string | null;
   roll: AssetCard["roll"] | null;
   finished: number;
+  /** Indexed review membership (0/1); NULL or omitted falls back to inReview(id). */
+  has_review?: number | null;
   in_place: number;
   mac_path?: string | null;
   mac_device?: string | null;
@@ -256,7 +258,7 @@ export function rollClause(libraryId: string, roll: "a" | "b"): { sql: string; p
 export function buildAssetQuery(
   libraryId: string,
   query: SearchQuery = {},
-  opts?: { select?: string; maxLimit?: number },
+  opts?: { select?: string; maxLimit?: number; versionId?: string },
 ): { sql: string; params: (string | number)[]; limit: number } {
   const where = ["a.library_id = ?", query.trashed ? "a.trashed_at IS NOT NULL" : "a.trashed_at IS NULL AND a.left_hidden_at IS NULL"];
   const params: (string | number)[] = [libraryId];
@@ -294,6 +296,10 @@ export function buildAssetQuery(
   if (query.versions?.length && !usesOffline) {
     where.push(`v.id IN (${query.versions.map(() => "?").join(",")})`);
     params.push(...query.versions);
+  }
+  if (opts?.versionId) {
+    where.push("v.id = ?");
+    params.push(opts.versionId);
   }
   if (query.collectionId) {
     where.push("a.id IN (SELECT asset_id FROM collection_items WHERE collection_id = ?)");
@@ -349,7 +355,7 @@ const query = (q: Record<string, string | number | undefined>) => {
 export function toCard(r: CardRow): AssetCard {
   const p = (r.probe ? JSON.parse(r.probe) : {}) as Partial<ProbeSummary>;
   const split = (s: string | null) => (s ? s.split("\x1f") : []);
-  const review = inReview(r.id);
+  const review = r.has_review != null ? !!r.has_review : inReview(r.id);
   const turn = asTurn(p.turn);
   // the shape as it is watched: the file's own rotation tag (a phone filmed or recorded on its side), then the turn
   const side = (((p.rotation ?? 0) + turn) / 90) % 2 === 1;
@@ -387,7 +393,7 @@ export function toCard(r: CardRow): AssetCard {
     ...(r.finished || review ? { finished: true as const } : {}),
     ...(r.in_place ? { onComputer: true as const } : {}),
     ...(r.mac_path ? { onMac: macPlace(r.mac_path, r.mac_device ?? null) } : {}),
-    ...(review ? { review: true as const } : {}), // ponytail: two stats a card; a column when pages get big
+    ...(review ? { review: true as const } : {}),
     ...(r.preparing ? { preparing: { step: r.preparing.split("\x1f")[0] as NonNullable<AssetCard["preparing"]>["step"], running: r.preparing.endsWith("running") } } : {}),
     ...(r.failed ? { failed: { step: r.failed.split("\x1f")[0] as NonNullable<AssetCard["failed"]>["step"], error: r.failed.split("\x1f")[1] ?? "" } } : {}),
   };

@@ -266,4 +266,61 @@ describe("piece shares and the policies on writes", () => {
     expect((await call("owner-a", "POST", `/api/library/lib_a/pieces/${p.id}/restore`)).status).toBe(200);
     expect((await app.request(`/api/library/s/${share.token}`, { headers: { cookie } })).status).toBe(200);
   });
+
+  it("verifies media membership directly across asset, version, piece, manual collection, smart collection, and policy gates", async () => {
+    const vIn = seed("sm1", "Tiny Acrobatics included", "owner-a");
+    const vOut = seed("sm2", "Tiny Acrobatics excluded", "owner-a");
+    const vFinished = seed("sm3", "Tiny Acrobatics finished", "owner-a");
+    const vPiece = seed("sm4", "Tiny Acrobatics piece clip", "owner-a");
+    await putSource(vIn);
+    await putSource(vOut);
+    await putSource(vFinished);
+    await putSource(vPiece);
+
+    // Tag sm1 and sm3 with 'smart-hit', mark sm3 finished (filed_roll = 'none') so smart collections must exclude sm3
+    const { libraryDb } = await import("./db");
+    libraryDb().prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES ('sm1', 'smart-hit', 'user'), ('sm3', 'smart-hit', 'user')").run();
+    libraryDb().prepare("UPDATE assets SET filed_roll = 'none' WHERE id = 'sm3'").run();
+
+    // 1. Asset share
+    const assetShare = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "asset", id: "sm1" }, scope: "view" }));
+    expect((await call("", "GET", `/api/library/s/${assetShare.token}/media/${vIn}/play`)).status).toBe(200);
+    expect((await call("", "GET", `/api/library/s/${assetShare.token}/media/${vOut}/play`)).status).toBe(404);
+
+    // 2. Version share
+    const versionShare = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "version", id: vIn }, scope: "view" }));
+    expect((await call("", "GET", `/api/library/s/${versionShare.token}/media/${vIn}/play`)).status).toBe(200);
+    expect((await call("", "GET", `/api/library/s/${versionShare.token}/media/${vOut}/play`)).status).toBe(404);
+
+    // 3. Piece share (uses its own asset vPiece, since adding a clip to a piece marks it finished in the Media Library)
+    const piece = await data(call("owner-a", "POST", "/api/library/lib_a/pieces", { label: "Direct media piece" }));
+    await call("owner-a", "POST", `/api/library/lib_a/pieces/${piece.id}/items`, { versionId: vPiece });
+    const pieceShare = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "piece", id: piece.id }, scope: "view" }));
+    expect((await call("", "GET", `/api/library/s/${pieceShare.token}/media/${vPiece}/play`)).status).toBe(200);
+    expect((await call("", "GET", `/api/library/s/${pieceShare.token}/media/${vOut}/play`)).status).toBe(404);
+
+    // 4. Manual collection share
+    const manualCol = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Manual media set" }));
+    await call("owner-a", "POST", `/api/library/lib_a/collections/${manualCol.id}/items`, { assetIds: ["sm1"] });
+    const manualShare = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "collection", id: manualCol.id }, scope: "view" }));
+    expect((await call("", "GET", `/api/library/s/${manualShare.token}/media/${vIn}/play`)).status).toBe(200);
+    expect((await call("", "GET", `/api/library/s/${manualShare.token}/media/${vOut}/play`)).status).toBe(404);
+
+    // 5. Smart collection share (preserves NOT FINISHED filter)
+    const smartCol = await data(call("owner-a", "POST", "/api/library/lib_a/collections", { name: "Smart media set", kind: "smart", query: { tags: ["smart-hit"] } }));
+    const smartShare = await data(call("owner-a", "POST", "/api/library/lib_a/shares", { target: { kind: "collection", id: smartCol.id }, scope: "view" }));
+    expect((await call("", "GET", `/api/library/s/${smartShare.token}/media/${vIn}/play`)).status).toBe(200);
+    expect((await call("", "GET", `/api/library/s/${smartShare.token}/media/${vOut}/play`)).status).toBe(404);
+    expect((await call("", "GET", `/api/library/s/${smartShare.token}/media/${vFinished}/play`)).status).toBe(404);
+
+    // 6. Creator policy hides the asset after share creation -> media route returns 404
+    registerLibrarySlot("test-media-hide", { policies: [{ sourceId: "library", canSee: (_viewer, asset) => asset.assetId !== "sm1" }] });
+    try {
+      expect((await call("", "GET", `/api/library/s/${manualShare.token}/media/${vIn}/play`)).status).toBe(404);
+      expect((await call("", "GET", `/api/library/s/${smartShare.token}/media/${vIn}/play`)).status).toBe(404);
+    } finally {
+      resetLibrarySlots();
+    }
+  });
 });
+

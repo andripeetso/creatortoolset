@@ -70,4 +70,104 @@ describe("similar", () => {
     const r = similarTo("owner-a", await phashPerSecond(copy));
     expect(r.matches.map((m) => m.assetId).sort()).toEqual(["clip", "copy"]);
   });
+
+  it("PhashIndex matches brute-force overlapOf with 100% recall including boundary Hamming distances d=10 and d=11", async () => {
+    const { PhashIndex, overlapOf } = await import("./similar");
+
+    let s = 20260711;
+    const rand = () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+    const hex64 = (hi: number, lo: number) => `${(hi >>> 0).toString(16).padStart(8, "0")}${(lo >>> 0).toString(16).padStart(8, "0")}`;
+    const randHash = () => hex64(Math.floor(rand() * 0x100000000), Math.floor(rand() * 0x100000000));
+    const flipBits = (h: string, bitPositions: number[]) => {
+      let hi = parseInt(h.slice(0, 8), 16) >>> 0;
+      let lo = parseInt(h.slice(8, 16), 16) >>> 0;
+      for (const pos of bitPositions) {
+        if (pos < 32) lo = (lo ^ (1 << pos)) >>> 0;
+        else hi = (hi ^ (1 << (pos - 32))) >>> 0;
+      }
+      return hex64(hi, lo);
+    };
+
+    const idx = new PhashIndex();
+    const corpus: { versionId: string; assetId: string; phashes: string[] }[] = [];
+
+    // Seed random clips + targeted boundary-distance clips (d=10 spread across all 6 bands vs d=11)
+    const anchor = "a5a5a5a55a5a5a5a";
+    // Spread 10 bit flips across the 6 bands (2,2,2,2,1,1 = 10 -> worst-case pigeonhole boundary!)
+    const d10WorstCase = flipBits(anchor, [0, 1, 11, 12, 22, 23, 32, 33, 43, 54]);
+    // Spread 11 bit flips (2,2,2,2,2,1 = 11 -> must NOT match since MAX_BITS = 10)
+    const d11Miss = flipBits(anchor, [0, 1, 11, 12, 22, 23, 32, 33, 43, 44, 54]);
+
+    corpus.push({ versionId: "v-d10", assetId: "a-d10", phashes: [d10WorstCase] });
+    corpus.push({ versionId: "v-d11", assetId: "a-d11", phashes: [d11Miss] });
+
+    for (let i = 0; i < 60; i++) {
+      const phashes = Array.from({ length: 4 }, () => randHash());
+      if (i % 10 === 0) {
+        // Flip 6 random distinct bits from anchor so it matches
+        const picked = new Set<number>();
+        while (picked.size < 6) picked.add(Math.floor(rand() * 64));
+        phashes[1] = flipBits(anchor, [...picked]);
+      }
+      corpus.push({ versionId: `v-r-${i}`, assetId: `a-r-${i}`, phashes });
+    }
+
+    for (let i = 0; i < corpus.length; i++) {
+      const c = corpus[i]!;
+      idx.upsert({ versionId: c.versionId, assetId: c.assetId, libraryId: "lib_a", title: c.assetId, fRowid: i + 1, inlineLen: 10 }, c.phashes);
+    }
+
+    const queries = [
+      [anchor],
+      [anchor, randHash(), randHash()],
+      [d10WorstCase, d11Miss, randHash()],
+    ];
+
+    for (const q of queries) {
+      const got = idx.query(q);
+      const expected = corpus
+        .map((c) => ({ versionId: c.versionId, assetId: c.assetId, overlap: overlapOf(q, c.phashes) }))
+        .filter((r) => r.overlap >= 0.3)
+        .sort((a, b) => b.overlap - a.overlap || a.versionId.localeCompare(b.versionId));
+
+      expect(got.matches.map((m) => m.versionId).sort()).toEqual(expected.slice(0, 10).map((e) => e.versionId).sort());
+      for (const m of got.matches) {
+        const exp = expected.find((e) => e.versionId === m.versionId)!;
+        expect(m.overlap).toBeCloseTo(exp.overlap, 4);
+      }
+    }
+
+    // Explicitly assert d=10 hits and d=11 misses for [anchor]
+    const anchorHits = idx.query([anchor]).matches.map((m) => m.versionId);
+    expect(anchorHits).toContain("v-d10");
+    expect(anchorHits).not.toContain("v-d11");
+
+    // Incremental remove updates index immediately
+    idx.remove("v-d10");
+    expect(idx.query([anchor]).matches.map((m) => m.versionId)).not.toContain("v-d10");
+  });
+
+  it("picks up newly fingerprinted and deleted versions incrementally", () => {
+    const hash = "0123456789abcdef";
+    expect(similarTo("owner-a", [hash]).matches).toEqual([]);
+
+    add("inc1", "Incremental Tiny Acrobatics clip", [hash]);
+    expect(similarTo("owner-a", [hash]).matches.map((m) => m.assetId)).toEqual(["inc1"]);
+
+    // Updating the derivative inline updates the cached workspace index
+    const otherHash = "fedcba9876543210";
+    libraryDb().prepare("INSERT OR REPLACE INTO derivatives (version_id, kind, inline) VALUES ('v-inc1', 'fingerprint', ?)").run(
+      JSON.stringify({ phash: [otherHash] }),
+    );
+    expect(similarTo("owner-a", [hash]).matches).toEqual([]);
+    expect(similarTo("owner-a", [otherHash]).matches.map((m) => m.assetId)).toEqual(["inc1"]);
+
+    // Trashing removes it from results
+    libraryDb().prepare("UPDATE assets SET trashed_at = 1 WHERE id = 'inc1'").run();
+    expect(similarTo("owner-a", [otherHash]).matches).toEqual([]);
+  });
 });
+

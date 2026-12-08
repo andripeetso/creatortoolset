@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AssetCard } from "../../contracts/library";
-import { libraryDb } from "./db";
+import { libraryDb, setHasReview } from "./db";
 import { mayHaveAudio, type ProbeSummary } from "./media/probe";
 import { FINISHED, ROLL_SUBTREE } from "./query";
 import type { Segment } from "./transcribe";
@@ -84,8 +84,10 @@ export function sortRoll(db: DatabaseSync, versionId: string): Roll | null {
     .get(versionId) as SortRow | undefined;
   if (!r?.current || !r.probe) return null;
   const p = JSON.parse(r.probe) as ProbeSummary;
+  const review = inReview(r.asset_id);
+  if (review) setHasReview(r.asset_id, true, db);
   let roll: Roll | null = null;
-  if (r.kind === "video" && p.vcodec && !p.cover && !r.finished && !inReview(r.asset_id)) {
+  if (r.kind === "video" && p.vcodec && !p.cover && !r.finished && !review) {
     if (r.filed_roll === "a" || r.filed_roll === "b") roll = r.filed_roll;
     else if (r.hearing) return null;
     else roll = decideRoll(rollFromSpeech(p.duration, mayHaveAudio(p), r.segments ? (JSON.parse(r.segments) as Segment[]) : null), r.ai);

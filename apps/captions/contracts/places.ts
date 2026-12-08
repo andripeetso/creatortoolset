@@ -142,6 +142,8 @@ export interface GoneVersion {
 }
 export interface GoneAnswer {
   gone: GoneVersion[];
+  /** Keyset cursor for the next page of away versions when more exist; omitted when this is the last page. */
+  next?: string;
 }
 
 /** GET /api/library/:lib/places/moves: the last reconnects (at most 50 per library), newest first, one per folder change. */

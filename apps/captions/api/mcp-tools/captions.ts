@@ -157,21 +157,23 @@ export const captionsTools: ToolModule = {
   handlers: {
     captions_list: async (a, ctx) => {
       const limit = Math.min(50, Math.max(1, Math.floor(Number(a.limit)) || 20));
-      const all = await ctx.json<Array<{ id: string; name: string; updatedAt: number }>>("/api/projects");
-      // ponytail: one read per listed project (the list route has no clips): put them in that route when people keep hundreds
-      const projects = await Promise.all(
-        all.slice(0, limit).map(async (m) => {
-          const p = await ctx.json<Project>(`/api/projects/${m.id}`);
-          return {
-            id: m.id,
-            name: m.name,
-            changed: when(m.updatedAt),
-            clips: p.clips.map((c) => ({ name: c.name, captions: !!c.cues?.length })),
-            ...(p.captioning ? { state: STATE[p.captioning] } : {}),
-            link: linkOf(ctx.origin, m.id),
-          };
-        }),
-      );
+      const all = await ctx.json<
+        Array<{
+          id: string;
+          name: string;
+          updatedAt: number;
+          clips?: Array<{ id: string; name: string; hasCaptions?: boolean; cues?: unknown[] }>;
+          captioning?: keyof typeof STATE;
+        }>
+      >(`/api/projects?includeClips=1&clipsLimit=${limit}`);
+      const projects = all.slice(0, limit).map((m) => ({
+        id: m.id,
+        name: m.name,
+        changed: when(m.updatedAt),
+        clips: (m.clips ?? []).map((c) => ({ name: c.name, captions: c.hasCaptions ?? !!c.cues?.length })),
+        ...(m.captioning ? { state: STATE[m.captioning] } : {}),
+        link: linkOf(ctx.origin, m.id),
+      }));
       return { projects, ...(all.length > limit ? { more: all.length - limit } : {}) };
     },
     captions_get: async (a, ctx) => {

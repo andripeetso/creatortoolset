@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { SimilarMatch } from "../../contracts/library";
 import type { SocialPlatform } from "../../contracts/connectors";
 import { QA } from "../editor/qa";
@@ -21,7 +22,7 @@ export const MIN_OVERLAP = 0.3;
 export const TOP = 10;
 
 /** A hex pHash as two 32-bit halves, so a comparison is two XORs and two bit counts. */
-const halves = (h: string): [number, number] => [parseInt(h.slice(0, 8), 16), parseInt(h.slice(8, 16), 16)];
+const halves = (h: string): [number, number] => [parseInt(h.slice(0, 8), 16) >>> 0, parseInt(h.slice(8, 16), 16) >>> 0];
 const bits = (x: number) => {
   let n = 0;
   for (; x; x &= x - 1) n++;
@@ -39,6 +40,252 @@ export function overlapOf(query: string[], theirs: string[]): number {
   return hit / query.length;
 }
 
+/**
+ * 6-band Pigeonhole Multi-Index Hashing (MIH) over 64-bit pHashes with exact recall for MAX_BITS = 10.
+ *
+ * Partitioning 64 bits into 6 disjoint bands (widths 11, 11, 10, 11, 11, 10) guarantees by the pigeonhole principle
+ * that any two hashes within Hamming distance <= 10 differ by <= 1 bit in at least one band (since 6 * 2 = 12 > 10).
+ * Probing exact + 1-bit neighbors per band visits only matching buckets while preserving 100% exact recall after
+ * verifying full 64-bit Hamming distance <= MAX_BITS.
+ */
+const BAND_WIDTHS = [11, 11, 10, 11, 11, 10] as const;
+const BAND_SHIFTS = [0, 11, 22, 0, 11, 22] as const;
+const BAND_MASKS = [0x7ff, 0x7ff, 0x3ff, 0x7ff, 0x7ff, 0x3ff] as const;
+const BAND_IS_HI = [false, false, false, true, true, true] as const;
+const SQL_IN_BATCH = 500;
+
+interface IndexedVersion {
+  slot: number;
+  versionId: string;
+  assetId: string;
+  libraryId: string;
+  title: string;
+  fRowid: number;
+  inlineLen: number;
+  hi: Uint32Array;
+  lo: Uint32Array;
+}
+
+interface BandPosting {
+  slot: number;
+  idx: number;
+}
+
+export class PhashIndex {
+  private versions: (IndexedVersion | null)[] = [];
+  private byVersionId = new Map<string, IndexedVersion>();
+  private bands: BandPosting[][][] = BAND_WIDTHS.map((w) => Array.from({ length: 1 << w }, () => []));
+  private tombstones = 0;
+  private active = 0;
+
+  private insertPostings(entry: IndexedVersion): void {
+    const { slot, hi, lo } = entry;
+    for (let idx = 0; idx < hi.length; idx++) {
+      const a = hi[idx]!;
+      const b = lo[idx]!;
+      for (let band = 0; band < 6; band++) {
+        const word = BAND_IS_HI[band] ? a : b;
+        const code = (word >>> BAND_SHIFTS[band]!) & BAND_MASKS[band]!;
+        this.bands[band]![code]!.push({ slot, idx });
+      }
+    }
+  }
+
+  private rebuildBands(): void {
+    const live: IndexedVersion[] = [];
+    for (const v of this.versions) if (v) live.push(v);
+    this.versions = live;
+    this.bands = BAND_WIDTHS.map((w) => Array.from({ length: 1 << w }, () => []));
+    this.tombstones = 0;
+    this.active = live.length;
+    for (let slot = 0; slot < live.length; slot++) {
+      const entry = live[slot]!;
+      entry.slot = slot;
+      this.insertPostings(entry);
+    }
+  }
+
+  upsert(meta: { versionId: string; assetId: string; libraryId: string; title: string; fRowid: number; inlineLen: number }, phashes: string[]): void {
+    this.remove(meta.versionId);
+    // Deduplicate identical pHashes within a version: overlapOf checks existence of any second within MAX_BITS.
+    const seen = new Set<string>();
+    const uniqueHi: number[] = [];
+    const uniqueLo: number[] = [];
+    for (const h of phashes) {
+      if (seen.has(h)) continue;
+      seen.add(h);
+      const [a, b] = halves(h);
+      uniqueHi.push(a);
+      uniqueLo.push(b);
+    }
+    const slot = this.versions.length;
+    const entry: IndexedVersion = {
+      ...meta,
+      slot,
+      hi: Uint32Array.from(uniqueHi),
+      lo: Uint32Array.from(uniqueLo),
+    };
+    this.versions.push(entry);
+    this.byVersionId.set(meta.versionId, entry);
+    this.active++;
+    this.insertPostings(entry);
+  }
+
+  remove(versionId: string): void {
+    const cur = this.byVersionId.get(versionId);
+    if (!cur) return;
+    this.byVersionId.delete(versionId);
+    this.versions[cur.slot] = null;
+    this.active--;
+    this.tombstones++;
+    if (this.tombstones > 64 && this.tombstones * 4 > this.versions.length) {
+      this.rebuildBands();
+    }
+  }
+
+  get(versionId: string): IndexedVersion | undefined {
+    return this.byVersionId.get(versionId);
+  }
+
+  versionIds(): IterableIterator<string> {
+    return this.byVersionId.keys();
+  }
+
+  query(phashes: string[], exclude?: string, libraries?: string[]): SimilarResult {
+    const allowed = libraries ? new Set(libraries) : null;
+    const totalSlots = this.versions.length;
+    let checked = 0;
+    for (let s = 0; s < totalSlots; s++) {
+      const v = this.versions[s];
+      if (!v || !v.hi.length || v.versionId === exclude || (allowed && !allowed.has(v.libraryId))) continue;
+      checked++;
+    }
+    if (!checked || !phashes.length) return { matches: [], checked };
+
+    const hits = new Uint32Array(totalSlots);
+    const seenStamp = new Uint32Array(totalSlots);
+
+    for (let qi = 0; qi < phashes.length; qi++) {
+      const stamp = qi + 1;
+      const [qa, qb] = halves(phashes[qi]!);
+      for (let band = 0; band < 6; band++) {
+        const table = this.bands[band]!;
+        const word = BAND_IS_HI[band] ? qa : qb;
+        const baseCode = (word >>> BAND_SHIFTS[band]!) & BAND_MASKS[band]!;
+        const width = BAND_WIDTHS[band]!;
+        // Probe exact band match (k = -1) and all 1-bit neighbors (k = 0..width-1).
+        for (let bit = -1; bit < width; bit++) {
+          const code = bit < 0 ? baseCode : baseCode ^ (1 << bit);
+          const bucket = table[code]!;
+          for (let p = 0; p < bucket.length; p++) {
+            const { slot, idx } = bucket[p]!;
+            if (seenStamp[slot] === stamp) continue;
+            const v = this.versions[slot];
+            if (!v || v.versionId === exclude || (allowed && !allowed.has(v.libraryId))) continue;
+            if (bits((qa ^ v.hi[idx]!) >>> 0) + bits((qb ^ v.lo[idx]!) >>> 0) <= MAX_BITS) {
+              seenStamp[slot] = stamp;
+              hits[slot] = hits[slot]! + 1;
+            }
+          }
+        }
+      }
+    }
+
+    const matches: SimilarMatch[] = [];
+    const qLen = phashes.length;
+    for (let s = 0; s < totalSlots; s++) {
+      const h = hits[s]!;
+      if (!h) continue;
+      const overlap = h / qLen;
+      if (overlap >= MIN_OVERLAP) {
+        const v = this.versions[s]!;
+        matches.push({
+          assetId: v.assetId,
+          libraryId: v.libraryId,
+          versionId: v.versionId,
+          title: v.title,
+          thumbUrl: `/api/library/media/${v.versionId}/thumb`,
+          overlap,
+        });
+      }
+    }
+    matches.sort((a, b) => b.overlap - a.overlap);
+    return { matches: matches.slice(0, TOP), checked };
+  }
+}
+
+const workspaceIndices = new WeakMap<DatabaseSync, Map<string, PhashIndex>>();
+
+function syncWorkspaceIndex(d: DatabaseSync, workspaceId: string): PhashIndex {
+  let byWs = workspaceIndices.get(d);
+  if (!byWs) {
+    byWs = new Map();
+    workspaceIndices.set(d, byWs);
+  }
+  let index = byWs.get(workspaceId);
+  if (!index) {
+    index = new PhashIndex();
+    byWs.set(workspaceId, index);
+  }
+
+  const meta = d
+    .prepare(
+      `SELECT a.id AS asset_id, a.library_id, a.title, v.id AS version_id, f.rowid AS f_rowid, length(f.inline) AS inline_len
+       FROM assets a
+       JOIN libraries l ON l.id = a.library_id
+       JOIN asset_versions v ON v.id = a.current_version_id
+       JOIN derivatives f ON f.version_id = v.id AND f.kind = 'fingerprint'
+       WHERE l.workspace_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND a.kind = 'video' AND v.state = 'ready' AND f.inline IS NOT NULL`,
+    )
+    .all(workspaceId) as { asset_id: string; library_id: string; title: string; version_id: string; f_rowid: number; inline_len: number }[];
+
+  const activeIds = new Set<string>();
+  const stale: typeof meta = [];
+  for (const r of meta) {
+    activeIds.add(r.version_id);
+    const cur = index.get(r.version_id);
+    if (!cur || cur.fRowid !== r.f_rowid || cur.inlineLen !== r.inline_len) {
+      stale.push(r);
+    } else {
+      cur.assetId = r.asset_id;
+      cur.libraryId = r.library_id;
+      cur.title = r.title;
+    }
+  }
+
+  for (const vid of [...index.versionIds()]) {
+    if (!activeIds.has(vid)) index.remove(vid);
+  }
+
+  if (stale.length) {
+    const byId = new Map(stale.map((r) => [r.version_id, r]));
+    for (let i = 0; i < stale.length; i += SQL_IN_BATCH) {
+      const batch = stale.slice(i, i + SQL_IN_BATCH).map((r) => r.version_id);
+      const rows = d
+        .prepare(`SELECT version_id, inline FROM derivatives WHERE kind = 'fingerprint' AND inline IS NOT NULL AND version_id IN (${batch.map(() => "?").join(",")})`)
+        .all(...batch) as { version_id: string; inline: string }[];
+      for (const row of rows) {
+        const m = byId.get(row.version_id);
+        if (!m) continue;
+        const theirs = (JSON.parse(row.inline) as Fingerprint).phash;
+        index.upsert(
+          {
+            versionId: m.version_id,
+            assetId: m.asset_id,
+            libraryId: m.library_id,
+            title: m.title,
+            fRowid: m.f_rowid,
+            inlineLen: m.inline_len,
+          },
+          theirs,
+        );
+      }
+    }
+  }
+
+  return index;
+}
+
 export interface SimilarResult {
   matches: SimilarMatch[];
   checked: number; // versions compared
@@ -50,33 +297,8 @@ export function similarTo(username: string, phashes: string[], exclude?: string,
   // as libraryRole: the Media Library switched off for the account means nothing of it, here too
   if (!phashes.length || (account && !mayUse(account, "media"))) return { matches: [], checked: 0 };
   const d = libraryDb();
-  const rows = (
-    d
-    .prepare(
-      `SELECT a.id AS asset_id, a.library_id, a.title, v.id AS version_id, f.inline FROM assets a
-       JOIN libraries l ON l.id = a.library_id JOIN asset_versions v ON v.id = a.current_version_id
-       LEFT JOIN derivatives f ON f.version_id = v.id AND f.kind = 'fingerprint'
-       WHERE l.workspace_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL AND a.kind = 'video' AND v.state = 'ready'`,
-    )
-    .all(homeOf(username)) as { asset_id: string; library_id: string; title: string; version_id: string; inline: string | null }[]
-  ).filter((r) => !libraries || libraries.includes(r.library_id));
-  const matches: SimilarMatch[] = [];
-  let checked = 0;
-  // ponytail: every second against every second, O(clip × library); a BK-tree or LSH index when libraries reach thousands of hours
-  for (const r of rows) {
-    if (r.version_id === exclude) continue;
-    // never queued here: a search must not start work on the whole library (What's made → Make does that)
-    if (!r.inline) continue;
-    const theirs = (JSON.parse(r.inline) as Fingerprint).phash;
-    if (!theirs.length) continue;
-    checked++;
-    const overlap = overlapOf(phashes, theirs);
-    if (overlap >= MIN_OVERLAP) {
-      matches.push({ assetId: r.asset_id, libraryId: r.library_id, versionId: r.version_id, title: r.title, thumbUrl: `/api/library/media/${r.version_id}/thumb`, overlap });
-    }
-  }
-  matches.sort((a, b) => b.overlap - a.overlap);
-  return { matches: matches.slice(0, TOP), checked };
+  const index = syncWorkspaceIndex(d, homeOf(username));
+  return index.query(phashes, exclude, libraries);
 }
 
 const plain = (w: string) => w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");

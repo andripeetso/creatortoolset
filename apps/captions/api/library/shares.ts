@@ -16,6 +16,7 @@ import { libraryDb } from "./db";
 import { savedQuery } from "./collections";
 import { mediaFile, serveBlob, serveGate, viewerOf, visibleCards } from "./routes";
 import { buildAssetQuery, CARD, MAX_LIMIT, pageOf, toCard, type CardRow } from "./query";
+import { assetRef, canSee } from "./sources";
 
 /**
  * Share links (tasks/media-library-plan.md, section 9). A link is a random token shown once; the database keeps only its
@@ -121,6 +122,59 @@ function targetCards(libraryId: string, kind: ShareDb["target_kind"], id: string
        WHERE ci.collection_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL ORDER BY ci.position LIMIT ?`,
     ).all(id, MAX_LIMIT) as unknown as CardRow[]
   ).map(toCard);
+}
+
+/**
+ * Direct indexed membership check for one `versionId` under share `s`, followed by a single-item policy check for
+ * the share's creator — avoiding loading all cards of large collections or pieces on every media request.
+ */
+async function shareContainsVersion(s: ShareDb, versionId: string): Promise<boolean> {
+  const d = db();
+  let row: { asset_id: string } | undefined;
+  if (s.target_kind === "asset") {
+    row = d
+      .prepare(
+        `SELECT a.id AS asset_id FROM assets a
+         WHERE a.id = ? AND a.current_version_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+         LIMIT 1`,
+      )
+      .get(s.target_id, versionId) as { asset_id: string } | undefined;
+  } else if (s.target_kind === "version") {
+    if (versionId !== s.target_id) return false;
+    row = d
+      .prepare(
+        `SELECT a.id AS asset_id FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+         WHERE v.id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+         LIMIT 1`,
+      )
+      .get(versionId) as { asset_id: string } | undefined;
+  } else if (s.target_kind === "piece") {
+    row = d
+      .prepare(
+        `SELECT a.id AS asset_id FROM piece_items pi JOIN asset_versions v ON v.id = pi.version_id JOIN assets a ON a.id = v.asset_id
+         WHERE pi.piece_id = ? AND pi.version_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+         LIMIT 1`,
+      )
+      .get(s.target_id, versionId) as { asset_id: string } | undefined;
+  } else {
+    const col = d.prepare("SELECT kind, query FROM collections WHERE id = ?").get(s.target_id) as { kind: string; query: string | null } | undefined;
+    if (!col) return false;
+    if (col.kind === "smart") {
+      const sq = savedQuery(JSON.parse(col.query ?? "{}"));
+      const { sql, params } = buildAssetQuery(s.library_id, { ...sq, limit: 1 }, { select: "a.id AS asset_id", versionId });
+      row = d.prepare(sql).get(...params) as { asset_id: string } | undefined;
+    } else {
+      row = d
+        .prepare(
+          `SELECT a.id AS asset_id FROM collection_items ci JOIN assets a ON a.id = ci.asset_id
+           WHERE ci.collection_id = ? AND a.current_version_id = ? AND a.trashed_at IS NULL AND a.left_hidden_at IS NULL
+           LIMIT 1`,
+        )
+        .get(s.target_id, versionId) as { asset_id: string } | undefined;
+    }
+  }
+  if (!row) return false;
+  return canSee(viewerOf(s.created_by, s.library_id), assetRef(s.library_id, row.asset_id, versionId));
 }
 
 /** A card as a link's visitor sees it: media URLs on the share route, the original only with scope download. */
@@ -294,8 +348,7 @@ publicShareApp.get("/s/:token/media/:versionId/:kind", async (c) => {
   const versionId = c.req.param("versionId");
   const kind = c.req.param("kind");
   if (kind === "source" && s.scope !== "download") return notFound(c);
-  // ponytail: the link's items are read per request; a direct membership query when a collection grows large
-  if (!(await sharedCards(s)).some((card) => card.versionId === versionId)) return notFound(c);
+  if (!(await shareContainsVersion(s, versionId))) return notFound(c);
   const file = mediaFile(versionId, kind);
   if (!file) return notFound(c);
   if (!file.key) return c.json({ error: "Not ready", code: "conflict" }, 409);
