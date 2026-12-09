@@ -59,7 +59,7 @@ describe("a member", () => {
     });
   });
 
-  it("a Workshop turn can run on a saved Anthropic API key for cloud/browser-first users", () => {
+  it("a Workshop turn can run on a saved Anthropic API key for people with no Mac of their own", () => {
     expect(aiFor({ username: "jordan", role: "team" }, "workshop", "Content Workshop")).toMatchObject({
       only: ["anthropic"],
       apiKey: "sk-ant-test-1234",

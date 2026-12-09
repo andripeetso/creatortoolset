@@ -118,9 +118,10 @@ export function limitMessage(cli: string, tool = "Claude"): string {
 /**
  * A provider's usage-limit notice that came in place of its answer (Antigravity: "Usage Limit Reached\n\nYou have
  * reached your current quota for this period. Your limit will reset in 3 days, 18 hours."). The whole answer is the
- * notice: an answer that only mentions a limit is longer, or starts with something else.
+ * notice: its heading on a line of its own, then the quota or the reset. An answer that explains a limit ("Usage limit
+ * reached means…") runs on in its first line, or is longer.
  */
-export const isLimitNotice = (text: string): boolean => text.length < 400 && /^\s*usage limit reached\b/i.test(text);
+export const isLimitNotice = (text: string): boolean => text.length < 400 && /^\s*usage limit reached\s*\n[\s\S]*\b(?:quota|reset)\b/i.test(text);
 
 /** A wall-clock time in an IANA zone → ms. Throws on an unknown zone. */
 function zoned(y: number, mo: number, d: number, h: number, mi: number, tz: string): number {

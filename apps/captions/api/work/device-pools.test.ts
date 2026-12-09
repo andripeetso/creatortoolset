@@ -112,7 +112,7 @@ beforeAll(async () => {
   }
 
   await login("admina", "admin");
-  await login("editora", "team"); // Browser-only user: NEVER pairs a personal Mac
+  await login("editora", "team"); // has no Mac of their own: NEVER pairs one
   await login("editorb", "team");
   await login("dualmember", "team");
   await login("outsider", "team");
@@ -316,7 +316,7 @@ describe("3. The browser is for viewing (boot.ts)", () => {
 });
 
 describe("4. Cloud API key for Content Workshop & workspace-level shared AI providers", () => {
-  it("cloud ANTHROPIC_API_KEY answers job === 'workshop' for browser-only users with no Mac", () => {
+  it("cloud ANTHROPIC_API_KEY answers job === 'workshop' for people with no Mac of their own", () => {
     saveMyKey("outsider", "ANTHROPIC_API_KEY", "sk-ant-cloud-workshop-test");
     const route = aiFor({ username: "outsider", role: "team" }, "workshop", "Content Workshop");
     expect(route).toMatchObject({

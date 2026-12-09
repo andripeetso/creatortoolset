@@ -245,7 +245,8 @@ const askedAgain = new Set<string>();
 
 /**
  * A version transcribed on another engine than the AI Editor row's own choice now gives (editorRoute): the key it is
- * heard again by (once: heardForEditor), or null. The row on "Same as default": null, the transcript stays.
+ * heard again by (once: heardForEditor), or null. The row on "Same as default" hears again only a transcript no key
+ * wrote, and only when the person has a key.
  */
 function editorWantsAgain(db: ReturnType<typeof libraryDb>, versionId: string, by: string, languages?: string[]): string | null {
   const want = editorRoute(by, languages);

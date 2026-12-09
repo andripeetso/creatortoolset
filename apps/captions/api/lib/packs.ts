@@ -746,6 +746,8 @@ export async function packInstructions(username: string, slot: PackSlot, project
 }
 
 // what packInstructions gave runs without tools that a run with tools would not get, the newest last
+// shortcut: the newest 200 texts of this one process, so a prompt whose text was pushed out moves unguarded; mark the
+// text itself (or pass the fact with the call) when one server writes more than 200 different ones within a call's time
 const othersText = new Set<string>();
 /**
  * Whether a prompt holds pack text other people wrote. A call that moves to another AI program at a usage limit or a

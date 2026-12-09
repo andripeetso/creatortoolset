@@ -91,6 +91,7 @@ describe("limitResetAt", () => {
     expect(limitMessage(notice, "Antigravity")).toBe("Your Antigravity plan's limit is reached; it resets in 3 days, 18 hours.");
     // an answer that talks about a limit is an answer
     expect(isLimitNotice('{"description":"A sign reads Usage Limit Reached"}')).toBe(false);
+    expect(isLimitNotice("Usage limit reached means your plan's quota for the period is used up. It will reset later.")).toBe(false);
     expect(isLimitNotice(`Usage limit reached is what the screen shows. ${"The clip goes on. ".repeat(30)}`)).toBe(false);
   });
 
