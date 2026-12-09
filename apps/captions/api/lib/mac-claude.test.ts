@@ -204,6 +204,13 @@ describe("Claude on the Mac", () => {
     await post(`/${((await (await post("/wait")).json()) as { id: string }).id}/fail`, { error: "Claude AI usage limit reached|1700000000", limit: true });
     expect(await b).toMatchObject({ kind: "limit" });
 
+    // a usage limit said as the answer itself is a limit too, never an answer to read
+    const n = streamMacClaude("sys", "n", undefined, () => {}).catch((e: unknown) => e);
+    await post(`/${((await (await post("/wait")).json()) as { id: string }).id}/done`, { text: "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 18 hours." });
+    const said = (await n) as { kind: string; message: string; limited?: { until: number | null } };
+    expect(said).toMatchObject({ kind: "limit", message: expect.stringContaining("limit is reached; it resets in 3 days, 18 hours.") });
+    expect(said.limited?.until).toBeGreaterThan(Date.now() + 89 * 3600_000);
+
     const d = streamMacClaude("sys", "d", undefined, () => {}).catch((e: unknown) => e);
     await post(`/${((await (await post("/wait")).json()) as { id: string }).id}/fail`, { error: "No conversation found", gone: true });
     expect(await d).toMatchObject({ kind: "gone" });

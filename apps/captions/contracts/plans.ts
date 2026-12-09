@@ -110,9 +110,17 @@ export const isLimitLine = (text: string): boolean => /plan's (?:[\w-]+ )?limit 
 export function limitMessage(cli: string, tool = "Claude"): string {
   const window = /weekly/i.test(cli) ? "weekly limit" : /session|5-hour/i.test(cli) ? "5-hour limit" : "limit";
   // Claude says "resets 5pm", Codex "Try again at 5:00 PM." (codex-rs/protocol/src/error.rs retry_suffix)
-  const reset = /(?:resets|try again at)\s+(?:at\s+)?([^·\n]+?)\s*\.?$/i.exec(cli.trim())?.[1];
+  // Antigravity: "Your limit will reset in 3 days, 18 hours."
+  const reset = /(?:resets|will reset|try again at)\s+(?:at\s+)?([^·\n]+?)\s*\.?$/i.exec(cli.trim())?.[1];
   return limitLine(`Your ${tool} plan's ${window} is reached${reset ? `; it resets ${reset}` : ""}.`);
 }
+
+/**
+ * A provider's usage-limit notice that came in place of its answer (Antigravity: "Usage Limit Reached\n\nYou have
+ * reached your current quota for this period. Your limit will reset in 3 days, 18 hours."). The whole answer is the
+ * notice: an answer that only mentions a limit is longer, or starts with something else.
+ */
+export const isLimitNotice = (text: string): boolean => text.length < 400 && /^\s*usage limit reached\b/i.test(text);
 
 /** A wall-clock time in an IANA zone → ms. Throws on an unknown zone. */
 function zoned(y: number, mo: number, d: number, h: number, mi: number, tz: string): number {
@@ -129,13 +137,19 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 
 /**
  * When a usage limit opens again (ms), from the words it was refused with; null when they don't say. A gateway's
- * cooldown: "(reset after 37m41s)". Claude's plan: "resets 2pm (Europe/Tallinn)", "resets Nov 15, 5:30pm (…)". A time
+ * cooldown: "(reset after 37m41s)". Antigravity's quota: "reset in 3 days, 18 hours". Claude's plan: "resets 2pm (Europe/Tallinn)", "resets Nov 15, 5:30pm (…)". A time
  * without its zone (Codex's "Try again at 5:00 PM.", the Mac's own clock) is null: this server's clock may be elsewhere.
  */
 export function limitResetAt(raw: string, now = Date.now()): number | null {
   const after = /reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/i.exec(raw);
   if (after) {
     const s = Number(after[1] ?? 0) * 3600 + Number(after[2] ?? 0) * 60 + Number(after[3] ?? 0);
+    return s > 0 ? now + s * 1000 : null;
+  }
+  const span = /reset in ((?:\d+ (?:day|hour|minute)s?(?:,? (?:and )?)?)+)/i.exec(raw)?.[1];
+  if (span) {
+    const unit = { day: 86_400, hour: 3600, minute: 60 };
+    const s = [...span.matchAll(/(\d+) (day|hour|minute)/gi)].reduce((sum, m) => sum + Number(m[1]) * unit[m[2]!.toLowerCase() as keyof typeof unit], 0);
     return s > 0 ? now + s * 1000 : null;
   }
   const at = /resets\s+(?:at\s+)?(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)\)/i.exec(raw);

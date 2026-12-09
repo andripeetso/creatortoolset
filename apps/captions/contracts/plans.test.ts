@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { codexPlan, limitLine, limitMessage, noPlanLine, planFromCli, planWarning, shareOfWindow, WARN_SHARE, limitResetAt } from "./plans";
+import { codexPlan, isLimitNotice, limitLine, limitMessage, noPlanLine, planFromCli, planWarning, shareOfWindow, WARN_SHARE, limitResetAt } from "./plans";
 
 describe("plan warnings", () => {
   it("warn before an AI Editor run on Pro and Plus, never on Max or ChatGPT Pro", () => {
@@ -83,6 +83,17 @@ describe("limitResetAt", () => {
     expect(limitResetAt("You've hit your limit · resets 2pm (Europe/Tallinn)", now)).toBe(Date.UTC(2026, 10, 14, 12, 0));
     expect(limitResetAt("You've hit your weekly limit · resets Nov 15, 9am (America/Costa_Rica)", now)).toBe(Date.UTC(2026, 10, 15, 15, 0));
   });
+  it("reads a span of days and hours, as Antigravity's notice says it", () => {
+    const notice = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 18 hours.";
+    expect(isLimitNotice(notice)).toBe(true);
+    expect(limitResetAt(notice, now)).toBe(now + (3 * 24 + 18) * 3600_000);
+    expect(limitResetAt("Your limit will reset in 1 hour, 5 minutes.", now)).toBe(now + 65 * 60_000);
+    expect(limitMessage(notice, "Antigravity")).toBe("Your Antigravity plan's limit is reached; it resets in 3 days, 18 hours.");
+    // an answer that talks about a limit is an answer
+    expect(isLimitNotice('{"description":"A sign reads Usage Limit Reached"}')).toBe(false);
+    expect(isLimitNotice(`Usage limit reached is what the screen shows. ${"The clip goes on. ".repeat(30)}`)).toBe(false);
+  });
+
   it("is null without a time or zone", () => {
     expect(limitResetAt("You've hit your limit", now)).toBeNull();
     expect(limitResetAt("Try again at 5:00 PM.", now)).toBeNull();

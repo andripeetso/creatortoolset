@@ -7,7 +7,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DRIVERS, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type Scope } from "../../contracts/providers";
 import type { DeviceHint } from "../../contracts/devices";
-import { limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
+import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
 import { env, keepsOverRestart } from "./env";
 import { deviceName, deviceOf as deviceRecord, isOnline, noteMachineId, saveReport, touchDevice } from "./devices";
 import { saveLimits } from "./limits";
@@ -766,7 +766,18 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
       return c.json({ error: "Not found" }, 404);
     }
     await r.chain; // what streamed lands before the final answer
-    r.done(typeof b.text === "string" ? b.text : r.text, usageOf(b.usage, askedModel(r)) ?? { tokens: 0, costUsd: 0 }, r.session ? sessionOf(b) : undefined);
+    const text = typeof b.text === "string" ? b.text : r.text;
+    // its usage limit, said in place of the answer (Antigravity): a limit as /fail's, so the call moves to the next
+    // AI or waits for the reset, and the notice is never read as the answer
+    if (isLimitNotice(text)) {
+      console.warn(`[ai] ${r.label ?? "a call"}: usage limit (${text.trim().slice(0, 300)})`);
+      const err = new MacClaudeError(limitMessage(text.trim(), driverLabel(r.provider?.driver)), "limit");
+      err.usage = usageOf(b.usage, askedModel(r));
+      err.limited = { until: limitResetAt(text) };
+      r.fail(err);
+      return c.json({ ok: true });
+    }
+    r.done(text, usageOf(b.usage, askedModel(r)) ?? { tokens: 0, costUsd: 0 }, r.session ? sessionOf(b) : undefined);
     return c.json({ ok: true });
   });
 
