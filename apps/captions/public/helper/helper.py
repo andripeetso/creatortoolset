@@ -314,10 +314,20 @@ class Runner:
                     log("graphics card failed on this one, it runs on the CPU:", str(e)[:200])
         return self._run(mid, pcm, languages, False), False
 
+    @staticmethod
+    def _language(m, pcm, languages):
+        """The language to hear in: the one chosen; of several, the likeliest of them, never one outside them; none chosen: whichever is heard."""
+        if len(languages) <= 1:
+            return languages[0] if languages else None
+        # transcribe() hears the language before it writes a word: asked for that alone, its words are never read
+        _, info = m.transcribe(pcm, language=None)
+        among = [(p, lang) for lang, p in (info.all_language_probs or []) if lang in languages]
+        return max(among)[1] if among else None
+
     def _run(self, mid, pcm, languages, cuda):
         m = self.model(mid, cuda)
         if CATALOG[mid][1] == "faster-whisper":
-            segs, info = m.transcribe(pcm, word_timestamps=True, language=languages[0] if len(languages) == 1 else None)
+            segs, info = m.transcribe(pcm, word_timestamps=True, language=self._language(m, pcm, languages))
             words = [{"text": w.word.strip(), "start": w.start, "end": w.end} for s in segs for w in (s.words or []) if w.word.strip()]
             return {"words": words, "language": info.language}
         # Parakeet hears English only (the server sends it English only); cut at silences so a long recording fits in memory without splitting words.

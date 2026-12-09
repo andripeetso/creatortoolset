@@ -261,14 +261,15 @@ function whyOf(header: string | null): string {
  * Titles, tags, descriptions, what is said in the clips and, when it is on, what they mean, best first: a hit with
  * `seconds` is a line said at that second. `meaningGettingReady`: search by meaning is not ready yet (its model is
  * fetched the first time), so these hits are by words. `meaningFailed`: search by meaning could not run, with why as its
- * service said it, so these hits are by words. `picturesPending`: the search's English line for matching pictures is
+ * service said it, so these hits are by words. `meaningNeedsKey`: no key makes its vectors for this person (Creator Toolset
+ * Cloud), so these hits are by words: "add" where the library is theirs, "ask" where it is someone else's. `picturesPending`: the search's English line for matching pictures is
  * being written, so asked again soon it finds them too.
  */
 export const searchLibrary = async (
   libraryId: string,
   q: string,
   narrow: { facets?: Record<string, string[]>; kind?: AssetKind; collectionId?: string; roll?: "a" | "b"; versions?: string[] } & LibraryFilters = {},
-): Promise<{ hits: SearchHit[]; meaningGettingReady: boolean; meaningFailed?: string; picturesPending?: boolean }> => {
+): Promise<{ hits: SearchHit[]; meaningGettingReady: boolean; meaningFailed?: string; meaningNeedsKey?: "add" | "ask"; picturesPending?: boolean }> => {
   const p = new URLSearchParams({ q });
   if (narrow.kind) p.set("kind", narrow.kind);
   if (narrow.collectionId) p.set("collectionId", narrow.collectionId);
@@ -282,6 +283,7 @@ export const searchLibrary = async (
     hits: await json<SearchHit[]>(r),
     meaningGettingReady: r.headers.get("x-search-meaning") === "getting-ready",
     ...(r.headers.get("x-search-meaning") === "failed" ? { meaningFailed: whyOf(r.headers.get("x-search-meaning-why")) } : {}),
+    ...(r.headers.get("x-search-meaning")?.startsWith("needs-key") ? { meaningNeedsKey: r.headers.get("x-search-meaning") === "needs-key" ? ("add" as const) : ("ask" as const) } : {}),
     ...(r.headers.get("x-search-pictures") === "pending" ? { picturesPending: true } : {}),
   };
 };

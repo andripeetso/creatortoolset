@@ -208,7 +208,8 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
 // close in meaning when semantic search is on, and the shots whose picture matches when search by picture is (pictures.ts,
 // each opening at its shot; a search not in English matches pictures by its English line). Hits the viewer may not see
 // are left out. While search by meaning is still getting ready (its model fetched the first time), the hits are by words
-// and X-Search-Meaning says getting-ready (failed, with X-Search-Meaning-Why, when its service refused the search);
+// and X-Search-Meaning says getting-ready (failed, with X-Search-Meaning-Why, when its service refused the search;
+// needs-key when no key makes its vectors for this person, needs-key-ask where the library is not theirs);
 // X-Search-Pictures says pending while the English line is being written.
 searchApp.get("/:id/search", async (c) => {
   const user = c.get("user");
@@ -232,6 +233,9 @@ searchApp.get("/:id/search", async (c) => {
   if (!meaning && meaningGettingReady(libraryId, user.username)) c.header("X-Search-Meaning", "getting-ready");
   // its service refused or did not answer: the hits are by words and pictures, and the asker is told why (URL-encoded)
   else if (failed !== undefined) (c.header("X-Search-Meaning", "failed"), c.header("X-Search-Meaning-Why", encodeURIComponent(failed)));
+  // on, and no key makes its vectors for this person (Creator Toolset Cloud: embedRoute): said, never by words in silence.
+  // `add`: the library is theirs, so the key is theirs to add; anyone else asks for it
+  else if (!meaning && librarySetting(libraryId, "embed") && !canEmbed(user.username)) c.header("X-Search-Meaning", viewer.role === "owner" ? "needs-key" : "needs-key-ask");
   // a search not in English: its English line for the pictures is being written, so the page asks again soon
   if (pictured.pending) c.header("X-Search-Pictures", "pending");
   const seen = await markHere(db(), await visibleCards(viewer, libraryId, hits.map((h) => h.asset)), query.device);

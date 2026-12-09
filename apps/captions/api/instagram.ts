@@ -2464,7 +2464,7 @@ async function processPost(id: string): Promise<void> {
           const blocked = wavBlock(user, getPostTranscriptLanguages(meta.id));
           if (blocked) {
             for (const s of videos) s.transcript = { status: "skipped" };
-            pushWarning(meta, `Transcripts skipped: ${blocked}`);
+            pushWarning(meta, `Transcripts skipped: ${blocked[0]!.toLowerCase()}${blocked.slice(1)}`);
             meta.jobs = patchJob(meta.jobs, job, { status: "skipped" });
             continue;
           }

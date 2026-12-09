@@ -98,6 +98,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
   apify: "Apify reads public posts for you. Apify bills you for each read, to your own account.",
   mcp: "Lets your own Claude Code or Codex use Creator Toolset. Set it up in Settings → Headless access.",
   deviceTranscripts: "This computer turns speech into text by itself, for free. A Deepgram or OpenAI key makes it faster.",
+  computerTranscripts: "A speech model on one of your computers turns speech into text, for free. No key is used for it.",
   editorDeviceTranscripts: "A computer with Parakeet turns speech into text by itself, for free. A Deepgram or OpenAI key makes it faster.",
   deviceSearch: "This server searches by meaning with its own model, for free. No key is used for it.",
   DEEPGRAM_API_KEY: "Deepgram turns speech into text, so captions and notes can be made. Deepgram bills you, to your own account.",
@@ -119,7 +120,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
  * editor transcripts made on a non-Mac computer with Parakeet (api/lib/speech.ts),
  * and each key keyFor (api/my-keys.ts) finds for them.
  */
-export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "editorDeviceTranscripts" | "deviceSearch" | MyKeyEnv | NeedWay["have"];
+export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "computerTranscripts" | "editorDeviceTranscripts" | "deviceSearch" | MyKeyEnv | NeedWay["have"];
 
 /**
  * A plug-in's other way to meet a tool's required row (ServerPlugin.needs, api/lib/plugin.ts): the row reads "An audio cleanup key
@@ -166,6 +167,9 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
     { what: "A workspace", anyOf: ["project"], form: "project" },
     { what: "An Apify key", anyOf: ["apify", "instagram"], form: "apify" },
     { what: "An AI provider: reads posts and slides", anyOf: ["ai"], form: "ai", optional: true },
+    // a post's sound is never written by the server's own small model (api/instagram.ts: wavBlock): a model the person
+    // downloaded to a computer, or a key
+    { what: "A transcription key: what is said in a post", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["computerTranscripts"], form: "keys", optional: true },
     { what: "A TypeSafe Jev key: sharper picks", anyOf: ["TYPESAFE_API_KEY"], form: "keys", optional: true },
   ],
   workshop: [

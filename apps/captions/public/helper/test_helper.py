@@ -414,6 +414,32 @@ class ParakeetChunking(unittest.TestCase):
         self.assertGreaterEqual(cut_s, 11.3)
         self.assertLessEqual(cut_s, 11.9)
 
+    def test_several_chosen_languages_hear_the_likeliest_of_them(self):
+        class Info:
+            language = "el"
+            all_language_probs = [("el", 0.5), ("et", 0.3), ("en", 0.2)]
+
+        class FakeWhisper:
+            def __init__(self):
+                self.asked = []
+
+            def transcribe(self, pcm, word_timestamps=False, language=None):
+                self.asked.append(language)
+                return [], Info()
+
+        runner = helper.Runner()
+        fake = FakeWhisper()
+        runner.model = lambda mid, cuda: fake
+        mid = next(k for k, v in helper.CATALOG.items() if v[1] == "faster-whisper")
+        runner._run(mid, [0.0] * 16000, ["en", "et"], False)
+        self.assertEqual(fake.asked, [None, "et"])  # heard as Greek, written in Estonian: the likeliest of the two chosen
+        fake.asked.clear()
+        runner._run(mid, [0.0] * 16000, ["et"], False)
+        self.assertEqual(fake.asked, ["et"])
+        fake.asked.clear()
+        runner._run(mid, [0.0] * 16000, [], False)
+        self.assertEqual(fake.asked, [None])
+
     def test_runner_parakeet_passes_silence_aligned_offsets(self):
         class FakeRes:
             def __init__(self, tok, ts):

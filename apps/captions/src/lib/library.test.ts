@@ -485,4 +485,11 @@ describe("searchLibrary", () => {
     vi.stubGlobal("fetch", async () => new Response("[]"));
     expect(await searchLibrary("lib_1", "beam")).toEqual({ hits: [], meaningGettingReady: false });
   });
+
+  it("says when no key makes search by meaning work: theirs to add in their own library, to ask for in someone else's", async () => {
+    vi.stubGlobal("fetch", async () => new Response("[]", { headers: { "X-Search-Meaning": "needs-key" } }));
+    expect(await searchLibrary("lib_1", "beam")).toEqual({ hits: [], meaningGettingReady: false, meaningNeedsKey: "add" });
+    vi.stubGlobal("fetch", async () => new Response("[]", { headers: { "X-Search-Meaning": "needs-key-ask" } }));
+    expect(await searchLibrary("lib_1", "beam")).toEqual({ hits: [], meaningGettingReady: false, meaningNeedsKey: "ask" });
+  });
 });

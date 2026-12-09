@@ -85,6 +85,13 @@ describe("transcripts made on this computer", () => {
     expect(deviceStatus("clip-1")).toBeUndefined(); // over: nothing left to show
   });
 
+  it("the language chosen has the say: one chosen is used as it is, whatever the model would have heard", async () => {
+    const fake = fakeModel(); // it hears Estonian
+    const out = await transcribeOnDevice(pcm, "clip-1", fake.load, ["en"]);
+    expect(out.language).toBe("en");
+    expect(fake.runs[0]!.options).toMatchObject({ language: "en", task: "transcribe" });
+  });
+
   it("a model that will not load fails in plain words, and the next run starts clean", async () => {
     const broken = async () => Promise.reject(new Error('Could not locate file: "http://server/api/hf/x/config.json"'));
     await expect(transcribeOnDevice(pcm, "clip-1", broken)).rejects.toThrow(/^The speech model could not be downloaded \(291 MB, only the first time\): check the internet connection\.$/);

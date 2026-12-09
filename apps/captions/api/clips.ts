@@ -35,6 +35,7 @@ import { checkWork } from "./lib/work-checks";
 import { FILE_HEADERS, sendFile, servedType } from "./lib/send-file";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { videoLanguages } from "./lib/video-languages";
+import { spokenFor } from "./lib/speech";
 import { workspaceContext, workspaceOf } from "./lib/workshop/context";
 import { isWithin, sharedFolder } from "./folders";
 import type { SharedFolder, ToolFolder } from "../contracts/folders";
@@ -807,7 +808,7 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean, existingW
       await jobPersist(meta);
       stopCrawl = crawlProgress(meta, 0.72);
       const result = onDevice
-        ? await transcribeOnDevice(wavPath(id), id)
+        ? await transcribeOnDevice(wavPath(id), id, undefined, spokenFor(user, languages))
         : await transcribeAsSet(await readFile(wavPath(id)), user, { languages, label: "Video Notes: transcripts" });
       stopCrawl();
       await rm(wavPath(id), { force: true }).catch(() => {});

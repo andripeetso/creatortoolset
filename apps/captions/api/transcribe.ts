@@ -8,7 +8,7 @@ import type { SessionUser } from "./users";
 import { bumpUsage } from "./users";
 import { creditBack, creditOut, isOutOfCredits } from "./credits";
 import { recordService } from "./lib/service-usage";
-import { keyFor } from "./my-keys";
+import { hasKey, keyFor } from "./my-keys";
 import { env } from "./lib/env";
 import { SpeechFailure, pickedChoice, providerReason, readVoicePrefs, reasonOf, speechFor } from "./lib/speech";
 import { deviceTranscribes } from "./lib/device-transcribe";
@@ -64,8 +64,12 @@ export function captionsComputer(user: AuthVars["user"], languages?: string[], u
 export const wavBlock = (user: AuthVars["user"], languages?: string[]): string | null => {
   const block = cloudTranscribeBlock(user);
   if (!block || !mayUseCloud(user)) return block;
-  return captionsComputer(user, languages, "transcripts") || !keyFor(user, "OPENAI_API_KEY").missing ? null : block;
+  if (captionsComputer(user, languages, "transcripts") || !keyFor(user, "OPENAI_API_KEY").missing) return null;
+  // a Deepgram key that is there but spent says so itself; with none, both roads are named, the free one first
+  return hasKey(user, "DEEPGRAM_API_KEY") ? block : NO_TRANSCRIPTS;
 };
+/** What a person with no speech engine for transcripts reads (a Content Analyzer post's warning; its page links Settings → AI → Voice from it). */
+export const NO_TRANSCRIPTS = "Needs a speech model on one of your computers, or a Deepgram or OpenAI key";
 
 /** What `owner`'s words are rewritten to, in what an engine wrote (speechCorrector): once, where its answer comes back. */
 const fixWords = <T extends TranscribeResult>(r: T, owner: string): T => {
@@ -114,7 +118,7 @@ export async function editorWordsFromComputer(owner: string, languages: string[]
 }
 
 /** The languages of the videos of the workspace this request works in; undefined: the person's own list (lib/video-languages.ts). */
-const hereLanguages = async (user: AuthVars["user"]) => videoLanguages(user.username, await currentWorkspaceId(user));
+export const hereLanguages = async (user: AuthVars["user"]) => videoLanguages(user.username, await currentWorkspaceId(user));
 
 const KEY_OF = { deepgram: "DEEPGRAM_API_KEY", openai: "OPENAI_API_KEY" } as const;
 
@@ -362,7 +366,17 @@ interface DeepgramAskOptions {
   diarize?: boolean;
   contentType?: string;
   retryBaseMs?: number;
+  /** the languages chosen, for a `multi` ask: the service leans to them (language_hint) */
+  hints?: string[];
 }
+
+/**
+ * The languages Deepgram's multilingual ask takes as a hint (its Supported Languages table, read 2026-12-09), two-letter
+ * codes only: a hint outside it fails the whole request (400), so any other chosen language is left unhinted.
+ */
+const DG_HINTS = new Set(
+  "af ar be bn bs bg ca zh hr cs da nl en et fi fr gl de el gu he hi hu id it ja kn ko lv lt mk ms mr no fa pl pt ro ru sr sk sl es sv tl ta te th tr uk vi xh zu".split(" "),
+);
 
 const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms)) : Promise.resolve());
 
@@ -376,7 +390,11 @@ async function deepgramWords(
   opts: DeepgramAskOptions = {},
 ): Promise<Heard> {
   const ask = firstAsk(languages);
-  const first = await deepgramAsk(key, audio, fillers, ask, terms, opts);
+  // several chosen languages have a say in which one is heard: the multilingual ask is told to lean to them
+  const hints = ask === "multi" ? languages.filter((l) => DG_HINTS.has(l)) : [];
+  let first = await deepgramAsk(key, audio, fillers, ask, terms, { ...opts, hints });
+  // hints the service would not take must not cost the transcript: asked again without them
+  if ("error" in first && first.reason === "unavailable" && hints.length) first = await deepgramAsk(key, audio, fillers, ask, terms, opts);
   if ("error" in first || ask === "detect") return first;
   const bytes = audio instanceof Uint8Array ? audio : new Uint8Array(audio);
   const wav = parseWav(bytes);
@@ -399,6 +417,7 @@ async function deepgramAsk(
   const url =
     DG_URL +
     (detect ? "&detect_language=true" : `&language=${encodeURIComponent(ask)}`) +
+    (ask === "multi" ? (opts.hints ?? []).map((h) => `&language_hint=${encodeURIComponent(h)}`).join("") : "") +
     (fillers ? "&filler_words=true" : "") +
     (opts.diarize ? "&diarize=true" : "") +
     keyterms.map((t) => `&keyterm=${encodeURIComponent(t)}`).join("");

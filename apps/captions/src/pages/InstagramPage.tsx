@@ -853,7 +853,18 @@ function PostView({
             <ul className="mt-4 flex flex-col gap-1">
               {post.warnings.map((w) => (
                 <li key={w} className="flex items-start gap-1.5 text-[11px] text-amber-400/80">
-                  <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" /> {w}
+                  <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
+                  <span>
+                    {w}
+                    {/speech model/.test(w) && (
+                      <>
+                        {": "}
+                        <Link to="/settings/voice" className="underline underline-offset-2 hover:text-amber-300">
+                          open Voice settings
+                        </Link>
+                      </>
+                    )}
+                  </span>
                 </li>
               ))}
             </ul>

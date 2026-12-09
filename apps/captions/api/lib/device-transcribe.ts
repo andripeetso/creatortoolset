@@ -226,7 +226,7 @@ function whisperSlot<T>(fn: () => Promise<T>): Promise<T> {
  * Whisper pass at a time via its own dedicated mutex (`whisperSlot`) so memory stays bounded while ffmpeg jobs
  * (thumbnails, waveforms, proxies, audio extraction) never block behind inference. `key` names the run for deviceStatus.
  */
-export function transcribeOnDevice(pcmFile: string, key: string, load = loadModel): Promise<{ words: DeviceWord[]; language: string | null }> {
+export function transcribeOnDevice(pcmFile: string, key: string, load = loadModel, spoken: string[] = []): Promise<{ words: DeviceWord[]; language: string | null }> {
   return whisperSlot(async () => {
     const say = (text: string) => void (current = { key, text });
     speaking = true;
@@ -245,8 +245,9 @@ export function transcribeOnDevice(pcmFile: string, key: string, load = loadMode
         const b = await readFile(pcmFile);
         const n = b.byteLength >> 2;
         const pcm = b.byteOffset % 4 ? new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + n * 4)) : new Float32Array(b.buffer, b.byteOffset, n);
-        // the language is heard, never assumed: left alone the model takes everything for English
-        const language = await spokenLanguage(model, pcm);
+        // the language is heard, never assumed: left alone the model takes everything for English. `spoken` (the
+        // workspace's videos', else the person's own) has the say: one is used as it is, several are the only ones in the running
+        const language = await spokenLanguage(model, pcm, spoken);
         const options = { chunk_length_s: 30, stride_length_s: 5, return_timestamps: "word", ...(language ? { language, task: "transcribe" } : {}) };
         const hear = async (from: number, to: number) => {
           const out = await model(pcm.subarray(Math.round(from * RATE), Math.round(to * RATE)), options).catch((e: unknown) => {

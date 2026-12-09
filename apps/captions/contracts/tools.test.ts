@@ -55,7 +55,7 @@ describe("TOOL_NEEDS readiness", () => {
 
   it("every tool has a row list, and the key → tools direction matches it", () => {
     for (const t of TOOLS) expect(Array.isArray(TOOL_NEEDS[t])).toBe(true);
-    expect(toolsUsing("DEEPGRAM_API_KEY")).toEqual(["captions", "media", "editor", "notes", "guides"]);
+    expect(toolsUsing("DEEPGRAM_API_KEY")).toEqual(["instagram", "captions", "media", "editor", "notes", "guides"]);
     expect(toolsUsing("apify")).toEqual(["instagram"]);
     expect(TOOLS.filter(usesAi)).toEqual(["instagram", "workshop", "captions", "media", "editor", "notes", "guides"]);
   });

@@ -9,7 +9,8 @@ import { checkWork } from "./lib/work-checks";
 import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { captioning, clipReadyToEdit, clipSourceFile, projectsApp } from "./projects";
-import { captionsComputer, captionsKeyService, cloudTranscribeBlock, transcribeApp, userMayCloudTranscribe } from "./transcribe";
+import { captionsComputer, captionsKeyService, cloudTranscribeBlock, hereLanguages, transcribeApp, userMayCloudTranscribe } from "./transcribe";
+import { spokenFor } from "./lib/speech";
 import { LOCAL_USER, findUser, type SessionUser } from "./users";
 import { dropTask, startTask, taskFor } from "./work/tasks";
 import type { Sound, SoundInput } from "./work/tasks/caption-studio";
@@ -139,7 +140,7 @@ async function hear(user: SessionUser, input: SoundInput, sound: Sound, files: R
     }
   }
   if (!heard && !files["audio.f32"]) throw new Error("This computer's own speech model is not on this server");
-  heard ??= (await transcribeOnDevice(files["audio.f32"]!, projectId)).words.map((w) => ({ ...w, timing: "approximate" as const }));
+  heard ??= (await transcribeOnDevice(files["audio.f32"]!, projectId, undefined, spokenFor(user, await hereLanguages(user)))).words.map((w) => ({ ...w, timing: "approximate" as const }));
   const words: Word[] = heard.map((w, i) => ({ ...w, id: i + 1 }));
 
   for (let again = false; ; again = true) {

@@ -117,6 +117,17 @@ describe("semantic search", () => {
     ]);
   });
 
+  it("no key on Creator Toolset Cloud: the hits by words, and the answer says search by meaning needs a key", async () => {
+    delete process.env.OPENAI_API_KEY;
+    const r = await app.request("/api/library/lib_a/search?q=beam", { headers: { "x-user": "local" } });
+    expect(((await r.json()) as { asset: { id: string } }[]).map((h) => h.asset.id)).toEqual(["ast-beam"]);
+    expect(r.headers.get("x-search-meaning")).toBe("needs-key");
+    // off for the library: nothing is said, as nothing is missing
+    libraryDb().prepare(`UPDATE libraries SET settings = json_set(settings, '$.embed', json('false')) WHERE id = 'lib_a'`).run();
+    expect((await app.request("/api/library/lib_a/search?q=beam", { headers: { "x-user": "local" } })).headers.get("x-search-meaning")).toBeNull();
+    libraryDb().prepare(`UPDATE libraries SET settings = json_set(settings, '$.embed', json('true')) WHERE id = 'lib_a'`).run();
+  });
+
   it("a query its service refuses: the hits by words, and the answer says search by meaning failed and why", async () => {
     process.env.OPENAI_API_KEY = "test-key";
     const { creditGone } = await import("../credits");

@@ -107,6 +107,11 @@ describe("setup: my tools, my plan, what is set up", () => {
     }
   });
 
+  it("the Content Analyzer's transcripts: an optional row a key meets, or a speech model on a computer, never This Mac's own small model", () => {
+    const open = (have: Have[]) => readiness("instagram", have).extra.some((n) => n.alsoMetBy?.includes("computerTranscripts"));
+    expect([open([]), open(["deviceTranscripts"]), open(["computerTranscripts"]), open(["OPENAI_API_KEY"]), open(["DEEPGRAM_API_KEY"])]).toEqual([true, true, false, false, false]);
+  });
+
   it("says transcripts work without a key only when the server is on the person's own computer", async () => {
     expect((await get()).have).not.toContain("deviceTranscripts");
     process.env.CT_LOCAL = "1";

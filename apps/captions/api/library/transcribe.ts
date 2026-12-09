@@ -1,5 +1,5 @@
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
-import { SpeechFailure, providerReason, readVoicePrefs, speechFor } from "../lib/speech";
+import { SpeechFailure, providerReason, readVoicePrefs, speechFor, spokenFor } from "../lib/speech";
 import { promptOf, speechCorrector, termsOf } from "../lib/speech-words";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
@@ -259,8 +259,8 @@ const openai = (file: string, key: string, languages?: string[], actor?: string 
   openaiTranscribe(file, key, languages, actor);
 
 /** On this computer: `status` names the run for whoever shows what it is doing (deviceStatus). */
-async function device(file: string, status: string, actor: string | null): Promise<Transcribed> {
-  const { words, language } = await transcribeOnDevice(file, status);
+async function device(file: string, status: string, actor: string | null, languages?: string[]): Promise<Transcribed> {
+  const { words, language } = await transcribeOnDevice(file, status, undefined, spokenFor(actor, languages));
   return fixed({ segments: wordsToSegments(words), words: words.map((w) => ({ w: w.text, s: w.start, e: w.end })), language }, actor);
 }
 
@@ -327,7 +327,7 @@ export async function transcribeFile(
   try {
     if (!(route.provider === "computer" && own)) await cutHere();
     const t =
-      route.provider === "device" ? await device(out, status, actor)
+      route.provider === "device" ? await device(out, status, actor, languages)
       : route.provider === "computer" ? await computer(own ? { ...own, cut: cutHere } : out, actor ?? "", route.model, languages?.length ? languages : route.languages, soon, use === "editor")
       : route.provider === "deepgram" ? await deepgram(out, actor ?? "", fillers, languages)
       : await openai(out, route.key, languages, actor);

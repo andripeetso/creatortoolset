@@ -75,6 +75,22 @@ describe("Deepgram hears languages other than English", () => {
       await transcribeWav(seconds(5), LOCAL_USER, { languages: ["et", "en"] });
       expect(urlsMulti[0]).toMatch(/language=multi/);
       expect(urlsMulti[0]).not.toMatch(/keyterm=/);
+      // the chosen languages have a say in the multilingual ask: each one it knows is a hint, one it does not is left out
+      expect(urlsMulti[0]).toMatch(/language=multi&language_hint=et&language_hint=en/);
+      urlsMulti.length = 0;
+      await transcribeWav(seconds(5), LOCAL_USER, { languages: ["et", "is"] });
+      expect(urlsMulti[0]).toMatch(/language_hint=et/);
+      expect(urlsMulti[0]).not.toMatch(/language_hint=is/);
+      // hints the service refuses are dropped and the same sound asked again, so the transcript still comes
+      const urlsRefused: string[] = [];
+      vi.stubGlobal("fetch", async (url: string) => {
+        urlsRefused.push(String(url));
+        return String(url).includes("language_hint")
+          ? new Response(JSON.stringify({ err_code: "INVALID_QUERY_PARAMETER" }), { status: 400 })
+          : Response.json({ results: { channels: [{ alternatives: [{ words: [{ word: "tere", punctuated_word: "Tere", start: 0, end: 0.3 }] }], detected_language: "et" }] } });
+      });
+      expect(await transcribeWav(seconds(5), LOCAL_USER, { languages: ["et", "en"] })).toMatchObject({ words: [{ text: "Tere" }] });
+      expect(urlsRefused.filter((u) => !u.includes("language_hint")).length).toBeGreaterThan(0);
 
       const urlsEn: string[] = [];
       vi.stubGlobal("fetch", async (url: string) => {

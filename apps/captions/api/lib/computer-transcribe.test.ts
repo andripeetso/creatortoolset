@@ -370,7 +370,8 @@ describe("with no Deepgram key", () => {
     createUser("cy", "password1");
     const cy = { username: "cy", role: "user" as const, cloud: true, off: [] };
     const sound = new TextEncoder().encode("RIFF-tiny");
-    expect(wavBlock(cy, ["en"])).toBeTruthy();
+    // nothing writes it: both roads are named, never Deepgram alone
+    expect(wavBlock(cy, ["en"])).toBe("Needs a speech model on one of your computers, or a Deepgram or OpenAI key");
     saveMyKey("cy", "OPENAI_API_KEY", "oa-cy");
     expect(wavBlock(cy, ["en"])).toBeNull();
     saveMyKey("cy", "OPENAI_API_KEY", null);
@@ -380,6 +381,9 @@ describe("with no Deepgram key", () => {
     setDeviceStt(box.device.id, { want: [], held: ["whisper-large-v3-turbo"], getting: [], claimed: true });
     await report(box.token, { os: "linux", cpus: 8, memGb: 16, freeGb: 8 });
     await claim(box.token, ["whisper-large-v3-turbo"]);
+    // and setup says the Content Analyzer's transcripts have what they need: a model the person downloaded
+    const { haveFor } = await import("../setup");
+    expect(await haveFor(cy)).toContain("computerTranscripts");
     const asked: string[] = [];
     vi.stubGlobal("fetch", async (url: string) => (asked.push(String(url)), new Response("{}", { status: 401 })));
     try {

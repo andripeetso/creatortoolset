@@ -48,6 +48,9 @@ type Engine = Exclude<SttEngine, "auto">;
 const fileOf = (username: string) => path.join(env.dataDir, "voice-prefs", `${username}.json`);
 const userOf = (actor: Actor) => (typeof actor === "string" ? actor : actor?.username) ?? "";
 
+/** The languages `actor`'s speech is heard in: `languages` (a workspace's or an edit's), else their own list (Settings → AI → Voice). */
+export const spokenFor = (actor: Actor, languages?: string[]): string[] => (languages?.length ? languages : readVoicePrefs(userOf(actor)).languages);
+
 export function readVoicePrefs(username: string): VoicePrefs {
   try {
     const kept = JSON.parse(readFileSync(fileOf(username), "utf-8")) as Partial<VoicePrefs>;
