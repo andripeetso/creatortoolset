@@ -186,15 +186,18 @@ export async function batchStatByFolder(
       skippedByDir += items.length;
       return;
     }
-    const present = new Set(listing.map(normEntryName));
-    const toStat: string[] = [];
+    // each entry as the folder spells it: a Linux disk matches a name by its bytes, so a path kept in one Unicode form
+    // is read by the name the folder has, whichever form that is in
+    const present = new Map(listing.map((n) => [normEntryName(n), n] as const));
+    const toStat: { fullPath: string; at: string }[] = [];
     for (const { name, fullPath } of items) {
-      if (present.has(normEntryName(name))) toStat.push(fullPath);
+      const spelled = present.get(normEntryName(name));
+      if (spelled !== undefined) toStat.push({ fullPath, at: path.join(dir, spelled) });
       else skippedByDir++;
     }
-    await runBounded(toStat, fileConcurrency, async (fullPath) => {
+    await runBounded(toStat, fileConcurrency, async ({ fullPath, at }) => {
       statCalls++;
-      const s = await stat(fullPath).catch(() => null);
+      const s = await stat(at).catch(() => null);
       stats.set(fullPath, s ? { size: s.size, mtimeMs: s.mtimeMs } : null);
     });
   });
