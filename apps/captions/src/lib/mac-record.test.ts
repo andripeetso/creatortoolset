@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { askSavePlace, canSaveExportChunked, savedOnMac, saveExportOnMac } from "./mac-record";
+import * as dialogs from "./dialogs";
+import { askSavePlace, canSaveExportChunked, savedOnMac, saveExportOnMac, throwAwayRecordings } from "./mac-record";
 
 const said: string[] = [];
 // "2"/"3": an app with save-place and exportSave, which keeps macSaveAs at "1" for older pages
@@ -16,6 +17,7 @@ afterEach(() => {
   said.length = 0;
   delete document.documentElement.dataset.macSaveAs;
   delete document.documentElement.dataset.macExportSave;
+  delete document.documentElement.dataset.macRecordTrash;
   vi.restoreAllMocks();
 });
 
@@ -114,5 +116,20 @@ describe("Export asks where the video goes before it is made", () => {
     };
     await expect(saveExportOnMac(new Blob([payload]), "Take (zoomed).mp4", new AbortController().signal, undefined, 4)).rejects.toThrow("Disk full");
     expect(abortOps).toEqual(["open", "write", "abort"]);
+  });
+});
+
+describe("Throw away", () => {
+  it("asks once for several recordings, then sends each to the Trash; none goes when the answer is no", async () => {
+    app("");
+    document.documentElement.dataset.macRecordTrash = "1";
+    const ask = vi.spyOn(dialogs, "confirmDialog").mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const two = [{ id: "a", name: "First" }, { id: "b", name: "Second" }];
+    expect(await throwAwayRecordings(two)).toBe(true);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask.mock.calls[0]![0]).toMatchObject({ title: "Throw 2 recordings away?" });
+    expect(said).toEqual(["record-trash:a", "record-trash:b"]);
+    expect(await throwAwayRecordings(two)).toBe(false);
+    expect(said).toHaveLength(2);
   });
 });

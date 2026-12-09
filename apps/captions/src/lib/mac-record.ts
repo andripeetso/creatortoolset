@@ -200,19 +200,23 @@ export function tellRecorder(message: RecorderMessage) {
   postToApp(`record-${message}`);
 }
 
-/** Throws a recording on this Mac away (to the Trash), asking first in the app's own dialog; true when it goes. An app
- *  from before `trash:` (no <html data-mac-record-trash>) asks in its own alert instead, so the page leaves it to it. */
-export async function throwAwayRecording(r: { id: string; name: string }): Promise<boolean> {
+/** Throws recordings on this Mac away (to the Trash), asking once first; true when they go. An app from before `trash:`
+ *  (no <html data-mac-record-trash>) asks in its own alert instead, once for each, so the page leaves it to it. */
+export async function throwAwayRecordings(rs: { id: string; name: string }[]): Promise<boolean> {
+  if (!rs.length) return false;
   if (document.documentElement.dataset.macRecordTrash !== "1") {
-    tellRecorder(`delete:${r.id}`);
+    for (const r of rs) tellRecorder(`delete:${r.id}`);
     return true;
   }
-  if (!(await confirmDialog({ title: `Throw “${r.name}” away?`, body: "It goes to the Trash.", ok: "Throw away", danger: true, deleting: true })))
+  const one = rs.length === 1;
+  const title = one ? `Throw “${rs[0]!.name}” away?` : `Throw ${rs.length} recordings away?`;
+  if (!(await confirmDialog({ title, body: one ? "It goes to the Trash." : "They go to the Trash.", ok: "Throw away", danger: true, deleting: true })))
     return false;
-  tellRecorder(`trash:${r.id}`);
-  if (useScreenExport.getState().job?.href === `/record/${r.id}`) stopScreenExport();
+  for (const r of rs) tellRecorder(`trash:${r.id}`);
+  if (rs.some((r) => useScreenExport.getState().job?.href === `/record/${r.id}`)) stopScreenExport();
   return true;
 }
+export const throwAwayRecording = (r: { id: string; name: string }) => throwAwayRecordings([r]);
 
 /** Opens the app's recording toolbar (nothing starts until the user picks a source and Start). */
 export const openRecorder = () => tellRecorder("toolbar");

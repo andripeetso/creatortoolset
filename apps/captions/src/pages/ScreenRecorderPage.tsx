@@ -1,6 +1,6 @@
 import { useEffect, useState, type DragEvent } from "react";
 import { Link } from "react-router";
-import { Circle, FolderInput, FolderOpen, Layers, MoreHorizontal, ScreenShare, Trash2 } from "lucide-react";
+import { CheckCheck, Circle, FolderInput, FolderOpen, Layers, MoreHorizontal, ScreenShare, Trash2, X } from "lucide-react";
 import { AppBar, ToolIntro } from "@/components/AppBar";
 import { ProjectSwitcher } from "@/components/workspace/ProjectSwitcher";
 import { Picture } from "@/components/Picture";
@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { canUse, useMe } from "@/lib/auth";
 import { useCachedList } from "@/lib/local-cache";
-import { canRecordScreen, openRecorder, tellRecorder, throwAwayRecording, useLocalRecordings, useRecorderState, type LocalRecording, type RecorderPhase, type ShareDest } from "@/lib/mac-record";
+import { canRecordScreen, openRecorder, tellRecorder, throwAwayRecordings, useLocalRecordings, useRecorderState, type LocalRecording, type RecorderPhase, type ShareDest } from "@/lib/mac-record";
 import { localFileUrl, localFilesOverlap } from "@/lib/local-files";
 import { listReviewAssets, thumbUrl } from "@/lib/review";
 import { timeAgo } from "@/lib/exports";
@@ -27,6 +27,8 @@ import type { WorkshopProject } from "@/lib/workshop";
 import { useMacRecorder } from "@/components/settings/ThisMacSection";
 import { BrowseBar } from "@/components/browse/Bar";
 import { byName, matches, persistSort, storedSort, useBrowseView } from "@/components/browse/views";
+import { useEscapeSteps, useSelectAll } from "./library/grid";
+import { ClipPick, usePicks } from "./library/Selection";
 
 const PHASE: Partial<Record<RecorderPhase, string>> = {
   countdown: "Starting…",
@@ -109,15 +111,15 @@ export const workspaceOf = (r: Pick<LocalRecording, "id" | "workspace">, filed: 
   return ws && known.has(ws) ? ws : first;
 };
 
-/** Moves a recording to another workspace (the Mac app writes it in the recording's folder; an older app leaves it to the page), with Undo. */
-function moveRecording(r: LocalRecording, to: WorkshopProject) {
-  const was = (r.workspace === undefined ? readFiled()[r.id] : r.workspace) ?? "";
-  const put = (ws: string) => {
+/** Moves recordings to another workspace (the Mac app writes it in each one's folder; an older app leaves it to the page), with one Undo for all. */
+function moveRecordings(rs: LocalRecording[], to: WorkshopProject) {
+  const put = (r: LocalRecording, ws: string) => {
     if (r.workspace === undefined) keepFiled(r.id, ws); // only an app that keeps none leaves it to the page
     tellRecorder(`workspace:${r.id}:${ws}`);
   };
-  put(to.id);
-  undoable(`moved to ${to.name}`, () => put(was));
+  const was = rs.map((r) => [r, (r.workspace === undefined ? readFiled()[r.id] : r.workspace) ?? ""] as const);
+  for (const r of rs) put(r, to.id);
+  undoable(`moved to ${to.name}`, () => was.forEach(([r, ws]) => put(r, ws)), rs.length);
 }
 
 /** What a dragged recording carries: without data some engines start no drag of a plain element. */
@@ -165,7 +167,7 @@ function RecordingActions({ r, onThrowAway, streams, moveTo }: { r: LocalRecordi
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 {moveTo.map((p) => (
-                  <DropdownMenuItem key={p.id} onSelect={() => moveRecording(r, p)}>
+                  <DropdownMenuItem key={p.id} onSelect={() => moveRecordings([r], p)}>
                     <Dot p={p} /> {p.name}
                   </DropdownMenuItem>
                 ))}
@@ -204,7 +206,7 @@ export default function ScreenRecorderPage() {
     .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt))
     .slice(0, 12);
 
-  const throwAway = (r: LocalRecording) => void throwAwayRecording(r);
+  const throwAway = (r: LocalRecording) => void throwAwayRecordings([r]);
   const [view, setView] = useBrowseView("recorder");
   const [find, setFind] = useState("");
   const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORTS));
@@ -228,7 +230,7 @@ export default function ScreenRecorderPage() {
   const [over, setOver] = useState<string | null>(null);
   const dropOn = (e: DragEvent, p: WorkshopProject) => {
     e.preventDefault();
-    if (dragging) moveRecording(dragging, p);
+    if (dragging) moveRecordings(carried(dragging), p);
     setDragging(null); // the card leaves this list, so its dragend may not come
     setOver(null);
   };
@@ -253,6 +255,16 @@ export default function ScreenRecorderPage() {
   const listed = here
     .filter((r) => matches(find, title(r), r.name))
     .sort((a, b) => (sort === "name" ? byName({ name: title(a) }, { name: title(b) }) : 0));
+
+  // several picked at once, as in the Media Library (library/Selection.tsx): ⌘-click, Shift-click a run, ⌘A all shown
+  const picks = usePicks(`${current ?? ""}|${find}`, listed.map((r) => r.id));
+  const chosen = listed.filter((r) => picks.picked.has(r.id));
+  const pickAll = () => picks.set(listed.map((r) => r.id));
+  useSelectAll(pickAll);
+  useEscapeSteps([() => !!chosen.length && (picks.clear(), true)]);
+  // a picked one dragged takes the other picked ones with it
+  const carried = (r: LocalRecording) => (picks.picked.has(r.id) && chosen.length > 1 ? chosen : [r]);
+  const moveChosenTo = projects.filter((p) => chosen.some((r) => wsOf(r) !== p.id));
 
   return (
     <div className="flex min-h-dvh flex-col bg-zinc-950 text-zinc-100">
@@ -296,6 +308,60 @@ export default function ScreenRecorderPage() {
                 <Dot p={p} /> {p.name}
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {chosen.length > 0 && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-4">
+          <div
+            data-keep-picked
+            role="toolbar"
+            aria-label="Selected recordings"
+            className="pointer-events-auto flex max-w-full items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950/95 p-1.5 pl-3.5 text-sm text-zinc-100 shadow-2xl"
+          >
+            <span className="mr-1 shrink-0 tabular-nums text-zinc-300">{chosen.length} selected</span>
+            {chosen.length < listed.length && (
+              <Button size="sm" variant="ghost" className="h-8 gap-1.5 px-2.5" title="Select all (⌘A)" onClick={pickAll}>
+                <CheckCheck /> <span className="hidden sm:inline">Select all</span>
+              </Button>
+            )}
+            {moveChosenTo.length > 0 && (
+              // not modal, as the Media Library's bar: a modal menu's lock on the page can outlive it
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <Button size="sm" className="h-8 gap-1.5 bg-violet-600 px-2.5 text-white hover:bg-violet-500" title="Move to workspace">
+                    <FolderInput /> <span className="hidden sm:inline">Move to workspace</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="center" side="top" className="max-h-80 w-56 overflow-y-auto">
+                  {moveChosenTo.map((p) => (
+                    <DropdownMenuItem
+                      key={p.id}
+                      onSelect={() => {
+                        moveRecordings(chosen, p);
+                        picks.clear();
+                      }}
+                    >
+                      <Dot p={p} /> {p.name}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 gap-1.5 px-2.5 text-red-400 hover:text-red-300"
+              title="Throw away (to the Trash)"
+              aria-label="Throw away"
+              onClick={() => void throwAwayRecordings(chosen).then((gone) => gone && picks.clear())}
+            >
+              <Trash2 />
+            </Button>
+            <button type="button" aria-label="Clear selection" title="Clear selection (Esc)" onClick={picks.clear} className="rounded-md p-2 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200">
+              <X className="h-4 w-4" />
+            </button>
           </div>
         </div>
       )}
@@ -363,7 +429,8 @@ export default function ScreenRecorderPage() {
               {view === "list" ? (
                 <div className="flex flex-col gap-1.5">
                   {listed.map((r) => (
-                    <div key={r.id} {...drags(r)} className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/50 py-1.5 pl-1.5 pr-2 transition-colors hover:border-violet-500/50">
+                    <ClipPick key={r.id} row picked={picks.picked.has(r.id)} onPick={(range) => picks.pick(r.id, range)}>
+                    <div {...drags(r)} className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/50 py-1.5 pl-1.5 pr-2 transition-colors hover:border-violet-500/50">
                       <Link to={`/record/${r.id}`} className="flex min-w-0 flex-1 items-center gap-3">
                         <span className="relative block h-10 w-16 shrink-0 overflow-hidden rounded bg-black">
                           <LocalThumb id={r.id} />
@@ -380,12 +447,14 @@ export default function ScreenRecorderPage() {
                       </Link>
                       <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo(r)} />
                     </div>
+                    </ClipPick>
                   ))}
                 </div>
               ) : (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 {listed.map((r) => (
-                  <div key={r.id} {...drags(r)} className="group relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-violet-500/60">
+                  <ClipPick key={r.id} picked={picks.picked.has(r.id)} onPick={(range) => picks.pick(r.id, range)}>
+                  <div {...drags(r)} className="group relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-violet-500/60">
                     <Link to={`/record/${r.id}`} className="relative block aspect-video bg-black">
                       <LocalThumb id={r.id} />
                       <span className="absolute bottom-2 right-2 rounded bg-black/70 px-1.5 py-0.5 text-[11px] tabular-nums text-white">
@@ -404,6 +473,7 @@ export default function ScreenRecorderPage() {
                       <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo(r)} />
                     </div>
                   </div>
+                  </ClipPick>
                 ))}
               </div>
               )}
