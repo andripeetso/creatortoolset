@@ -4,7 +4,7 @@ import { resolveEditPolicy, type EditPolicy } from "../../../contracts/editor-po
 import { wordBudget, wordCount } from "../../../contracts/reading";
 import { parseJsonObject } from "../../lib/instagram/vision";
 import { KEEP_PRIVATE } from "../../lib/workshop/prompt";
-import { CARD_TEXT_MAX, ERROR_MAX, MAX_CARD_SECONDS, MIN_CARD_SECONDS, PLAN_MAX_CARDS, SCRIPT_MAX, type PlannedCard } from "./state";
+import { CARD_TEXT_MAX, ERROR_MAX, MAX_CARD_SECONDS, MIN_CARD_SECONDS, MAX_CARDS, SCRIPT_MAX, type PlannedCard } from "./state";
 
 /**
  * The questions the card step asks the person's AI (plan, make, look, and a fix when a script threw), and how each
@@ -77,7 +77,7 @@ const PLAN = (policy: EditPolicy, style: CardVisualStyle) => {
   return `You pick the moments of ${kind} that get an animated graphic or card: words or visual emphasis on screen while the speaker's voice or audio goes on. You are given the video's lines as spoken, in order, and the look the author wants, in the author's own words.
 ${STYLE_GUIDE[style]}
 
-Pick at most ${PLAN_MAX_CARDS} of the lines marked *, the ones where on-screen graphics or words help a viewer most. Fewer is fine, and none is fine. For each, write the card's words: no more words than its line allows (a viewer reads them while the card holds), at most ${CARD_TEXT_MAX} characters, the speaker's own point in the speaker's own words. ${KEEP_PRIVATE}
+Pick the lines marked * where on-screen graphics or words help a viewer most: as many as the video needs, up to the ${MAX_CARDS} one version can carry, and none is fine. For each, write the card's words: no more words than its line allows (a viewer reads them while the card holds), at most ${CARD_TEXT_MAX} characters, the speaker's own point in the speaker's own words. ${KEEP_PRIVATE}
 
 Answer with JSON only, in this shape:
 {"cards":[{"line":2,"text":"the card's words"}]}`;
@@ -111,7 +111,7 @@ export function planPrompt(i: {
   };
 }
 
-/** The plan's cards, checked: a line that can carry one, in no more words than its seconds can be read in, each line once, words cut to the cap, at most PLAN_MAX_CARDS. */
+/** The plan's cards, checked: a line that can carry one, in no more words than its seconds can be read in, each line once, words cut to the cap, at most MAX_CARDS. */
 export function parsePlan(text: string, lines: PlanLine[]): { line: number; text: string; whole?: true }[] {
   let o: Record<string, unknown> = {};
   try {
@@ -128,7 +128,7 @@ export function parsePlan(text: string, lines: PlanLine[]): { line: number; text
     const words = said.slice(0, CARD_TEXT_MAX).trim();
     const l = lines.find((x) => x.n === line && (whole ? x.whole > 0 : x.ok));
     if (!words || !l || wordCount(said) > wordBudget(Math.min(MAX_CARD_SECONDS, whole ? l.whole : l.seconds)) || out.some((x) => x.line === line)) continue;
-    if (out.push({ line, text: words, ...(whole ? { whole: true as const } : {}) }) === PLAN_MAX_CARDS) break;
+    if (out.push({ line, text: words, ...(whole ? { whole: true as const } : {}) }) === MAX_CARDS) break;
   }
   return out;
 }

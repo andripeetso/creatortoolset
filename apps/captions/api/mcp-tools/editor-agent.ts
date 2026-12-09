@@ -340,8 +340,8 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   }
   // the route's view carries the notes, which the shared Edit type leaves out
   const notes = (e as Edit & { feedback?: EditFeedback[] }).feedback ?? [];
-  out.push(notes.length ? `Notes (${notes.length}${notes.length > 20 ? `, showing last 20 of ${notes.length}` : ""}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
-  notes.slice(-20).forEach((f, i, all) => out.push(`- "${f.text}"${i === all.length - 1 ? "   <- newest" : ""}`));
+  out.push(notes.length ? `Notes (${notes.length}, the newest last; each one is a checklist to go through):` : "Notes: none yet.");
+  notes.forEach((f, i, all) => out.push(`- "${f.text}"${i === all.length - 1 ? "   <- newest" : ""}`));
   const last = (d?.notes as string[] | undefined)?.at(-1);
   if (last) out.push(`Last change to ${draft}: ${last}`);
   const v = d?.view as TimelineView | undefined;

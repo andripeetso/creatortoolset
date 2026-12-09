@@ -40,7 +40,7 @@ const { localFiles, renderPreview } = await import("../preview");
 const { addFeedback, editDir, readDraft, readEdit, saveDraft, saveEdit, saveStep } = await import("../store");
 const { emptyTracks } = await import("../timeline");
 const { tick } = await import("../worker");
-const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, PLAN_MAX_CARDS, SCRIPT_MAX, notesKeyOf, readCardCues, readCards, saveCards, sheetFile } = await import("./state");
+const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR_MAX, MAX_CALLS, MAX_CARDS, MAX_DRAWS, SCRIPT_MAX, notesKeyOf, readCardCues, readCards, saveCards, sheetFile } = await import("./state");
 const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
 const { cardsDraw, scriptThrew, scriptTimedOut } = await import("./device");
@@ -982,11 +982,11 @@ describe("where a card goes", () => {
 });
 
 describe.skipIf(rootReplaced)("the caps", () => {
-  it("caps planned cards at PLAN_MAX_CARDS and characters at CARD_TEXT_MAX, whatever the AI answers", () => {
+  it("caps planned cards at MAX_CARDS and characters at CARD_TEXT_MAX, whatever the AI answers", () => {
     const lines = Array.from({ length: MAX_CARDS + 4 }, (_, k) => ({ n: k + 1, text: `Line ${k + 1}`, ok: k !== 3, seconds: k === 3 ? 0 : 2.4, whole: 3 }));
     const picked = parsePlan(JSON.stringify({ cards: [{ line: 4, text: "no room there" }, { line: 1, text: "w".repeat(CARD_TEXT_MAX + 20) }, { line: 1, text: "twice" }, { line: 99, text: "no such line" }, ...lines.slice(1).map((l) => ({ line: l.n, text: `Card ${l.n}` }))] }), lines);
-    expect(picked).toHaveLength(PLAN_MAX_CARDS);
-    expect(picked.map((c) => c.line)).toEqual(lines.filter((l) => l.ok).slice(0, PLAN_MAX_CARDS).map((l) => l.n));
+    expect(picked).toHaveLength(MAX_CARDS);
+    expect(picked.map((c) => c.line)).toEqual(lines.filter((l) => l.ok).slice(0, MAX_CARDS).map((l) => l.n));
     expect(picked[0]!.text).toHaveLength(CARD_TEXT_MAX);
     expect(() => parsePlan("no JSON here", lines)).toThrow();
   });

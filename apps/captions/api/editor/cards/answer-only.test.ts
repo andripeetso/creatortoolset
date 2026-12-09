@@ -191,8 +191,8 @@ describe("what the questions are made of", () => {
   it("the plan, make and look questions are the ones origin/main asked before the fix call came, character for character", () => {
     const [plan, make, withPictures, look] = CALLS;
     const sent = [plan, make, withPictures, look].map((c) => c.prompt);
-    // re-pinned 2026-12-07 for Closed-First T4 card.cue(at, kind, label) animation cue-sync instructions
-    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("742526e2fc2bb13efe386d5b1c3e19547bd46a4be692989bca121c793939b397");
+    // re-pinned 2026-12-08: the plan question no longer says "at most 12"; it picks as many cards as the video needs
+    expect(createHash("sha256").update(JSON.stringify(sent)).digest("hex")).toBe("99c8f9a6d9b0a7fc0be38bb7e4bb791d6a6f4d5297e95ad3fcd3ed9c67f8ca55");
   });
 
   it("installed packs' text reaches the plan alone: the make, the look and the fix call take no text but the app's and the person's", () => {

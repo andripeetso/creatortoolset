@@ -301,8 +301,11 @@ describe("AI-directed B-roll (broll-ai)", () => {
       clips: [
         { id: "v_pup", title: "Puppy Floor", w: 1080, h: 1920, durS: 8, tags: "puppy", description: "Floor play", stretches: ["1-5s [a4]: energetic roll"], clean: true },
       ],
+      inAll: 340,
       hints: new Map(),
     });
+    // the list is a part of what the edit can use, and says so
+    expect(user).toContain("Candidate clips (1 of the 340 this edit can use");
     expect(system).toMatch(/visual rhythm and momentum/i);
     expect(user).toMatch(/W1 \([\d.]+-[\d.]+s, [\d.]+s, hook\)/);
     expect(user).toContain("[a4]: energetic roll");

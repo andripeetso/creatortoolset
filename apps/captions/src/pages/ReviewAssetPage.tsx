@@ -175,6 +175,8 @@ export default function ReviewAssetPage() {
   // a version picked here wins until the link itself changes
   const [picked, setPicked] = useState<{ n: number; search: string } | null>(null);
   const pickedN = picked?.search === params.toString() ? picked.n : Number(params.get("v")) || null;
+  // the words being typed stay through a switch of version (the screen below is made again per version), not onto another video
+  const [typed, setTyped] = useState({ base, text: "" });
 
   const load = useCallback(
     () =>
@@ -222,6 +224,8 @@ export default function ReviewAssetPage() {
       faceAt={params.get("face") === null ? null : Number(params.get("face"))}
       pickVersion={(n) => setPicked({ n, search: params.toString() })}
       reload={load}
+      text={typed.base === base ? typed.text : ""}
+      setText={(text) => setTyped({ base, text })}
     />
   );
 }
@@ -237,6 +241,8 @@ function Review({
   faceAt,
   pickVersion,
   reload,
+  text,
+  setText,
 }: {
   view: ReviewView;
   setView: React.Dispatch<React.SetStateAction<ReviewView | null>>;
@@ -248,6 +254,9 @@ function Review({
   faceAt?: number | null;
   pickVersion: (n: number) => void;
   reload: () => Promise<void>;
+  /** The comment being typed, kept by the page. */
+  text: string;
+  setText: (text: string) => void;
 }) {
   const { asset, manage } = view;
   const navigate = useNavigate();
@@ -330,7 +339,6 @@ function Review({
   });
 
   // ---- composer ----
-  const [text, setText] = useState("");
   // a plug-in that writes a placeholder's words reads what is typed here
   useEffect(() => bridge.setComposerText(text), [bridge, text]);
   const plugged = bridge.payload() !== undefined;

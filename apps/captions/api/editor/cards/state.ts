@@ -18,8 +18,6 @@ import { editDir } from "../store";
 
 /** Cards a version gets at most (c1..c24; matches Mac CardSheet.maxCards). */
 export const MAX_CARDS = 24;
-/** Cards an automatic plan call picks at most (keeps auto-planned edits restrained while explicit card_make gets full MAX_CARDS headroom). */
-export const PLAN_MAX_CARDS = 12;
 /** Characters on a card at most. */
 export const CARD_TEXT_MAX = 160;
 /** Characters in a card's per-card creative direction note at most. */

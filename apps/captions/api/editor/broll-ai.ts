@@ -39,8 +39,6 @@ import { styleBlock } from "./styles";
  */
 
 const LABEL = "Editor B-roll";
-/** Maximum unique candidate clips sent to the director prompt. */
-const MAX_CLIPS = 60;
 /** Top ranked clips collected per window before deduplicating. */
 const PER_WINDOW = 8;
 
@@ -113,6 +111,8 @@ export interface DirectBrollPromptInput {
   notes: EditMeta["feedback"];
   windows: BrollWindow[];
   clips: ClipCard[];
+  /** Clips the edit can use in all, when more than the candidates listed. */
+  inAll?: number;
   /** Per-window short list of candidate tags (e.g. ["C1", "C4"]) from lexical/vector ranking. */
   hints: Map<number, string[]>;
   /** Resolved edit policy controlling B-roll strategy and format awareness. */
@@ -135,7 +135,7 @@ Rules:
 3. For windows marked [look-away], the speaker's eyes leave the camera. Cover them with a fitting or neutral mood clip when one exists, but NEVER use a clip that contradicts what is being said — if every candidate contradicts the line, return null.
 4. Match exact subject, age group, setting, and tone. Reject tutorial graphics/GIFs, wrong subject/age group, or off-topic scenes.
 5. Respect orientation: strongly prefer clips whose orientation matches the timeline (portrait for vertical, landscape for horizontal). Only pick a mismatched orientation if it is a clear visual match whose subject survives center-cropping without losing key detail.
-6. Edit for visual rhythm and momentum: open strong on [hook] windows (clear, active motion), match clip motion energy (a1..a5) to the spoken beat (energetic/list beats → higher action, emotional/core holds → calmer steady shots), alternate visual scale/setting across adjacent windows, and never repeat the same clip back-to-back.
+6. Edit for visual rhythm and momentum: open strong on [hook] windows (clear, active motion), match clip motion energy (a1..a5) to the spoken beat (energetic/list beats → higher action, emotional/core holds → calmer steady shots).
 7. Obey every user feedback note word for word — they override defaults.
 
 Answer with JSON only:
@@ -149,7 +149,7 @@ Rules:
 1. Default to leaving V1 uncovered. Returning {"picks": []} is completely valid and encouraged when V1 is already visually strong or when no candidate clip genuinely elevates the moment. NEVER carpet-bomb or force cutaways on a fixed cadence.
 2. NEVER cover visual jokes, physical gags, reveals, demonstrations, expressive reactions, or key action happening on V1. Read the "Primary footage on V1" list carefully before placing any cutaway over that time range.
 3. Understand negation, contrast, and problem vs. solution. Never place a clip that contradicts what is being said.
-4. Match exact subject, setting, tone, and orientation (prefer clips matching the timeline orientation). Never overlap picks and never repeat the same clip back-to-back.
+4. Match exact subject, setting, tone, and orientation (prefer clips matching the timeline orientation). Never overlap picks.
 5. Keep each sparse cutaway purposeful (typically 1.5–5.0s unless the brief/style calls for a longer illustrative hold) and obey every user feedback note word for word.
 
 Answer with JSON only:
@@ -216,7 +216,6 @@ export function loadV1ShotContext(tl: Timeline): V1ShotContext[] {
 
 function formatV1ShotLines(shots: V1ShotContext[]): string {
   return shots
-    .slice(0, 40)
     .map((s, idx) => {
       const desc = s.description ? ` — ${s.description}` : "";
       const vis = s.stretches.length ? ` | on screen: ${s.stretches.join("; ")}` : "";
@@ -275,13 +274,13 @@ export function brollDirectorPrompt(i: DirectBrollPromptInput): { system: string
           text: w.said || w.line,
         }));
     if (beats.length) {
-      const beatLines = beats.slice(0, 60).map((b) => {
+      const beatLines = beats.map((b) => {
         const span = b.endS !== undefined ? `${b.atS.toFixed(1)}-${b.endS.toFixed(1)}s` : `${b.atS.toFixed(1)}s`;
         return `[${span}] ${JSON.stringify(b.text.slice(0, 220))}`;
       });
       parts.push(`Timeline spoken beats (${beats.length}):\n${beatLines.join("\n")}`);
     }
-    parts.push(`Candidate clips (${i.clips.length}):\n${formatClipLines(i.clips, tlOrient)}`);
+    parts.push(`Candidate clips (${i.clips.length}${(i.inAll ?? 0) > i.clips.length ? ` of the ${i.inAll} this edit can use: the closest to what is said` : ""}):\n${formatClipLines(i.clips, tlOrient)}`);
     return { system: BROLL_SPARSE_SYSTEM, user: parts.join("\n\n") };
   }
 
@@ -297,7 +296,7 @@ export function brollDirectorPrompt(i: DirectBrollPromptInput): { system: string
     return `W${w.index} (${a}-${b}s, ${durNum.toFixed(1)}s${flags ? `, ${flags}` : ""}): says ${JSON.stringify((w.said || w.line).slice(0, 220))}${lineExtra}${hintExtra}`;
   });
   parts.push(`Windows (${i.windows.length}):\n${winLines.join("\n")}`);
-  parts.push(`Candidate clips (${i.clips.length}):\n${formatClipLines(i.clips, tlOrient)}`);
+  parts.push(`Candidate clips (${i.clips.length}${(i.inAll ?? 0) > i.clips.length ? ` of the ${i.inAll} this edit can use: the closest to what is said` : ""}):\n${formatClipLines(i.clips, tlOrient)}`);
 
   return { system: BROLL_DIRECTOR_SYSTEM, user: parts.join("\n\n") };
 }
@@ -457,7 +456,7 @@ function loadClipCards(clips: TimelineSource[], quality?: ReadonlyMap<string, Cl
   });
 }
 
-/** Shortlists up to MAX_CLIPS unique candidate clips across all windows + topic, preferring clean and orientation-matched clips. */
+/** Shortlists the unique candidate clips closest to each window + topic (as many as the windows ask for), preferring clean and orientation-matched clips. */
 function shortlistClips(
   tl: Timeline,
   pool: TimelineSource[],
@@ -473,7 +472,7 @@ function shortlistClips(
   const pickedIds: string[] = [];
   const seen = new Set<string>();
   const add = (id: string) => {
-    if (seen.has(id) || pickedIds.length >= MAX_CLIPS || !byId.has(id)) return false;
+    if (seen.has(id) || !byId.has(id)) return false;
     seen.add(id);
     pickedIds.push(id);
     return true;
@@ -488,13 +487,12 @@ function shortlistClips(
     for (const id of top) add(id);
   }
   for (const q of extraQueries) {
-    if (pickedIds.length >= MAX_CLIPS) break;
     if (!q.trim()) continue;
     const ranked = rank(q).filter((id) => byId.has(id));
     const clean = ranked.filter(isClean);
     for (const id of (clean.length ? clean : ranked).slice(0, 6)) add(id);
   }
-  if (topic && pickedIds.length < MAX_CLIPS) {
+  if (topic) {
     const topicHits = rank(topic).filter((id) => byId.has(id) && isClean(id));
     for (const id of topicHits.slice(0, 14)) add(id);
   }
@@ -504,7 +502,7 @@ function shortlistClips(
       .filter((c) => !seen.has(c.versionId))
       .sort((a, b) => Number(isClean(b.versionId)) - Number(isClean(a.versionId)) || Number(sameSide(b)) - Number(sameSide(a)));
     for (const c of rest) {
-      if (pickedIds.length >= Math.min(24, MAX_CLIPS)) break;
+      if (pickedIds.length >= 24) break;
       add(c.versionId);
     }
   }
@@ -746,6 +744,7 @@ export async function directBroll(args: {
       notes: edit.feedback,
       windows: collected?.windows ?? [],
       clips: cards,
+      inAll: uniqueClips(pool).clips.length,
       hints,
       policy,
       v1Shots,
@@ -791,6 +790,7 @@ export async function directBroll(args: {
     notes: edit.feedback,
     windows,
     clips: cards,
+    inAll: uniqueClips(pool).clips.length,
     hints,
     policy,
   });

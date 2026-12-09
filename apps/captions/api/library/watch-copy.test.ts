@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -55,6 +55,13 @@ describe("copying a folder into the library folder", () => {
     expect(await copyInto(card, footage, src, size)).toBe(copy);
     expect(readFileSync(src, "utf-8")).toBe("tiny acrobatics jump"); // the original is never touched
     rmSync(path.join(footage, "Card 1"), { recursive: true });
+  });
+
+  it("copies nothing when the folder to copy into is gone (its disk is out), and does not make it again", async () => {
+    const src = path.join(card, "Day 2", "Jump.mp4");
+    const gone = path.join(footage, "Disk that is out");
+    await expect(copyInto(card, gone, src, statSync(src).size)).rejects.toThrow("isn't connected");
+    expect(existsSync(gone)).toBe(false);
   });
 
   it("refuses a copy into the folder itself, and a folder already in the library folder", async () => {
