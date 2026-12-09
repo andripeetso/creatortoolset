@@ -658,6 +658,19 @@ export async function openComments(
   return { at, tl: filed.timeline, open, all, ...(handAlreadyApplied ? { handAlreadyApplied: true } : {}) };
 }
 
+/**
+ * The open comments of one Review version that carry the person's own hand timeline edits, oldest first: what an AI
+ * tool's cut of that version makes with its own edits (routes.ts /cut), as Revise makes them.
+ */
+export async function openHandEdits(at: { assetId: string; n: number }): Promise<ReviseComment[]> {
+  const all = await readComments(at.assetId);
+  return all
+    .filter((x) => x.version === at.n && !x.parentId && !x.resolved)
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .map((x) => reviseComment(x, all))
+    .filter((cm) => cm.edits.length);
+}
+
 export interface SymbolicCommentInput {
   id?: string;
   /** Seconds into the version (`ReviseComment.t` / `ReviewComment.t`). */

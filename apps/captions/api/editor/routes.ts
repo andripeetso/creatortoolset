@@ -52,7 +52,7 @@ import {
   reframeTimeline,
   type AudioMixPreset,
 } from "./intent";
-import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
+import { applyCommentEdits, AUTHOR, canonicalReviseHash, compileSymbolicDeltas, formatSymbolicDeltasPrompt, mergeEditLists, openComments, openHandEdits, readReviewTimelineView, remapPendingComments, reviseComment, reviseImages, reviseReqPath, symbolicRevisePrompt, wordsFor, type SymbolicCommentInput, type SymbolicReviseRequest } from "./revise";
 import { writeJsonAtomic } from "../lib/write-json";
 import { lookAt, LOOK_MAX } from "./look";
 import { makeSfx, SfxError } from "./sfx-make";
@@ -1700,6 +1700,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     const inReview = b.asset !== undefined || b.n !== undefined;
     let base = d.timeline;
     let on = "";
+    let filedAt: { assetId: string; n: number } | null = null;
     if (inReview) {
       const at = readStep(r.e.id, "review")?.[name];
       if (!at || at.assetId !== b.asset || at.n !== b.n) return bad("A newer version of this cut is in Review: make your edits on that one", "conflict");
@@ -1707,13 +1708,17 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       if (!filed || filed.variant !== name) return bad("This version was filed before its timeline could be edited: file the cut in Review again first", "conflict");
       base = filed.timeline;
       on = ` on version ${at.n}`;
+      filedAt = at;
     }
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return bad("This version is still being made", "conflict");
     // changed since it was filed (a save whose render failed or was stopped): a cut into the filed one would drop that change (revise.ts openComments)
     if (inReview && JSON.stringify(base) !== JSON.stringify(d.timeline)) return bad("This version changed since it was filed in Review: file it in Review again first", "conflict");
     const edits = cleanEdits(b.edits);
-    if (!edits.length && (!render || inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
+    // the person's own hand edits, left on this version's open Review comments: an AI tool's cut of it makes them with
+    // its own (both are made on the filed cut), as Revise does. Without this the next version loses them
+    const hand = filedAt && viaTool(c) ? await openHandEdits(filedAt) : [];
+    if (!edits.length && !hand.length && (!render || inReview || filedAs(r.e.id, name, d.timeline))) return bad("There are no timeline edits to make", "invalid");
     const added = await libraryClips(r.user, r.e.workspaceId, b.sources);
     if (typeof added === "string") return bad(added, "invalid");
     if (expected.rev !== undefined && !edits.length) {
@@ -1721,7 +1726,8 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       if (curRev !== expected.rev) return versionConflict(c, new VersionConflictError(curRev));
     }
     let sanitizeNotes: string[] = [];
-    if (edits.length) {
+    let handNotes: string[] = [];
+    if (edits.length || hand.length) {
       const baseWithAdded = { ...base, sources: { ...base.sources, ...added } };
       let effectiveEdits = edits;
       if (viaTool(c)) {
@@ -1729,21 +1735,40 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
         effectiveEdits = sanitized.edits;
         sanitizeNotes = sanitized.notes;
       }
+      // each comment's hand edits whole or left out whole, the ones left out said so
+      const kept = hand.length ? applyCommentEdits(baseWithAdded, hand) : null;
+      const theirs = kept?.changed ? kept.edits : [];
+      const theirOwn = theirs.length ? describeEdits(theirs, base.fps) : "";
+      if (!effectiveEdits.length && !theirs.length) return bad(`The user's own timeline edits could not be made: ${kept?.unapplied.map((u) => u.error).join(". ") || "none are left"}`, "invalid");
       let timeline;
       try {
-        timeline = applyEdits(baseWithAdded, effectiveEdits);
+        timeline = applyEdits(baseWithAdded, theirs.length ? mergeEditLists(theirs, effectiveEdits) : effectiveEdits);
       } catch (e) {
-        if (e instanceof EditRefused) return bad(e.message, "invalid");
+        if (e instanceof EditRefused) return bad(theirs.length ? `${e.message} (this cut also makes the user's own timeline edits from Review: ${theirOwn})` : e.message, "invalid");
         throw e;
       }
       const count = `${effectiveEdits.length} timeline edit${effectiveEdits.length === 1 ? "" : "s"}`;
+      const mine = effectiveEdits.length ? `${count}${on} (${describeEdits(effectiveEdits, base.fps)})` : "";
+      const their = theirs.length ? `the user's own ${theirs.length} from Review${effectiveEdits.length ? "" : on}, as they made them (${theirOwn})` : "";
       try {
-        await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${count}${on} (${describeEdits(effectiveEdits, base.fps)})`, expected.rev);
+        await saveCutDraft(c, r, name, d, timeline, `${inReview ? "in Review" : "on the timeline"}: ${[mine, their].filter(Boolean).join(", with ")}`, expected.rev);
       } catch (err) {
         if (err instanceof VersionConflictError) return versionConflict(c, err);
         throw err;
       }
       await syncCardsAfterCut(r.e.id, name, timeline);
+      if (kept && filedAt) {
+        // a comment that was only its edits is done; one with words too stays open for its answer
+        const onlyEdits = (id: string) => hand.some((h) => h.id === id && !(h.text || h.drawn || h.refs > 0 || h.replies.length));
+        await answerComments(filedAt.assetId, filedAt.n, AUTHOR, [
+          ...kept.appliedComments.map((id) => ({ id, reply: "Made your timeline edits. In the next version.", resolve: onlyEdits(id) })),
+          ...kept.unapplied.map((u) => ({ id: u.comment, reply: `Not done: ${u.error}. This stays open.`, resolve: false })),
+        ]);
+        handNotes = [
+          ...(theirs.length ? [`Made with this cut, as the user made them by hand in Review: ${theirOwn}. Do not make them again.`] : []),
+          ...kept.unapplied.map((u) => `The user's timeline edits on comment ${u.comment} could not be made (${u.error.replace(/[\r\n]+/g, " ").trim()}): it stays open.`),
+        ];
+      }
       const addedIds = Object.keys(added);
       if (addedIds.length) {
         const updated = await serialFor(r.e.id, async () => {
@@ -1769,7 +1794,9 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
       rev,
       ...(render ? {} : { staged: true }),
       ...(render && stageArg === true ? { stage: true } : {}),
-      ...(sanitizeNotes.length ? { sanitizeNotes, notes: [...view.notes, ...sanitizeNotes] } : {}),
+      ...(sanitizeNotes.length || handNotes.length ? { notes: [...view.notes, ...sanitizeNotes, ...handNotes] } : {}),
+      ...(sanitizeNotes.length ? { sanitizeNotes } : {}),
+      ...(handNotes.length ? { handNotes } : {}),
     });
   });
 });

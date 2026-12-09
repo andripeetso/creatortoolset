@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1144,6 +1144,38 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     // saveCutDraft created v1.r1.json, and markDraft rollback MUST NOT rotate a bogus v1.r2.json
     expect(revs).toEqual(["v1.r1.json"]);
     settle(rbId);
+  });
+
+  it("an AI tool's cut of a version in Review makes the person's own hand edits on its open comments with its own, once, and answers them", async () => {
+    const { id } = await json<{ id: string }>(create("maker", ["ver_a1"]));
+    const tl = sampleTl(150);
+    await saveDraft(id, "v1", { timeline: tl, notes: [] });
+    await saveStep(id, "review", { v1: { assetId: "rev_hand", n: 1 } });
+    await saveFiled(id, "rev_hand", 1, { variant: "v1", timeline: tl });
+    const file = path.join(dir, "review", "rev_hand", "comments.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const hand = (edit: object) => ({ "timeline-edits": { edits: [{ key: "V1:0", label: "Shot 1", ...edit }] } });
+    writeFileSync(file, JSON.stringify([
+      { id: "c1", version: 1, t: 0.5, text: "", author: "Maker", plugins: hand({ tail: -30 }), createdAt: 1000 },
+      { id: "c2", version: 1, t: 1, text: "And make it warmer", author: "Maker", plugins: hand({ head: -10 }), createdAt: 2000 },
+    ]));
+    const cut = (body: object) => call("maker", "POST", `/api/editor/${id}/drafts/v1/cut`, body);
+    const { innerCall } = await import("../auth");
+    const asTool = (body: object) => innerCall.run({ user: "maker" } as never, () => cut(body));
+    // the person's own cut in Review makes what it sends and nothing else: with no edits there is nothing to make
+    expect((await cut({ asset: "rev_hand", n: 1, edits: [], render: false })).status).toBe(400);
+
+    const made = await json<{ handNotes: string[]; notes: string[] }>(asTool({ asset: "rev_hand", n: 1, edits: [], render: false }));
+    expect(made.handNotes).toEqual([expect.stringMatching(/^Made with this cut, as the user made them by hand in Review: .*Do not make them again\.$/)]);
+    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(110);
+    expect(readDraft(id, "v1")!.notes.at(-1)).toContain("the user's own 1 from Review on version 1, as they made them");
+    const after = JSON.parse(readFileSync(file, "utf8")) as { id: string; parentId?: string; resolved?: boolean; text: string }[];
+    // the comment that was only its edits is done; the one with words too is answered and stays open
+    expect(after.filter((x) => !x.parentId).map((x) => [x.id, !!x.resolved])).toEqual([["c1", true], ["c2", false]]);
+    expect(after.filter((x) => x.parentId).map((x) => [x.parentId, x.text])).toEqual([["c1", "Made your timeline edits. In the next version."], ["c2", "Made your timeline edits. In the next version."]]);
+    // the draft has moved on from the filed cut: nothing of theirs is made a second time
+    expect((await asTool({ edits: [], render: false })).status).toBe(400);
+    expect(readDraft(id, "v1")!.timeline.tracks.V1.items[0]!.len).toBe(110);
   });
 
   it("PUT /timeline syncs CardsState when a V2 card clip is deleted and strips localPath for non-owner workspace members", async () => {

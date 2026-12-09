@@ -255,6 +255,7 @@ async function patch(
     sources: sources.map((id) => ({ key: id, name: after.sources[id]?.name ?? id })),
     changed,
     ...(Array.isArray(made.sanitizeNotes) && made.sanitizeNotes.length ? { sanitize_notes: made.sanitizeNotes } : {}),
+    ...(Array.isArray(made.handNotes) && made.handNotes.length ? { user_edits: made.handNotes } : {}),
     ...(!render ? { staged: true } : {}),
     ...(directorOff ? { director: false } : {}),
     note: !changed.length
@@ -483,7 +484,7 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       const own = open.filter(yours);
       if (own.length) {
         out.push(
-          `The user's own open comments on ${draft} v${p.n}, written in Review: they are the user's instructions for the next version, as much as anything said in the chat. Do each one or say which you leave and why, and resolve_comment each once it is done. Timeline edits in brackets are changes they made by hand in Review: the next version keeps each one as they made it (one from an earlier version: the same clip, found by its name).`,
+          `The user's own open comments on ${draft} v${p.n}, written in Review: they are the user's instructions for the next version, as much as anything said in the chat. Do each one or say which you leave and why, and resolve_comment each once it is done. Timeline edits in brackets are changes they made by hand in Review. Your first editor_patch on that version makes each one as they made it, with your own edits (with edits [], it makes just theirs), and says so: leave them out of yours, and patch before a card or a sound so those land on the cut as the user left it. One from an earlier version is yours to make: the same clip, found by its name.`,
         );
         for (const c of own) {
           out.push(`${head(c)}${said(c)}`);
@@ -1031,7 +1032,8 @@ export const editorAgentTools: ToolModule = {
       const stagedSource = (beforeDraft.filed === null || !p) && !!beforeDraft.view;
       if (!stagedSource && !p) previewOf(e, draft);
       const view = stagedSource ? beforeDraft.view! : await ctx.json<TimelineView>(`/api/review/assets/${p!.assetId}/v/${p!.n}/timeline`);
-      const edits = patchEditsOf(a.edits, view.tracks.flatMap((t) => t.items));
+      // no edits of its own: the cut then makes just the user's own hand edits from Review (the server refuses when there are none)
+      const edits = Array.isArray(a.edits) && !a.edits.length ? [] : patchEditsOf(a.edits, view.tracks.flatMap((t) => t.items));
       const existingSources = beforeDraft.timeline?.sources ?? {};
       const autoSources = edits.flatMap((ed) => [ed.add?.src, ed.take?.src]).filter((s): s is string => !!s && !(s in existingSources));
       const sources = [...new Set([...sourceIds(a.sources), ...autoSources])];
