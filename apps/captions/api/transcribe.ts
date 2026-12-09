@@ -681,9 +681,6 @@ export async function transcribeWav(
 }
 
 /**
- * Streams a WAV file on disk into Deepgram in bounded 45s overlapping windows so files > 100 MB (hours of audio)
- * never need to be held wholly in memory. Falls back to `transcribeWav` for short or non-WAV audio files.
-/**
  * A Video Note's, a guide's or a Content Analyzer post's sound, written by the engine Settings → AI → Voice gives
  * transcripts (speechFor), as the Media Library's are: a model on the person's own computers, their OpenAI key, else
  * Deepgram (transcribeWav). Computers that cannot write it now leave it to a key the person has.
@@ -700,6 +697,9 @@ export async function transcribeAsSet(audio: Uint8Array | ArrayBuffer, user: Ses
   return transcribeWav(audio, user, opts);
 }
 
+/**
+ * Streams a WAV file on disk into Deepgram in bounded 45s overlapping windows so files > 100 MB (hours of audio)
+ * never need to be held wholly in memory. Falls back to `transcribeWav` for short or non-WAV audio files.
  */
 export async function transcribeWavFile(
   filePath: string,
