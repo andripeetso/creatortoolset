@@ -112,7 +112,7 @@ export const workspaceOf = (r: Pick<LocalRecording, "id" | "workspace">, filed: 
 };
 
 /** Moves recordings to another workspace (the Mac app writes it in each one's folder; an older app leaves it to the page), with one Undo for all. */
-function moveRecordings(rs: LocalRecording[], to: WorkshopProject) {
+export function moveRecordings(rs: LocalRecording[], to: Pick<WorkshopProject, "id" | "name">) {
   const put = (r: LocalRecording, ws: string) => {
     if (r.workspace === undefined) keepFiled(r.id, ws); // only an app that keeps none leaves it to the page
     tellRecorder(`workspace:${r.id}:${ws}`);
@@ -130,8 +130,9 @@ const Dot = ({ p }: { p: WorkshopProject }) => <span className={`h-2 w-2 shrink-
 const SORTS = ["recent", "name"] as const;
 const SORT_KEY = "recorder:sort";
 
-/** A recording's Throw away and More (send on, Move to workspace, Show in Finder): the same on its card and its row. */
-function RecordingActions({ r, onThrowAway, streams, moveTo }: { r: LocalRecording; onThrowAway: () => void; streams: boolean; moveTo: WorkshopProject[] }) {
+/** A recording's Throw away and More (send on, Move to workspace, Show in Finder): the same on its card and its row.
+ *  Throw away and Move to workspace take the other picked recordings along when this is one of them. */
+function RecordingActions({ r, onThrowAway, onMove, streams, moveTo }: { r: LocalRecording; onThrowAway: () => void; onMove: (to: WorkshopProject) => void; streams: boolean; moveTo: WorkshopProject[] }) {
   return (
     <>
       <button
@@ -167,7 +168,7 @@ function RecordingActions({ r, onThrowAway, streams, moveTo }: { r: LocalRecordi
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 {moveTo.map((p) => (
-                  <DropdownMenuItem key={p.id} onSelect={() => moveRecordings([r], p)}>
+                  <DropdownMenuItem key={p.id} onSelect={() => onMove(p)}>
                     <Dot p={p} /> {p.name}
                   </DropdownMenuItem>
                 ))}
@@ -206,7 +207,7 @@ export default function ScreenRecorderPage() {
     .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt))
     .slice(0, 12);
 
-  const throwAway = (r: LocalRecording) => void throwAwayRecordings([r]);
+  const throwAway = (r: LocalRecording) => void throwAwayRecordings(carried(r));
   const [view, setView] = useBrowseView("recorder");
   const [find, setFind] = useState("");
   const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORTS));
@@ -262,7 +263,7 @@ export default function ScreenRecorderPage() {
   const pickAll = () => picks.set(listed.map((r) => r.id));
   useSelectAll(pickAll);
   useEscapeSteps([() => !!chosen.length && (picks.clear(), true)]);
-  // a picked one dragged takes the other picked ones with it
+  // a picked one dragged, thrown away or moved takes the other picked ones with it
   const carried = (r: LocalRecording) => (picks.picked.has(r.id) && chosen.length > 1 ? chosen : [r]);
   const moveChosenTo = projects.filter((p) => chosen.some((r) => wsOf(r) !== p.id));
 
@@ -353,7 +354,9 @@ export default function ScreenRecorderPage() {
               size="sm"
               variant="ghost"
               className="h-8 gap-1.5 px-2.5 text-red-400 hover:text-red-300"
-              title="Throw away (to the Trash)"
+              // the app refuses each one while it uploads, with an alert of its own
+              disabled={phase === "uploading"}
+              title={phase === "uploading" ? "They can be thrown away when the upload is done" : "Throw away (to the Trash)"}
               aria-label="Throw away"
               onClick={() => void throwAwayRecordings(chosen).then((gone) => gone && picks.clear())}
             >
@@ -445,7 +448,7 @@ export default function ScreenRecorderPage() {
                         </span>
                         <span className="shrink-0 text-xs tabular-nums text-zinc-500">{duration(r.durationMs)}</span>
                       </Link>
-                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo(r)} />
+                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} onMove={(p) => moveRecordings(carried(r), p)} streams={streams} moveTo={moveTo(r)} />
                     </div>
                     </ClipPick>
                   ))}
@@ -470,7 +473,7 @@ export default function ScreenRecorderPage() {
                           {r.camera ? " · camera" : ""}
                         </div>
                       </Link>
-                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo(r)} />
+                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} onMove={(p) => moveRecordings(carried(r), p)} streams={streams} moveTo={moveTo(r)} />
                     </div>
                   </div>
                   </ClipPick>

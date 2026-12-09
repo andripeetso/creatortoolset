@@ -95,6 +95,28 @@ describe("a window opened for one workspace (?ws=)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("a reload does not put the window back in the workspace it has left; opening the address afresh does", async () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) });
+    vi.stubGlobal("location", { search: "?ws=tiny-homes" });
+    vi.stubGlobal("fetch", vi.fn(() => held().response));
+    const open = async (type: "navigate" | "reload") => {
+      vi.resetModules();
+      vi.stubGlobal("performance", { getEntriesByType: () => [{ type }] });
+      const m = await import("./workspace");
+      m.applyWorkspace({ currentProjectId: "tiny-acrobatics", projects }, false);
+      return m.useWorkspace;
+    };
+    const first = await open("navigate");
+    expect(first.getState().currentProjectId).toBe("tiny-homes");
+    first.getState().view("tiny-acrobatics");
+    expect((await open("reload")).getState().currentProjectId).toBe("tiny-acrobatics");
+    expect((await open("navigate")).getState().currentProjectId).toBe("tiny-homes");
+    // one it is still in comes back on a reload, as a phone's page does
+    expect((await open("reload")).getState().currentProjectId).toBe("tiny-homes");
+    vi.unstubAllGlobals();
+  });
+
   it("an id the account does not have is ignored", async () => {
     vi.resetModules();
     vi.stubGlobal("location", { search: "?ws=someone-elses" });

@@ -40,11 +40,35 @@ export const PROJECT_ACCOUNTS_KEY = "instagram/accounts?all";
 export const fetchWorkspace = async () => json<Workspace>(await fetch("/api/workshop/workspace"));
 const me = () => useAuth.getState().me?.username ?? null;
 
+/** sessionStorage: the workspace this window was opened for and has since left. The address still says `?ws=`, so a
+ *  reload would put the window back in it; opening the address afresh (the recorder's Edit again) asks for it anew. */
+const LEFT = "ct-ws-left";
 /**
  * A window opened for one workspace (`?ws=<id>`, as the phone app opens its pages) works in it, and the account's
  * current workspace, where every other device starts, stays as it is: until this window picks another itself.
  */
-let openedIn: string | null = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("ws");
+let openedIn = askedFor();
+function askedFor(): string | null {
+  if (typeof location === "undefined") return null;
+  const ws = new URLSearchParams(location.search).get("ws");
+  try {
+    const reloaded = (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type === "reload";
+    if (!reloaded) sessionStorage.removeItem(LEFT);
+    else if (ws && sessionStorage.getItem(LEFT) === ws) return null;
+  } catch {
+    // no storage: the address is taken as asked
+  }
+  return ws;
+}
+/** The window picks another workspace itself. */
+function leaveOpenedIn() {
+  try {
+    if (openedIn) sessionStorage.setItem(LEFT, openedIn);
+  } catch {
+    // no storage: a reload goes by the address again
+  }
+  openedIn = null;
+}
 /** The workspace this window was opened for, until it picks another itself (null: none). */
 export const openedFor = () => openedIn;
 
@@ -82,7 +106,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     // the switch shows at once and the server is told after: on a busy server the click used to look dead for seconds
     const before = get().currentProjectId;
     const asked = ++switches;
-    openedIn = null;
+    leaveOpenedIn();
     set({ currentProjectId: id });
     try {
       const ws = await json<Workspace>(
@@ -103,7 +127,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   view: (id) => {
     if (id === get().currentProjectId) return;
     ++switches;
-    openedIn = null;
+    leaveOpenedIn();
     set({ currentProjectId: id });
   },
   reset: () => set({ currentProjectId: null, projects: [], pluginsOff: {}, loaded: false }),

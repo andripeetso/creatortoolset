@@ -408,6 +408,8 @@ export function AssistantDock() {
   const firstShown = useRef(true);
   useEffect(() => {
     if (!chatMode || !wsLoaded) return;
+    // a run from before the chat on show changed follows nothing (the dev server runs a first effect twice)
+    if (useChatDrafts.getState().activeDraftId !== activeDraftId) return;
     if (leaving) {
       elsewhere.current = null;
       useChatDrafts.getState().startDraft({ workspaceId: wsNow, pagePath: null });

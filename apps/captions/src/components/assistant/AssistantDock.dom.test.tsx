@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
@@ -464,4 +464,22 @@ it("a window opened for one workspace keeps it in chat mode: another workspace's
   expect(useWorkspace.getState().currentProjectId).toBe("ws_here");
   const drafts = useChatDrafts.getState();
   expect(drafts.drafts.find((d) => d.id === drafts.activeDraftId)).toMatchObject({ workspaceId: "ws_here", pagePath: "/record/r1?ws=ws_here" });
+});
+
+it("never leaves it when a first effect runs twice (the dev server), with a new chat of another workspace open at load", async () => {
+  opened.ws = "ws_here";
+  useChatMode.setState({ on: true });
+  useWorkspace.setState({ projects: [{ id: "ws_here", name: "Tiny Acrobatics" }, { id: "ws_other", name: "Tiny Homes" }] as never, currentProjectId: "ws_here", loaded: true });
+  useChatDrafts.getState().startDraft({ workspaceId: "ws_other" });
+  vi.stubGlobal("fetch", async (url: string) => (String(url) === "/api/assistant/chats" ? Response.json({ chats: [] }) : new Response(null, { status: 404 })));
+  useAuth.setState({ me: { username: "admin", role: "admin" } as never });
+  const shown: (string | null)[] = [];
+  const stop = useWorkspace.subscribe((w) => void shown.push(w.currentProjectId));
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<StrictMode><MemoryRouter initialEntries={["/record/r1?ws=ws_here"]}><AssistantDock /></MemoryRouter></StrictMode>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 10))));
+
+  stop();
+  expect(useWorkspace.getState().currentProjectId).toBe("ws_here");
+  expect(shown).not.toContain("ws_other"); // not for a moment: a page of one workspace leaves when the window does
 });
