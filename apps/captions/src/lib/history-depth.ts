@@ -8,3 +8,10 @@ export function pageStep(idx: number, dir: -1 | 1): number {
   for (let i = idx + dir; i >= 0 && i <= historyDepth.deepest; i += dir) if (!historyDepth.modal.has(i)) return i - idx;
   return 0;
 }
+
+/** Where Back goes when the window has no page behind the one on show (the app opened right on it, as Edit on a new
+ *  recording does): up to its tool's own page (`tools`: every tool's address), and from there Home. Null at Home. */
+export function pageAbove(path: string, tools: readonly string[], home: string): string | null {
+  if (path === home) return null;
+  return tools.find((t) => path.startsWith(`${t.split("?")[0]}/`)) ?? home;
+}
