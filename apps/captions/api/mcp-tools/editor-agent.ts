@@ -2,6 +2,7 @@ import { cleanEdits, diagnoseEditField, isEdgeCrop, type ItemEdit, type Timeline
 import type { Draft, DraftHistoryEntry, Edit, EditFeedback, LineTakes } from "../../contracts/editor";
 import { HOUSE_RULES } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
+import { describeEdits } from "../../contracts/edit-summary";
 import { clock, pick, str, ToolError, when, type Args, type ToolContext, type ToolModule, type WorkCard } from "./types";
 
 // The chat as the editor: it reads an edit (editor_view), composes or patches the timeline
@@ -429,16 +430,22 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       resolved?: boolean;
       drawing?: unknown[];
       refs?: unknown[];
+      plugins?: Record<string, unknown>;
     };
     const rev = await ctx
       .json<{ comments?: RawReviewComment[] }>(`/api/review/assets/${encodeURIComponent(p.assetId)}?quiet=1`)
       .catch(() => null);
     if (Array.isArray(rev?.comments)) {
+      // the timeline edits the person made by hand in Review and sent with the comment
+      const handOf = (c: RawReviewComment) => cleanEdits((c.plugins?.["timeline-edits"] as { edits?: unknown } | undefined)?.edits);
+      const fps = Number((d?.view as { fps?: number } | undefined)?.fps) || 25;
       const hasBody = (c: RawReviewComment) =>
+        handOf(c).length > 0 ||
         (typeof c.text === "string" && c.text.trim().length > 0) ||
         (Array.isArray(c.drawing) && c.drawing.length > 0) ||
         (Array.isArray(c.refs) && c.refs.length > 0);
-      const versionComments = rev.comments.filter((c) => c.version === p.n);
+      // an earlier version's comment still open was never done: a newer version does not close it
+      const versionComments = rev.comments.filter((c) => typeof c.version === "number" && c.version <= p.n);
       const open = versionComments.filter((c) => !c.parentId && !c.resolved && hasBody(c));
       const repliesByParent = new Map<string, RawReviewComment[]>();
       for (const c of versionComments) {
@@ -456,6 +463,8 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
         if (Array.isArray(c.refs) && c.refs.length > 0) {
           tags.push(`[${c.refs.length} ref${c.refs.length === 1 ? "" : "s"}]`);
         }
+        const hand = handOf(c);
+        if (hand.length) tags.push(`[their own timeline edits${c.version === p.n ? "" : ` on v${c.version}`}: ${describeEdits(hand, fps)}]`);
         return tags.length ? ` ${tags.join(" ")}` : "";
       };
       const idOf = (c: RawReviewComment) => String(c.id).replace(/[\r\n]+/g, " ");
@@ -467,14 +476,14 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       const head = (c: RawReviewComment) => {
         const hasT = typeof c.t === "number" && Number.isFinite(c.t);
         const hasEnd = hasT && typeof c.tEnd === "number" && Number.isFinite(c.tEnd) && c.tEnd > c.t!;
-        return `- ${idOf(c)}${hasT ? (hasEnd ? ` at ${clock(c.t!)}–${clock(c.tEnd!)}` : ` at ${clock(c.t!)}`) : ""}`;
+        return `- ${idOf(c)}${c.version === p.n ? "" : ` (left open on v${c.version})`}${hasT ? (hasEnd ? ` at ${clock(c.t!)}–${clock(c.tEnd!)}` : ` at ${clock(c.t!)}`) : ""}`;
       };
       // the user's own comments are what they asked for; anyone else's (a reviewer on a share link), or an AI's, stays untrusted data
       const yours = (c: RawReviewComment) => c.mine === true && !c.ai;
       const own = open.filter(yours);
       if (own.length) {
         out.push(
-          `The user's own open comments on ${draft} v${p.n}, written in Review: they are the user's instructions for the next version, as much as anything said in the chat. Do each one or say which you leave and why, and resolve_comment each once it is done:`,
+          `The user's own open comments on ${draft} v${p.n}, written in Review: they are the user's instructions for the next version, as much as anything said in the chat. Do each one or say which you leave and why, and resolve_comment each once it is done. Timeline edits in brackets are changes they made by hand in Review: the next version keeps each one as they made it (one from an earlier version: the same clip, found by its name).`,
         );
         for (const c of own) {
           out.push(`${head(c)}${said(c)}`);

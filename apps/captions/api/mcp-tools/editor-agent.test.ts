@@ -1217,6 +1217,17 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     expect(theirs).toContain('- g1 at 0:40.00 ("guest"): "logo too big"');
     expect(own).not.toContain("swapped the clip"); // an AI's own note on the user's account is not their instruction
     expect(theirs).toContain('- a1 at 0:50.00 ("admin"): "AI: swapped the clip"');
+
+    // edits made by hand in Review, and a comment left open on an earlier version, still reach the next version
+    (edit.previews.v1 as { n: number }).n = 3;
+    reviewComments.splice(0, reviewComments.length,
+      { id: "h1", version: 2, parentId: null, t: 37, text: "clumsy cut, this fixes it", author: "admin", mine: true, resolved: false, plugins: { "timeline-edits": { edits: [{ key: "V1:926", label: "Second line", head: -2 }] } } } as never,
+      { id: "h2", version: 3, parentId: null, t: 40, text: "", author: "admin", mine: true, resolved: false, plugins: { "timeline-edits": { edits: [{ key: "V2:343", label: "Cartwheel", move: -20 }] } } } as never,
+    );
+    const { view: hand } = (await editorAgentTools.handlers.editor_view!({ edit: EDIT }, ctx)) as { view: string };
+    expect(hand).toContain("- h1 (left open on v2) at 0:37.00");
+    expect(hand).toMatch(/h1.*\[their own timeline edits on v2: Second line on V1: /);
+    expect(hand).toMatch(/h2 at 0:40\.00.*\[their own timeline edits: Cartwheel on V2: /);
   });
 
   it("visual_generate validates inputs, calls POST /drafts/:variant/visual with from_s/to_s, and exposes step label + work card (WS-11)", async () => {
