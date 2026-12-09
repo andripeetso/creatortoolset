@@ -1,7 +1,7 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Crop, Eye, EyeOff, Lock, LockOpen, Magnet, Minus, MousePointer2, MoveHorizontal, Palette, Pencil, Plus, Redo2, RotateCcw, Scissors, Smile, SquareDashed, Trash2, Undo2, Volume2, VolumeX, X } from "lucide-react";
 import { SNAP_PX, settle, snapDelta } from "@/lib/clip-drag";
-import { TimelineFrame } from "@/components/timeline/TimelineFrame";
+import { LANE_LABEL, TimelineFrame } from "@/components/timeline/TimelineFrame";
 import { useKeymap } from "@/components/nle/NleKeyboard";
 import { SpeedBox } from "@/components/nle/NleSpeedDialog";
 import { keyAction } from "@/lib/nle/keys";
@@ -39,15 +39,21 @@ const NLE_LABEL_W = 112;
 const RIGHT = 8;
 const LANE_KEY = "timelineLaneHeight";
 const LANE_MAX = 120;
+// solid, and the same in light and dark: a clip stands out from its lane, and its white name from the clip
 const TRACK_COLOR: Record<string, string> = {
-  V1: "bg-violet-600/70 border-violet-400/60",
-  V2: "bg-sky-600/60 border-sky-300/50",
-  V3: "bg-amber-500/60 border-amber-300/50",
-  V4: "bg-zinc-600/60 border-zinc-400/50",
-  A1: "bg-emerald-700/60 border-emerald-400/50",
-  A2: "bg-teal-700/60 border-teal-400/50",
-  A3: "bg-cyan-800/60 border-cyan-400/50",
+  V1: "bg-violet-600",
+  V2: "bg-sky-600",
+  V3: "bg-amber-600",
+  V4: "bg-slate-500",
+  A1: "bg-emerald-700",
+  A2: "bg-teal-700",
+  A3: "bg-cyan-800",
 };
+// a clip: a dark edge where it meets the next (the cut), a lit top edge
+const CLIP = "rounded-[3px] border border-black/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]";
+// the bed the clips lie on, a step down from the panel, and the lines between lanes
+const LANE_BED = "bg-zinc-800/60";
+const LANE_LINE = "border-zinc-700";
 const MARKER_COLOR: Record<string, string> = {
   Red: "#ef4444", Yellow: "#eab308", Green: "#22c55e", Cyan: "#06b6d4",
   Blue: "#3b82f6", Purple: "#a855f7", Pink: "#ec4899", Lavender: "#a78bfa",
@@ -129,7 +135,8 @@ const ClipWaveCanvas = memo(function ClipWaveCanvas({
   const relLeft = drawAbsLeft - clipLeftPx;
   const h = Math.max(8, Math.round(heightPx - 4));
 
-  useEffect(() => {
+  // before the paint: the canvas moves and resizes with the view, and showed its old drawing there for a frame
+  useLayoutEffect(() => {
     const cv = ref.current;
     if (!cv || drawW <= 0 || widthPx <= 0 || toSec <= fromSec) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -141,7 +148,7 @@ const ClipWaveCanvas = memo(function ClipWaveCanvas({
     if (!g) return;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, drawW, h);
-    g.fillStyle = "rgba(255, 255, 255, 0.35)";
+    g.fillStyle = "rgba(255, 255, 255, 0.55)";
     const rate = peakRate(data);
     const spanSec = toSec - fromSec;
     const startSec = fromSec + ((drawAbsLeft - absLeft) / widthPx) * spanSec;
@@ -331,7 +338,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
 
   // keep the playhead in view while it plays past the edge (only when it moves: a zoom keeps its own spot)
   const lastTime = useRef(time);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (lastTime.current === time) return;
     lastTime.current = time;
     if (zoom > 1 && !drag) follow(time);
@@ -845,7 +852,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
 
   return (
     <div className={`select-none rounded-lg border bg-zinc-950 text-[11px] [&_button]:outline-none ${edit ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-900"}`}>
-      <div className="relative flex flex-wrap items-center gap-2 border-b border-zinc-900 px-2 py-1 text-zinc-500"
+      <div className="relative flex flex-wrap items-center gap-2 border-b border-zinc-800 px-2 py-1 text-zinc-500"
         // buttons here don't keep the focus (no ring left on them; Space and Delete stay the timeline's)
         onMouseDown={(e) => {
           if ((e.target as HTMLElement).tagName === "INPUT") return;
@@ -1054,9 +1061,10 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
               ))}
             </>
         )}>
-          {lanes.map((t) => (
-            <div key={t.id} className="group/lane flex border-t border-zinc-900/80" style={{ height: heights[t.id] ?? laneH }}>
-              <div className="sticky left-0 z-20 flex shrink-0 items-center gap-1 bg-zinc-950 px-1.5 text-zinc-500"
+          {lanes.map((t, n) => (
+            <div key={t.id} className={`group/lane flex ${t.id[0] === "A" && lanes[n - 1]?.id[0] === "V" ? "border-t-2 border-zinc-600" : `border-t ${LANE_LINE}`}`}
+              style={{ height: heights[t.id] ?? laneH }}>
+              <div className={`${LANE_LABEL} z-20 flex shrink-0 items-center gap-1 border-r ${LANE_LINE} bg-zinc-950 px-1.5 text-zinc-500`}
                 style={{ width: LW }} title={t.name}>
                 {t.id[0] === "A" && (
                   <span title="Drag to make this audio layer taller or shorter"
@@ -1111,7 +1119,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                 )}
               </div>
               <div data-lane={t.id} className={`relative flex-1 ${
-                (drag?.kind === "item" && drag.lane === t.id && drag.lane !== drag.it.track) || badge?.lane === t.id || dropAt?.lane === t.id ? "bg-violet-500/10" : ""}`}>
+                (drag?.kind === "item" && drag.lane === t.id && drag.lane !== drag.it.track) || badge?.lane === t.id || dropAt?.lane === t.id ? "bg-violet-500/25" : LANE_BED}`}>
                 {dropAt?.lane === t.id && <span className="pointer-events-none absolute inset-y-0 z-20 w-0.5 bg-violet-400" style={{ left: x(dropAt.frame) }} />}
                 {drag?.kind === "item" && drag.mode && drag.mode !== "move" && drag.moved && laneOf(drag.it) === t.id && (() => {
                   // all of its media while an edge or a slip is dragged: how far it can go
@@ -1154,9 +1162,9 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                       title={`${it.label}${it.detail ? `\n${it.detail}` : ""}`}
                       // a click is handled on pointer up (a drag scrubs or edits); Enter / Space still select
                       onClick={(ev) => ev.detail === 0 && onSelect?.(it, edit)}
-                      className={`group absolute inset-y-0.5 overflow-hidden rounded-[3px] border px-1 text-left text-[10px] leading-6 text-white/90 ${
+                      className={`group absolute inset-y-0.5 overflow-hidden ${CLIP} px-1 text-left text-[10px] leading-6 text-white ${
                         TRACK_COLOR[it.track] ?? TRACK_COLOR.V4
-                      } ${selected === it.key || picked.includes(it.key) || marked?.includes(it.key) ? "z-10 ring-2 ring-white" : e || changed ? "ring-1 ring-amber-300" : ""} ${
+                      } ${selected === it.key || picked.includes(it.key) || marked?.includes(it.key) ? "z-10 ring-2 ring-zinc-50" : e || changed ? "ring-1 ring-amber-400" : ""} ${
                         edit && it.track !== "V1" && it.track !== "A1" && !e?.remove ? "cursor-grab" : ""}`}
                       style={{ left: clipLeft, width: clipW, ...(e?.remove ? { background: REMOVED } : {}),
                         ...(it.off || e?.off ? { opacity: 0.35 } : {}),
@@ -1206,7 +1214,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   );
                 })}
                 {drag?.kind === "item" && drag.dup && drag.moved && (drag.lane ?? laneOf(drag.it)) === t.id && (
-                  <span className="pointer-events-none absolute inset-y-0.5 z-20 rounded-[3px] border-2 border-dashed border-white/80 bg-white/15 text-[10px] leading-6 text-white/90"
+                  <span className="pointer-events-none absolute inset-y-0.5 z-20 rounded-[3px] border-2 border-dashed border-zinc-300 bg-zinc-500/20 text-[10px] leading-6 text-zinc-200"
                     style={{ left: x(spanOf(drag.it).rec + drag.df), width: Math.max(2, x(spanOf(drag.it).len) - 1) }}>
                     <span className="px-1">+ copy</span>
                   </span>
@@ -1216,7 +1224,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   const span = editedSpan(it, shape(it));
                   const changed = span.rec !== it.rec || span.len !== it.len || laneOf(it) !== it.track;
                   return changed && (
-                    <span key={`${it.key}-was`} className="pointer-events-none absolute inset-y-0.5 rounded-[3px] border border-dashed border-white/30"
+                    <span key={`${it.key}-was`} className="pointer-events-none absolute inset-y-0.5 rounded-[3px] border border-dashed border-zinc-400/70"
                       style={{ left: x(it.rec), width: Math.max(2, x(it.len) - 1) }} />
                   );
                 })}
@@ -1229,7 +1237,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                       className={`group absolute inset-y-0.5 z-10 overflow-hidden rounded-[3px] border border-dashed px-1 text-[10px] leading-6 ${
                         solid ? "border-white/60 text-white" : "border-amber-300 text-amber-200"} ${
                         p.look === "outline" ? "bg-transparent" : solid ? "" : "bg-amber-300/15"} ${
-                        mine && edit ? "cursor-grab" : "cursor-pointer"} ${mine && holePicked ? "ring-2 ring-white" : ""}`}
+                        mine && edit ? "cursor-grab" : "cursor-pointer"} ${mine && holePicked ? "ring-2 ring-zinc-50" : ""}`}
                       style={{ left: x(s.rec), width: Math.max(4, x(s.len) - 1), ...(solid ? { background: `${p.color ?? "#6d28d9"}cc` } : {}) }}>
                       <span className="block truncate">{p.text || "Placeholder"}</span>
                       {mine && edit && (
@@ -1257,25 +1265,26 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                 style={{ left: LW + a * pps, width: Math.max(1, (b - a) * pps) }} />
             );
           })()}
-          {pps >= 30 && view.words.length > 0 && (
-            <div className="flex h-4 border-t border-zinc-900/80">
-              <div className="sticky left-0 z-20 shrink-0 bg-zinc-950 px-1.5 text-[9px] text-zinc-600" style={{ width: LW }}>Words</div>
+          {/* the row stays at every zoom, its words from 30 px a second: coming and going, it moved the player above */}
+          {view.words.length > 0 && (
+            <div className={`flex h-4 border-t ${LANE_LINE}`}>
+              <div className={`${LANE_LABEL} z-20 shrink-0 border-r ${LANE_LINE} bg-zinc-950 px-1.5 text-[9px] text-zinc-500`} style={{ width: LW }}>Words</div>
               <div className="relative flex-1">
-                {view.words.map((w) => {
+                {pps >= 30 && view.words.map((w) => {
                   const wl = x(w.rs);
                   const ww = Math.max(8, x(w.re - w.rs));
                   if (wl + ww < visLeft || wl > visRight) return null;
                   return (
-                    <span key={`${w.rs}-${w.t}`} className="absolute truncate text-[9px] leading-4 text-zinc-500"
+                    <span key={`${w.rs}-${w.t}`} className="absolute truncate text-[9px] leading-4 text-zinc-400"
                       style={{ left: wl, width: ww }}>{w.t}</span>
                   );
                 })}
               </div>
             </div>
           )}
-          <div className="pointer-events-none absolute inset-y-0 z-30 w-px bg-red-400"
+          <div className="pointer-events-none absolute inset-y-0 z-30 w-px bg-red-500"
             style={{ left: LW + time * pps }}>
-            <div className="absolute -left-[5px] top-0 h-0 w-0 border-x-[5px] border-t-[7px] border-x-transparent border-t-red-400" />
+            <div className="absolute -left-[5px] top-0 h-0 w-0 border-x-[5px] border-t-[7px] border-x-transparent border-t-red-500" />
           </div>
       </TimelineFrame>
       {speedOf && (

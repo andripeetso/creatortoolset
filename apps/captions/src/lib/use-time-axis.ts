@@ -13,6 +13,15 @@ import { clampZoom, fitPps, maxZoomOf, scrollForZoom, scrollToFollow } from "./t
  * narrower than the whole length fitted, never wider than `maxPps`): taken once the length is known, and again for a
  * new length. A timeline far longer than what is on it gives `fit`, the seconds it opens on and \ fits (from 0:00).
  */
+/**
+ * Scrolls, and says so at once. The browser's own scroll event comes a frame or two late, and until it does whoever
+ * draws by the scroll (the clips in view, the ruler's marks) has drawn for the old place: a blink at every zoom.
+ */
+function scrollNow(el: HTMLElement, to: number) {
+  el.scrollLeft = to;
+  el.dispatchEvent(new Event("scroll"));
+}
+
 export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, now, startPps, fit, minPps = 1 }: {
   scroller: RefObject<HTMLElement | null>;
   seconds: number;
@@ -82,7 +91,7 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
   }, [seconds, scroller]);
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (el && live.current.scroll !== null) el.scrollLeft = live.current.scroll;
+    if (el && live.current.scroll !== null) scrollNow(el, live.current.scroll);
     live.current.scroll = null;
   }, [zoom, scroller]);
   useEffect(() => {
@@ -123,7 +132,7 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
     const el = scroller.current;
     if (!el) return;
     const to = scrollToFollow({ width: el.clientWidth, scroll: el.scrollLeft, left }, live.current.base * live.current.zoom, time);
-    if (to !== null) el.scrollLeft = to;
+    if (to !== null) scrollNow(el, to);
   };
   /** = and + zoom in, - zooms out, \ fits the whole length. True when the key was one of them. */
   const key = (e: KeyboardEvent): boolean => {

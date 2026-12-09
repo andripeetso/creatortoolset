@@ -1,9 +1,14 @@
-import { useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
+import { useEffect, useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
 import { clock, rulerMarks } from "@/lib/time-axis";
 import { cn } from "@/lib/utils";
 
 /** The ruler's marks are drawn for what shows and this much either side, and again when the view has moved this far. */
 const AHEAD = 512;
+/**
+ * A column of lane names that stays in place while the lanes scroll under it. It reaches 2 px past the scroller's
+ * left edge: a scroller that starts at a fraction of a pixel leaves a sliver there, and the clips showed through it.
+ */
+export const LANE_LABEL = "sticky left-0 before:pointer-events-none before:absolute before:inset-y-0 before:right-full before:w-0.5 before:bg-inherit";
 
 /**
  * The frame the app's timelines stand in (Review's, components/EditTimeline.tsx, and the screen recording editor's,
@@ -41,19 +46,27 @@ export function TimelineFrame({ scroller, inner, seconds, pps, labelWidth = 0, r
   const [moved, setMoved] = useState(0);
   const from = moved * AHEAD - AHEAD - labelWidth;
   const marks = rulerMarks(pps, seconds, from, from + (scroller.current?.clientWidth ?? 2 * AHEAD) + 3 * AHEAD);
+  // a plain listener, not onScroll: a zoom says where it scrolled to inside the render that zoomed
+  // (lib/use-time-axis.ts), and only a plain listener's marks are drawn before that render is painted
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const on = () => setMoved(Math.floor(el.scrollLeft / AHEAD));
+    el.addEventListener("scroll", on, { passive: true });
+    return () => el.removeEventListener("scroll", on);
+  }, [scroller]);
   return (
     <div ref={scroller} className={cn("relative overflow-x-auto", className)}
-      onMouseDown={(e) => e.button === 1 && e.preventDefault()}
-      onScroll={(e) => setMoved(Math.floor(e.currentTarget.scrollLeft / AHEAD))}>
+      onMouseDown={(e) => e.button === 1 && e.preventDefault()}>
       <div ref={inner} {...content} className={cn("relative", content?.className)}
         style={{ width: seconds > 0 && pps > 0 ? labelWidth + seconds * pps + right : "100%" }}>
         <div className={cn("flex", stickyRuler && "sticky top-0 z-[35]", stickyRuler)} style={{ height: rulerHeight }}>
           {labelWidth > 0 && (
-            <div className={cn("sticky left-0 z-40 flex shrink-0 items-center px-1", stickyRuler ? "bg-inherit" : "bg-zinc-950")} style={{ width: labelWidth }}>{rulerLabel}</div>
+            <div className={cn(LANE_LABEL, "z-40 flex shrink-0 items-center border-r border-zinc-700 px-1", stickyRuler ? "bg-inherit" : "bg-zinc-950")} style={{ width: labelWidth }}>{rulerLabel}</div>
           )}
           <div {...ruler} className={cn("relative flex-1 overflow-hidden", ruler?.className)}>
             {!noMarks && marks.at.map((t) => (
-              <span key={t} className="absolute top-0 h-2 border-l border-zinc-700 pl-0.5 text-[9px] leading-none tabular-nums text-zinc-600"
+              <span key={t} className="absolute top-0 h-2 border-l border-zinc-600 pl-0.5 text-[9px] leading-none tabular-nums text-zinc-500"
                 style={{ left: t * pps }}>{clock(t, marks.step < 1)}</span>
             ))}
             {rulerChildren}

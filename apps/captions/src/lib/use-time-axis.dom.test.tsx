@@ -67,6 +67,14 @@ describe("the time axis on a scroller", () => {
     expect(axis.pps).toBe(50);
   });
 
+  it("says where a zoom scrolled to inside the render that zoomed, so nothing is drawn for the old place", async () => {
+    await show({ seconds: 20, maxPps: 400 });
+    let heard = 0;
+    host.firstElementChild!.addEventListener("scroll", () => heard++);
+    await act(async () => axis.zoomBy(2));
+    expect(heard).toBe(1);
+  });
+
   it("takes = - and \\ as zoom keys and no other key", async () => {
     await show({ seconds: 20, maxPps: 400 });
     const key = (k: string) => new KeyboardEvent("keydown", { key: k });
