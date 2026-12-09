@@ -1413,6 +1413,16 @@ describe.skipIf(rootReplaced)("AI Editor: history, restore, revise guards, and t
     badNle.tracks.V1!.items[0]!.len = 9999;
     const legacyBad = await call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { timeline: badNle });
     expect(legacyBad.status).toBe(400);
+
+    // a start in seconds lands on the sound file's own frames (30 a second), whatever the timeline's rate
+    const compose60 = (A1: object[]) => call("maker", "PUT", `/api/editor/${id}/drafts/v1/timeline`, { compose: true, render: false, timeline: { fps: 60, tracks: { A1 } } });
+    expect((await compose60([{ src: "ver_aud", in_s: 1.5, rec: 0, len: 60 }])).status).toBe(200);
+    expect(readDraft(id, "v1")!.timeline.tracks.A1.items[0]).toMatchObject({ src: "ver_aud", in: 45, len: 60 });
+    // a start past the end of the file (one counted at the timeline's rate) is refused, not saved as a sliver of silence
+    const pastEnd = await compose60([{ src: "ver_aud", in: 180, rec: 0, len: 60 }]);
+    expect(pastEnd.status).toBe(400);
+    expect((await json<{ error: string }>(pastEnd)).error).toContain("starts 6.00 s into Voiceover WAV, which is 4.00 s long");
+    expect(readDraft(id, "v1")!.timeline.tracks.A1.items[0]).toMatchObject({ in: 45, len: 60 });
   });
 
   it("end-to-end WS-07 flow: blank timeline -> timeline_compose -> editor_patch (V1 reorder + V2 framing + A1 L-cut) with zero 409s", async () => {

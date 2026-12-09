@@ -593,7 +593,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "timeline_compose",
       description:
-        "Compose or replace a version's full multi-track timeline directly from Media Library clips across V1..V9 and A1..A9 (video, still images, audio, voiceover, music, SFX) with full per-clip properties (rec, in, len, speed, zoom, pan, tilt, rot, opacity, crop, fade_in, fade_out, trans, gain_db/gainDb, flip, freeze, link). Missing workspace Media Library sources referenced by clip src are auto-resolved and durations/overlaps/fades are repaired deterministically. Works on empty timelines and direct-mode edits. Pass render: false to stage before editor_render.",
+        "Compose or replace a version's full multi-track timeline directly from Media Library clips across V1..V9 and A1..A9 (video, still images, audio, voiceover, music, SFX) with full per-clip properties (rec, in, len, speed, zoom, pan, tilt, rot, opacity, crop, fade_in, fade_out, trans, gain_db/gainDb, flip, freeze, link). rec and len count the timeline's frames; a clip's start in its file is in_s in seconds, or in counted in that file's own frames, which is not the timeline's rate (a sound file counts 30 a second), so give in_s when a start comes from another file or from seconds. A clip that starts past the end of its file is refused. Missing workspace Media Library sources referenced by clip src are auto-resolved and durations/overlaps/fades are repaired deterministically. Works on empty timelines and direct-mode edits. Pass render: false to stage before editor_render.",
       inputSchema: {
         type: "object",
         properties: {

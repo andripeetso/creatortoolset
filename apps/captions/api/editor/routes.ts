@@ -206,9 +206,11 @@ function normalizeComposeInput(raw: unknown, prev: Timeline): NleTimeline | null
 /**
  * Deterministic repair pass for `compose: true` timelines after authoritative library metadata is loaded:
  * fills missing track names, sorts items by `rec`, resolves missing `in`/`rec`/`len` defaults (4s for stills),
- * clamps `in`/`len` to real clip durations, prevents same-track overlaps, and clamps fades/opacity/gain.
+ * clamps `len` to real clip durations, prevents same-track overlaps, and clamps fades/opacity/gain. Answers the clips
+ * that start past the end of their file (the save is refused), and takes a start in seconds as `in_s`.
  */
-function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]): void {
+function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]): string[] {
+  const past: string[] = [];
   const tlFps = Number.isFinite(nle.timeline?.fps) && nle.timeline.fps > 0 ? nle.timeline.fps : 25;
   const rawW = nle.timeline?.width;
   const rawH = nle.timeline?.height;
@@ -238,6 +240,10 @@ function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]
       }
       const src = sources[it.src];
       const still = !!src && (isStillSource(src) || (typeof src.dur === "number" && src.dur === 0));
+      // in_s: the start in the file in seconds, for a caller that can't know the file's own frame rate (a sound file's is made up)
+      const { in_s: inS } = it as { in_s?: unknown };
+      delete (it as { in_s?: unknown }).in_s;
+      if (typeof inS === "number" && Number.isFinite(inS) && src && src.fps > 0) it.in = inS * src.fps;
       let srcIn = typeof it.in === "number" && Number.isFinite(it.in) ? Math.max(0, Math.round(it.in)) : 0;
       let len = typeof it.len === "number" && Number.isFinite(it.len) ? Math.max(1, Math.round(it.len)) : 0;
       if (src) {
@@ -245,8 +251,13 @@ function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]
           srcIn = still ? 0 : Math.min(srcIn, Math.max(0, (src.dur || 1) - 1));
           if (!len) len = Math.max(1, Math.round(tlFps * 4));
         } else if (typeof src.dur === "number" && Number.isFinite(src.dur) && src.dur > 0) {
-          srcIn = Math.min(srcIn, Math.max(0, src.dur - 1));
           const srcFps = typeof src.fps === "number" && Number.isFinite(src.fps) && src.fps > 0 ? src.fps : tlFps;
+          // a start past the end of the file is a wrong number (one counted at another file's frame rate), never a clip to
+          // shorten: shortened, it saves as a sliver and the cut renders silent there
+          if (srcIn >= src.dur) {
+            past.push(`The ${id} clip at ${(rec / tlFps).toFixed(2)} s starts ${(srcIn / srcFps).toFixed(2)} s into ${src.name}, which is ${(src.dur / srcFps).toFixed(2)} s long. "in" counts that file's own frames (${srcFps} a second); in_s takes seconds`);
+          }
+          srcIn = Math.min(srcIn, Math.max(0, src.dur - 1));
           const spd = typeof it.speed === "number" && it.speed > 0 ? it.speed : 1;
           const rate = (srcFps / tlFps) * spd;
           let maxAvail = Math.max(1, Math.floor((src.dur - srcIn) / rate));
@@ -274,6 +285,7 @@ function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]
     }
     tr.items = repaired;
   }
+  return past;
 }
 
 type C = Context<{ Variables: AuthVars }>;
@@ -2280,7 +2292,8 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
       };
     }
     if (compose) {
-      repairComposeTimeline(nle, sources);
+      const past = repairComposeTimeline(nle, sources);
+      if (past.length) return bad(past.join(". "));
     } else {
       // older editors left a clip's start, source in or length at a fraction of a frame: snap them, never refuse the save.
       // The start and end snap on their own, so clips that touched still touch.
