@@ -283,8 +283,13 @@ export function wantsWatch(db: DatabaseSync, versionId: string, actor: string | 
   );
 }
 
-/** Whether a version's timeline was made from its picture alone (Antigravity sees no sound). */
-export const seenOnly = (db: DatabaseSync, versionId: string): boolean => rowOf(db, versionId)?.model === "antigravity";
+/**
+ * Whether a version's timeline was made from its picture alone for want of a Gemini key: Antigravity made it (it sees no
+ * sound) in a library that names a Gemini model, so a key has it made again with its sound (wantsWatch). Not where the
+ * library is set to Antigravity: a key changes nothing there.
+ */
+export const seenOnly = (db: DatabaseSync, versionId: string, libraryId: string): boolean =>
+  rowOf(db, versionId)?.model === "antigravity" && libraryWatchModel(db, libraryId) !== "antigravity";
 
 /** A version's timeline, in order; empty when it has none. */
 export function timelineOf(db: DatabaseSync, versionId: string): TimelineEvent[] {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
+import { useMe } from "@/lib/auth";
 import { useSetup } from "@/lib/setup";
 import { Check, Download, Eye, Layers, Plus, RotateCcw, Scissors, X } from "lucide-react";
 import {
@@ -252,9 +253,11 @@ export function PictureStudioDialog({
   const [size, setSize] = useState<Nb3GenSize>("2K");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ text: string; needsKey?: boolean } | null>(null);
-  // a new picture and a change to one are made by Gemini alone: without its key, said before anything is asked for
+  // a new picture and a change to one are made by Gemini alone, on the design owner's key: without it, said to the
+  // owner before anything is asked for (someone else's design: their key is not known here)
   const have = useSetup((s) => s.view?.have);
-  const noKey = (mode === "generate" || mode === "edit") && !!have && !have.includes("GEMINI_API_KEY");
+  const mine = useMe()?.username === design.owner;
+  const noKey = mine && (mode === "generate" || mode === "edit") && !!have && !have.includes("GEMINI_API_KEY");
   const abortRef = useRef<AbortController | null>(null);
 
   // Unplaced preview drafts created in this session (cleaned up on discard/close so designs don't hit the 60-picture cap)

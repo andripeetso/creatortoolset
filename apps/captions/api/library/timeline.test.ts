@@ -624,7 +624,7 @@ describe("Antigravity", () => {
       await watchAfter(libraryDb(), v, async () => file, "local");
       expect(model(v).error).toMatch(/^The Gemini credit ran out/);
       expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
-      expect(seenOnly(libraryDb(), v)).toBe(false);
+      expect(seenOnly(libraryDb(), v, "lib_t")).toBe(false);
       // picked: the wait ends now, and the watch goes to Antigravity
       chooseCredit("GEMINI_API_KEY", "local", "antigravity");
       creditWaitsChosen(libraryDb(), "local", "antigravity");
@@ -632,7 +632,11 @@ describe("Antigravity", () => {
       await watchAfter(libraryDb(), v, async () => file, "local");
       expect(model(v)).toEqual({ model: "antigravity", error: null });
       // the clip's panel says it was made from the picture alone
-      expect(seenOnly(libraryDb(), v)).toBe(true);
+      expect(seenOnly(libraryDb(), v, "lib_t")).toBe(true);
+      // in a library set to Antigravity on purpose a key would change nothing: nothing is said there
+      libraryDb().prepare(`UPDATE libraries SET settings = json_set(settings, '$.timelineModel', 'antigravity') WHERE id = 'lib_t'`).run();
+      expect(seenOnly(libraryDb(), v, "lib_t")).toBe(false);
+      libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.timelineModel') WHERE id = 'lib_t'`).run();
       // not made again with sound while the credit is out
       expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
       // the key's wait over and still empty: the next video tries it once, then goes to Antigravity at once

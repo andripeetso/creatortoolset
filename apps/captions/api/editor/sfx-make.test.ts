@@ -139,10 +139,22 @@ describe("a sound effect made from a prompt", () => {
     const tags = (db.prepare("SELECT tag FROM asset_tags WHERE asset_id = ?").all(asset.id) as { tag: string }[]).map((t) => t.tag);
     expect(tags).toEqual(expect.arrayContaining(["sound effect", "whoosh"]));
     expect(db.prepare("SELECT license FROM asset_sources WHERE asset_id = ?").get(asset.id)).toEqual({ license: "CC0" });
-    // binned, it is not put back: the next free whoosh is taken
+    // binned, it is not put back: the next free whoosh is taken, another sound
     db.prepare("UPDATE assets SET trashed_at = 1 WHERE id = ?").run(asset.id);
     const next = await makeSfx(user, { prompt: "whoosh" });
-    expect("versionId" in next && next.versionId).not.toBe(made.versionId);
+    if (!("versionId" in next)) throw new Error("expected a saved sound");
+    expect(next.title).not.toBe(made.title);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM assets WHERE title = ? AND trashed_at IS NULL").get(made.title)).toEqual({ n: 0 });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("makes a new one when the free ones are under half the length asked", async () => {
+    // the free risers run under a second
+    await makeSfx(user, { prompt: "riser", seconds: 10 });
+    expect(calls.map((c) => c.body)).toEqual([{ text: "riser", duration_seconds: 10 }]);
+    calls.length = 0;
+    const short = await makeSfx(user, { prompt: "riser", seconds: 1.5 });
+    expect("versionId" in short && short.title).toMatch(/^Force field/);
     expect(calls).toHaveLength(0);
   });
 

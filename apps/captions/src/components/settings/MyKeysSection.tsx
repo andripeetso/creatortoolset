@@ -1,5 +1,6 @@
 import type { MyKeyEnv, MyKeyView } from "@contracts/service-keys";
 import { useCachedLoad } from "@/lib/local-cache";
+import { useSetup } from "@/lib/setup";
 import { Card, ErrorRow, LoadingRow } from "./ui";
 import { KeyRow } from "./KeyRow";
 import type { ApiKeyRowId } from "./search";
@@ -44,7 +45,8 @@ export function MyKeysSection({ only }: { only?: MyKeyEnv[] } = {}) {
             set={k.set}
             last4={k.last4}
             served={k.server}
-            save={(v) => saveMyKey(k.env, v).then(load)}
+            // the setup list too: a window gets no notice of its own saves, and "Needs … key" notes read that list
+            save={(v) => saveMyKey(k.env, v).then(() => (void useSetup.getState().load(), load()))}
           />
         ))}
     </Card>

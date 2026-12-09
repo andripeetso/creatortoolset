@@ -281,14 +281,19 @@ export async function makeSfx(
     return { versionId: found.src.versionId, title: found.src.name, seconds: found.src.dur / found.src.fps };
   }
 
-  // a free sound the app ships, before one is paid for (not for input.edit: a save that waits cannot start the edit)
-  for (const free of input.edit ? [] : freeSfx(prompt)) {
+  // a free sound the app ships, before one is paid for: never one the person binned (a save would put it back, the bin
+  // is no copy to it), nor one under half the length asked (not for input.edit: a save that waits cannot start the edit)
+  const want = typeof input.seconds === "number" && Number.isFinite(input.seconds) ? input.seconds : 0;
+  const binned = libraryDb().prepare("SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.library_id = ? AND v.sha256 = ? AND a.trashed_at IS NOT NULL LIMIT 1");
+  const free = input.edit ? undefined : freeSfx(prompt).find((s) => s.seconds >= want / 2 && !binned.get(lib, s.sha256));
+  if (free) {
     const saved = await addSound(user.username, lib, free);
     if (saved && "waiting" in saved) return { waiting: saved.waiting, save: saved.save };
-    const id = saved && "assetId" in saved ? saved.assetId : saved && "duplicateOf" in saved ? saved.duplicateOf : null;
-    // one the person binned stays out: the next match, and with none left a new one is made
-    const a = id ? (libraryDb().prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND trashed_at IS NULL").get(id) as { v: string } | undefined) : undefined;
-    if (a) return { versionId: a.v, title: free.title, seconds: free.seconds };
+    const id = saved && ("assetId" in saved ? saved.assetId : "duplicateOf" in saved ? saved.duplicateOf : null);
+    if (id) {
+      const a = libraryDb().prepare("SELECT current_version_id AS v FROM assets WHERE id = ?").get(id) as { v: string };
+      return { versionId: a.v, title: free.title, seconds: free.seconds };
+    }
   }
 
   const r = keyFor(user, "ELEVENLABS_API_KEY");

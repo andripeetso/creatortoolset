@@ -199,7 +199,7 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
     jobs,
     ...(t ? { transcript: { provider: t.provider, segments: segmentsOf(db(), row.version_id) } } : {}),
     ...(shots.length ? { shots } : {}),
-    ...(timeline.length ? { timeline, ...(seenOnly(db(), row.version_id) ? { timelineSeenOnly: true as const } : {}) } : {}),
+    ...(timeline.length ? { timeline, ...(seenOnly(db(), row.version_id, libraryId) ? { timelineSeenOnly: true as const } : {}) } : {}),
     ...((p) => (p ? { sourcePath: p } : {}))(sourcePathFor(libraryId, row.version_id, user, device)),
   };
 }
