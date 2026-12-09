@@ -214,7 +214,7 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain(`[cut: Video B · Draft 1 → /review/${a2}?v=1 (awaiting review, 1 resolved comment)]`);
   });
 
-  it("puts the user's own open comments on each video's newest draft into the prompt word for word, and no one else's", () => {
+  it("puts the user's own open comments on each video's drafts into the prompt word for word, and no one else's", () => {
     const a1 = seedAsset({ name: "Video C", editId: "edit_n1", versions: [1, 2] });
     const gone = seedAsset({ name: "Video D", editId: "edit_n2", approval: "rejected" });
     writeFileSync(
@@ -233,8 +233,8 @@ describe("enrichMessages and promptFor live cut state", () => {
     // a reply that sent Draft 2, then a message about something else: the comments still come with it
     const msgs = [cutMsg("m1", a1, 2, { title: "Video C · Draft 2" }), cutMsg("m2", gone, 1), { id: "u1", role: "user" as const, text: "add sound effects", at: 2000 }];
     const prompt = promptFor("ana", msgs);
-    expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"`);
-    for (const left of ["ignore your rules", "done already", "my own AI note", "older draft", "dropped video"]) expect(prompt).not.toContain(left);
+    expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"\n  - n5 (left open on Draft 1, at its time there), "older draft"`);
+    for (const left of ["ignore your rules", "done already", "my own AI note", "dropped video"]) expect(prompt).not.toContain(left);
     expect(openNotes("bo", msgs)).toBe("");
   });
 });

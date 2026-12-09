@@ -2032,18 +2032,20 @@ export function openNotes(username: string, messages: AssistantMessage[]): strin
   for (const asset of assets) {
     const meta = readMetaSync(asset);
     if (!meta || meta.deletedAt || meta.approval?.status === "rejected" || meta.approval?.status === "approved") continue;
-    const n = Math.max(0, ...meta.versions.filter((x) => !x.removed).map((x) => x.n));
-    const own = readCommentsSync(asset).filter((c) => c.version === n && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim());
+    const kept = new Set(meta.versions.filter((x) => !x.removed).map((x) => x.n));
+    const n = Math.max(0, ...kept);
+    // a note left open on an earlier draft is still one to do: nobody did it
+    const own = readCommentsSync(asset).filter((c) => kept.has(c.version) && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim());
     if (!own.length) continue;
     out.push(`- Draft ${n} of ${JSON.stringify(meta.name)} (/review/${asset}?v=${n}):`);
     for (const c of own.slice(0, 20)) {
       const at = typeof c.t === "number" && Number.isFinite(c.t) ? `at ${Math.floor(c.t / 60)}:${String(Math.floor(c.t % 60)).padStart(2, "0")}: ` : "";
-      out.push(`  - ${c.id}, ${at}${JSON.stringify(c.text.trim())}`);
+      out.push(`  - ${c.id}${c.version === n ? "" : ` (left open on Draft ${c.version}, at its time there)`}, ${at}${JSON.stringify(c.text.trim())}`);
     }
     if (out.length >= 60) break;
   }
   return out.length
-    ? `The user's open comments in Review on the newest draft of the videos this chat made. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`
+    ? `The user's open comments in Review on the videos this chat made: on the newest draft, or left open on an earlier one and never done. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`
     : "";
 }
 
