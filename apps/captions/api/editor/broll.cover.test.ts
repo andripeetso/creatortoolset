@@ -211,7 +211,7 @@ describe("AI Editor: an edit of a voice with no picture", () => {
 
   it("buildBrollRanker matches by semantic meaning with zero shared words, returns matched start_s, and falls back cleanly on error", async () => {
     const { buildBrollRanker, placeBroll } = await import("./broll");
-    const { embedModel } = await import("../library/embed");
+    const { modelFor } = await import("../library/embed");
     const { dropMyKeys, saveMyKey } = await import("../my-keys");
     const d = libraryDb();
     saveMyKey("mem-a", "OPENAI_API_KEY", "test-embed-key");
@@ -219,7 +219,7 @@ describe("AI Editor: an edit of a voice with no picture", () => {
       const put = (vid: string, chunk: number, startS: number, v: number[]) => {
         const f = Float32Array.from(v);
         d.prepare("INSERT OR REPLACE INTO embeddings (version_id, chunk, start_s, model, dims, vec) VALUES (?, ?, ?, ?, ?, ?)").run(
-          vid, chunk, startS, embedModel(), f.length, new Uint8Array(f.buffer),
+          vid, chunk, startS, modelFor("mem-a"), f.length, new Uint8Array(f.buffer),
         );
       };
       put("ver_park", 0, 0, [1, 0, 0]);

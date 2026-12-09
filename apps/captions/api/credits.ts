@@ -27,6 +27,8 @@ export function isOutOfCredits(status: number, body: string): boolean {
     /quota[_\s-]?exceeded/.test(text) ||
     /quota_exceeded/.test(text) ||
     /out of credits/.test(text) ||
+    // OpenAI's prepaid balance at zero: "You have no credits remaining"
+    /no credits remaining/.test(text) ||
     /insufficient credits/.test(text) ||
     /insufficient[_\s-]?funds/.test(text) ||
     /insufficient[_\s-]?credits/.test(text) ||

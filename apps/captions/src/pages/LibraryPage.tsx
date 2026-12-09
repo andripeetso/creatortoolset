@@ -141,7 +141,7 @@ export default function LibraryPage() {
   const [tags, setTags] = useState<string[]>([]); // the library's tags, most used first (Add tag)
   const [preview, setPreview] = useState<AssetCard | null>(null);
   const [startAt, setStartAt] = useState(0); // the second the preview opens at (a line said in it)
-  const [found, setFound] = useState<{ hits: SearchHit[]; meaningGettingReady: boolean } | null>(null); // a search's answer
+  const [found, setFound] = useState<{ hits: SearchHit[]; meaningGettingReady: boolean; meaningFailed?: string } | null>(null); // a search's answer
   const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORT_IDS));
   // the one sort: Sort by, its order button and the list's headers all write it
@@ -1402,6 +1402,11 @@ export default function LibraryPage() {
 
 
                 {found?.meaningGettingReady && <p className="text-xs text-zinc-500">Preparing search by meaning</p>}
+                {found?.meaningFailed !== undefined && (
+                  <p role="status" className="text-xs text-amber-700 dark:text-amber-400">
+                    Search by meaning did not run, so these are matches by words{found.meaningFailed ? `: ${found.meaningFailed}` : ""}
+                  </p>
+                )}
 
                 {said.length > 0 && <FoundInClips hits={said} words={words} onOpen={(h) => openClip(h.asset, h.seconds)} />}
 

@@ -274,7 +274,7 @@ export const blobs: Omit<BlobStore, "kind" | "caps"> = {
 /** A library's on/off setting. describe and embed spend AI on every upload, so they are off until its owner turns them on. */
 /**
  * All start on: describing and shot descriptions run on the uploader's own AI (or park until they connect one), and a
- * big upload says first what it will take (estimate.ts); search by meaning runs on an OpenAI key, else on this computer (embed.ts),
+ * big upload says first what it will take (estimate.ts); search by meaning runs on this server's own model, or on an OpenAI key on Creator Toolset Cloud (embed.ts),
  * search by picture where this server makes picture vectors (pictures.ts).
  */
 // proxy: off until its owner turns it on (setup asks; owner, 2026-11-25). A library from before that default stores true (schema.ts)

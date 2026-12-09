@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LibrarySummary } from "@contracts/library";
 import { undoable } from "./undo";
-import { addPostingUndoable, addRefused, audioOf, cardsOfVersions, changeFolderItems, clearPieceCover, getPiece, libraryNews, listAllAssets, macIndexOnly, patchPieceItem, reorderedPositions, setPieceCover, uploadFile, uploadFinal } from "./library";
+import { addPostingUndoable, addRefused, audioOf, cardsOfVersions, changeFolderItems, clearPieceCover, getPiece, libraryNews, listAllAssets, macIndexOnly, patchPieceItem, reorderedPositions, searchLibrary, setPieceCover, uploadFile, uploadFinal } from "./library";
 
 describe("reorderedPositions", () => {
   const items = [
@@ -472,5 +472,17 @@ describe("cardsOfVersions", () => {
     fetchMock.mockClear();
     expect(await cardsOfVersions("lib_1", [])).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("searchLibrary", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("says when search by meaning could not run, with why, and nothing when it ran", async () => {
+    const why = "Embeddings 429: You have no credits remaining.";
+    vi.stubGlobal("fetch", async () => new Response("[]", { headers: { "X-Search-Meaning": "failed", "X-Search-Meaning-Why": encodeURIComponent(why) } }));
+    expect(await searchLibrary("lib_1", "beam")).toEqual({ hits: [], meaningGettingReady: false, meaningFailed: why });
+    vi.stubGlobal("fetch", async () => new Response("[]"));
+    expect(await searchLibrary("lib_1", "beam")).toEqual({ hits: [], meaningGettingReady: false });
   });
 });

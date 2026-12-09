@@ -2,8 +2,7 @@ import { recordService } from "../lib/service-usage";
 import { creditBack, creditOut, isOutOfCredits } from "../credits";
 import type { DatabaseSync } from "node:sqlite";
 import type { SearchHit, TimelineEvent } from "../../contracts/library";
-import { DEVICE_EMBED_MODEL, deviceEmbedModelKept, embedOnDevice } from "../lib/device-embed";
-import { deviceTranscribes } from "../lib/device-transcribe";
+import { DEVICE_EMBED_MODEL, deviceEmbedModelKept, deviceEmbeds, embedOnDevice } from "../lib/device-embed";
 import { mirrorBlurred } from "./blur-mirror";
 import { libraryDb, librarySetting, sinceSql } from "./db";
 import { enqueueJob } from "./jobs";
@@ -27,8 +26,8 @@ export { cosine };
 /**
  * Optional semantic search (tasks/media-library-plan.md, section 6): the library's owner switches it on
  * (settings.embed); the `embed` job turns a version's title and shown description (chunk 0) and its transcript in
- * about 30 s windows (chunks 1…) into vectors, as its actor (embedRoute): their own OpenAI-compatible key (or the
- * server's for a platform admin), else this computer's own model when the server runs on it, else needs_key. A search
+ * about 30 s windows (chunks 1…) into vectors, as its actor (embedRoute): this server's own model where it runs one
+ * (a person's own server), else their own OpenAI-compatible key, else needs_key. A search
  * embeds the query the same way for the searcher, compares it only with vectors of the same model, takes the 50
  * closest chunks that are close enough (FLOOR) and merges them with the full-text hits by reciprocal rank fusion
  * (k = 60). No route or no vectors: the full-text hits alone.
@@ -86,12 +85,26 @@ export function embedChunks(title: string, description: string | null, segments:
 /** What makes the vectors: a key's endpoint or this computer, and the model, which is stored with them. */
 export type EmbedRoute = { model: string; key: string } | { model: string; device: true };
 
-/** What makes vectors for `actor`: their OpenAI key, else this computer when the server is on it. Throws NeedsKey when there is neither. */
+/**
+ * What makes vectors for `actor`: this server's own model wherever it runs one (deviceEmbeds: free, and no text leaves
+ * the server), else their OpenAI key. Throws NeedsKey when there is neither.
+ */
 export function embedRoute(actor: string | null): EmbedRoute {
+  if (deviceEmbeds()) return { model: DEVICE_EMBED_MODEL, device: true };
   const k = keyFor(actor, "OPENAI_API_KEY");
   if (!k.missing) return { model: embedModel(), key: k.key };
-  if (deviceTranscribes()) return { model: DEVICE_EMBED_MODEL, device: true };
   throw new NeedsKey(k.missing);
+}
+
+/** What a service answered, for an error's line: its own message when the answer is JSON with one, else its first 200 characters. */
+function saidBy(body: string): string {
+  try {
+    const m = (JSON.parse(body) as { error?: { message?: unknown } }).error?.message;
+    if (typeof m === "string" && m) return m.slice(0, 200);
+  } catch {
+    // not JSON: as it came
+  }
+  return body.slice(0, 200);
 }
 
 /** Why a search by meaning could not run, as its service said it, in one line: said to whoever searched, never dropped in silence. */
@@ -123,9 +136,10 @@ export async function embedTexts(texts: string[], route: EmbedRoute, job?: { key
       signal: AbortSignal.timeout(60_000),
     });
     if (!r.ok) {
-      const said = (await r.text().catch(() => "")).slice(0, 200);
-      if (isOutOfCredits(r.status, said)) creditOut("OPENAI_API_KEY", route.key, "Search by meaning");
-      throw new Error(`Embeddings ${r.status}: ${said}`);
+      // the whole answer is read for the credit check: its "insufficient_quota" comes after the first 200 characters
+      const body = await r.text().catch(() => "");
+      if (isOutOfCredits(r.status, body)) creditOut("OPENAI_API_KEY", route.key, "Search by meaning");
+      throw new Error(`Embeddings ${r.status}: ${saidBy(body)}`);
     }
     creditBack("OPENAI_API_KEY", route.key);
     const data = (await r.json()) as { data?: { index: number; embedding: number[] }[]; usage?: { total_tokens?: number } };
@@ -208,7 +222,7 @@ export const hitKey = (h: SearchHit) => `${h.asset.id}@${h.seconds ?? ""}`;
  * chunks = the second they start at), with the query made on the searcher's route, against the vectors of that route's
  * model only, narrowed by `where` (clauses on the asset `a`, as the search's own). Null when semantic search is off, has
  * no vectors of that model yet, its model is not on this computer yet (a search never waits for the download), or the
- * searcher has no route: the caller then shows the full-text hits alone.
+ * searcher has no route: the caller then shows the full-text hits alone. Throws when the query's vector could not be made.
  */
 export async function semanticHits(
   libraryId: string,
@@ -227,7 +241,8 @@ export async function semanticHits(
   const db = libraryDb();
   const store = vectorStore(db);
   if (!store.hasVectors(db, "embeddings", libraryId, route.model, where)) return null;
-  const [qv] = await embedTexts([q], route).catch(() => [undefined]);
+  // a query its service refuses throws: the search says so and why (search.ts), never goes by words in silence
+  const [qv] = await embedTexts([q], route);
   if (!qv) return null;
   const top = store.searchTop(db, "embeddings", libraryId, qv, {
     model: route.model,

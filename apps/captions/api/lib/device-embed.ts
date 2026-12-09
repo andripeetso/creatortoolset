@@ -1,16 +1,20 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { ffmpegSlot } from "../library/media/run";
+import { isCloud } from "./env";
 import { beforeSpeechModel, modelLibrary, modelsDir, speechModelInUse } from "./device-transcribe";
 
 /**
- * Search by meaning on the person's own computer, for a server with no OpenAI key: a small sentence model run by the
- * server itself, only where it also transcribes by itself (device-transcribe.ts deviceTranscribes; a hosted server
- * keeps asking for the key). It was trained on 50 languages, Estonian among them, and a query in one language finds a
- * clip described in another. A key, when there is one, goes first (library/embed.ts embedRoute).
+ * Search by meaning without a key: a small sentence model run by the server itself, on a person's own server (This Mac,
+ * A Server; deviceEmbeds). It reads text only (titles, descriptions, transcripts), never video or sound, costs nothing
+ * and sends no text anywhere, so there it goes first; Creator Toolset Cloud, one server for many, keeps asking for an
+ * OpenAI key (library/embed.ts embedRoute). It was trained on 50 languages, Estonian among them, and a query in one
+ * language finds a clip described in another.
  */
 
 export const DEVICE_EMBED_MODEL = "Xenova/paraphrase-multilingual-MiniLM-L12-v2";
+/** Whether this server makes search by meaning with its own model: a person's own server, not the one shared by many. */
+export const deviceEmbeds = (): boolean => !isCloud();
 const MODEL_MB = 136;
 export const GETTING_SEARCH_MODEL = `Getting the search model ready (${MODEL_MB} MB, only the first time)`;
 /** Texts per run: a long transcript goes in parts, so a run never holds hundreds of them at once. */

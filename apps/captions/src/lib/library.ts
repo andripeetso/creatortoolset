@@ -248,17 +248,27 @@ export const setTrashed = (libraryId: string, assetId: string, trash: boolean) =
 /** Empty trash (the owner): everything in the library's trash is deleted for good. */
 export const emptyTrash = (libraryId: string) => send<{ deleted: number }>(`/api/library/${libraryId}/trash/empty`, "POST");
 
+/** A header's URL-encoded line as text; as it came when it is not well formed. */
+function whyOf(header: string | null): string {
+  try {
+    return decodeURIComponent(header ?? "");
+  } catch {
+    return header ?? "";
+  }
+}
+
 /**
  * Titles, tags, descriptions, what is said in the clips and, when it is on, what they mean, best first: a hit with
  * `seconds` is a line said at that second. `meaningGettingReady`: search by meaning is not ready yet (its model is
- * fetched the first time), so these hits are by words. `picturesPending`: the search's English line for matching
- * pictures is being written, so asked again soon it finds them too.
+ * fetched the first time), so these hits are by words. `meaningFailed`: search by meaning could not run, with why as its
+ * service said it, so these hits are by words. `picturesPending`: the search's English line for matching pictures is
+ * being written, so asked again soon it finds them too.
  */
 export const searchLibrary = async (
   libraryId: string,
   q: string,
   narrow: { facets?: Record<string, string[]>; kind?: AssetKind; collectionId?: string; roll?: "a" | "b"; versions?: string[] } & LibraryFilters = {},
-): Promise<{ hits: SearchHit[]; meaningGettingReady: boolean; picturesPending?: boolean }> => {
+): Promise<{ hits: SearchHit[]; meaningGettingReady: boolean; meaningFailed?: string; picturesPending?: boolean }> => {
   const p = new URLSearchParams({ q });
   if (narrow.kind) p.set("kind", narrow.kind);
   if (narrow.collectionId) p.set("collectionId", narrow.collectionId);
@@ -271,6 +281,7 @@ export const searchLibrary = async (
   return {
     hits: await json<SearchHit[]>(r),
     meaningGettingReady: r.headers.get("x-search-meaning") === "getting-ready",
+    ...(r.headers.get("x-search-meaning") === "failed" ? { meaningFailed: whyOf(r.headers.get("x-search-meaning-why")) } : {}),
     ...(r.headers.get("x-search-pictures") === "pending" ? { picturesPending: true } : {}),
   };
 };

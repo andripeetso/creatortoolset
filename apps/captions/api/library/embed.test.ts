@@ -19,6 +19,8 @@ const dir = mkdtempSync(path.join(scratch, "library-embed-"));
 process.env.DATA_DIR = dir;
 delete process.env.APP_SECRET; // the solo install: "local" is the admin
 delete process.env.OPENAI_API_KEY;
+// the key's route is Creator Toolset Cloud's alone: a person's own server makes the vectors with its own model
+process.env.CT_SERVER = "cloud";
 const { libraryDb } = await import("./db");
 const { searchApp } = await import("./search");
 const { indexAsset } = await import("./query");
@@ -30,8 +32,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.OPENAI_API_KEY;
-  delete process.env.CT_LOCAL;
-  delete process.env.CT_MODE;
+  process.env.CT_SERVER = "cloud";
 });
 
 const app = new Hono<{ Variables: AuthVars }>();
@@ -116,6 +117,22 @@ describe("semantic search", () => {
     ]);
   });
 
+  it("a query its service refuses: the hits by words, and the answer says search by meaning failed and why", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    const { creditGone } = await import("../credits");
+    creditGone.clear();
+    // OpenAI's answer for a prepaid balance at zero: its type comes after the first 200 characters
+    const body = JSON.stringify({ error: { message: `You have no credits remaining. Add credits to continue using the API at ${"x".repeat(160)}.`, type: "insufficient_quota" } }, null, 4);
+    vi.stubGlobal("fetch", async () => new Response(body, { status: 429 }));
+    const r = await app.request("/api/library/lib_a/search?q=beam", { headers: { "x-user": "local" } });
+    expect(((await r.json()) as { asset: { id: string } }[]).map((h) => h.asset.id)).toEqual(["ast-beam"]);
+    expect(r.headers.get("x-search-meaning")).toBe("failed");
+    expect(decodeURIComponent(r.headers.get("x-search-meaning-why")!)).toMatch(/^Embeddings 429: You have no credits remaining\./);
+    // and the key's owner is told its credit is out (Home's Activity, an inbox note)
+    expect([...creditGone.values()].map((g) => [g.name, g.stopped])).toEqual([["OPENAI_API_KEY", "Search by meaning"]]);
+    creditGone.clear();
+  });
+
   it("a searcher with no key route gets the full-text hits, never an error", async () => {
     answer([0, 1, 0]);
     expect((await search("local", "beam")).map((h) => h.asset.id)).toEqual(["ast-beam"]);
@@ -183,18 +200,22 @@ describe("on this computer", () => {
   const queued = (lib: string) =>
     (libraryDb().prepare("SELECT version_id FROM jobs WHERE library_id = ? AND kind = 'embed' AND state = 'queued' ORDER BY version_id").all(lib) as { version_id: string }[]).map((r) => r.version_id);
 
-  it("a key first, else this computer when the server is on it, and a hosted server still asks for the key", () => {
-    process.env.CT_LOCAL = "1";
-    expect(embedRoute("local")).toEqual({ model: DEVICE_EMBED_MODEL, device: true });
+  it("a person's own server makes them with its own model, with a key or without; Creator Toolset Cloud asks for the key", () => {
+    for (const kind of ["mac", "server"]) {
+      process.env.CT_SERVER = kind;
+      expect(embedRoute("local")).toEqual({ model: DEVICE_EMBED_MODEL, device: true });
+      process.env.OPENAI_API_KEY = "test-key";
+      expect(embedRoute("local")).toEqual({ model: DEVICE_EMBED_MODEL, device: true });
+      delete process.env.OPENAI_API_KEY;
+    }
+    process.env.CT_SERVER = "cloud";
+    expect(() => embedRoute("local")).toThrow("Add your OpenAI key in Settings → API keys");
     process.env.OPENAI_API_KEY = "test-key";
     expect(embedRoute("local")).toEqual({ model: embedModel(), key: "test-key" });
-    delete process.env.OPENAI_API_KEY;
-    process.env.CT_MODE = "hosted";
-    expect(() => embedRoute("local")).toThrow("Add your OpenAI key in Settings → API keys");
   });
 
   it("with no key, a version's vectors are made here and replace the key's; a search compares only the same model", async () => {
-    process.env.CT_LOCAL = "1";
+    process.env.CT_SERVER = "mac";
     expect(models("ast-new")).toEqual([embedModel()]);
     await embedVersion(libraryDb(), "ver-ast-new", "local");
     expect(models("ast-new")).toEqual([DEVICE_EMBED_MODEL]);
@@ -206,7 +227,7 @@ describe("on this computer", () => {
   });
 
   it("while the model is still to be fetched, a search answers by words at once and says search by meaning is getting ready", async () => {
-    process.env.CT_LOCAL = "1";
+    process.env.CT_SERVER = "mac";
     model.kept = false;
     libraryDb().prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_a', 'ver-ast-roll', 'embed', 'running', 'local')").run();
     try {
@@ -243,13 +264,14 @@ describe("on this computer", () => {
       `INSERT INTO jobs (library_id, version_id, kind, state, actor) VALUES ('lib_b', 'ver-b-key', 'embed', 'done', 'local'),
        ('lib_b', 'ver-b-failed', 'embed', 'failed', 'local'), ('lib_b', 'ver-b-parked', 'embed', 'needs_key', 'local')`,
     ).run();
-    // a hosted server with no key: nothing to make them with
+    // the server shared by many, with no key: nothing to make them with
     catchUpEmbeds(d);
     expect(queued("lib_b")).toEqual([]);
-    process.env.CT_LOCAL = "1";
+    process.env.CT_SERVER = "server";
     catchUpEmbeds(d);
     expect(queued("lib_b")).toEqual(["ver-b-key", "ver-b-old", "ver-b-parked"]);
-    // a key added: the key's model is the one to have, so this computer's go again too
+    // where a key makes them, the key's model is the one to have, so this computer's go again too
+    process.env.CT_SERVER = "cloud";
     process.env.OPENAI_API_KEY = "test-key";
     d.prepare("DELETE FROM jobs WHERE library_id = 'lib_b' AND state = 'queued'").run();
     catchUpEmbeds(d);

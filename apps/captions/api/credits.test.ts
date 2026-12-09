@@ -45,6 +45,12 @@ describe("isOutOfCredits", () => {
   });
 });
 
+describe("an empty OpenAI balance", () => {
+  it("is out of credits by its message alone, the answer's type cut off", () => {
+    expect(isOutOfCredits(429, '{ "error": { "message": "You have no credits remaining. Add credits to continue using the API.", "type": "insufficient')).toBe(true);
+  });
+});
+
 describe("an empty Gemini prepay", () => {
   it("is out of credits, as a 402 and as the older 429", () => {
     const said = JSON.stringify({ error: { message: "Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing." } });

@@ -946,6 +946,8 @@ describe("g) worker wakeup, media slot separation, embed batching/cache, watch h
     const dir = freshDir("mirror-embed-cache");
     const db = openLibraryDb(path.join(dir, "lib.db"));
     saveMyKey("local", "OPENAI_API_KEY", "sk-test-mirror");
+    // the key's route: a person's own server makes these with its own model (lib/device-embed.ts deviceEmbeds)
+    vi.stubEnv("CT_SERVER", "cloud");
     try {
       db.exec(`
         INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_m', 'local', 'M', 'local', '{}', 0);
@@ -972,6 +974,7 @@ describe("g) worker wakeup, media slot separation, embed batching/cache, watch h
       mirrorTo(db, "ver_orig", "ver_blur", true);
       expect(embedCacheStats().size).toBe(0);
     } finally {
+      vi.unstubAllEnvs();
       db.close();
     }
   });

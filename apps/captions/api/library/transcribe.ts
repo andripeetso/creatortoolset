@@ -179,8 +179,10 @@ async function openaiOne(file: string, key: string, languages?: string[], actor?
     body: form,
   });
   if (!r.ok) {
-    const said = (await r.text().catch(() => "")).slice(0, 200);
-    if (isOutOfCredits(r.status, said)) creditOut("OPENAI_API_KEY", key, "Media Library transcripts");
+    const body = await r.text().catch(() => "");
+    const said = body.slice(0, 200);
+    // the whole answer: OpenAI's "insufficient_quota" comes after the first 200 characters
+    if (isOutOfCredits(r.status, body)) creditOut("OPENAI_API_KEY", key, "Media Library transcripts");
     console.warn(`[transcribe] OpenAI ${r.status}: ${said}`);
     throw new SpeechFailure(providerReason(r.status, said), "openai");
   }

@@ -54,7 +54,7 @@ const DECODERS: Record<string, string> = {
   "api/work/tasks/review.ts": "computer task (work/tasks.ts mayRunHere)",
   "api/enhance.ts": "runStep only: the spawn a plug-in engine runs its own pass's commands with (enhanceHost); the host's own steps (finish, the blend) are computer tasks",
   "api/lib/device-transcribe.ts": "the speech model: deviceTranscribes = This Mac only (work/place.ts mayRunHere rule 1)",
-  "api/lib/device-embed.ts": "the search model: only where deviceTranscribes (This Mac)",
+  "api/lib/device-embed.ts": "the search model: text only (no video or sound), on a person's own server (deviceEmbeds: This Mac, A Server), never Creator Toolset Cloud",
   "api/lib/device-picture.ts": "the picture model: library/pictures.ts picturesHere (mayRunHere)",
   "api/work/library.ts": "a computer's own work (the work package)",
   "api/work/look.ts": "a computer's own work (the work package)",

@@ -92,13 +92,14 @@ describe("estimate", () => {
     // measured: 20 s each, three at a time on a connected AI (one slot kept for its person)
     expect(step("describe").route).toBe("provider");
     expect(step("describe").seconds).toBeCloseTo(2000 / 3, 5);
-    expect(step("embed").route).toBe("none"); // on by default, no OpenAI key
+    // on by default, and a person's own server makes them with its own model, with no key
+    expect(step("embed")).toMatchObject({ route: "device", seconds: 200 });
     expect(e.seconds).toBe(Math.max(...e.steps.map((s) => s.seconds)));
-    // the person's own computer makes them with no key
-    process.env.CT_LOCAL = "1";
-    const here = await estimate("lib_e", "local", { clips: 100, bytes: 100 * 30_000_000 });
-    delete process.env.CT_LOCAL;
-    expect(here.steps.find((x) => x.step === "embed")).toMatchObject({ route: "device", seconds: 200 });
+    // the server shared by many has no model of its own: with no OpenAI key there, nothing makes them
+    process.env.CT_SERVER = "cloud";
+    const shared = await estimate("lib_e", "local", { clips: 100, bytes: 100 * 30_000_000 });
+    delete process.env.CT_SERVER;
+    expect(shared.steps.find((x) => x.step === "embed")!.route).toBe("none");
   });
 
   it("leaves out a blurred copy's job that only took its original's result", async () => {
@@ -228,9 +229,12 @@ describe("what the page counts", () => {
     d.prepare("UPDATE jobs SET state = 'done', done_at = ? WHERE state = 'queued'").run(Date.now() - 3_600_000);
     expect(await progress("lib_e", "local")).toMatchObject({ left: 0, stages: [] });
     enqueueJob(d, "lib_e", "v3", "embed", "local", true);
-    // search by meaning has no key here: it is no line (it waits for a key in `waiting`, once claimed); v3's earlier
-    // steps were the run before
-    expect(await counts()).toEqual([]);
+    // on the server shared by many, search by meaning has no key here: it is no line (it waits for a key in `waiting`,
+    // once claimed); v3's earlier steps were the run before
+    process.env.CT_SERVER = "cloud";
+    const shared = await counts();
+    delete process.env.CT_SERVER;
+    expect(shared).toEqual([]);
     d.prepare("DELETE FROM jobs WHERE kind != 'describe'").run();
   });
 });
