@@ -657,7 +657,10 @@ final class Recorder: ObservableObject {
             // this toolbar's answer only (one opened since has its own); it may land during the count-in or the take
             guard let got = await self?.workspaces?(), let self, self.toolbarOpened == opened else { return }
             self.setup.workspaces = got.list
-            if self.setup.workspace == nil { self.setup.workspace = got.list.contains { $0.id == got.current } ? got.current : got.list.first?.id }
+            // the workspace picked in the last toolbar, while it is still one of them; else the window's
+            let last = UserDefaults.standard.string(forKey: "recorderWorkspace")
+            let start = [last, got.current].compactMap { $0 }.first { id in got.list.contains { $0.id == id } }
+            if self.setup.workspace == nil { self.setup.workspace = start ?? got.list.first?.id }
         }
         // the bubble follows the camera choice only: any other change of the toolbar leaves the open camera alone
         cameraWatch = setup.objectWillChange.sink { [weak self] in

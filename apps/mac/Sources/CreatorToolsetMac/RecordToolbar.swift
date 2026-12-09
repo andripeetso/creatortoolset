@@ -253,7 +253,10 @@ struct ToolbarView: View {
     private var workspaceMenu: some View {
         Menu {
             ForEach(setup.workspaces) { w in
-                Button { setup.workspace = w.id } label: {
+                Button {
+                    setup.workspace = w.id
+                    UserDefaults.standard.set(w.id, forKey: "recorderWorkspace")   // the next toolbar starts on it
+                } label: {
                     if w.id == setup.workspace { Label(w.name, systemImage: "checkmark") } else { Text(w.name) }
                 }
             }
