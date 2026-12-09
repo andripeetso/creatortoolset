@@ -45,6 +45,8 @@ const me = () => useAuth.getState().me?.username ?? null;
  * current workspace, where every other device starts, stays as it is: until this window picks another itself.
  */
 let openedIn: string | null = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("ws");
+/** The workspace this window was opened for, until it picks another itself (null: none). */
+export const openedFor = () => openedIn;
 
 /**
  * A copy of the projects into the store. A notice's refetch (`keepMine`) keeps the project this window is in while that

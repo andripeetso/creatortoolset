@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { bareNow, chatLayout, leavesChat, dragChatEdge, frontAt, frontReaches, LIST_MAX, LIST_MIN, LIST_W, MIN_CHAT, MIN_PAGE, paneBelow, useChatMode } from "./chat-mode";
+import { bareNow, chatLayout, keepsOpenedFor, leavesChat, dragChatEdge, frontAt, frontReaches, LIST_MAX, LIST_MIN, LIST_W, MIN_CHAT, MIN_PAGE, paneBelow, useChatMode } from "./chat-mode";
 
 const fresh = { w: 0, page: true };
 
@@ -121,6 +121,21 @@ describe("dragging the chats' edge", () => {
     run();
     expect(useChatMode.getState().drag).toBe(0);
     vi.unstubAllGlobals();
+  });
+});
+
+describe("keepsOpenedFor", () => {
+  const at = { first: true, openedFor: "here", chatWs: "other", ws: "here" };
+  it("keeps the workspace a window was opened for when the first chat it shows is another workspace's", () => {
+    expect(keepsOpenedFor(at)).toBe(true);
+  });
+  it("follows the chat otherwise: a later chat, a window opened for none or since moved, the same workspace, none known yet", () => {
+    expect(keepsOpenedFor({ ...at, first: false })).toBe(false);
+    expect(keepsOpenedFor({ ...at, openedFor: null })).toBe(false);
+    expect(keepsOpenedFor({ ...at, ws: "moved" })).toBe(false);
+    expect(keepsOpenedFor({ ...at, chatWs: "here" })).toBe(false);
+    expect(keepsOpenedFor({ ...at, chatWs: undefined })).toBe(false);
+    expect(keepsOpenedFor({ ...at, openedFor: null, ws: null })).toBe(false);
   });
 });
 

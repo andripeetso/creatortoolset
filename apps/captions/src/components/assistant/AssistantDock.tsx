@@ -28,7 +28,7 @@ import {
   useAssistant,
 } from "@/lib/assistant";
 import { toast } from "sonner";
-import { bareNow, leavesChat, useChatMode, useChatModeKey, useChatModeLayout, washTo } from "@/lib/chat-mode";
+import { bareNow, keepsOpenedFor, leavesChat, useChatMode, useChatModeKey, useChatModeLayout, washTo } from "@/lib/chat-mode";
 import { historyDepth } from "@/lib/history-depth";
 import { cornerOf, storePlace, storedPlace, type Corner, type Place } from "@/lib/dock-place";
 import { pageContext } from "@/lib/page-context";
@@ -52,7 +52,7 @@ import { WorkCards, WorkingFor, servedWork } from "./WorkCards";
 import { chatTitle, useChats, type NewChatOpts } from "./ChatList";
 import { ChatEdge, ChatHeader, ChatsAside } from "./ChatModeChrome";
 import { StartSuggestions, WorkPicker } from "./WorkPicker";
-import { useWorkspace } from "@/lib/workspace";
+import { openedFor, useWorkspace } from "@/lib/workspace";
 import { leaveFor, leftForWorkspace } from "@/lib/page-workspace";
 import { chatFilterNow, NewChatWorkspace } from "./Workspaces";
 import { rememberChatPage, useChatPage } from "./useChatPage";
@@ -405,12 +405,21 @@ export function AssistantDock() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, view?.id, last?.id, last?.status, busyDot]);
   // in chat mode the window follows the open chat's or draft's workspace (window-local, never overwriting other drafts or the account default)
+  const firstShown = useRef(true);
   useEffect(() => {
     if (!chatMode || !wsLoaded) return;
     if (leaving) {
       elsewhere.current = null;
       useChatDrafts.getState().startDraft({ workspaceId: wsNow, pagePath: null });
       if (!useChatMode.getState().bare) washTo({ bare: true });
+      return;
+    }
+    if (!currentKey) return; // no chat on show yet: nothing to follow
+    const first = firstShown.current;
+    firstShown.current = false;
+    // a window opened for one workspace keeps it, with the page it was opened on beside a new chat there (keepsOpenedFor)
+    if (keepsOpenedFor({ first, openedFor: openedFor(), chatWs: openWs, ws: wsNow })) {
+      useChatDrafts.getState().startDraft({ workspaceId: wsNow, pagePath: routeRef.current });
       return;
     }
     followWorkspace(openWs);

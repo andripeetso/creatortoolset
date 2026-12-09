@@ -16,6 +16,10 @@ vi.mock("@/lib/sync", async (real) => ({
     return () => void set.delete(fn);
   },
 }));
+// the workspace the window was opened for (?ws=), read once when lib/workspace.ts loads: set per test here
+const opened = vi.hoisted(() => ({ ws: null as string | null }));
+vi.mock("@/lib/workspace", async (real) => ({ ...(await real<typeof import("@/lib/workspace")>()), openedFor: () => opened.ws }));
+import { useWorkspace } from "@/lib/workspace";
 import { AssistantDock } from "./AssistantDock";
 import { useChatDrafts } from "./chat-drafts";
 
@@ -29,6 +33,8 @@ afterEach(() => {
   useAuth.setState({ me: null });
   useChatMode.setState({ on: false, bare: false, page: true });
   useChatDrafts.setState({ drafts: [], activeDraftId: null, replyDrafts: {} });
+  useWorkspace.getState().reset();
+  opened.ws = null;
   persistChatBubble(true);
 });
 
@@ -442,4 +448,20 @@ it("waits for an earlier thinking reply to finish before probing a pending Mac s
   expect(answers).toHaveLength(1);
   const errP = [...document.querySelectorAll("p")].find((p) => p.textContent?.includes('"whoosh.wav": denied'));
   expect(errP?.className).toContain("whitespace-pre-line");
+});
+
+it("a window opened for one workspace keeps it in chat mode: another workspace's chat is left for a new one beside the page", async () => {
+  opened.ws = "ws_here";
+  useChatMode.setState({ on: true });
+  useWorkspace.setState({ projects: [{ id: "ws_here", name: "Tiny Acrobatics" }, { id: "ws_other", name: "Tiny Homes" }] as never, currentProjectId: "ws_here", loaded: true });
+  const view = { id: "c1", provider: "claude", aiName: "Claude Code", tools: true, chats: true, workspace: "ws_other", messages: [{ id: "u", role: "user", text: "Hi", at: 1 }], past: [], pending: null, navigate: null };
+  vi.stubGlobal("fetch", async (url: string) => (String(url) === "/api/assistant" ? Response.json(view) : String(url) === "/api/assistant/chats" ? Response.json({ chats: [] }) : new Response(null, { status: 404 })));
+  useAuth.setState({ me: { username: "admin", role: "admin" } as never }); // the new chat's screen asks what the account may use
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  await act(async () => root.render(<MemoryRouter initialEntries={["/record/r1?ws=ws_here"]}><AssistantDock /></MemoryRouter>));
+  await act(async () => void (await new Promise((r) => setTimeout(r, 10))));
+
+  expect(useWorkspace.getState().currentProjectId).toBe("ws_here");
+  const drafts = useChatDrafts.getState();
+  expect(drafts.drafts.find((d) => d.id === drafts.activeDraftId)).toMatchObject({ workspaceId: "ws_here", pagePath: "/record/r1?ws=ws_here" });
 });

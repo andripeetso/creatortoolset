@@ -157,6 +157,14 @@ export const bareNow = (was: boolean, s: { chatMode: boolean; another: boolean; 
 export const leavesChat = (s: { was: boolean; on: boolean; started: boolean; chatWs?: string | null; ws: string | null }): boolean =>
   s.on && !s.was && s.started && !!s.chatWs && !!s.ws && s.chatWs !== s.ws;
 
+/**
+ * The window was opened for one workspace (`?ws=`, as the recorder's Edit opens a recording) and is still in it, and the
+ * chat or new chat it shows `first` in chat mode is another workspace's: the window keeps its workspace and a new chat is
+ * started in it beside the page that was asked for, instead of following that chat out of it.
+ */
+export const keepsOpenedFor = (s: { first: boolean; openedFor: string | null; chatWs?: string | null; ws: string | null }): boolean =>
+  s.first && !!s.chatWs && !!s.ws && s.openedFor === s.ws && s.chatWs !== s.ws;
+
 /** The breakpoints a page `pane` wide is narrower than, as <html data-pane> carries them: "lt-lg lt-xl lt-2xl". */
 export const paneBelow = (pane: number): string => BREAKPOINTS.filter(([, px]) => pane < px).map(([name]) => `lt-${name}`).join(" ");
 
