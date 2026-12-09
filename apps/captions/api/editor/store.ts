@@ -887,10 +887,10 @@ function rebuildDirtyEditsIndex(): void {
   const persistedDirty =
     (db.prepare("SELECT value FROM edits_index_meta WHERE key = 'dirty'").get() as { value: string } | undefined)?.value === "1";
   if (!editsIndexDirty && !persistedDirty) return;
-  // cleared before the scan: a mark made from here on, in this process, is seen below and keeps the index dirty
-  editsIndexDirty = false;
   db.exec("BEGIN IMMEDIATE");
   try {
+    // cleared before the scan: a mark made from here on, in this process, is seen below and keeps the index dirty
+    editsIndexDirty = false;
     // scanned inside the transaction: a mark made by another process after the scan would otherwise be cleared at commit
     const items = scanEditsFromDisk() as unknown as Parameters<typeof upsertEditIndex>[0][];
     db.prepare("DELETE FROM edits_index").run();

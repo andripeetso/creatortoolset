@@ -2242,7 +2242,8 @@ export async function finishUpload(
       options,
     );
     if (!added) return c.json({ error: "Not found" }, 404);
-    if (options.joined) await recordJoined(options.joined, added.meta.id);
+    // the video is in either way: a note that could not be written must not turn its answer into a failure
+    if (options.joined) await recordJoined(options.joined, added.meta.id).catch(() => {});
     if (state.assetId) {
       await notify(added.meta, { name: user.username, user: user.username }, {
         kind: "version",

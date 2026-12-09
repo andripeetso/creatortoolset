@@ -320,7 +320,7 @@ export async function receivePart(
   }
   // a part sent again after the join (its answer was lost): nothing is left to take, so it is answered as taken
   if (joined) {
-    await c.req.arrayBuffer().catch(() => {});
+    await c.req.raw.body?.cancel().catch(() => {});
     return c.json({ ok: true, partNumber, size: expectedPartSize(state.total, state.partSize, partNumber) });
   }
   const total = fromState ? state.total : Number(c.req.header("upload-length"));
