@@ -43,7 +43,7 @@ vi.mock("@/lib/page-workspace", async (actual) => ({
 }));
 
 import { setCurrentWorkspace } from "@/lib/current-workspace";
-import { makeLibraryAction, makeReviewAction, saveCompanionCamera, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
+import { makeLibraryAction, makeReviewAction, resolveRecordingWorkspace, saveCompanionCamera, targetLibrary, uploadScreenParts } from "./ScreenProjectPage";
 
 const lib = (id: string, upload: string, extra?: Partial<LibrarySummary>) =>
   ({ id, settings: { upload }, ...extra }) as unknown as LibrarySummary;
@@ -219,6 +219,22 @@ describe("saveCompanionCamera", () => {
     const saved = await saveCompanionCamera(cam, "Demo (camera).mp4", signal, saveMade, true);
     expect(askSavePlaceMock).toHaveBeenLastCalledWith("Demo (camera).mp4", true);
     expect(saved).toBe("/Users/a/Movies/Demo (camera).mp4");
+  });
+});
+
+describe("resolveRecordingWorkspace", () => {
+  const projectIds = ["ws_a", "ws_b", "ws_c"];
+
+  it("defers to ?ws= when present and follows state > active export > recording workspace otherwise", () => {
+    expect(resolveRecordingWorkspace({ search: "?ws=ws_a", state: { workspace: "ws_b" }, recWorkspace: "ws_c", projectIds })).toBeNull();
+    expect(resolveRecordingWorkspace({ search: "", state: { workspace: "ws_b" }, exportWorkspace: "ws_a", recWorkspace: "ws_c", projectIds })).toBe("ws_b");
+    expect(resolveRecordingWorkspace({ search: "", state: null, exportWorkspace: "ws_a", recWorkspace: "ws_c", projectIds })).toBe("ws_a");
+    expect(resolveRecordingWorkspace({ search: "", state: null, exportWorkspace: null, recWorkspace: "ws_c", projectIds })).toBe("ws_c");
+  });
+
+  it("ignores unknown or missing workspace ids", () => {
+    expect(resolveRecordingWorkspace({ search: "", state: null, recWorkspace: "ws_deleted", projectIds })).toBeNull();
+    expect(resolveRecordingWorkspace({ search: "", state: null, recWorkspace: null, projectIds })).toBeNull();
   });
 });
 

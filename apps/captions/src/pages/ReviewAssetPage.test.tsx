@@ -22,8 +22,8 @@ const h = vi.hoisted(() => ({ view: null as unknown, rates: undefined as Array<{
 
 vi.mock("@/lib/local-cache", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/local-cache")>()),
-  useCachedLoad: () => {
-    const [data, set] = useState(h.view);
+  useCachedLoad: (key: string | null) => {
+    const [data, set] = useState(key?.startsWith("/api/review/") ? h.view : undefined);
     return { data, set, refresh: async () => {} };
   },
 }));

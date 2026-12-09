@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Navigate, useNavigate, useParams } from "react-router";
+import { useEffect, useRef, useState } from "react";
+import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ChevronDown, Clapperboard, FolderOpen, Layers, Loader2, Send, Trash2 } from "lucide-react";
 import { AppBar } from "@/components/AppBar";
@@ -33,6 +33,7 @@ import type { LibrarySummary } from "@contracts/library";
 import { canChange, canUse, useMe } from "@/lib/auth";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { openInWorkspace } from "@/lib/page-workspace";
+import { useScreenExport } from "@/lib/screen-export-jobs";
 import { currentProject, useWorkspace } from "@/lib/workspace";
 import { alertDialog } from "@/lib/dialogs";
 import { footageTarget } from "@/lib/editor";
@@ -183,6 +184,20 @@ export function makeReviewAction(cfg: {
   };
 }
 
+/** Picks the workspace to view when opening `/record/<id>` (null when `?ws=` already chose or no known workspace applies). */
+export function resolveRecordingWorkspace(opts: {
+  search: string;
+  state: unknown;
+  exportWorkspace?: string | null;
+  recWorkspace?: string | null;
+  projectIds: readonly string[];
+}): string | null {
+  if (new URLSearchParams(opts.search).get("ws")) return null;
+  const chosenWs = (opts.state as { workspace?: string } | null)?.workspace;
+  const targetWs = chosenWs ?? opts.exportWorkspace ?? opts.recWorkspace ?? null;
+  return targetWs && opts.projectIds.includes(targetWs) ? targetWs : null;
+}
+
 /** Export's Separate file: an app with macExportSave queued the camera's place upfront; older apps ask once the first file is written. */
 export async function saveCompanionCamera(
   camera: Blob,
@@ -203,11 +218,29 @@ export async function saveCompanionCamera(
  */
 export default function ScreenProjectPage() {
   const { id = "" } = useParams();
+  const { search, state } = useLocation();
   const navigate = useNavigate();
   const list = useLocalRecordings();
-  const projects = useWorkspace((s) => s.projects);
-  const project = useWorkspace(currentProject);
   const rec = list?.find((r) => r.id === id);
+  const projects = useWorkspace((s) => s.projects);
+  const wsLoaded = useWorkspace((s) => s.loaded);
+  const project = useWorkspace(currentProject);
+  // Opening a recording from /record uses the workspace picked when it was recorded (unless ?ws=, a cross-workspace link, or an active export already chose one).
+  const appliedWsFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!rec || !wsLoaded || appliedWsFor.current === rec.id) return;
+    appliedWsFor.current = rec.id;
+    const activeJob = useScreenExport.getState().job;
+    const targetWs = resolveRecordingWorkspace({
+      search,
+      state,
+      exportWorkspace: activeJob?.href === `/record/${rec.id}` ? activeJob.workspace : null,
+      recWorkspace: rec.workspace,
+      projectIds: projects.map((p) => p.id),
+    });
+    if (targetWs) useWorkspace.getState().view(targetWs);
+  }, [rec, wsLoaded, projects, search, state]);
+
   // The recording made ready: at once in an app whose local files take requests at once; in an older app its video is
   // read whole first (lib/local-files.ts). Opened once per recording: the list is pushed again on every change.
   type Opened = Awaited<ReturnType<typeof openLocalRecording>>;

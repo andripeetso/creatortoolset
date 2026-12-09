@@ -46,6 +46,7 @@ import { Picture } from "@/components/Picture";
 import { PictureRulers, RULER, type Guide } from "@/components/PictureRulers";
 import { ChatModeButton } from "@/components/assistant/ChatModeButton";
 import { HistoryArrows, HomeLink } from "@/components/HomeLink";
+import { HomeActivity } from "@/components/HomeActivity";
 import { UserMenu } from "@/components/UserMenu";
 import { ReviewShareButton } from "@/components/ReviewShareButton";
 import {
@@ -2164,6 +2165,7 @@ function Header({
         {view.user && (
           // phones: the library's header has it; this row is full
           <span className="hidden sm:contents">
+            <HomeActivity />
             <UserMenu />
           </span>
         )}
