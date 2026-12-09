@@ -1047,7 +1047,9 @@ final class Dictation: ObservableObject {
 
     /// Settings → AI → Voice → Dictation, as the page shows it.
     func bridgeState() -> [String: Any] {
-        [
+        // read off this thread, the main one: a sound system that has stopped answering froze every launch here
+        let mics = AudioAsk.shared.read { (standard: AVCaptureDevice.default(for: .audio)?.uniqueID ?? "", all: InputDevice.inputs()) }
+        return [
             "on": prefs.on,
             // each action's key as shown ("" = none), and the one whose picker is open
             "keys": Dictionary(uniqueKeysWithValues: DictationAction.allCases.map { ($0.rawValue, prefs.keys[$0]?.display ?? "") }),
@@ -1072,8 +1074,8 @@ final class Dictation: ObservableObject {
             "sounds": prefs.sounds,
             // the microphone dictation records ("" = the default input), the current default, and the ones connected now
             "mic": UserDefaults.standard.string(forKey: InputDevice.micKey) ?? "",
-            "defaultMic": AVCaptureDevice.default(for: .audio)?.uniqueID ?? "",
-            "mics": InputDevice.inputs().map { ["id": $0.id, "name": $0.name] },
+            "defaultMic": mics?.standard ?? "",
+            "mics": (mics?.all ?? []).map { ["id": $0.id, "name": $0.name] },
             "server": prefs.server,
             "serverAnswers": serverAnswers() ?? NSNull(),
             // the key's service the server's engine writes with ("" = the server's own choice); Settings may pick one

@@ -54,7 +54,9 @@ final class AudioCapture {
 
         // Check the device before any input touches it: a missing input or a
         // 0 Hz / 0 channel format raises an ObjC exception in AVAudioEngine.
-        let device = try InputDevice.current()
+        // Asked off this thread, the main one: a sound system that has stopped answering froze the app here (`AudioAsk`).
+        guard let found = AudioAsk.shared.read({ Result { try InputDevice.current() } }) else { throw CaptureError.audioNotAnswering }
+        let device = try found.get()
 
         converters.resetAll()
         buffer.reset(startedAt: startedAt)
@@ -502,6 +504,34 @@ final class ConverterCache: @unchecked Sendable {
 /// `AVAudioEngine` raises an Objective-C exception on `installTap` or
 /// `start()`, which Swift cannot catch. Checking here turns that into a
 /// `CaptureError`.
+/// Asks Core Audio off the calling thread and gives up after `timeout`. macOS's audio service can stop answering
+/// (seen deadlocked for an hour), and a read on the main thread then froze the app at every launch and at a
+/// dictation key. While a read is stuck nothing new is asked, so only the first caller waits; once it answers, the
+/// reads go through again.
+final class AudioAsk: @unchecked Sendable {
+    static let shared = AudioAsk()
+    private let lock = NSLock()
+    private var stuck = false
+    private final class Answer<T>: @unchecked Sendable { var value: T? }
+
+    /// What `ask` answers, or nil when it has not within `timeout` or an earlier read is still stuck.
+    func read<T>(timeout: TimeInterval = 1, _ ask: @escaping @Sendable () -> T) -> T? {
+        guard !lock.withLock({ stuck }) else { return nil }
+        let answer = Answer<T>()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            let value = ask()
+            self.lock.withLock { answer.value = value; self.stuck = false }
+            done.signal()
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            // an answer that came in this instant is still taken below
+            lock.withLock { if answer.value == nil { stuck = true } }
+        }
+        return lock.withLock { answer.value }
+    }
+}
+
 struct InputDevice: Equatable {
     var sampleRate: Double
     var channels: UInt32
@@ -691,6 +721,8 @@ enum CaptureError: Error, UserFacingError, CustomStringConvertible {
     case microphonePending
     /// Core Audio reports no default input device.
     case noInputDevice
+    /// macOS's audio service did not answer (`AudioAsk`).
+    case audioNotAnswering
     /// The input reports a format that cannot be recorded (0 Hz or 0 channels).
     case invalidInputFormat(sampleRate: Double, channels: UInt32)
     /// `AVAudioEngine.start()` threw.
@@ -707,6 +739,8 @@ enum CaptureError: Error, UserFacingError, CustomStringConvertible {
             return "microphone access not granted yet: answer the macOS prompt, then try again"
         case .noInputDevice, .invalidInputFormat:
             return "no microphone available: choose an input in System Settings → Sound"
+        case .audioNotAnswering:
+            return "this Mac's sound isn't answering: restart the Mac"
         case .engineStartFailed:
             return "microphone failed to start: try again, or check System Settings → Sound"
         case .routeChanged:
