@@ -44,7 +44,7 @@ const { CARD_TEXT_MAX, cardClipFile, cardFile, cardScriptFile, clearCards, ERROR
 const { anchorOf, cardWindow, placeCards } = await import("./place");
 const { fixPrompt, parsePlan, parseScript } = await import("./prompts");
 const { cardsDraw, scriptThrew, scriptTimedOut } = await import("./device");
-const { clock, LOOK_PICTURES, macStatus, MAKE_PICTURES, resetCardsForReplan, serverDraw, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
+const { cardsKeepNotes, clock, LOOK_PICTURES, macStatus, MAKE_PICTURES, resetCardsForReplan, serverDraw, SHEET_MAX_BYTES, SHEET_MAX_SIDE, syncCardsAfterCut } = await import("./step");
 
 const cookies: Record<string, string> = {};
 async function login(username: string) {
@@ -1190,7 +1190,7 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
     settle(id);
   }, 120_000);
 
-  it("notesKey detects new notes past EDIT_FEEDBACK_MAX (60) and re-plans line cards", async () => {
+  it("notesKey detects new notes past EDIT_FEEDBACK_MAX and re-plans line cards", async () => {
     const id = await newEdit();
     await addFeedback(id, Array.from({ length: EDIT_FEEDBACK_MAX }, (_, k) => ({ at: 1000 + k, from: "chat" as const, by: "maker", text: `note ${k}` })));
     answers = [PLAN, SCRIPT, "OK"];
@@ -1200,7 +1200,7 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
     expect(readCards(id, "v1")).toMatchObject({ done: true, notes: EDIT_FEEDBACK_MAX, notesKey: notesKeyOf(readEdit(id)!.feedback) });
     settle(id);
 
-    // 61st note arrives: feedback.length stays capped at EDIT_FEEDBACK_MAX (60), but notesKey changes!
+    // one more note arrives: feedback.length stays capped at EDIT_FEEDBACK_MAX, but notesKey changes!
     await addFeedback(id, [{ at: 2000, from: "chat", by: "maker", text: "note 60 make it punchier" }]);
     expect(readEdit(id)!.feedback).toHaveLength(EDIT_FEEDBACK_MAX);
     answers = [JSON.stringify({ cards: [{ line: 2, text: "Tuck chin fast" }] }), SCRIPT, "OK"];
@@ -1211,6 +1211,26 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
     await drawOnMac();
     await step(); // look
     expect(readCards(id, "v1")?.cards).toMatchObject([{ id: "c1", text: "Tuck chin fast" }]);
+    settle(id);
+  }, 120_000);
+
+  it("a version an AI tool is making keeps its cards: a note sent since they were planned does not plan the line cards again beside it", async () => {
+    const id = await newEdit();
+    answers = [PLAN, SCRIPT, "OK"];
+    await toCards(id);
+    await drawOnMac();
+    await step();
+    const planned = readCards(id, "v1")!.cards;
+    settle(id);
+    await addFeedback(id, [{ at: 2000, from: "review", by: "maker", text: "the music is too loud" }]);
+    await cardsKeepNotes(id, "v1");
+    expect(readCards(id, "v1")).toMatchObject({ done: true, notesKey: notesKeyOf(readEdit(id)!.feedback) });
+    const before = asked.length;
+    enqueueJob(libraryDb(), "maker", `${id}:v1`, "cards", "maker", true, "edit_jobs");
+    only(id);
+    await step();
+    expect(asked).toHaveLength(before);
+    expect(readCards(id, "v1")?.cards).toEqual(planned);
     settle(id);
   }, 120_000);
 

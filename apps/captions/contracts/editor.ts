@@ -773,6 +773,8 @@ export interface EditFeedback {
   from: "chat" | "review";
   /** the version it was said about ("v1".."v5"; a Review comment's own version) */
   variant?: string;
+  /** a Review comment: which of that version's Review versions it was written on, so its moment is read on that cut */
+  n?: number;
   /** seconds into that version, when it sits on a moment (a Review comment) */
   t?: number;
   text: string;
@@ -785,7 +787,7 @@ export interface EditFeedback {
   rebuild?: false;
 }
 /** Notes one edit keeps, and the characters of each. */
-export const EDIT_FEEDBACK_MAX = 60;
+export const EDIT_FEEDBACK_MAX = 200;
 export const EDIT_FEEDBACK_TEXT_MAX = 4000;
 
 /** Why an edit stands out in Editor's cleanup view (abandoned categories sort first). */

@@ -32,7 +32,7 @@ const { EDIT_FEEDBACK_MAX } = await import("../../contracts/editor");
 const { editorTools } = await import("../mcp-tools/editor");
 const { Waiting } = await import("./analyze");
 const { indexSources, shotLog, STILL_WAITING_MS } = await import("./index");
-const { planStep } = await import("./plan");
+const { noteLines, planStep } = await import("./plan");
 const { addFeedback, readEdit, readStep, saveStep } = await import("./store");
 const { change, createStyle } = await import("./styles");
 const { LIMIT_WAIT_S, limitWait, STEPS, tick } = await import("./worker");
@@ -307,8 +307,9 @@ describe.skipIf(rootReplaced)("the person's notes", () => {
     expect((await call("POST", `/api/editor/${id}/feedback`, { text: "y".repeat(4000) })).status).toBe(200);
     expect(readEdit(id)!.feedback!.map((n) => n.text.length)).toEqual([text.length, 8, 4000]);
     await call("POST", `/api/editor/${id}/stop`);
-    // past the cap the oldest go, never the newest
-    await addFeedback(id, Array.from({ length: EDIT_FEEDBACK_MAX }, (_, k) => ({ at: k, from: "chat" as const, by: "maker", text: `note ${k}` })));
+    // past the cap the oldest go (by when each was said), never the newest
+    const later = Date.now() + 1000;
+    await addFeedback(id, Array.from({ length: EDIT_FEEDBACK_MAX }, (_, k) => ({ at: later + k, from: "chat" as const, by: "maker", text: `note ${k}` })));
     const kept = readEdit(id)!.feedback!;
     expect(kept).toHaveLength(EDIT_FEEDBACK_MAX);
     expect([kept[0]!.text, kept.at(-1)!.text]).toEqual(["note 0", `note ${EDIT_FEEDBACK_MAX - 1}`]);
@@ -354,25 +355,40 @@ describe.skipIf(rootReplaced)("the person's notes", () => {
     }
   });
 
-  it("copies the open comments of a Changes video's newest version, each once", async () => {
+  it("keeps every comment written on an edit's Review video as a note, each once: any version, done or not, its hand edits in words, never a reply or an AI tool's", async () => {
     const id = await create(["ver_1"]);
     const asset = randomUUID();
     mkdirSync(path.join(dir, "review", asset), { recursive: true });
-    writeFileSync(path.join(dir, "review", asset, "meta.json"), JSON.stringify({ id: asset, owner: "maker", name: "Cut", versions: [{ n: 1 }, { n: 2 }], approval: { status: "changes" } }));
+    writeFileSync(path.join(dir, "review", asset, "meta.json"), JSON.stringify({ id: asset, owner: "maker", name: "Cut", versions: [{ n: 1, fps: 30 }, { n: 2, fps: 30 }], approval: { status: "changes" } }));
     const c = (id: string, version: number, text: string, more: object = {}) => ({ id, version, text, author: "Maker", user: "maker", createdAt: Number(id.slice(1)), ...more });
+    const hand = { "timeline-edits": { edits: [{ key: "V1:0", label: "Shot 1", tail: -30 }] } };
     writeFileSync(
       path.join(dir, "review", asset, "comments.json"),
-      JSON.stringify([c("c5", 2, "this one's dull", { t: 1.4 }), c("c6", 2, "Too long overall"), c("c7", 2, "agreed", { parentId: "c5" }), c("c8", 2, "fixed already", { t: 3, resolved: true }), c("c1", 1, "an older version's", { t: 2 })]),
+      JSON.stringify([
+        c("c5", 2, "this one's dull", { t: 1.4 }),
+        c("c6", 2, "Too long overall"),
+        c("c7", 2, "agreed", { parentId: "c5" }),
+        c("c8", 2, "fixed already", { t: 3, resolved: true }),
+        c("c1", 1, "an older version's", { t: 2 }),
+        c("c9", 2, "the assistant's own line", { ai: true }),
+        c("c10", 2, "", { t: 4, plugins: hand }),
+      ]),
     );
     await saveStep(id, "review", { v1: { assetId: asset, n: 2 } });
-    emitEvent("review.changes", { asset, owner: "maker", by: "maker" });
-    await vi.waitFor(() => expect(readEdit(id)!.feedback).toHaveLength(2));
+    // as a comment is written, and again when the video is set to Changes
+    emitEvent("review.comments", { asset, owner: "maker" });
+    await vi.waitFor(() => expect(readEdit(id)!.feedback).toHaveLength(5));
     emitEvent("review.changes", { asset, owner: "maker", by: "maker" });
     await new Promise((r) => setTimeout(r, 100));
+    // oldest first by when each was said, with the Review version its moment is on
     expect(readEdit(id)!.feedback).toEqual([
-      { at: 5, from: "review", variant: "v1", t: 1.4, text: "this one's dull", by: "maker" },
-      { at: 6, from: "review", variant: "v1", text: "Too long overall", by: "maker" },
+      { at: 1, from: "review", variant: "v1", n: 1, t: 2, text: "an older version's", by: "maker" },
+      { at: 5, from: "review", variant: "v1", n: 2, t: 1.4, text: "this one's dull", by: "maker" },
+      { at: 6, from: "review", variant: "v1", n: 2, text: "Too long overall", by: "maker" },
+      { at: 8, from: "review", variant: "v1", n: 2, t: 3, text: "fixed already", by: "maker" },
+      { at: 10, from: "review", variant: "v1", n: 2, t: 4, text: expect.stringMatching(/^\[their own timeline edits: Shot 1.*\]$/), by: "maker" },
     ]);
+    expect(noteLines(readEdit(id)!.feedback!)[0]).toBe('- In Review on v1 (its version 1) at 2.0 s: "an older version\'s"');
   });
 });
 

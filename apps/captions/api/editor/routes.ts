@@ -76,7 +76,7 @@ import { cardsApp, withVersionLock } from "./cards/routes";
 import { nativeSessionApp } from "./native-session";
 import { editorCleanupApp } from "./cleanup";
 import { clearCards, MAX_SHEET_NOTES, readCards, saveCards, sheetFile } from "./cards/state";
-import { resetCardsForReplan, syncCardsAfterCut } from "./cards/step";
+import { cardsKeepNotes, resetCardsForReplan, syncCardsAfterCut } from "./cards/step";
 import { heldPasses, markRead, readKeys, sheetOf, todoFor, waitsGo, workerOf } from "./todo";
 import { approvePass, markPasses, nextPass, PASS_WORD, type Pass } from "./passes";
 import { createStyle, deleteStyle, findStyle, markAsked, removeLearned, setDefault, stylesView, updateStyle } from "./styles";
@@ -339,19 +339,32 @@ const settingsOf = async (c: C) => (await sharedHere(c.get("user")))?.owner ?? c
 // an edit made from clips still uploading (a phone's New edit) starts once the last one is in
 onUploadDone.push((id, version) => void uploadFinished(id, version));
 
-/** A Review video an edit made is set to Changes: the open comments of its newest version become the edit's notes, each once. */
-onEvent("review.changes", async ({ asset, owner }) => {
+/**
+ * A Review video an edit made: every comment written on it becomes one of the edit's notes, each once, as it is written
+ * (and all of them again when the video is set to Changes, which brings in the ones from before this was kept). On any
+ * of its versions, done or not: a later version made from the script reads them all. With the hand timeline edits a
+ * comment carries, in words. Never a comment an AI's tool wrote.
+ */
+async function keepComments(asset: string, owner: string): Promise<void> {
   const hit = findEditByReviewAsset(asset, owner);
   if (!hit) return;
   const { edit: e, variant } = hit;
-  const newest = Math.max(0, ...((await readMeta(asset))?.versions ?? []).map((v) => v.n));
-  const open = (await readComments(asset)).filter((x) => x.version === newest && !x.parentId && !x.resolved && x.text.trim());
+  const fpsOf = new Map(((await readMeta(asset))?.versions ?? []).map((v) => [v.n, v.fps]));
+  const said = (await readComments(asset)).flatMap((x) => {
+    if (x.parentId || x.ai) return [];
+    const hand = cleanEdits((x.plugins?.["timeline-edits"] as { edits?: unknown } | undefined)?.edits);
+    const text = [x.text.trim(), hand.length ? `[their own timeline edits: ${describeEdits(hand, fpsOf.get(x.version) || 25)}]` : ""].filter(Boolean).join(" ");
+    return text ? [{ at: x.createdAt, from: "review" as const, variant, n: x.version, ...(x.t !== undefined ? { t: x.t } : {}), text, by: x.user ?? x.author }] : [];
+  });
+  if (!said.length) return;
   await serialFor(e.id, async () => {
     const cur = readEdit(e.id);
     if (!cur || cur.trashedAt) return;
-    await addFeedback(e.id, open.map((x) => ({ at: x.createdAt, from: "review" as const, variant, ...(x.t !== undefined ? { t: x.t } : {}), text: x.text, by: x.user ?? x.author })));
+    await addFeedback(e.id, said);
   });
-});
+}
+onEvent("review.changes", ({ asset, owner }) => keepComments(asset, owner));
+onEvent("review.comments", ({ asset, owner }) => keepComments(asset, owner));
 
 /**
  * A cut an edit in passes filed was approved in Review: that is the go for its next pass (approvePass). Only the newest
@@ -1057,7 +1070,8 @@ async function clearCritiqueOnly(editId: string, name: string): Promise<void> {
  * any stranded `critiqueOnly`; when `stage` is `false` (explicit unstage, manual human render, or stopEdit), clears
  * both `critiqueOnly` and `due` so manual renders file directly to Review after deterministic QC.
  */
-async function prepareRenderStaging(editId: string, name: string, stage: boolean | undefined): Promise<void> {
+async function prepareRenderStaging(editId: string, name: string, stage: boolean | undefined, byTool = false): Promise<void> {
+  if (byTool) await cardsKeepNotes(editId, name);
   const d = readDraft(editId, name);
   if (!d) return;
   if (stage === true) {
@@ -1783,7 +1797,7 @@ editorApp.post("/:id/drafts/:name/cut", async (c) => {
     }
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
     if (render) {
-      await prepareRenderStaging(r.e.id, name, stageArg);
+      await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -1817,7 +1831,7 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
     if (hasLocalSources(d.timeline)) return c.json({ error: "Process and ingest local clips to Media Library before rendering", code: "local_unprocessed" }, 409);
     cancelPendingMaterialize(r.e.id, name);
     if (hasBlockingJob(r.e.id, name)) return c.json({ error: "This version is still being made", code: "conflict" }, 409);
-    await prepareRenderStaging(r.e.id, name, stageArg);
+    await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
     const kind = await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     return c.json({ ...viewFor(r), step: kind, ...(stageArg === true ? { stage: true } : {}) });
   });
@@ -1867,7 +1881,7 @@ async function runIntentDraft(
     await syncCardsAfterCut(r.e.id, name, result.timeline);
     const shouldRender = render && !hasLocalSources(result.timeline);
     if (shouldRender) {
-      await prepareRenderStaging(r.e.id, name, stageArg);
+      await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -2301,7 +2315,7 @@ editorApp.put("/:id/drafts/:name/timeline", async (c) => {
     }
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
     if (render && !hasLocalSources(timeline)) {
-      await prepareRenderStaging(r.e.id, name, stageArg);
+      await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
       await queueRender(db, r.e.workspaceId, r.e.id, name, r.user);
     }
     const rev = draftRev(r.e.id, name);
@@ -2437,7 +2451,7 @@ editorApp.post("/:id/drafts/:name/restore", async (c) => {
       await markDraft(r.e.id, name, restored);
     }
     const stageArg: boolean | undefined = typeof b.stage === "boolean" ? b.stage : viaTool(c) ? undefined : false;
-    await prepareRenderStaging(r.e.id, name, stageArg);
+    await prepareRenderStaging(r.e.id, name, stageArg, viaTool(c));
     const queued = render && !hasLocalSources(restored?.timeline);
     if (queued) {
       await queueRender(libraryDb(), r.e.workspaceId, r.e.id, name, r.user);

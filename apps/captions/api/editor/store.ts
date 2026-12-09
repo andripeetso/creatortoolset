@@ -197,8 +197,11 @@ export async function addFeedback(id: string, notes: EditFeedback[]): Promise<nu
     const note: EditFeedback = { ...n, text: n.text.slice(0, EDIT_FEEDBACK_TEXT_MAX) };
     if (note.text.trim() && ![...had, ...add].some((x) => same(x, note))) add.push(note);
   }
-  if (add.length) await saveEdit({ ...e, feedback: [...had, ...add].slice(-EDIT_FEEDBACK_MAX) });
-  return add.length;
+  // by when each was said, so an older Review comment that arrives late is not read as the newest word
+  const next = [...had, ...add].sort((a, b) => a.at - b.at).slice(-EDIT_FEEDBACK_MAX);
+  const kept = add.filter((n) => next.includes(n)).length;
+  if (kept) await saveEdit({ ...e, feedback: next });
+  return kept;
 }
 
 /**

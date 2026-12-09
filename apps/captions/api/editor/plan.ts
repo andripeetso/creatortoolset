@@ -658,7 +658,7 @@ export function timelineLines(index: FootageIndex): Map<string, string[]> {
 
 /** The person's notes as a prompt quotes them, oldest first: where each was said, then their words as they are. */
 export const noteLines = (notes: EditFeedback[]): string[] =>
-  notes.map((n) => `- ${n.from === "review" ? `In Review${n.variant ? ` on ${n.variant}` : ""}${n.t !== undefined ? ` at ${n.t.toFixed(1)} s` : ""}` : `In chat${n.variant ? ` about ${n.variant}` : ""}`}: ${JSON.stringify(n.text)}`);
+  notes.map((n) => `- ${n.from === "review" ? `In Review${n.variant ? ` on ${n.variant}` : ""}${n.n !== undefined ? ` (its version ${n.n})` : ""}${n.t !== undefined ? ` at ${n.t.toFixed(1)} s` : ""}` : `In chat${n.variant ? ` about ${n.variant}` : ""}`}: ${JSON.stringify(n.text)}`);
 
 /** The person's notes on an edit's versions, oldest first, word for word: how every later version's prompt reads them
  * (a shot-list revise here, a talking-head script in script.ts). */

@@ -425,6 +425,16 @@ async function takeDraw(editId: string, variant: string, cards: PlannedCard[]): 
   return arrived;
 }
 
+/**
+ * A version an AI tool is making (the chat's assistant, with the person's notes and the card tools in hand) keeps its
+ * cards as they are: the notes count as read, so this step does not plan the line cards again beside it.
+ */
+export async function cardsKeepNotes(editId: string, variant: string): Promise<void> {
+  const st = readCards(editId, variant);
+  const feedback = readEdit(editId)?.feedback;
+  if (st?.cards && notesChanged(st, feedback)) await saveCards(editId, variant, { ...st, notes: (feedback ?? []).length, notesKey: notesKeyOf(feedback) });
+}
+
 /** Whether edit feedback changed since these cards were planned (works past EDIT_FEEDBACK_MAX via notesKey, with legacy fallback). */
 function notesChanged(st: CardsState, feedback?: readonly { at: number; text: string }[]): boolean {
   const list = feedback ?? [];
