@@ -632,6 +632,7 @@ exportsApp.post("/", async (c) => {
         projectId,
         clipId,
         projectOriginal(projectId, clipId),
+        user.username, // as runJob: an original only on a computer is rendered on one of the asker's
       ))
     ) {
       return c.json(

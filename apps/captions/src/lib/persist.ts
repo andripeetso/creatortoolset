@@ -795,8 +795,9 @@ async function pumpUploads(): Promise<void> {
   uploading = true;
   try {
     while (uploadQueue.length) {
-      const clipId = uploadQueue.shift()!;
-      await uploadClip(clipId);
+      // it stays in the queue while it uploads, so it is not queued again meanwhile (a failed upload is not tried twice)
+      await uploadClip(uploadQueue[0]!);
+      uploadQueue.shift();
     }
   } finally {
     uploading = false;
@@ -1421,20 +1422,25 @@ async function keepOnMac(projectId: string, clipId: string, file: File): Promise
     if (status.linked) return status; // linked before this page was loaded again
     const where = macPaths.get(file) ?? (await pathOnMac(file, "picked"));
     if (!where) return null;
-    const { getAsset, listLibraries, macIndexOnly, uploadFile } = await import("./library");
+    const { checkUpload, getAsset, listLibraries, macIndexOnly, uploadFile } = await import("./library");
     const lib = (await listLibraries())[0];
     if (!lib || (lib.readOnly && !lib.canAdd)) return null;
     // kept as filmed, as a file dropped in a chat is: the captions are for this video as it is (the server decides who may)
     const up = await uploadFile(lib.id, file, () => {}, undefined, where, { onMac: await macIndexOnly(lib), asFilmed: true });
     const assetId = up.assetId ?? up.duplicateOf;
     if (!assetId) return null;
+    // a file the library had already: the version that is this file, not its clip's newest (a blurred copy of it)
+    const quick = up.duplicateOf ? await (await import("./onMac")).quickPrint(file) : "";
+    const same = quick ? (await checkUpload(lib.id, file.size, `mac:${quick}`, quick).catch(() => null))?.versionId : undefined;
     const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/library`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ versionId: (await getAsset(lib.id, assetId)).versionId }),
+      body: JSON.stringify({ versionId: same ?? (await getAsset(lib.id, assetId)).versionId }),
     });
     return res.ok ? ((await res.json()) as UploadResp) : null;
   } catch (error) {
+    // the server was not reached: the clip says so and Retry asks again, the file is not sent instead
+    if (error instanceof TypeError) throw error;
     console.warn("[cap-upload] not kept on this Mac; uploading:", error instanceof Error ? error.message : error);
     return null;
   }
@@ -1457,7 +1463,10 @@ async function uploadClip(clipId: string): Promise<void> {
     await ensureRemoteClip(projectId, clip);
     // kept on this Mac: the clip never says Uploading
     let resp = await keepOnMac(projectId, clipId, file);
-    if (clipGone(clipId)) return;
+    if (clipGone(clipId)) {
+      await deleteClipRemote(projectId, clipId);
+      return;
+    }
     if (!resp) {
       patchClip(clipId, (now) => ({
         uploadState: badge(CLIP_UPLOAD_MOVES, now.uploadState, "uploading", "uploadClip"),

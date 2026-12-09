@@ -38,9 +38,9 @@ const other = await signIn("other");
 const mac = (await send<{ device: { id: string } }>(tiny, "/api/devices", { name: "Tiny Mac" })).body.device.id;
 const at = "/Volumes/Tiny Drive/Tiny Acrobatics take 2.mov";
 /** A file the Mac app indexed where it is (api/library/on-mac.ts): its version id. */
-const onMac = async (who: Record<string, string>, device?: string) => {
+const onMac = async (who: Record<string, string>, device?: string, path = at, quick = "a") => {
   const lib = (await send<{ libraries: { id: string }[] }>(who, "/api/library")).body.libraries[0]!.id;
-  const made = await send<{ versionId: string }>(who, `/api/library/${lib}/on-mac`, { name: "Tiny Acrobatics take 2.mov", path: at, size: 1234, quick: "a".repeat(64), frames: [], ...(device ? { device } : {}) });
+  const made = await send<{ versionId: string }>(who, `/api/library/${lib}/on-mac`, { name: "Tiny Acrobatics take 2.mov", path, size: 1234, quick: quick.repeat(64), frames: [], ...(device ? { device } : {}) });
   expect(made.status).toBe(200);
   return made.body.versionId;
 };
@@ -59,6 +59,11 @@ describe("a clip kept on the Mac", () => {
     // someone else's clip is not theirs to link
     expect((await send(tiny, `/api/projects/${id}/clips/${clip}/library`, { versionId: await onMac(other) })).status).toBe(404);
     expect((await send(tiny, `/api/projects/${project}/clips/${clip}/library`, { versionId })).status).toBe(404);
+
+    // a file no computer of theirs is known to hold (a Mac app not paired here) is not linked: the page uploads it
+    const unheld = await onMac(tiny, undefined, "/Volumes/Tiny Drive/Tiny Acrobatics take 3.mov", "b");
+    expect((await send(tiny, `/api/projects/${id}/clips/${clip}/library`, { versionId: unheld })).status).toBe(409);
+    expect((await status()).body).toMatchObject({ linked: false, complete: false });
 
     const linked = await send<{ linked: boolean; hasOriginal: boolean }>(tiny, `/api/projects/${id}/clips/${clip}/library`, { versionId });
     expect(linked).toMatchObject({ status: 200, body: { linked: true, hasOriginal: true } });

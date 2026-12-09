@@ -1333,17 +1333,21 @@ projectsApp.post("/:id/clips/:clipId/library", async (c) => {
   const versionId = typeof body?.versionId === "string" ? body.versionId : "";
   // only a clip of this workspace's libraries that the account may see
   if (!okId(clipId) || !versionId || !(await clipsHere(user.username, [versionId]))) return c.json({ error: "Not found" }, 404);
+  const has = okId(id) && existsSync(clipOriginalPath(id, clipId));
+  const file = has ? null : await versionSource(user.username, versionId);
   const clip = await withProjectWrite(id, async () => {
     const meta = await ownedMeta(id, user);
     const entry = meta?.clips.find((x) => x.id === clipId);
     if (!meta || !entry) return null;
+    // nothing here reads it and no computer of the owner's holds it (a Mac app not paired here): not linked, the page uploads it
+    if (!has && !file && !heldOn(versionId, meta.owner ?? "")) return "unheld" as const;
     entry.libraryVersionId = versionId;
     meta.updatedAt = Date.now();
     await writeMeta(meta);
     return entry;
   });
   if (!clip) return c.json({ error: "Not found" }, 404);
-  const file = existsSync(clipOriginalPath(id, clipId)) ? null : await versionSource(user.username, versionId);
+  if (clip === "unheld") return c.json({ error: "No computer of yours holds this file", code: "NOT_HELD" }, 409);
   if (file) await linkOrCopy(file, clipOriginalPath(id, clipId));
   void buildProxyFromOriginal(id, clipId).catch((error) => console.error(`[projects] proxy ${id}/${clipId} failed:`, error));
   return c.json({ ok: true, complete: true, linked: true, ...clipOriginalInfo(id, clipId, clip) });

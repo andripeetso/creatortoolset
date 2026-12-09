@@ -108,6 +108,14 @@ describe("getProjectPersistenceStatus", () => {
     expect(status.message).toContain("in the local copy");
   });
 
+  it("in the Mac app a clip not sent yet is read where it is: it is being prepared, never waiting to upload", () => {
+    const waiting = { projectId: "project-1", saveState: "saving" as const, localSaveState: "saved" as const, clips: [clip("local")] };
+    expect(getProjectPersistenceStatus(waiting).badge).toBe("Edits saved locally · source video waiting to upload");
+    const here = getProjectPersistenceStatus({ ...waiting, keepsHere: true });
+    expect(here.badge).toBe("Edits saved locally · preparing video");
+    expect(here.message).not.toContain("upload");
+  });
+
   it("keeps an upload failure separate from saved transcript edits", () => {
     const status = getProjectPersistenceStatus({
       projectId: "project-1",

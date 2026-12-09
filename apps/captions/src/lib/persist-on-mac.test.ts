@@ -7,7 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 const at = "/Volumes/Tiny Drive/Tiny Acrobatics/take 2.mov";
-const mac = vi.hoisted(() => ({ marked: true, picked: undefined as string | undefined, dropped: [] as { path: string; folder: boolean }[], added: [] as unknown[][] }));
+const mac = vi.hoisted(() => ({
+  marked: true,
+  picked: undefined as string | undefined,
+  dropped: [] as { path: string; folder: boolean }[],
+  added: [] as unknown[][],
+  /** what the library answers the add with, and what happens while it is added */
+  answer: { assetId: "asset1" } as { assetId?: string; duplicateOf?: string },
+  whileAdding: null as null | (() => void),
+  checked: [] as unknown[][],
+}));
 vi.mock("./thisMac", async (orig) => ({
   ...(await orig<typeof import("./thisMac")>()),
   macPageMarked: () => mac.marked,
@@ -17,8 +26,10 @@ vi.mock("./thisMac", async (orig) => ({
 vi.mock("./library", () => ({
   listLibraries: async () => [{ id: "lib1", settings: { upload: "none" } }],
   macIndexOnly: async () => true,
-  uploadFile: async (...args: unknown[]) => (mac.added.push(args), { assetId: "asset1" }),
+  uploadFile: async (...args: unknown[]) => (mac.added.push(args), mac.whileAdding?.(), mac.answer),
   getAsset: async () => ({ versionId: "version1" }),
+  // the version that is this very file (api/library/routes.ts uploads/check)
+  checkUpload: async (...args: unknown[]) => (mac.checked.push(args), { duplicateOf: "asset1", versionId: "sameFile" }),
 }));
 
 const { useStudio } = await import("./store");
@@ -26,8 +37,8 @@ const { initPersistence, noteDropped } = await import("./persist");
 initPersistence();
 
 const ID = "11111111-1111-4111-8111-111111111111";
-const calls: { url: string; body?: unknown }[] = [];
-const server = { linked: false };
+const calls: { url: string; method: string; body?: unknown }[] = [];
+const server = { linked: false, down: false, draftFails: false };
 const states: string[] = [];
 const take = () => useStudio.getState().clips.find((c) => c.name === "take 2.mov");
 const sent = (part: string) => calls.filter((c) => c.url.includes(part));
@@ -35,12 +46,13 @@ const sent = (part: string) => calls.filter((c) => c.url.includes(part));
 beforeEach(() => {
   calls.length = 0;
   states.length = 0;
-  Object.assign(mac, { marked: true, picked: undefined, dropped: [], added: [] });
-  server.linked = false;
+  Object.assign(mac, { marked: true, picked: undefined, dropped: [], added: [], answer: { assetId: "asset1" }, whileAdding: null, checked: [] });
+  Object.assign(server, { linked: false, down: false, draftFails: false });
   vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
     const u = String(url);
-    calls.push({ url: u, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
-    if (u.endsWith("/clips/draft")) return Response.json({ ok: true, revision: 0 });
+    calls.push({ url: u, method: init?.method ?? "GET", ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+    if (server.down) throw new TypeError("Load failed"); // as fetch does when the server is not reached
+    if (u.endsWith("/clips/draft")) return server.draftFails ? Response.json({ error: "Could not add the clip" }, { status: 500 }) : Response.json({ ok: true, revision: 0 });
     if (u.endsWith("/original/status")) return Response.json({ complete: server.linked, hasOriginal: server.linked, linked: server.linked, proxyReady: true });
     if (u.endsWith("/library")) return Response.json({ ok: true, complete: true, linked: (server.linked = true), hasOriginal: true, originalBytes: 0 });
     // the upload's own routes: the server has no object storage, and the parts route says the source is in
@@ -114,5 +126,42 @@ describe("a clip added in the Mac app", () => {
     await vi.waitFor(() => expect(take()?.uploadState).toBe("done"));
     expect(mac.added).toHaveLength(0);
     expect(sent("/original/multipart")).toHaveLength(1);
+  });
+
+  it("a file the library had already is linked as the version that is this file, not its clip's newest (a blurred copy)", async () => {
+    mac.picked = at;
+    mac.answer = { duplicateOf: "asset1" };
+    useStudio.getState().addClips([file()]);
+    await vi.waitFor(() => expect(take()?.uploadState).toBe("done"));
+    expect(mac.checked[0]!.slice(0, 2)).toEqual(["lib1", 3]);
+    expect(sent("/library")[0]?.body).toEqual({ versionId: "sameFile" });
+  });
+
+  it("the server not reached while it is kept: the clip says so and nothing is uploaded instead", async () => {
+    mac.picked = at;
+    useStudio.getState().addClips([file()]);
+    await vi.waitFor(() => expect(sent("/clips/draft")).toHaveLength(1));
+    server.down = true;
+    await vi.waitFor(() => expect(take()).toMatchObject({ uploadState: "error", uploadError: "Load failed" }));
+    expect(sent("/original/multipart")).toHaveLength(0);
+    expect(sent("/original/parts")).toHaveLength(0);
+  });
+
+  it("removed while it is kept: removed on the server too, and never shown as done", async () => {
+    mac.picked = at;
+    mac.whileAdding = () => useStudio.setState((s) => ({ clips: s.clips.filter((c) => c.id === "c1") }));
+    useStudio.getState().addClips([file()]);
+    await vi.waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1));
+    expect(calls.find((c) => c.method === "DELETE")!.url).toMatch(new RegExp(`^/api/projects/${ID}/clips/[^/]+$`));
+    expect(sent("/original/multipart")).toHaveLength(0);
+  });
+
+  it("an upload that fails is not started again by itself", async () => {
+    server.draftFails = true;
+    useStudio.getState().addClips([file()]);
+    useStudio.setState({ currentTime: 1 }); // anything changing while the clip waits used to queue it a second time
+    await vi.waitFor(() => expect(take()?.uploadState).toBe("error"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent("/clips/draft")).toHaveLength(1);
   });
 });

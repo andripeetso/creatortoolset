@@ -1,6 +1,7 @@
 import { Check, Loader2, TriangleAlert } from "lucide-react";
 import { getProjectPersistenceStatus } from "@/lib/persistence-status";
 import { useStudio } from "@/lib/store";
+import { macPageMarked } from "@/lib/thisMac";
 
 function useProjectPersistenceStatus() {
   const projectId = useStudio((s) => s.projectId);
@@ -14,6 +15,7 @@ function useProjectPersistenceStatus() {
     saveState,
     localSaveState,
     clips,
+    keepsHere: macPageMarked(),
   });
 }
 

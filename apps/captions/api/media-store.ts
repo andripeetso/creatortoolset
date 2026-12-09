@@ -303,6 +303,8 @@ export async function projectOriginalExists(
   projectId: string,
   clipId: string,
   legacyPath: string,
+  /** whose computer must hold an original that is not on this server: the one the render runs for (default: the project's owner) */
+  holder?: string,
 ): Promise<boolean> {
   const { localPaths, objectKey, library } = await resolveSharedOriginal(
     projectId,
@@ -313,6 +315,6 @@ export async function projectOriginalExists(
     localPaths.some((localPath) => existsSync(localPath)) ||
     !!objectKey ||
     // on this server, or only on the owner's computer, which then renders from it there (exports.ts runJob)
-    (!!library && ((await versionSource(library.owner, library.versionId)) !== null || !!heldOn(library.versionId, library.owner)))
+    (!!library && ((await versionSource(library.owner, library.versionId)) !== null || !!heldOn(library.versionId, holder ?? library.owner)))
   );
 }

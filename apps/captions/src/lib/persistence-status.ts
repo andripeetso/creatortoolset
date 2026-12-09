@@ -68,6 +68,8 @@ export interface ProjectPersistenceInput {
   saveState: ProjectSaveState;
   localSaveState?: ProjectSaveState;
   clips: PersistenceClip[];
+  /** the Mac app: a clip not sent yet is read where it is (lib/persist.ts keepOnMac), so it is not said to wait for an upload */
+  keepsHere?: boolean;
 }
 
 export interface ProjectPersistenceStatus {
@@ -91,6 +93,7 @@ export function getProjectPersistenceStatus({
   saveState,
   localSaveState = "idle",
   clips,
+  keepsHere = false,
 }: ProjectPersistenceInput): ProjectPersistenceStatus {
   if (clips.length === 0) {
     return {
@@ -208,7 +211,7 @@ export function getProjectPersistenceStatus({
       : null;
     const pendingLabel = uploading.length
       ? `source video uploading ${averageUpload}%`
-      : processing.length
+      : processing.length || keepsHere
         ? "preparing video"
         : "source video waiting to upload";
     if (locallySaved) {
@@ -218,7 +221,9 @@ export function getProjectPersistenceStatus({
         tone: "warning",
         badge: `Edits saved locally · ${pendingLabel}`,
         message:
-          "The transcript and edits are in the local copy while the source video uploads",
+          keepsHere && !uploading.length
+            ? "The transcript and edits are in the local copy while the video is prepared"
+            : "The transcript and edits are in the local copy while the source video uploads",
       };
     }
     return {
