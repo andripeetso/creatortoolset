@@ -24,6 +24,7 @@ import {
   WORKING_SIZES,
 } from "../../contracts/editor-styles";
 import { env } from "../lib/env";
+import { memoryFor } from "../lib/memory";
 import { workspaceScope } from "../lib/workspace-scope";
 import { workspaceOwnerFor } from "../lib/workspaces";
 import { canReferenceLibraryFromWorkspace, libraryRole } from "../library/access";
@@ -595,10 +596,22 @@ export function styleLayers(edit: Pick<EditMeta, "id" | "createdBy" | "projectId
 export function layersOf(
   copy: Pick<EditStyleCopy, "name" | "notes"> | undefined,
   now: Pick<EditingStyle, "playbook" | "learned"> | null | undefined,
-  edit: { id: string; projectId?: string },
+  edit: { id: string; projectId?: string; createdBy?: string },
 ): string {
   const here = (now?.learned ?? []).filter((l) => l.workspaceId === (edit.projectId ?? "") && l.editId !== edit.id).slice(0, LEARNED_MAX);
-  return [notesBlock(copy), playbookBlock(now?.playbook), learnedBlock(here)].filter(Boolean).join("\n\n");
+  return [notesBlock(copy), playbookBlock(now?.playbook), learnedBlock(here), keptBlock(edit)].filter(Boolean).join("\n\n");
+}
+
+/**
+ * What the edit's maker asked the assistant to keep (lib/memory.ts: their own words, their list in Settings → Memory):
+ * the standing rules its chat follows, read by the steps that make an edit too, so a preference said once holds in
+ * the first cut and not only in the chat after it. The ones about them, then their workspace's. "" with none.
+ */
+function keptBlock(edit: { projectId?: string; createdBy?: string }): string {
+  if (!edit.createdBy) return "";
+  const { mine, here } = memoryFor(edit.createdBy, edit.projectId ?? "");
+  const lines = [...mine, ...here].map((f) => `- ${f.text}`);
+  return lines.length ? `Standing rules the person asked to be kept, from their chats (their list: Settings, Memory). Follow the ones that speak to this work:\n${lines.join("\n")}` : "";
 }
 
 /**

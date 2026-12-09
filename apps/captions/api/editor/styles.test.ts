@@ -493,6 +493,23 @@ describe.skipIf(rootReplaced)("A style that learns: its playbook and what approv
     expect((await one(s.id)).learned).toBeUndefined();
   });
 
+  it("the edit's prompt ends with the rules its maker asked the assistant to keep: theirs and their workspace's, never another person's or another workspace's", async () => {
+    const { keep } = await import("../lib/memory");
+    const said = (text: string) => [{ id: `m-${text.length}`, text, at: 1 }];
+    keep("maker", "never use a clip twice in one reel", said("never use a clip twice in one reel"), undefined, "Never use a clip twice in one reel.");
+    keep("maker", "offer lines get a graphic of the app", said("offer lines get a graphic of the app"), "w1", "Offer lines get a graphic of the app, not more B-roll.");
+    keep("maker", "this brand cuts fast", said("this brand cuts fast"), "w2");
+    keep("other", "always start on a drone shot", said("always start on a drone shot"));
+    const now = { id: "e-kept", createdBy: "maker", projectId: "w1" };
+    expect(await styleBlock(undefined, now)).toBe(
+      "Standing rules the person asked to be kept, from their chats (their list: Settings, Memory). Follow the ones that speak to this work:\n- Never use a clip twice in one reel.\n- Offer lines get a graphic of the app, not more B-roll.",
+    );
+    // with no edit (a prompt that is only the style's notes) nothing is added
+    expect(await styleBlock(undefined)).toBe("");
+    const { remove, listMemory } = await import("../lib/memory");
+    for (const f of await listMemory({ username: "maker" } as never, "all")) remove("maker", f.id);
+  });
+
   it("the edit's prompt: nothing more for a style with neither, never another workspace's lines nor the edit's own", async () => {
     await clear("maker");
     const s = await made("maker", { name: "Hard edit", notes: "Cut on the drums." });

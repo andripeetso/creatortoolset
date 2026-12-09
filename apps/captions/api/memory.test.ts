@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,7 +96,7 @@ describe("with nothing kept, nothing is different", () => {
     await c.end();
   });
 
-  it("the two tools are the assistant's alone, and together stay under 600 bytes", async () => {
+  it("the two tools are the assistant's alone, and together stay under 800 bytes", async () => {
     const outside = (await rpc(fullKey, "tools/list")).result.tools!.map((t) => t.name);
     expect(outside).not.toContain("remember");
     expect(outside).not.toContain("forget");
@@ -108,11 +108,11 @@ describe("with nothing kept, nothing is different", () => {
     expect(mine).toEqual(memoryTools.defs.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
     // what every turn of every person with a tool-taking AI now carries: say so in the commit when this number moves
     const bytes = (list: unknown[]) => Buffer.byteLength(JSON.stringify(list));
-    expect(bytes(inside) - bytes(inside.filter((x) => !mine.includes(x)))).toBe(560);
-    expect(bytes(mine)).toBe(561);
+    expect(bytes(inside) - bytes(inside.filter((x) => !mine.includes(x)))).toBe(724);
+    expect(bytes(mine)).toBe(725);
   });
 
-  it("only the assistant's turn reads the store into a prompt; Write it for me on a workspace's form and the Personas draft read the kept lines into their drafts", () => {
+  it("the assistant's turn and the steps that make an edit read the store into a prompt; Write it for me on a workspace's form and the Personas draft read the kept lines into their drafts", () => {
     const api = path.dirname(fileURLToPath(import.meta.url));
     const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(path.join(dir, e.name)) : /\.tsx?$/.test(e.name) && !/\.test\./.test(e.name) ? [path.join(dir, e.name)] : []));
     const all = files(api).map((f) => ({ name: path.relative(api, f), dir: path.dirname(f), src: readFileSync(f, "utf8") }));
@@ -120,9 +120,11 @@ describe("with nothing kept, nothing is different", () => {
     // every file that imports the store (api/lib/memory.ts), by any spelling of its path
     const store = path.join(api, "lib", "memory");
     const readers = all.filter((f) => [...f.src.matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].some((m) => m[1]!.startsWith(".") && path.resolve(f.dir, m[1]!).replace(/\.ts$/, "") === store));
-    // the dock's turn, the routes of the list (which hand no prompt text to anyone), the workspace form's and Personas' drafts, and a
+    // the dock's turn, an edit's style layers (the steps that make an edit follow the maker's kept rules, as the chat after them
+    // does), the routes of the list (which hand no prompt text to anyone), the workspace form's and Personas' drafts, and a
     // workspace's delete (it counts and deletes the facts kept for it, and hands no text to anyone)
-    expect(readers.map((f) => f.name).sort()).toEqual(["assistant.ts", "lib/workspace-delete.ts", "memory.ts", "workshop.ts"]);
+    expect(readers.map((f) => f.name).sort()).toEqual(["assistant.ts", "editor/styles.ts", "lib/workspace-delete.ts", "memory.ts", "workshop.ts"]);
+    expect([...all.find((f) => f.name === "editor/styles.ts")!.src.matchAll(/memoryFor\(/g)].length).toBe(1); // keptBlock
     expect([...all.find((f) => f.name === "workshop.ts")!.src.matchAll(/memoryFor\(/g)].length).toBe(2); // Personas draft, Write it for me
     expect(all.filter((f) => f.src.includes("memoryBlock")).map((f) => f.name).sort()).toEqual(["assistant.ts", "lib/memory.ts"]);
     expect(all.find((f) => f.name === "memory.ts")!.src).not.toContain("memoryBlock");
@@ -328,34 +330,64 @@ describe("a removed fact stays removed", () => {
   });
 });
 
+describe("their own words on a Review video", () => {
+  it("a comment they wrote signed in is kept when the assistant names the video; never an AI tool's comment, another person's, or one on a video not named", async () => {
+    const video = "3f0c9a52-6f1e-4c0b-9a7d-2b1c4d5e6f70";
+    const dir = path.join(process.env.DATA_DIR!, "review", video);
+    mkdirSync(dir, { recursive: true });
+    const c = (id: string, text: string, more: object = {}) => ({ id, version: 1, text, author: "Ana", user: "ana", createdAt: 1000, ...more });
+    writeFileSync(
+      path.join(dir, "comments.json"),
+      JSON.stringify([
+        c("c1", "never show the trampoline park in a cutaway again"),
+        c("c2", "always open every reel on the logo sting", { ai: true }),
+        c("c3", "always end on a slow fade to white", { user: "nico", author: "Nico" }),
+      ]),
+    );
+    await newChat();
+    const t = await turn("Do my comments on the draft.");
+    const NOT = "Not kept: those are not the user's own words in this chat. Quote what they wrote themselves, or keep nothing.";
+    const review = `https://app.example/review/${video}`;
+    // their words stand in no chat message: not kept until the video they wrote them on is named
+    expect(await tool(t.token, "remember", { quote: "never show the trampoline park in a cutaway again", rule: "Never use trampoline park footage as a cutaway." })).toEqual({ error: true, text: NOT });
+    expect(JSON.parse((await tool(t.token, "remember", { quote: "never show the trampoline park in a cutaway again", rule: "Never use trampoline park footage as a cutaway.", review })).text)).toEqual({ kept: "Never use trampoline park footage as a cutaway." });
+    expect(await tool(t.token, "remember", { quote: "always open every reel on the logo sting", rule: "Open every reel on the logo sting.", review })).toEqual({ error: true, text: NOT });
+    expect(await tool(t.token, "remember", { quote: "always end on a slow fade to white", rule: "End every reel on a slow fade to white.", review })).toEqual({ error: true, text: NOT });
+    await t.end();
+    expect((await kept()).map((f) => [f.text, f.said])).toEqual([["Never use trampoline park footage as a cutaway.", "never show the trampoline park in a cutaway again"]]);
+    await removeAll();
+  });
+});
+
 describe("the store has a fixed size", () => {
   it("full: the next one is refused in words the AI can pass on, nothing kept is lost, and the prompt's block stays under its cap", async () => {
     await newChat();
-    // each kept line counts its words, "- " and the line end: six sentences of 283 make 6 × 286 = 1,716 of the 2,000
+    // each kept line counts its words, "- " and the line end: a sentence of 283 takes 286, and N of them leave less than one more
+    const N = Math.floor(MEMORY_CAP / 286);
     const sentence = (n: number) => `Rule ${n} of mine is ${"that every reel opens on a face ".repeat(8)}always`.padEnd(283, "!");
-    const all = Array.from({ length: 7 }, (_, i) => sentence(i + 1));
+    const all = Array.from({ length: N + 1 }, (_, i) => sentence(i + 1));
     expect(all.every((s) => s.length === 283)).toBe(true);
-    // a line that fits to the last character: 281 + 3 = 284 = what is left
-    const fits = `${"z".repeat(273)} is mine`;
-    expect(6 * 286 + fits.length + 3).toBe(MEMORY_CAP);
+    // a line that fits to the last character of what is left
+    const fits = `${"z".repeat(MEMORY_CAP - N * 286 - 3 - 8)} is mine`;
+    expect(N * 286 + fits.length + 3).toBe(MEMORY_CAP);
     const FULL = "Memory is full, so this was not kept. Tell the user: they can delete a rule in Settings, Memory, and then say it again.";
     const t = await turn([...all, fits, "I also like the colour green"].join("\n"));
-    for (const quote of all.slice(0, 6)) expect((await tool(t.token, "remember", { quote })).error).toBe(false);
+    for (const quote of all.slice(0, N)) expect((await tool(t.token, "remember", { quote })).error).toBe(false);
     const before = await kept();
-    expect(before.length).toBe(6);
-    expect(await tool(t.token, "remember", { quote: all[6]! })).toEqual({ error: true, text: FULL });
+    expect(before.length).toBe(N);
+    expect(await tool(t.token, "remember", { quote: all[N]! })).toEqual({ error: true, text: FULL });
     expect(await kept()).toEqual(before);
     expect((await tool(t.token, "remember", { quote: fits })).error).toBe(false);
     expect(await tool(t.token, "remember", { quote: "I also like the colour green" })).toEqual({ error: true, text: FULL });
     await t.end();
-    expect((await kept()).map((f) => f.text)).toEqual([fits, ...all.slice(0, 6).reverse()]);
+    expect((await kept()).map((f) => f.text)).toEqual([fits, ...all.slice(0, N).reverse()]);
     await newChat();
     const next = await turn("Hello");
     const block = next.job.system.slice(UNCHANGED.length);
     expect(block.length).toBeGreaterThan(MEMORY_CAP);
     expect(block.length).toBeLessThanOrEqual(MEMORY_BLOCK_MAX);
     expect(MEMORY_BLOCK_MAX).toBeLessThan(MEMORY_CAP + 250);
-    for (const s of [...all.slice(0, 6), fits]) expect(block).toContain(`- ${s}`);
+    for (const s of [...all.slice(0, N), fits]) expect(block).toContain(`- ${s}`);
     await next.end();
     await removeAll();
   });

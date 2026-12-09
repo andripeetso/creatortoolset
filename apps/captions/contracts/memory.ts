@@ -15,7 +15,7 @@ export interface MemoryFact {
 }
 
 /** The most characters of kept lines one account holds, so the most that ever reach a prompt ("- " and the line end counted). */
-export const MEMORY_CAP = 2000;
+export const MEMORY_CAP = 12000;
 /** One kept sentence: at least a few words, at most a short paragraph. */
 export const MEMORY_QUOTE_MIN = 8;
 export const MEMORY_QUOTE_MAX = 300;

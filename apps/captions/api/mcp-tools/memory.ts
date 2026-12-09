@@ -11,15 +11,15 @@ export const memoryTools: ToolModule = {
     {
       name: "remember",
       description:
-        "Keep a standing preference about the user or their work for later chats. quote: their exact words. rule: it as one clean instruction. To reword a kept one, quote its words. Not for the piece at hand.",
-      inputSchema: { type: "object", properties: { quote: str, rule: str, project_only: { type: "boolean" } }, required: ["quote", "rule"] },
+        "Keep a standing preference about the user or their work for later chats. quote: their exact words, typed here or in their own Review comment (then review: the video's link). rule: it as one clean instruction. A correction that would hold for their next piece too is one. To reword a kept one, quote its words. Not for the piece at hand.",
+      inputSchema: { type: "object", properties: { quote: str, rule: str, review: str, project_only: { type: "boolean" } }, required: ["quote", "rule"] },
       dockOnly: true,
     },
     { name: "forget", description: "Remove a kept fact when the user asks. quote: its words.", inputSchema: { type: "object", properties: { quote: str } }, dockOnly: true },
   ],
   handlers: {
     remember: async (a, ctx) => {
-      const f = await ctx.json<MemoryFact>("/api/memory", "POST", { quote: a.quote, rule: a.rule, project: a.project_only === true });
+      const f = await ctx.json<MemoryFact>("/api/memory", "POST", { quote: a.quote, rule: a.rule, project: a.project_only === true, ...(typeof a.review === "string" && a.review ? { review: a.review } : {}) });
       return { kept: f.text, ...(f.project ? { for_project: f.project.name } : {}) };
     },
     forget: async (a, ctx) => {
