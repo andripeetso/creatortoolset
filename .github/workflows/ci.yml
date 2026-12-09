@@ -42,7 +42,14 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+        # apt can stall on a mirror and say nothing (one job sat here 14 minutes): the two steps that use the network
+        # are cut short and tried again, and the install itself then runs from what was fetched
+        run: |
+          for try in 1 2 3; do
+            sudo timeout 120 apt-get update -qq && sudo timeout 240 apt-get install -y -qq --download-only ffmpeg && break
+            [ "$try" -lt 3 ] || exit 1
+          done
+          sudo apt-get install -y -qq ffmpeg
       - run: pnpm install --frozen-lockfile
       - name: Playwright Chromium
         run: pnpm --filter @creator-toolset/captions exec playwright install --with-deps chromium
