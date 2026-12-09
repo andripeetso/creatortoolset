@@ -7,7 +7,7 @@ import { deviceTranscribes } from "../lib/device-transcribe";
 import { mirrorBlurred } from "./blur-mirror";
 import { libraryDb, librarySetting, sinceSql } from "./db";
 import { enqueueJob } from "./jobs";
-import { CARD, toCard, type CardRow } from "./query";
+import { CARD, KNOWN, toCard, type CardRow } from "./query";
 import { keyFor } from "../my-keys";
 import { NeedsKey, segmentsOf, type Segment } from "./transcribe";
 // timeline.ts and worker.ts import this file too: only functions, called after modules have loaded
@@ -146,7 +146,7 @@ export async function embedVersion(db: DatabaseSync, versionId: string, actor: s
   const route = embedRoute(actor);
   const row = db
     .prepare(
-      `SELECT a.library_id, a.title, (SELECT text FROM descriptions d WHERE d.version_id = v.id ORDER BY d.source = 'user' DESC LIMIT 1) AS description
+      `SELECT a.library_id, a.title, ${KNOWN("v.id")} AS description
        FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`,
     )
     .get(versionId) as { library_id: string; title: string; description: string | null };

@@ -340,13 +340,13 @@ describe("a clip filmed on its side", () => {
 });
 
 describe("a human description", () => {
-  it("wins on the card and in search, whatever the AI writes after it", async () => {
+  it("wins on the card, and search reads it with what the AI writes after it", async () => {
     const v = await seed("ast-human-01", "local", "x");
     expect((await call("local", "/api/library/lib_a/assets/ast-human-01", "PATCH", { description: "Our best cartwheel take" })).status).toBe(200);
     saveDescribed(libraryDb(), v, { description: "A person turns sideways.", tags: ["cartwheel"] }, "test");
     expect(card("ast-human-01").description).toEqual({ source: "user", text: "Our best cartwheel take" });
     const row = libraryDb().prepare("SELECT description FROM search_assets WHERE asset_id = 'ast-human-01'").get() as { description: string };
-    expect(row.description).toBe("Our best cartwheel take");
+    expect(row.description).toBe("Our best cartwheel take\nA person turns sideways."); // search reads both; the card shows the person's
     // removed: the AI's shows again
     await call("local", "/api/library/lib_a/assets/ast-human-01", "PATCH", { description: "" });
     expect(card("ast-human-01").description).toEqual({ source: "ai", text: "A person turns sideways." });

@@ -83,7 +83,8 @@ const SPEC: Record<MadeKind, { job?: string; of: string; have: string; can?: str
       AND NOT (a.roll = 'b' AND json_extract(l.settings, '$.transcribeBroll') IS 0)`,
     have: has("transcripts"),
   },
-  describe: { job: "describe", of: `a.kind IN ('video', 'image') AND NOT ${MUSIC}`, have: has("descriptions") },
+  // the AI's own description: a clip brought in with a line of someone's words still lacks it, and Make for the missing writes it
+  describe: { job: "describe", of: `a.kind IN ('video', 'image') AND NOT ${MUSIC}`, have: has("descriptions", " AND x.source = 'ai'") },
   embed: { job: "embed", of: `(${has("transcripts")} OR ${has("descriptions")})`, have: has("embeddings") },
   pictures: {
     of: `a.kind IN ('video', 'image') AND ${derived("thumb", " AND x.storage_key IS NOT NULL")}`,

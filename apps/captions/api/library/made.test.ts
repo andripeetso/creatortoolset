@@ -72,7 +72,7 @@ const bare = clip("ast-bare");
 describe("what's made", () => {
   it("counts per kind how many files have it and lack it, with its cost", async () => {
     expect(await row("transcribe")).toMatchObject({ have: 1, missing: 1, queued: 0 });
-    expect(await row("describe")).toMatchObject({ have: 1, missing: 1, cost: "tokens" });
+    expect(await row("describe")).toMatchObject({ have: 0, missing: 2, cost: "tokens" }); // an archive's one line is not the AI's description
     expect(await row("thumb")).toMatchObject({ have: 1, missing: 1, cost: "free" });
     expect(await row("proxy")).toMatchObject({ have: 0, missing: 2 });
     expect(await row("embed")).toMatchObject({ have: 0, missing: 1 }); // only a file with words to search

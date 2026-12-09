@@ -49,6 +49,11 @@ export function ftsQuery(q: string): string | null {
   return words.length ? words.map((w) => `"${w.replace(/"/g, '""')}"*`).join(" ") : null;
 }
 
+/** Everything written about a version's picture, the person's words first, then the AI's: what search, search by meaning and the AI read. */
+export function KNOWN(version: string): string {
+  return `(SELECT group_concat(text, char(10)) FROM (SELECT text FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC))`;
+}
+
 /** The description people see: a human's wins over the AI's. `source || char(31) || text`, split by toCard. */
 function SHOWN(version: string): string {
   return `(SELECT source || char(31) || text FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC LIMIT 1)`;
@@ -74,7 +79,7 @@ const UNFILED = `(a.id NOT IN (SELECT fi.asset_id FROM collection_items fi JOIN 
 
 /** Rewrites an asset's search row (FTS5 has no upsert): its title, tags and the shown description of its current version. */
 export function indexAsset(db: DatabaseSync, assetId: string): void {
-  const a = db.prepare(`SELECT library_id, title, ${SHOWN("assets.current_version_id")} AS description FROM assets WHERE id = ?`).get(assetId) as
+  const a = db.prepare(`SELECT library_id, title, ${KNOWN("assets.current_version_id")} AS description FROM assets WHERE id = ?`).get(assetId) as
     | { library_id: string; title: string; description: string | null }
     | undefined;
   if (!a) return;
@@ -87,7 +92,7 @@ export function indexAsset(db: DatabaseSync, assetId: string): void {
     a.library_id,
     a.title,
     tags,
-    a.description ? describedAs(a.description).text : "",
+    a.description ?? "",
   );
 }
 

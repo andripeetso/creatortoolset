@@ -262,3 +262,14 @@ describe("on this computer", () => {
     d.prepare("UPDATE assets SET left_hidden_at = NULL WHERE current_version_id = 'ver-b-old'").run();
   });
 });
+
+describe("what is written about a clip", () => {
+  it("a person's line doesn't hide the AI's description from search", () => {
+    const d = libraryDb();
+    seed("ast-both", "Blue mat");
+    d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES ('ver-ast-both', 'user', 'Warm-up.', NULL, 1)").run();
+    d.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES ('ver-ast-both', 'ai', 'A child cartwheels across the mat.', 'x', 1)").run();
+    indexAsset(d, "ast-both");
+    expect((d.prepare("SELECT description FROM search_assets WHERE asset_id = 'ast-both'").get() as { description: string }).description).toBe("Warm-up.\nA child cartwheels across the mat.");
+  });
+});
