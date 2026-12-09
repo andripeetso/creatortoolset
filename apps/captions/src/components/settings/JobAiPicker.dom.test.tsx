@@ -173,7 +173,7 @@ describe("JobAiPicker on the person's own key", () => {
     const own = mkSettings({ keyJobs: ["captions"] });
     providersMock.data = { ...mkView(mkSettings(), false), using: "own", own, models: { "sam:claude-1": ["claude-sonnet-4-6", "claude-opus-4-6"] } } as unknown as ProvidersView;
     keysMock.list = [{ env: "ANTHROPIC_API_KEY", set: true }];
-    useAuth.setState({ required: true, me: { username: "sam", role: "member", cloud: false, off: [] } });
+    useAuth.setState({ required: true, me: { username: "sam", role: "user", cloud: false, off: [] } });
     saveOwnMock.mockResolvedValueOnce(providersMock.data);
     const host = await render(<JobAiSwitcher job="captions" label="Caption AI" />);
     const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Caption AI"]')!;

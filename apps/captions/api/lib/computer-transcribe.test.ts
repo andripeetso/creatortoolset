@@ -340,7 +340,7 @@ describe("with no Deepgram key", () => {
   it("a Video Note's or an Analyzer post's sound is written by the person's own computers; with none on, it says so", async () => {
     const { transcribeWav, wavBlock } = await import("../transcribe");
     createUser("bo", "password1");
-    const bo = { username: "bo", role: "member" as const, cloud: true, off: [] };
+    const bo = { username: "bo", role: "user" as const, cloud: true, off: [] };
     const box = pairDevice("bo", "Bo's PC");
     setDeviceKinds(box.device.id, [TRANSCRIBE_KIND]);
     setDeviceStt(box.device.id, { want: [], held: ["whisper-large-v3-turbo"], getting: [], claimed: true });
