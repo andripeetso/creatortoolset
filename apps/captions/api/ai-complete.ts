@@ -385,7 +385,7 @@ export function anthropicParams(effort?: Effort, model?: string) {
 }
 
 /** Output token headroom above extended thinking for Anthropic Messages calls. */
-function anthropicMaxTokens(effort: string, streaming: boolean): number {
+export function anthropicMaxTokens(effort: string, streaming: boolean): number {
   if (effort === "max" || effort === "xhigh") return 64000;
   return streaming ? 48000 : 32000;
 }

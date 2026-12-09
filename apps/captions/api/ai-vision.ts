@@ -4,6 +4,7 @@ import {
   aiFor,
   aiScope,
   anyAiConfigured,
+  anthropicMaxTokens,
   anthropicParams,
   apiUsage,
   classifyHttpError,
@@ -117,8 +118,8 @@ async function completeAnthropic(
       headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
       body: JSON.stringify({
         ...params,
-        // thinking counts toward max_tokens on Claude Opus 5.5
-        max_tokens: 16000,
+        // thinking counts toward max_tokens on Claude Opus 5.5: the same room as a text answer at this effort
+        max_tokens: anthropicMaxTokens(params.output_config.effort, false),
         system,
         messages: [
           {

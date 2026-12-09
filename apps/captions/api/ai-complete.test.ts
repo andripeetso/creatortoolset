@@ -224,6 +224,18 @@ describe("Anthropic usage, effort and Stop", () => {
     expect(onUsage.mock.calls[0][0].costUsd).toBeCloseTo(0.0115, 9);
   });
 
+  it("a stream the model declined or that ran out of room is no answer", async () => {
+    const stream = (stop: object) =>
+      vi.fn(async (_url: string, _init?: RequestInit) =>
+        new Response(sse([{ type: "content_block_delta", delta: { type: "text_delta", text: '{"breaks":[0]}' } }, { type: "message_delta", delta: stop, usage: { output_tokens: 3 } }, { type: "message_stop" }]), { status: 200 }),
+      );
+    const ask = (f: ReturnType<typeof stream>) => (vi.stubGlobal("fetch", f), streamWithFallback("sys", "user", undefined, parse, {}, { only: ["anthropic"] }));
+    await expect(ask(stream({ stop_reason: "max_tokens" }))).rejects.toThrow("cut off before it finished");
+    await expect(ask(stream({ stop_reason: "refusal", stop_details: { category: "cyber" } }))).rejects.toThrow("declined this request (cyber)");
+    const ok = stream({ stop_reason: "end_turn" });
+    expect((await ask(ok)).result).toEqual({ breaks: [0] });
+  });
+
   it("reports what a stream had used when it is cut", async () => {
     vi.stubGlobal(
       "fetch",
