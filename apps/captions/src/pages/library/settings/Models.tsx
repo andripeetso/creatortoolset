@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { LIBRARY_WORDS, WATCH_MODELS, levelOf, watchModelOf, type AnalysisLevel, type LibrarySettings, type WatchModel } from "@contracts/library";
+import { JOBS } from "@contracts/providers";
 import { STT_MODELS, runsOn } from "@contracts/voice";
 import { Button } from "@/components/ui/button";
 import { Card, Row, Status, saveFailed } from "@/components/settings/ui";
@@ -30,6 +31,8 @@ export function useModelsInUse(): { descriptions: string; transcripts: string } 
 
 type Opt = { value: string; label: string; note: string; chip?: ReactNode; disabled?: boolean };
 
+const GEMINI_WHY = JOBS.find((j) => j.id === "library")?.recommend?.why;
+
 /** The Descriptions pick that is the person's own Anthropic key, not one of their AI providers (ProviderSettings.keyJobs). */
 const OWN_KEY = "own-key";
 
@@ -46,12 +49,14 @@ function NeedsKey({ text }: { text: string }) {
 }
 
 /** One Models row: the value in use on the right; a click opens its options as a radio list under it. */
-function ModelRow({ name, title, tip, value, selected, options, onPick }: { name: string; title: string; tip: string; value: string; selected: string; options: () => Opt[]; onPick: (v: string) => void }) {
+function ModelRow({ name, title, tip, description, status, value, selected, options, onPick }: { name: string; title: string; tip: string; description?: string; status?: ReactNode; value: string; selected: string; options: () => Opt[]; onPick: (v: string) => void }) {
   const [open, setOpen] = useState(false);
   return (
     <Row
       title={title}
       tip={tip}
+      description={description}
+      status={status}
       control={
         <Button size="sm" variant="outline" aria-label={title} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           {value}
@@ -177,6 +182,9 @@ export function ModelRows({ level, timeline, transcribe, video, onVideo }: { lev
           name="models-video"
           title={LIBRARY_WORDS.videoBreakdown}
           tip={LIBRARY_WORDS.videoBreakdownTip}
+          // without the Gemini key: why it is worth adding, and where (the same line Settings → Providers shows for the Media Library)
+          description={missingKey("GEMINI_API_KEY") ? GEMINI_WHY : undefined}
+          status={missingKey("GEMINI_API_KEY")}
           value={WATCH_MODELS.find((m) => m.value === videoNow)?.label ?? ""}
           selected={videoNow}
           options={() => videoOpts}

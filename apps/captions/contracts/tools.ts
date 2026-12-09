@@ -108,7 +108,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
   PERPLEXITY_API_KEY: "Lets research look things up on the web. Perplexity bills you, to your own account.",
   YOUTUBE_API_KEY: "Reads public YouTube channels through YouTube's own API. Free within Google's daily quota.",
   TYPESAFE_API_KEY: "Sharper picks for Content Analyzer. TypeSafe Jev bills you, to your own account.",
-  GEMINI_API_KEY: "Gemini watches each Media Library video with its sound and notes what happens when. Google bills you, to your own account.",
+  GEMINI_API_KEY: "Gemini watches each Media Library video with its sound, and makes the pictures in Designer. Google bills you, to your own account.",
 };
 
 /**
@@ -184,6 +184,7 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
     { what: "A transcription key: a transcript of each clip", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys", optional: true },
     { what: "An OpenAI key: search by meaning", anyOf: ["OPENAI_API_KEY"], alsoMetBy: ["deviceSearch"], form: "keys", optional: true },
     { what: "An AI provider: descriptions", anyOf: ["ai"], form: "ai", optional: true },
+    { what: "A Gemini key: video breakdowns that hear the clip", anyOf: ["GEMINI_API_KEY"], form: "keys", optional: true },
   ],
   editor: [
     { what: "An AI provider", anyOf: ["ai"], form: "ai" },
@@ -194,7 +195,7 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   ],
   stories: [],
   // the app asks no AI anything here: the person's AI designs through the assistant's tools
-  design: [],
+  design: [{ what: "A Gemini key: pictures made from a description", anyOf: ["GEMINI_API_KEY"], form: "keys", optional: true }],
   // custom scripts run on the Mac app directly without an AI provider; AI generation uses an AI provider if connected
   animator: [],
   notes: [

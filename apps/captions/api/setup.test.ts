@@ -99,6 +99,14 @@ describe("setup: my tools, my plan, what is set up", () => {
     }
   });
 
+  it("offers the Gemini key as an optional row of the Media Library and Designer, and neither waits for it", () => {
+    for (const tool of ["media", "design"] as const) {
+      const gemini = (have: Have[]) => readiness(tool, have).extra.some((n) => n.anyOf.includes("GEMINI_API_KEY"));
+      expect(readiness(tool, ["library"]).ready).toBe(true);
+      expect([gemini(["library"]), gemini(["library", "GEMINI_API_KEY"])]).toEqual([true, false]);
+    }
+  });
+
   it("says transcripts work without a key only when the server is on the person's own computer", async () => {
     expect((await get()).have).not.toContain("deviceTranscripts");
     process.env.CT_LOCAL = "1";

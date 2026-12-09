@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
+import { useSetup } from "@/lib/setup";
 import { Check, Download, Eye, Layers, Plus, RotateCcw, Scissors, X } from "lucide-react";
 import {
   NB3_ASPECT_RATIOS,
@@ -251,6 +252,9 @@ export function PictureStudioDialog({
   const [size, setSize] = useState<Nb3GenSize>("2K");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ text: string; needsKey?: boolean } | null>(null);
+  // a new picture and a change to one are made by Gemini alone: without its key, said before anything is asked for
+  const have = useSetup((s) => s.view?.have);
+  const noKey = (mode === "generate" || mode === "edit") && !!have && !have.includes("GEMINI_API_KEY");
   const abortRef = useRef<AbortController | null>(null);
 
   // Unplaced preview drafts created in this session (cleaned up on discard/close so designs don't hit the 60-picture cap)
@@ -779,6 +783,15 @@ export function PictureStudioDialog({
               </label>
               <SizeTierPicker value={size} disabled={busy} onChange={setSize} />
             </div>
+          </div>
+        )}
+
+        {noKey && !error && (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-border px-3 py-2 text-xs text-muted-foreground">
+            <span>Needs Gemini API key</span>
+            <Button size="sm" variant="outline" className="h-7 shrink-0 text-xs" asChild onClick={onClose}>
+              <Link to="/settings/keys#api-key-GEMINI_API_KEY">Open API keys</Link>
+            </Button>
           </div>
         )}
 

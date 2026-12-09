@@ -42,7 +42,7 @@ const { completeVisionWithFallback } = await import("../ai-vision");
 const { MacClaudeError, macUsageSince } = await import("../lib/mac-claude");
 const { completeWithFallback } = await import("../ai-complete");
 const providers = await import("../lib/providers");
-const { antigravityRoute, askAntigravity, canWatch, watchModelFor } = await import("./timeline");
+const { antigravityRoute, askAntigravity, canWatch, seenOnly, watchModelFor } = await import("./timeline");
 
 afterAll(() => {
   vi.unstubAllGlobals();
@@ -624,12 +624,15 @@ describe("Antigravity", () => {
       await watchAfter(libraryDb(), v, async () => file, "local");
       expect(model(v).error).toMatch(/^The Gemini credit ran out/);
       expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
+      expect(seenOnly(libraryDb(), v)).toBe(false);
       // picked: the wait ends now, and the watch goes to Antigravity
       chooseCredit("GEMINI_API_KEY", "local", "antigravity");
       creditWaitsChosen(libraryDb(), "local", "antigravity");
       expect(wantsWatch(libraryDb(), v, "local")).toBe(true);
       await watchAfter(libraryDb(), v, async () => file, "local");
       expect(model(v)).toEqual({ model: "antigravity", error: null });
+      // the clip's panel says it was made from the picture alone
+      expect(seenOnly(libraryDb(), v)).toBe(true);
       // not made again with sound while the credit is out
       expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
       // the key's wait over and still empty: the next video tries it once, then goes to Antigravity at once

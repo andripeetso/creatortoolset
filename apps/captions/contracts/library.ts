@@ -126,6 +126,8 @@ export interface AssetDetail extends AssetCard {
   shots?: { seg: number; a: number; b: number; text: string; source: "ai" | "user"; flaws?: string[] }[];
   /** what happens when, from Gemini watching the video with its sound (api/library/timeline.ts); absent without one */
   timeline?: TimelineEvent[];
+  /** its timeline was made from the picture alone (Antigravity, no Gemini key): nothing heard in the clip is in it */
+  timelineSeenOnly?: true;
 }
 
 /**

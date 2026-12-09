@@ -30,7 +30,7 @@ import { segmentsOf } from "./transcribe";
 import { ratedLine } from "./look";
 import { lookable } from "./shots";
 import { ON_ORIGINAL, originalOf } from "./blur-mirror";
-import { askedWatch, canWatch, NEEDS_WATCHER, timelineOf } from "./timeline";
+import { askedWatch, canWatch, NEEDS_WATCHER, seenOnly, timelineOf } from "./timeline";
 import { MAX_SIGNAL_FRAMES, parseSignal, setUserLine, storeLines, stretchesOf, takeSignal, type StretchLine } from "./stretches";
 
 /**
@@ -199,7 +199,7 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
     jobs,
     ...(t ? { transcript: { provider: t.provider, segments: segmentsOf(db(), row.version_id) } } : {}),
     ...(shots.length ? { shots } : {}),
-    ...(timeline.length ? { timeline } : {}),
+    ...(timeline.length ? { timeline, ...(seenOnly(db(), row.version_id) ? { timelineSeenOnly: true as const } : {}) } : {}),
     ...((p) => (p ? { sourcePath: p } : {}))(sourcePathFor(libraryId, row.version_id, user, device)),
   };
 }

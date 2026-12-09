@@ -283,6 +283,9 @@ export function wantsWatch(db: DatabaseSync, versionId: string, actor: string | 
   );
 }
 
+/** Whether a version's timeline was made from its picture alone (Antigravity sees no sound). */
+export const seenOnly = (db: DatabaseSync, versionId: string): boolean => rowOf(db, versionId)?.model === "antigravity";
+
 /** A version's timeline, in order; empty when it has none. */
 export function timelineOf(db: DatabaseSync, versionId: string): TimelineEvent[] {
   const t = rowOf(db, versionId);

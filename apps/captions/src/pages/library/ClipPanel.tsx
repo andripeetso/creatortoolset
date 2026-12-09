@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
+import { useSetup } from "@/lib/setup";
 import { ChevronDown, Clapperboard, Clock, Copy, Download, FileText, FolderInput, FolderOpen, Images, Link2, MoreHorizontal, Pencil, RotateCcw, RotateCw, ScanFace, Share2, Trash2, X } from "lucide-react";
 import { CtMark } from "@/components/CtMark";
 import { failedWords, LIBRARY_WORDS, NEEDS, type AssetCard, type AssetDetail, type SearchHit, type SimilarMatch, type TagCount } from "@contracts/library";
@@ -888,6 +889,7 @@ function WhatHappens({
   const [editing, setEditing] = useState<{ seg: number; text: string; was: string } | null>(null);
   const [withShots, setWithShots] = useState(false);
   const [asked, setAsked] = useState(false);
+  const have = useSetup((s) => s.view?.have);
   const shots = detail?.shots ?? [];
   const events = detail?.timeline ?? [];
   if (!detail || (!shots.length && !events.length)) return null;
@@ -1013,6 +1015,15 @@ function WhatHappens({
           </div>
         ))}
       </div>
+      {detail.timelineSeenOnly && !readOnly && !!have && !have.includes("GEMINI_API_KEY") && (
+        <p className="text-xs text-zinc-500">
+          Made from the picture alone:{" "}
+          <Link to="/settings/keys#api-key-GEMINI_API_KEY" className="underline underline-offset-4 hover:text-zinc-300">
+            a Gemini key
+          </Link>{" "}
+          adds what is heard
+        </p>
+      )}
       {!events.length && !readOnly && (
         <div className="-ml-2 flex">
           <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-zinc-500" disabled={asked} onClick={() => void makeTimeline()}>
