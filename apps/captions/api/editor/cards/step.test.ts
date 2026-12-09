@@ -1353,6 +1353,14 @@ describe.skipIf(rootReplaced)("hardening fixes (timeout repair, notesKey, silent
     // Undrawn card c3 was NOT deleted and had its `at` shifted too
     expect(synced.cards![1]!.at).toEqual({ from: 6.5, to: 8.5 });
     expect(synced.cards![1]!.anchor).toEqual({ src: "ver_a", in: 285 });
+
+    // a card a cut split into pieces is still one card, first piece to last: never the few frames of its first piece
+    after.tracks.V2.items = [
+      { src: "card-c1", in: 0, len: 6, rec: 30 },
+      { src: "card-c1", in: 6, len: 54, rec: 36 },
+    ];
+    await syncCardsAfterCut(id, "v1", after, { reattachFromTimeline: true });
+    expect(readCards(id, "v1")!.cards![0]).toMatchObject({ at: { from: 1.0, to: 3.0 }, seconds: 2 });
   });
 
   it("resetCardsForReplan preserves width, height, fps, keeps drawn at cards, and removes unkept line card files and sheet.jpg", async () => {

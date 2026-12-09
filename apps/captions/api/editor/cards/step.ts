@@ -841,7 +841,14 @@ export async function syncCardsAfterCut(
   const liveCardMap = new Map<string, { track: VideoOverlayTrackId; rec: number; len: number; src: string }>();
   for (const tid of overlayTracks) {
     for (const i of afterTl.tracks[tid]?.items ?? []) {
-      if (!liveCardMap.has(i.src)) liveCardMap.set(i.src, { track: tid, rec: i.rec, len: i.len, src: i.src });
+      // a card cut into pieces (a pause cut out under it) is still one card, from its first piece to its last: read as
+      // its first piece alone it is a few frames long, and the next lay finds no room for it and takes it off
+      const was = liveCardMap.get(i.src);
+      if (!was) liveCardMap.set(i.src, { track: tid, rec: i.rec, len: i.len, src: i.src });
+      else if (was.track === tid) {
+        const rec = Math.min(was.rec, i.rec);
+        liveCardMap.set(i.src, { ...was, rec, len: Math.max(was.rec + was.len, i.rec + i.len) - rec });
+      }
     }
   }
   const placedSet = st
