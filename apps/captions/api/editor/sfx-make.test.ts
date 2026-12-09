@@ -130,6 +130,22 @@ describe("a sound effect made from a prompt", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("takes a free sound the app ships for a plain name, with its source, and asks ElevenLabs for nothing", async () => {
+    const made = await makeSfx(user, { prompt: "whoosh" });
+    if (!("versionId" in made)) throw new Error("expected a saved sound");
+    expect(calls).toHaveLength(0);
+    const db = libraryDb();
+    const asset = db.prepare("SELECT asset_id AS id FROM asset_versions WHERE id = ?").get(made.versionId) as { id: string };
+    const tags = (db.prepare("SELECT tag FROM asset_tags WHERE asset_id = ?").all(asset.id) as { tag: string }[]).map((t) => t.tag);
+    expect(tags).toEqual(expect.arrayContaining(["sound effect", "whoosh"]));
+    expect(db.prepare("SELECT license FROM asset_sources WHERE asset_id = ?").get(asset.id)).toEqual({ license: "CC0" });
+    // binned, it is not put back: the next free whoosh is taken
+    db.prepare("UPDATE assets SET trashed_at = 1 WHERE id = ?").run(asset.id);
+    const next = await makeSfx(user, { prompt: "whoosh" });
+    expect("versionId" in next && next.versionId).not.toBe(made.versionId);
+    expect(calls).toHaveLength(0);
+  });
+
   it("never reuses 'door whoosh' for 'heavy wooden door slam' and instead generates a fresh sound", async () => {
     library = [sound("door whoosh", "whoosh")];
     const made = await makeSfx(user, { prompt: "heavy wooden door slam", seconds: 1.5 });

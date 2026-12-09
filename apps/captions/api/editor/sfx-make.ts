@@ -1,12 +1,14 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { SfxSound as FreeSound } from "../../contracts/sfx";
 import type { AuthVars } from "../auth";
 import { creditBack } from "../credits";
 import { deviceEmbedModelKept } from "../lib/device-embed";
 import { ensureLibrary, mainSourceFor } from "../library/access";
 import { libraryDb } from "../library/db";
 import { cosine, embedRoute, embedTexts, type EmbedRoute } from "../library/embed";
+import { addSound, catalog } from "../library/sfx";
 import { nameWords } from "../library/sfx-type";
 import { probe } from "../library/media/probe";
 import { saveToLibrary } from "../library/routes";
@@ -16,8 +18,9 @@ import { librarySounds, type SfxSound } from "./sfx";
 import { editFromVoice, elevenLabsFailure, type VoiceWaits } from "./voice";
 
 /**
- * A sound effect made from a text prompt (ElevenLabs sound generation, the person's own key): saved in their Media Library
- * as a sound effect (the Sound effects folder, tagged `sound effect`), so librarySounds finds it and later edits reuse it.
+ * A sound effect for a text prompt: the library's own sound for the words, else a free one the app ships (freeSfx), and
+ * only then one made new (ElevenLabs sound generation, the person's own key). A shipped or made one is saved in their Media
+ * Library as a sound effect (the Sound effects folder, tagged `sound effect`), so librarySounds finds it and later edits reuse it.
  * A sound the library already has is reused only when semantic cosine similarity (via embeddings when configured, else
  * high-precision weighted multi-token cosine similarity) meets SFX_REUSE_THRESHOLD (>= 0.78).
  */
@@ -238,6 +241,16 @@ export async function findSfxSemantic(
   return findSfx(libraryId, nameWords(prompt), threshold);
 }
 
+/** The free sounds the app ships that match `prompt`'s words (>= SFX_REUSE_THRESHOLD, as a library sound is matched), best first. */
+export function freeSfx(prompt: string): FreeSound[] {
+  const words = nameWords(prompt);
+  return catalog()
+    .sounds.map((s) => ({ s, score: sfxSimilarity(words, s.title, s.type) }))
+    .filter((x) => x.score >= SFX_REUSE_THRESHOLD)
+    .sort((x, y) => y.score - x.score)
+    .map((x) => x.s);
+}
+
 /**
  * Makes a sound effect from `prompt` (or reuses a library sound with >= 0.78 semantic/weighted similarity) and saves it
  * in the person's Media Library. `seconds` is clamped to what ElevenLabs takes; left out, ElevenLabs picks the length.
@@ -266,6 +279,16 @@ export async function makeSfx(
   if (found) {
     if (input.edit) await editFromVoice(user.username, found.src.versionId, input.edit, input.projectId);
     return { versionId: found.src.versionId, title: found.src.name, seconds: found.src.dur / found.src.fps };
+  }
+
+  // a free sound the app ships, before one is paid for (not for input.edit: a save that waits cannot start the edit)
+  for (const free of input.edit ? [] : freeSfx(prompt)) {
+    const saved = await addSound(user.username, lib, free);
+    if (saved && "waiting" in saved) return { waiting: saved.waiting, save: saved.save };
+    const id = saved && "assetId" in saved ? saved.assetId : saved && "duplicateOf" in saved ? saved.duplicateOf : null;
+    // one the person binned stays out: the next match, and with none left a new one is made
+    const a = id ? (libraryDb().prepare("SELECT current_version_id AS v FROM assets WHERE id = ? AND trashed_at IS NULL").get(id) as { v: string } | undefined) : undefined;
+    if (a) return { versionId: a.v, title: free.title, seconds: free.seconds };
   }
 
   const r = keyFor(user, "ELEVENLABS_API_KEY");

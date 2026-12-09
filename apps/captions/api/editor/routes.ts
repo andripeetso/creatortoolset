@@ -1988,7 +1988,7 @@ async function libraryClips(user: string, workspaceId: string, raw: unknown): Pr
   return out;
 }
 
-/** A sound effect for the edit's timeline (sfx-make.ts: the library's own sound for its words, else a new one); a sound that waits for a computer says so. */
+/** A sound effect for the edit's timeline (sfx-make.ts: the library's own sound for its words, else a free one the app ships, else a new one); a sound that waits for a computer says so. */
 editorApp.post("/:id/sfx", async (c) => {
   const r = await load(c, true);
   if (!r) return notFound(c);

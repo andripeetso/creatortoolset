@@ -689,7 +689,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "sfx_add",
       description:
-        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, -40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}. Uses the Media Library's own sound for the words when there is one, else makes one. Optional render (default true; pass false to stage before editor_render).",
+        "Add sound effects to a version at times on the cut: each {at (seconds on the cut), prompt, seconds?, gain? (dB, -40 to 30, default -12; clamped to -40..6 dB unless raw_gain is true), align? ('onset' default | 'start'), normalize? (boolean), raw_gain? (boolean)}. Uses the Media Library's own sound for the words when there is one, else a free sound the app ships for them (a plain name such as whoosh, pop or click finds one), else makes a new one on the person's ElevenLabs key. Optional render (default true; pass false to stage before editor_render).",
       inputSchema: {
         type: "object",
         properties: {

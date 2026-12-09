@@ -6,7 +6,7 @@ import { SOUNDS } from "../../contracts/library";
 import { SFX_TYPES, type SfxManifest, type SfxSound, type SfxType } from "../../contracts/sfx";
 import { addRole, ensureLibrary, librariesHere, READ_ONLY } from "./access";
 import { libraryDb } from "./db";
-import { saveToLibrary } from "./routes";
+import { saveToLibrary, type SavedTo } from "./routes";
 import { nameWords } from "./sfx-type";
 
 // The shipped CC0 sound effects (public/sfx, or dist/public/sfx once built) and the Media Library's Sound effects folder.
@@ -71,23 +71,27 @@ async function addingTo(username: string): Promise<{ lib: string } | { error: st
   return here.as === "read" ? { error: READ_ONLY, code: "forbidden" } : { lib: here.lib };
 }
 
-/** Puts each sound into the library's Sound effects folder with its type, source and licence. */
+/** Puts one shipped sound into the library's Sound effects folder with its type, source and licence; the save's own answer. */
+export async function addSound(username: string, lib: string, s: SfxSound): Promise<SavedTo | null> {
+  const dir = sfxDir();
+  if (!dir) return null;
+  // its type, source and licence: here now, or once a save that waits for a computer lands (library-save.ts)
+  const r = await saveToLibrary(username, path.join(dir, s.file), `${s.title}.m4a`, [], lib, false, "effect", { after: { sfx: { type: s.type, source: s.source, license: s.license, author: s.author } } });
+  if (r && "assetId" in r) {
+    const db = libraryDb();
+    db.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')").run(r.assetId, s.type);
+    db.prepare("INSERT OR IGNORE INTO asset_sources (asset_id, url, license, author, at) VALUES (?, ?, ?, ?, ?)").run(r.assetId, s.source, s.license, s.author, Date.now());
+  }
+  return r;
+}
+
+/** Puts each sound into the library's Sound effects folder (addSound). */
 async function addSounds(username: string, lib: string, list: SfxSound[]): Promise<{ added: SfxSound[]; already: number; failed: number; waiting?: string }> {
   const out: { added: SfxSound[]; already: number; failed: number; waiting?: string } = { added: [], already: 0, failed: 0 };
-  const dir = sfxDir();
-  const db = libraryDb();
   for (const s of list) {
-    if (!dir) {
-      out.failed++;
-      continue;
-    }
-    // its type, source and licence: here now, or once a save that waits for a computer lands (library-save.ts)
-    const r = await saveToLibrary(username, path.join(dir, s.file), `${s.title}.m4a`, [], lib, false, "effect", { after: { sfx: { type: s.type, source: s.source, license: s.license, author: s.author } } });
-    if (r && "assetId" in r) {
-      db.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')").run(r.assetId, s.type);
-      db.prepare("INSERT OR IGNORE INTO asset_sources (asset_id, url, license, author, at) VALUES (?, ?, ?, ?, ?)").run(r.assetId, s.source, s.license, s.author, Date.now());
-      out.added.push(s);
-    } else if (r && "duplicateOf" in r) out.already++;
+    const r = await addSound(username, lib, s);
+    if (r && "assetId" in r) out.added.push(s);
+    else if (r && "duplicateOf" in r) out.already++;
     // Upload none: on its way to their computer's Source media folder, or waiting for it to be online
     else if (r && "waiting" in r) out.waiting = r.waiting;
     else out.failed++;
