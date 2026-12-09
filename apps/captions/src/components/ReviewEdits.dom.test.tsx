@@ -786,6 +786,15 @@ describe("Face (the face refinement strength)", () => {
     expect(host.querySelector("[data-testid='time']")?.textContent).toBe("4.5");
     expect(seek).toHaveBeenCalledWith(4.5, true);
 
+    // while the hand drags, the picture skims keyframes behind it: where it lands does not move the playhead
+    await act(async () => {
+      video.currentTime = 4;
+      video.dispatchEvent(new Event("seeking"));
+      video.dispatchEvent(new Event("seeked"));
+    });
+    expect(host.querySelector("[data-testid='time']")?.textContent).toBe("4.5");
+    await act(async () => void window.dispatchEvent(new Event("pointerup")));
+
     // Seeking on the paused video element (e.g. from the player scrub bar) syncs the timeline on "seeking" without waiting for "seeked"
     await act(async () => {
       video.currentTime = 7.25;

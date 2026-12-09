@@ -856,7 +856,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   return (
     // Review's timeline wears the page's theme; in the editor it is dark in both (data-nle: its scroll bars too,
     // index.css), and the page's own colour is handed on, since `dark` alone would start again from violet
-    <div data-nle={nle ? "" : undefined} data-tint={document.documentElement.dataset.tint}
+    <div data-nle={nle ? "" : undefined} data-tint={nle ? document.documentElement.dataset.tint : undefined}
       className={`${nle ? "dark [color-scheme:dark]" : ""} select-none rounded-lg border bg-zinc-950 text-[11px] [&_button]:outline-none ${edit ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-800 dark:border-zinc-900"}`}>
       <div className="relative flex flex-wrap items-center gap-2 border-b border-zinc-800 px-2 py-1.5 text-[13px] text-zinc-500"
         // buttons here don't keep the focus (no ring left on them; Space and Delete stay the timeline's)
@@ -880,8 +880,8 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
           onPointerCancel={() => (grow.current = null)}
           className="absolute inset-x-0 -top-1 z-10 h-2 touch-none cursor-row-resize rounded-t-lg hover:bg-violet-500/50" />
         {onEdit && !nle && (
-          // the way into editing: the bar's first and only filled button (pressed in = editing, with the ring around the timeline)
-          <button onClick={() => { setEditing(!editing); setTool("select"); setHolePicked(false); }} aria-pressed={editing}
+          // the way into editing: the bar's first and only filled button
+          <button onClick={() => { setEditing(!editing); setTool("select"); setHolePicked(false); }}
             title="Edit mode: drag items to move them (up or down for another layer), their edges to trim or extend; ⌘Z undoes"
             className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1 font-semibold text-white shadow-sm ${editing ? "bg-violet-700 ring-2 ring-violet-400" : "bg-violet-600 hover:bg-violet-500"}`}>
             {editing ? <Check className="h-4 w-4" /> : <Pencil className="h-4 w-4" />} {editing ? "Done" : "Edit"}
@@ -998,7 +998,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
       </div>
       {/* the frame the app's timelines share: the scroller, the content at the axis's width, the ruler's marks.
           On the ruler here: the Layer button, line markers, QA flags */}
-      <TimelineFrame scroller={scroller} inner={inner} seconds={seconds} pps={pps} labelWidth={LW} right={RIGHT} rulerHeight={28} className={`rounded-b-[7px] [contain:inline-size] [&::-webkit-scrollbar-thumb]:!bg-zinc-600 ${TL_BED}`} stickyRuler={TL_RULER}
+      <TimelineFrame scroller={scroller} inner={inner} seconds={seconds} pps={pps} labelWidth={LW} right={RIGHT} rulerHeight={28} className={`rounded-b-[7px] [contain:inline-size] [&::-webkit-scrollbar-thumb]:!bg-zinc-600 dark:[&::-webkit-scrollbar-thumb]:!bg-zinc-700 ${TL_BED}`} stickyRuler={TL_RULER}
         content={{
           className: tool === "placeholder" && edit ? "cursor-crosshair" : drag?.kind === "pan" ? "cursor-grabbing" : "",
           onPointerDown: down, onPointerMove: move, onPointerUp: up, onPointerCancel: () => { hand.current = null; setDrag(null); }, onContextMenu: onContext,

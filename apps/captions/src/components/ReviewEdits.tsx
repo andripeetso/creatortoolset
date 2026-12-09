@@ -267,8 +267,12 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
   const scrubSyncAt = useRef(-1e9);
   const scrubTimer = useRef<number | null>(null);
   const ownSeekTarget = useRef<number | null>(null);
+  // the hand leads while it drags the playhead: the picture skims keyframes behind it, and where it lands is not where
+  // the playhead is (the reframe picture and the window box read this time too). Over when the pointer lifts.
+  const scrubbing = useRef(false);
   const syncTimelineSeek = (t: number, scrub = false) => {
     ownSeekTarget.current = t;
+    scrubbing.current = scrub;
     if (!scrub) {
       if (scrubTimer.current !== null) {
         window.clearTimeout(scrubTimer.current);
@@ -300,8 +304,16 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     let timer: number | null = null;
     let retry: number | null = null;
     let attached: HTMLVideoElement | null = null;
-    const sync = () => setTime(attached?.currentTime ?? 0);
+    const sync = () => {
+      if (!scrubbing.current) setTime(attached?.currentTime ?? 0);
+    };
+    const handUp = () => {
+      scrubbing.current = false;
+    };
+    window.addEventListener("pointerup", handUp, true);
+    window.addEventListener("pointercancel", handUp, true);
     const onSeeking = () => {
+      if (scrubbing.current) return;
       const cur = attached?.currentTime ?? 0;
       if (ownSeekTarget.current !== null && Math.abs(cur - ownSeekTarget.current) < 0.02) return;
       ownSeekTarget.current = null;
@@ -355,6 +367,8 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     }
     return () => {
       stopTick();
+      window.removeEventListener("pointerup", handUp, true);
+      window.removeEventListener("pointercancel", handUp, true);
       if (retry !== null) window.clearInterval(retry);
       if (attached && typeof attached.removeEventListener === "function") {
         attached.removeEventListener("play", onPlay);
