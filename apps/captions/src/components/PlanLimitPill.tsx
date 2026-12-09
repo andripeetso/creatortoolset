@@ -64,9 +64,10 @@ export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
   const dismiss = (a: PlanAlert) => {
     const at = Date.now();
     const kept = Object.fromEntries(Object.entries(dismissed).filter(([, till]) => till > at));
-    store({ ...kept, [a.key]: a.until ?? at + 24 * 3600_000 });
+    // a line still shown past its reset time (a reading not read again yet) goes for a day, as one with no reset time does
+    store({ ...kept, [a.key]: a.until && a.until > at ? a.until : at + 24 * 3600_000 });
     setOpen(false);
-    undoable("plan warning hidden", () => store(kept));
+    undoable("dismissed", () => store(kept));
   };
   // what is used up on one line, when it resets under it ("Resets in 3d 17h"); a reset the AI said as a span is counted down in `text` only
   const [what, reset] = (alert.full.startsWith(alert.text) ? alert.full : alert.text).split(/ · (?=resets )/);

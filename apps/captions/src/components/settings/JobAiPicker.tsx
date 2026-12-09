@@ -67,6 +67,8 @@ export interface JobAiPickerProps {
   align?: "start" | "end";
   /** The person's own Anthropic key as this job's pick (ProviderSettings.keyJobs), offered once they added one. */
   ownKey?: { on: boolean; pick: () => void };
+  /** The compact button's own look, where it is not on a dark toolbar. */
+  className?: string;
   onChange: (next: Selection | undefined) => void;
 }
 
@@ -87,6 +89,7 @@ export function JobAiPicker({
   compact = false,
   align = "end",
   ownKey,
+  className,
   onChange,
 }: JobAiPickerProps) {
   const [open, setOpen] = useState(false);
@@ -148,7 +151,7 @@ export function JobAiPicker({
             disabled={disabled}
             aria-label={label}
             title={inst ? `${inst.name}${shownModel ? ` · ${modelName(shownModel)}` : ""} · ${effortLabel(shownEffort)}` : label}
-            className="flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40"
+            className={cn("flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40", className)}
           >
             {(onKey || inst) && <ProviderLogo driver={onKey ? "claude" : inst!.driver} className="size-3.5 shrink-0" />}
             {inst && !onKey && <HealthDot check={curCheck} enabled={inst.enabled} />}
@@ -304,12 +307,14 @@ export function JobAiSwitcher({
   label,
   align = "end",
   compact = true,
+  className,
   onSwitched,
 }: {
   job?: JobId;
   label: string;
   align?: "start" | "end";
   compact?: boolean;
+  className?: string;
   onSwitched?: () => void;
 }) {
   const me = useAuth((s) => s.me);
@@ -365,6 +370,7 @@ export function JobAiSwitcher({
   return (
     <JobAiPicker
       compact={compact}
+      className={className}
       onlyEnabled
       align={align}
       label={label}
@@ -379,5 +385,25 @@ export function JobAiSwitcher({
       ownKey={job && toOwn && editing.keyJobs?.includes(job) && ownKeySet(myKeys, "ANTHROPIC_API_KEY") ? { on: true, pick: () => {} } : undefined}
       onChange={(next) => void apply(next)}
     />
+  );
+}
+
+/**
+ * The Default AI as a button that is always there: in the bar on top of every page (AppBar), and under the chats in chat
+ * mode, where index.css hides the page's own. Nothing on a phone (the bar keeps its one row; the plan warning's menu has
+ * it there), for an account with no AI of its own to change, or in a plain browser that only views.
+ */
+export function DefaultAiButton({ align }: { align?: "start" | "end" }) {
+  const me = useAuth((s) => s.me);
+  if (!me || me.viewOnly) return null;
+  return (
+    // contents: no box of its own, so it leaves no gap in the row while the picker draws nothing
+    <span data-default-ai className="contents max-sm:hidden">
+      <JobAiSwitcher
+        label="Default AI"
+        align={align}
+        className="h-7 border-border bg-transparent text-xs text-foreground hover:border-border hover:bg-accent data-[state=open]:bg-accent"
+      />
+    </span>
   );
 }

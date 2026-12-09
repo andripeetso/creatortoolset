@@ -7,6 +7,7 @@ import { ChatModeButton } from "@/components/assistant/ChatModeButton";
 import { ConnectionPill } from "@/components/ConnectionPill";
 import { HomeActivity } from "@/components/HomeActivity";
 import { PlanLimitPill } from "@/components/PlanLimitPill";
+import { DefaultAiButton } from "@/components/settings/JobAiPicker";
 import { UserMenu } from "@/components/UserMenu";
 import {
   DropdownMenu,
@@ -91,6 +92,7 @@ export function AppBar({
             <ScreenExportIndicator />
             <ImportIndicator />
             <ConnectionPill />
+            <DefaultAiButton />
             <PlanLimitPill />
             <HomeActivity />
             <UserMenu />

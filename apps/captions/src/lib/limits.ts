@@ -120,7 +120,7 @@ export function planAlert(view: ProvidersView, now: number, dismissed: Record<st
     const inst = set?.instances.find((x) => x.id === id);
     return !!inst && !inst.enabled;
   };
-  const put = (key: string) => (dismissed[key] ?? 0) > now;
+  const put = (key: string, slack = 0) => (dismissed[key] ?? 0) + slack > now;
   let low: (PlanAlert & { left: number }) | null = null;
   for (const i of view.limits) {
     if (i.state !== "ok") continue;
@@ -137,7 +137,8 @@ export function planAlert(view: ProvidersView, now: number, dismissed: Record<st
   }
   if (low?.left === 0) return low;
   for (const [key, c] of Object.entries(view.checks ?? {})) {
-    if (!c.note || isDisabled(key) || put(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
+    // an hour over: a reset said in whole hours ("in 3 days, 18 hours") is worked out again from each refused call, and may then land that much later
+    if (!c.note || isDisabled(key) || put(key, HOUR) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
     // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"; a reset
     // said as a span ("in 3 days, 18 hours") counts down from the check, and once it has passed the plan is back
     const until = limitResetAt(c.note, c.at);

@@ -18,7 +18,26 @@ describe("planAlert", () => {
   it("leaves out a plan put away till its reset, and shows it again after", () => {
     const alert = planAlert(viewWith(note, at), at + H)!;
     expect(planAlert(viewWith(note, at), at + H, { [alert.key]: alert.until! })).toBeNull();
-    expect(planAlert(viewWith(note, at), at + H, { [alert.key]: at })?.key).toBe(alert.key);
+    expect(planAlert(viewWith(note, at), at + H, { [alert.key]: at - H })?.key).toBe(alert.key);
+  });
+  it("stays put away when a later call puts the same reset a little later", () => {
+    const put = { mac1: at + 90 * H };
+    expect(planAlert(viewWith("Your Antigravity plan's limit is reached; it resets in 1 hour.", at + 89.5 * H), at + 90.2 * H, put)).toBeNull();
+  });
+  it("warns again once a plan put away while low is used up, and shows the next plan meanwhile", () => {
+    const week = (usedPercent: number) => ({ id: "seven_day", label: "Weekly", kind: "weekly", usedPercent, resetsAt: at + 48 * H });
+    const view = (used: number, note?: string) =>
+      ({
+        workspace: null,
+        own: null,
+        checks: note ? { mac1: { ok: true, ms: 1, note, at } } : {},
+        limits: [{ driver: "claude", label: "default", state: "ok", windows: [week(used)], at: at - 1, device: "mac-a", online: true, instances: [] }],
+      }) as unknown as ProvidersView;
+    const low = planAlert(view(85), at)!;
+    const put = { [low.key]: low.until! };
+    expect(planAlert(view(85), at, put)).toBeNull();
+    expect(planAlert(view(85, note), at, put)?.text).toContain("Antigravity");
+    expect(planAlert(view(100), at, put)?.text).toContain("used up");
   });
   it("keeps a clock time as the AI said it", () => {
     expect(planAlert(viewWith("Your Codex plan's weekly limit is reached; it resets 5:00 PM.", at), at + H)?.text).toBe("Codex weekly limit reached · resets 5:00 PM");

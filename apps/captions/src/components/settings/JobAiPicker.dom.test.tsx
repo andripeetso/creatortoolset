@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderInstance, ProviderSettings, ProvidersView } from "@contracts/providers";
 import { useAuth } from "@/lib/auth";
-import { JobAiPicker, JobAiSwitcher } from "./JobAiPicker";
+import { DefaultAiButton, JobAiPicker, JobAiSwitcher } from "./JobAiPicker";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -225,6 +225,21 @@ describe("JobAiSwitcher", () => {
     const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) => el.textContent?.includes("Claude Opus 4.6"))!;
     await act(async () => item.click());
     expect(saveWorkspaceMock).toHaveBeenCalledWith(expect.objectContaining({ jobs, default: expect.objectContaining({ instance: "claude-1", model: "claude-opus-4-6" }) }));
+  });
+
+  it("as the bar's always-on button, takes the bar's look, and is not there in a plain browser that only views", async () => {
+    providersMock.data = mkView(mkSettings(), true);
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    const host = await render(<DefaultAiButton />);
+    const cls = host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!.className;
+    expect(cls).toContain("bg-transparent");
+    expect(cls).not.toMatch(/zinc/);
+
+    await act(async () => {
+      useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [], viewOnly: true } });
+      root!.render(<DefaultAiButton />);
+    });
+    expect(host.querySelector("button")).toBeNull();
   });
 
   it("reverts, toasts, and does not call onSwitched when saving fails; calls onSwitched on success", async () => {

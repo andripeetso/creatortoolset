@@ -4,6 +4,7 @@ import type { AssistantChat, AssistantView } from "@contracts/assistant";
 import { HomeActivity } from "@/components/HomeActivity";
 import { HomeLink } from "@/components/HomeLink";
 import { PlanLimitPill } from "@/components/PlanLimitPill";
+import { DefaultAiButton } from "@/components/settings/JobAiPicker";
 import { UserMenu } from "@/components/UserMenu";
 import { LIST_MAX, LIST_MIN, LIST_W, MIN_CHAT, MIN_PAGE, chatWidthAt, dragChatEdge, useChatMode, washTo, type ChatLayout } from "@/lib/chat-mode";
 import { cn } from "@/lib/utils";
@@ -136,12 +137,13 @@ export function ChatsAside({
           newButton={<NewChatButton onNew={() => void pick(onNew)()} disabled={!canNew} />}
         />
         {/* what belongs to the whole app, not to the page beside the chats, on one line: the account (its picture; the
-            name is in its menu) and Activity. No workspace picker: chats of every workspace are in the list, each with
+            name is in its menu), the Default AI and Activity. No workspace picker: chats of every workspace are in the list, each with
             its mark, and the open chat says which one the page shows (owner, 11-14). The plan warning has the line above */}
         <footer className="flex shrink-0 flex-col gap-1.5 border-t px-3 py-2">
           <PlanLimitPill stacked />
           <div className="flex h-8 items-center gap-1.5">
             <UserMenu compact />
+            <DefaultAiButton align="start" />
             <span className="flex-1" />
             <HomeActivity compact />
           </div>
