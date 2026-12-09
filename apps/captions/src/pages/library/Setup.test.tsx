@@ -85,7 +85,10 @@ vi.mock("@/lib/voice", async (orig) => ({
   ...(await orig<typeof import("@/lib/voice")>()),
   useVoice: () => ({ set: () => {}, data: { languages: [], stt: { default: { engine: "local" }, per: {} }, resolved: [], resolvedDefault: { use: "default", engine: "local", model: "whisper-base" }, available: [], availableFor: {}, computers: [] } }),
 }));
-vi.mock("@/components/settings/MyKeysSection", () => ({ useMyKeys: () => ({ data: [] }) }));
+vi.mock("@/components/settings/MyKeysSection", async (orig) => ({
+  ...(await orig<typeof import("@/components/settings/MyKeysSection")>()),
+  useMyKeys: () => ({ data: [] }),
+}));
 vi.mock("@/lib/workspace", () => ({
   currentProject: () => ({ id: "ws_1", name: "Tiny Acrobatics" }),
   useWorkspace: (sel: (s: object) => unknown) => sel({}),
