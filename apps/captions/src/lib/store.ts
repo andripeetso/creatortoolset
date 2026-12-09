@@ -53,7 +53,7 @@ import {
   detectDevice,
   persistEngine,
   storedEngine,
-  CLOUD_MODEL_ID,
+  isCloud,
   FIRST_JOB_MODEL,
   MODELS,
 } from "./transcribe";
@@ -1185,10 +1185,10 @@ async function inBrowser(pcm: Float32Array, model: string, setStatus: (s: Transc
  * and the server has nothing else for them, the page's own model writes it, and the note says so quietly from the
  * start of that run (the progress card then shows the browser's run). A phone never downloads a model: it says why.
  */
-async function fromServer(pcm: Float32Array, name: string, project: string, setStatus: (s: TranscribeStatus) => void): Promise<{ words: Word[]; note?: string }> {
+async function fromServer(pcm: Float32Array, name: string, project: string, setStatus: (s: TranscribeStatus) => void, model: string): Promise<{ words: Word[]; note?: string }> {
   setStatus({ phase: "transcribing", progress: 0 });
   try {
-    return await transcribeCloud(pcm, name, project);
+    return await transcribeCloud(pcm, name, project, model);
   } catch (e) {
     if (!(e instanceof UseBrowser)) throw e;
     if (isMobileDevice()) throw new Error(e.why);
@@ -1345,11 +1345,11 @@ async function transcribeClip(id: string): Promise<boolean> {
     }
     if (isActive()) useStudio.setState({ transcribeNote: null });
     let note: string | undefined;
-    if (model === CLOUD_MODEL_ID) {
+    if (isCloud(model)) {
       console.log(
         `[cap-transcribe] cloud request pcmBytes=${pcm.byteLength} wavBytes~${44 + pcm.length * 2}`,
       );
-      ({ words, note } = await fromServer(pcm, clip.name, s.projectId ?? "", setStatus));
+      ({ words, note } = await fromServer(pcm, clip.name, s.projectId ?? "", setStatus, model));
       console.log(`[cap-transcribe] cloud returned words=${words.length}${note ? ` (${note})` : ""}`);
     } else {
       words = await inBrowser(pcm, model, setStatus);
@@ -1383,7 +1383,7 @@ async function transcribeClip(id: string): Promise<boolean> {
     // Cloud transcription only needs PCM for the request itself. Keep the
     // lightweight waveform but release the full Float32Array once the words
     // land; a later range re-transcribe can decode on demand again.
-    curSlot.pcm = model === CLOUD_MODEL_ID ? null : (curSlot.pcm ?? pcm);
+    curSlot.pcm = isCloud(model) ? null : (curSlot.pcm ?? pcm);
     curSlot.peaks = curSlot.peaks ?? slot.peaks;
     // The script check and automatic cadence are the next phases of the
     // same processing run. Enter the first of them before resolving so the
@@ -1403,7 +1403,7 @@ async function transcribeClip(id: string): Promise<boolean> {
         cues,
         status: completedStatus,
         transcribeNote: note ? { text: note } : null,
-        ...(model === CLOUD_MODEL_ID ? { pcm: null } : {}),
+        ...(isCloud(model) ? { pcm: null } : {}),
         ...(completedStatus.phase === "matching"
           ? { cadenceRunOutcome: "running" as const }
           : {}),
@@ -2172,8 +2172,8 @@ export const useStudio = create<StudioState>((rawSet, get) => {
 
       const model = get().model;
       let words: Word[];
-      if (model === CLOUD_MODEL_ID) {
-        const heard = await fromServer(slice, clip.name, "", setStatus);
+      if (isCloud(model)) {
+        const heard = await fromServer(slice, clip.name, "", setStatus, model);
         words = heard.words;
         if (heard.note) set({ transcribeNote: { text: heard.note } });
       } else {
@@ -2206,14 +2206,14 @@ export const useStudio = create<StudioState>((rawSet, get) => {
         frameOf(get())?.h ?? get().videoHeight,
       );
       cueGen++;
-      if (model === CLOUD_MODEL_ID) {
+      if (isCloud(model)) {
         const slot = clipSlots.get(id);
         if (slot) slot.pcm = null;
       }
       set({
         words: merged,
         cues: out,
-        ...(model === CLOUD_MODEL_ID ? { pcm: null } : {}),
+        ...(isCloud(model) ? { pcm: null } : {}),
         // fresh words spliced into a matched grouping — offer a re-match
         ...(get().cadenceApplied ? { cadenceDirty: true } : {}),
       });

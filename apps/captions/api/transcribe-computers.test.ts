@@ -59,7 +59,7 @@ const wav = (() => {
   b.writeUInt32LE(pcm, 40);
   return b;
 })();
-const transcribe = () => app.request("/api/transcribe", { method: "POST", headers: { "content-type": "audio/wav" }, body: wav });
+const transcribe = (engine = "") => app.request(`/api/transcribe${engine && `?engine=${engine}`}`, { method: "POST", headers: { "content-type": "audio/wav" }, body: wav });
 
 /** Deepgram as it answers; how often it was asked. */
 function deepgram() {
@@ -174,8 +174,39 @@ describe("captions on the person's own computers", () => {
     expect(got.words.map((w) => w.text)).toEqual(["Hello."]);
     expect(got.note).toBeUndefined();
     expect(asked).toHaveLength(1);
-    expect(await (await app.request("/api/transcribe/available")).json()).toEqual({ available: true, allowed: true });
+    // the model on their computer is still there to pick for a run
+    expect(await (await app.request("/api/transcribe/available")).json()).toEqual({ available: true, allowed: true, engines: ["local/whisper-large-v3-turbo"] });
+    const answer = transcribe("local/whisper-large-v3-turbo");
+    const job = await claimJob();
+    await app.request(`/api/devices/relay/transcribe/${job.id}`, json({ words: fromComputer, language: "et" }, pc.token));
+    expect(await (await answer).json()).toEqual({ words: fromComputer, language: "et" });
+    expect(asked).toHaveLength(1); // Deepgram was not asked again
     writeVoicePrefs(me, { stt: { per: { captions: { engine: "local", model: "whisper-large-v3-turbo" } } } });
+  });
+
+  it("a run picks another engine: a key's service writes it, and the computers are not asked", async () => {
+    vi.stubEnv("DEEPGRAM_API_KEY", "dg-test");
+    vi.stubEnv("OPENAI_API_KEY", "oa-test");
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      asked.push(String(url));
+      if (String(url).includes("deepgram")) return Response.json({ results: { channels: [{ alternatives: [{ words: [{ word: "hello", punctuated_word: "Hello.", start: 0.1, end: 0.5 }] }] }] } });
+      return Response.json({ language: "en", duration: 1, segments: [{ start: 0, end: 1, text: " From OpenAI" }], words: [{ word: "From", start: 0.1, end: 0.3 }, { word: "OpenAI", start: 0.3, end: 0.8 }] });
+    });
+    await claim();
+    expect(await (await app.request("/api/transcribe/available")).json()).toMatchObject({ computers: "Whisper large-v3 turbo", engines: ["deepgram/nova-3", "openai/whisper-1"] });
+    const dg = (await (await transcribe("deepgram/nova-3")).json()) as { words: { text: string }[]; note?: string };
+    expect(dg.words.map((w) => w.text)).toEqual(["Hello."]);
+    expect(dg.note).toBeUndefined();
+    const oa = (await (await transcribe("openai/whisper-1")).json()) as { words: unknown[] };
+    expect(oa.words).toEqual([{ text: "From", start: 0.1, end: 0.3 }, { text: "OpenAI", start: 0.3, end: 0.8 }]);
+    expect(asked.map((u) => new URL(u).host)).toEqual(["api.deepgram.com", "api.openai.com"]);
+    expect((await claim()).job).toBeNull(); // nothing was queued for the computer
+    // a key that is not there, a model no computer holds, and a name that is no engine are said
+    vi.stubEnv("OPENAI_API_KEY", "");
+    expect(await (await transcribe("openai/whisper-1")).json()).toMatchObject({ code: "SPEECH", reason: "missing-key", engine: "openai" });
+    expect(await (await transcribe("local/parakeet-tdt-0.6b-v3")).json()).toMatchObject({ code: "SPEECH", reason: "model-unavailable" });
+    expect((await transcribe("local/nothing")).status).toBe(400);
   });
 });
 

@@ -1,7 +1,15 @@
+import { STT_MODELS } from "@contracts/voice";
 import type { Word } from "./types";
 
 /** Server-proxied Deepgram engine, on the account's own key (Settings → API keys) or the server's when it serves them. */
 export const CLOUD_MODEL_ID = "cloud/deepgram";
+/**
+ * A server engine: the one Settings → AI → Voice gives captions (CLOUD_MODEL_ID), or one picked here for this browser,
+ * "cloud/<engine>/<model>" (CloudStatus.engines): a key's service, or a speech model on the person's own computers.
+ */
+export const isCloud = (model: string): boolean => model.startsWith("cloud/");
+/** The engine a picked one names to the server (`engine/model`); none for the Settings one. */
+const pickOf = (model: string): string => (model === CLOUD_MODEL_ID ? "" : model.slice("cloud/".length));
 export const CLOUD_MODEL = {
   id: CLOUD_MODEL_ID,
   label: "Deepgram Nova-3",
@@ -14,32 +22,51 @@ export interface CloudStatus {
   why?: string; // when not available: the key to add
   /** the server's engine is a model on the person's own computers (Settings → AI → Voice): its name */
   computers?: string;
+  /** the other engines that can write this account's captions now, as `engine/model`: each key, each model on their computers */
+  engines: string[];
 }
 
 let cloudCache: CloudStatus | null = null;
-export async function cloudStatus(): Promise<CloudStatus> {
-  if (cloudCache !== null) return cloudCache;
+let stale = false;
+/** What was added in Settings since (a key, a speech model on a computer) is asked for again; the last answer stays till then. */
+export const forgetCloudStatus = (): void => {
+  stale = true;
+};
+let asking: Promise<CloudStatus> | null = null;
+export function cloudStatus(): Promise<CloudStatus> {
+  if (cloudCache !== null && !stale) return Promise.resolve(cloudCache);
+  // one request for every picker on the page that asks at once
+  return (asking ??= askCloud().finally(() => (asking = null)));
+}
+async function askCloud(): Promise<CloudStatus> {
+  let got: CloudStatus;
   try {
     const r = await fetch("/api/transcribe/available");
     const d = await r.json();
-    cloudCache = {
+    got = {
       available: d.available === true,
       allowed: d.allowed === true,
       ...(typeof d.why === "string" ? { why: d.why } : {}),
       ...(typeof d.computers === "string" ? { computers: d.computers } : {}),
+      engines: Array.isArray(d.engines) ? d.engines.filter((e: unknown) => typeof e === "string") : [],
     };
   } catch {
-    cloudCache = { available: false, allowed: false };
+    got = { available: false, allowed: false, engines: [] };
   }
-  return cloudCache;
+  stale = false;
+  return (cloudCache = got);
 }
 
-/** The server engine's name in the pickers: the person's computers' model once cloudStatus said so. */
-export const cloudLabel = (): string =>
-  cloudCache?.computers ? `Your computers · ${cloudCache.computers}` : CLOUD_MODEL.label;
+/** A server engine's name in the pickers: a picked one's own; the Settings one's is the person's computers' model once cloudStatus said so. */
+export const cloudLabel = (model: string = CLOUD_MODEL_ID): string => {
+  const m = STT_MODELS.find((x) => pickOf(model) === `${x.engine}/${x.id}`);
+  if (m) return m.engine === "local" ? `Your computers · ${m.name}` : m.name;
+  return cloudCache?.computers ? `Your computers · ${cloudCache.computers}` : CLOUD_MODEL.label;
+};
 
-/** Whether the server engine runs on the person's own computers (cloudStatus has answered). */
-export const onComputers = (): boolean => !!cloudCache?.computers;
+/** Whether a server engine runs on the person's own computers (for the Settings one, cloudStatus has answered). */
+export const onComputers = (model: string = CLOUD_MODEL_ID): boolean =>
+  model === CLOUD_MODEL_ID ? !!cloudCache?.computers : model.startsWith("cloud/local/");
 
 /**
  * The server could not write it on the person's computers and has nothing else for them (no key), or their computers'
@@ -82,21 +109,23 @@ export function pcmToWav(pcm: Float32Array, sampleRate = 16000): Blob {
 
 /**
  * `name` (the video's file name) labels guest runs in Admin → Guests. `project`: the Caption Studio project it is
- * for, so the server can refuse a run for one it is captioning by itself.
+ * for, so the server can refuse a run for one it is captioning by itself. `model`: the server engine picked (isCloud).
  */
-export async function transcribeCloud(pcm: Float32Array, name = "", project = ""): Promise<{ words: Word[]; note?: string }> {
+export async function transcribeCloud(pcm: Float32Array, name = "", project = "", model: string = CLOUD_MODEL_ID): Promise<{ words: Word[]; note?: string }> {
   const browser = (why = "Your computers could not be reached") => new UseBrowser(why);
-  const res = await fetch(`/api/transcribe${project ? `?project=${encodeURIComponent(project)}` : ""}`, {
+  const pc = onComputers(model);
+  const query = [project && `project=${encodeURIComponent(project)}`, pickOf(model) && `engine=${encodeURIComponent(pickOf(model))}`].filter(Boolean).join("&");
+  const res = await fetch(`/api/transcribe${query ? `?${query}` : ""}`, {
     method: "POST",
     headers: { "Content-Type": "audio/wav", "X-File-Name": encodeURIComponent(name) },
     body: pcmToWav(pcm),
   }).catch((e: unknown) => {
     // a run on the person's computers that never came back (the connection dropped): the page's own model writes it
-    throw onComputers() ? browser() : e;
+    throw pc ? browser() : e;
   });
   if (!res.ok) {
     const e = await res.json().catch(() => ({ error: "" }));
-    if (e.code === "USE_BROWSER" || (onComputers() && e.code !== "CAPTIONING")) throw browser(e.why);
+    if (e.code === "USE_BROWSER" || (pc && e.code !== "CAPTIONING")) throw browser(e.why);
     throw new Error(e.error || "Could not transcribe");
   }
   const { words, note } = (await res.json()) as {
@@ -136,10 +165,10 @@ const local = (id: string, name: string, mb: number, webgpuOnly = false) => ({
 export const MODELS = [
   // first = the default with no saved choice and no cloud: it hears every language, and it is the first job's model,
   // so a second job downloads nothing more
-  local("Xenova/whisper-base", "Base · Any language (recommended)", 291),
+  local("Xenova/whisper-base", "Base · Any language", 291),
   local("Xenova/whisper-base.en", "Base · English", 291),
   local("Xenova/whisper-tiny.en", "Tiny · English (fastest)", 152),
-  local("Xenova/whisper-small.en", "Small · English (best quality)", 968, true),
+  local("Xenova/whisper-small.en", "Small · English", 968, true),
 ];
 
 /** A first job's model (`captionThisVideo`): nothing says which language she speaks, so the one that hears them all. */
@@ -155,8 +184,8 @@ const ENGINE_KEY = "cap-engine";
 export function storedEngine(): string | null {
   try {
     const saved = localStorage.getItem(ENGINE_KEY);
-    const known = [CLOUD_MODEL_ID, ...MODELS.map((m) => m.id)];
-    return saved && known.includes(saved) ? saved : null;
+    // a picked server engine is checked against what the account has once cloudStatus answers (EnginePicker)
+    return saved && (isCloud(saved) || MODELS.some((m) => m.id === saved)) ? saved : null;
   } catch {
     return null; // storage unavailable (privacy mode)
   }

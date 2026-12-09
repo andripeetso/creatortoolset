@@ -24,6 +24,7 @@ import {
   CLOUD_MODEL_ID,
   MODELS,
   cloudStatus,
+  isCloud,
   onComputers,
   storedEngine,
 } from "@/lib/transcribe";
@@ -555,7 +556,7 @@ export function Player() {
   }, [transcribeNote]);
   const [cadenceComplete, setCadenceComplete] = useState(false);
   // a note while it transcribes: the server could not, and the browser's model runs instead (store.ts fromServer)
-  const serverRun = model === CLOUD_MODEL_ID && !transcribeNote;
+  const serverRun = isCloud(model) && !transcribeNote;
   const cloudTranscribing = status.phase === "transcribing" && serverRun;
   const [transcriptionComplete, setTranscriptionComplete] = useState(false);
   const wasCloudTranscribing = useRef(cloudTranscribing);
@@ -1056,7 +1057,7 @@ export function ExtractionProcessingStatus({
     Math.min(90, Math.round(Math.max(0, duration) * 0.12)),
   );
 
-  const onDevice = useStudio((s) => s.model !== CLOUD_MODEL_ID);
+  const onDevice = useStudio((s) => !isCloud(s.model));
 
   return (
     <EstimatedProcessingStatus
@@ -1089,7 +1090,7 @@ export function ExtractionProcessingStatus({
 
 export function ModelLoadingStatus({ progress }: { progress: number }) {
   // the server's engine loads no model here: when it falls back to the browser's, that is the first one
-  const model = useStudio((s) => (s.model === CLOUD_MODEL_ID ? MODELS[0].id : s.model));
+  const model = useStudio((s) => (isCloud(s.model) ? MODELS[0].id : s.model));
   const mb = MODELS.find((m) => m.id === model)?.mb;
   // already in this browser's model cache: nothing downloads, so the size is not said again
   const [kept, setKept] = useState(false);
@@ -1169,12 +1170,13 @@ export function CloudTranscriptionStatus({
   const highSeconds = Math.max(15, expectedSeconds * 3);
   const durationLabel =
     duration > 0 ? formatElapsed(Math.round(duration)) : null;
+  const pc = useStudio((s) => onComputers(s.model));
 
   return (
     <EstimatedProcessingStatus
       operationKey="cloud-transcription"
       complete={complete}
-      title={onComputers() ? "Transcribing on your computers…" : "Transcribing…"}
+      title={pc ? "Transcribing on your computers…" : "Transcribing…"}
       completeTitle="Transcribed"
       completeDetail="The captions can be edited"
       expectedSeconds={expectedSeconds}
@@ -1183,7 +1185,7 @@ export function CloudTranscriptionStatus({
       progressLabel="Estimated transcription progress"
       workingMessage={
         durationLabel
-          ? `Transcribing ${durationLabel} of audio${onComputers() ? " on your computers" : ""}`
+          ? `Transcribing ${durationLabel} of audio${pc ? " on your computers" : ""}`
           : "Transcribing the audio"
       }
       completeMessage="Playback and editing are unlocked"

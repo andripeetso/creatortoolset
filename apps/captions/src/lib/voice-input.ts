@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { SPEECH_CODE, type SpeechReason, type VoiceView } from "../../contracts/voice";
-import { CLOUD_MODEL_ID, MODELS, detectDevice, newTranscribeWorker, storedEngine, transcribeAudio } from "./transcribe";
+import { MODELS, detectDevice, isCloud, newTranscribeWorker, storedEngine, transcribeAudio } from "./transcribe";
 import { interimWords } from "./voice-interim";
 
 /**
@@ -68,7 +68,7 @@ async function toPcm16k(blob: Blob): Promise<Float32Array> {
 /** The browser's own model for speech (the one Caption Studio picked, else the first). */
 const browserModel = () => {
   const engine = storedEngine();
-  return engine && engine !== CLOUD_MODEL_ID ? engine : MODELS[0].id;
+  return engine && !isCloud(engine) ? engine : MODELS[0].id;
 };
 
 /** Whether this browser can run the speech model at all. */

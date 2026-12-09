@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Captions, TriangleAlert } from "lucide-react";
 import { activeCadenceOutcome, useStudio } from "@/lib/store";
-import { CLOUD_MODEL_ID } from "@/lib/transcribe";
+import { isCloud } from "@/lib/transcribe";
 import {
   CadenceProcessingStatus,
   CloudTranscriptionStatus,
@@ -73,7 +73,7 @@ export function MobileTranscribe({
       return <CadenceProcessingStatus complete />;
     }
     const complete = status.phase === "done";
-    return model === CLOUD_MODEL_ID ? (
+    return isCloud(model) ? (
       <CloudTranscriptionStatus duration={duration} complete={complete} />
     ) : (
       <OnDeviceTranscriptionStatus duration={duration} complete={complete} />

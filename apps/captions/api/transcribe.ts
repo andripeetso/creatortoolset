@@ -10,14 +10,14 @@ import { creditBack, creditOut, isOutOfCredits } from "./credits";
 import { recordService } from "./lib/service-usage";
 import { keyFor } from "./my-keys";
 import { env } from "./lib/env";
-import { SpeechFailure, providerReason, readVoicePrefs, reasonOf, speechFor } from "./lib/speech";
+import { SpeechFailure, pickedChoice, providerReason, readVoicePrefs, reasonOf, speechFor } from "./lib/speech";
 import { deviceTranscribes } from "./lib/device-transcribe";
 import { speechCorrector, termsOf } from "./lib/speech-words";
 import { videoLanguages } from "./lib/video-languages";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { NeedsKey, transcribeFile, type Route } from "./library/transcribe";
-import { CAPTION_LIMITS, ComputerBusy, ComputerOff, EDITOR_LIMITS, transcribeOnComputer } from "./lib/computer-transcribe";
-import { SPEECH_CODE, STT_MODELS, speechReasonLine, type SpeechReason } from "../contracts/voice";
+import { CAPTION_LIMITS, ComputerBusy, ComputerOff, EDITOR_LIMITS, speechComputers, transcribeOnComputer } from "./lib/computer-transcribe";
+import { SPEECH_CODE, STT_MODELS, speechReasonLine, type SpeechReason, type SttChoice } from "../contracts/voice";
 import type { TranscribeResult } from "../contracts/devices";
 import { captioning } from "./projects";
 
@@ -39,20 +39,20 @@ const mayUseCloud = userMayCloudTranscribe;
 const speechFail = (c: Context, reason: SpeechReason, engine?: string) =>
   c.json({ error: speechReasonLine(reason, engine), code: SPEECH_CODE, reason, ...(engine ? { engine } : {}) }, 422);
 
-/** Why `user` can't transcribe in the cloud right now (locked, or no key serves them), or null. */
-export function cloudTranscribeBlock(user: AuthVars["user"]): string | null {
+/** Why `user` can't transcribe in the cloud right now (locked, or no key serves them), or null. `key`: the service asked (Deepgram unless a run picked OpenAI). */
+export function cloudTranscribeBlock(user: AuthVars["user"], key: "DEEPGRAM_API_KEY" | "OPENAI_API_KEY" = "DEEPGRAM_API_KEY"): string | null {
   if (!mayUseCloud(user)) return "Transcription is locked for this account";
-  return keyFor(user, "DEEPGRAM_API_KEY").missing ?? null;
+  return keyFor(user, key).missing ?? null;
 }
 
 /**
  * The model on the person's own computers their captions run on (Settings → AI → Voice, speechFor "captions"), or null:
  * the engines captions used before (their Deepgram key, else the browser's model). `languages`: the workspace's
- * (hereLanguages); none: the person's own list.
+ * (hereLanguages); none: the person's own list. `pick`: the engine one run asked for instead (POST / `engine`).
  */
-export function captionsComputer(user: AuthVars["user"], languages?: string[], use: "captions" | "transcripts" = "captions"): { model: string; languages: string[] } | null {
+export function captionsComputer(user: AuthVars["user"], languages?: string[], use: "captions" | "transcripts" = "captions", pick?: SttChoice): { model: string; languages: string[] } | null {
   if (!mayUseCloud(user)) return null;
-  const s = speechFor(user, use, languages);
+  const s = speechFor(user, use, languages, pick);
   return !("needs" in s) && s.engine === "local" && s.on === "computers" ? { model: s.model, languages: s.languages } : null;
 }
 
@@ -115,13 +115,28 @@ export async function editorWordsFromComputer(owner: string, languages: string[]
 /** The languages of the videos of the workspace this request works in; undefined: the person's own list (lib/video-languages.ts). */
 const hereLanguages = async (user: AuthVars["user"]) => videoLanguages(user.username, await currentWorkspaceId(user));
 
-/** `computers`: the captions run on the person's own computers, this model's name (the page's engine label). */
+/**
+ * Every engine that can write `user`'s captions now, as `engine/model` (what a run sends back: POST / `engine`): each
+ * key they have, then each speech model their own computers hold.
+ */
+function captionEngines(user: AuthVars["user"]): string[] {
+  if (!mayUseCloud(user)) return [];
+  const held = new Set(speechComputers(user.username).flatMap((d) => d.stt?.held ?? []));
+  return STT_MODELS.filter((m) => (m.engine === "local" ? held.has(m.id) : !keyFor(user, m.engine === "openai" ? "OPENAI_API_KEY" : "DEEPGRAM_API_KEY").missing))
+    .map((m) => `${m.engine}/${m.id}`);
+}
+
+/**
+ * `computers`: the captions run on the person's own computers, this model's name (the page's engine label).
+ * `engines`: the others a run can pick instead (captionEngines), for the page's engine picker.
+ */
 transcribeApp.get("/available", async (c) => {
   const user = c.get("user");
   const missing = keyFor(user, "DEEPGRAM_API_KEY").missing;
   const pc = captionsComputer(user, await hereLanguages(user));
   const computers = pc && (STT_MODELS.find((m) => m.id === pc.model)?.name ?? pc.model);
-  return c.json({ available: !missing || !!pc, allowed: mayUseCloud(user), ...(computers ? { computers } : missing ? { why: missing } : {}) });
+  const engines = captionEngines(user).filter((e) => e !== (pc ? `local/${pc.model}` : "deepgram/nova-3"));
+  return c.json({ available: !missing || !!pc, allowed: mayUseCloud(user), ...(computers ? { computers } : missing ? { why: missing } : {}), ...(engines.length ? { engines } : {}) });
 });
 
 interface DgWord {
@@ -896,6 +911,27 @@ export async function streamCappedToFile(c: Context, max: number, dest: string):
   }
 }
 
+/** Captions from the person's OpenAI key, for a run that picked it: the sound (a file, or the bytes sent) is cut small for it first (transcribeFile). */
+async function openaiCaptions(user: SessionUser, languages: string[] | undefined, audio: string | ArrayBuffer): Promise<TranscriptionResult> {
+  const scratch = path.join(env.dataDir, "library", "scratch");
+  await mkdir(scratch, { recursive: true });
+  const file = typeof audio === "string" ? audio : path.join(scratch, `captions-${randomUUID()}.wav`);
+  if (typeof audio !== "string") await writeFile(file, new Uint8Array(audio));
+  try {
+    const t = await transcribeFile(file, user.username, scratch, file, {
+      use: "captions", fillers: false, languages: languages?.length ? languages : readVoicePrefs(user.username).languages,
+      route: { provider: "openai", key: keyFor(user, "OPENAI_API_KEY").key },
+    });
+    bumpUsage(user.username, { cloudRuns: 1, cloudSeconds: Math.round(t.words.at(-1)?.e ?? 0) });
+    return { words: t.words.map((w) => ({ text: w.w, start: w.s, end: w.e })), language: t.language ?? "en" };
+  } catch (e) {
+    console.warn(`[transcribe] OpenAI captions for ${user.username}: ${e instanceof Error ? e.message : e}`);
+    return { error: speechReasonLine(reasonOf(e), "openai"), reason: reasonOf(e) };
+  } finally {
+    if (typeof audio !== "string") await rm(file, { force: true });
+  }
+}
+
 transcribeApp.post("/", async (c) => {
   const user = c.get("user");
   // the page says which project it transcribes for: one the server is captioning by itself (captions-job.ts, whose
@@ -905,9 +941,16 @@ transcribeApp.post("/", async (c) => {
   }
   // a workspace's videos are heard in its own language (Settings → Workspace → Details)
   const languages = await hereLanguages(user);
-  const pc = captionsComputer(user, languages);
-  const accessError = pc ? null : cloudTranscribeBlock(user);
-  if (accessError) return mayUseCloud(user) ? speechFail(c, "missing-key", "deepgram") : c.json({ error: accessError, code: "CLOUD_LOCKED" }, 403);
+  // the engine this run picked (the page's picker: GET /available `engines`); none: the one Settings → AI → Voice gives captions
+  const named = c.req.query("engine");
+  const pick = pickedChoice(named) ?? undefined;
+  if (named && !pick) return c.json({ error: "That is not one of the speech engines" }, 400);
+  const pc = captionsComputer(user, languages, "captions", pick);
+  // a picked model none of their computers holds is said, never written by another engine without a word
+  if (pick?.engine === "local" && !pc && mayUseCloud(user)) return speechFail(c, "model-unavailable");
+  const by = pick?.engine === "openai" ? "openai" : "deepgram"; // the key's service that writes it when no computer does
+  const accessError = pc ? null : cloudTranscribeBlock(user, by === "openai" ? "OPENAI_API_KEY" : "DEEPGRAM_API_KEY");
+  if (accessError) return mayUseCloud(user) ? speechFail(c, "missing-key", by) : c.json({ error: accessError, code: "CLOUD_LOCKED" }, 403);
 
   const diarizeParam = c.req.query("diarize");
   const diarize = diarizeParam === "true" || diarizeParam === "1" ? true : undefined;
@@ -933,8 +976,8 @@ transcribeApp.post("/", async (c) => {
           note = `${why}: written by Deepgram`;
         }
       }
-      const result = await transcribeWavFile(tmp, user, { languages, diarize, contentType });
-      if ("error" in result) return speechFail(c, result.reason, "deepgram");
+      const result = by === "openai" ? await openaiCaptions(user, languages, tmp) : await transcribeWavFile(tmp, user, { languages, diarize, contentType });
+      if ("error" in result) return speechFail(c, result.reason, by);
       return c.json(note ? { ...result, note } : result);
     } finally {
       await rm(tmp, { force: true });
@@ -953,8 +996,8 @@ transcribeApp.post("/", async (c) => {
     if (cloudTranscribeBlock(user)) return c.json({ error: r.why, code: "USE_BROWSER", why: r.why }, 503);
     note = `${r.why}: written by Deepgram`;
   }
-  const result = await transcribeWav(audio, user, { languages, diarize, contentType });
-  if ("error" in result) return speechFail(c, result.reason, "deepgram");
+  const result = by === "openai" ? await openaiCaptions(user, languages, audio) : await transcribeWav(audio, user, { languages, diarize, contentType });
+  if ("error" in result) return speechFail(c, result.reason, by);
   return c.json(note ? { ...result, note } : result);
 });
 

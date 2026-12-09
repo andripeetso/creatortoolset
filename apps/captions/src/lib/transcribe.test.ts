@@ -1,5 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FIRST_JOB_MODEL, MODELS, STALL_MS, transcribeAudio } from "./transcribe";
+import { CLOUD_MODEL_ID, FIRST_JOB_MODEL, MODELS, STALL_MS, cloudLabel, isCloud, onComputers, transcribeAudio, transcribeCloud } from "./transcribe";
+
+describe("a server engine picked for a run", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is named by its model, and only a model on the person's computers runs there", () => {
+    expect(cloudLabel("cloud/local/parakeet-tdt-0.6b-v3")).toBe("Your computers · Parakeet TDT 0.6B v3");
+    expect(cloudLabel("cloud/deepgram/nova-3")).toBe("Deepgram Nova-3");
+    expect(onComputers("cloud/local/parakeet-tdt-0.6b-v3")).toBe(true);
+    expect(onComputers("cloud/deepgram/nova-3")).toBe(false);
+    expect([CLOUD_MODEL_ID, "cloud/openai/whisper-1"].every(isCloud)).toBe(true);
+    expect(MODELS.some((m) => isCloud(m.id))).toBe(false);
+  });
+
+  it("is sent with the run; the one Settings gives captions sends none", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      asked.push(url);
+      return Response.json({ words: [{ text: "Hi", start: 0, end: 0.2 }] });
+    });
+    await transcribeCloud(new Float32Array(16), "a.mov", "p1", "cloud/local/parakeet-tdt-0.6b-v3");
+    await transcribeCloud(new Float32Array(16), "a.mov", "p1");
+    expect(asked).toEqual(["/api/transcribe?project=p1&engine=local%2Fparakeet-tdt-0.6b-v3", "/api/transcribe?project=p1"]);
+  });
+});
 
 describe("on-device models", () => {
   it("keeps the ids a saved engine choice points at; the default (the first) hears every language", () => {

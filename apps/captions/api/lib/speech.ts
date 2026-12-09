@@ -64,6 +64,13 @@ const choiceError = (c: unknown): string | null => {
   return null;
 };
 
+/** One run's engine as a page names it ("deepgram/nova-3", "local/parakeet-tdt-0.6b-v3"), or null: not a model of that engine. */
+export function pickedChoice(named: string | undefined): SttChoice | null {
+  const [engine, model] = (named ?? "").split("/");
+  const c = { engine, model } as SttChoice;
+  return model && engine !== "auto" && !choiceError(c) ? c : null;
+}
+
 /** Apply a change; an unknown value is an error, a missing one keeps what was there. `per.<use>: null` clears a use. */
 export function writeVoicePrefs(username: string, b: Record<string, unknown>): VoicePrefs | string {
   const next = readVoicePrefs(username);
@@ -185,10 +192,11 @@ const AUTO_ORDER: Engine[] = ["local", "deepgram", "openai"];
  * lib/video-languages.ts) win over the person's own list. Null + why when nothing can serve them.
  * The AI Editor runs on their computers only when they picked it on its own row (never on `auto` or the Default), with
  * EDITOR_COMPUTER_MODEL, for an edit in English alone; anything else is Deepgram, as the editor ran before (onDeepgram).
+ * `pick`: this choice instead of theirs, for one run (Caption Studio's engine picker: pickedChoice).
  */
-export function speechFor(actor: Actor, use: SpeechUse | "default", languages?: string[]): Speech | { needs: string; key?: "DEEPGRAM_API_KEY" | "OPENAI_API_KEY" } {
+export function speechFor(actor: Actor, use: SpeechUse | "default", languages?: string[], pick?: SttChoice): Speech | { needs: string; key?: "DEEPGRAM_API_KEY" | "OPENAI_API_KEY" } {
   const prefs = readVoicePrefs(userOf(actor));
-  const choice = (use !== "default" && prefs.stt.per[use]) || prefs.stt.default;
+  const choice = pick ?? ((use !== "default" && prefs.stt.per[use]) || prefs.stt.default);
   const langs = languages?.length ? languages : prefs.languages;
   const can = availableEngines(actor, use === "default" ? "transcripts" : use);
   let engine = choice.engine === "auto" ? AUTO_ORDER.find((e) => can.includes(e) && (use !== "editor" || e !== "local")) : choice.engine;

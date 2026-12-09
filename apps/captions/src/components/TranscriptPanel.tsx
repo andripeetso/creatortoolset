@@ -12,7 +12,7 @@ import {
 import { isEditorBusy, narrowerThanMatched, playerRef, useStudio } from "@/lib/store";
 import { aiStatus, type AiStatus } from "@/lib/refine";
 import { activeSet, useProviders } from "@/lib/providers";
-import { MODELS, CLOUD_MODEL_ID, cloudLabel } from "@/lib/transcribe";
+import { MODELS, cloudLabel, isCloud } from "@/lib/transcribe";
 import { tokenize } from "@/lib/align";
 import type { Cue } from "@/lib/types";
 import { JobAiSwitcher } from "./settings/JobAiPicker";
@@ -328,8 +328,8 @@ export function TranscriptPanel() {
   );
   const [confirmRe, setConfirmRe] = useState(false);
   const engineLabel =
-    model === CLOUD_MODEL_ID
-      ? cloudLabel()
+    isCloud(model)
+      ? cloudLabel(model)
       : (MODELS.find((m) => m.id === model)?.label ?? model);
   const transcribing =
     status.phase === "extracting" ||
