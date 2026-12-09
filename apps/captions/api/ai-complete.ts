@@ -217,6 +217,14 @@ export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Ef
 }
 
 /**
+ * The account's own Anthropic key for `job`, only where the person switched that job to it (ProviderSettings.keyJobs:
+ * Media Library → Models → Descriptions). A key they added never goes ahead of a connected AI by itself; an account
+ * with no AI at all still gets its key from aiFor. Null otherwise.
+ */
+export const chosenKey = (name: string, job: JobId, label: string, maxEffort?: Effort): ProviderOpts | null =>
+  ownSettings(name)?.keyJobs?.includes(job) ? onApiKey(name, job, label, maxEffort) : null;
+
+/**
  * An account with no provider that typed a local model (localModelOf: an install's own admin, never a hosted server):
  * its text jobs go to that address, before its Anthropic key. The route carries no key and no retry, and names one
  * provider, so a local model that is down fails the call and nothing else answers it. Never the Workshop: a Workshop

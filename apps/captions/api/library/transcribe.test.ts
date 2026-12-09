@@ -86,9 +86,13 @@ describe("library transcripts with words", () => {
     }
   });
 
-  it("a key goes first; with none, only a server on its owner's computer transcribes by itself", () => {
+  it("this computer goes first, a key once its engine is picked; with no key, only a server on its owner's computer transcribes by itself", async () => {
+    const { writeVoicePrefs } = await import("../lib/speech");
     process.env.CT_LOCAL = "1";
+    expect(transcribeRoute("local")).toEqual({ provider: "device" });
+    writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
     expect(transcribeRoute("local")).toEqual({ provider: "deepgram", key: "dg-test" });
+    writeVoicePrefs("local", { stt: { per: { transcripts: null } } });
     delete process.env.DEEPGRAM_API_KEY;
     expect(transcribeRoute("local")).toEqual({ provider: "device" });
     process.env.CT_MODE = "hosted";
@@ -116,11 +120,17 @@ describe("library transcripts with words", () => {
     expect(db.prepare("SELECT provider, language FROM transcripts WHERE version_id = 'ver_1'").get()).toEqual({ provider: "device", language: "et" });
   });
 
-  it("with a key, the on-device model is never reached", async () => {
+  it("with a key picked for transcripts, the on-device model is never reached", async () => {
+    const { writeVoicePrefs } = await import("../lib/speech");
     process.env.CT_LOCAL = "1";
-    await transcribeVersion(db, "ver_1", wav, "local", dir);
-    expect(heard).toEqual([]);
-    expect(urls).toHaveLength(1);
+    writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
+    try {
+      await transcribeVersion(db, "ver_1", wav, "local", dir);
+      expect(heard).toEqual([]);
+      expect(urls).toHaveLength(1);
+    } finally {
+      writeVoicePrefs("local", { stt: { per: { transcripts: null } } });
+    }
   });
 
   it("a transcript saved without words reads back as null words", () => {

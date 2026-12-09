@@ -553,19 +553,36 @@ export function reloadTranscribeAsks(): void {
 }
 
 /**
- * Where the AI Editor row (Settings → AI → Voice) sends an edit's transcript: only the row's own choice (Automatic, or
- * "Same as default", leave the editor on the library's engine, as before), resolved by speechFor "editor" for the edit's
- * languages: a key of `actor`'s, or Parakeet on `actor`'s own computers for an edit in English alone. Null when the row
- * has no choice of its own or it can't serve this edit (a need, or the row's note that it runs elsewhere): the
- * library's engine then, as before.
+ * A key of `actor`'s for an edit's takes, while their transcripts are on Automatic: Deepgram, then OpenAI. A key keeps
+ * "um" and restarts, which the editor cuts at, and it is what an edit ran on before the library's own transcripts went
+ * to the person's computers first (lib/speech.ts). Null with no key, or where they picked what writes their transcripts:
+ * the library's engine then.
+ */
+function editKey(actor: string | null): Route | null {
+  const stt = actor ? readVoicePrefs(actor).stt : undefined;
+  if (!stt || (stt.per.transcripts ?? stt.default).engine !== "auto") return null;
+  for (const [provider, name] of [["deepgram", "DEEPGRAM_API_KEY"], ["openai", "OPENAI_API_KEY"]] as const) {
+    const k = keyFor(actor, name);
+    if (!k.missing) return { provider, key: k.key };
+  }
+  return null;
+}
+
+/**
+ * Where the AI Editor row (Settings → AI → Voice) sends an edit's transcript. The row's own choice first, resolved by
+ * speechFor "editor" for the edit's languages: a key of `actor`'s, or Parakeet on `actor`'s own computers for an edit in
+ * English alone. A row with no choice of its own (Automatic, "Same as default"), or one that can't serve this edit (a
+ * need, or the row's note that it runs elsewhere): a key of theirs (editKey). Null when neither decides: the library's
+ * engine then.
  */
 export function editorRoute(actor: string | null, languages?: string[]): Route | null {
   const own = actor ? readVoicePrefs(actor).stt.per.editor : undefined;
-  if (!own || own.engine === "auto") return null;
-  const s = speechFor(actor, "editor", languages);
-  if ("needs" in s) return null;
-  if (s.engine !== "local") return s.note ? null : { provider: s.engine, key: s.key };
-  return s.on === "computers" ? { provider: "computer", model: s.model, languages: s.languages } : null;
+  if (own && own.engine !== "auto") {
+    const s = speechFor(actor, "editor", languages);
+    if (!("needs" in s) && s.engine !== "local" && !s.note) return { provider: s.engine, key: s.key };
+    if (!("needs" in s) && s.engine === "local" && s.on === "computers") return { provider: "computer", model: s.model, languages: s.languages };
+  }
+  return editKey(actor);
 }
 
 /** What a version's transcript runs on for its job's `actor`: the AI Editor row's route when an edit `actor` started asked for it, else the library's. */
@@ -614,7 +631,8 @@ export async function transcribeVersion(db: DatabaseSync, versionId: string, src
       if (askVersionIn.get(versionId) === ask) askVersionIn.delete(versionId);
       return;
     }
-    t = await make();
+    // their computers could not: a key of theirs, as the row's own note says, else the library's engine
+    t = await make(editKey(actor) ?? undefined);
   }
   if (editor) heardForEditor.add(editorKey(versionId, editor));
   saveTranscript(db, versionId, t.provider, t.language, t.segments, t.words, t.model);

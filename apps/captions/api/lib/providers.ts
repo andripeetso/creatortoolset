@@ -460,10 +460,12 @@ export function parseSettings(raw: unknown, scope: Scope = "workspace", opts: { 
   const jobsRaw = b.jobs && typeof b.jobs === "object" ? (b.jobs as Record<string, unknown>) : {};
   const jobs: ProviderSettings["jobs"] = {};
   for (const j of JOBS) if (jobsRaw[j.id]) jobs[j.id] = parseSelection(jobsRaw[j.id], instances, j.label);
+  const keyJobs = JOBS.map((j) => j.id).filter((id) => Array.isArray(b.keyJobs) && b.keyJobs.includes(id));
   return {
     instances,
     default: def,
     jobs,
+    ...(keyJobs.length ? { keyJobs } : {}),
   };
 }
 

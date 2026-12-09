@@ -16,12 +16,17 @@ afterEach(() => {
 });
 
 describe("which engine turns speech into text", () => {
-  it("auto is the first that serves: Deepgram, then OpenAI, then this computer; none says which key to add", () => {
+  it("auto is the first that serves: this computer, then Deepgram, then OpenAI; none says which key to add", () => {
     expect(speechFor("local", "captions")).toEqual({ needs: "Add your Deepgram (or OpenAI) key in Settings → API keys", key: "DEEPGRAM_API_KEY" });
     process.env.OPENAI_API_KEY = "oa";
     expect(speechFor("local", "captions")).toMatchObject({ engine: "openai", model: "whisper-1", key: "oa" });
     process.env.DEEPGRAM_API_KEY = "dg";
     expect(speechFor("local", "captions")).toMatchObject({ engine: "deepgram", model: "nova-3", key: "dg" });
+    // a computer that can write it goes ahead of both keys; the key is used once its engine is picked on the row
+    process.env.CT_LOCAL = "1";
+    expect(speechFor("local", "captions")).toMatchObject({ engine: "local" });
+    writeVoicePrefs("local", { stt: { per: { captions: { engine: "deepgram" } } } });
+    expect(speechFor("local", "captions")).toMatchObject({ engine: "deepgram", key: "dg" });
   });
 
   it("one use can differ from the default, and an engine it can't use says so", () => {
@@ -89,10 +94,11 @@ describe("no key anywhere", () => {
     for (const use of ["mic", "captions", "transcripts", "default"] as const) {
       expect(speechFor("local", use)).toMatchObject({ engine: "local", on: "server", model: "whisper-base" });
     }
-    // with a key added: talking to the assistant stays on This Mac's model (no bill); the rest keeps the key first
+    // with a key added: every use stays on This Mac's model (no bill) until the key's engine is picked on its row
     process.env.DEEPGRAM_API_KEY = "dg";
-    expect(speechFor("local", "mic")).toMatchObject({ engine: "local", on: "server" });
-    expect(speechFor("local", "captions")).toMatchObject({ engine: "deepgram" });
+    for (const use of ["mic", "captions", "transcripts", "default"] as const) {
+      expect(speechFor("local", use)).toMatchObject({ engine: "local", on: "server" });
+    }
   });
 
   it("on a server with no computer of theirs and no key, the answer names the key to add (never a key asked for a computer that serves it)", () => {

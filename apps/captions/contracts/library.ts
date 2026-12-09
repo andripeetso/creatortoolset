@@ -411,7 +411,8 @@ export interface LibrarySpace {
 /** What a step held for the person needs, in a few words, and the page where they add it. */
 export const NEEDS: Record<LibraryStep, { needs: string; href: string }> = {
   files: { needs: "a look", href: "/library" },
-  transcript: { needs: "a transcription key", href: "/settings/keys" },
+  // free first: a speech model on a computer of theirs (Settings → Voice downloads one, and lists the keys that also serve)
+  transcript: { needs: "a speech model on one of your computers", href: "/settings/voice" },
   describe: { needs: "an AI provider", href: "/settings/providers" },
   look: { needs: "an AI provider", href: "/settings/providers" },
   embed: { needs: "an OpenAI key", href: "/settings/keys" },
@@ -1048,6 +1049,9 @@ export const LIBRARY_WORDS = {
   transcriptsTip: "Turns speech into text, with times. Your choice, in every workspace.",
   sameAsDefault: "Same as default",
   needsKey: (name: string) => `Needs ${name} key`,
+  /** Descriptions on the person's own Anthropic key instead of a connected AI: offered once they added that key */
+  ownKey: "Anthropic API",
+  ownKeyNote: "Your own key · many clips at once",
   apiKeys: "API keys",
   noModelsYet: "No AI connected yet.",
   providers: "Providers",

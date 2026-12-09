@@ -17,16 +17,23 @@ import { RadioList } from "./RadioList";
 export function useModelsInUse(): { descriptions: string; transcripts: string } {
   const providers = useProviders().data;
   const voice = useVoice().data;
+  const keys = useMyKeys().data;
   const active = providers ? activeSet(providers) : null;
   const sel = active ? (active.settings.jobs.library ?? active.settings.default) : null;
   const inst = active && sel ? active.settings.instances.find((i) => i.id === sel.instance) : undefined;
   const descModel = active && providers && inst ? effectiveSelection(active.settings, inst, modelsOf(providers, inst)).model : (sel?.model ?? "");
   const r = voice?.resolvedDefault;
   const transcripts = !r ? "" : "needs" in r ? needWords(r) : (modelOf(r.model)?.name ?? r.model);
-  return { descriptions: descModel ? modelName(descModel) : "", transcripts };
+  const onKey = !!active?.settings.keyJobs?.includes("library") && hasKey(keys, "ANTHROPIC_API_KEY");
+  return { descriptions: onKey ? LIBRARY_WORDS.ownKey : descModel ? modelName(descModel) : "", transcripts };
 }
 
 type Opt = { value: string; label: string; note: string; chip?: ReactNode; disabled?: boolean };
+
+/** The Descriptions pick that is the person's own Anthropic key, not one of their AI providers (ProviderSettings.keyJobs). */
+const OWN_KEY = "own-key";
+/** Whether the person added `env` themselves (never the server's: its Anthropic key answers no one's own AI). */
+const hasKey = (keys: unknown, env: string): boolean => Array.isArray(keys) && keys.some((k: { env: string; set: boolean }) => k.env === env && k.set);
 
 /** A state chip: the key a model needs, with the link to API keys. */
 function NeedsKey({ text }: { text: string }) {
@@ -104,12 +111,18 @@ export function ModelRows({ level, timeline, transcribe, video, onVideo }: { lev
           return { value: i.id, label: modelName(effectiveSelection(base, i, modelsOf(view, i)).model), note: i.name, chip, disabled: !i.enabled || !!chip };
         })
       : [];
-  const descSel = base ? (base.jobs.library ?? base.default).instance : "";
+  // their own Anthropic key, once they added one: descriptions run on a connected AI until this is picked
+  const ownKey = hasKey(keys, "ANTHROPIC_API_KEY");
+  if (descOpts.length && ownKey) descOpts.push({ value: OWN_KEY, label: LIBRARY_WORDS.ownKey, note: LIBRARY_WORDS.ownKeyNote });
+  const others = (base?.keyJobs ?? []).filter((j) => j !== "library");
+  const descSel = !base ? "" : ownKey && base.keyJobs?.includes("library") ? OWN_KEY : (base.jobs.library ?? base.default).instance;
   const pickDesc = (id: string) => {
-    const inst = view && base ? base.instances.find((i) => i.id === id) : undefined;
-    if (!view || !base || !inst) return;
+    if (!view || !base) return;
+    if (id === OWN_KEY) return void saveOwn({ ...base, keyJobs: [...others, "library"] }).then(providers.set, (e) => saveFailed(msg(e)));
+    const inst = base.instances.find((i) => i.id === id);
+    if (!inst) return;
     const { model, effort } = effectiveSelection(base, inst, modelsOf(view, inst));
-    saveOwn({ ...base, jobs: { ...base.jobs, library: { instance: id, model, effort } } }).then(providers.set, (e) => saveFailed(msg(e)));
+    saveOwn({ ...base, keyJobs: others, jobs: { ...base.jobs, library: { instance: id, model, effort } } }).then(providers.set, (e) => saveFailed(msg(e)));
   };
 
   // Transcripts: the person's Voice choice for transcripts; a model on a computer shows Download until a computer has it
@@ -139,7 +152,10 @@ export function ModelRows({ level, timeline, transcribe, video, onVideo }: { lev
     putVoice({ stt: { per: { transcripts: m ? { engine: m.engine, model: m.id } : null } } }).then(voice.set, (e) => saveFailed(msg(e)));
   };
 
-  // Video breakdown: the Gemini models need the Gemini key; Antigravity is the person's own sign-in
+  // Video breakdown: the Gemini models need the Gemini key; Antigravity is the person's own sign-in, and is what watches
+  // while they have no Gemini key (api/library/timeline.ts watchModelFor), whatever the library names
+  const onAgy = video !== "antigravity" && !!missingKey("GEMINI_API_KEY") && !!base?.instances.some((i) => i.driver === "antigravity" && i.enabled);
+  const videoNow: WatchModel = onAgy ? "antigravity" : video;
   const videoOpts: Opt[] = WATCH_MODELS.map((m) => {
     const chip = m.value === "antigravity" ? undefined : missingKey("GEMINI_API_KEY");
     return { value: m.value, label: m.label, note: m.note, chip, disabled: !!chip };
@@ -163,8 +179,8 @@ export function ModelRows({ level, timeline, transcribe, video, onVideo }: { lev
           name="models-video"
           title={LIBRARY_WORDS.videoBreakdown}
           tip={LIBRARY_WORDS.videoBreakdownTip}
-          value={WATCH_MODELS.find((m) => m.value === video)?.label ?? ""}
-          selected={video}
+          value={WATCH_MODELS.find((m) => m.value === videoNow)?.label ?? ""}
+          selected={videoNow}
           options={() => videoOpts}
           onPick={(v) => onVideo(v as WatchModel)}
         />

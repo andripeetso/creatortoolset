@@ -300,23 +300,24 @@ describe("What do you want to do first?", () => {
       ["An AI provider", false],
       ["A Media Library", false],
       ["A transcription key", false],
-      ["An OpenAI key: search by meaning", true],
     ]);
+    // a key the job works without is never asked for here: the tool's own checklist lists it
+    for (const j of JOBS) expect(jobRows(j, all).some((n) => n.optional && n.form === "keys"), j).toBe(false);
     expect(jobRows("captions", all).every((n) => n.optional)).toBe(true); // Caption Studio needs nothing, and says what it can use
     expect(jobRows("write", all)[0]).toBe(TOOL_NEEDS.workshop[1]); // the same row as the Workshop's card
     for (const j of JOBS) expect(jobRows(j, all).some((n) => n.form === "project")).toBe(false); // setup makes the workspace
     // the AI is the first row of every job that has one, also where it is optional and another row is required
     for (const j of JOBS.filter((x) => x !== "look")) expect(jobRows(j, all)[0]!.form, j).toBe("ai");
-    expect(jobRows("ideas", all).map((n) => !!n.optional)).toEqual([true, false, true]);
+    expect(jobRows("ideas", all).map((n) => !!n.optional)).toEqual([true, false]);
     expect(jobRows("look", all)).toEqual([]);
     expect(jobRows(null, all)).toEqual([]);
     expect(jobRows("edit", ["media"]).map((n) => n.what)).not.toContain("An AI provider"); // only tools the account may use
   });
 
   it("a row is done with one of its own things, free when this computer covers it, else open", () => {
-    const key = TOOL_NEEDS.editor[2]!; // a transcription key, which a non-Mac Parakeet computer also meets
+    const key = TOOL_NEEDS.editor[2]!; // a transcription key, which a speech model on the person's computer also meets
     expect(rowState(key, [])).toBe("open");
-    expect(rowState(key, ["deviceTranscripts"])).toBe("open");
+    expect(rowState(key, ["deviceTranscripts"])).toBe("free");
     expect(rowState(key, ["editorDeviceTranscripts"])).toBe("free");
     expect(rowState(key, ["editorDeviceTranscripts", "DEEPGRAM_API_KEY"])).toBe("done");
     expect(rowState(TOOL_NEEDS.instagram[1]!, ["instagram"])).toBe("done"); // the sign-in from the screen before

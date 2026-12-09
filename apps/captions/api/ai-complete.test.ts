@@ -13,6 +13,7 @@ const {
   OUT_OF_TOKENS_MSG,
   aiFor,
   macLabelOf,
+  chosenKey,
   onApiKey,
   streamWithFallback,
 } = await import("./ai-complete");
@@ -312,6 +313,21 @@ describe("onApiKey: the Descriptions model on the person's own Anthropic key", (
     await saveSettings({ instances: [claude, other], default: { instance: "claude_own", model: "claude-opus-5-5", effort: "low" }, jobs: { library: { instance: "codex_own", model: "gpt-5-codex", effort: "high" } } }, "alex");
     expect(onApiKey("alex", "library", "Media Library describe")).not.toHaveProperty("model");
     saveMyKey("alex", "ANTHROPIC_API_KEY", null);
+  });
+
+  it("a key the person added goes ahead of their connected AI only for a job they switched to it", async () => {
+    saveMyKey("alex", "ANTHROPIC_API_KEY", "own-anthropic-key");
+    const claude = { id: "claude_own", driver: "claude" as const, name: "Claude (own)", enabled: true };
+    const set = { instances: [claude], default: { instance: "claude_own", model: "claude-opus-5-5", effort: "low" as const }, jobs: {} };
+    await saveSettings(set, "alex");
+    expect(chosenKey("alex", "library", "Media Library describe")).toBeNull();
+    await saveSettings({ ...set, keyJobs: ["library"] }, "alex");
+    expect(chosenKey("alex", "library", "Media Library describe")).toMatchObject({ only: ["anthropic"], apiKey: "own-anthropic-key" });
+    expect(chosenKey("alex", "analyzer", "Idea board")).toBeNull();
+    // the switch with no key left: nothing, so the connected AI answers
+    saveMyKey("alex", "ANTHROPIC_API_KEY", null);
+    expect(chosenKey("alex", "library", "Media Library describe")).toBeNull();
+    await saveSettings(set, "alex");
   });
 });
 

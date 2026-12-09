@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { Tally } from "../lib/mac-claude";
 
 vi.mock("../ai-complete", async (real) => {
@@ -65,6 +65,10 @@ const {
 const { DESCRIBE_LABEL, describeSlot } = await import("./describe");
 const { holdForLimit, recordJobEstimateSamples, releaseLimit, tick } = await import("./worker");
 const { watchUsdPerHour } = await import("./timeline");
+const { writeVoicePrefs } = await import("../lib/speech");
+/** A key is used once its engine is picked for transcripts (Settings → Voice): until then this computer writes them. */
+const onDeepgram = () => writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
+afterEach(() => void writeVoicePrefs("local", { stt: { per: { transcripts: null } } }));
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -84,6 +88,7 @@ for (const i of [1, 2, 3]) {
 
 describe("estimate", () => {
   it("prices a drop on this library's own footage and this server's own pace", async () => {
+    onDeepgram();
     const e = await estimate("lib_e", "local", { clips: 100, bytes: 100 * 30_000_000 });
     expect(e.minutes).toBeCloseTo(100, 5);
     const step = (s: string) => e.steps.find((x) => x.step === s)!;
@@ -550,6 +555,7 @@ describe("Wave 4 estimate accuracy fixes", () => {
   it("persists learned rolling job durations and costs across restarts instead of falling back to cold guesses", async () => {
     clearEstimateState();
     process.env.CT_LOCAL = "1";
+    onDeepgram();
     try {
       // Under MIN_RUNS (2 samples): embed remains unmeasured (falls back to cold 2 s guess)
       recordEstimateSample({ type: "pace", key: "embed", seconds: 6 });

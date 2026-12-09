@@ -99,19 +99,37 @@ describe("the AI Editor row reaches an edit's transcripts", () => {
     expect(versionRoute("abe", "ver_r")).toMatchObject({ provider: "computer", model: TURBO });
   });
 
-  it("on computers only Parakeet, and only for an edit in English alone; anything else stays on the library's engine", async () => {
+  it("on computers only Parakeet, and only for an edit in English alone; anything else goes to their key, as the row's note says", async () => {
     saveMyKey("abe", "DEEPGRAM_API_KEY", "dg-abe");
     await claim(abePc.token, [PARAKEET, TURBO]);
     writeVoicePrefs("abe", { languages: ["en"], stt: { per: { editor: { engine: "local" } } } });
     expect(editorRoute("abe", ["en"])).toEqual({ provider: "computer", model: PARAKEET, languages: ["en"] });
-    expect(editorRoute("abe", ["et"])).toBeNull();
-    expect(editorRoute("abe", ["en", "et"])).toBeNull();
+    expect(editorRoute("abe", ["et"])).toEqual({ provider: "deepgram", key: "dg-abe" });
+    expect(editorRoute("abe", ["en", "et"])).toEqual({ provider: "deepgram", key: "dg-abe" });
     askVersionIn.set("ver_r", { by: "abe", languages: ["et"] });
     expect(versionRoute("abe", "ver_r")).toEqual({ provider: "deepgram", key: "dg-abe" });
     // Whisper picked on the editor row: never on computers for the editor
     writeVoicePrefs("abe", { stt: { per: { editor: { engine: "local", model: TURBO } } } });
+    expect(editorRoute("abe", ["en"])).toEqual({ provider: "deepgram", key: "dg-abe" });
+    // with no key the library's engine hears it, which is their computers first
+    for (const k of ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"] as const) saveMyKey("abe", k, null);
     expect(editorRoute("abe", ["en"])).toBeNull();
+    expect(versionRoute("abe", "ver_r")).toMatchObject({ provider: "computer" });
     await claim(abePc.token, [TURBO]);
+  });
+
+  it("on Automatic an edit's takes go to a key they have, while the library's own transcripts go to their computers first", async () => {
+    for (const k of ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"] as const) saveMyKey("abe", k, null);
+    await claim(abePc.token, [TURBO]);
+    askVersionIn.set("ver_r", { by: "abe", languages: ["en"] });
+    expect(editorRoute("abe", ["en"])).toBeNull();
+    expect(versionRoute("abe", "ver_r")).toMatchObject({ provider: "computer", model: TURBO });
+    saveMyKey("abe", "DEEPGRAM_API_KEY", "dg-abe");
+    expect(transcribeRoute("abe", "transcripts", ["en"])).toMatchObject({ provider: "computer", model: TURBO });
+    expect(versionRoute("abe", "ver_r")).toEqual({ provider: "deepgram", key: "dg-abe" });
+    // a pick for transcripts decides for the edit too
+    writeVoicePrefs("abe", { stt: { per: { transcripts: { engine: "local", model: TURBO } } } });
+    expect(editorRoute("abe", ["en"])).toBeNull();
   });
 });
 
@@ -120,15 +138,15 @@ describe("an edit's transcript goes only to its owner's computers", () => {
     saveMyKey("abe", "DEEPGRAM_API_KEY", "dg-abe");
     saveMyKey("bea", "DEEPGRAM_API_KEY", "dg-bea");
     for (const who of ["abe", "bea"]) writeVoicePrefs(who, { languages: ["en"], stt: { per: { editor: { engine: "local" } } } });
-    // only Bea's computer has Parakeet: Abe's edit goes to no computer
-    expect(editorRoute("abe", ["en"])).toBeNull();
+    // only Bea's computer has Parakeet: Abe's edit goes to no computer, so to his key
+    expect(editorRoute("abe", ["en"])).toEqual({ provider: "deepgram", key: "dg-abe" });
     askVersionIn.set("ver_r", { by: "abe", languages: ["en"] });
     await transcribeVersion(libraryDb(), "ver_r", wav, "abe", dir);
     expect(saved("ver_r")).toMatchObject({ provider: "deepgram" });
     expect((await claim(beaPc.token, [PARAKEET, TURBO])).job).toBeNull();
     // an ask from Bea's edit on a job Abe runs: Abe's own library engine, never Bea's computer
     askVersionIn.set("ver_r", { by: "bea", languages: ["en"] });
-    expect(versionRoute("abe", "ver_r")).toEqual({ provider: "deepgram", key: "dg-abe" });
+    expect(versionRoute("abe", "ver_r")).toEqual(transcribeRoute("abe", "transcripts", ["en"]));
     // Abe's computer gets Parakeet: his edit waits for it there; Bea's stronger computer is never handed it
     await claim(abePc.token, [PARAKEET, TURBO]);
     askVersionIn.set("ver_r", { by: "abe", languages: ["en"] });
@@ -176,7 +194,8 @@ describe("an edit's transcript goes only to its owner's computers", () => {
 
   it("a clip that has a transcript keeps it when Abe's computers can't hear it again: nothing is bought twice", async () => {
     saveMyKey("abe", "DEEPGRAM_API_KEY", "dg-abe");
-    // the clip's library transcript, made by Deepgram
+    // the clip's library transcript, made by Deepgram, picked for transcripts
+    writeVoicePrefs("abe", { stt: { per: { transcripts: { engine: "deepgram" } } } });
     askVersionIn.clear();
     await transcribeVersion(libraryDb(), "ver_r", wav, "abe", dir);
     expect(saved("ver_r")).toMatchObject({ provider: "deepgram" });

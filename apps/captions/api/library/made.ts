@@ -1,6 +1,6 @@
 import { hostsProxies, MADE_KINDS, SOUNDS, WATCH_MODELS, type LibraryMade, type LibraryUnreadable, type MadeKind } from "../../contracts/library";
 import { DRIVERS } from "../../contracts/providers";
-import { aiFor, anthropicParams, onApiKey } from "../ai-complete";
+import { aiFor, anthropicParams, chosenKey } from "../ai-complete";
 import { PICTURE_MODEL } from "../lib/device-picture";
 import { deviceOf, isOnline, listDevices } from "../lib/devices";
 import { serverKind } from "../lib/env";
@@ -18,7 +18,7 @@ import { wantsProxy } from "./media/proxy";
 import type { ProbeSummary } from "./media/probe";
 import { wakePictures } from "./pictures";
 import { FIRST_LOOK, hasLines, LOOK_LABEL, LOOK_MIN_S, MAC_WAITS, queueLook, RELOOK_WAITS } from "./shots";
-import { libraryWatchModel, ON_GEMINI, REFUSED } from "./timeline";
+import { watchModelFor, ON_GEMINI, REFUSED } from "./timeline";
 import { transcribeRoute } from "./transcribe";
 import { leaveToComputers } from "./worker";
 
@@ -247,7 +247,7 @@ export function engineOf(libraryId: string, kind: MadeKind, username: string): P
       case "describe":
       case "look": {
         const label = kind === "look" ? LOOK_LABEL : DESCRIBE_LABEL;
-        const r = onApiKey(username, "library", label) ?? aiFor(whoFor(username), "library", label);
+        const r = chosenKey(username, "library", label) ?? aiFor(whoFor(username), "library", label);
         if (r.off) return {};
         const p = r.mac?.provider;
         if (p) return { engine: [DRIVERS.find((d) => d.id === p.driver)?.label ?? p.driver, p.model].filter(Boolean).join(" "), where: "the AI provider sign-in" };
@@ -261,7 +261,7 @@ export function engineOf(libraryId: string, kind: MadeKind, username: string): P
       case "pictures":
         return { engine: "SigLIP 2 picture model", where: videoWhere(libraryId, username) };
       case "timeline": {
-        const m = libraryWatchModel(libraryDb(), libraryId);
+        const m = watchModelFor(libraryDb(), libraryId, username);
         return { engine: WATCH_MODELS.find((x) => x.value === m)?.label ?? m, where: m === "antigravity" ? "your Antigravity sign-in" : "your Gemini key" };
       }
       case "sound":

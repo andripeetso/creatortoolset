@@ -261,7 +261,8 @@ describe("haveFor distinguishes general deviceTranscripts from AI Editor Parakee
       const macHave = await haveFor(u);
       expect(macHave).toContain("deviceTranscripts");
       expect(macHave).not.toContain("editorDeviceTranscripts");
-      expect(readiness("editor", ["ai", "library", ...macHave]).ready).toBe(false);
+      // the AI Editor is ready all the same: an edit's takes are heard by the library's engine, which that Mac serves
+      expect(readiness("editor", ["ai", "library", ...macHave]).ready).toBe(true);
     } finally {
       await revokeDevice(mac.id);
     }

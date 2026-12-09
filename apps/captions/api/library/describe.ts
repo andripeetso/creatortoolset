@@ -2,7 +2,7 @@ import { readFile, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { aiFor, completeWithFallback, onApiKey } from "../ai-complete";
+import { aiFor, completeWithFallback, chosenKey } from "../ai-complete";
 import { BACKGROUND_SLOTS } from "../lib/mac-claude";
 import { completeVisionWithFallback } from "../ai-vision";
 import { parseJsonObject } from "../lib/instagram/vision";
@@ -254,8 +254,8 @@ export async function describeFromLines(db: DatabaseSync, versionId: string, act
   const was = db.prepare("SELECT text, roll FROM descriptions WHERE version_id = ? AND source = 'ai'").get(versionId) as { text: string; roll: Roll | null } | undefined;
   if (!all.length && !segments.length && !was?.text) return false;
   if (!actor) throw new NeedsKey("No one to run this as: queue it again from the library");
-  // their own Anthropic key first, as the description from frames goes (describeVersion)
-  const route = onApiKey(actor, "library", DESCRIBE_LABEL) || aiFor(whoFor(actor), "library", DESCRIBE_LABEL);
+  // their own Anthropic key where they switched descriptions to it, as the description from frames goes (describeVersion)
+  const route = chosenKey(actor, "library", DESCRIBE_LABEL) || aiFor(whoFor(actor), "library", DESCRIBE_LABEL);
   if (route.off) throw new NeedsKey(route.off);
   const onMac = !!route.only?.includes("mac");
   const lines = all.length <= SHOTS_READ ? all : Array.from({ length: SHOTS_READ }, (_, k) => all[Math.floor((k * all.length) / SHOTS_READ)]!);
@@ -371,7 +371,7 @@ let onProvider = 0;
  */
 export function describeSlot(actor: string | null): (() => void) | null {
   const free = () => {};
-  if (!actor || onApiKey(actor, "library", DESCRIBE_LABEL) || !aiFor(whoFor(actor), "library", DESCRIBE_LABEL).only?.includes("mac")) return free;
+  if (!actor || chosenKey(actor, "library", DESCRIBE_LABEL) || !aiFor(whoFor(actor), "library", DESCRIBE_LABEL).only?.includes("mac")) return free;
   if (onProvider >= BACKGROUND_SLOTS) return null;
   onProvider++;
   let back = false;
@@ -383,7 +383,7 @@ export function describeSlot(actor: string | null): (() => void) | null {
 
 /**
  * Describes one version as its job's actor: the route first (no frame is cut without one), then the frames and the AI.
- * Their own Anthropic key goes first (preferKey: bulk work runs many at once on it).
+ * Their own Anthropic key goes first where they switched descriptions to it (preferKey: bulk work runs many at once on it).
  */
 /** `made`: stills already made (a file indexed on a Mac, on-mac.ts): used as they are, and left for the caller to delete. */
 export async function describeVersion(db: DatabaseSync, versionId: string, src: string, duration: number, actor: string | null, scratch: string, made?: string[]): Promise<void> {

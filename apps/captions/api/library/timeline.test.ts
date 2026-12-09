@@ -42,7 +42,7 @@ const { completeVisionWithFallback } = await import("../ai-vision");
 const { MacClaudeError, macUsageSince } = await import("../lib/mac-claude");
 const { completeWithFallback } = await import("../ai-complete");
 const providers = await import("../lib/providers");
-const { antigravityRoute, askAntigravity, canWatch } = await import("./timeline");
+const { antigravityRoute, askAntigravity, canWatch, watchModelFor } = await import("./timeline");
 
 afterAll(() => {
   vi.unstubAllGlobals();
@@ -728,6 +728,19 @@ describe("Antigravity", () => {
     expect(wantsWatch(libraryDb(), v, "local")).toBe(false);
     withAntigravity();
     expect(wantsWatch(libraryDb(), v, "local")).toBe(true);
+  });
+
+  it("no Gemini key and an Antigravity that runs: the library's Gemini model is watched on Antigravity, with nothing picked", async () => {
+    const { v } = await seed("agy-nokey");
+    expect(canWatch(libraryDb(), "lib_t", "local")).toBe(false);
+    withAntigravity();
+    libraryDb().prepare(`UPDATE libraries SET settings = json_remove(settings, '$.timelineModel') WHERE id = 'lib_t'`).run();
+    expect(canWatch(libraryDb(), "lib_t", "local")).toBe(true);
+    expect(watchModelFor(libraryDb(), "lib_t", "local")).toBe("antigravity");
+    // a key added: back to the library's own model
+    saveMyKey("local", "GEMINI_API_KEY", "gk-test");
+    expect(watchModelFor(libraryDb(), "lib_t", "local")).not.toBe("antigravity");
+    expect(v).toBeTruthy();
   });
 
   it("picked with no Antigravity: nothing runs, a Gemini key or not", async () => {

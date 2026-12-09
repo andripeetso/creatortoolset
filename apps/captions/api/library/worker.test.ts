@@ -27,6 +27,7 @@ const next = (name: string, now = Date.now()) => {
   return `${job.version_id} ${job.kind}`;
 };
 
+const { writeVoicePrefs } = await import("../lib/speech");
 beforeEach(() => {
   d.prepare("DELETE FROM jobs").run();
   takingClips.clear();
@@ -304,7 +305,9 @@ describe("a step is running only while it really runs", () => {
       const onDevice = [tick(Date.now(), lane), tick(Date.now(), lane), tick(Date.now(), lane)];
       expect(await Promise.race([Promise.all(onDevice.slice(1)), new Promise((r) => setTimeout(() => r("waiting"), 500))])).toEqual([false, false]);
       expect(running()).toEqual(["t1"]); // the other two wait, queued: their cards say nothing yet
+      // a key, picked for transcripts (until then this computer writes them: lib/speech.ts)
       process.env.DEEPGRAM_API_KEY = "test-key";
+      writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
       const onKey = [tick(Date.now(), lane), tick(Date.now(), lane)];
       await new Promise((r) => setTimeout(r, 50));
       expect(running()).toEqual(["t1", "t2", "t3"]);
@@ -312,6 +315,7 @@ describe("a step is running only while it really runs", () => {
       await Promise.all([...onDevice, ...onKey, held]);
     } finally {
       free?.();
+      writeVoicePrefs("local", { stt: { per: { transcripts: null } } });
       delete process.env.CT_LOCAL;
       delete process.env.DEEPGRAM_API_KEY;
       if (prevConc === undefined) delete process.env.FFMPEG_CONCURRENCY;
@@ -331,6 +335,7 @@ describe("a step is running only while it really runs", () => {
       delete process.env.DEEPGRAM_API_KEY;
       createUser("keyed-acct", "secret-pw");
       saveMyKey("keyed-acct", "DEEPGRAM_API_KEY", "dg-user-key");
+      writeVoicePrefs("keyed-acct", { stt: { per: { transcripts: { engine: "deepgram" } } } }); // their key, picked
       held = ffmpegSlot(() => new Promise<void>((r) => (free = r)));
       await clip("q1"); // local (on-device)
       await clip("q2"); // local (on-device, head of lane while q1 runs)

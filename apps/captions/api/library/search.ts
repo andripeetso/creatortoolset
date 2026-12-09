@@ -30,7 +30,7 @@ import { segmentsOf } from "./transcribe";
 import { ratedLine } from "./look";
 import { lookable } from "./shots";
 import { ON_ORIGINAL, originalOf } from "./blur-mirror";
-import { askedWatch, canWatch, timelineOf } from "./timeline";
+import { askedWatch, canWatch, NEEDS_WATCHER, timelineOf } from "./timeline";
 import { MAX_SIGNAL_FRAMES, parseSignal, setUserLine, storeLines, stretchesOf, takeSignal, type StretchLine } from "./stretches";
 
 /**
@@ -347,7 +347,7 @@ searchApp.post("/:id/assets/:assetId/jobs", async (c) => {
   const kinds = Array.isArray(body?.kinds) ? body.kinds.filter((k): k is string => typeof k === "string" && RERUN.has(k)) : [];
   if (!kinds.length) return c.json({ error: `Nothing to run: kinds may be ${[...RERUN].join(", ")}`, code: "invalid" }, 400);
   if (kinds.includes("timeline")) {
-    if (!canWatch(db(), libraryId, user.username)) return c.json({ error: "Needs a Gemini API key", code: "needs_key" }, 409);
+    if (!canWatch(db(), libraryId, user.username)) return c.json({ error: NEEDS_WATCHER, code: "needs_key" }, 409);
     if (!lookable(db(), a.current_version_id)) return c.json({ error: "Only a B-roll video with shot descriptions gets a timeline", code: "invalid" }, 400);
     askedWatch.add(originalOf(db(), a.current_version_id) ?? a.current_version_id); // a blurred copy's watch runs on its original (blur-mirror.ts)
   }

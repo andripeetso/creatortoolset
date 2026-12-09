@@ -9,6 +9,7 @@ import {
   classifyHttpError,
   completeWithFallback,
   contentFromAnthropic,
+  chosenKey,
   onApiKey,
   parseAnswer,
   readBody,
@@ -47,7 +48,7 @@ export async function completeVisionWithFallback<T>(
   who: Who,
   /**
    * `label`: what the usage tally counts it as. `background`: nobody waits on it, so it queues behind what a person does.
-   * `preferKey`: the account's own Anthropic key first, when it has one (bulk work: many at once, where a provider runs two).
+   * `preferKey`: the account's own Anthropic key first, where the person switched this job to it (chosenKey: bulk work, many at once, where a provider runs two).
    * `job`: whose provider answers (the Analyzer's unless said: the AI Editor's cards run as "editor").
    * `ai`: an explicit model selection (e.g. from a chat or edit), overriding preferKey and default job routing.
    */
@@ -74,7 +75,7 @@ export async function completeVisionWithFallback<T>(
   const own = opts.ai ?? aiScope.getStore();
   const apiCeiling = opts.maxEffort ?? (job === "editor" ? "high" : undefined);
   const picked =
-    (!own && opts.preferKey && name && onApiKey(name, job, label, apiCeiling)) ||
+    (!own && opts.preferKey && name && chosenKey(name, job, label, apiCeiling)) ||
     aiFor(who, job, label, own, opts.maxEffort ? { maxEffort: opts.maxEffort } : undefined);
   // a local model answers text only: pictures go to the account's own Anthropic key when it has one, never to the local address
   const route = picked.localModel

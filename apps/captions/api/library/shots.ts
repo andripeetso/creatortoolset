@@ -3,7 +3,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { LookLevel } from "../../contracts/library";
-import { aiFor, onApiKey } from "../ai-complete";
+import { aiFor, chosenKey } from "../ai-complete";
 import { completeVisionWithFallback } from "../ai-vision";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { BACKGROUND_SLOTS } from "../lib/mac-claude";
@@ -179,7 +179,7 @@ const turns = new Map<string, { n: number; q: (() => void)[] }>();
 
 /** How many calls one account's shot descriptions make at once: LOOK_KEY_CALLS on its own key, BACKGROUND_SLOTS on an AI provider (its computer runs that many background requests; more only queue there). */
 export function callsAtOnce(actor: string): number {
-  if (onApiKey(actor, "library", LOOK_LABEL)) return LOOK_KEY_CALLS;
+  if (chosenKey(actor, "library", LOOK_LABEL)) return LOOK_KEY_CALLS;
   return aiFor(whoFor(actor), "library", LOOK_LABEL).only?.includes("mac") ? BACKGROUND_SLOTS : LOOK_KEY_CALLS;
 }
 

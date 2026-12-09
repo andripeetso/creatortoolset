@@ -1,10 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { LOOK_LEVELS, MADE_KINDS, WATCH_MODELS, type LibraryEstimate, type LibraryMade, type MadeKind, type LibraryProgress, type LibraryStage, type LibraryStatus, type LibraryStep, type LibraryStepEstimate, type LibraryStepRoute } from "../../contracts/library";
-import { aiFor, onApiKey } from "../ai-complete";
+import { aiFor, chosenKey } from "../ai-complete";
 import { BACKGROUND_SLOTS, macUsageSince } from "../lib/mac-claude";
 import { libraryDb, libraryLookLevel, librarySetting } from "./db";
 import { DESCRIBE_LABEL, whoFor } from "./describe";
-import { antigravityRoute, canWatch, watchStopped, libraryWatchModel, watchKey, watching, watchesToCome, watchUsdPerHour } from "./timeline";
+import { antigravityRoute, canWatch, watchStopped, watchModelFor, NEEDS_WATCHER, watchKey, watching, watchesToCome, watchUsdPerHour } from "./timeline";
 import { LOOK_KEY_CALLS, LOOK_LABEL, LOOK_MIN_S, MAC_WAITS, RELOOK_WAITS, SHEETS_PER_CALL } from "./shots";
 import { SHEET_STRETCHES } from "./look";
 import { embedRoute } from "./embed";
@@ -224,12 +224,12 @@ type Route = { route: LibraryStepRoute; missing?: string };
 export function routesOf(libraryId: string, username: string, all = false): Record<LibraryStep, Route> {
   let describe: Route = { route: "off" };
   if (all || librarySetting(libraryId, "describe")) {
-    const r = onApiKey(username, "library", DESCRIBE_LABEL) ?? aiFor(whoFor(username), "library", DESCRIBE_LABEL);
+    const r = chosenKey(username, "library", DESCRIBE_LABEL) ?? aiFor(whoFor(username), "library", DESCRIBE_LABEL);
     describe = r.off ? { route: "none", missing: r.off } : r.only?.includes("mac") ? { route: "provider" } : { route: r.bill ? "budget" : "api" };
   }
   let look: Route = { route: "off" };
   if (all || librarySetting(libraryId, "look")) {
-    const r = onApiKey(username, "library", LOOK_LABEL) ?? aiFor(whoFor(username), "library", LOOK_LABEL);
+    const r = chosenKey(username, "library", LOOK_LABEL) ?? aiFor(whoFor(username), "library", LOOK_LABEL);
     look = r.off ? { route: "none", missing: r.off } : r.only?.includes("mac") ? { route: "provider" } : { route: r.bill ? "budget" : "api" };
   }
   let transcript: Route;
@@ -322,8 +322,8 @@ async function perClip(
 export async function makeCost(libraryId: string, username: string, kind: MadeKind, n: number, seconds: number): Promise<Pick<LibraryMade, "cost" | "usd" | "needs">> {
   const db = libraryDb();
   if (kind === "timeline") {
-    if (!canWatch(db, libraryId, username)) return { cost: "tokens", needs: "Needs a Gemini API key" };
-    const model = libraryWatchModel(db, libraryId);
+    if (!canWatch(db, libraryId, username)) return { cost: "tokens", needs: NEEDS_WATCHER };
+    const model = watchModelFor(db, libraryId, username);
     return { cost: "tokens", usd: model === "antigravity" ? 0 : ((n * seconds) / 3600) * watchUsdPerHour(libraryLookLevel(libraryId), model) };
   }
   if (kind === "blur") return { cost: "tokens" }; // the faces to cover are picked by the person's AI provider (editor-steps/blur-faces)
@@ -518,7 +518,7 @@ export async function estimate(libraryId: string, username: string, drop: Drop):
   const out: LibraryEstimate = { clips, minutes: footage / 60, steps, seconds, proxies };
   const look = routes.look.route;
   const lookLevel = libraryLookLevel(libraryId);
-  const watchModel = libraryWatchModel(db, libraryId);
+  const watchModel = watchModelFor(db, libraryId, username);
   const timelineOn = librarySetting(libraryId, "timeline");
   const watching = timelineOn && canWatch(db, libraryId, username);
   let lookHourUsd = 0;

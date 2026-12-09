@@ -151,8 +151,8 @@ export interface Need {
 /**
  * Each tool's needs, from the code: the keyFor callers (api/transcribe.ts, enhance.ts, workshop.ts, instagram.ts,
  * library/transcribe.ts, library/embed.ts, ai-complete.ts), the Media Library's storage and the AI Editor's steps.
- * Review and Story Splitter need nothing. A transcripts row is also met by "deviceTranscripts" (or "editorDeviceTranscripts"
- * for the AI Editor, which needs Parakeet on a non-Mac computer): no key is needed.
+ * Review and Story Splitter need nothing. A transcripts row is also met by "deviceTranscripts" (a speech model on the
+ * person's own computer; the AI Editor's too, whose takes the library's engine hears): no key is needed.
  */
 // One way of saying every row (owner, 2026-11-11: "no standard… each has its own personality"): `what` is the thing to
 // add, as Settings names it ("An Apify key", "An AI provider"); where more than one key does, the row says what the
@@ -187,7 +187,9 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   editor: [
     { what: "An AI provider", anyOf: ["ai"], form: "ai" },
     { what: "A Media Library", anyOf: ["library"], form: "library" },
-    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["editorDeviceTranscripts"], form: "keys" },
+    // an edit's takes are heard by the library's own engine (api/library/transcribe.ts versionRoute): a speech model on
+    // the person's computer writes them with no key
+    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts", "editorDeviceTranscripts"], form: "keys" },
   ],
   stories: [],
   // the app asks no AI anything here: the person's AI designs through the assistant's tools

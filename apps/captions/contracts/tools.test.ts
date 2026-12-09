@@ -38,8 +38,9 @@ describe("TOOL_NEEDS readiness", () => {
     expect(readiness("editor", ["ai", "library", "OPENAI_API_KEY"]).ready).toBe(true);
   });
 
-  it("on the person's own computer transcripts need no key: the Editor (Parakeet non-Mac), Video Notes and Guide Builder are ready without one", () => {
-    expect(readiness("editor", ["ai", "library", "deviceTranscripts"]).ready).toBe(false);
+  it("on the person's own computer transcripts need no key: the Editor, Video Notes and Guide Builder are ready without one", () => {
+    expect(readiness("editor", ["ai", "library", "deviceTranscripts"]).ready).toBe(true);
+    expect(readiness("editor", ["ai", "library"]).ready).toBe(false);
     expect(readiness("editor", ["ai", "library", "editorDeviceTranscripts"]).ready).toBe(true);
     expect(readiness("notes", ["ai", "deviceTranscripts"]).ready).toBe(true);
     expect(readiness("guides", ["ai", "deviceTranscripts"]).ready).toBe(true);

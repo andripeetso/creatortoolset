@@ -148,6 +148,9 @@ export function watchStopped(db: DatabaseSync, libraryId: string): "free" | "cre
 export const libraryWatchModel = (db: DatabaseSync, libraryId: string): WatchModel =>
   watchModelOf((db.prepare("SELECT json_extract(settings, '$.timelineModel') AS v FROM libraries WHERE id = ?").get(libraryId) as { v: unknown } | undefined)?.v);
 
+/** What a watch with nothing to run on says: either serves, and Antigravity asks for no key. */
+export const NEEDS_WATCHER = "Needs Antigravity in Settings → Providers, or a Gemini API key";
+
 /** The actor's Gemini key, or "" (keyFor: their own, else the server's for an admin). */
 export const watchKey = (actor: string | null): string => (actor ? keyFor(actor, "GEMINI_API_KEY").key : "");
 
@@ -179,13 +182,18 @@ export function antigravityRoute(actor: string | null): ProviderOpts | null {
 const AGY_LABEL = `${LOOK_LABEL} (Antigravity)`;
 
 /**
- * Whether `actor`'s watches go to their Antigravity while their Gemini key's credit is out: its owner picked it on Home's
- * Activity (credits.ts), the key is parked and Antigravity runs. Once the key works again (creditBack), back to the key.
+ * Whether `actor`'s watches go to their Antigravity whatever model the library names: they have no Gemini key (their own
+ * AI watches, picture only, with nothing to add), or their key's credit is out and its owner picked Antigravity on Home's
+ * Activity (credits.ts: the key is parked). Once a key works (one added, or creditBack), back to the key.
  */
 function onAntigravity(actor: string | null): boolean {
   const key = watchKey(actor);
+  if (!key) return !!antigravityRoute(actor);
   return !!parkedOf(key) && creditChoice("GEMINI_API_KEY", key, actor) === "antigravity" && !!antigravityRoute(actor);
 }
+
+/** The model `actor`'s watches in this library run on now: the library's own, or Antigravity while that serves them (onAntigravity). */
+export const watchModelFor = (db: DatabaseSync, libraryId: string, actor: string | null): WatchModel => (onAntigravity(actor) ? "antigravity" : libraryWatchModel(db, libraryId));
 
 /**
  * `username` picked what happens to their own timelines waiting on their Gemini credit (chooseCredit; a key's other
@@ -211,9 +219,9 @@ export function creditWaitsChosen(db: DatabaseSync, username: string, choice: Cr
   return libs;
 }
 
-/** Whether `actor` can watch in this library: a Gemini key, or with Antigravity picked, an Antigravity that runs. */
+/** Whether `actor` can watch in this library: a Gemini key, or an Antigravity that runs (picked, or with no key: onAntigravity). */
 export const canWatch = (db: DatabaseSync, libraryId: string, actor: string | null): boolean =>
-  libraryWatchModel(db, libraryId) === "antigravity" ? !!antigravityRoute(actor) : !!watchKey(actor);
+  libraryWatchModel(db, libraryId) === "antigravity" ? !!antigravityRoute(actor) : !!watchKey(actor) || onAntigravity(actor);
 
 /** A version's timeline row. */
 interface Row {
@@ -271,7 +279,7 @@ export function wantsWatch(db: DatabaseSync, versionId: string, actor: string | 
   // a picture-only timeline is made again with its sound once the library watches on a Gemini key that has credit
   return (
     t.level !== libraryLookLevel(r.library_id) ||
-    (t.model === "antigravity" && libraryWatchModel(db, r.library_id) !== "antigravity" && creditChoice("GEMINI_API_KEY", watchKey(actor), actor) !== "antigravity")
+    (t.model === "antigravity" && libraryWatchModel(db, r.library_id) !== "antigravity" && !!watchKey(actor) && creditChoice("GEMINI_API_KEY", watchKey(actor), actor) !== "antigravity")
   );
 }
 
@@ -669,11 +677,11 @@ export async function watchVersion(
   const v = db
     .prepare("SELECT a.title, a.library_id, v.probe FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?")
     .get(versionId) as { title: string; library_id: string; probe: string | null };
-  const model = onAntigravity(actor) ? "antigravity" : libraryWatchModel(db, v.library_id);
+  const model = watchModelFor(db, v.library_id, actor);
   const route = model === "antigravity" ? antigravityRoute(actor) : null;
   const key = model === "antigravity" ? "" : watchKey(actor);
   if (model === "antigravity" && !route) throw new Error("Needs Antigravity in Settings → Providers");
-  if (model !== "antigravity" && !key) throw new Error("Needs a Gemini API key");
+  if (model !== "antigravity" && !key) throw new Error(NEEDS_WATCHER);
   // a quota that ran out: nothing is uploaded or asked until its wait is over (the watch is tried again RETRY_MS later)
   const park = route ? `antigravity:${actor}` : key;
   const p = parkedOf(park);
