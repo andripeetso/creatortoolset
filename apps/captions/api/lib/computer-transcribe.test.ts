@@ -338,7 +338,7 @@ describe("Download and Remove", () => {
 
 describe("with no Deepgram key", () => {
   it("a Video Note's or an Analyzer post's sound is written by the person's own computers; with none on, it says so", async () => {
-    const { transcribeWav, wavBlock } = await import("../transcribe");
+    const { transcribeAsSet, wavBlock } = await import("../transcribe");
     createUser("bo", "password1");
     const bo = { username: "bo", role: "user" as const, cloud: true, off: [] };
     const box = pairDevice("bo", "Bo's PC");
@@ -347,11 +347,11 @@ describe("with no Deepgram key", () => {
     const sound = new TextEncoder().encode("RIFF-tiny");
     // it has a model, so nothing is skipped for a key; it has not come on yet, so the transcript says why it failed
     expect(wavBlock(bo, ["et"])).toBeNull();
-    expect(await transcribeWav(sound, bo, { languages: ["et"] })).toEqual({ error: "Your computers are off", reason: "unavailable" });
+    expect(await transcribeAsSet(sound, bo, { languages: ["et"] })).toEqual({ error: "Your computers are off", reason: "unavailable" });
     // on: it is handed the sound, and its words come back
     await report(box.token, { os: "linux", cpus: 8, memGb: 16, freeGb: 8 });
     await claim(box.token, ["whisper-large-v3-turbo"]);
-    const done = transcribeWav(sound, bo, { languages: ["et"] });
+    const done = transcribeAsSet(sound, bo, { languages: ["et"] });
     const got = await vi.waitFor(async () => {
       const j = (await claim(box.token, ["whisper-large-v3-turbo"])).job;
       if (!j) throw new Error("not handed yet");
@@ -363,5 +363,42 @@ describe("with no Deepgram key", () => {
     setDeviceStt(box.device.id, { want: [], held: ["whisper-small.en"], getting: [], claimed: true });
     expect(wavBlock(bo, ["et"])).toBeTruthy();
     expect(wavBlock(bo, ["en"])).toBeNull();
+  });
+
+  it("their own computers write it ahead of a Deepgram key they also have, and the key does when the computers are off; an OpenAI key alone is enough", async () => {
+    const { transcribeAsSet, wavBlock } = await import("../transcribe");
+    createUser("cy", "password1");
+    const cy = { username: "cy", role: "user" as const, cloud: true, off: [] };
+    const sound = new TextEncoder().encode("RIFF-tiny");
+    expect(wavBlock(cy, ["en"])).toBeTruthy();
+    saveMyKey("cy", "OPENAI_API_KEY", "oa-cy");
+    expect(wavBlock(cy, ["en"])).toBeNull();
+    saveMyKey("cy", "OPENAI_API_KEY", null);
+    saveMyKey("cy", "DEEPGRAM_API_KEY", "dg-cy");
+    const box = pairDevice("cy", "Cy's PC");
+    setDeviceKinds(box.device.id, [TRANSCRIBE_KIND]);
+    setDeviceStt(box.device.id, { want: [], held: ["whisper-large-v3-turbo"], getting: [], claimed: true });
+    await report(box.token, { os: "linux", cpus: 8, memGb: 16, freeGb: 8 });
+    await claim(box.token, ["whisper-large-v3-turbo"]);
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => (asked.push(String(url)), new Response("{}", { status: 401 })));
+    try {
+      // on: the computer is handed the sound, and Deepgram is asked nothing
+      const done = transcribeAsSet(sound, cy, { languages: ["en"] });
+      const got = await vi.waitFor(async () => {
+        const j = (await claim(box.token, ["whisper-large-v3-turbo"])).job;
+        if (!j) throw new Error("not handed yet");
+        return j;
+      });
+      await app.request(`/api/devices/relay/transcribe/${got.id}`, json({ words: [{ text: "hi", start: 0, end: 0.4 }], language: "en" }, as(box.token)));
+      expect(await done).toEqual({ words: [{ text: "hi", start: 0, end: 0.4 }], language: "en" });
+      expect(asked).toEqual([]);
+      // picked Deepgram on the row: the key writes it, the computer is not asked
+      writeVoicePrefs("cy", { stt: { per: { transcripts: { engine: "deepgram" } } } });
+      await transcribeAsSet(sound, cy, { languages: ["en"] });
+      expect(asked.some((u) => u.includes("api.deepgram.com"))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

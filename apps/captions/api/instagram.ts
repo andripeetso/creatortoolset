@@ -156,7 +156,7 @@ import {
   parseVisionPayload,
   visionUserText,
 } from "./lib/instagram/vision";
-import { cloudTranscribeBlock, transcribeWav, wavBlock } from "./transcribe";
+import { cloudTranscribeBlock, transcribeAsSet, wavBlock } from "./transcribe";
 import { keyFor, type Actor } from "./my-keys";
 
 /** The TypeSafe key that serves `who` (my-keys.ts), or "": its features fall back without one. */
@@ -1577,7 +1577,7 @@ async function transcribeSlide(
     // cut by the post-media task (postMedia), on a computer or here
     if (!existsSync(wav)) throw new Error("The sound could not be read");
     const audio = await readFile(wav);
-    const result = await transcribeWav(audio, user, { languages: getPostTranscriptLanguages(id), label: "Content Analyzer: post transcripts" });
+    const result = await transcribeAsSet(audio, user, { languages: getPostTranscriptLanguages(id), label: "Content Analyzer: post transcripts" });
     if ("error" in result) throw new Error(result.error);
     const words: TranscriptWord[] = result.words.map((w) => ({
       text: w.text,

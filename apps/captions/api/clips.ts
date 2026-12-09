@@ -56,7 +56,7 @@ import { writeJsonAtomic } from "./lib/write-json";
 import {
   cloudTranscribeBlock,
   wavBlock,
-  transcribeWav,
+  transcribeAsSet,
   userMayCloudTranscribe,
 } from "./transcribe";
 
@@ -755,7 +755,7 @@ async function processClip(id: string, user: SessionUser, opts?: { force?: boole
   meta.step = "thumbnail";
   meta.progress = 0.08;
   await jobPersist(meta);
-  // no key: a speech model on the person's own computers writes it (wavBlock), else a server on its owner's computer
+  // no key and no speech model on the person's own computers (wavBlock): a server on its owner's computer
   // transcribes by itself (lib/device-transcribe.ts); a lock stays a lock
   const blocked = wavBlock(user, await videoLanguages(user.username, meta.projectId));
   const onDevice = userMayCloudTranscribe(user) && !!blocked && deviceTranscribes();
@@ -808,7 +808,7 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean, existingW
       stopCrawl = crawlProgress(meta, 0.72);
       const result = onDevice
         ? await transcribeOnDevice(wavPath(id), id)
-        : await transcribeWav(await readFile(wavPath(id)), user, { languages, label: "Video Notes: transcripts" });
+        : await transcribeAsSet(await readFile(wavPath(id)), user, { languages, label: "Video Notes: transcripts" });
       stopCrawl();
       await rm(wavPath(id), { force: true }).catch(() => {});
       if ("error" in result) throw new Error(result.error);

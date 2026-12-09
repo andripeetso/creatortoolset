@@ -288,7 +288,7 @@ describe("a tool that is not set up yet", () => {
     delete process.env.CT_MODE;
     expect(out.not_yet).toBe("Video Notes needs these first; then call use_file again.");
     expect(out.needs).toEqual([
-      { what: "A Deepgram key", ask_secret: ["DEEPGRAM_API_KEY"] },
+      { what: "A transcription key", ask_secret: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"] },
       { what: "An AI provider", open: "/settings/providers" },
     ]);
   });

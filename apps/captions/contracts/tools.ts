@@ -104,7 +104,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
   ELEVENLABS_API_KEY: "Cleans up voice audio. ElevenLabs or NVIDIA bills you, to your own account.",
   NVIDIA_API_KEY: "Cleans up voice audio. ElevenLabs or NVIDIA bills you, to your own account.",
   ANTHROPIC_API_KEY: "Anthropic bills you for what you use, to your own account.",
-  OPENAI_API_KEY: "Used for search and descriptions in the Media Library. OpenAI bills you, to your own account.",
+  OPENAI_API_KEY: "OpenAI turns speech into text, and searches the Media Library by meaning on Creator Toolset Cloud. OpenAI bills you, to your own account.",
   PERPLEXITY_API_KEY: "Lets research look things up on the web. Perplexity bills you, to your own account.",
   YOUTUBE_API_KEY: "Reads public YouTube channels through YouTube's own API. Free within Google's daily quota.",
   TYPESAFE_API_KEY: "Sharper picks for Content Analyzer. TypeSafe Jev bills you, to your own account.",
@@ -175,7 +175,7 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   ],
   enhance: [{ what: "An audio cleanup key", anyOf: ["ELEVENLABS_API_KEY", "NVIDIA_API_KEY"], form: "keys" }],
   captions: [
-    { what: "A Deepgram key: faster transcripts than this computer makes by itself", anyOf: ["DEEPGRAM_API_KEY"], form: "keys", optional: true },
+    { what: "A transcription key: faster transcripts than this computer makes by itself", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], form: "keys", optional: true },
     { what: "An AI provider: Match cadence", anyOf: ["ai"], form: "ai", optional: true },
   ],
   review: [],
@@ -199,11 +199,11 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   // custom scripts run on the Mac app directly without an AI provider; AI generation uses an AI provider if connected
   animator: [],
   notes: [
-    { what: "A Deepgram key", anyOf: ["DEEPGRAM_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys" },
+    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys" },
     { what: "An AI provider", anyOf: ["ai"], form: "ai" },
   ],
   guides: [
-    { what: "A Deepgram key", anyOf: ["DEEPGRAM_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys" },
+    { what: "A transcription key", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys" },
     { what: "An AI provider", anyOf: ["ai"], form: "ai" },
   ],
 };

@@ -39,15 +39,22 @@ const base64 = async (file: File) => {
 };
 const stamp = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
-/** A video or recording, transcribed here in the browser (Whisper, the same as Caption Studio's local engine). */
+/**
+ * A video or recording's words, from the engine the account's captions run on (Settings → AI → Voice: a key, or a
+ * speech model on the person's computers). With none, or when that fails, the page's own small model writes them.
+ */
 async function videoText(file: File, say: (s: string) => void): Promise<string> {
-  const [{ extractAudio }, { detectDevice, transcribeAudio }] = await Promise.all([import("@/lib/audio"), import("@/lib/transcribe")]);
+  const [{ extractAudio }, { cloudStatus, detectDevice, transcribeAudio, transcribeCloud }] = await Promise.all([import("@/lib/audio"), import("@/lib/transcribe")]);
   say(`Taking the sound out of ${file.name}…`);
   const { pcm } = await extractAudio(file);
-  const words = await transcribeAudio(pcm, "Xenova/whisper-base", null, await detectDevice(), {
-    onLoadProgress: (p) => say(`Loading the transcriber: ${Math.round(p * 100)}%`),
-    onTranscribeStart: () => say(`Transcribing ${file.name}…`),
-  }).promise;
+  const server = await cloudStatus();
+  if (server.available && server.allowed) say(`Transcribing ${file.name}…`);
+  const words =
+    (server.available && server.allowed ? await transcribeCloud(pcm, file.name).then((r) => r.words, () => null) : null) ??
+    (await transcribeAudio(pcm, "Xenova/whisper-base", null, await detectDevice(), {
+      onLoadProgress: (p) => say(`Loading the transcriber: ${Math.round(p * 100)}%`),
+      onTranscribeStart: () => say(`Transcribing ${file.name}…`),
+    }).promise);
   // a time mark every ~30 s, so a part can be found again
   let out = "";
   let mark = -30;

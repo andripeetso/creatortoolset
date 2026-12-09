@@ -57,13 +57,14 @@ export function captionsComputer(user: AuthVars["user"], languages?: string[], u
 }
 
 /**
- * Why nothing writes `user`'s Video Notes and Content Analyzer transcripts, or null: their Deepgram key does, and with
- * no key a speech model on their own computers that hears `languages`, the ones transcribeWav is then given (it takes
- * that road by itself; speechFor "transcripts").
+ * Why nothing writes `user`'s Video Notes and Content Analyzer transcripts, or null: a key of theirs does (Deepgram or
+ * OpenAI), or a speech model on their own computers that hears `languages` (transcribeAsSet takes the road Settings →
+ * AI → Voice gives transcripts). A lock stays a lock.
  */
 export const wavBlock = (user: AuthVars["user"], languages?: string[]): string | null => {
   const block = cloudTranscribeBlock(user);
-  return block && captionsComputer(user, languages, "transcripts") ? null : block;
+  if (!block || !mayUseCloud(user)) return block;
+  return captionsComputer(user, languages, "transcripts") || !keyFor(user, "OPENAI_API_KEY").missing ? null : block;
 };
 
 /** What `owner`'s words are rewritten to, in what an engine wrote (speechCorrector): once, where its answer comes back. */
@@ -613,13 +614,7 @@ export async function transcribeWav(
   const langs = languages?.length ? languages : prefs.languages;
   const terms = termsOf(prefs.words);
   const route = keyFor(user, "DEEPGRAM_API_KEY");
-  if (route.missing) {
-    // no key: a speech model on the person's own computers writes it (Video Notes, Content Analyzer posts: wavBlock)
-    const pc = captionsComputer(user, langs, "transcripts");
-    if (!pc) return { error: speechReasonLine("missing-key", "deepgram"), reason: "missing-key" };
-    const r = await wordsFromComputer(user.username, pc, audio, "transcripts");
-    return "why" in r ? { error: r.why, reason: "unavailable" } : { words: r.words, language: r.language ?? "en" };
-  }
+  if (route.missing) return { error: speechReasonLine("missing-key", "deepgram"), reason: "missing-key" };
   const bytes = audio instanceof Uint8Array ? audio : new Uint8Array(audio);
   const wav = parseWav(bytes);
   const bytesPerSec = wav ? wav.bytesPerSec : 32000;
@@ -688,6 +683,23 @@ export async function transcribeWav(
 /**
  * Streams a WAV file on disk into Deepgram in bounded 45s overlapping windows so files > 100 MB (hours of audio)
  * never need to be held wholly in memory. Falls back to `transcribeWav` for short or non-WAV audio files.
+/**
+ * A Video Note's, a guide's or a Content Analyzer post's sound, written by the engine Settings → AI → Voice gives
+ * transcripts (speechFor), as the Media Library's are: a model on the person's own computers, their OpenAI key, else
+ * Deepgram (transcribeWav). Computers that cannot write it now leave it to a key the person has.
+ */
+export async function transcribeAsSet(audio: Uint8Array | ArrayBuffer, user: SessionUser, opts: TranscribeWavOptions = {}): Promise<TranscriptionResult> {
+  const s = speechFor(user, "transcripts", opts.languages);
+  if ("needs" in s) return transcribeWav(audio, user, opts);
+  if (s.engine === "openai") return openaiCaptions(user, opts.languages, audio);
+  if (s.engine === "local" && s.on === "computers") {
+    const r = await wordsFromComputer(user.username, s, audio, "transcripts");
+    if (!("why" in r)) return { words: r.words, language: r.language ?? "en" };
+    if (keyFor(user, "DEEPGRAM_API_KEY").missing) return keyFor(user, "OPENAI_API_KEY").missing ? { error: r.why, reason: "unavailable" } : openaiCaptions(user, opts.languages, audio);
+  }
+  return transcribeWav(audio, user, opts);
+}
+
  */
 export async function transcribeWavFile(
   filePath: string,
@@ -911,8 +923,8 @@ export async function streamCappedToFile(c: Context, max: number, dest: string):
   }
 }
 
-/** Captions from the person's OpenAI key, for a run that picked it: the sound (a file, or the bytes sent) is cut small for it first (transcribeFile). */
-async function openaiCaptions(user: SessionUser, languages: string[] | undefined, audio: string | ArrayBuffer): Promise<TranscriptionResult> {
+/** Captions (a run that picked it) or a transcript (transcribeAsSet) from the person's OpenAI key: the sound (a file, or the bytes sent) is cut small for it first (transcribeFile). */
+async function openaiCaptions(user: SessionUser, languages: string[] | undefined, audio: string | ArrayBuffer | Uint8Array): Promise<TranscriptionResult> {
   const scratch = path.join(env.dataDir, "library", "scratch");
   await mkdir(scratch, { recursive: true });
   const file = typeof audio === "string" ? audio : path.join(scratch, `captions-${randomUUID()}.wav`);
