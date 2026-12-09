@@ -10,7 +10,7 @@
 set -uo pipefail
 zero=0000000000000000000000000000000000000000
 tip="" base=""
-while read -r _ lsha rref rsha; do
+while read -r _ lsha rref rsha || [ -n "${rref:-}" ]; do # the last line may come without its newline
   if [ "$rref" = refs/heads/main ] && [ "$lsha" != "$zero" ] && [ "$rsha" != "$zero" ]; then tip=$lsha base=$rsha; fi
 done
 [ -n "$tip" ] || exit 0
