@@ -3,6 +3,15 @@ import { flushSync } from "react-dom";
 import { clampZoom, fitPps, maxZoomOf, scrollForZoom, scrollToFollow } from "./time-axis";
 
 /**
+ * Scrolls, and says so at once. The browser's own scroll event comes a frame or two late, and until it does whoever
+ * draws by the scroll (the clips in view, the ruler's marks) has drawn for the old place: a blink at every zoom.
+ */
+function scrollNow(el: HTMLElement, to: number) {
+  el.scrollLeft = to;
+  el.dispatchEvent(new Event("scroll"));
+}
+
+/**
  * The time axis (lib/time-axis.ts) on a scroller: zoom 1 fits the whole length, ⌥ + scroll or a pinch zooms about the
  * playhead, ⌘ + scroll goes left and right, and `key` takes = / - / \ from the timeline's own key handler. `now` says
  * where the playhead is when asked (a timeline that moves its playhead without a render has no time to hand over as a
@@ -12,16 +21,10 @@ import { clampZoom, fitPps, maxZoomOf, scrollForZoom, scrollToFollow } from "./t
  * gets. A timeline that doesn't open on its whole length gives `startPps`, the width of a second it opens at (never
  * narrower than the whole length fitted, never wider than `maxPps`): taken once the length is known, and again for a
  * new length. A timeline far longer than what is on it gives `fit`, the seconds it opens on and \ fits (from 0:00).
+ *
+ * `scrollNext` is where a zoom is about to scroll to, in the render that zoomed (the scroll itself is made once the new
+ * width is laid out), and null otherwise: whoever draws only what shows draws that render for it.
  */
-/**
- * Scrolls, and says so at once. The browser's own scroll event comes a frame or two late, and until it does whoever
- * draws by the scroll (the clips in view, the ruler's marks) has drawn for the old place: a blink at every zoom.
- */
-function scrollNow(el: HTMLElement, to: number) {
-  el.scrollLeft = to;
-  el.dispatchEvent(new Event("scroll"));
-}
-
 export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, now, startPps, fit, minPps = 1 }: {
   scroller: RefObject<HTMLElement | null>;
   seconds: number;
@@ -54,6 +57,8 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
 
   // several wheel events can land before a render, so the latest zoom and the scroll it wants live here
   const live = useRef({ zoom: 1, base, maxPps, now, fit, scroll: null as number | null });
+  // the zoom whose scroll is made
+  const made = useRef(zoom);
   const zoomTo = (target: number) => {
     const el = scroller.current;
     if (!el) return;
@@ -93,6 +98,7 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
     const el = scroller.current;
     if (el && live.current.scroll !== null) scrollNow(el, live.current.scroll);
     live.current.scroll = null;
+    made.current = zoom;
   }, [zoom, scroller]);
   useEffect(() => {
     const el = scroller.current;
@@ -142,5 +148,5 @@ export function useTimeAxis({ scroller, seconds, left = 0, right = 0, maxPps, no
     else return false;
     return true;
   };
-  return { base, zoom, maxZoom, pps, zoomTo, zoomBy, zoomFit, follow, key };
+  return { base, zoom, maxZoom, pps, zoomTo, zoomBy, zoomFit, follow, key, scrollNext: made.current === zoom ? null : live.current.scroll };
 }

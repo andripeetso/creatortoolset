@@ -224,3 +224,22 @@ it("fits a 34-minute timeline at 1x, collapses dense markers, virtualizes off-sc
   }
 });
 
+it("draws the clips where a zoom scrolls to at once: the one under the playhead is there after a zoom far into a long cut", async () => {
+  // a hundred one-second shots; the playhead in the eighty-first
+  const long = {
+    ...view, duration: 2500,
+    tracks: [{ id: "V1", name: "V1", items: Array.from({ length: 100 }, (_, i) => ({ key: `V1:${i}`, track: "V1", rec: i * 25, len: 25, label: `Shot ${i}` })) }],
+  } as unknown as TimelineView;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<EditTimeline view={long} time={80.5} onSeek={() => {}} />));
+    for (let i = 0; i < 12; i++) press("=");
+    // the test browser sends no scroll event of its own: the clip is only there if the zoom said where it scrolled to
+    expect(host.querySelector('[data-key="V1:80"]')).not.toBeNull();
+    expect(host.querySelector('[data-key="V1:0"]')).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});

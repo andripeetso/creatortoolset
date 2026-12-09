@@ -75,6 +75,18 @@ describe("the time axis on a scroller", () => {
     expect(heard).toBe(1);
   });
 
+  it("hands the render that zooms where the zoom is about to scroll to, and nothing when no zoom is under way", async () => {
+    await show({ seconds: 20, maxPps: 400 });
+    expect(axis.scrollNext).toBeNull();
+    await act(async () => axis.zoomBy(2));
+    expect(axis.scrollNext).toBe(0); // the playhead is at 0:00: it stays where it is
+    // a zoom that changes nothing (already as far in as it goes) leaves no scroll waiting for a later render
+    await act(async () => axis.zoomTo(99));
+    await act(async () => axis.zoomTo(99));
+    await show({ seconds: 20, maxPps: 400 });
+    expect(axis.scrollNext).toBeNull();
+  });
+
   it("takes = - and \\ as zoom keys and no other key", async () => {
     await show({ seconds: 20, maxPps: 400 });
     const key = (k: string) => new KeyboardEvent("keydown", { key: k });

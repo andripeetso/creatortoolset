@@ -2,6 +2,7 @@ import { Fragment, memo, useContext, useEffect, useMemo, useRef, useState, type 
 import { Eye, EyeOff, Lock, LockOpen, Rows3, SlidersHorizontal, Volume2, VolumeX, X, ZoomIn } from "lucide-react";
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger } from "@/components/ui/dropdown-menu";
 import { PointMenu, WHY } from "@/components/ui/point-menu";
+import { TL_BADGE, TL_BED, TL_CLIP, TL_HEAD, TL_LANE, TL_RULER, TL_STRIPE } from "@/components/timeline/look";
 import { TimelineFrame } from "@/components/timeline/TimelineFrame";
 import { SNAP_PX, snapDelta } from "@/lib/clip-drag";
 import { useTimeAxis } from "@/lib/use-time-axis";
@@ -880,7 +881,6 @@ export const NleTracks = memo(function NleTracks({
   const drawHi = view.left - LABEL_W + view.width * 1.5;
 
   const slider = "h-1 w-20 cursor-pointer accent-zinc-300";
-  const headCol = "sticky left-0 z-20 shrink-0 border-r border-black/60 bg-[#1f1f23]";
   return (
     <Panel title="Timeline" className="flex-1" bar={
       <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -903,7 +903,7 @@ export const NleTracks = memo(function NleTracks({
       </div>
     }>
     <TimelineFrame scroller={scroller} inner={inner} seconds={shown} pps={pps} labelWidth={LABEL_W} rulerHeight={RULER_H} noMarks
-      className="min-h-0 flex-1 overflow-y-scroll bg-[#151517] select-none" stickyRuler="bg-[#1d1d20] border-b border-black/60"
+      className={cn("min-h-0 flex-1 overflow-y-scroll select-none", TL_BED)} stickyRuler={TL_RULER}
       ruler={{
         onPointerDown: scrub, onPointerMove: (e) => e.buttons === 1 && scrubTo(e.clientX), className: "cursor-ew-resize",
         onContextMenu: (e) => { e.preventDefault(); onMenu({ x: e.clientX, y: e.clientY, on: "ruler" }, ""); },
@@ -973,7 +973,7 @@ export const NleTracks = memo(function NleTracks({
         className: cn("flex min-h-full flex-col", cursor),
       }}>
       {/* Resolve's: room above the video tracks and under the sound tracks, both for a box to start in */}
-      <div className="flex flex-1"><div data-head className={headCol} style={{ width: LABEL_W }} onContextMenu={(e) => openTrackMenu(e, null)} /></div>
+      <div className="flex flex-1"><div data-head className={TL_HEAD} style={{ width: LABEL_W }} onContextMenu={(e) => openTrackMenu(e, null)} /></div>
       {order.map((id, i) => {
         const t = tl.tracks[id];
         const v = isVideo(id);
@@ -982,13 +982,13 @@ export const NleTracks = memo(function NleTracks({
         const n = t.items.length;
         return (
           <Fragment key={id}>
-          <div className="flex border-b border-black/50" style={{ height: h }}>
+          <div className={cn("flex", TL_LANE)} style={{ height: h }}>
             {/* Resolve's header: the track's badge, lock and eye (or sound) on top, its name and clip count under */}
-            <div data-head className="group/h sticky left-0 z-20 flex shrink-0 flex-col justify-center gap-0.5 overflow-hidden border-r border-black/60 bg-[#1f1f23] py-0.5 pr-1.5 pl-2.5 text-[11px]" style={{ width: LABEL_W }}
+            <div data-head className={cn(TL_HEAD, "group/h flex flex-col justify-center gap-0.5 overflow-hidden py-0.5 pr-1.5 pl-2.5 text-[11px]")} style={{ width: LABEL_W }}
               onContextMenu={(e) => openTrackMenu(e, id)}>
-              <span className={cn("absolute inset-y-0 left-0 w-[3px]", v ? "bg-[#3d6e9c]" : "bg-[#2f8a5e]")} />
+              <span className={cn("absolute inset-y-0 left-0 w-[3px]", v ? TL_STRIPE.video : TL_STRIPE.sound)} />
               <div className="flex items-center gap-0.5">
-                <span className="shrink-0 rounded-[3px] border border-[#b04848] bg-[#7a2c2c] px-1 font-mono text-[10px] leading-[14px] font-semibold text-white">{id}</span>
+                <span className={TL_BADGE}>{id}</span>
                 <span className="flex-1" />
                 {!compact && canDeleteTrack(tl, id) && (
                   <button type="button" aria-label={`Remove ${id}`} title={`Remove ${id} and its clips`} onClick={() => onCommit(deleteTrack(tl, id))}
@@ -1129,8 +1129,8 @@ export const NleTracks = memo(function NleTracks({
           </div>
           {/* a lane of the page's under the video tracks (the Captions lane): its own head and what is on it */}
           {lane && v && !isVideo(order[i + 1] ?? "A") && (
-            <div className="flex border-b border-black/50" style={{ height: 30 }}>
-              <div data-head className="sticky left-0 z-20 flex shrink-0 items-center gap-1 overflow-hidden border-r border-black/60 bg-[#1f1f23] pr-1.5 pl-2.5 text-[11px]" style={{ width: LABEL_W }}>
+            <div className={cn("flex", TL_LANE)} style={{ height: 30 }}>
+              <div data-head className={cn(TL_HEAD, "flex items-center gap-1 overflow-hidden pr-1.5 pl-2.5 text-[11px]")} style={{ width: LABEL_W }}>
                 {lane.head}
               </div>
               <div className="relative flex-1" onPointerDown={(e) => e.stopPropagation()}>{lane.body(pps)}</div>
@@ -1139,7 +1139,7 @@ export const NleTracks = memo(function NleTracks({
           </Fragment>
         );
       })}
-      <div className="flex flex-1"><div data-head className={headCol} style={{ width: LABEL_W }} onContextMenu={(e) => openTrackMenu(e, null)} /></div>
+      <div className="flex flex-1"><div data-head className={TL_HEAD} style={{ width: LABEL_W }} onContextMenu={(e) => openTrackMenu(e, null)} /></div>
       <div ref={laneHead} className="pointer-events-none absolute top-0 bottom-0 left-0 z-[15] w-px bg-red-500" style={{ transform: `translateX(${ph}px)` }} />
       <div ref={boxEl} data-box className="pointer-events-none absolute z-[16] hidden border border-zinc-300/50 bg-zinc-300/15" />
       <div ref={newTrackEl} data-ghost-lane className="pointer-events-none absolute inset-x-0 z-[14] hidden border-y border-dashed border-emerald-400/50 bg-emerald-500/5">
@@ -1256,11 +1256,6 @@ const OFFLINE_BG = {
   backgroundRepeat: "repeat-x",
   backgroundPosition: "left center",
 };
-const LOOK = {
-  video: { box: "border-[#5d7d9c] bg-[#2b4157]", bar: "bg-[#41607f] text-white" },
-  sound: { box: "border-[#3a9a6e] bg-[#1d6b47]", bar: "bg-[#25805a] text-white" },
-  offline: { box: "border-[#a32424] bg-[#4a0909]", bar: "bg-[#7d1111] text-red-50" },
-};
 /** A fade's ramp on the clip: the shade over the part that fades and the line from silence or black up to full. */
 const ramp = (side: "left" | "right", px: number) => (
   <svg className="pointer-events-none absolute top-0 h-full" style={{ [side]: 0, width: px }} viewBox="0 0 1 1" preserveAspectRatio="none">
@@ -1296,7 +1291,7 @@ const Clip = memo(function Clip({ k, track, video, left, width, height, name, le
   const w = Math.max(2, width);
   const bar = w > 24 ? barOf(height) : 0;
   const body = height - 2 - bar;
-  const look = offline ? LOOK.offline : video ? LOOK.video : LOOK.sound;
+  const look = offline ? TL_CLIP.offline : video ? TL_CLIP.video : TL_CLIP.sound;
   const fades = w > 24 && !locked && tool !== "blade";
   const tint = offline ? undefined : color;
   return (
