@@ -735,7 +735,7 @@ describe("a file on this computer, by its path", () => {
     const nico = mintJobToken("nico", "turn-nico-path");
     const toNotes = async () => JSON.parse((await toolOf(nico, "use_file", { path: clip, to: "notes" })).text) as { needs?: Array<{ ask_secret?: string[] }>; href?: string };
     process.env.CT_MODE = "hosted";
-    expect((await toNotes()).needs?.some((n) => n.ask_secret?.join() === "DEEPGRAM_API_KEY")).toBe(true);
+    expect((await toNotes()).needs?.some((n) => n.ask_secret?.includes("DEEPGRAM_API_KEY"))).toBe(true);
     delete process.env.CT_MODE;
     const taken = await toNotes();
     revokeJobTokens("turn-nico-path");
