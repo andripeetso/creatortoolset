@@ -265,6 +265,35 @@ describe("AI Editor preview", () => {
     expect(pathExpr([{ t: 0, x: 0.2 }, { t: 2, x: 0.8 }], 0.5, 2)).toContain("(t*2+0.5)");
   });
 
+  it("a clip filmed upright stays upright under a card: its quarter-turn tag never reaches the draft", async () => {
+    // a phone held upright films lying-down pictures with a quarter-turn tag
+    const wide = path.join(dir, "Tiny Acrobatics wide.mp4");
+    const upright = path.join(dir, "Tiny Acrobatics upright.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=30",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", wide,
+    ]);
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-display_rotation", "90", "-i", wide, "-c", "copy", upright]);
+    const turn = ["-select_streams", "v:0", "-show_entries", "stream=width,height:stream_side_data=rotation", "-of", "csv=p=0"];
+    expect(ffprobe(upright, ...turn).replace(/\s+/g, ",")).toMatch(/^640,360,-?90$/);
+    // a card that opens late (one keyframe, read from its ninth second): the take's first frame waits for it
+    const card = path.join(dir, "Tiny Acrobatics card.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=10:size=360x640:rate=30", "-c:v", "libx264", "-g", "300", "-pix_fmt", "yuv420p", card]);
+    const t = timeline();
+    t.sources = {
+      ver_u: { versionId: "ver_u", name: "Upright", fps: 30, tc: 0, dur: 90, w: 360, h: 640 },
+      card: { versionId: "card", name: "Card", fps: 30, tc: 0, dur: 300, w: 360, h: 640 },
+    };
+    t.tracks.V1.items = [{ src: "ver_u", in: 0, len: 15, rec: 0, link: "c1" }];
+    t.tracks.A1.items = [{ src: "ver_u", in: 0, len: 15, rec: 0, link: "c1" }];
+    t.tracks.V2.items = [{ src: "card", in: 270, len: 15, rec: 0, fade_in: 5 }];
+    const out = path.join(dir, "upright.mp4");
+    await renderPreview(t, { ver_u: upright, card }, out);
+    expect(ffprobe(out, ...turn).replace(/\s+/g, ",")).toBe("360,640");
+  }, 60_000);
+
   it("draws a cutaway from its own clip over his shot, and his voice runs under it", async () => {
     const t = timeline();
     t.sources.ver_b = { versionId: "ver_b", name: "Cover", fps: 30, tc: 0, dur: 90, w: 360, h: 640 };

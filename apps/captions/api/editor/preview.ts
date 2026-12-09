@@ -399,6 +399,13 @@ export function pathExpr(keys: { t: number; x: number }[], from = 0, speed = 1):
  */
 const LETTERBOX_RATIO = 2.39;
 
+/**
+ * Ends a render's picture chain. A clip filmed upright is turned as it is read, but FFmpeg 7.1 leaves its quarter-turn
+ * tag on a first frame it held while another input (a card, the sound) was still opening. That tag became the
+ * segment's, the join copied the first segment's onto the draft, and the upright picture played on its side.
+ */
+export const NO_TURN_TAG = "sidedata=mode=delete:type=DISPLAYMATRIX";
+
 // sources whose file is HDR (render-local copies from withHdr): their tonemap to normal video
 const sdrOf = new WeakMap<object, string>();
 /** The filter turning this source's HDR picture into normal video, or "" (a draft mixing both carried one label and showed the other clips neon) */
@@ -1289,7 +1296,7 @@ export async function renderPreview(
       }
 
       // every draft is normal (bt709) video: its first clip's label would otherwise stand for the whole file
-      chains.push(`[${finalV}]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]`);
+      chains.push(`[${finalV}]setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,${NO_TURN_TAG}[vout]`);
       const args = [
         ...cmdInputs,
         "-filter_complex", chains.join(";"),
