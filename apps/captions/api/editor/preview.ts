@@ -406,6 +406,17 @@ const LETTERBOX_RATIO = 2.39;
  */
 export const NO_TURN_TAG = "sidedata=mode=delete:type=DISPLAYMATRIX";
 
+/**
+ * A draft is drawn upright, so a turn tag on its finished file is always wrong: every player would turn the picture
+ * again. A tag found there is taken off, the picture untouched, before the draft is checked or filed. True when one was.
+ */
+export async function keepUpright(file: string): Promise<boolean> {
+  if (!(await probe(file)).rotation) return false;
+  console.warn(`[editor] ${path.basename(file)} was written with a turn tag: taken off`);
+  await ffmpegTo(file, ["-display_rotation", "0", "-i", file, "-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4"]);
+  return true;
+}
+
 // sources whose file is HDR (render-local copies from withHdr): their tonemap to normal video
 const sdrOf = new WeakMap<object, string>();
 /** The filter turning this source's HDR picture into normal video, or "" (a draft mixing both carried one label and showed the other clips neon) */
@@ -1011,6 +1022,7 @@ export async function renderPreview(
   // a planned edit's shots have speeds, effects and texts, and a song under them (plan-render.ts)
   if (tl.plan) {
     await renderPlanPreview(tl, files, out, signal, grade);
+    await keepUpright(out);
     if (writeSig) await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     return;
   }
@@ -1345,6 +1357,7 @@ export async function renderPreview(
       "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart",
     ]);
+    await keepUpright(out);
     if (writeSig) await writeSigAtomic(sigPathFor(out), timelineSignature(tl, { grade: grade ?? null }));
     if (cache) await trimSegments(cache).catch((e) => console.warn(`[editor] segment cache: ${e}`));
   } finally {

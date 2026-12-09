@@ -31,7 +31,7 @@ const { readMeta, setApproval } = await import("../review");
 const { emptyTracks } = await import("./timeline");
 const { AI_NOTE, clipsOf, createEdit, cutByHand, HAND_NOTE, handCut, readDraft, readEdit, readFiled, readStep, saveDraft, saveEdit } = await import("./store");
 const { applyEdits } = await import("./edits");
-const { piecesOf, previewSeconds, previewSize, previewStep, renderPreview, shotFilter } = await import("./preview");
+const { keepUpright, piecesOf, previewSeconds, previewSize, previewStep, renderPreview, shotFilter } = await import("./preview");
 const { checkRender } = await import("../library/media/probe");
 const { tick } = await import("./worker");
 
@@ -292,6 +292,14 @@ describe("AI Editor preview", () => {
     const out = path.join(dir, "upright.mp4");
     await renderPreview(t, { ver_u: upright, card }, out);
     expect(ffprobe(out, ...turn).replace(/\s+/g, ",")).toBe("360,640");
+
+    // and a finished draft that carries a turn tag all the same loses it, its picture untouched
+    const tagged = path.join(dir, "tagged.mp4");
+    execFileSync(ffmpegCommand(), ["-v", "error", "-y", "-display_rotation", "90", "-i", out, "-c", "copy", tagged]);
+    expect(await keepUpright(tagged)).toBe(true);
+    expect(ffprobe(tagged, ...turn).replace(/\s+/g, ",")).toBe("360,640");
+    expect(await keepUpright(tagged)).toBe(false);
+    expect(frame(out, 5).equals(frame(tagged, 5))).toBe(true);
   }, 60_000);
 
   it("draws a cutaway from its own clip over his shot, and his voice runs under it", async () => {
