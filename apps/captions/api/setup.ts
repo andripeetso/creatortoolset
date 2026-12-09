@@ -9,6 +9,7 @@ import { connectState } from "./connect/state";
 import { joinServer, saveJoin } from "./lib/server-join";
 import { readConnectors } from "./lib/connectors/store";
 import { publicApifyStatus, readApify } from "./lib/instagram/apify";
+import { deviceEmbeds } from "./lib/device-embed";
 import { availableEngines } from "./lib/speech";
 import { connectedOwn } from "./lib/providers";
 import { agyProgress, removeAgy } from "./lib/antigravity";
@@ -90,6 +91,8 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
   // the AI Editor takes only Parakeet on a non-Mac computer (availableEngines(..., "editor")), so it tracks its own Have.
   if (availableEngines(user, "transcripts").includes("local")) have.push("deviceTranscripts");
   if (availableEngines(user, "editor").includes("local")) have.push("editorDeviceTranscripts");
+  // search by meaning without a key: a person's own server makes its index itself (library/embed.ts embedRoute)
+  if (deviceEmbeds()) have.push("deviceSearch");
   // the Workshop's own check (workshop.ts workshopAi): its route, an admin's workspace AI included
   if (connectedOwn(u) || !aiFor(user, "workshop", "Workshop").off) have.push("ownAi");
   if ((await ownedProjects(u)).length) have.push("project");

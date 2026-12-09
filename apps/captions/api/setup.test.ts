@@ -29,7 +29,8 @@ const put = (body: unknown) => app.request("/api/setup", { method: "PUT", body: 
 describe("setup: my tools, my plan, what is set up", () => {
   it("starts unasked, keeps the tools in home order and the plan, refuses junk", async () => {
     // the default library is made the first time setup reads it, but it counts as "library" only once it is set up (setupAt)
-    expect(await get()).toMatchObject({ tools: null, plan: null, detected: null, done: false, have: [] });
+    // a person's own server searches by meaning by itself: the one thing set up before anything is added
+    expect(await get()).toMatchObject({ tools: null, plan: null, detected: null, done: false, have: ["deviceSearch"] });
     expect((await put({ tools: ["editor", "workshop"] })).status).toBe(200);
     expect((await put({ tools: ["nope"] })).status).toBe(400);
     expect((await put({ plan: "claude_ultra" })).status).toBe(400);
@@ -80,6 +81,21 @@ describe("setup: my tools, my plan, what is set up", () => {
       expect((await get()).have).toContain("deviceTranscripts");
     } finally {
       who = was;
+    }
+  });
+
+  it("says search by meaning works without a key on a person's own server, and not on Creator Toolset Cloud", async () => {
+    const { rowState, TOOL_NEEDS } = await import("../contracts/tools");
+    const search = TOOL_NEEDS.media.find((n) => n.what.includes("search by meaning"))!;
+    const was = process.env.CT_SERVER;
+    try {
+      process.env.CT_SERVER = "server";
+      expect(rowState(search, (await get()).have)).toBe("free");
+      process.env.CT_SERVER = "cloud";
+      expect(rowState(search, (await get()).have)).toBe("open");
+    } finally {
+      if (was === undefined) delete process.env.CT_SERVER;
+      else process.env.CT_SERVER = was;
     }
   });
 

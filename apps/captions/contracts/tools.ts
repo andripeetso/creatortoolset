@@ -99,6 +99,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
   mcp: "Lets your own Claude Code or Codex use Creator Toolset. Set it up in Settings → Headless access.",
   deviceTranscripts: "This computer turns speech into text by itself, for free. A Deepgram or OpenAI key makes it faster.",
   editorDeviceTranscripts: "A computer with Parakeet turns speech into text by itself, for free. A Deepgram or OpenAI key makes it faster.",
+  deviceSearch: "This server searches by meaning with its own model, for free. No key is used for it.",
   DEEPGRAM_API_KEY: "Deepgram turns speech into text, so captions and notes can be made. Deepgram bills you, to your own account.",
   ELEVENLABS_API_KEY: "Cleans up voice audio. ElevenLabs or NVIDIA bills you, to your own account.",
   NVIDIA_API_KEY: "Cleans up voice audio. ElevenLabs or NVIDIA bills you, to your own account.",
@@ -118,7 +119,7 @@ export const NEED_SENTENCE: Record<Have, string> = {
  * editor transcripts made on a non-Mac computer with Parakeet (api/lib/speech.ts),
  * and each key keyFor (api/my-keys.ts) finds for them.
  */
-export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "editorDeviceTranscripts" | MyKeyEnv | NeedWay["have"];
+export type Have = "project" | "ai" | "ownAi" | "library" | "instagram" | "apify" | "mcp" | "deviceTranscripts" | "editorDeviceTranscripts" | "deviceSearch" | MyKeyEnv | NeedWay["have"];
 
 /**
  * A plug-in's other way to meet a tool's required row (ServerPlugin.needs, api/lib/plugin.ts): the row reads "An audio cleanup key
@@ -181,7 +182,7 @@ export const TOOL_NEEDS: Record<Tool, readonly Need[]> = {
   media: [
     { what: "A Media Library", anyOf: ["library"], form: "library" },
     { what: "A transcription key: a transcript of each clip", anyOf: ["DEEPGRAM_API_KEY", "OPENAI_API_KEY"], alsoMetBy: ["deviceTranscripts"], form: "keys", optional: true },
-    { what: "An OpenAI key: search by meaning", anyOf: ["OPENAI_API_KEY"], form: "keys", optional: true },
+    { what: "An OpenAI key: search by meaning", anyOf: ["OPENAI_API_KEY"], alsoMetBy: ["deviceSearch"], form: "keys", optional: true },
     { what: "An AI provider: descriptions", anyOf: ["ai"], form: "ai", optional: true },
   ],
   editor: [
