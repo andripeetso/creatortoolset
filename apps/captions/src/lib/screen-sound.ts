@@ -19,6 +19,17 @@ export function heardTracks(look: Pick<ScreenLook, "voice" | "sound">, events: P
 }
 
 /**
+ * The camera saved as a file of its own: the voice goes with the camera and the played sound stays with the screen's
+ * video, so an edit made of the two can set each one's level (a voice under loud game sound cannot be brought back out
+ * of one mix). Only when both are heard: with one of them alone, both files keep it.
+ */
+export function splitSound<L extends Pick<ScreenLook, "voice" | "sound">>(look: L, events: Pick<ScreenEvents, "audio">): { screen: L; camera: L } {
+  const heard = heardTracks(look, events);
+  if (heard.voice === null || heard.sound === null) return { screen: look, camera: look };
+  return { screen: { ...look, voice: false }, camera: { ...look, sound: false } };
+}
+
+/**
  * The voice in one channel, which plays in both ears. A microphone on an audio interface comes in two (or more)
  * channels with the voice on the one it is plugged into and the others silent; the voice is made of the channels that
  * carry sound, the average of those that have been within 20 dB of the loudest so far, so a voice on one channel

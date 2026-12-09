@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { TrackReader, VoiceMono, heardTracks, soundTracks, stereoMix, type SoundChunk } from "./screen-sound";
+import { TrackReader, VoiceMono, heardTracks, soundTracks, splitSound, stereoMix, type SoundChunk } from "./screen-sound";
 import { normalizeLook, type ScreenEvents } from "./screen-recording";
 
 const fill = (n: number, v: number) => new Float32Array(n).fill(v);
 
 describe("screen recording sound", () => {
+  it("gives the camera's own file the voice and leaves the played sound with the screen's", () => {
+    const both = { audio: ["mic", "system"] };
+    expect(splitSound({}, both)).toEqual({ screen: { voice: false }, camera: { sound: false } });
+    // one of them alone (not recorded, or switched off) stays in both files: neither file comes out silent
+    expect(splitSound({}, { audio: ["mic"] })).toEqual({ screen: {}, camera: {} });
+    expect(splitSound({ sound: false }, both)).toEqual({ screen: { sound: false }, camera: { sound: false } });
+    expect(splitSound({ voice: false }, both)).toEqual({ screen: { voice: false }, camera: { voice: false } });
+  });
+
   it("finds the voice and the recorded sound among the file's tracks", () => {
     expect(soundTracks({ audio: ["mic", "system"] })).toEqual({ voice: 0, sound: 1 });
     expect(soundTracks({ audio: ["system"] })).toEqual({ voice: null, sound: 0 });

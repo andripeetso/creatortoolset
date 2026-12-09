@@ -184,7 +184,17 @@ export function ExportDialog({
       : setShort(side === "width" ? (ratio >= 1 ? v / ratio : v) : ratio >= 1 ? v : v * ratio);
 
   const heard = heardTracks(look, events);
-  const sound = heard.voice !== null && heard.sound !== null ? "Voice and Mac sound" : heard.voice !== null ? "Voice" : heard.sound !== null ? "Mac sound" : null;
+  // two files of a recording with both: each gets one, so their levels can be set apart later (splitSound)
+  const sound =
+    heard.voice !== null && heard.sound !== null
+      ? separate
+        ? "Mac sound in the video, voice in the camera's file"
+        : "Voice and Mac sound"
+      : heard.voice !== null
+        ? "Voice"
+        : heard.sound !== null
+          ? "Mac sound"
+          : null;
   const bitrate = exportBitrate(size.width, size.height, settings.fps, settings.quality, settings.mbps);
   // variable bit rate: a screen that stands still comes out well under this
   const mb = Math.max(1, Math.round((bitrate * length) / 8 / 1e6));

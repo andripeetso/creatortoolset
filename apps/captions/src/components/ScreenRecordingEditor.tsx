@@ -26,6 +26,7 @@ import {
 } from "@/lib/screen-recording";
 import { exportBitrate, releaseExportBlob, renderScreenVideo } from "@/lib/screen-export";
 import { clearScreenExportError, startScreenExport, stopScreenExport, useScreenExport } from "@/lib/screen-export-jobs";
+import { splitSound } from "@/lib/screen-sound";
 import { currentWorkspace } from "@/lib/current-workspace";
 import { canSaveTransparent, tellRecorder, transparentVideoMade } from "@/lib/mac-record";
 import type { ScreenSource } from "@/lib/screen-source";
@@ -470,12 +471,14 @@ export function ScreenRecordingEditor({
             signal,
             onProgress: (p) => progress(step, p * 100),
           });
-        blob = await render(apart ? { ...curLook, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
+        // two files: the voice goes with the camera's, the played sound stays with the screen's (splitSound)
+        const split = splitSound(curLook, curEvents);
+        blob = await render(apart ? { ...split.screen, camera: { ...cam, layout: "hidden" } } : curLook, out, "Exporting");
         if (signal.aborted) return;
         if (camSize) {
           // never past the camera's own resolution: a 1080p camera at 4K is a bigger file with nothing more in it
           const size = outputSize("source", camSize.width, camSize.height, Math.min(curSettings.short, camSize.width, camSize.height));
-          camera = await render({ ...curLook, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
+          camera = await render({ ...split.camera, camera: { ...cam, layout: "only", zoom: 1, follow: false } }, size, "Exporting camera");
           if (signal.aborted) return;
         }
         if (!a) {
