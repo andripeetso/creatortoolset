@@ -91,7 +91,7 @@ function moveRecording(r: LocalRecording, to: WorkshopProject) {
   undoable(`moved to ${to.name}`, () => tellRecorder(`workspace:${r.id}:${was}`));
 }
 
-/** What a dragged recording carries, so only a recording drops on Move to. */
+/** What a dragged recording carries: without data some engines start no drag of a plain element. */
 const DRAG = "application/x-ct-recording";
 
 const Dot = ({ p }: { p: WorkshopProject }) => <span className={`h-2 w-2 shrink-0 rounded-full ${PROJECT_COLORS[projectColor(p)].dot}`} />;
@@ -180,35 +180,36 @@ export default function ScreenRecorderPage() {
   const [find, setFind] = useState("");
   const [sort, setSort] = useState(() => storedSort(SORT_KEY, SORTS));
 
-  // the window's workspace lists its own recordings; the others are where one moves to
+  // the window's workspace lists its own recordings
   const current = useWorkspace((s) => s.currentProjectId);
   const projects = useWorkspace((s) => s.projects);
   const known = new Set(projects.map((p) => p.id));
   const here = (recordings ?? []).filter((r) => inWorkspace(r, current, known));
   // an app that lists a recording's workspace (null for none) also moves one: an older one lists them all, unmoved
-  const moveTo = recordings?.some((r) => r.workspace !== undefined) ? projects.filter((p) => p.id !== current) : [];
-  const [dragging, setDragging] = useState(false);
+  // every workspace but its own, this one too: one filed under none is filed here so it leaves the others
+  const moves = !!recordings?.some((r) => r.workspace !== undefined);
+  const moveTo = (r: LocalRecording) => (moves ? projects.filter((p) => p.id !== r.workspace) : []);
+  const [dragging, setDragging] = useState<LocalRecording | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const dropOn = (e: DragEvent, p: WorkshopProject) => {
     e.preventDefault();
-    const r = here.find((x) => x.id === e.dataTransfer.getData(DRAG));
-    if (r) moveRecording(r, p);
-    setDragging(false); // the card leaves this list, so its dragend may not come
+    if (dragging) moveRecording(dragging, p);
+    setDragging(null); // the card leaves this list, so its dragend may not come
     setOver(null);
   };
   // a card or row drags onto Move to, which shows while one is dragged
   const drags = (r: LocalRecording) =>
-    moveTo.length === 0
+    moveTo(r).length === 0
       ? {}
       : {
           draggable: true,
           onDragStart: (e: DragEvent) => {
             e.dataTransfer.setData(DRAG, r.id);
             e.dataTransfer.effectAllowed = "move";
-            setDragging(true);
+            setDragging(r);
           },
           onDragEnd: () => {
-            setDragging(false);
+            setDragging(null);
             setOver(null);
           },
         };
@@ -241,7 +242,7 @@ export default function ScreenRecorderPage() {
         <div className="pointer-events-none fixed inset-x-0 top-16 z-50 flex justify-center px-4">
           <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 p-2 shadow-2xl">
             <span className="px-1 text-xs text-zinc-400">Move to</span>
-            {moveTo.map((p) => (
+            {moveTo(dragging).map((p) => (
               <div
                 key={p.id}
                 onDragEnter={() => setOver(p.id)}
@@ -252,7 +253,8 @@ export default function ScreenRecorderPage() {
                 }}
                 onDrop={(e) => dropOn(e, p)}
                 className={cn(
-                  "flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm text-zinc-200",
+                  // its dot takes no drag events, so crossing it does not read as leaving the chip
+                  "flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm text-zinc-200 [&_*]:pointer-events-none",
                   over === p.id ? "border-violet-500 bg-violet-500/15" : "border-zinc-800",
                 )}
               >
@@ -341,7 +343,7 @@ export default function ScreenRecorderPage() {
                         </span>
                         <span className="shrink-0 text-xs tabular-nums text-zinc-500">{duration(r.durationMs)}</span>
                       </Link>
-                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo} />
+                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo(r)} />
                     </div>
                   ))}
                 </div>
@@ -364,7 +366,7 @@ export default function ScreenRecorderPage() {
                           {r.camera ? " · camera" : ""}
                         </div>
                       </Link>
-                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo} />
+                      <RecordingActions r={r} onThrowAway={() => throwAway(r)} streams={streams} moveTo={moveTo(r)} />
                     </div>
                   </div>
                 ))}
