@@ -67,7 +67,7 @@ import type { NleItem, NleTimeline } from "../../src/lib/nle/model";
 import { critiqueVideoFile } from "./critique";
 import { BACKGROUND_KINDS } from "./ended";
 import { enqueueMaterialize, getMaterializeStatus } from "./materialize";
-import { previewFile, previewSize, rendersOf } from "./preview";
+import { facesOf, previewFile, previewSize, rendersOf } from "./preview";
 import { rhythmReport } from "./rhythm";
 import { animationApp } from "./animation-styles";
 import { voiceApp } from "./voice";
@@ -2870,7 +2870,7 @@ editorApp.get("/:id/drafts/:name", async (c) => {
   c.header("ETag", `"rev-${rev}"`);
   const filedRaw = filedAs(r.e.id, name, d.timeline);
   const filed = filedRaw ? enrichPreview(filedRaw, r.user, ownerOf(r.e)) : null;
-  return c.json({ ...d, rev, timeline, size, rhythm, qa: qaOf(d.timeline, others, policy), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed, renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d) });
+  return c.json({ ...d, rev, timeline, size, rhythm, qa: qaOf(d.timeline, others, policy), exportGaps: exportGaps(d.timeline, !!(await gradeOf(ownerOf(r.e), r.e.bundle))), view: draftView(d.timeline, spoken), filed, renders: rendersOf(d.timeline), handCut: handCut(r.e.id, name, d), faces: facesOf(d.timeline) });
 });
 
 /**

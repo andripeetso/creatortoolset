@@ -233,8 +233,8 @@ export const libraryTools: ToolModule = {
     {
       name: "media_update",
       description:
-        'Change a clip\'s title, tags or description. tags is the whole list (a tag left out is removed); description "" removes the user\'s own, so the AI\'s shows again. A-roll and B-roll are sorted by the app, never set here.',
-      inputSchema: { type: "object", properties: { id: str, title: str, tags: { type: "array", items: str }, description: str }, required: ["id"] },
+        'Change a clip\'s title, tags or description. tags is the whole list (a tag left out is removed); description "" removes the user\'s own, so the AI\'s shows again. A-roll and B-roll are sorted by the app, never set here. blur_faces "yes" marks the clip for Face Blur (its blurred copy is made on the user\'s Mac and plays in its place once ready), "no" keeps it as filmed.',
+      inputSchema: { type: "object", properties: { id: str, title: str, tags: { type: "array", items: str }, description: str, blur_faces: { type: "string", enum: ["yes", "no"] } }, required: ["id"] },
     },
     {
       name: "media_add_to_folder",
@@ -622,10 +622,12 @@ export const libraryTools: ToolModule = {
       // by hand, not pick(): "" and [] are answers here (remove my description, no tags)
       const body: Args = {};
       for (const k of ["title", "tags", "description"]) if (a[k] !== undefined && a[k] !== null) body[k] = a[k];
-      if (!Object.keys(body).length) throw new ToolError("Nothing to change: give a title, tags or a description.");
+      const blur = a.blur_faces === "yes" || a.blur_faces === "no" ? a.blur_faces : undefined;
+      if (!Object.keys(body).length && !blur) throw new ToolError("Nothing to change: give a title, tags, a description or blur_faces.");
       const lib = await home(ctx);
-      const d = await clip(ctx, lib, id, "PATCH", body);
-      return { ...pick(d, ["id", "title"]), tags: d.tags ?? [], ...shown(d), link: appLink(lib, id) };
+      if (blur) await ctx.json(`/api/library/${enc(lib)}/assets/${enc(id)}/blur`, "PUT", { blur });
+      const d = await clip(ctx, lib, id, Object.keys(body).length ? "PATCH" : "GET", Object.keys(body).length ? body : undefined);
+      return { ...pick(d, ["id", "title"]), tags: d.tags ?? [], ...shown(d), ...(blur ? { blur_faces: blur } : {}), link: appLink(lib, id) };
     },
     media_add_to_folder: async (a, ctx) => {
       // everything is checked before a folder is made, so a refusal leaves no empty folder behind

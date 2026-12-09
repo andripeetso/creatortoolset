@@ -66,6 +66,9 @@ export function onEvent<K extends EventName>(name: K, listener: (payload: CoreEv
   return () => bus.off(name, safe);
 }
 
+/** Whether anything listens for an event: a plug-in that does the work it asks for is loaded here. */
+export const hears = (name: EventName): boolean => bus.listenerCount(name) > 0;
+
 /** Tell the listeners of one event what happened. Never throws. */
 export function emitEvent<K extends EventName>(name: K, payload: CoreEvents[K]): void {
   bus.emit(name, payload);

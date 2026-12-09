@@ -39,7 +39,7 @@ import { AI_NOTE, type DraftFile, editDir, type EditMeta, gradeOf, markDraft, ow
 import { nextPass, PASS_WORD } from "./passes";
 import { jobFiles } from "./reach";
 import { kindOf } from "../library/routes";
-import { emitEvent } from "../lib/events";
+import { emitEvent, hears } from "../lib/events";
 import { fileSymbolicReviewMap } from "./symbolic";
 import { resolveManifestForDraft } from "./materialize";
 import type { StepContext } from "./worker";
@@ -1590,6 +1590,27 @@ export function markStart(editId: string, variant: string, mark: CutMark): void 
 }
 
 /** The mark a cut is filed with: blurred only when its steps started blurred and it still is (no start known: as filmed). */
+/**
+ * Whose faces a cut shows as filmed, for the assistant (editor_view): each Library picture on the timeline that plays
+ * unblurred, with why (kept as filmed, or marked Blur faces and its copy not made yet), and whether a plug-in that
+ * makes the blurred copies is loaded here.
+ */
+export function facesOf(tl: Timeline): { here: boolean; pictures: number; asFilmed: { asset: string; name: string; waiting: boolean }[] } {
+  const db = libraryDb();
+  const of = db.prepare(`SELECT a.id, a.title, ${SOUND_ONLY_SQL} AS sound FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`);
+  const asFilmed: { asset: string; name: string; waiting: boolean }[] = [];
+  let pictures = 0;
+  for (const [id, src] of Object.entries(tl.sources)) {
+    if (src.file || isLocalSource(src)) continue; // the edit's own files (cards, voices) and clips not in the Library yet
+    const row = of.get(id) as { id: string; title: string; sound: number } | undefined;
+    if (!row || row.sound) continue;
+    pictures++;
+    const f = fileBlur(id);
+    if (f && !(f.blur === "yes" && f.blurredVersionId) && !isBlurred(id)) asFilmed.push({ asset: row.id, name: row.title, waiting: f.blur === "yes" });
+  }
+  return { here: hears("library.version.blur"), pictures, asFilmed };
+}
+
 const markOf = (editId: string, variant: string): { blurred?: true; asFilmed?: true } => {
   const left = editLeaves(editId, variant);
   const start = (libraryDb().prepare("SELECT mark FROM render_marks WHERE edit_id = ? AND variant = ?").get(editId, variant) as { mark: CutMark } | undefined)?.mark;

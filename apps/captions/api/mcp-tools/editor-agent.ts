@@ -509,6 +509,18 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const crit = d?.critique as { ok: boolean; fails: { at?: number; why: string }[] } | undefined;
   if (crit) out.push(`Look at ${draft} (critique): ${crit.ok ? "passed" : "found"}${crit.fails.map((f) => `\n- ${f.at != null ? `${clock(f.at)}: ` : ""}${f.why}`).join("")}`);
   out.push(d?.filed ? `${draft} is in Review.` : `${draft} is not in Review yet.`);
+  // whose faces this cut shows unblurred, and what blurs them here: the cut plays a clip's blurred copy once it has one
+  const faces = d?.faces as { here: boolean; pictures: number; asFilmed: { asset: string; name: string; waiting: boolean }[] } | undefined;
+  if (faces?.pictures) {
+    const list = faces.asFilmed.map((f) => `${JSON.stringify(f.name)} (${f.asset}${f.waiting ? ", marked Blur faces, its blurred copy is not made yet" : ""})`).join(", ");
+    out.push(
+      !faces.asFilmed.length
+        ? `Faces: every clip in ${draft} plays as its face-blurred copy.`
+        : faces.here
+          ? `Faces: ${faces.asFilmed.length} of ${faces.pictures} clips in ${draft} play as filmed, faces not blurred: ${list}. Face Blur is here: media_update with blur_faces "yes" marks a clip, the user's Mac makes its blurred copy, and the cut plays that copy from the next render after it is ready.`
+          : `Faces: ${faces.asFilmed.length} of ${faces.pictures} clips in ${draft} play as filmed, faces not blurred: ${list}. Nothing here blurs faces yet: Face Blur is a plug-in the team makes, which the user downloads in Community on their Mac. When they ask for faces blurred or hidden, tell them that and ask if they want it, before covering a face any other way.`,
+    );
+  }
   const steps = (e.stepDefs ?? []).map(formatStepDef);
   const on = (e.steps ?? []).map((s) => s.id);
   out.push(steps.length ? `Post-processing steps: ${steps.join(", ")}. On for this edit: ${on.join(", ") || "none"}. A step is "not turned on" when its switch is off in Settings → AI Editor (editor_step_use turns it on) or its plug-in is not loaded here.` : "Post-processing steps: none on this server or the user's computers yet. Face refinement and Voice (cleans and levels the voice) are plug-ins the team makes: the user downloads one in Community, with the Mac app on This Mac, and switches it on when the Mac app asks. Tell them that rather than saying it cannot be done.");

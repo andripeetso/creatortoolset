@@ -1218,6 +1218,13 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     expect(own).not.toContain("swapped the clip"); // an AI's own note on the user's account is not their instruction
     expect(theirs).toContain('- a1 at 0:50.00 ("admin"): "AI: swapped the clip"');
 
+    // faces shown as filmed, and what blurs them here
+    (draft as { faces?: unknown }).faces = { here: false, pictures: 2, asFilmed: [{ asset: "ast-aisle", name: "Store aisle", waiting: false }] };
+    const { view: unblurred } = (await editorAgentTools.handlers.editor_view!({ edit: EDIT }, ctx)) as { view: string };
+    expect(unblurred).toContain('Faces: 1 of 2 clips in v1 play as filmed, faces not blurred: "Store aisle" (ast-aisle). Nothing here blurs faces yet');
+    (draft as { faces?: unknown }).faces = { here: true, pictures: 2, asFilmed: [{ asset: "ast-aisle", name: "Store aisle", waiting: true }] };
+    expect(((await editorAgentTools.handlers.editor_view!({ edit: EDIT }, ctx)) as { view: string }).view).toMatch(/its blurred copy is not made yet\)\. Face Blur is here: media_update with blur_faces "yes"/);
+
     // edits made by hand in Review, and a comment left open on an earlier version, still reach the next version
     (edit.previews.v1 as { n: number }).n = 3;
     reviewComments.splice(0, reviewComments.length,

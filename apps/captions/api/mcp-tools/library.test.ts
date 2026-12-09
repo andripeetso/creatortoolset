@@ -336,8 +336,11 @@ describe("media_update", () => {
 
   it("has no roll to set, refuses a call with nothing to change, and leaves a source's clip alone", async () => {
     const listed = ((await (await app.request("/api/mcp", { method: "POST", ...json({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: key }) })).json()) as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> } }).result.tools;
-    expect(Object.keys(listed.find((t) => t.name === "media_update")!.inputSchema.properties)).toEqual(["id", "title", "tags", "description"]);
-    expect(await tool(key, "media_update", { id: "clip-broll", roll: "a" })).toMatchObject({ error: true, text: "Nothing to change: give a title, tags or a description." });
+    expect(Object.keys(listed.find((t) => t.name === "media_update")!.inputSchema.properties)).toEqual(["id", "title", "tags", "description", "blur_faces"]);
+    expect(await tool(key, "media_update", { id: "clip-broll", roll: "a" })).toMatchObject({ error: true, text: "Nothing to change: give a title, tags, a description or blur_faces." });
+    // blur_faces alone marks the clip for Face Blur
+    expect((await tool(key, "media_update", { id: "clip-broll", blur_faces: "yes" })).value).toMatchObject({ id: "clip-broll", blur_faces: "yes" });
+    expect((libraryDb().prepare("SELECT blur FROM assets WHERE id = 'clip-broll'").get() as { blur: string }).blur).toBe("yes");
     expect(rollOf("clip-broll").roll).toBe("b");
     expect(await tool(key, "media_update", { id: "clip-nico", title: "Mine now" })).toMatchObject({ error: true, text: "Not found, or not this account's." });
     const ext = ((await tool(key, "media_search", { q: "archive" })).value.files as Array<{ id: string }>)[0]!.id;

@@ -1127,7 +1127,7 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
   });
 
   it("editLeaves never blocks while unblurred (marks asFilmed and queues blur in background) and marks blurred once rendered", async () => {
-    const { editLeaves } = await import("./preview");
+    const { editLeaves, facesOf } = await import("./preview");
     const db = libraryDb();
     db.exec(`
       INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at)
@@ -1139,12 +1139,16 @@ describe("WS-13: Edj v2 parity, keyframes, transitions, compositing, and chunkin
     `);
     const e = (await createEdit("mem-a", { name: "Blur Gate Test", sources: ["ver_blur_gate"] }))!;
     expect(editLeaves(e.id, "v1")).toEqual({ ok: true, mark: "asFilmed" });
+    // the assistant is told which clip shows faces as filmed, and that its blurred copy is still to come
+    const tlOf = { sources: { ver_blur_gate: { name: "Private Face" } } } as never;
+    expect(facesOf(tlOf)).toMatchObject({ pictures: 1, asFilmed: [{ asset: "ast_blur_gate", name: "Private Face", waiting: true }] });
     // Once a blurred render exists for the clip, editLeaves marks the cut as blurred
     db.exec(`
       INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, blurred_of, state, created_by, created_at)
         VALUES ('ver_blur_done', 'ast_blur_gate', 2, 'k_blur_done', 100, 'sha_blur_done', 'sha_blur', 'ready', 'mem-a', 1);
     `);
     expect(editLeaves(e.id, "v1")).toEqual({ ok: true, mark: "blurred" });
+    expect(facesOf(tlOf).asFilmed).toEqual([]);
   });
 
   it("runs deterministic analyzeAudioQc before fileInReview on direct renders (bypassing critiqueStep) and surfaces SFX_SPIKE/CLIPPING (REM-20)", async () => {
