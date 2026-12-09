@@ -8,7 +8,8 @@ import { JobAiPicker, JobAiSwitcher } from "./JobAiPicker";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const { toastError, saveOwnMock, saveWorkspaceMock, providersMock } = vi.hoisted(() => ({
+const { toastError, saveOwnMock, saveWorkspaceMock, providersMock, keysMock } = vi.hoisted(() => ({
+  keysMock: { list: [] as { env: string; set: boolean }[] },
   toastError: vi.fn(),
   saveOwnMock: vi.fn(),
   saveWorkspaceMock: vi.fn(),
@@ -32,6 +33,11 @@ vi.mock("@/lib/providers", async (orig) => {
     saveWorkspace: saveWorkspaceMock,
   };
 });
+
+vi.mock("./MyKeysSection", async (orig) => ({
+  ...(await orig<typeof import("./MyKeysSection")>()),
+  useMyKeys: () => ({ data: keysMock.list }),
+}));
 
 // cmdk calls scrollIntoView on items when opening
 if (!HTMLElement.prototype.scrollIntoView) {
@@ -71,6 +77,7 @@ afterEach(() => {
   act(() => root?.unmount());
   root = undefined;
   document.body.innerHTML = "";
+  keysMock.list = [];
   toastError.mockReset();
   saveOwnMock.mockReset();
   saveWorkspaceMock.mockReset();
@@ -156,6 +163,25 @@ describe("JobAiPicker on the person's own key", () => {
     await act(async () => root!.render(picker(true)));
     expect(trigger().textContent).toContain("Anthropic API");
     expect(trigger().textContent).toContain("Your own key");
+    // the key takes no thinking level: a press there must not move the job off it
+    await act(async () => trigger().click());
+    const high = Array.from(document.body.querySelectorAll("button")).find((b) => b.textContent?.includes("High"))!;
+    expect(high.disabled).toBe(true);
+  });
+
+  it("the inline switcher shows a job on the key as that, and a pick there takes the job off the key", async () => {
+    const own = mkSettings({ keyJobs: ["captions"] });
+    providersMock.data = { ...mkView(mkSettings(), false), using: "own", own, models: { "sam:claude-1": ["claude-sonnet-4-6", "claude-opus-4-6"] } } as unknown as ProvidersView;
+    keysMock.list = [{ env: "ANTHROPIC_API_KEY", set: true }];
+    useAuth.setState({ required: true, me: { username: "sam", role: "member", cloud: false, off: [] } });
+    saveOwnMock.mockResolvedValueOnce(providersMock.data);
+    const host = await render(<JobAiSwitcher job="captions" label="Caption AI" />);
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Caption AI"]')!;
+    expect(trigger.textContent).toContain("Anthropic API");
+    await act(async () => trigger.click());
+    const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) => el.textContent?.includes("Claude Opus 4.6"))!;
+    await act(async () => item.click());
+    expect(saveOwnMock).toHaveBeenCalledWith(expect.objectContaining({ keyJobs: [], jobs: { captions: expect.objectContaining({ instance: "claude-1", model: "claude-opus-4-6" }) } }));
   });
 });
 

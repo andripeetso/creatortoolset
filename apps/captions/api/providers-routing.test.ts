@@ -143,7 +143,7 @@ describe("chat-picked model scope", () => {
     expect(aiFor({ username: "alex", role: "admin" }, "editor", "AI Editor").mac?.provider?.instance).toBe("claude_own");
   });
 
-  it("serveAi routes both text and preferKey vision calls through edit.ai instead of Settings default or an Anthropic API key", async () => {
+  it("serveAi routes both text and vision calls through edit.ai instead of Settings default or an Anthropic API key", async () => {
     const { Hono } = await import("hono");
     const { aiScope } = await import("./ai-complete");
     const { relayRoutes } = await import("./lib/mac-claude");
@@ -172,7 +172,7 @@ describe("chat-picked model scope", () => {
     expect(textProv).toMatchObject({ instance: "ag_alex", driver: "antigravity", model: "gemini-4-neon" });
 
     const [visionRes, visionProv] = await Promise.all([
-      serveAi(job, { system: "s", user: "u", job: "analyzer", images: [{ jpegBase64: "AA==" }], preferKey: true }),
+      serveAi(job, { system: "s", user: "u", job: "analyzer", images: [{ jpegBase64: "AA==" }] }),
       answerNext(),
     ]);
     expect(visionRes).toMatchObject({ text: "ok", provider: "ag_alex", mac: true });

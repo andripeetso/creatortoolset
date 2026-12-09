@@ -58,11 +58,12 @@ export function captionsComputer(user: AuthVars["user"], languages?: string[], u
 
 /**
  * Why nothing writes `user`'s Video Notes and Content Analyzer transcripts, or null: their Deepgram key does, and with
- * no key a speech model on their own computers (transcribeWav takes that road by itself; speechFor "transcripts").
+ * no key a speech model on their own computers that hears `languages`, the ones transcribeWav is then given (it takes
+ * that road by itself; speechFor "transcripts").
  */
-export const wavBlock = (user: AuthVars["user"]): string | null => {
+export const wavBlock = (user: AuthVars["user"], languages?: string[]): string | null => {
   const block = cloudTranscribeBlock(user);
-  return block && captionsComputer(user, undefined, "transcripts") ? null : block;
+  return block && captionsComputer(user, languages, "transcripts") ? null : block;
 };
 
 /** What `owner`'s words are rewritten to, in what an engine wrote (speechCorrector): once, where its answer comes back. */
@@ -88,7 +89,7 @@ async function wordsFromComputer(
   const file = path.join(scratch, `${what}-${randomUUID()}.wav`);
   await writeFile(file, new Uint8Array(audio));
   try {
-    const r = await transcribeOnComputer(owner, pc.model, pc.languages, file, // a transcript nobody watches being made waits for a computer, as the Media Library's do
+    const r = await transcribeOnComputer(owner, pc.model, pc.languages, file, // a transcript nobody watches being made has no time limit; with none of their computers on it fails at once (ComputerOff)
       what === "editor" ? EDITOR_LIMITS : what === "captions" ? CAPTION_LIMITS : {}, termsOf(readVoicePrefs(owner).words));
     return fixWords(r, owner);
   } catch (e) {

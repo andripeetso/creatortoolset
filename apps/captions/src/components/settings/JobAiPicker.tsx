@@ -24,6 +24,7 @@ import {
   useProviders,
 } from "@/lib/providers";
 import { ProviderLogo } from "./ProviderLogos";
+import { ownKeySet, useMyKeys } from "./MyKeysSection";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
@@ -274,7 +275,7 @@ export function JobAiPicker({
             <button
               key={e}
               type="button"
-              disabled={!cur.instance}
+              disabled={!cur.instance || onKey}
               onClick={() => pick({ instance: cur.instance, model: cur.model, effort: e })}
               className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-40"
             >
@@ -311,6 +312,7 @@ export function JobAiSwitcher({
   const me = useAuth((s) => s.me);
   const providers = useProviders();
   const [saving, setSaving] = useState(false);
+  const { data: myKeys } = useMyKeys();
   const view = providers.data;
   if (!view || !me) return null;
 
@@ -328,7 +330,8 @@ export function JobAiSwitcher({
     const jobs = { ...editing.jobs };
     if (nextSel) jobs[job] = nextSel;
     else delete jobs[job];
-    const nextSettings: ProviderSettings = { ...editing, jobs };
+    // a pick here takes the job off the person's own key (Settings → Providers → AI by job), which answers ahead of it
+    const nextSettings: ProviderSettings = { ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== job) };
     const optimistic: ProvidersView = toOwn
       ? { ...view, own: nextSettings, using: nextSettings.instances.length ? "own" : view.using }
       : { ...view, workspace: view.workspace ? { ...view.workspace, settings: nextSettings } : view.workspace };
@@ -367,6 +370,8 @@ export function JobAiSwitcher({
       listModels={(i) => modelsOf(view, i)}
       checkOf={(i) => view.checks[`${scope}:${i.id}`]}
       deviceNameOf={(i) => view.devices.find((d) => d.id === i.device)?.name}
+      // the job on their own key shows as that: it answers ahead of the pick below until another AI is picked here
+      ownKey={toOwn && editing.keyJobs?.includes(job) && ownKeySet(myKeys, "ANTHROPIC_API_KEY") ? { on: true, pick: () => {} } : undefined}
       onChange={(next) => void apply(next)}
     />
   );

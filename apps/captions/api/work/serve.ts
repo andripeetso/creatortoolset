@@ -51,7 +51,7 @@ const routeFor = (actor: string, label = "Editor", own?: EditMeta["ai"]) => aiFo
 const effortOf = (e: unknown): Effort | undefined => (typeof e === "string" && (EFFORTS as readonly string[]).includes(e) ? (e as Effort) : undefined);
 
 /**
- * One AI call of a computer's step: `{ system, user, job?, label?, retries?, images?, background?, preferKey?, maxEffort? }`. The
+ * One AI call of a computer's step: `{ system, user, job?, label?, retries?, images?, background?, maxEffort? }`. The
  * text comes back unparsed (`{ text, provider, mac }`, the computer parses), or the error it threw (`{ error }`,
  * ai-complete.ts aiErrorJson), a refusal too (the job's account no longer sees the edit): the route sends it as is.
  */
@@ -70,7 +70,6 @@ export async function serveAi(job: JobRow, body: unknown, signal?: AbortSignal):
         job: use,
         ...(edit.ai ? { ai: edit.ai } : {}),
         ...(b.background === true ? { background: true } : {}),
-        ...(b.preferKey === true ? { preferKey: true } : {}),
         ...(maxEffort ? { maxEffort } : {}),
       });
       return { text: r.value, provider: r.provider, mac: r.provider !== "anthropic" };

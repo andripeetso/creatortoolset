@@ -10,7 +10,6 @@ vi.mock("../ai-complete", async (real) => {
   return {
     ...m,
     aiFor: vi.fn(m.aiFor),
-    chosenKey: vi.fn(m.chosenKey),
     completeWithFallback: vi.fn(m.completeWithFallback),
   };
 });
@@ -32,7 +31,7 @@ const { saveDescribed } = await import("./describe");
 const { LEARN_LABEL, learnAll, learnSoon, learnTag } = await import("./learn");
 const { fileSaved } = await import("./routes");
 const { searchApp } = await import("./search");
-const { aiFor, completeWithFallback, chosenKey } = await import("../ai-complete");
+const { aiFor, completeWithFallback } = await import("../ai-complete");
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -80,7 +79,6 @@ beforeEach(() => {
   d.prepare("DELETE FROM asset_versions").run();
   d.prepare("DELETE FROM assets").run();
   vi.clearAllMocks();
-  vi.mocked(chosenKey).mockReturnValue(null);
 });
 
 describe("visual-only library tag learning", () => {
@@ -140,7 +138,7 @@ describe("visual-only library tag learning", () => {
     ]);
   });
 
-  it("passes { maxEffort: 'low' } to aiFor and 'low' to chosenKey", async () => {
+  it("passes { maxEffort: 'low' } to aiFor, which carries it to the person's own key too", async () => {
     const d = libraryDb();
     seedAsset("lib_vis", "vid-1", "video", "Gym clip", "A gymnast landing on a mat.");
     d.prepare("INSERT INTO asset_tags (asset_id, tag, source) VALUES ('vid-1', 'landing', 'user')").run();
@@ -151,7 +149,6 @@ describe("visual-only library tag learning", () => {
     );
 
     expect(await learnTag(d, "lib_vis", "landing", "local")).toBe(true);
-    expect(vi.mocked(chosenKey)).toHaveBeenCalledWith("local", "library", LEARN_LABEL, "low");
     expect(vi.mocked(aiFor)).toHaveBeenCalledWith(expect.anything(), "library", LEARN_LABEL, undefined, { maxEffort: "low" });
   });
 

@@ -757,8 +757,9 @@ async function processClip(id: string, user: SessionUser, opts?: { force?: boole
   await jobPersist(meta);
   // no key: a speech model on the person's own computers writes it (wavBlock), else a server on its owner's computer
   // transcribes by itself (lib/device-transcribe.ts); a lock stays a lock
-  const onDevice = userMayCloudTranscribe(user) && !!wavBlock(user) && deviceTranscribes();
-  const sound = savedWords.length ? null : onDevice ? "device" : wavBlock(user) ? null : "wav";
+  const blocked = wavBlock(user, await videoLanguages(user.username, meta.projectId));
+  const onDevice = userMayCloudTranscribe(user) && !!blocked && deviceTranscribes();
+  const sound = savedWords.length ? null : onDevice ? "device" : blocked ? null : "wav";
   try {
     await startTask<NoteInput, NoteMade>(NOTES_TASK, id, meta.owner ?? user.username, meta.projectId ?? null, { sound });
   } catch (e) {
@@ -797,7 +798,8 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean, existingW
   const signal = stopSignal(id);
   let stopCrawl = () => {};
   try {
-    const onDevice = userMayCloudTranscribe(user) && !!wavBlock(user) && deviceTranscribes();
+    const languages = await videoLanguages(user.username, meta.projectId);
+    const onDevice = userMayCloudTranscribe(user) && !!wavBlock(user, languages) && deviceTranscribes();
     let words: Word[] = existingWords?.length ? existingWords : [];
     if (!words.length && heard) {
       meta.step = "transcribe";
@@ -806,7 +808,7 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean, existingW
       stopCrawl = crawlProgress(meta, 0.72);
       const result = onDevice
         ? await transcribeOnDevice(wavPath(id), id)
-        : await transcribeWav(await readFile(wavPath(id)), user, { languages: await videoLanguages(user.username, meta.projectId), label: "Video Notes: transcripts" });
+        : await transcribeWav(await readFile(wavPath(id)), user, { languages, label: "Video Notes: transcripts" });
       stopCrawl();
       await rm(wavPath(id), { force: true }).catch(() => {});
       if ("error" in result) throw new Error(result.error);

@@ -335,3 +335,33 @@ describe("Download and Remove", () => {
     await expect(transcribeOnComputer("ana", "parakeet-tdt-0.6b-v3", ["en"], "x.wav", EDITOR_LIMITS)).rejects.toBeInstanceOf(ComputerOff);
   });
 });
+
+describe("with no Deepgram key", () => {
+  it("a Video Note's or an Analyzer post's sound is written by the person's own computers; with none on, it says so", async () => {
+    const { transcribeWav, wavBlock } = await import("../transcribe");
+    createUser("bo", "password1");
+    const bo = { username: "bo", role: "member" as const, cloud: true, off: [] };
+    const box = pairDevice("bo", "Bo's PC");
+    setDeviceKinds(box.device.id, [TRANSCRIBE_KIND]);
+    setDeviceStt(box.device.id, { want: [], held: ["whisper-large-v3-turbo"], getting: [], claimed: true });
+    const sound = new TextEncoder().encode("RIFF-tiny");
+    // it has a model, so nothing is skipped for a key; it has not come on yet, so the transcript says why it failed
+    expect(wavBlock(bo, ["et"])).toBeNull();
+    expect(await transcribeWav(sound, bo, { languages: ["et"] })).toEqual({ error: "Your computers are off", reason: "unavailable" });
+    // on: it is handed the sound, and its words come back
+    await report(box.token, { os: "linux", cpus: 8, memGb: 16, freeGb: 8 });
+    await claim(box.token, ["whisper-large-v3-turbo"]);
+    const done = transcribeWav(sound, bo, { languages: ["et"] });
+    const got = await vi.waitFor(async () => {
+      const j = (await claim(box.token, ["whisper-large-v3-turbo"])).job;
+      if (!j) throw new Error("not handed yet");
+      return j;
+    });
+    expect((await app.request(`/api/devices/relay/transcribe/${got.id}`, json({ words: [{ text: "tere", start: 0, end: 0.4 }], language: "et" }, as(box.token)))).status).toBe(200);
+    expect(await done).toEqual({ words: [{ text: "tere", start: 0, end: 0.4 }], language: "et" });
+    // a language none of its models hears: the key is asked for, as before (a model that hears English only)
+    setDeviceStt(box.device.id, { want: [], held: ["whisper-small.en"], getting: [], claimed: true });
+    expect(wavBlock(bo, ["et"])).toBeTruthy();
+    expect(wavBlock(bo, ["en"])).toBeNull();
+  });
+});

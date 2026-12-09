@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { LOOK_LEVELS, MADE_KINDS, WATCH_MODELS, type LibraryEstimate, type LibraryMade, type MadeKind, type LibraryProgress, type LibraryStage, type LibraryStatus, type LibraryStep, type LibraryStepEstimate, type LibraryStepRoute } from "../../contracts/library";
-import { aiFor, chosenKey } from "../ai-complete";
+import { aiFor } from "../ai-complete";
 import { BACKGROUND_SLOTS, macUsageSince } from "../lib/mac-claude";
 import { libraryDb, libraryLookLevel, librarySetting } from "./db";
 import { DESCRIBE_LABEL, whoFor } from "./describe";
@@ -224,12 +224,12 @@ type Route = { route: LibraryStepRoute; missing?: string };
 export function routesOf(libraryId: string, username: string, all = false): Record<LibraryStep, Route> {
   let describe: Route = { route: "off" };
   if (all || librarySetting(libraryId, "describe")) {
-    const r = chosenKey(username, "library", DESCRIBE_LABEL) ?? aiFor(whoFor(username), "library", DESCRIBE_LABEL);
+    const r = aiFor(whoFor(username), "library", DESCRIBE_LABEL);
     describe = r.off ? { route: "none", missing: r.off } : r.only?.includes("mac") ? { route: "provider" } : { route: r.bill ? "budget" : "api" };
   }
   let look: Route = { route: "off" };
   if (all || librarySetting(libraryId, "look")) {
-    const r = chosenKey(username, "library", LOOK_LABEL) ?? aiFor(whoFor(username), "library", LOOK_LABEL);
+    const r = aiFor(whoFor(username), "library", LOOK_LABEL);
     look = r.off ? { route: "none", missing: r.off } : r.only?.includes("mac") ? { route: "provider" } : { route: r.bill ? "budget" : "api" };
   }
   let transcript: Route;

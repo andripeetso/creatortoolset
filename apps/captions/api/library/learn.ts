@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { aiFor, completeWithFallback, chosenKey } from "../ai-complete";
+import { aiFor, completeWithFallback } from "../ai-complete";
 import { emitEvent } from "../lib/events";
 import { parseJsonObject } from "../lib/instagram/vision";
 import { workspaceContext } from "../lib/workshop/context";
@@ -37,7 +37,7 @@ const SHOWS = `COALESCE(
 
 /** The person's route for these calls (their own key where they switched descriptions to it, as describing goes), or null when they have no AI. */
 function routeFor(actor: string) {
-  const r = chosenKey(actor, "library", LEARN_LABEL, "low") || aiFor(whoFor(actor), "library", LEARN_LABEL, undefined, { maxEffort: "low" });
+  const r = aiFor(whoFor(actor), "library", LEARN_LABEL, undefined, { maxEffort: "low" });
   if (r.off) return null;
   return r.only?.includes("mac") ? { ...r, mac: { ...r.mac, background: true } } : r;
 }

@@ -354,7 +354,7 @@ async function writeLines(db: DatabaseSync, versionId: string, actor: string, ke
     let value: Record<string, RatedLine>;
     try {
       if (failed) throw failed.e;
-      ({ value } = await completeVisionWithFallback(system, user, batch.map((sh) => ({ jpegBase64: sh.jpeg })), undefined, parse, who, { label: LOOK_LABEL, background: true, preferKey: true, job: "library" }));
+      ({ value } = await completeVisionWithFallback(system, user, batch.map((sh) => ({ jpegBase64: sh.jpeg })), undefined, parse, who, { label: LOOK_LABEL, background: true, job: "library" }));
     } finally {
       back();
     }

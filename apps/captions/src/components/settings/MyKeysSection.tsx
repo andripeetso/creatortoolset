@@ -12,6 +12,8 @@ async function json<T>(res: Response): Promise<T> {
 export const getMyKeys = () => fetch("/api/my-keys").then((r) => json<MyKeyView[]>(r));
 /** The person's keys as the server lists them (set or not, the last 4 characters, never a key): the saved copy at once. */
 export const useMyKeys = () => useCachedLoad<MyKeyView[]>("/api/my-keys", getMyKeys, { own: true });
+/** Whether the person added `env` themselves (never the server's or a team's): what a job switched to their own key runs on. */
+export const ownKeySet = (keys: MyKeyView[] | null | undefined, env: MyKeyEnv): boolean => Array.isArray(keys) && keys.some((k) => k.env === env && k.set);
 export const saveMyKey = (name: MyKeyEnv, value: string | null) =>
   fetch(`/api/my-keys/${name}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value }) }).then((r) => json(r));
 

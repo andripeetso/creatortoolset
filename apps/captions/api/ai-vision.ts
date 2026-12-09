@@ -10,7 +10,6 @@ import {
   classifyHttpError,
   completeWithFallback,
   contentFromAnthropic,
-  chosenKey,
   onApiKey,
   parseAnswer,
   readBody,
@@ -49,11 +48,10 @@ export async function completeVisionWithFallback<T>(
   who: Who,
   /**
    * `label`: what the usage tally counts it as. `background`: nobody waits on it, so it queues behind what a person does.
-   * `preferKey`: the account's own Anthropic key first, where the person switched this job to it (chosenKey: bulk work, many at once, where a provider runs two).
    * `job`: whose provider answers (the Analyzer's unless said: the AI Editor's cards run as "editor").
-   * `ai`: an explicit model selection (e.g. from a chat or edit), overriding preferKey and default job routing.
+   * `ai`: an explicit model selection (e.g. from a chat or edit), overriding the job's own routing (aiFor).
    */
-  opts: { label?: string; background?: boolean; preferKey?: boolean; job?: JobId; ai?: Selection; maxEffort?: Effort } = {},
+  opts: { label?: string; background?: boolean; job?: JobId; ai?: Selection; maxEffort?: Effort } = {},
 ): Promise<{ value: T; provider: string }> {
   if (!images.length) throw new AiProviderError("No image to analyze", "FAILED", false);
   // on a computer: the server reads the pictures on the job's own route (work/serve.ts); the answer is parsed here
@@ -65,7 +63,6 @@ export async function completeVisionWithFallback<T>(
       job: opts.job ?? "analyzer",
       label: opts.label,
       ...(opts.background ? { background: true } : {}),
-      ...(opts.preferKey ? { preferKey: true } : {}),
       ...(opts.maxEffort ? { maxEffort: opts.maxEffort } : {}),
     });
     return { value: parseAnswer(r.mac ? "mac" : "anthropic", r.text, parse), provider: r.provider };
@@ -75,9 +72,7 @@ export async function completeVisionWithFallback<T>(
   const job = opts.job ?? "analyzer";
   const own = opts.ai ?? aiScope.getStore();
   const apiCeiling = opts.maxEffort ?? (job === "editor" ? "high" : undefined);
-  const picked =
-    (!own && opts.preferKey && name && chosenKey(name, job, label, apiCeiling)) ||
-    aiFor(who, job, label, own, opts.maxEffort ? { maxEffort: opts.maxEffort } : undefined);
+  const picked = aiFor(who, job, label, own, opts.maxEffort ? { maxEffort: opts.maxEffort } : undefined);
   // a local model answers text only: pictures go to the account's own Anthropic key when it has one, never to the local address
   const route = picked.localModel
     ? (name && onApiKey(name, job, label, apiCeiling)) || { only: [], off: "A local model answers text only. To read pictures, connect your AI in Settings → Providers or add your Anthropic key in Settings → API keys" }

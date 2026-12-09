@@ -1,6 +1,6 @@
 import { hostsProxies, MADE_KINDS, SOUNDS, WATCH_MODELS, type LibraryMade, type LibraryUnreadable, type MadeKind } from "../../contracts/library";
 import { DRIVERS } from "../../contracts/providers";
-import { aiFor, anthropicParams, chosenKey } from "../ai-complete";
+import { aiFor, anthropicParams } from "../ai-complete";
 import { PICTURE_MODEL } from "../lib/device-picture";
 import { deviceOf, isOnline, listDevices } from "../lib/devices";
 import { serverKind } from "../lib/env";
@@ -247,7 +247,7 @@ export function engineOf(libraryId: string, kind: MadeKind, username: string): P
       case "describe":
       case "look": {
         const label = kind === "look" ? LOOK_LABEL : DESCRIBE_LABEL;
-        const r = chosenKey(username, "library", label) ?? aiFor(whoFor(username), "library", label);
+        const r = aiFor(whoFor(username), "library", label);
         if (r.off) return {};
         const p = r.mac?.provider;
         if (p) return { engine: [DRIVERS.find((d) => d.id === p.driver)?.label ?? p.driver, p.model].filter(Boolean).join(" "), where: "the AI provider sign-in" };

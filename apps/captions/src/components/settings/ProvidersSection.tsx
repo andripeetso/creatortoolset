@@ -31,7 +31,7 @@ import { DriverMark, PROVIDER_ROW, ProviderInstanceCard, providerStatus, withIns
 import { isLocalCli, LocalAiRows, localInstall, localInstallProgress, localRemoveProgram, localSignIn, useLocalAi } from "./AiSetup";
 import { LocalModelRow } from "./LocalModelRow";
 import { YourPlan } from "./UsageSection";
-import { useMyKeys } from "./MyKeysSection";
+import { ownKeySet, useMyKeys } from "./MyKeysSection";
 import { InUse } from "./kit-controls";
 import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, Row, Section, markSave, saveFailed, Status, StatusDot } from "./ui";
 import type { SearchRowId } from "./search";
@@ -71,7 +71,7 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const providers = useProviders();
   // their own Anthropic key (never the server's): once added, a job can be switched to it in AI by job
   const { data: myKeys } = useMyKeys();
-  const ownAnthropicKey = Array.isArray(myKeys) && myKeys.some((k) => k.env === "ANTHROPIC_API_KEY" && k.set);
+  const ownAnthropicKey = ownKeySet(myKeys, "ANTHROPIC_API_KEY");
   // the change being saved, shown at once: a read that lands meanwhile never puts the old set back
   const [pending, setPending] = useState<ProvidersView | null>(null);
   const saves = useRef(0);
@@ -323,6 +323,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
     }
   };
   const save = (next: ProviderSettings) => markSave(saveSet(next)).catch((e) => saveFailed(msg(e)));
+  // A job on the person's own key is kept in their own set (it is what answers them): an admin on the team's set gets
+  // a copy of it as their own, as a Descriptions pick does (Media Library → Models).
+  const saveMine = (next: ProviderSettings) => (toOwn ? save(next) : markSave(saveOwn(next).then(setView)).catch((e) => saveFailed(msg(e))));
 
   // Changes one AI's fields and saves. The Default shows the AI's model and thinking level while it is the Default.
   const patch = (inst: ProviderInstance, p: Partial<ProviderInstance>) => {
@@ -670,9 +673,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   fallback={shown.default}
                   set={shown}
                   ownKey={
-                    // their own set only (its keyJobs is what answers them), and never Content Workshop, which has no API-key path
-                    toOwn && editing && ownAnthropicKey && j.id !== "workshop"
-                      ? { on: !!editing.keyJobs?.includes(j.id), pick: () => void save({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
+                    // once they added their own key, and never Content Workshop, which has no API-key path
+                    editing && ownAnthropicKey && j.id !== "workshop"
+                      ? { on: toOwn && !!editing.keyJobs?.includes(j.id), pick: () => void saveMine({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
                       : undefined
                   }
                   disabled={!editing}

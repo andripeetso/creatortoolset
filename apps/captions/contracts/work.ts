@@ -27,7 +27,6 @@ export interface WorkAiReq {
   retries?: number;
   images?: { jpegBase64: string }[];
   background?: boolean;
-  preferKey?: boolean;
   maxEffort?: Effort;
 }
 

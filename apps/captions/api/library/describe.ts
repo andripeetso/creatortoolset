@@ -255,7 +255,7 @@ export async function describeFromLines(db: DatabaseSync, versionId: string, act
   if (!all.length && !segments.length && !was?.text) return false;
   if (!actor) throw new NeedsKey("No one to run this as: queue it again from the library");
   // their own Anthropic key where they switched descriptions to it, as the description from frames goes (describeVersion)
-  const route = chosenKey(actor, "library", DESCRIBE_LABEL) || aiFor(whoFor(actor), "library", DESCRIBE_LABEL);
+  const route = aiFor(whoFor(actor), "library", DESCRIBE_LABEL);
   if (route.off) throw new NeedsKey(route.off);
   const onMac = !!route.only?.includes("mac");
   const lines = all.length <= SHOTS_READ ? all : Array.from({ length: SHOTS_READ }, (_, k) => all[Math.floor((k * all.length) / SHOTS_READ)]!);
@@ -384,7 +384,7 @@ export function describeSlot(actor: string | null): (() => void) | null {
 
 /**
  * Describes one version as its job's actor: the route first (no frame is cut without one), then the frames and the AI.
- * Their own Anthropic key goes first where they switched descriptions to it (preferKey: bulk work runs many at once on it).
+ * Their own Anthropic key goes first where they switched descriptions to it (aiFor: bulk work runs many at once on it).
  */
 /** `made`: stills already made (a file indexed on a Mac, on-mac.ts): used as they are, and left for the caller to delete. */
 export async function describeVersion(db: DatabaseSync, versionId: string, src: string, duration: number, actor: string | null, scratch: string, made?: string[]): Promise<void> {
@@ -412,7 +412,7 @@ export async function describeVersion(db: DatabaseSync, versionId: string, src: 
       ...(segments.length ? { transcript: transcriptExcerpt(segments) } : {}),
       tags: tagsOf(db, versionId),
     });
-    const { value, provider } = await completeVisionWithFallback(system, user, images, undefined, parseDescribe, who, { label: DESCRIBE_LABEL, background: true, preferKey: true, job: "library" });
+    const { value, provider } = await completeVisionWithFallback(system, user, images, undefined, parseDescribe, who, { label: DESCRIBE_LABEL, background: true, job: "library" });
     // the stamp of the text this call sent: the workspace may have changed while the AI answered
     saveDescribed(db, versionId, value, provider, stampOf(workspace, DESCRIBE_VERSION));
     if (value.turn) await turnVersion(db, versionId, base + value.turn);

@@ -349,6 +349,10 @@ describe("onApiKey: the Descriptions model on the person's own Anthropic key", (
     // the switch with no key left: nothing, so the connected AI answers
     saveMyKey("alex", "ANTHROPIC_API_KEY", null);
     expect(chosenKey("alex", "library", "Media Library describe")).toBeNull();
+    // nor the server's key, which onApiKey would hand an admin: the switch is for their own key only
+    process.env.ANTHROPIC_API_KEY = "server-anthropic-key";
+    expect(chosenKey("alex", "analyzer", "Idea board")).toBeNull();
+    delete process.env.ANTHROPIC_API_KEY;
     await saveSettings(set, "alex");
   });
 });

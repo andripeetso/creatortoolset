@@ -4,7 +4,7 @@ import { LIBRARY_WORDS, WATCH_MODELS, levelOf, watchModelOf, type AnalysisLevel,
 import { STT_MODELS, runsOn } from "@contracts/voice";
 import { Button } from "@/components/ui/button";
 import { Card, Row, Status, saveFailed } from "@/components/settings/ui";
-import { useMyKeys } from "@/components/settings/MyKeysSection";
+import { ownKeySet, useMyKeys } from "@/components/settings/MyKeysSection";
 import { msg } from "@/components/settings/helpers";
 import { activeSet, effectiveSelection, modelName, modelsOf, saveOwn, useProviders } from "@/lib/providers";
 import { SAME, modelOf, needWords, putModel, putVoice, useVoice } from "@/lib/voice";
@@ -24,7 +24,7 @@ export function useModelsInUse(): { descriptions: string; transcripts: string } 
   const descModel = active && providers && inst ? effectiveSelection(active.settings, inst, modelsOf(providers, inst)).model : (sel?.model ?? "");
   const r = voice?.resolvedDefault;
   const transcripts = !r ? "" : "needs" in r ? needWords(r) : (modelOf(r.model)?.name ?? r.model);
-  const onKey = !!active?.settings.keyJobs?.includes("library") && hasKey(keys, "ANTHROPIC_API_KEY");
+  const onKey = !!active?.settings.keyJobs?.includes("library") && ownKeySet(keys, "ANTHROPIC_API_KEY");
   return { descriptions: onKey ? LIBRARY_WORDS.ownKey : descModel ? modelName(descModel) : "", transcripts };
 }
 
@@ -32,8 +32,6 @@ type Opt = { value: string; label: string; note: string; chip?: ReactNode; disab
 
 /** The Descriptions pick that is the person's own Anthropic key, not one of their AI providers (ProviderSettings.keyJobs). */
 const OWN_KEY = "own-key";
-/** Whether the person added `env` themselves (never the server's: its Anthropic key answers no one's own AI). */
-const hasKey = (keys: unknown, env: string): boolean => Array.isArray(keys) && keys.some((k: { env: string; set: boolean }) => k.env === env && k.set);
 
 /** A state chip: the key a model needs, with the link to API keys. */
 function NeedsKey({ text }: { text: string }) {
@@ -112,7 +110,7 @@ export function ModelRows({ level, timeline, transcribe, video, onVideo }: { lev
         })
       : [];
   // their own Anthropic key, once they added one: descriptions run on a connected AI until this is picked
-  const ownKey = hasKey(keys, "ANTHROPIC_API_KEY");
+  const ownKey = ownKeySet(keys, "ANTHROPIC_API_KEY");
   if (descOpts.length && ownKey) descOpts.push({ value: OWN_KEY, label: LIBRARY_WORDS.ownKey, note: LIBRARY_WORDS.ownKeyNote });
   const others = (base?.keyJobs ?? []).filter((j) => j !== "library");
   const descSel = !base ? "" : ownKey && base.keyJobs?.includes("library") ? OWN_KEY : (base.jobs.library ?? base.default).instance;
