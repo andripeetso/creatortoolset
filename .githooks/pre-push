@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Pre-push gate for main: the web app's type check (what `pnpm check` runs in apps/captions), on the commit being
+# pushed rather than on the working tree. A checkout several people commit from can compile while one commit of it
+# does not (some lines of a file committed beside someone else's unfinished ones), and that commit is red for everyone
+# who pushes after it.
+# How: the commit's files are written to <clone>/.git/push-check (after the first time only the changed ones, so the
+# check is quick), this checkout's installed packages are linked in, and the check runs there.
+# It holds a push only for that push's own errors: nothing is checked when apps/captions is untouched or the packages
+# are not installed, and a commit goes through with a note when main already fails the same check.
+set -uo pipefail
+zero=0000000000000000000000000000000000000000
+tip="" base=""
+while read -r _ lsha rref rsha; do
+  if [ "$rref" = refs/heads/main ] && [ "$lsha" != "$zero" ] && [ "$rsha" != "$zero" ]; then tip=$lsha base=$rsha; fi
+done
+[ -n "$tip" ] || exit 0
+git cat-file -e "$base^{commit}" 2>/dev/null || exit 0 # main moved on: the push is refused by the server anyway
+git diff --quiet "$base" "$tip" -- apps/captions && exit 0
+
+git_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+mods=""
+for d in "$(git rev-parse --show-toplevel)" "$(dirname "$git_dir")"; do
+  if [ -x "$d/apps/captions/node_modules/.bin/tsc" ]; then mods=$d; break; fi
+done
+[ -n "$mods" ] || { echo "pre-push: type check skipped, the packages are not installed (pnpm install)" >&2; exit 0; }
+
+# one check at a time in the folder; a lock a dead check left (older than 10 minutes) is taken over
+tree="$git_dir/push-check"
+lock="$tree.lock"
+waited=0
+until mkdir "$lock" 2>/dev/null; do
+  if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; continue; fi
+  [ "$waited" -lt 300 ] || { echo "pre-push: type check skipped, another push's check has held the folder for 5 minutes" >&2; exit 0; }
+  sleep 2
+  waited=$((waited + 2))
+done
+trap 'rmdir "$lock" 2>/dev/null' EXIT
+
+# Writes the commit's files to the folder and runs the check there; prints what the check said.
+check() {
+  mkdir -p "$tree/apps/captions/node_modules"
+  GIT_INDEX_FILE="$tree.index" git --git-dir="$git_dir" --work-tree="$tree" read-tree --reset -u "$1" || return 1
+  ln -sfn "$mods/node_modules" "$tree/node_modules"
+  # the app's packages one by one, so the check's own cache (node_modules/.tmp) stays this folder's
+  for p in "$mods/apps/captions/node_modules/"* "$mods/apps/captions/node_modules/.bin"; do
+    ln -sfn "$p" "$tree/apps/captions/node_modules/${p##*/}"
+  done
+  (cd "$tree/apps/captions" && node scripts/plugins.mjs && node_modules/.bin/tsc -b) 2>&1
+}
+
+out=$(check "$tip") && { echo "pre-push: type check passed (${SECONDS}s)" >&2; exit 0; }
+# shortcut: a push onto a main that is already red goes through even when it adds errors of its own; compare the two
+# error lists if that ever lets a second break in
+if ! check "$base" >/dev/null; then
+  echo "pre-push: main already fails the type check, so this push goes through. What the check says:" >&2
+  echo "$out" | head -15 >&2
+  exit 0
+fi
+echo "pre-push: push refused, this commit does not pass the type check (pnpm check). It ran on the commit, not on" >&2
+echo "your working tree, so look at what was committed (git show $tip):" >&2
+echo "$out" | head -40 >&2
+exit 1

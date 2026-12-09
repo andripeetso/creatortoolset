@@ -1,4 +1,5 @@
-# The app's tests, its type check and the public-repo guard, on every push and pull request.
+# On every push and pull request: the type check and the public-repo guard in one job, and the web app's tests in four
+# jobs side by side (each takes a quarter of the test files), so a run ends in about the time of its slowest quarter.
 name: CI
 on:
   push:
@@ -8,9 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -18,13 +19,31 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - name: ffmpeg and gitleaks
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz | sudo tar -xz -C /usr/local/bin gitleaks
+      - name: gitleaks
+        run: curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz | sudo tar -xz -C /usr/local/bin gitleaks
       - run: scripts/check-public.sh
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm --filter @creator-toolset/relay test
+
+  test:
+    name: test (${{ matrix.part }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false # every quarter reports: one red quarter does not hide what another would say
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - run: pnpm install --frozen-lockfile
       - name: Playwright Chromium
         run: pnpm --filter @creator-toolset/captions exec playwright install --with-deps chromium
-      - run: pnpm check
-      - run: pnpm test
+      - run: pnpm --filter @creator-toolset/captions run test --shard=${{ matrix.part }}/4
