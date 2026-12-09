@@ -589,6 +589,41 @@ final class SpeechModelsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: proxies.appendingPathComponent("v_stale.mp4.part").path))
     }
 
+    /// A verified proxy download leaves one trusted file per version: a size-unknown one drops the old unverified
+    /// `version.mp4` (LookAwayJob reads that name here), and a size-known one drops the `.unsized.mp4` of the version.
+    func testVerifiedProxyDownloadLeavesOneTrustedFilePerVersion() throws {
+        let dir = testFolder("speech-proxy-one-file")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let proxies = dir.appendingPathComponent("proxies", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxies, withIntermediateDirectories: true)
+        let payload = Data((0..<2048).map { UInt8(($0 * 5) & 0xFF) })
+        let speech = SpeechLink(claim: { [:] }, answered: { _, _ in false }, transcribe: { _, _, _, _ in ([], nil) })
+        let site = FakeSite()
+        site.answer = { _ in (200, "") }
+        site.bytes = { _ in payload }
+        let old = proxies.appendingPathComponent("v_one.mp4")
+        try Data(payload[..<100]).write(to: old)   // truncated, cached before sizes were checked
+        let unsized = TranscribeJob(
+            api: DeviceAPI(base: site.url, token: "ctd_test"),
+            step: EditorJob(id: 30, kind: transcribeKind, options: ["version": "v_one", "proxy": "0"]),
+            speech: speech, proxies: proxies, granted: [dir.path]
+        )
+        let url = try XCTUnwrap(unsized.ownCopy("/api/devices/relay/transcribe/30"))
+        XCTAssertEqual(url.lastPathComponent, "v_one.unsized.mp4")
+        XCTAssertEqual(try Data(contentsOf: url), payload)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: proxies.path).filter { $0.hasPrefix("v_one") }, ["v_one.unsized.mp4"])
+
+        let sized = TranscribeJob(
+            api: DeviceAPI(base: site.url, token: "ctd_test"),
+            step: EditorJob(id: 31, kind: transcribeKind, options: ["version": "v_one", "proxy": String(payload.count)]),
+            speech: speech, proxies: proxies, granted: [dir.path]
+        )
+        let sizedURL = try XCTUnwrap(sized.ownCopy("/api/devices/relay/transcribe/31"))
+        XCTAssertEqual(sizedURL.lastPathComponent, "v_one.mp4")
+        XCTAssertEqual(try Data(contentsOf: sizedURL), payload)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: proxies.path).filter { $0.hasPrefix("v_one") }, ["v_one.mp4"])
+    }
+
     func testProxyCacheRejectsZeroByteFilesInvalid206ContentRangeAndTruncatedBodiesAndCancelsTranscript() async throws {
         let dir = testFolder("speech-proxy-guards")
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }

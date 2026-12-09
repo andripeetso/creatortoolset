@@ -887,6 +887,8 @@ function rebuildDirtyEditsIndex(): void {
   const persistedDirty =
     (db.prepare("SELECT value FROM edits_index_meta WHERE key = 'dirty'").get() as { value: string } | undefined)?.value === "1";
   if (!editsIndexDirty && !persistedDirty) return;
+  // cleared before the scan: a mark made from here on, in this process, is seen below and keeps the index dirty
+  editsIndexDirty = false;
   db.exec("BEGIN IMMEDIATE");
   try {
     // scanned inside the transaction: a mark made by another process after the scan would otherwise be cleared at commit
@@ -896,9 +898,10 @@ function rebuildDirtyEditsIndex(): void {
     db.prepare(
       "INSERT INTO edits_index_meta (key, value) VALUES ('bootstrapped', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
     ).run();
-    db.prepare("DELETE FROM edits_index_meta WHERE key = 'dirty'").run();
+    if (!editsIndexDirty) db.prepare("DELETE FROM edits_index_meta WHERE key = 'dirty'").run();
     db.exec("COMMIT");
   } catch (err) {
+    editsIndexDirty = true;
     try {
       db.exec("ROLLBACK");
     } catch {
@@ -906,7 +909,6 @@ function rebuildDirtyEditsIndex(): void {
     }
     throw err;
   }
-  editsIndexDirty = false;
 }
 
 /** Every edit on the server, trashed ones too (served from SQLite `edits_index` with O(1) lookup). */

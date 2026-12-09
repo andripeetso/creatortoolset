@@ -21,6 +21,7 @@ const {
   encodeSourcesForMac,
   lookupWorkshopSourceBlob,
   noteDeviceBlobSupport,
+  openSourcePin,
   putWorkshopSourceBlob,
   resetWorkshopSourceCache,
   sourceContentSha256,
@@ -281,5 +282,45 @@ describe("workshop source cache", () => {
       prepareWorkshopFilesForMac(encoded, legacy.id, { actor: "tinyacrobatics" }),
     ).rejects.toThrow(/no longer available/);
   });
-});
 
+  it("keeps a pinned turn's sources for a failover Mac after the shared LRU evicts them, and releases them with the turn", async () => {
+    const { prepareWorkshopFilesForMac } = await import("./workshop-source-cache");
+    const modernPair = pairDevice("tinyacrobatics", "Modern Mac");
+    const modern = modernPair.device;
+    const legacy = pairDevice("tinyacrobatics", "Legacy Mac").device;
+    touchDevice(modern.id);
+    touchDevice(legacy.id);
+    noteDeviceBlobSupport(modern.id, true);
+
+    const text = largeText("chapter-pinned");
+    const pin = openSourcePin();
+    const encoded = encodeSourcesForMac(
+      { "sources/chapter.md": text },
+      { owner: "tinyacrobatics", deviceId: modern.id, fixed: true, pin },
+    );
+    const sha = encoded["sources/chapter.md"]!.slice("sha256:".length);
+    trimWorkshopSourceCache(0, 0);
+
+    // (1) the failover dispatch to a Mac without blob support gets the real text
+    const inline = await prepareWorkshopFilesForMac(encoded, legacy.id, { actor: "tinyacrobatics" });
+    expect(inline?.["sources/chapter.md"]).toBe(wellFormed(text));
+
+    // (2) the blob fetch route serves the text while the turn is live
+    const live = await app.request(`/api/devices/relay/blob/${sha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${modernPair.token}` },
+    });
+    expect(live.status).toBe(200);
+    expect(((await live.json()) as { text: string }).text).toBe(wellFormed(text));
+
+    // (3) once the turn is released, its content is gone from both paths
+    pin.release();
+    trimWorkshopSourceCache(0, 0);
+    const after = await app.request(`/api/devices/relay/blob/${sha}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${modernPair.token}` },
+    });
+    expect(after.status).toBe(404);
+    await expect(prepareWorkshopFilesForMac(encoded, legacy.id, { actor: "tinyacrobatics" })).rejects.toThrow(/no longer available/);
+  });
+});

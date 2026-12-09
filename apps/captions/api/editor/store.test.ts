@@ -2,6 +2,20 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+
+// counts and optionally reacts to each row the rebuild writes; a pass-through everywhere else
+const indexHook = vi.hoisted(() => ({ upserts: 0, onUpsert: undefined as (() => void) | undefined }));
+vi.mock("./store-index", async (real) => {
+  const m = await real<typeof import("./store-index")>();
+  return {
+    ...m,
+    upsertEditIndex: (...args: Parameters<typeof m.upsertEditIndex>) => {
+      indexHook.upserts++;
+      indexHook.onUpsert?.();
+      return m.upsertEditIndex(...args);
+    },
+  };
+});
 import type { Timeline } from "../../contracts/editor";
 
 const dir = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "editor-store-"));
@@ -385,5 +399,24 @@ describe("EditSummary.lastCutCompletedAt", () => {
     const recoveredIds = allEdits().map((e) => e.id);
     expect(recoveredIds).toContain(created.id);
     expect(recoveredIds).not.toContain(doomed.id);
+  });
+});
+
+describe("edits index rebuild", () => {
+  it("keeps the index dirty when a mark lands while the rebuild is writing it", async () => {
+    const { allEdits, createEdit, markEditsIndexDirty } = await import("./store");
+    const created = (await createEdit("tinyacrobatics", { name: "Tiny Acrobatics Rebuild" }, false, undefined, "tinyacrobatics"))!;
+    markEditsIndexDirty();
+    // the first row the rebuild writes is after its scan: a mark there must not be cleared with the rebuild
+    indexHook.onUpsert = () => {
+      indexHook.onUpsert = undefined;
+      markEditsIndexDirty();
+    };
+    expect(allEdits().map((e) => e.id)).toContain(created.id);
+    expect(indexHook.onUpsert).toBeUndefined();
+
+    indexHook.upserts = 0;
+    expect(allEdits().map((e) => e.id)).toContain(created.id);
+    expect(indexHook.upserts).toBeGreaterThan(0);
   });
 });

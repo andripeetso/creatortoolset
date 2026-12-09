@@ -81,7 +81,7 @@ import { PICTURE_EXT, PICTURE_TYPES, parsePictureUpload } from "./lib/workshop/p
 import { ZipFile } from "yazl";
 import { buildGeneratePrompt, clipLoadedKnowledge, matchKnowledge, renderAccountContext } from "./lib/workshop/prompt";
 import { DRAFT_SYSTEM, OCR_BATCH, OCR_SYSTEM, READ_SYSTEM, SOURCE_LIMITS, inlineFiles, keptFiles, knowledgeFiles, knowledgePath, splitBundle, knowledgeIndex, ocrPrompt, parseDraft, parseReading, parseSourcePatch, readPrompt, type Filing } from "./lib/workshop/sources";
-import { encodeSourceForMac, encodeSourcesForMac } from "./workshop-source-cache";
+import { encodeSourceForMac, encodeSourcesForMac, openSourcePin, type SourcePin } from "./workshop-source-cache";
 import { documentText, webPageText } from "./lib/workshop/source-files";
 import { parseYoutubeUrl } from "./lib/youtube/url";
 import { channelFiles } from "./connectors";
@@ -414,9 +414,11 @@ async function fileSource(user: SessionUser, id: string): Promise<ReadOutcome> {
   inRead.add(id);
   const stop = new AbortController();
   readStops.set(id, stop);
+  const pin = openSourcePin();
   try {
-    return await fileSourceOnce(user, id, stop.signal);
+    return await fileSourceOnce(user, id, stop.signal, pin);
   } finally {
+    pin.release();
     inRead.delete(id);
     readStops.delete(id);
   }
@@ -424,7 +426,7 @@ async function fileSource(user: SessionUser, id: string): Promise<ReadOutcome> {
 
 type ReadOutcome = { ok: boolean; projectId?: string } | undefined;
 
-async function fileSourceOnce(user: SessionUser, id: string, signal: AbortSignal): Promise<ReadOutcome> {
+async function fileSourceOnce(user: SessionUser, id: string, signal: AbortSignal, pin: SourcePin): Promise<ReadOutcome> {
   const s = await readSource(id, user);
   // stopped while it waited its turn: it is not read
   if (!s || s.status !== "queued") return undefined;
@@ -458,6 +460,7 @@ async function fileSourceOnce(user: SessionUser, id: string, signal: AbortSignal
       owner: user.username,
       ...macPoolContext(ai),
       filePath: sourceTextPath(id),
+      pin,
     });
     const filing = await completeWithFallback(READ_SYSTEM, readPrompt(s.name, lines), signal, (t) => parseReading(t, lines), {
       ...ai,
@@ -1246,7 +1249,7 @@ async function turnFolder(
   project: Project | null,
   sources: Array<{ id: string; handle: string }>,
   own: Awaited<ReturnType<typeof ownPostsForWorkshop>>,
-  macTarget?: { deviceId?: string; fixed?: boolean; workspaceId?: string; candidateDeviceIds?: string[] },
+  macTarget?: { deviceId?: string; fixed?: boolean; workspaceId?: string; candidateDeviceIds?: string[]; pin?: SourcePin },
 ): Promise<Folder> {
   const files: Folder = {};
   const account = await ownAccountContextFor(user, projectAccount(project));
@@ -1273,6 +1276,7 @@ async function turnFolder(
       workspaceId: macTarget?.workspaceId,
       candidateDeviceIds: macTarget?.candidateDeviceIds,
       filePaths: sourcePaths,
+      pin: macTarget?.pin,
     }),
   );
   const knowledge = knowledgeIndex(project?.knowledge ?? []);
@@ -1368,6 +1372,8 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
   let blockIds: string[] = [];
   /** A Mac folder call was started: a stop or failure after it clears the Mac's Claude session. */
   let macStarted = false;
+  // the turn's sources stay obtainable for every Mac it dispatches to, failover included, until the turn ends
+  const turnPin = openSourcePin();
   // what the turn has used so far, kept even when it is stopped or fails (the message shows it)
   let usage: ChatMessage["usage"];
   /** how big the Mac's Claude session is after its last answer */
@@ -1547,7 +1553,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
         await transcribeMissing(untranscribed);
       }
       const t = Date.now();
-      folder = await turnFolder(session, user, project, index, own, macPoolContext(macAi)).catch((e: unknown) => {
+      folder = await turnFolder(session, user, project, index, own, { ...macPoolContext(macAi), pin: turnPin }).catch((e: unknown) => {
         console.warn(`[workshop] folder not made, packed prompt instead: ${errorMessage(e)}`);
         return null;
       });
@@ -1978,6 +1984,7 @@ async function runTurn(session: SessionMeta, user: SessionUser, ask: ChatMessage
     if (!signal.aborted) noteFailure(user.username, "work", "Content Workshop chat", { error: errorMessage(e) });
     console.warn(`[workshop] turn ${assistantId} failed: ${errorMessage(e)}`);
   } finally {
+    turnPin.release();
     chatting.delete(assistantId);
     stops.delete(assistantId);
     liveEnd(assistantId);

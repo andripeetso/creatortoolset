@@ -544,6 +544,24 @@ describe("resumable uploads", () => {
     expect(await read(app.request(`/uploads/${init.id}/parts`))).toEqual({ partSize: init.partSize, parts: [2] });
     expect((await app.request("/uploads/00000000-0000-4000-8000-000000000000/parts")).status).toBe(404);
   });
+
+  it("a joined upload still answers: parts lists them, a repeated part is taken, complete gives the same video again; a swept one is gone", async () => {
+    const bytes = Buffer.from("joined video bytes");
+    const headers = { "upload-length": String(bytes.length), "upload-part-size": "16777216", "content-length": String(bytes.length) };
+    const init = await read(app.request("/uploads", json({ name: "Joined.mov", size: bytes.length })));
+    const sendPart = () => app.request(`/uploads/${init.id}/parts/1`, { method: "POST", headers, body: bytes });
+    expect((await sendPart()).status).toBe(200);
+    const asset = await read(app.request(`/uploads/${init.id}/complete`, { method: "POST" }));
+    expect(await read(app.request(`/uploads/${init.id}/parts`))).toEqual({ partSize: init.partSize, parts: [1] });
+    expect((await sendPart()).status).toBe(200);
+    const again = await app.request(`/uploads/${init.id}/complete`, { method: "POST" });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual(asset);
+
+    const swept = await read(app.request("/uploads", json({ name: "Swept.mov", size: bytes.length })));
+    rmSync(path.join(dataDir, "review", "uploads", swept.id), { recursive: true, force: true });
+    expect((await app.request(`/uploads/${swept.id}/parts`)).status).toBe(404);
+  });
 });
 
 describe("timeline file on a version", () => {

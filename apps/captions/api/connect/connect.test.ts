@@ -225,6 +225,18 @@ describe("Install and Remove for ChatGPT and Claude, through the broker", () => 
     expect(((await (await call("GET", "/api/connect", { cookie: owner })).json()) as { ai: string }).ai).toBe("https://broker.test/mcp");
   });
 
+  it("Install again on this computer replaces its own key, and another computer's key stays", async () => {
+    const admin = users.findUser("admin")!;
+    users.newAiKey(admin, "Claude", true, undefined, "connect:another-computer:Claude");
+    const mine = claudeKeys().find((k) => k.client !== "connect:another-computer:Claude")!;
+    expect((await post({ app: "Claude", on: true })).status).toBe(200);
+    const after = claudeKeys();
+    expect(after).toHaveLength(2);
+    expect(after.some((k) => k.id === mine.id)).toBe(false);
+    expect(after.map((k) => k.client)).toContain("connect:another-computer:Claude");
+    users.dropAiKey(admin, after.find((k) => k.client === "connect:another-computer:Claude")!.id);
+  });
+
   it("a GET asks the broker nothing: only a press does", async () => {
     await call("GET", "/api/connect", { cookie: owner });
     expect(broker.grants).toHaveLength(0);

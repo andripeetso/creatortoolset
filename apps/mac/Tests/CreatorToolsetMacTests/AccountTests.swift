@@ -290,4 +290,44 @@ final class AccountTests: XCTestCase {
         DeviceVault.remove(for: "accounts.example.com", service: service)
         XCTAssertNil(DeviceVault.token(for: "accounts.example.com", service: service))
     }
+
+    /// Two account servers on one host keep their own tokens; default ports are the same server.
+    @MainActor func testAccountTokenIsKeptPerServerPort() {
+        let a = URL(string: "https://accounts.example.com:8443")!
+        let b = URL(string: "https://accounts.example.com:9443")!
+        defer { Account.forgetToken(for: a); Account.forgetToken(for: b) }
+        XCTAssertTrue(Account.keepToken("tok-a", for: a))
+        XCTAssertTrue(Account.keepToken("tok-b", for: b))
+        XCTAssertEqual(DeviceVault.token(for: a, service: Account.vault), "tok-a")
+        XCTAssertEqual(DeviceVault.token(for: b, service: Account.vault), "tok-b")
+        Account.forgetToken(for: a)
+        XCTAssertNil(DeviceVault.token(for: a, service: Account.vault))
+        XCTAssertEqual(DeviceVault.token(for: b, service: Account.vault), "tok-b")
+        let plain = URL(string: "https://accounts.example.com")!
+        let explicit = URL(string: "https://accounts.example.com:443")!
+        defer { Account.forgetToken(for: plain) }
+        XCTAssertTrue(Account.keepToken("tok-plain", for: plain))
+        XCTAssertEqual(DeviceVault.token(for: explicit, service: Account.vault), "tok-plain")
+    }
+
+    /// A token from before host:port keying is found for the server on that host, and moves to its own key on save.
+    @MainActor func testLegacyBareHostAccountTokenMigratesOnSave() {
+        let url = URL(string: "https://legacy.example.com:8443")!
+        defer { Account.forgetToken(for: url) }
+        XCTAssertTrue(DeviceVault.save("tok-old", for: "legacy.example.com", service: Account.vault))
+        XCTAssertEqual(DeviceVault.token(for: url, service: Account.vault), "tok-old")
+        XCTAssertTrue(Account.keepToken("tok-new", for: url))
+        XCTAssertEqual(DeviceVault.token(for: url, service: Account.vault), "tok-new")
+        XCTAssertNil(DeviceVault.token(for: "legacy.example.com", service: Account.vault))
+    }
+
+    /// Forgetting the account's token clears its host:port item and the legacy bare-host item of that host.
+    @MainActor func testForgetAccountTokenClearsScopedAndLegacyItems() {
+        let url = URL(string: "https://forget.example.com:8443")!
+        XCTAssertTrue(Account.keepToken("tok", for: url))
+        XCTAssertTrue(DeviceVault.save("tok-legacy", for: "forget.example.com", service: Account.vault))
+        Account.forgetToken(for: url)
+        XCTAssertNil(DeviceVault.token(for: url, service: Account.vault))
+        XCTAssertNil(DeviceVault.token(for: "forget.example.com", service: Account.vault))
+    }
 }

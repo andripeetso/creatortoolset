@@ -104,7 +104,8 @@ connectApp.post("/ai", async (c) => {
   }
 
   // the key is made here and the broker is told; if the broker refuses, this key is taken back, so none works unannounced
-  const made = newAiKey(user, app, true);
+  // one key per app per computer: a press again on this computer replaces its key, another computer's stays
+  const made = newAiKey(user, app, true, undefined, `connect:${s.computerId}:${app}`);
   try {
     await sendAiGrant(s, app, made.key);
   } catch (e) {

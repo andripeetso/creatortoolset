@@ -115,6 +115,33 @@ export async function pendingUploadBytes(uploadsRoot: string): Promise<number> {
   return total;
 }
 
+/** Left in the upload's folder by the join (assembleParts): the state, so answers after the join still know the upload. */
+const joinedPath = (dir: string) => path.join(dir, "joined.json");
+
+export async function readJoinedState<T extends UploadState = UploadState>(dir: string): Promise<(T & { asset?: string }) | null> {
+  try {
+    return JSON.parse(await readFile(joinedPath(dir), "utf-8")) as T & { asset?: string };
+  } catch {
+    return null;
+  }
+}
+
+/** The upload's state; `joined` when its parts were already joined (only joined.json is left). */
+export async function readUploadOrJoined<T extends UploadState = UploadState>(
+  dir: string,
+): Promise<{ state: T & { asset?: string }; joined: boolean } | null> {
+  const state = await readUploadState<T>(dir);
+  if (state) return { state, joined: false };
+  const done = await readJoinedState<T>(dir);
+  return done ? { state: done, joined: true } : null;
+}
+
+/** Records on a joined upload which record its parts became, so a /complete again answers with that record. */
+export async function recordJoined(dir: string, asset: string): Promise<void> {
+  const done = await readJoinedState(dir);
+  if (done) await writeFile(joinedPath(dir), JSON.stringify({ ...done, asset }));
+}
+
 /** Parts already stored whole: a browser resuming an upload skips them. */
 export async function receivedParts(dir: string, state: UploadState): Promise<number[]> {
   const count = partCount(state.total, state.partSize);
@@ -128,17 +155,21 @@ export async function receivedParts(dir: string, state: UploadState): Promise<nu
   );
 }
 
-/** GET <dir>/parts: what a browser resuming this upload can skip. Same owner rule as receivePart. */
+/** GET <dir>/parts: what a browser resuming this upload can skip. Same owner rule as receivePart. Joined: every part is in. */
 export async function partsStatus(
   c: Context,
   dir: string,
   user: { username: string; role: string },
 ): Promise<Response> {
-  const state = await readUploadState(dir);
-  if (!state || (state.owner !== user.username && user.role !== "admin")) {
+  const found = await readUploadOrJoined(dir);
+  if (!found || (found.state.owner !== user.username && user.role !== "admin")) {
     return c.json({ error: "Not found" }, 404);
   }
-  return c.json({ partSize: state.partSize, parts: await receivedParts(dir, state) });
+  const { state, joined } = found;
+  const parts = joined
+    ? Array.from({ length: partCount(state.total, state.partSize) }, (_, i) => i + 1)
+    : await receivedParts(dir, state);
+  return c.json({ partSize: state.partSize, parts });
 }
 
 export interface UploadBodyOptions {
@@ -274,8 +305,9 @@ export async function receivePart(
   if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
     return c.json({ error: "Invalid part" }, 400);
   }
-  const state = await readUploadState(dir);
-  if (!state) return c.json({ error: "No upload in progress" }, 409);
+  const found = await readUploadOrJoined(dir);
+  if (!found) return c.json({ error: "No upload in progress" }, 409);
+  const { state, joined } = found;
   if (state.owner !== user.username && user.role !== "admin") {
     return c.json({ error: "Not found" }, 404);
   }
@@ -285,6 +317,11 @@ export async function receivePart(
   const count = partCount(state.total, state.partSize);
   if (partNumber > count) {
     return c.json({ error: "Invalid part" }, 400);
+  }
+  // a part sent again after the join (its answer was lost): nothing is left to take, so it is answered as taken
+  if (joined) {
+    await c.req.arrayBuffer().catch(() => {});
+    return c.json({ ok: true, partNumber, size: expectedPartSize(state.total, state.partSize, partNumber) });
   }
   const total = fromState ? state.total : Number(c.req.header("upload-length"));
   const partSize = fromState ? state.partSize : Number(c.req.header("upload-part-size"));
@@ -381,7 +418,11 @@ export async function assembleParts(
       reserve.release();
     }
   }
-  await rm(dir, { recursive: true, force: true }).catch(() => {});
+  // the parts go; the state stays (joined.json) so a browser resuming after the join is still answered
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    await rm(path.join(dir, name), { recursive: true, force: true }).catch(() => {});
+  }
+  await writeFile(joinedPath(dir), JSON.stringify(state));
 }
 
 /**

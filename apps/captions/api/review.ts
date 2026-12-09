@@ -27,9 +27,11 @@ import {
   MAX_UPLOAD_BYTES,
   PART_SIZE,
   freeBytes,
+  partsStatus,
   pendingUploadBytes,
+  readUploadOrJoined,
   readUploadState,
-  receivedParts,
+  recordJoined,
   receivePart,
   sha256File,
   startUpload,
@@ -2047,12 +2049,8 @@ reviewApp.post("/uploads", async (c) => {
 /** What a browser resuming this upload can skip. */
 reviewApp.get("/uploads/:uid/parts", async (c) => {
   const uid = c.req.param("uid");
-  const user = c.get("user");
-  const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
-  if (!state || (state.owner !== user.username && user.role !== "admin")) {
-    return c.json({ error: "Not found" }, 404);
-  }
-  return c.json({ partSize: state.partSize, parts: await receivedParts(uploadDir(uid), state) });
+  if (!UUID.test(uid)) return c.json({ error: "Not found" }, 404);
+  return partsStatus(c, uploadDir(uid), c.get("user"));
 });
 
 reviewApp.post("/uploads/:uid/parts/:partNumber", (c) => {
@@ -2194,17 +2192,26 @@ export async function addVersion(
 
 reviewApp.post("/uploads/:uid/complete", async (c) => {
   const uid = c.req.param("uid");
-  const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
-  if (!state) return c.json({ error: "No upload in progress" }, 409);
-  return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state, env.dataDir));
+  const found = UUID.test(uid) ? await readUploadOrJoined<UploadInit>(uploadDir(uid)) : null;
+  if (!found) return c.json({ error: "No upload in progress" }, 409);
+  if (found.joined) return joinedAnswer(c, found.state);
+  return finishUpload(c, found.state, (dest) => assembleParts(uploadDir(uid), dest, found.state, env.dataDir), { joined: uploadDir(uid) });
 });
+
+/** A /complete after the parts were joined: the answer the first one gave (its video's asset), never a second record. */
+async function joinedAnswer(c: Context<{ Variables: AuthVars }>, state: UploadInit & { asset?: string }) {
+  const user = c.get("user");
+  if (state.owner !== user.username && user.role !== "admin") return c.json({ error: "Not found" }, 404);
+  const meta = state.asset ? await readMeta(state.asset) : null;
+  return meta ? c.json(publicAsset(meta, true)) : c.json({ error: "No upload in progress" }, 409);
+}
 
 /** The upload is in: a new video, or the next version of one (with a notice). */
 export async function finishUpload(
   c: Context<{ Variables: AuthVars }>,
   state: UploadInit,
   place: (dest: string) => Promise<void>,
-  options: { relay?: { id: string; vid: string; onStart?: (versionDir: string) => void; onSettled?: () => void | Promise<void> } } = {},
+  options: { joined?: string; relay?: { id: string; vid: string; onStart?: (versionDir: string) => void; onSettled?: () => void | Promise<void> } } = {},
 ) {
   const user = c.get("user");
   if (state.owner !== user.username && user.role !== "admin") {
@@ -2235,6 +2242,7 @@ export async function finishUpload(
       options,
     );
     if (!added) return c.json({ error: "Not found" }, 404);
+    if (options.joined) await recordJoined(options.joined, added.meta.id);
     if (state.assetId) {
       await notify(added.meta, { name: user.username, user: user.username }, {
         kind: "version",
@@ -2340,12 +2348,10 @@ uploadRelayApp.delete("/:uid", async (c) => {
 
 uploadRelayApp.get("/:uid/parts", async (c) => {
   const uid = c.req.param("uid");
-  const user = c.get("user");
-  const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
-  if (!state || state.direct || state.relay || (state.owner !== user.username && user.role !== "admin")) {
-    return c.json({ error: "Not found" }, 404);
-  }
-  return c.json({ partSize: state.partSize, parts: await receivedParts(uploadDir(uid), state) });
+  if (!UUID.test(uid)) return c.json({ error: "Not found" }, 404);
+  const state = await readUploadState<UploadInit>(uploadDir(uid));
+  if (state?.direct || state?.relay) return c.json({ error: "Not found" }, 404);
+  return partsStatus(c, uploadDir(uid), c.get("user"));
 });
 
 uploadRelayApp.post("/:uid/parts/:partNumber", async (c) => {
@@ -2359,8 +2365,10 @@ uploadRelayApp.post("/:uid/parts/:partNumber", async (c) => {
 
 uploadRelayApp.post("/:uid/complete", async (c) => {
   const uid = c.req.param("uid");
-  const state = UUID.test(uid) ? await readUploadState<UploadInit>(uploadDir(uid)) : null;
-  if (!state) return c.json({ error: "No upload in progress" }, 409);
+  const found = UUID.test(uid) ? await readUploadOrJoined<UploadInit>(uploadDir(uid)) : null;
+  if (!found) return c.json({ error: "No upload in progress" }, 409);
+  if (found.joined) return joinedAnswer(c, found.state);
+  const state = found.state;
   const direct = state.direct;
   if (!direct) {
     if (state.relay) {
@@ -2394,7 +2402,7 @@ uploadRelayApp.post("/:uid/complete", async (c) => {
         if (!backgroundStarted) completingRelayUploads.delete(uid);
       }
     }
-    return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state, env.dataDir));
+    return finishUpload(c, state, (dest) => assembleParts(uploadDir(uid), dest, state, env.dataDir), { joined: uploadDir(uid) });
   }
   const user = c.get("user");
   if (state.owner !== user.username && user.role !== "admin") return c.json({ error: "Not found" }, 404);

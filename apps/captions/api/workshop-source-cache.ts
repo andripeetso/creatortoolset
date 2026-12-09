@@ -58,6 +58,7 @@ export interface SourceEncodeContext extends SourceCachePoolOpts {
   fixed?: boolean;
   filePath?: string;
   minBytes?: number;
+  pin?: SourcePin;
 }
 
 export interface SourcesEncodeContext extends SourceCachePoolOpts {
@@ -66,12 +67,59 @@ export interface SourcesEncodeContext extends SourceCachePoolOpts {
   fixed?: boolean;
   filePaths?: ReadonlyMap<string, string>;
   minBytes?: number;
+  pin?: SourcePin;
+}
+
+/**
+ * The sources one turn or read encodes, held until `release()` (its `finally`). The shared LRU may drop them meanwhile;
+ * a failover Mac or a blob fetch in the same turn still gets the text.
+ */
+export interface SourcePin {
+  add(sha: string, text: string, meta: { owner: string } & SourceCachePoolOpts & { deviceId?: string }): void;
+  release(): void;
+}
+
+interface PinnedBlob {
+  text: string;
+  auth: BlobAuth;
+  holders: number;
 }
 
 const deviceBlobSupport = new Map<string, boolean>();
 const memoryCache = new Map<string, MemoryBlob>();
+const pinnedBlobs = new Map<string, PinnedBlob>();
 const diskRefs = new Map<string, DiskRef>();
 let memoryBytes = 0;
+
+/** Opens a pin for one turn or read; every source it encodes is kept until `release()`, which is idempotent. */
+export function openSourcePin(): SourcePin {
+  const held = new Set<string>();
+  let open = true;
+  return {
+    add(sha, text, meta) {
+      if (!open) return;
+      let pinned = pinnedBlobs.get(sha);
+      if (!pinned) {
+        pinned = { text, auth: { owners: new Set(), deviceIds: new Set(), claims: new Map() }, holders: 0 };
+        pinnedBlobs.set(sha, pinned);
+      }
+      recordBlobAuth(pinned.auth, meta);
+      if (!held.has(sha)) {
+        held.add(sha);
+        pinned.holders++;
+      }
+    },
+    release() {
+      if (!open) return;
+      open = false;
+      for (const sha of held) {
+        const pinned = pinnedBlobs.get(sha);
+        if (pinned && --pinned.holders <= 0) pinnedBlobs.delete(sha);
+      }
+      held.clear();
+    },
+  };
+}
 
 /** Records whether `deviceId` advertised `{ blobs: true }` on its relay `/wait` poll. */
 export function noteDeviceBlobSupport(deviceId: string, supports: boolean): void {
@@ -224,14 +272,15 @@ export function encodeSourceForMac(text: string, ctx: SourceEncodeContext): stri
   const minBytes = ctx.minBytes ?? SOURCE_CACHE_MIN_BYTES;
   if (Buffer.byteLength(clean, "utf8") < minBytes) return clean;
   if (!canUseSourceCache(ctx.owner, ctx.deviceId, ctx.fixed, ctx)) return clean;
-  const sha = putWorkshopSourceBlob(clean, {
+  const meta = {
     owner: ctx.owner,
     deviceId: ctx.deviceId,
-    filePath: ctx.filePath,
     workspaceId: ctx.workspaceId,
     workspaceIds: ctx.workspaceIds,
     candidateDeviceIds: ctx.candidateDeviceIds,
-  });
+  };
+  const sha = putWorkshopSourceBlob(clean, { ...meta, filePath: ctx.filePath });
+  ctx.pin?.add(sha, clean, meta);
   return `sha256:${sha}`;
 }
 
@@ -249,6 +298,7 @@ export function encodeSourcesForMac(files: Record<string, string>, ctx: SourcesE
       workspaceId: ctx.workspaceId,
       workspaceIds: ctx.workspaceIds,
       candidateDeviceIds: ctx.candidateDeviceIds,
+      pin: ctx.pin,
     });
   }
   return out;
@@ -276,6 +326,8 @@ async function readBlobWithCheck(
     touchMemory(sha, mem);
     return mem.text;
   }
+  const pinned = pinnedBlobs.get(sha);
+  if (pinned && allow(pinned.auth)) return pinned.text;
   const ref = diskRefs.get(sha);
   if (!ref || !allow(ref)) return null;
   const raw = await readFile(ref.filePath, "utf-8").catch(() => null);
@@ -340,7 +392,7 @@ export async function prepareWorkshopFilesForMac(
       continue;
     }
     const inline = await readBlobWithCheck(sha, callerAllowed);
-    // shortcut: a text evicted from the LRU with no disk file fails this dispatch; it is not kept for the whole turn, upgrade if that shows up
+    // last resort: only a pointer that no open pin or disk file still holds reaches here
     if (inline === null) throw new Error("A Workshop source is no longer available for this computer; run it again.");
     out[k] = inline;
     changed = true;
@@ -358,5 +410,6 @@ export function resetWorkshopSourceCache(): void {
   deviceBlobSupport.clear();
   memoryCache.clear();
   diskRefs.clear();
+  pinnedBlobs.clear();
   memoryBytes = 0;
 }

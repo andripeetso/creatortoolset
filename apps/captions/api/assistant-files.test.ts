@@ -152,38 +152,56 @@ describe("disk reserve enforcement on assistant file uploads", () => {
     }
   });
 
-  it("a part's bytes are held while it streams: a part is refused when the held bytes leave no room for it", async () => {
+  it("a part's bytes are held while it streams: a part sent alongside one still streaming is refused when the two leave no room", async () => {
     const app = (await import("./boot")).default;
     const { freeBytes, PART_SIZE } = await import("./lib/uploads");
-    const { reserveUpload } = await import("./lib/upload-reserve");
+    const { reservedDiskBytes } = await import("./lib/upload-reserve");
     const freeNow = await freeBytes(dataDir);
     const prevReserve = process.env.LIBRARY_DISK_RESERVE_GB;
     process.env.LIBRARY_DISK_RESERVE_GB = "0";
-    let held: ReturnType<typeof reserveUpload> | undefined;
     try {
-      const totalSize = PART_SIZE + 1024;
+      const lastSize = 1024 * 1024;
+      const totalSize = PART_SIZE + lastSize;
       const init = await app.request("/api/assistant/files", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "held.mp4", mime: "video/mp4", size: totalSize }),
+        body: JSON.stringify({ name: "streaming.mp4", mime: "video/mp4", size: totalSize }),
       });
       const { id } = (await init.json()) as { id: string };
-      // another part still streaming in: its bytes are more than the disk has left
-      held = reserveUpload({ diskKey: dataDir, bytes: freeNow + 10 * 1024 ** 2, freeBytes: freeNow + 10 * 1024 ** 2 + 1 });
-      expect(held.ok).toBe(true);
-      const part = () =>
-        app.request(`/api/assistant/files/${id}/parts/2`, {
-          method: "POST",
-          headers: { "upload-length": String(totalSize), "upload-part-size": String(PART_SIZE), "content-length": "1024" },
-          body: new Uint8Array(1024),
-        });
-      expect((await part()).status).toBe(507);
-      if (held.ok) held.release();
-      held = undefined;
-      expect((await part()).status).toBe(200);
+      // room on this disk for one full part and 512 KB more: the first part fits, the second 1 MB part does not beside it
+      process.env.LIBRARY_DISK_RESERVE_GB = String((freeNow - PART_SIZE - 512 * 1024) / 1024 ** 3);
+      const range = { "upload-length": String(totalSize), "upload-part-size": String(PART_SIZE) };
+      // part 1's bytes arrive slowly: it is still streaming when part 2 comes
+      let finishFirst: () => void = () => {};
+      const slow = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(1024));
+          finishFirst = () => {
+            controller.enqueue(new Uint8Array(PART_SIZE - 1024));
+            controller.close();
+          };
+        },
+      });
+      const first = app.request(`/api/assistant/files/${id}/parts/1`, {
+        method: "POST",
+        headers: { ...range, "content-length": String(PART_SIZE) },
+        body: slow,
+        duplex: "half",
+      } as RequestInit);
+      for (let i = 0; i < 500 && reservedDiskBytes(dataDir) === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(reservedDiskBytes(dataDir)).toBe(PART_SIZE);
+
+      const second = await app.request(`/api/assistant/files/${id}/parts/2`, {
+        method: "POST",
+        headers: { ...range, "content-length": String(lastSize) },
+        body: new Uint8Array(lastSize),
+      });
+      expect(second.status).toBe(507);
+
+      finishFirst();
+      expect((await first).status).toBe(200);
       expect((await app.request(`/api/assistant/files/${id}`, { method: "DELETE" })).status).toBe(200);
     } finally {
-      if (held?.ok) held.release();
       if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
       else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;
     }
@@ -219,6 +237,7 @@ describe("disk reserve enforcement on assistant file uploads", () => {
       expect(done.status).toBe(200);
       expect(await done.json()).toMatchObject({ id, size: totalSize });
       expect((await app.request(`/api/assistant/files/${id}`, { method: "DELETE" })).status).toBe(200);
+      expect((await app.request(`/api/assistant/files/${id}/parts`)).status).toBe(404);
     } finally {
       if (prevReserve === undefined) delete process.env.LIBRARY_DISK_RESERVE_GB;
       else process.env.LIBRARY_DISK_RESERVE_GB = prevReserve;

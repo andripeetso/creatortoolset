@@ -865,9 +865,13 @@ describe("standalone Animator API", () => {
     ).toBe(403);
     expect((await call("team_b", "PATCH", `/api/animator/${item.id}`, { linkedEdit: null })).status).toBe(403);
 
-    // a teammate who only views the workspace may not link their animation to its edit
+    // a teammate who only views the workspace may not link their animation to its edit (their own brand, where they may
+    // make animations, is the active one: a view-only brand would refuse every write before the link is checked)
     await login("team_d");
+    expect((await call("team_d", "POST", "/api/workshop/projects", { name: "Viewer Own Brand" })).status).toBe(201);
     addMember(ws, "team_d", { rbacRole: "viewer", workspaces: [projectId] });
+    const plain = await call("team_d", "POST", "/api/animator", { name: "Viewer Plain", text: "Hi" });
+    expect(plain.status).toBe(201);
     expect(
       (await call("team_d", "POST", "/api/animator", { name: "Viewer Linked", text: "Hi", linkedEdit: { editId: edit!.id, draft: "v1" } })).status,
     ).toBe(403);

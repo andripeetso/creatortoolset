@@ -58,6 +58,24 @@ describe("resumable clip uploads", () => {
     expect(await (await parts(up.id)).json()).toEqual({ partSize: PART, parts: [1, 2] });
   });
 
+  it("a joined upload still answers: parts lists them, a repeated part is taken, complete gives the same clip again; a swept one is gone", async () => {
+    const up = await init();
+    expect((await sendPart(up.id, 1, Buffer.alloc(PART, 1))).status).toBe(200);
+    expect((await sendPart(up.id, 2, Buffer.alloc(10, 2))).status).toBe(200);
+    const first = await app.request(`/api/clips/${up.id}/complete`, { method: "POST" });
+    expect(first.status).toBe(200);
+    const clip = await first.json();
+    expect(await (await parts(up.id)).json()).toEqual({ partSize: PART, parts: [1, 2] });
+    expect((await sendPart(up.id, 2, Buffer.alloc(10, 2))).status).toBe(200);
+    const again = await app.request(`/api/clips/${up.id}/complete`, { method: "POST" });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual(clip);
+
+    const swept = await init();
+    rmSync(path.join(dataDir, "clips", swept.id), { recursive: true, force: true });
+    expect((await parts(swept.id)).status).toBe(404);
+  });
+
   it("refuses to tell anyone else which parts are there, or anything for a bad id", async () => {
     const up = await init();
     await sendPart(up.id, 1, Buffer.alloc(PART, 1));

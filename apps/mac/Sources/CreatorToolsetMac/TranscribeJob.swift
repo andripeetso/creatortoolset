@@ -198,7 +198,7 @@ struct TranscribeJob {
         if halt() { throw TranscribeGone() }
         guard let proxies, let want = Int64(o["proxy"] ?? ""), want >= 0 else { return nil }
         // a proxy with no size from the server is kept under its own name: a `version.mp4` cached before sizes were
-        // checked (a0d67aa81) may be truncated, and the folder is shared with ProxyCache, so it is left alone, not trusted
+        // checked (a0d67aa81) may be truncated, so it is not trusted here, and LookAwayJob reads that name in this folder
         let cached = proxies.appendingPathComponent(want == 0 ? "\(version).unsized.mp4" : "\(version).mp4")
         if let have = Self.size(cached.path) {
             if have > 0 && (want == 0 || have == want) { return cached }
@@ -219,7 +219,10 @@ struct TranscribeJob {
             try? FileManager.default.removeItem(at: part)
             throw TranscribeRefused(why: "The proxy could not be downloaded from the server (HTTP \(downloaded.status)).")
         }
+        // one trusted file per version: the verified download replaces the other name's copy (a size-unknown one leaves
+        // the untrusted `version.mp4` gone; a size-known one leaves no `.unsized.mp4` behind)
         try? FileManager.default.removeItem(at: cached)
+        try? FileManager.default.removeItem(at: proxies.appendingPathComponent(want == 0 ? "\(version).mp4" : "\(version).unsized.mp4"))
         try FileManager.default.moveItem(at: part, to: cached)
         return cached
     }

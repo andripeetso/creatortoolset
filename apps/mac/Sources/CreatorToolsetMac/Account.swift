@@ -369,6 +369,24 @@ typealias AccountReply = [String: String]
 @MainActor
 final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let vault = AppIdentity.keychain("account")
+
+    /// The token is kept under the server's host:port (as the other per-server items are), so two account servers on
+    /// one host keep their own. The legacy bare-host item of that host goes once the token is kept under the new key.
+    static func keepToken(_ token: String, for server: URL) -> Bool {
+        guard DeviceVault.save(token, for: server, service: vault) else { return false }
+        if let legacy = legacyVaultKey(server) { DeviceVault.remove(for: legacy, service: vault) }
+        return true
+    }
+
+    static func forgetToken(for server: URL) {
+        DeviceVault.remove(for: HostSwitches.hostKey(for: server), service: vault)
+        if let legacy = legacyVaultKey(server) { DeviceVault.remove(for: legacy, service: vault) }
+    }
+
+    private static func legacyVaultKey(_ server: URL) -> String? {
+        guard let bare = server.host?.lowercased(), bare != HostSwitches.hostKey(for: server) else { return nil }
+        return bare
+    }
     private let serverKey = "accountServer"
     /// Where the sign-in sheet sits, and what to do with a new profile (the server on this Mac takes it).
     var window: () -> NSWindow? = { nil }
@@ -404,7 +422,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var profileKey: String { "accountProfile.\(host)" }
 
     var profile: AccountProfile? {
-        guard DeviceVault.token(for: host, service: Self.vault) != nil,
+        guard let server, DeviceVault.token(for: server, service: Self.vault) != nil,
               let data = UserDefaults.standard.data(forKey: profileKey) else { return nil }
         return try? JSONDecoder().decode(AccountProfile.self, from: data)
     }
@@ -440,7 +458,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
             do {
                 let fresh = try await client.me(token)
                 guard generation == gen, host == savedHost,
-                      DeviceVault.token(for: savedHost, service: Self.vault) == token else {
+                      DeviceVault.token(for: server, service: Self.vault) == token else {
                     return await status()
                 }
                 keep(fresh)
@@ -450,7 +468,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
                 return signedIn
             } catch AccountError.signedOut {
                 if generation == gen, host == savedHost,
-                   DeviceVault.token(for: savedHost, service: Self.vault) == token {
+                   DeviceVault.token(for: server, service: Self.vault) == token {
                     ended()
                 }
             } catch {
@@ -483,7 +501,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     private func ended() {
         generation &+= 1
         AppLog.write("the account server ended this Mac's sign-in: it asks to sign in again")
-        DeviceVault.remove(for: host, service: Self.vault)
+        if let server { Self.forgetToken(for: server) }
         UserDefaults.standard.removeObject(forKey: profileKey)
         UserDefaults.standard.removeObject(forKey: providerKey)
         UserDefaults.standard.set(true, forKey: endedKey)
@@ -494,16 +512,16 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// A server that no longer takes plain tokens, or no longer knows this one, ends the sign-in here, so the app asks
     /// for it again. Offline or an older server: it stays plain and is tried again next launch.
     func token() async -> String? {
-        guard let server, let token = DeviceVault.token(for: host, service: Self.vault) else { return nil }
+        guard let server, let token = DeviceVault.token(for: server, service: Self.vault) else { return nil }
         guard !bindTried, !BoundTokens.contains(token), DPoPKey.shared != nil else { return token }
         let gen = generation
         let savedHost = host
         bindTried = true
         switch await AccountClient(server: server, key: DPoPKey.shared).bind(token) {
         case .bound, .later:
-            return generation == gen && host == savedHost && DeviceVault.token(for: savedHost, service: Self.vault) == token ? token : nil
+            return generation == gen && host == savedHost && DeviceVault.token(for: server, service: Self.vault) == token ? token : nil
         case .refused:
-            if generation == gen && host == savedHost && DeviceVault.token(for: savedHost, service: Self.vault) == token {
+            if generation == gen && host == savedHost && DeviceVault.token(for: server, service: Self.vault) == token {
                 ended()
             }
             return nil
@@ -520,8 +538,8 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
         session = nil
         answer(["state": "cancelled"])
         pkce = nil
-        let old = DeviceVault.token(for: savedHost, service: Self.vault)
-        DeviceVault.remove(for: savedHost, service: Self.vault)
+        let old = savedServer.flatMap { DeviceVault.token(for: $0, service: Self.vault) }
+        if let savedServer { Self.forgetToken(for: savedServer) }
         UserDefaults.standard.removeObject(forKey: profileKey)
         UserDefaults.standard.removeObject(forKey: providerKey)
         UserDefaults.standard.removeObject(forKey: endedKey)
@@ -537,7 +555,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// Drops a linked sign-in from the account (Settings → Account → Connected accounts).
     func unlink(_ provider: String) async -> AccountReply {
         guard let server else { return ["state": "off"] }
-        guard let token = DeviceVault.token(for: host, service: Self.vault) else { return ["state": "signedOut"] }
+        guard let token = DeviceVault.token(for: server, service: Self.vault) else { return ["state": "signedOut"] }
         let gen = generation
         let savedHost = host
         do {
@@ -555,7 +573,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     func signIn(_ provider: String, link: Bool = false, done: @escaping (AccountReply) -> Void) {
         guard let server else { return done(["state": "off"]) }
         guard accountProviders.contains(provider) else { return done(["state": "error", "message": "Unknown sign-in."]) }
-        let token = DeviceVault.token(for: host, service: Self.vault)
+        let token = DeviceVault.token(for: server, service: Self.vault)
         if link && token == nil { return done(["state": "signedOut"]) }
         session?.cancel()
         pending?(["state": "cancelled"])
@@ -611,7 +629,7 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
     /// names). `done` once: sent, signedOut, cancelled, off, or error with the catalog's words.
     func publish(_ text: String, done: @escaping (AccountReply) -> Void) {
         guard let server else { return done(["state": "off"]) }
-        guard let token = DeviceVault.token(for: host, service: Self.vault) else { return done(["state": "signedOut"]) }
+        guard let token = DeviceVault.token(for: server, service: Self.vault) else { return done(["state": "signedOut"]) }
         guard let pack = packToPublish(text) else { return done(["state": "error", "message": "That isn't a pack this app can read."]) }
         let who = profile.map { $0.email.isEmpty ? $0.name : $0.email } ?? ""
         let words = publishAlertText(name: pack.name, holds: pack.holds, host: host, who: who)
@@ -665,10 +683,10 @@ final class Account: NSObject, ASWebAuthenticationPresentationContextProviding {
         do {
             let (token, profile) = try await AccountClient(server: server, key: DPoPKey.shared).exchange(code, verifier: pair.verifier)
             guard generation == gen, host == savedHost else { return answer(["state": "cancelled"]) }
-            if let old = DeviceVault.token(for: savedHost, service: Self.vault), old != token { await leaving(old, token) }
+            if let old = DeviceVault.token(for: server, service: Self.vault), old != token { await leaving(old, token) }
             guard generation == gen, host == savedHost else { return answer(["state": "cancelled"]) }
             generation &+= 1
-            guard DeviceVault.save(token, for: savedHost, service: Self.vault) else {
+            guard Self.keepToken(token, for: server) else {
                 return answer(["state": "error", "message": "The Keychain didn't keep the sign-in."])
             }
             UserDefaults.standard.set(savedProvider, forKey: providerKey)

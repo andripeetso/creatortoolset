@@ -12,7 +12,7 @@ import {
   PART_SIZE,
   partsStatus,
   pendingUploadBytes,
-  readUploadState,
+  readUploadOrJoined,
   receivePart,
   reserveProgressive,
   startUpload,
@@ -1100,13 +1100,15 @@ clipsApp.post("/:id/complete", async (c) => {
   if (!okId(id)) return c.json({ error: "Not found" }, 404);
   const existing = await ownedMeta(id, c.get("user"));
   if (existing) return c.json(publicMeta(existing));
-  const state = await readUploadState(partsDir(id));
-  if (!state) return c.json({ error: "No upload in progress" }, 409);
+  // joined already (the answer was lost before the record was made): its record is made from the joined state
+  const found = await readUploadOrJoined(partsDir(id));
+  if (!found) return c.json({ error: "No upload in progress" }, 409);
+  const { state, joined } = found;
   if (state.owner !== c.get("user").username && c.get("user").role !== "admin") {
     return c.json({ error: "Not found" }, 404);
   }
   try {
-    await assembleParts(partsDir(id), recordingPath(id), state, env.dataDir);
+    if (!joined) await assembleParts(partsDir(id), recordingPath(id), state, env.dataDir);
     const meta = await finishUpload(
       id,
       state.name,
