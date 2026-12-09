@@ -12,6 +12,7 @@ import { enqueueJob, prepareFirst } from "../library/jobs";
 import { ffmpegSlot } from "../library/media/run";
 import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { askVersionIn, editorKey, editorRoute, heardForEditor, versionRoute, wordsOf, type TimedWord } from "../library/transcribe";
+import { readVoicePrefs } from "../lib/speech";
 import { eyelineOf } from "./eyeline";
 import { measurable } from "./media";
 import { allBroll, isMusic } from "./plan";
@@ -251,6 +252,10 @@ function editorWantsAgain(db: ReturnType<typeof libraryDb>, versionId: string, b
   if (!want) return null;
   const t = db.prepare("SELECT provider, model FROM transcripts WHERE version_id = ?").get(versionId) as { provider: string; model: string | null } | undefined;
   if (t?.provider === want.provider && (want.provider !== "computer" || t.model === want.model)) return null;
+  // the row with no choice of its own asks only for a key's transcript ("um" and restarts kept): one a key already
+  // wrote is that, whichever key, and is not paid for again
+  const own = readVoicePrefs(by).stt.per.editor;
+  if ((!own || own.engine === "auto") && (t?.provider === "deepgram" || t?.provider === "openai")) return null;
   return editorKey(versionId, want);
 }
 

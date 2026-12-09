@@ -198,7 +198,9 @@ describe("AI Editor preview", () => {
       execFileSync(ffmpegCommand(), ["-v", "error", "-i", plannedOut, "-vf", `select=eq(n\\,${n}),crop=2:2:iw/2:ih*${y}`, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])[0]!;
     const normal = at(3);
     for (const [n, y] of [[9, 0.5], [15, 0.5], [21, 0.75]] as const) expect(normal - at(n, y), `frame ${n}`).toBeGreaterThan(20);
-    expect(Math.abs(normal - at(21, 0.25))).toBeLessThanOrEqual(6); // the split's normal half stays as it was
+    // the split's normal half stays as it was: a converted one is 20 and more off (above). FFmpeg before 7 changes a
+    // picture's colour form beside an HDR one by its own default matrix, a shade off (9 on 6.1), so not held to 6
+    expect(Math.abs(normal - at(21, 0.25))).toBeLessThanOrEqual(12);
   }, 60_000);
 
   it("fades a shot from and to black as the editor's player does (to 9/255), and a gap on V1 stays black for its length", async () => {

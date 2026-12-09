@@ -99,7 +99,9 @@ describe("estimate", () => {
     expect(step("describe").seconds).toBeCloseTo(2000 / 3, 5);
     // on by default, and a person's own server makes them with its own model, with no key
     expect(step("embed")).toMatchObject({ route: "device", seconds: 200 });
-    expect(e.seconds).toBe(Math.max(...e.steps.map((s) => s.seconds)));
+    // its own model's search entries share the one line of heavy runs with the files, so those two add up (total)
+    expect(e.seconds).toBe(step("files").seconds + step("embed").seconds);
+    expect(e.seconds).toBeGreaterThan(Math.max(...e.steps.map((s) => s.seconds)));
     // the server shared by many has no model of its own: with no OpenAI key there, nothing makes them
     process.env.CT_SERVER = "cloud";
     const shared = await estimate("lib_e", "local", { clips: 100, bytes: 100 * 30_000_000 });
