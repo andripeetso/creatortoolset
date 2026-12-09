@@ -1046,10 +1046,23 @@ describe("a card asked for over a range", () => {
     ]);
   });
 
-  it("left out with a note when the cut does not reach it, and when it covers a card laid before", () => {
-    const laid = placeCards(timeline(), [clip("card-c1", 10, 13, 90), clip("card-c2", 0.5, 4.5), clip("card-c3", 3, 5)]);
-    expect(laid.notes).toEqual(["no room for “card-c1” in this cut", "no room for “card-c3” in this cut"]);
-    expect(laid.timeline.tracks.V2.items.filter((i) => i.src.startsWith("card-")).map((i) => i.src)).toEqual(["card-c2"]);
+  it("one that runs past the end of the cut stops at its end; left out with a note when the cut does not reach it at all, and when it covers a card laid before", () => {
+    const laid = placeCards(timeline(), [clip("card-c1", 10, 13, 90), clip("card-c2", 0.5, 4.5), clip("card-c3", 3, 5), clip("card-c4", 500, 503)]);
+    expect(laid.notes).toEqual(["no room for “card-c3” in this cut", "no room for “card-c4” in this cut"]);
+    const cards = laid.timeline.tracks.V2.items.filter((i) => i.src.startsWith("card-"));
+    expect(cards.map((i) => i.src)).toEqual(["card-c2", "card-c1"]);
+    const end = Math.max(...laid.timeline.tracks.V1.items.map((i) => i.rec + i.len));
+    expect(end).toBeLessThan(390);
+    expect([cards[1]!.rec, cards[1]!.rec + cards[1]!.len]).toEqual([300, end]);
+  });
+
+  it("a card that lies where it goes keeps its clip as a hand left it; one that moved is laid again", () => {
+    const first = placeCards(timeline(), [clip("card-c1", 0.5, 4.5)]).timeline;
+    Object.assign(first.tracks.V2.items.find((i) => i.src === "card-c1")!, { zoom: 1.2, fade_in: 6 });
+    const again = placeCards(first, [clip("card-c1", 0.5, 4.5)]).timeline;
+    expect(again.tracks.V2.items.find((i) => i.src === "card-c1")).toEqual({ src: "card-c1", in: 0, len: 120, rec: 15, zoom: 1.2, fade_in: 6 });
+    const moved = placeCards(first, [clip("card-c1", 1, 5)]).timeline;
+    expect(moved.tracks.V2.items.find((i) => i.src === "card-c1")).toEqual({ src: "card-c1", in: 0, len: 120, rec: 30 });
   });
 });
 
@@ -1125,15 +1138,15 @@ describe.skipIf(rootReplaced)("cards asked for by range", () => {
     settle(id);
   });
 
-  it("a version cut again places the range with no AI call, and leaves it out with a note when the cut is too short", async () => {
+  it("a version cut again places the range with no AI call, and stops it at the end of a cut made shorter", async () => {
     await saveDraft(rangeId, "v1", { timeline: timeline(["L3"]), notes: [] }); // 2 s
     settle(rangeId);
     enqueueJob(libraryDb(), "maker", `${rangeId}:v1`, "cards", "maker", true, "edit_jobs");
     only(rangeId);
     await step();
     expect(asked).toEqual([]);
-    expect(cardsOnCut(rangeId)).toEqual([]);
-    expect((await view(rangeId)).cards!.v1!.note).toBe("Cards: no room for “Tuck your chin” in this cut");
+    expect(cardsOnCut(rangeId)).toEqual([{ src: "card-c1", in: 0, len: 45, rec: 15 }]);
+    expect((await view(rangeId)).cards!.v1!.note).toBeUndefined();
   });
 
   it("cards drawn before stay when more are asked for, and replace starts them afresh", async () => {

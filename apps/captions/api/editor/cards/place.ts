@@ -118,18 +118,20 @@ export function placeAt(tl: Timeline, at: { from: number; to: number }, anchor?:
   return at;
 }
 
-/** A range in seconds on the cut, in timeline frames; null when it starts before the cut or runs past its end. */
+/**
+ * A range in seconds on the cut, in timeline frames; null when it starts before the cut or after its end. One that runs
+ * past the end stops at the end: a cut made shorter keeps the card over what is left of its place, not without it.
+ */
 function rangeWindow(tl: Timeline, at: { from: number; to: number }): Window | null {
   const rec = Math.round(at.from * tl.fps);
-  let end = Math.round(at.to * tl.fps);
-  const cutEnd = cutEndOf(tl);
-  if (end === cutEnd + 1) end = cutEnd;
-  return rec >= 0 && end > rec && end <= cutEnd ? { rec, len: end - rec } : null;
+  const end = Math.min(Math.round(at.to * tl.fps), cutEndOf(tl));
+  return rec >= 0 && end > rec ? { rec, len: end - rec } : null;
 }
 
 /**
  * Lays the cards over `tl` (a copy comes back; the speaker track is untouched). Cards placed before are taken off
- * all video overlay tracks (V2..V9) first, so a version cut again gets them where its lines are now. An opaque cutaway
+ * all video overlay tracks (V2..V9) first, so a version cut again gets them where its lines are now; one that lies
+ * where it goes already keeps its clip as it is (what a hand set on it: its zoom, its fades). An opaque cutaway
  * on V2 removes/splits underlying B-roll on V2; overlay cards (`mode === "overlay"`) and cards on V3..V9 never alter
  * V2 or any lower track. Overlaps are enforced per track so simultaneous cards on separate tracks (e.g. V3 + V4) are allowed.
  */
@@ -138,9 +140,12 @@ export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timelin
   const notes: string[] = [];
   const own = new Set(Object.keys(out.sources).filter((k) => isCardSource(k, out.sources[k])));
   for (const k of own) delete out.sources[k];
+  const was = new Map<string, { track: VideoOverlayTrackId; item: Item }[]>();
   for (const tid of trackIdsOf(out.tracks, "V", true) as VideoOverlayTrackId[]) {
     const tr = out.tracks[tid];
-    if (tr) tr.items = tr.items.filter((i) => !own.has(i.src));
+    if (!tr) continue;
+    for (const item of tr.items) if (own.has(item.src)) was.set(item.src, [...(was.get(item.src) ?? []), { track: tid, item }]);
+    tr.items = tr.items.filter((i) => !own.has(i.src));
   }
   const lineMin = rulesAt(out.fps).min;
   const rangeMin = Math.max(1, Math.round(MIN_CARD_SECONDS * out.fps));
@@ -177,7 +182,9 @@ export function placeCards(tl: Timeline, cards: CardClip[]): { timeline: Timelin
         : out.tracks.V2.items.filter((i) => i.rec + i.len <= rec || i.rec >= rec + len);
     }
     out.sources[c.key] = c.source;
-    out.tracks[track]!.items.push({ src: c.key, in: 0, len, rec });
+    const before = was.get(c.key);
+    const same = before?.length === 1 && before[0]!.track === track && before[0]!.item.rec === rec && before[0]!.item.len === len ? before[0]!.item : null;
+    out.tracks[track]!.items.push(same ?? { src: c.key, in: 0, len, rec });
     touched.add(track);
   }
   for (const tid of touched) {

@@ -389,11 +389,12 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   const cards = cardState?.cards ?? [];
   const stagedCards = cardState?.staged ?? [];
   const formatCard = (
-    c: { id: string; text: string; liked?: boolean; mode?: string; track?: string; from?: number; to?: number },
+    c: { id: string; text: string; liked?: boolean; mode?: string; track?: string; from?: number; to?: number; off?: boolean },
     isStaged = false,
   ) => {
     const tags = [
       isStaged ? "staged" : undefined,
+      c.off ? "not on the cut" : undefined,
       c.mode,
       c.track,
       c.from !== undefined && c.to !== undefined ? `${round2(c.from)}–${round2(c.to)}s` : undefined,

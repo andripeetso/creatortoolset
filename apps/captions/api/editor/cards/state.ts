@@ -327,6 +327,8 @@ export function cardsView(editId: string, variants: string[]): Record<string, Ed
           ...(c.mode ? { mode: c.mode } : {}),
           ...(c.track || c.mode ? { track: cardTrackOf(c) } : {}),
           ...(c.at ? { from: c.at.from, to: c.at.to } : {}),
+          // drawn, and the cut as it is has no room for it (the note says which and why)
+          ...(st.placed && !st.placed.includes(c.id) ? { off: true as const } : {}),
         })),
       ...(staged.length ? { staged } : {}),
       ...(st.note || st.left?.length ? { note: noteOf([st.note, ...(st.left ?? [])].filter(Boolean).join("; ")) } : {}),

@@ -822,6 +822,7 @@ describe("card_make surgical overlays, direct scripts, and editor_view card meta
               cards: [
                 { id: "c1", text: "Lower third", mode: "overlay", track: "V3", from: 1.25, to: 4.5, liked: true },
                 { id: "c2", text: "Title card", mode: "cutaway", track: "V2" },
+                { id: "c4", text: "Tally", mode: "cutaway", track: "V2", from: 9, to: 12, off: true },
               ],
               staged: [
                 { id: "c3", text: "Pending overlay", mode: "overlay", track: "V4", from: 5, to: 7.5 },
@@ -837,7 +838,7 @@ describe("card_make surgical overlays, direct scripts, and editor_view card meta
 
     const out = (await handler("editor_view")({ edit: EDIT, version: "v1" }, ctx)) as { view: string };
     expect(out.view).toContain(
-      'Cards on v1: c1 [overlay, V3, 1.25–4.5s] "Lower third" (liked); c2 [cutaway, V2] "Title card"; c3 [staged, overlay, V4, 5–7.5s] "Pending overlay"',
+      'Cards on v1: c1 [overlay, V3, 1.25–4.5s] "Lower third" (liked); c2 [cutaway, V2] "Title card"; c4 [not on the cut, cutaway, V2, 9–12s] "Tally"; c3 [staged, overlay, V4, 5–7.5s] "Pending overlay"',
     );
 
     const stagedOnly = fakeCtx((path) => {
