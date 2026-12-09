@@ -276,6 +276,7 @@ describe("ffmpeg", () => {
     const modeFile = path.join(stubDir, "mode");
     const readyFile = path.join(stubDir, "ready");
     const exitedFile = path.join(stubDir, "exited");
+    const termedFile = path.join(stubDir, "termed");
     const scriptFile = path.join(stubDir, "trap.mjs");
     const stubBin = path.join(stubDir, "fake-ffmpeg.sh");
     writeFileSync(
@@ -284,13 +285,14 @@ describe("ffmpeg", () => {
 const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
 if (mode === "sleep") {
   writeFileSync(${JSON.stringify(readyFile)}, "1");
-  setTimeout(() => process.exit(1), 120);
+  setTimeout(() => process.exit(1), 400);
 } else {
   process.on("SIGTERM", () => {
+    writeFileSync(${JSON.stringify(termedFile)}, "1");
     setTimeout(() => {
       writeFileSync(${JSON.stringify(exitedFile)}, "1");
       process.exit(0);
-    }, 150);
+    }, 600);
   });
   writeFileSync(${JSON.stringify(readyFile)}, "1");
   setInterval(() => {}, 1000);
@@ -300,9 +302,14 @@ if (mode === "sleep") {
     writeFileSync(stubBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptFile)} "$@"\n`);
     chmodSync(stubBin, 0o755);
 
-    const waitReady = async () => {
-      while (!existsSync(readyFile)) await new Promise((r) => setTimeout(r, 10));
+    // bounded: a stub that never gets there fails this test, and the finally below gives FFMPEG_PATH back to the next ones
+    const waitFor = async (file: string) => {
+      for (const end = Date.now() + 10_000; !existsSync(file); ) {
+        if (Date.now() > end) throw new Error(`the stub never wrote ${path.basename(file)}`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
     };
+    const waitReady = () => waitFor(readyFile);
 
     const prevPath = process.env.FFMPEG_PATH;
     const prevConc = process.env.FFMPEG_CONCURRENCY;
@@ -313,6 +320,7 @@ if (mode === "sleep") {
       writeFileSync(modeFile, "trap");
       rmSync(readyFile, { force: true });
       rmSync(exitedFile, { force: true });
+      rmSync(termedFile, { force: true });
       const ac = new AbortController();
       let waiterEntered = false;
       let caught: unknown;
@@ -332,8 +340,8 @@ if (mode === "sleep") {
       });
 
       ac.abort(new Error("scrubbed-aborted"));
-      // 45ms into the 150ms SIGTERM shutdown delay: child is still alive and slot must remain held
-      await new Promise((r) => setTimeout(r, 45));
+      // told to stop, and inside its 600ms shutdown delay: the child is still alive and the slot must remain held
+      await waitFor(termedFile);
       expect(waiterEntered).toBe(false);
       expect(existsSync(exitedFile)).toBe(false);
       expect(await processesGone(10)).toBe(false);
@@ -346,17 +354,19 @@ if (mode === "sleep") {
       // 1b) runScrubbedMediaTool also holds heavyMediaSlot across SIGTERM grace period on timeoutMs
       rmSync(readyFile, { force: true });
       rmSync(exitedFile, { force: true });
+      rmSync(termedFile, { force: true });
       let timeoutWaiterEntered = false;
       let timeoutCaught: unknown;
-      const timedOut = runScrubbedMediaTool(["-i", "none"], { workdir: stubDir, timeoutMs: 40 }).then(
+      // long enough for the stub to start on a loaded machine: one stopped before it listens for SIGTERM dies at once
+      const timedOut = runScrubbedMediaTool(["-i", "none"], { workdir: stubDir, timeoutMs: 1_000 }).then(
         () => undefined,
         (e: unknown) => {
           timeoutCaught = e;
         },
       );
       await waitReady();
-      // Wait past the 40ms timeout but well within the 150ms SIGTERM grace window
-      await new Promise((r) => setTimeout(r, 65));
+      // past the timeout (the stub was told to stop) and inside its 600ms shutdown delay
+      await waitFor(termedFile);
       const timeoutWaiter = heavyMediaSlot(async () => {
         timeoutWaiterEntered = true;
         expect(existsSync(exitedFile)).toBe(true);
