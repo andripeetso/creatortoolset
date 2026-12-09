@@ -244,7 +244,13 @@ describe("the seams: a step on a computer leaves what it leaves on the server", 
     expect(existsSync(path.join(r.c.edit, "review.json"))).toBe(false);
     expect(filed).toHaveLength(1);
     const review = filed[0] as { thumb: string; wave: string };
-    expect(review).toEqual({ variant: "v1", fails: [], thumb: path.join("editor", e.id, "previews", "v1.jpg"), wave: path.join("editor", e.id, "previews", "v1.wave.json") });
+    expect(review).toEqual({
+      variant: "v1",
+      fails: [],
+      thumb: path.join("editor", e.id, "previews", "v1.jpg"),
+      wave: path.join("editor", e.id, "previews", "v1.wave.json"),
+      sprite: path.join("editor", e.id, "previews", "v1.sprite.jpg"),
+    });
     expect(existsSync(path.join(C, review.thumb))).toBe(true);
     expect(JSON.parse(readFileSync(path.join(C, review.wave), "utf8")).peaks.length).toBeGreaterThan(0);
   }, 240_000);

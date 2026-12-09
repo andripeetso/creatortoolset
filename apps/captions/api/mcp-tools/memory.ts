@@ -11,7 +11,7 @@ export const memoryTools: ToolModule = {
     {
       name: "remember",
       description:
-        "Keep a standing preference about the user or their work for later chats. quote: their exact words, typed here or in their own Review comment (then review: the video's link). rule: it as one clean instruction. A correction that would hold for their next piece too is one. To reword a kept one, quote its words. Not for the piece at hand.",
+        "Keep a standing preference about the user or their work for later chats. quote: their exact words, typed here or in their own Review comment (then review: the video's link). rule: it as one clean instruction. A correction that would hold for their next piece too is one. If it changes a kept one, reword that one: quote its words. Not for the piece at hand.",
       inputSchema: { type: "object", properties: { quote: str, rule: str, review: str, project_only: { type: "boolean" } }, required: ["quote", "rule"] },
       dockOnly: true,
     },

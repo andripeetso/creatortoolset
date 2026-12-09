@@ -108,8 +108,8 @@ describe("with nothing kept, nothing is different", () => {
     expect(mine).toEqual(memoryTools.defs.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
     // what every turn of every person with a tool-taking AI now carries: say so in the commit when this number moves
     const bytes = (list: unknown[]) => Buffer.byteLength(JSON.stringify(list));
-    expect(bytes(inside) - bytes(inside.filter((x) => !mine.includes(x)))).toBe(724);
-    expect(bytes(mine)).toBe(725);
+    expect(bytes(inside) - bytes(inside.filter((x) => !mine.includes(x)))).toBe(745);
+    expect(bytes(mine)).toBe(746);
   });
 
   it("the assistant's turn and the steps that make an edit read the store into a prompt; Write it for me on a workspace's form and the Personas draft read the kept lines into their drafts", () => {

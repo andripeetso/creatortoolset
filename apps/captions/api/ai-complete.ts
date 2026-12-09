@@ -877,6 +877,12 @@ export async function completeWithFallback<T>(
       }
       try {
         const text = await provider.complete(system, user, cancelSignal, opts);
+        // a connected AI's answer that cannot be read is asked for once more, shown what it answered and why that could
+        // not be read: a step is not lost to one answer out of form, whichever model gave it
+        if (provider.id === "mac" && !cancelSignal?.aborted) {
+          const unread = unreadable(text, parse);
+          if (unread) return parseAnswer(provider.id, await provider.complete(system, askAgain(user, text, unread), cancelSignal, opts), parse);
+        }
         return parseAnswer(provider.id, text, parse);
       } catch (e) {
         if (e instanceof MacClaudeError && !MAC_MISS.has(e.kind)) throw e; // Claude on the Mac had it: a Stop, timeout or failure never reaches the API key
@@ -1109,6 +1115,20 @@ async function streamAnthropic(system: string, user: string, cancelSignal: Abort
     reservation?.release();
   }
 }
+
+/** Why `text` cannot be read as the answer, or null when it can (or when its reader refuses it for good: that is no slip of form). */
+function unreadable<T>(text: string, parse: (text: string) => T): string | null {
+  try {
+    parse(text);
+    return null;
+  } catch (e) {
+    return e instanceof AiProviderError && !e.retryable ? null : e instanceof Error ? e.message : "it did not parse";
+  }
+}
+
+/** The same request asked again after an answer that could not be read: what was answered, and why it could not be read. */
+export const askAgain = (user: string, answer: string, why: string): string =>
+  `${user}\n\nYour answer to this could not be read (${why}). It began:\n${answer.slice(0, 600) || "(nothing)"}\n\nAnswer again in exactly the form asked for above, and nothing else.`;
 
 /** A Mac answer that does not parse is Claude's failure, not a miss: the API key must not run the same request again. */
 export function parseAnswer<T>(id: ProviderId, text: string, parse: (text: string) => T): T {

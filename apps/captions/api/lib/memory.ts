@@ -9,14 +9,16 @@ import { MEMORY_CAP, MEMORY_QUOTE_MAX, MEMORY_RULE_MAX, MEMORY_QUOTE_MIN, even, 
 /**
  * What the assistant keeps from one chat to the next: one file per account, $DATA_DIR/memory/<user>.json (0600).
  *
- * NO JOB'S PROMPT READS THIS BUT THE ASSISTANT'S DOCK. memoryBlock() is for api/assistant.ts's turn and nothing else:
- * never the Workshop's writer, the AI Editor, captions, a scheduled run or any other job (memory.test.ts checks who
- * imports this file). Those jobs' prompts are not this feature's to change. One other reader, on the person's own
- * press: Write it for me on a workspace's form (memoryFor, api/workshop.ts) writes the kept lines into a draft of the
- * instructions, which the person sees before saving. That is how a kept line reaches the other jobs: as part of
- * instructions the person chose to save.
+ * TWO PROMPTS READ THIS: the assistant's dock (memoryBlock(), api/assistant.ts's turn) and the steps that make an
+ * edit (memoryFor, editor/styles.ts: the rules its maker asked to be kept, beside the style's own). Never the
+ * Workshop's writer, captions, a scheduled run or any other job (memory.test.ts checks who imports this file). One
+ * other reader, on the person's own press: Write it for me on a workspace's form (memoryFor, api/workshop.ts) writes
+ * the kept lines into a draft of the instructions, which the person sees before saving. That is how a kept line
+ * reaches the other jobs: as part of instructions the person chose to save.
  *
- * A fact gets in one way, keep(): its quote must stand in something the person typed themselves in that chat. What
+ * A fact gets in one way, keep(): its quote must stand in something the person wrote themselves, in that chat or in
+ * their own Review comment (api/memory.ts saidInReview). A changed preference rewords the kept one (the same call,
+ * quoting its words), or the person edits or removes it in Settings, Memory: nothing is reworded or dropped unasked. What
  * is kept is the rule the assistant writes from it (one plain sentence: what the prompt and Settings show), with
  * their wording beside it (`said`). A fact kept before rules were written has only their wording. The store has a fixed size
  * (MEMORY_CAP): when it is full keep() refuses, and nothing is dropped to make room.

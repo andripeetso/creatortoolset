@@ -270,9 +270,26 @@ describe("Anthropic usage, effort and Stop", () => {
     const wait2 = macClaudeApp.request("/wait", { method: "POST" });
     const answer2 = completeWithFallback("sys", "user", undefined, () => { throw new Error("neither a reply nor edits"); }, { only: ["mac", "anthropic"], mac: { provider: onMac } }).catch((e: unknown) => e);
     const { id: id2 } = (await (await wait2).json()) as { id: string };
+    const wait3 = macClaudeApp.request("/wait", { method: "POST" });
     await macClaudeApp.request(`/${id2}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Sure, here is a note." }) });
+    // asked once more, shown its answer and why it could not be read; a second answer out of form is the failure
+    const again = (await (await wait3).json()) as { id: string; user: string };
+    expect(again.user).toContain("could not be read (neither a reply nor edits). It began:\nSure, here is a note.");
+    await macClaudeApp.request(`/${again.id}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Still a note." }) });
     expect(await answer2).toMatchObject({ kind: "failed" });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a connected AI's answer out of form is asked for again, and the second one is read", async () => {
+    const parse = (t: string) => JSON.parse(t) as { ok: boolean };
+    const wait = macClaudeApp.request("/wait", { method: "POST" });
+    const answer = completeWithFallback("sys", "user", undefined, parse, { only: ["mac"], mac: { provider: onMac } });
+    const { id } = (await (await wait).json()) as { id: string };
+    const wait2 = macClaudeApp.request("/wait", { method: "POST" });
+    await macClaudeApp.request(`/${id}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "Here you go!" }) });
+    const { id: id2 } = (await (await wait2).json()) as { id: string };
+    await macClaudeApp.request(`/${id2}/done`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: '{"ok":true}' }) });
+    expect(await answer).toEqual({ ok: true });
   });
 });
 
