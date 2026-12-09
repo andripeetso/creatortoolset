@@ -100,3 +100,39 @@ describe("a download that failed on the network", () => {
     expect(((await res.json()) as { autoRetries?: number }).autoRetries).toBeUndefined();
   });
 });
+
+describe("transcripts skipped for want of a speech engine", () => {
+  it("wait again on the next run once an engine is there, and the warning goes", async () => {
+    const { reopenSkippedTranscripts } = await import("./instagram");
+    const user: AuthVars["user"] = { username: "local", role: "admin", cloud: true, off: [] };
+    const skipped = () =>
+      ({
+        id: randomUUID(),
+        warnings: ["Transcripts skipped: needs a speech model on one of your computers, or a Deepgram or OpenAI key", "Comments: none read"],
+        jobs: [{ type: "transcript", status: "skipped" }],
+        slides: [
+          { index: 0, kind: "video", transcript: { status: "skipped" } },
+          { index: 1, kind: "video", hasAudio: false, transcript: { status: "skipped" } },
+          { index: 2, kind: "image", transcript: { status: "skipped" } },
+        ],
+      }) as unknown as Parameters<typeof reopenSkippedTranscripts>[0];
+    delete process.env.DEEPGRAM_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    // nothing writes them yet: the post stays as it was
+    const still = skipped();
+    expect(reopenSkippedTranscripts(still, user)).toBe(false);
+    expect(still.warnings).toHaveLength(2);
+    expect(still.slides[0]!.transcript.status).toBe("skipped");
+    process.env.OPENAI_API_KEY = "sk-test";
+    try {
+      const meta = skipped();
+      expect(reopenSkippedTranscripts(meta, user)).toBe(true);
+      // the video with sound waits again; one with no sound and a picture have nothing to write
+      expect(meta.slides.map((s) => s.transcript.status)).toEqual(["pending", "skipped", "skipped"]);
+      expect(meta.jobs?.find((j) => j.type === "transcript")?.status).toBe("pending");
+      expect(meta.warnings).toEqual(["Comments: none read"]);
+    } finally {
+      delete process.env.OPENAI_API_KEY;
+    }
+  });
+});

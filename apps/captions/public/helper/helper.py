@@ -319,9 +319,9 @@ class Runner:
         """The language to hear in: the one chosen; of several, the likeliest of them, never one outside them; none chosen: whichever is heard."""
         if len(languages) <= 1:
             return languages[0] if languages else None
-        # transcribe() hears the language before it writes a word: asked for that alone, its words are never read
-        _, info = m.transcribe(pcm, language=None)
-        among = [(p, lang) for lang, p in (info.all_language_probs or []) if lang in languages]
+        # the first 30 seconds are listened to, not the whole recording
+        _, _, probs = m.detect_language(pcm)
+        among = [(p, lang) for lang, p in (probs or []) if lang in languages]
         return max(among)[1] if among else None
 
     def _run(self, mid, pcm, languages, cuda):

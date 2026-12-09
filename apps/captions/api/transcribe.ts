@@ -68,8 +68,8 @@ export const wavBlock = (user: AuthVars["user"], languages?: string[]): string |
   // a Deepgram key that is there but spent says so itself; with none, both roads are named, the free one first
   return hasKey(user, "DEEPGRAM_API_KEY") ? block : NO_TRANSCRIPTS;
 };
-/** What a person with no speech engine for transcripts reads (a Content Analyzer post's warning; its page links Settings → AI → Voice from it). */
-export const NO_TRANSCRIPTS = "Needs a speech model on one of your computers, or a Deepgram or OpenAI key";
+/** What a person with no speech engine for transcripts reads after "Transcripts skipped: " (a Content Analyzer post's warning; its page links Settings → AI → Voice from it). */
+export const NO_TRANSCRIPTS = "needs a speech model on one of your computers, or a Deepgram or OpenAI key";
 
 /** What `owner`'s words are rewritten to, in what an engine wrote (speechCorrector): once, where its answer comes back. */
 const fixWords = <T extends TranscribeResult>(r: T, owner: string): T => {
@@ -118,7 +118,7 @@ export async function editorWordsFromComputer(owner: string, languages: string[]
 }
 
 /** The languages of the videos of the workspace this request works in; undefined: the person's own list (lib/video-languages.ts). */
-export const hereLanguages = async (user: AuthVars["user"]) => videoLanguages(user.username, await currentWorkspaceId(user));
+const hereLanguages = async (user: AuthVars["user"]) => videoLanguages(user.username, await currentWorkspaceId(user));
 
 const KEY_OF = { deepgram: "DEEPGRAM_API_KEY", openai: "OPENAI_API_KEY" } as const;
 
@@ -393,8 +393,8 @@ async function deepgramWords(
   // several chosen languages have a say in which one is heard: the multilingual ask is told to lean to them
   const hints = ask === "multi" ? languages.filter((l) => DG_HINTS.has(l)) : [];
   let first = await deepgramAsk(key, audio, fillers, ask, terms, { ...opts, hints });
-  // hints the service would not take must not cost the transcript: asked again without them
-  if ("error" in first && first.reason === "unavailable" && hints.length) first = await deepgramAsk(key, audio, fillers, ask, terms, opts);
+  // hints the service would not take (its 400) must not cost the transcript: asked again without them
+  if ("error" in first && first.error.startsWith("Deepgram 400") && hints.length) first = await deepgramAsk(key, audio, fillers, ask, terms, opts);
   if ("error" in first || ask === "detect") return first;
   const bytes = audio instanceof Uint8Array ? audio : new Uint8Array(audio);
   const wav = parseWav(bytes);

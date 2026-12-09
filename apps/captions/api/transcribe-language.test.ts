@@ -91,6 +91,14 @@ describe("Deepgram hears languages other than English", () => {
       });
       expect(await transcribeWav(seconds(5), LOCAL_USER, { languages: ["et", "en"] })).toMatchObject({ words: [{ text: "Tere" }] });
       expect(urlsRefused.filter((u) => !u.includes("language_hint")).length).toBeGreaterThan(0);
+      // any other refusal is not the hints' doing: it is the answer, not asked a second round without them
+      const urlsOther: string[] = [];
+      vi.stubGlobal("fetch", async (url: string) => {
+        urlsOther.push(String(url));
+        return new Response("no", { status: 422 });
+      });
+      await transcribeWav(seconds(5), LOCAL_USER, { languages: ["et", "en"] });
+      expect(urlsOther.filter((u) => u.includes("deepgram")).map((u) => u.includes("language_hint"))).toEqual([true]);
 
       const urlsEn: string[] = [];
       vi.stubGlobal("fetch", async (url: string) => {

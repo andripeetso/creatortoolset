@@ -9,7 +9,6 @@ import { connectState } from "./connect/state";
 import { joinServer, saveJoin } from "./lib/server-join";
 import { readConnectors } from "./lib/connectors/store";
 import { publicApifyStatus, readApify } from "./lib/instagram/apify";
-import { speechComputers } from "./lib/computer-transcribe";
 import { deviceEmbeds } from "./lib/device-embed";
 import { availableEngines } from "./lib/speech";
 import { connectedOwn } from "./lib/providers";
@@ -19,6 +18,7 @@ import { ownedProjects } from "./lib/workshop/workspace";
 import { ensureLibrary, mediaReady } from "./library/access";
 import { currentWorkspaceId } from "./lib/workspace-scope";
 import { hasKey } from "./my-keys";
+import { captionsComputer } from "./transcribe";
 import { pluginNeeds } from "./lib/plugin";
 import {
   apiKeysOf,
@@ -92,8 +92,9 @@ export async function haveFor(user: SessionUser): Promise<Have[]> {
   // the AI Editor takes only Parakeet on a non-Mac computer (availableEngines(..., "editor")), so it tracks its own Have.
   if (availableEngines(user, "transcripts").includes("local")) have.push("deviceTranscripts");
   if (availableEngines(user, "editor").includes("local")) have.push("editorDeviceTranscripts");
-  // a speech model the person downloaded to one of their computers (not the server's own small one): the Content Analyzer's road
-  if (speechComputers(u).some((d) => d.stt?.held.length)) have.push("computerTranscripts");
+  // a speech model the person downloaded to one of their computers that hears their languages (not the server's own
+  // small one): the Content Analyzer's road, asked the way it asks (transcribe.ts wavBlock)
+  if (captionsComputer(user, undefined, "transcripts")) have.push("computerTranscripts");
   // search by meaning without a key: a person's own server makes its index itself (library/embed.ts embedRoute)
   if (deviceEmbeds()) have.push("deviceSearch");
   // the Workshop's own check (workshop.ts workshopAi): its route, an admin's workspace AI included

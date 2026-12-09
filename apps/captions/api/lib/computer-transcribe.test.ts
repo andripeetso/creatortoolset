@@ -363,6 +363,9 @@ describe("with no Deepgram key", () => {
     setDeviceStt(box.device.id, { want: [], held: ["whisper-small.en"], getting: [], claimed: true });
     expect(wavBlock(bo, ["et"])).toBeTruthy();
     expect(wavBlock(bo, ["en"])).toBeNull();
+    // setup asks the same question: with no language chosen an English-only model does not meet the Content Analyzer's row
+    const { haveFor } = await import("../setup");
+    expect(await haveFor(bo)).not.toContain("computerTranscripts");
   });
 
   it("their own computers write it ahead of a Deepgram key they also have, and the key does when the computers are off; an OpenAI key alone is enough", async () => {
@@ -371,7 +374,7 @@ describe("with no Deepgram key", () => {
     const cy = { username: "cy", role: "user" as const, cloud: true, off: [] };
     const sound = new TextEncoder().encode("RIFF-tiny");
     // nothing writes it: both roads are named, never Deepgram alone
-    expect(wavBlock(cy, ["en"])).toBe("Needs a speech model on one of your computers, or a Deepgram or OpenAI key");
+    expect(wavBlock(cy, ["en"])).toBe("needs a speech model on one of your computers, or a Deepgram or OpenAI key");
     saveMyKey("cy", "OPENAI_API_KEY", "oa-cy");
     expect(wavBlock(cy, ["en"])).toBeNull();
     saveMyKey("cy", "OPENAI_API_KEY", null);

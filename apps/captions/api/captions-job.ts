@@ -9,8 +9,9 @@ import { checkWork } from "./lib/work-checks";
 import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { captioning, clipReadyToEdit, clipSourceFile, projectsApp } from "./projects";
-import { captionsComputer, captionsKeyService, cloudTranscribeBlock, hereLanguages, transcribeApp, userMayCloudTranscribe } from "./transcribe";
+import { captionsComputer, captionsKeyService, cloudTranscribeBlock, transcribeApp, userMayCloudTranscribe } from "./transcribe";
 import { spokenFor } from "./lib/speech";
+import { videoLanguages } from "./lib/video-languages";
 import { LOCAL_USER, findUser, type SessionUser } from "./users";
 import { dropTask, startTask, taskFor } from "./work/tasks";
 import type { Sound, SoundInput } from "./work/tasks/caption-studio";
@@ -104,14 +105,14 @@ async function caption(user: SessionUser, projectId: string, clipId: string, eng
  * saved, and the chat told. How many lines the clip now has (the person's own, when they made them on the page
  * meanwhile: theirs stay), and `note` when another engine than theirs wrote them (their computers were off).
  */
-export async function captionsHeard(actor: string, input: SoundInput, sound: Sound, files: Record<string, string>): Promise<void> {
+export async function captionsHeard(actor: string, input: SoundInput, sound: Sound, files: Record<string, string>, workspace?: string | null): Promise<void> {
   const user = !env.appSecret ? LOCAL_USER : ((u) => u && sessionOf(u))(findUser(actor));
-  const job = user ? hear(user, input, sound, files) : Promise.reject(new Error("The account is gone"));
+  const job = user ? hear(user, input, sound, files, workspace) : Promise.reject(new Error("The account is gone"));
   // a refusal or a save that failed is the job's end, said once: the sound is not cut again for it
   await job.then((r) => end(input.project, r, input.name, actor), (e: unknown) => end(input.project, e, input.name, actor));
 }
 
-async function hear(user: SessionUser, input: SoundInput, sound: Sound, files: Record<string, string>): Promise<{ lines: number; note?: string }> {
+async function hear(user: SessionUser, input: SoundInput, sound: Sound, files: Record<string, string>, workspace?: string | null): Promise<{ lines: number; note?: string }> {
   const { project: projectId, clip: clipId } = input;
   // before the mark: a sound that comes after Stop must not leave the project "being captioned"
   if (stopped.has(projectId)) throw STOPPED;
@@ -140,7 +141,8 @@ async function hear(user: SessionUser, input: SoundInput, sound: Sound, files: R
     }
   }
   if (!heard && !files["audio.f32"]) throw new Error("This computer's own speech model is not on this server");
-  heard ??= (await transcribeOnDevice(files["audio.f32"]!, projectId, undefined, spokenFor(user, await hereLanguages(user)))).words.map((w) => ({ ...w, timing: "approximate" as const }));
+  // the languages of the workspace the job was started in: the one the person is in by now may be another
+  heard ??= (await transcribeOnDevice(files["audio.f32"]!, projectId, undefined, spokenFor(user, await videoLanguages(user.username, workspace)))).words.map((w) => ({ ...w, timing: "approximate" as const }));
   const words: Word[] = heard.map((w, i) => ({ ...w, id: i + 1 }));
 
   for (let again = false; ; again = true) {

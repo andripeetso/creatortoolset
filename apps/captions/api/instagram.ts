@@ -1353,6 +1353,20 @@ function pushWarning(meta: PostMeta, text: string): void {
   meta.warnings = [...(meta.warnings ?? []).filter((w) => w !== text), text].slice(-12);
 }
 
+const TRANSCRIPTS_SKIPPED = "Transcripts skipped:";
+
+/**
+ * A post whose transcripts were skipped for want of a speech engine (wavBlock) gets them on its next run once one is
+ * there: its videos wait again, the step is open and the warning goes. True when it reopened them.
+ */
+export function reopenSkippedTranscripts(meta: PostMeta, user: SessionUser): boolean {
+  if (!meta.warnings?.some((w) => w.startsWith(TRANSCRIPTS_SKIPPED)) || wavBlock(user, getPostTranscriptLanguages(meta.id))) return false;
+  for (const s of meta.slides) if (s.kind === "video" && s.transcript.status === "skipped" && s.hasAudio !== false) s.transcript = { status: "pending" };
+  meta.jobs = patchJob(meta.jobs, "transcript", { status: "pending" });
+  meta.warnings = meta.warnings.filter((w) => !w.startsWith(TRANSCRIPTS_SKIPPED));
+  return true;
+}
+
 /* ---- pipeline ---- */
 
 function newSlide(info: PostInfo["slides"][number]): Slide {
@@ -2464,7 +2478,7 @@ async function processPost(id: string): Promise<void> {
           const blocked = wavBlock(user, getPostTranscriptLanguages(meta.id));
           if (blocked) {
             for (const s of videos) s.transcript = { status: "skipped" };
-            pushWarning(meta, `Transcripts skipped: ${blocked[0]!.toLowerCase()}${blocked.slice(1)}`);
+            pushWarning(meta, `${TRANSCRIPTS_SKIPPED} ${blocked}`);
             meta.jobs = patchJob(meta.jobs, job, { status: "skipped" });
             continue;
           }
@@ -4825,6 +4839,7 @@ instagramApp.post("/:id/retry", async (c) => {
   if (force && meta.status === "processing") {
     return c.json({ error: "Wait for the current run to finish before redoing everything" }, 409);
   }
+  reopenSkippedTranscripts(meta, user);
   const jobs = retryJobs(meta.recipe, meta.jobs);
   if (force) await resetParts(meta);
   meta.autoRetries = undefined;
@@ -4854,6 +4869,7 @@ instagramApp.post("/:id/jobs", async (c) => {
     : recipe?.jobs ?? ["info", "stats"];
   const jobs = expandJobs(types);
   if (body?.force === true && jobs.includes("media")) await resetParts(meta);
+  if (jobs.includes("transcript")) reopenSkippedTranscripts(meta, user);
   meta.recipe = recipe ?? meta.recipe;
   for (const t of jobs) {
     meta.jobs = patchJob(meta.jobs, t, { status: "pending" });

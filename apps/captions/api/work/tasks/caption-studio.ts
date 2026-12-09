@@ -115,7 +115,7 @@ taskKind<SoundInput, Sound>("caption-sound", {
     const files = [...(input.cloud ? ["audio.wav"] : []), ...(ctx.where === "server" ? ["audio.f32"] : [])];
     return { result: { peaks, seconds }, files };
   },
-  apply: async (t, sound, files) => (await import("../../captions-job")).captionsHeard(t.actor, t.input, sound, files),
+  apply: async (t, sound, files) => (await import("../../captions-job")).captionsHeard(t.actor, t.input, sound, files, t.workspace),
   failed: (t, error) => void import("../../captions-job").then((m) => m.captionsFailed(t.actor, t.input, error)),
 });
 
