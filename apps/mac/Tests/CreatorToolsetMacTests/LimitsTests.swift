@@ -87,6 +87,30 @@ final class LimitsTests: XCTestCase {
 
     // MARK: readings
 
+    /// Antigravity's quota summary: a window per group bucket, named by its family and length; a turned-off window and one
+    /// with no share are left out, and an untouched one has no reset.
+    func testAntigravityWindowsFromTheQuotaSummary() throws {
+        let body = try JSONSerialization.jsonObject(with: Data(#"""
+        {"groups": [
+          {"displayName": "Gemini Models", "buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "resetTime": "2026-12-12T21:52:22Z", "remainingFraction": 0},
+            {"bucketId": "gemini-5h", "window": "5h", "resetTime": "2026-12-09T20:09:04Z", "disabled": true, "remainingFraction": 1}]},
+          {"displayName": "Claude and GPT models", "buckets": [
+            {"bucketId": "3p-weekly", "window": "weekly", "resetTime": "2026-12-14T02:40:42Z", "remainingFraction": 0.75},
+            {"bucketId": "3p-5h", "window": "5h", "resetTime": "2026-12-09T20:09:04Z", "remainingFraction": 1},
+            {"bucketId": "3p-daily", "window": "daily"}]},
+          {"displayName": "Gemini Argon models", "buckets": [
+            {"bucketId": "gemini-argon-weekly", "window": "weekly", "remainingFraction": true}]}]}
+        """#.utf8)) as! [String: Any]
+        let rows = antigravityWindows(body)
+        XCTAssertEqual(rows.map { $0["label"] as? String }, ["Gemini · Weekly", "Claude & GPT · Weekly", "Claude & GPT · 5-hour"])
+        XCTAssertEqual(rows.map { $0["kind"] as? String }, ["weekly", "weekly", "session"])
+        XCTAssertEqual(rows.map { $0["usedPercent"] as? Double }, [100, 25, 0])
+        XCTAssertEqual(rows[0]["resetsAt"] as? Int, isoEpochMs("2026-12-12T21:52:22Z"))
+        XCTAssertNil(rows[2]["resetsAt"])
+        XCTAssertEqual(rows[2]["windowMs"] as? Int, 5 * 3600 * 1000)
+    }
+
     func testStatusMapsToState() {
         XCTAssertEqual(readingState(status: 401, body: nil).state, "signed_out")
         XCTAssertEqual(readingState(status: 403, body: nil).state, "signed_out")

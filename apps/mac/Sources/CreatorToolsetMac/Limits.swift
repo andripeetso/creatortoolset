@@ -1,4 +1,4 @@
-// The plan limits of the Claude and Codex CLIs on this Mac (POST /api/devices/relay/limits): each config folder's
+// The plan limits of the Claude and Codex CLIs and of Antigravity on this Mac (POST /api/devices/relay/limits): each
 // login is read in memory, its usage page is asked, and the percent used and the reset of each window are posted to
 // the site every 5 minutes. Tokens stay in memory: never in a log line, an error, a file or the request body.
 import CryptoKit
@@ -7,6 +7,9 @@ import Foundation
 /// The usage pages the CLIs read themselves (undocumented). Each takes that login's own access token; it is never refreshed here.
 let claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
 let codexUsageURL = "https://chatgpt.com/backend-api/wham/usage"
+/// Antigravity's quota summary, which its own app reads (undocumented): the daily host first, as for a Google account's
+/// sign-in (oauth-personal), whose reading it has first; the other when that one gives no answer.
+let antigravityQuotaURLs = ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"].map { $0 + "/v1internal:retrieveUserQuotaSummary" }
 
 /// The limits at start and then this often (seconds).
 let limitsInterval = 300
@@ -19,7 +22,7 @@ func limitsReadingOn(_ defaults: UserDefaults = .standard) -> Bool { defaults.bo
 
 /// A Claude or Codex run for the site turns the reading on, once: a switch the person turned off stays off.
 func limitsOnFirstRun(driver: String, _ defaults: UserDefaults = .standard) {
-    guard driver == "claude" || driver == "codex", defaults.object(forKey: limitsReadingKey) == nil else { return }
+    guard ["claude", "codex", "antigravity"].contains(driver), defaults.object(forKey: limitsReadingKey) == nil else { return }
     defaults.set(true, forKey: limitsReadingKey)
 }
 
@@ -71,6 +74,31 @@ func claudeWindows(_ body: [String: Any]) -> [[String: Any]] {
         ]
         if let reset = isoEpochMs(window["resets_at"]) { row["resetsAt"] = reset }
         out.append(row)
+    }
+    return out
+}
+
+/**
+ * Antigravity's windows, from its quota summary: each group's weekly and 5-hour share ("Gemini · Weekly", "Claude & GPT ·
+ * 5-hour"). A window it turned off (the 5-hour while the weekly is used up) or with no share is left out, and an untouched
+ * one has no reset (it says one a whole window away).
+ */
+func antigravityWindows(_ body: [String: Any]) -> [[String: Any]] {
+    let groups = (body["groups"] as? [[String: Any]] ?? []) + [["buckets": body["buckets"] ?? []]]
+    var out: [[String: Any]] = []
+    for group in groups {
+        for bucket in group["buckets"] as? [[String: Any]] ?? [] {
+            guard bucket["disabled"] as? Bool != true, let id = bucket["bucketId"] as? String, let left = jsonNumber(bucket["remainingFraction"]) else { continue }
+            let named = (group["displayName"] as? String)?.replacingOccurrences(of: #"\s+models$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            let family = id.hasPrefix("3p-") ? "Claude & GPT" : id.hasPrefix("gemini-") && !id.hasPrefix("gemini-argon-") && !id.hasPrefix("gemini-carbon-") ? "Gemini" : named ?? "Antigravity"
+            let window = bucket["window"] as? String
+            let spec: (name: String, kind: String, ms: Int?) = window == "weekly" ? ("Weekly", "weekly", 7 * 86400 * 1000)
+                : window == "5h" ? ("5-hour", "session", 5 * 3600 * 1000) : (bucket["displayName"] as? String ?? "Quota", "other", nil)
+            var row: [String: Any] = ["id": id, "label": "\(family) · \(spec.name)", "kind": spec.kind, "usedPercent": min(100, max(0, (1 - left) * 100))]
+            if let ms = spec.ms { row["windowMs"] = ms }
+            if left < 1, let reset = isoEpochMs(bucket["resetTime"]) { row["resetsAt"] = reset }
+            out.append(row)
+        }
     }
     return out
 }
@@ -182,11 +210,16 @@ func readingState(status: Int, body: [String: Any]?) -> (state: String, error: S
     return ("error", status == 0 ? "no answer" : "HTTP \(status)")
 }
 
-/// A GET to a usage page: the HTTP status (0 = no answer) and its JSON object. Errors never carry the headers.
-private func usageGET(_ urlString: String, headers: [String: String]) -> (status: Int, body: [String: Any]?) {
+/// A call to a usage page, a GET or (with `body`) a POST: the HTTP status (0 = no answer) and its JSON object. Errors
+/// never carry the headers or the body.
+private func usageGET(_ urlString: String, headers: [String: String], body: Data? = nil) -> (status: Int, body: [String: Any]?) {
     guard let url = URL(string: urlString) else { return (0, nil) }
     var request = URLRequest(url: url, timeoutInterval: 15)
     for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+    if let body {
+        request.httpMethod = "POST"
+        request.httpBody = body
+    }
     final class Slot {
         var status = 0
         var body: [String: Any]?
@@ -229,9 +262,35 @@ private func codexReading(home: String) -> LimitReading {
     return finish(usageGET(codexUsageURL, headers: headers), windows: codexWindows, plan: codexPlan)
 }
 
-/// The identities for the limits post: each Claude and Codex folder from homeReport, with its label and reading.
+/// Antigravity's reading: an access token from its sign-in's refresh token (Google's token page; nothing is written back),
+/// then its quota summary. No sign-in = no_login; a refresh Google turns down = signed out (the app signs in again).
+private func antigravityReading(root: URL) -> LimitReading {
+    let file = root.appendingPathComponent("profile/antigravity-acp/acp_token.json")
+    guard let data = try? Data(contentsOf: file), let login = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let refresh = login["refresh_token"] as? String, let client = login["client_id"] as? String, let secret = login["client_secret"] as? String
+    else { return ("no_login", nil, [], nil) }
+    var form = URLComponents()
+    form.queryItems = [("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", client), ("client_secret", secret)].map { URLQueryItem(name: $0.0, value: $0.1) }
+    // a "+" in a value is a space to a form reader; URLComponents leaves it as it is
+    let encoded = Data((form.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
+    let granted = usageGET(login["token_uri"] as? String ?? "https://oauth2.googleapis.com/token", headers: ["Content-Type": "application/x-www-form-urlencoded"], body: encoded)
+    guard let token = granted.body?["access_token"] as? String else {
+        if granted.status == 400 || granted.status == 401 { return ("signed_out", nil, [], nil) }   // invalid_grant: the sign-in is gone
+        let failed = readingState(status: granted.status, body: nil)
+        return (failed.state, failed.error, [], nil)
+    }
+    let ask = try? JSONSerialization.data(withJSONObject: (login["project_id"] as? String).map { ["project": $0] } ?? [:])
+    let headers = ["Authorization": "Bearer " + token, "Content-Type": "application/json",
+                   "User-Agent": "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=963137146)"]
+    var reply = usageGET(antigravityQuotaURLs[0], headers: headers, body: ask)
+    if reply.status != 200 { reply = usageGET(antigravityQuotaURLs[1], headers: headers, body: ask) }
+    return finish(reply, windows: antigravityWindows)
+}
+
+/// The identities for the limits post: each Claude and Codex folder from homeReport, and Antigravity once it is signed
+/// in here, with its label and reading.
 /// With the opt-in off this returns none, and no keychain item or usage page is touched.
-func limitsReport(home: URL, now: Date = Date(), enabled: Bool = limitsReadingOn()) -> [[String: Any]] {
+func limitsReport(home: URL, now: Date = Date(), enabled: Bool = limitsReadingOn(), antigravity: URL = antigravityRoot) -> [[String: Any]] {
     _ = now   // the pass's time is stamped by limitsForever (`at`)
     guard enabled else { return [] }
     var out: [[String: Any]] = []
@@ -248,6 +307,15 @@ func limitsReport(home: URL, now: Date = Date(), enabled: Bool = limitsReadingOn
         ]
         if let error = reading.error { identity["error"] = error }
         if let plan = reading.plan { identity["plan"] = plan }
+        out.append(identity)
+    }
+    if antigravitySignedIn(root: antigravity) {
+        let reading = antigravityReading(root: antigravity)
+        var identity: [String: Any] = [
+            "driver": "antigravity", "home": antigravity.path, "isDefault": true, "label": "default",
+            "state": reading.state, "windows": reading.windows,
+        ]
+        if let error = reading.error { identity["error"] = error }
         out.append(identity)
     }
     return out

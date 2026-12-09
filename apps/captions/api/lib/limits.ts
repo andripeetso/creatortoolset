@@ -30,7 +30,7 @@ export interface LimitRef {
   home?: string;
 }
 
-const DRIVERS: readonly Driver[] = ["claude", "codex"];
+const DRIVERS: readonly Driver[] = ["claude", "codex", "antigravity"];
 const STATES: readonly LimitsIdentity["state"][] = ["ok", "no_login", "signed_out", "error"];
 const KINDS: readonly LimitWindow["kind"][] = ["session", "weekly", "monthly", "other"];
 const MAX_IDENTITIES = 16;
@@ -112,7 +112,8 @@ export function limitsFor(refs: LimitRef[], online: (device: string) => boolean)
   const out = new Map<string, LimitsIdentity>();
   for (const r of refs) {
     const stored = store().get(r.device);
-    const hit = stored?.identities.find((x) => x.driver === r.driver && (r.home ? x.home === r.home : x.isDefault));
+    // Antigravity has one sign-in per Mac, in the app's own folder, whatever folder its AI names
+    const hit = stored?.identities.find((x) => x.driver === r.driver && (r.home && r.driver !== "antigravity" ? x.home === r.home : x.isDefault));
     if (!stored || !hit) continue;
     const key = `${r.device}\n${hit.driver}\n${hit.home}`;
     const cur = out.get(key);

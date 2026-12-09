@@ -1,10 +1,11 @@
 import { useEffect, type ReactNode } from "react";
-import { DRIVERS, type LimitsIdentity, type LimitWindow, type ProviderInstance, type ProvidersView } from "@contracts/providers";
+import { RotateCw, TrendingDown, TrendingUp } from "lucide-react";
+import { DRIVERS, type Driver, type LimitsIdentity, type LimitWindow, type ProviderInstance, type ProvidersView } from "@contracts/providers";
 import { PLANS, planFromCli, type PlanId } from "@contracts/plans";
 import type { SetupView } from "@contracts/tools";
 import { Button } from "@/components/ui/button";
 import { deviceOf, thisMacDevice } from "@/lib/providers";
-import { LOW, countedWindow, identityKey, leftOf, noticeOf, resetsIn } from "@/lib/limits";
+import { LOW, countedWindow, formatDuration, identityKey, leftOf, noticeOf, resetsIn } from "@/lib/limits";
 import { useSetup } from "@/lib/setup";
 import { cn } from "@/lib/utils";
 import { ProviderLogo } from "./ProviderLogos";
@@ -122,7 +123,7 @@ function LoginCard({ i, view, now }: { i: LimitsIdentity; view: ProvidersView; n
         subtitle={[plan ? `${plan} plan` : null, mac?.name].filter(Boolean).join(" · ") || undefined}
         status={staleLine(i, now)}
       />
-      {i.state === "ok" && i.windows.map((w) => <WindowBar key={w.id} w={countedWindow(i, w, now)} now={now} />)}
+      {i.state === "ok" && i.windows.map((w) => <WindowBar key={w.id} w={countedWindow(i, w, now)} now={now} driver={i.driver} />)}
       {notice && <div className="px-3 pb-3 text-xs text-muted-foreground sm:px-4">{notice}</div>}
     </Card>
   );
@@ -160,23 +161,53 @@ function Unread({ inst, device, view, bridge, hit }: { inst: ProviderInstance; d
   return <Row title={title} description={fix} status={state} control={control} />;
 }
 
-function WindowBar({ w, now }: { w: LimitWindow; now: number }) {
+/** Each AI's own colour for its bars; any other AI's are the text colour. */
+const TINT: Partial<Record<Driver, string>> = { claude: "#d97757", codex: "#737373", antigravity: "#8b5cf6" };
+/** A window's length when the AI doesn't give it, by its kind. */
+const KIND_MS: Partial<Record<LimitWindow["kind"], number>> = { session: 5 * 3600_000, weekly: 7 * 86_400_000, monthly: 30 * 86_400_000 };
+
+/**
+ * One window: what is left, big, and a bar of it in the AI's colour, the used part hatched. The mark is where the share
+ * left would be if the window were used evenly (the share of its time still to come), and the arrow says which side of it
+ * the person is: up while it goes faster than that, down while slower.
+ */
+function WindowBar({ w, now, driver }: { w: LimitWindow; now: number; driver: Driver }) {
   const left = leftOf(w.usedPercent);
-  const reset = resetsIn(w, now);
   const low = left <= LOW;
+  const length = w.windowMs ?? KIND_MS[w.kind];
+  const pace = w.resetsAt !== undefined && length ? Math.min(100, Math.max(0, ((w.resetsAt - now) / length) * 100)) : null;
+  const Trend = pace === null || left === 100 ? null : left < pace ? TrendingUp : TrendingDown;
+  const tint = TINT[driver] ?? "hsl(var(--foreground))";
+  const mix = (n: number) => `color-mix(in srgb, ${tint} ${n}%, transparent)`;
   return (
-    <Row
-      title={w.label}
-      control={
-        <span className={cn("text-xs tabular-nums", low ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
-          {left}% left{reset ? ` · ${reset}` : ""}
-        </span>
-      }
-    >
-      <div role="meter" aria-label={`${w.label}: ${left}% left`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={left} className="h-2 w-full overflow-hidden rounded-full bg-muted">
-        <div className={cn("h-full rounded-full", low ? "bg-amber-500" : "bg-foreground/60")} style={{ width: `${left}%` }} />
+    <div className="flex items-center gap-4 px-3 py-3 sm:gap-6 sm:px-4">
+      <div className="w-28 shrink-0 sm:w-40">
+        <p className="truncate text-sm">{w.label}</p>
+        <p className="flex items-baseline gap-1.5">
+          <span className={cn("text-2xl font-semibold tracking-tight tabular-nums sm:text-3xl", low && "text-amber-600 dark:text-amber-400")}>{left}%</span>
+          <span className="text-xs text-muted-foreground">left</span>
+          {Trend && <Trend className="size-3.5 self-center text-muted-foreground" aria-hidden />}
+        </p>
       </div>
-    </Row>
+      <div
+        role="meter"
+        aria-label={`${w.label}: ${left}% left`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={left}
+        className="relative h-9 min-w-0 flex-1 overflow-hidden rounded-md"
+        style={{ background: `repeating-linear-gradient(135deg, ${mix(30)} 0 1px, transparent 1px 7px), ${mix(6)}` }}
+      >
+        <div className="h-full rounded-md" style={{ width: `${left}%`, background: `color-mix(in srgb, ${tint} 38%, hsl(var(--background)))` }} />
+        {pace !== null && <div aria-hidden className="absolute inset-y-1 w-0.5 -translate-x-1/2 rounded-full bg-foreground" style={{ left: `${pace}%` }} />}
+        {w.resetsAt !== undefined && w.resetsAt > now && (
+          <span className="absolute top-1/2 right-2 flex -translate-y-1/2 items-center gap-1 rounded bg-background/85 px-1.5 py-0.5 text-[11px] text-muted-foreground tabular-nums" title={resetsIn(w, now) ?? undefined}>
+            <RotateCw className="size-3" aria-hidden />
+            {formatDuration(w.resetsAt - now)}
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 

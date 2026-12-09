@@ -73,6 +73,14 @@ describe("limitsFor", () => {
     ]);
   });
 
+  it("Antigravity's one sign-in on a Mac answers its AI, whatever folder the AI names", () => {
+    const antigravity = { driver: "antigravity", home: "/Users/tester/Library/Application Support/Creator Toolset/antigravity", isDefault: true, label: "default", state: "ok", windows: [{ id: "3p-weekly", label: "Claude & GPT · Weekly", kind: "weekly", usedPercent: 5, resetsAt: 5000, windowMs: 604_800_000 }] };
+    saveLimits("mac-a", { identities: [antigravity] }, 1000);
+    expect(limitsFor([{ key: "me:agy", driver: "antigravity", device: "mac-a", home: "/elsewhere" }], ONLINE)).toEqual([
+      { driver: "antigravity", label: "default", state: "ok", windows: antigravity.windows, at: 1000, device: "mac-a", online: true, instances: ["me:agy"] },
+    ]);
+  });
+
   it("an instance whose Mac has not reported, or whose folder is not in the report, has no limits", () => {
     saveLimits("mac-a", { identities: [claude] }, 1000);
     expect(limitsFor([{ key: "me:codex", driver: "codex", device: "mac-b" }], ONLINE)).toEqual([]);
