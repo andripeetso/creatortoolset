@@ -453,11 +453,22 @@ describe("5. Configurable Mac concurrency slots & lightweight chat-titling decou
     expect(macLight.mac?.background).toBe(true);
     expect(macLight.mac?.provider?.effort).toBe("low");
 
-    // With an Anthropic API key saved: normal calls still use the Mac provider, while lightweight titling routes directly to API (never taking a Mac CLI slot)
+    // With an Anthropic API key saved but not picked for the job: every call stays on the Mac provider, titling in the background
     saveMyKey("admina", "ANTHROPIC_API_KEY", "sk-ant-lightweight-key");
     const normalCall = aiFor({ username: "admina", role: "admin" }, "workshop", "Content Workshop");
     expect(normalCall.only).toEqual(["mac"]);
+    expect(aiFor({ username: "admina", role: "admin" }, "notes", "Chat names")).toMatchObject({ only: ["mac"], maxEffort: "low" });
 
+    // Once the job is switched to the key (Settings → Providers → AI by job): titling routes directly to the API (never taking a Mac CLI slot)
+    await saveSettings(
+      {
+        instances: [{ id: "claude_admin_personal", driver: "claude", name: "Claude", enabled: true, device: personalMacAId }],
+        default: { instance: "claude_admin_personal", model: "claude-opus-5-5", effort: "xhigh" },
+        jobs: {},
+        keyJobs: ["notes"],
+      },
+      "admina",
+    );
     const apiLight = aiFor({ username: "admina", role: "admin" }, "notes", "Chat names");
     expect(apiLight).toMatchObject({
       only: ["anthropic"],

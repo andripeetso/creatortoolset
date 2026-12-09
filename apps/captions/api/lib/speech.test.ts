@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 process.env.DATA_DIR = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "speech-"));
 delete process.env.APP_SECRET; // the solo install: "local" is the admin, served by the server's keys
 const { SpeechFailure, providerReason, reasonOf, speechFor, speechJob, writeVoicePrefs, readVoicePrefs, resolvedFor, resolvedOne } = await import("./speech");
-const { firstAsk } = await import("../transcribe");
+const { firstAsk, wavBlock } = await import("../transcribe");
+const { pairDevice, setDeviceKinds, setDeviceStt } = await import("./devices");
+const { TRANSCRIBE_KIND } = await import("../../contracts/devices");
 
 afterEach(() => {
   delete process.env.DEEPGRAM_API_KEY;
@@ -22,11 +24,31 @@ describe("which engine turns speech into text", () => {
     expect(speechFor("local", "captions")).toMatchObject({ engine: "openai", model: "whisper-1", key: "oa" });
     process.env.DEEPGRAM_API_KEY = "dg";
     expect(speechFor("local", "captions")).toMatchObject({ engine: "deepgram", model: "nova-3", key: "dg" });
-    // a computer that can write it goes ahead of both keys; the key is used once its engine is picked on the row
+    // This Mac's built-in model (its smallest) comes after a key; talking to the assistant keeps it first, as before
     process.env.CT_LOCAL = "1";
-    expect(speechFor("local", "captions")).toMatchObject({ engine: "local" });
-    writeVoicePrefs("local", { stt: { per: { captions: { engine: "deepgram" } } } });
     expect(speechFor("local", "captions")).toMatchObject({ engine: "deepgram", key: "dg" });
+    expect(speechFor("local", "mic")).toMatchObject({ engine: "local", on: "server" });
+    delete process.env.CT_LOCAL;
+    // a model they downloaded on a computer of theirs goes ahead of both keys; the key is used once its engine is picked on the row
+    const pc = pairDevice("local", "Tiny PC").device;
+    setDeviceKinds(pc.id, [TRANSCRIBE_KIND]);
+    setDeviceStt(pc.id, { want: [], held: ["whisper-small.en"], getting: [], claimed: true });
+    writeVoicePrefs("local", { languages: ["en"] });
+    expect(speechFor("local", "transcripts")).toMatchObject({ engine: "local", on: "computers", model: "whisper-small.en" });
+    writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
+    expect(speechFor("local", "transcripts")).toMatchObject({ engine: "deepgram", key: "dg" });
+    // a computer whose models do not hear the language: the key writes it, never a wait for a model they do not have
+    writeVoicePrefs("local", { languages: ["et"], stt: { per: { transcripts: null } } });
+    expect(speechFor("local", "transcripts")).toMatchObject({ engine: "deepgram", key: "dg" });
+    delete process.env.DEEPGRAM_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    expect(speechFor("local", "transcripts")).toEqual({ needs: "Needs a speech model on one of your computers" });
+    // Video Notes and Content Analyzer posts with no key: a model of theirs that hears the language writes them
+    const admin = { username: "local", role: "admin" as const, cloud: true, off: [] };
+    expect(wavBlock(admin)).toBeTruthy();
+    writeVoicePrefs("local", { languages: ["en"] });
+    expect(wavBlock(admin)).toBeNull();
+    setDeviceStt(pc.id, { want: [], held: [], getting: [], claimed: true });
   });
 
   it("one use can differ from the default, and an engine it can't use says so", () => {
@@ -89,16 +111,15 @@ describe("which engine turns speech into text", () => {
 });
 
 describe("no key anywhere", () => {
-  it("never asks for a key when This Mac's own model can write it, with Automatic and with a key added", () => {
+  it("never asks for a key when This Mac's own model can write it; a key added goes ahead of that built-in model", () => {
     process.env.CT_LOCAL = "1";
     for (const use of ["mic", "captions", "transcripts", "default"] as const) {
       expect(speechFor("local", use)).toMatchObject({ engine: "local", on: "server", model: "whisper-base" });
     }
-    // with a key added: every use stays on This Mac's model (no bill) until the key's engine is picked on its row
+    // with a key added it is still never asked for: the key writes what the built-in model would, the mic stays on it
     process.env.DEEPGRAM_API_KEY = "dg";
-    for (const use of ["mic", "captions", "transcripts", "default"] as const) {
-      expect(speechFor("local", use)).toMatchObject({ engine: "local", on: "server" });
-    }
+    expect(speechFor("local", "mic")).toMatchObject({ engine: "local", on: "server" });
+    for (const use of ["captions", "transcripts", "default"] as const) expect(speechFor("local", use)).toMatchObject({ engine: "deepgram" });
   });
 
   it("on a server with no computer of theirs and no key, the answer names the key to add (never a key asked for a computer that serves it)", () => {

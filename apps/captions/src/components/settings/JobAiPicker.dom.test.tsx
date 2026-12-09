@@ -132,6 +132,33 @@ describe("JobAiPicker", () => {
   });
 });
 
+describe("JobAiPicker on the person's own key", () => {
+  it("offers Anthropic API once they added the key, picks it, and shows it as the job's AI", async () => {
+    const set = mkSettings();
+    const pickKey = vi.fn();
+    const picker = (on: boolean | null) => (
+      <JobAiPicker label="Notes AI" fallback={set.default} set={set} listModels={() => ["claude-sonnet-4-6"]} ownKey={on === null ? undefined : { on, pick: pickKey }} onChange={vi.fn()} />
+    );
+    // no key of their own: nothing offered
+    const host = await render(picker(null));
+    const trigger = () => host.querySelector<HTMLButtonElement>('button[aria-label="Notes AI"]')!;
+    await act(async () => trigger().click());
+    expect(document.body.textContent).not.toContain("Anthropic API");
+    await act(async () => trigger().click());
+
+    await act(async () => root!.render(picker(false)));
+    expect(trigger().textContent).toContain("Default");
+    await act(async () => trigger().click());
+    const item = Array.from(document.body.querySelectorAll<HTMLElement>("[cmdk-item]")).find((i) => i.textContent?.includes("Anthropic API"))!;
+    await act(async () => item.click());
+    expect(pickKey).toHaveBeenCalledTimes(1);
+
+    await act(async () => root!.render(picker(true)));
+    expect(trigger().textContent).toContain("Anthropic API");
+    expect(trigger().textContent).toContain("Your own key");
+  });
+});
+
 describe("JobAiSwitcher", () => {
   it("hides disabled providers, disables itself in viewOnly mode, and hides when workspace is not editable", async () => {
     const settings = mkSettings();

@@ -86,12 +86,12 @@ describe("library transcripts with words", () => {
     }
   });
 
-  it("this computer goes first, a key once its engine is picked; with no key, only a server on its owner's computer transcribes by itself", async () => {
+  it("a key goes ahead of this computer's built-in model, which is used once picked; with no key, only a server on its owner's computer transcribes by itself", async () => {
     const { writeVoicePrefs } = await import("../lib/speech");
     process.env.CT_LOCAL = "1";
-    expect(transcribeRoute("local")).toEqual({ provider: "device" });
-    writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "deepgram" } } } });
     expect(transcribeRoute("local")).toEqual({ provider: "deepgram", key: "dg-test" });
+    writeVoicePrefs("local", { stt: { per: { transcripts: { engine: "local" } } } });
+    expect(transcribeRoute("local")).toEqual({ provider: "device" });
     writeVoicePrefs("local", { stt: { per: { transcripts: null } } });
     delete process.env.DEEPGRAM_API_KEY;
     expect(transcribeRoute("local")).toEqual({ provider: "device" });

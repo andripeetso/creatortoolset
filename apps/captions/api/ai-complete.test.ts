@@ -336,6 +336,16 @@ describe("onApiKey: the Descriptions model on the person's own Anthropic key", (
     await saveSettings({ ...set, keyJobs: ["library"] }, "alex");
     expect(chosenKey("alex", "library", "Media Library describe")).toMatchObject({ only: ["anthropic"], apiKey: "own-anthropic-key" });
     expect(chosenKey("alex", "analyzer", "Idea board")).toBeNull();
+    // every job honours the switch (Settings → Providers → AI by job): the one switched goes to the key though a
+    // connected AI could answer, the others stay on the AI, and so do a chat's own pick, chat names and Content Workshop
+    const runnable = { ...set, instances: [{ ...claude, device: mac.id }] };
+    await saveSettings({ ...runnable, keyJobs: ["analyzer", "workshop"] }, "alex");
+    expect(aiFor("alex", "analyzer", "Idea board").only).toEqual(["anthropic"]);
+    expect(aiFor("alex", "captions", "Captions").only).toEqual(["mac"]);
+    expect(aiFor("alex", "captions", "Chat names").only).toEqual(["mac"]);
+    expect(aiFor("alex", "analyzer", "Idea board", runnable.default).only).toEqual(["mac"]);
+    expect(aiFor("alex", "workshop", "Content Workshop").only).toEqual(["mac"]);
+    expect(aiFor("alex", "analyzer", "Chat names").only).toEqual(["anthropic"]);
     // the switch with no key left: nothing, so the connected AI answers
     saveMyKey("alex", "ANTHROPIC_API_KEY", null);
     expect(chosenKey("alex", "library", "Media Library describe")).toBeNull();

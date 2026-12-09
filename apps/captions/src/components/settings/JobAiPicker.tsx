@@ -46,6 +46,10 @@ function HealthDot({ check, enabled }: { check?: ProviderCheck; enabled: boolean
   return <span className={cn("inline-block size-1.5 shrink-0 rounded-full", tone)} title={title} />;
 }
 
+/** A job on the person's own Anthropic key instead of a connected AI: the pick's name and its quiet line. */
+const OWN_KEY = "Anthropic API";
+const OWN_KEY_NOTE = "Your own key";
+
 export interface JobAiPickerProps {
   label: string;
   sel?: Selection;
@@ -60,6 +64,8 @@ export interface JobAiPickerProps {
   onlyEnabled?: boolean;
   compact?: boolean;
   align?: "start" | "end";
+  /** The person's own Anthropic key as this job's pick (ProviderSettings.keyJobs), offered once they added one. */
+  ownKey?: { on: boolean; pick: () => void };
   onChange: (next: Selection | undefined) => void;
 }
 
@@ -79,6 +85,7 @@ export function JobAiPicker({
   onlyEnabled = false,
   compact = false,
   align = "end",
+  ownKey,
   onChange,
 }: JobAiPickerProps) {
   const [open, setOpen] = useState(false);
@@ -89,7 +96,8 @@ export function JobAiPicker({
   const resolvedCur = inst ? effectiveSelection(set, inst, curModels) : { model: cur.model, effort: cur.effort };
   const shownModel = cur.model || resolvedCur.model;
   const shownEffort = cur.effort || resolvedCur.effort;
-  const explicit = isDefaultRow || !!sel;
+  const onKey = !!ownKey?.on;
+  const explicit = !onKey && (isDefaultRow || !!sel);
   const curCheck = inst ? checkOf?.(inst) : undefined;
 
   const fallbackInst = fallback ? set.instances.find((i) => i.id === fallback.instance) : undefined;
@@ -106,17 +114,23 @@ export function JobAiPicker({
     setOpen(false);
   };
 
-  const compactText = inst
+  const compactText = onKey
+    ? OWN_KEY
+    : inst
     ? shortSelectionLabel({ instance: inst.id, model: shownModel, effort: shownEffort }, inst.name)
     : "Select AI";
-  const primaryText = !explicit
+  const primaryText = onKey
+    ? OWN_KEY
+    : !explicit
     ? "Default"
     : inst
       ? shownModel
         ? modelName(shownModel)
         : inst.name
       : "Select AI";
-  const secondaryText = !explicit && inst
+  const secondaryText = onKey
+    ? OWN_KEY_NOTE
+    : !explicit && inst
     ? shownModel
       ? `${inst.name} · ${modelName(shownModel)}`
       : inst.name
@@ -135,8 +149,8 @@ export function JobAiPicker({
             title={inst ? `${inst.name}${shownModel ? ` · ${modelName(shownModel)}` : ""} · ${effortLabel(shownEffort)}` : label}
             className="flex h-6 max-w-48 min-w-0 items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/80 px-2 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-40"
           >
-            {inst && <ProviderLogo driver={inst.driver} className="size-3.5 shrink-0" />}
-            {inst && <HealthDot check={curCheck} enabled={inst.enabled} />}
+            {(onKey || inst) && <ProviderLogo driver={onKey ? "claude" : inst!.driver} className="size-3.5 shrink-0" />}
+            {inst && !onKey && <HealthDot check={curCheck} enabled={inst.enabled} />}
             <span className="truncate">{compactText}</span>
             <ChevronDown className="size-3 shrink-0 opacity-60" />
           </button>
@@ -147,12 +161,12 @@ export function JobAiPicker({
             aria-label={label}
             className="flex min-h-9 w-full min-w-[14rem] max-w-[22rem] items-center gap-2 rounded-lg border border-input bg-background px-2.5 py-1.5 text-left text-sm shadow-xs transition-colors hover:bg-accent/50 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {inst ? (
-              <ProviderLogo driver={inst.driver} className="size-4 shrink-0" />
+            {onKey || inst ? (
+              <ProviderLogo driver={onKey ? "claude" : inst!.driver} className="size-4 shrink-0" />
             ) : (
               <span className="size-4 shrink-0 rounded-full bg-muted" />
             )}
-            {inst && <HealthDot check={curCheck} enabled={inst.enabled} />}
+            {inst && !onKey && <HealthDot check={curCheck} enabled={inst.enabled} />}
             <span className="flex min-w-0 flex-1 flex-col leading-tight">
               <span className="flex items-center gap-1.5 truncate font-medium text-foreground">
                 <span className="truncate">{primaryText}</span>
@@ -193,7 +207,25 @@ export function JobAiPicker({
                       </span>
                     )}
                   </div>
-                  <Check className={cn("size-3.5 shrink-0", sel && "invisible")} />
+                  <Check className={cn("size-3.5 shrink-0", (sel || onKey) && "invisible")} />
+                </CommandItem>
+              </CommandGroup>
+            )}
+            {ownKey && (
+              <CommandGroup>
+                <CommandItem
+                  value={`${OWN_KEY} ${OWN_KEY_NOTE}`}
+                  onSelect={() => {
+                    ownKey.pick();
+                    setOpen(false);
+                  }}
+                >
+                  <ProviderLogo driver="claude" className="size-4 shrink-0" />
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-medium">{OWN_KEY}</span>
+                    <span className="truncate text-[11px] text-muted-foreground">{OWN_KEY_NOTE}</span>
+                  </div>
+                  <Check className={cn("size-3.5 shrink-0", !onKey && "invisible")} />
                 </CommandItem>
               </CommandGroup>
             )}

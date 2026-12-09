@@ -55,6 +55,7 @@ import { okId } from "./lib/ids";
 import { writeJsonAtomic } from "./lib/write-json";
 import {
   cloudTranscribeBlock,
+  wavBlock,
   transcribeWav,
   userMayCloudTranscribe,
 } from "./transcribe";
@@ -754,9 +755,10 @@ async function processClip(id: string, user: SessionUser, opts?: { force?: boole
   meta.step = "thumbnail";
   meta.progress = 0.08;
   await jobPersist(meta);
-  // no key: a server on its owner's computer transcribes by itself (lib/device-transcribe.ts); a lock stays a lock
-  const onDevice = userMayCloudTranscribe(user) && !!cloudTranscribeBlock(user) && deviceTranscribes();
-  const sound = savedWords.length ? null : onDevice ? "device" : cloudTranscribeBlock(user) ? null : "wav";
+  // no key: a speech model on the person's own computers writes it (wavBlock), else a server on its owner's computer
+  // transcribes by itself (lib/device-transcribe.ts); a lock stays a lock
+  const onDevice = userMayCloudTranscribe(user) && !!wavBlock(user) && deviceTranscribes();
+  const sound = savedWords.length ? null : onDevice ? "device" : wavBlock(user) ? null : "wav";
   try {
     await startTask<NoteInput, NoteMade>(NOTES_TASK, id, meta.owner ?? user.username, meta.projectId ?? null, { sound });
   } catch (e) {
@@ -795,7 +797,7 @@ async function noteText(meta: Meta, user: SessionUser, heard: boolean, existingW
   const signal = stopSignal(id);
   let stopCrawl = () => {};
   try {
-    const onDevice = userMayCloudTranscribe(user) && !!cloudTranscribeBlock(user) && deviceTranscribes();
+    const onDevice = userMayCloudTranscribe(user) && !!wavBlock(user) && deviceTranscribes();
     let words: Word[] = existingWords?.length ? existingWords : [];
     if (!words.length && heard) {
       meta.step = "transcribe";

@@ -173,8 +173,9 @@ export interface ProviderSettings {
   default: Selection;
   jobs: Partial<Record<JobId, Selection>>;
   /**
-   * The jobs the person switched to their own Anthropic key (Media Library → Models → Descriptions): a key they added
-   * never goes ahead of a connected AI by itself (api/ai-complete.ts chosenKey). Absent: none.
+   * The jobs the person switched to their own Anthropic key (Settings → Providers → AI by job; Media Library → Models →
+   * Descriptions): a key they added never goes ahead of a connected AI by itself (api/ai-complete.ts chosenKey).
+   * Absent: none.
    */
   keyJobs?: JobId[];
 }

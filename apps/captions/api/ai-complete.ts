@@ -123,7 +123,8 @@ export function isLightweightLabel(label: string): boolean {
  * usage tally. Its scope (lib/providers.ts routeFor): the account's own providers when it has a runnable one on its
  * own Macs, else workspace-level shared providers for authorized members (respecting spend caps), else, for an admin,
  * the workspace's providers on the admin's own Macs. A member with neither gets its own Anthropic key or team budget.
- * Lightweight calls (like chat auto-titling) prefer non-slot-blocking API/local routes, or fall back to low-effort
+ * A job the person switched to their own Anthropic key (chosenKey) goes there, unless the call carries its own pick.
+ * Lightweight calls (like chat auto-titling) prefer a local model, that chosen key or the team budget, else low-effort
  * background Mac execution so they never stall interactive/render slots. Nobody named: no AI.
  */
 export function aiFor(
@@ -148,12 +149,16 @@ export function aiFor(
   if (lightweight) {
     const direct =
       onLocalModel(name, job, label) ||
-      onApiKey(name, job, label, lightEffort, opts?.workspaceId) ||
+      chosenKey(name, job, label, lightEffort, opts?.workspaceId) ||
       onBudget(name, job, label, lightEffort, opts?.workspaceId);
     if (direct && !direct.off) return direct;
   }
 
-  const r = routeFor(name, role === "admin", job, own ?? aiScope.getStore(), opts?.workspaceId);
+  const picked = own ?? aiScope.getStore();
+  // a job the person switched to their own key (Settings → Providers → AI by job); a chat's or an edit's own pick stays
+  const onKey = picked ? null : chosenKey(name, job, label, opts?.maxEffort, opts?.workspaceId);
+  if (onKey && !onKey.off) return onKey;
+  const r = routeFor(name, role === "admin", job, picked, opts?.workspaceId);
   if (!r) {
     const apiCeiling = lightweight ? lightEffort : opts?.maxEffort;
     const direct =
@@ -219,11 +224,12 @@ export function onApiKey(name: string, job: JobId, label: string, maxEffort?: Ef
 
 /**
  * The account's own Anthropic key for `job`, only where the person switched that job to it (ProviderSettings.keyJobs:
- * Media Library → Models → Descriptions). A key they added never goes ahead of a connected AI by itself; an account
- * with no AI at all still gets its key from aiFor. Null otherwise.
+ * Settings → Providers → AI by job, Media Library → Models → Descriptions). A key they added never goes ahead of a
+ * connected AI by itself; an account with no AI at all still gets its key from aiFor. Never Content Workshop, which
+ * has no API-key path. Null otherwise.
  */
-export const chosenKey = (name: string, job: JobId, label: string, maxEffort?: Effort): ProviderOpts | null =>
-  ownSettings(name)?.keyJobs?.includes(job) ? onApiKey(name, job, label, maxEffort) : null;
+export const chosenKey = (name: string, job: JobId, label: string, maxEffort?: Effort, workspaceId?: string | null): ProviderOpts | null =>
+  job !== "workshop" && ownSettings(name)?.keyJobs?.includes(job) ? onApiKey(name, job, label, maxEffort, workspaceId) : null;
 
 /**
  * An account with no provider that typed a local model (localModelOf: an install's own admin, never a hosted server):

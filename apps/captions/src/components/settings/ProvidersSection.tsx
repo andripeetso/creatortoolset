@@ -69,6 +69,9 @@ export function ProvidersSection({ sub }: { sub?: string }) {
   const team = useAuth((s) => hasTeam(s.kind));
   const isAdmin = me?.role === "admin";
   const providers = useProviders();
+  // their own Anthropic key (never the server's): once added, a job can be switched to it in AI by job
+  const { data: myKeys } = useMyKeys();
+  const ownAnthropicKey = Array.isArray(myKeys) && myKeys.some((k) => k.env === "ANTHROPIC_API_KEY" && k.set);
   // the change being saved, shown at once: a read that lands meanwhile never puts the old set back
   const [pending, setPending] = useState<ProvidersView | null>(null);
   const saves = useRef(0);
@@ -666,6 +669,12 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                   sel={shown.jobs[j.id]}
                   fallback={shown.default}
                   set={shown}
+                  ownKey={
+                    // their own set only (its keyJobs is what answers them), and never Content Workshop, which has no API-key path
+                    toOwn && editing && ownAnthropicKey && j.id !== "workshop"
+                      ? { on: !!editing.keyJobs?.includes(j.id), pick: () => void save({ ...editing, keyJobs: [...(editing.keyJobs ?? []).filter((k) => k !== j.id), j.id] }) }
+                      : undefined
+                  }
                   disabled={!editing}
                   listModels={(i) => modelsOf(view, i)}
                   checkOf={(i) => view.checks[`${scope}:${i.id}`]}
@@ -675,7 +684,8 @@ export function ProvidersSection({ sub }: { sub?: string }) {
                     const jobs = { ...editing.jobs };
                     if (v) jobs[j.id] = v;
                     else delete jobs[j.id];
-                    void save({ ...editing, jobs });
+                    // a pick of a connected AI (or Default) takes the job off the person's own key
+                    void save({ ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== j.id) });
                   }}
                 />
               ))}
@@ -784,9 +794,11 @@ function PickRow({
   checkOf,
   deviceNameOf,
   recommend,
+  ownKey,
   onChange,
 }: {
   id?: SearchRowId;
+  ownKey?: { on: boolean; pick: () => void };
   title: string;
   /** an engine that does this job better than a provider (contracts JOBS): its reason, and whether its key is added */
   recommend?: (typeof JOBS)[number]["recommend"];
@@ -816,6 +828,7 @@ function PickRow({
           listModels={listModels}
           checkOf={checkOf}
           deviceNameOf={deviceNameOf}
+          ownKey={ownKey}
           onChange={onChange}
         />
       }

@@ -156,7 +156,7 @@ import {
   parseVisionPayload,
   visionUserText,
 } from "./lib/instagram/vision";
-import { cloudTranscribeBlock, transcribeWav } from "./transcribe";
+import { cloudTranscribeBlock, transcribeWav, wavBlock } from "./transcribe";
 import { keyFor, type Actor } from "./my-keys";
 
 /** The TypeSafe key that serves `who` (my-keys.ts), or "": its features fall back without one. */
@@ -2461,7 +2461,7 @@ async function processPost(id: string): Promise<void> {
             meta.jobs = patchJob(meta.jobs, job, { status: "skipped" });
             continue;
           }
-          const blocked = cloudTranscribeBlock(user);
+          const blocked = wavBlock(user);
           if (blocked) {
             for (const s of videos) s.transcript = { status: "skipped" };
             pushWarning(meta, `Transcripts skipped: ${blocked}`);

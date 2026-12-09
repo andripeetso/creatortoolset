@@ -50,11 +50,20 @@ export function cloudTranscribeBlock(user: AuthVars["user"]): string | null {
  * the engines captions used before (their Deepgram key, else the browser's model). `languages`: the workspace's
  * (hereLanguages); none: the person's own list.
  */
-export function captionsComputer(user: AuthVars["user"], languages?: string[]): { model: string; languages: string[] } | null {
+export function captionsComputer(user: AuthVars["user"], languages?: string[], use: "captions" | "transcripts" = "captions"): { model: string; languages: string[] } | null {
   if (!mayUseCloud(user)) return null;
-  const s = speechFor(user, "captions", languages);
+  const s = speechFor(user, use, languages);
   return !("needs" in s) && s.engine === "local" && s.on === "computers" ? { model: s.model, languages: s.languages } : null;
 }
+
+/**
+ * Why nothing writes `user`'s Video Notes and Content Analyzer transcripts, or null: their Deepgram key does, and with
+ * no key a speech model on their own computers (transcribeWav takes that road by itself; speechFor "transcripts").
+ */
+export const wavBlock = (user: AuthVars["user"]): string | null => {
+  const block = cloudTranscribeBlock(user);
+  return block && captionsComputer(user, undefined, "transcripts") ? null : block;
+};
 
 /** What `owner`'s words are rewritten to, in what an engine wrote (speechCorrector): once, where its answer comes back. */
 const fixWords = <T extends TranscribeResult>(r: T, owner: string): T => {
@@ -72,14 +81,15 @@ const computersWhy = (e: unknown) =>
  */
 async function wordsFromComputer(
   owner: string, pc: { model: string; languages: string[] }, audio: ArrayBuffer | Uint8Array,
-  what: "captions" | "editor" = "captions",
+  what: "captions" | "editor" | "transcripts" = "captions",
 ): Promise<TranscribeResult | { why: string }> {
   const scratch = path.join(env.dataDir, "library", "scratch");
   await mkdir(scratch, { recursive: true });
   const file = path.join(scratch, `${what}-${randomUUID()}.wav`);
   await writeFile(file, new Uint8Array(audio));
   try {
-    const r = await transcribeOnComputer(owner, pc.model, pc.languages, file, what === "editor" ? EDITOR_LIMITS : CAPTION_LIMITS, termsOf(readVoicePrefs(owner).words));
+    const r = await transcribeOnComputer(owner, pc.model, pc.languages, file, // a transcript nobody watches being made waits for a computer, as the Media Library's do
+      what === "editor" ? EDITOR_LIMITS : what === "captions" ? CAPTION_LIMITS : {}, termsOf(readVoicePrefs(owner).words));
     return fixWords(r, owner);
   } catch (e) {
     console.warn(`[transcribe] ${what} for ${owner} not from their computers: ${e instanceof Error ? e.message : e}`);
@@ -587,7 +597,13 @@ export async function transcribeWav(
   const langs = languages?.length ? languages : prefs.languages;
   const terms = termsOf(prefs.words);
   const route = keyFor(user, "DEEPGRAM_API_KEY");
-  if (route.missing) return { error: speechReasonLine("missing-key", "deepgram"), reason: "missing-key" };
+  if (route.missing) {
+    // no key: a speech model on the person's own computers writes it (Video Notes, Content Analyzer posts: wavBlock)
+    const pc = captionsComputer(user, langs, "transcripts");
+    if (!pc) return { error: speechReasonLine("missing-key", "deepgram"), reason: "missing-key" };
+    const r = await wordsFromComputer(user.username, pc, audio, "transcripts");
+    return "why" in r ? { error: r.why, reason: "unavailable" } : { words: r.words, language: r.language ?? "en" };
+  }
   const bytes = audio instanceof Uint8Array ? audio : new Uint8Array(audio);
   const wav = parseWav(bytes);
   const bytesPerSec = wav ? wav.bytesPerSec : 32000;

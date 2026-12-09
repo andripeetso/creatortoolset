@@ -173,9 +173,9 @@ function onDeepgram(actor: Actor, languages: string[], note: string): Speech | {
 }
 
 /**
- * `auto` order, the same for every use: the person's own computers and This Mac's own model first (no key, no bill),
- * then a key. A key's service goes ahead of them only where the person picked its engine on the row (Settings → Voice).
- * The editor's rules for the computers (its own row, English) stay as they are.
+ * `auto` order, the same for every use: a speech model on the person's own computers first (no key, no bill), then a
+ * key, then This Mac's built-in model (speechFor). A key's service goes ahead of their own model only where the person
+ * picked its engine on the row (Settings → Voice). The editor's rules for the computers (its own row, English) stay.
  */
 const AUTO_ORDER: Engine[] = ["local", "deepgram", "openai"];
 
@@ -191,10 +191,17 @@ export function speechFor(actor: Actor, use: SpeechUse | "default", languages?: 
   const choice = (use !== "default" && prefs.stt.per[use]) || prefs.stt.default;
   const langs = languages?.length ? languages : prefs.languages;
   const can = availableEngines(actor, use === "default" ? "transcripts" : use);
-  const engine = choice.engine === "auto" ? AUTO_ORDER.find((e) => can.includes(e) && (use !== "editor" || e !== "local")) : choice.engine;
+  let engine = choice.engine === "auto" ? AUTO_ORDER.find((e) => can.includes(e) && (use !== "editor" || e !== "local")) : choice.engine;
   if (!engine) return { needs: "Add your Deepgram (or OpenAI) key in Settings → API keys", key: "DEEPGRAM_API_KEY" };
   // the default row stands for every use: a local model on it is read as the transcripts'
   const as: SpeechUse = use === "default" ? "transcripts" : use;
+  // `auto` puts a model the person downloaded first, not This Mac's built-in one (its smallest) or a computer whose
+  // models do not hear these languages: a key they have writes those (the mic keeps its own order, as before)
+  if (choice.engine === "auto" && engine === "local" && as !== "mic") {
+    const l = localFor(actor, as, undefined, langs);
+    const key = AUTO_ORDER.find((e) => e !== "local" && can.includes(e));
+    if (key && ("needs" in l || l.on === "server")) engine = key;
+  }
   const chosen = (choice.engine === engine && choice.model) || undefined;
   if (engine === "local" && use === "editor") {
     const why = !prefs.stt.per.editor ? EDITOR_ROW_ONLY
