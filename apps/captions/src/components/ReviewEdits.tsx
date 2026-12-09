@@ -17,6 +17,8 @@ import type { StorageFolder } from "@contracts/storage";
 import { rootName, useHere } from "@/lib/here";
 import { listLibraries } from "@/lib/library";
 import { openAssistant } from "@/lib/assistant";
+import { usePageNote } from "@/lib/page-context";
+import { describeEdits } from "@contracts/edit-summary";
 import { macPlaces } from "@/lib/thisMac";
 import {
   cameraIn,
@@ -377,6 +379,14 @@ function Edits({ asset, version, api, reload, player, composer, history, preview
     c.setNeedsText(hole ? "Say what goes in the placeholder" : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- sentEdits comes from `sent`, which is new each render
   }, [handEdits, hole, crop, view, version.fps]);
+
+  // the assistant reads what was changed by hand here before it is sent with a comment (page-context.ts), each edit whole
+  const asPatch = JSON.stringify(handEdits);
+  const unsent = handEdits.length
+    ? `Review timeline, version ${version.n}: ${handEdits.length} timeline edit${handEdits.length === 1 ? "" : "s"} the user made by hand, not sent yet (the next version keeps each one as made): ${describeEdits(handEdits, view?.fps || version.fps || 25)}.${asPatch.length < 1200 ? ` As editor_patch edits: ${asPatch}` : ""}` // the page's lines are cut at 2000 characters
+    : null;
+  useEffect(() => usePageNote.setState({ note: unsent }), [unsent]);
+  useEffect(() => () => usePageNote.setState({ note: null }), []);
 
   useEffect(() => slots.current.composer.onText(setText), []);
   // a sent comment clears them; the ⌘Z history registers once
