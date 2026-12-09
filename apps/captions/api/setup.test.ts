@@ -12,7 +12,7 @@ const { saveMyKey } = await import("./my-keys");
 const { pairDevice, saveReport } = await import("./lib/devices");
 const { definePlugin, mountPlugins } = await import("./lib/plugin");
 const { needsLine, readiness, TOOL_NEEDS } = await import("../contracts/tools");
-import type { SetupView } from "../contracts/tools";
+import type { Have, SetupView } from "../contracts/tools";
 import type { AuthVars } from "./auth";
 import type { SessionUser } from "./users";
 
@@ -85,14 +85,14 @@ describe("setup: my tools, my plan, what is set up", () => {
   });
 
   it("says search by meaning works without a key on a person's own server, and not on Creator Toolset Cloud", async () => {
-    const { rowState, TOOL_NEEDS } = await import("../contracts/tools");
+    const { rowState } = await import("../contracts/tools");
     const search = TOOL_NEEDS.media.find((n) => n.what.includes("search by meaning"))!;
     const was = process.env.CT_SERVER;
     try {
       process.env.CT_SERVER = "server";
-      expect(rowState(search, (await get()).have)).toBe("free");
+      expect(rowState(search, (await get()).have as Have[])).toBe("free");
       process.env.CT_SERVER = "cloud";
-      expect(rowState(search, (await get()).have)).toBe("open");
+      expect(rowState(search, (await get()).have as Have[])).toBe("open");
     } finally {
       if (was === undefined) delete process.env.CT_SERVER;
       else process.env.CT_SERVER = was;
