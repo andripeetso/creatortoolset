@@ -279,13 +279,25 @@ export function appRows(w: AppWork): ActivityRow[] {
   return rows;
 }
 
-/** The app's rows for this account, then its keys out of credit (credits.ts); none for visitors, and none (said in the log) when reading them fails. */
-async function appActivity(user: SessionUser): Promise<ActivityRow[]> {
+/**
+ * The app's rows for this account, then its keys out of credit (credits.ts); none for visitors, and none (said in the log)
+ * when reading them fails. `every` (GET ?every=1, the Activity list): the work of every workspace of the account in one
+ * answer, read once per workspace; a row in just one of them says which (`workspace`: the page opens it there). The
+ * credit and budget rows are the account's, read once.
+ */
+async function appActivity(user: SessionUser, every = false): Promise<Array<ActivityRow & { workspace?: string }>> {
   if (user.role === "visitor") return [];
   try {
     const [{ creditRows }, { antigravityRoute }, { budgetRows }, { isAdminActor }] = await Promise.all([import("./credits"), import("./library/timeline"), import("./lib/service-usage"), import("./my-keys")]);
     const budgets = await budgetRows(user.username, user.role === "admin" || isAdminActor(user.username)).catch(() => []);
-    return [...appRows(await appWork(user)), ...creditRows(user.username, !!antigravityRoute(user.username)), ...budgets];
+    const work = async () => appRows(await appWork(user));
+    let rows: Array<ActivityRow & { workspace?: string }>;
+    if (every) {
+      const [{ getWorkspace, workspaceScope }, { everyWorkspace }] = await Promise.all([import("./lib/workshop/workspace"), import("../src/lib/every-workspace")]);
+      const ids = (await getWorkspace(user)).projects.map((p) => p.id);
+      rows = await everyWorkspace(ids, (id) => (id ? workspaceScope.run({ id }, work) : work()), (r) => r.id);
+    } else rows = await work();
+    return [...rows, ...creditRows(user.username, !!antigravityRoute(user.username)), ...budgets];
   } catch (err) {
     console.warn(`[activity] ${err instanceof Error ? err.message : String(err)}`);
     return [];
@@ -298,7 +310,7 @@ export function activityApp(plugins: ServerPlugin[]) {
   app.get("/", async (c) => {
     c.header("Cache-Control", "no-store");
     const user = c.get("user");
-    const [own, added] = await Promise.all([appActivity(user), pluginActivity(plugins, user)]);
+    const [own, added] = await Promise.all([appActivity(user, !!c.req.query("every")), pluginActivity(plugins, user)]);
     return c.json([...own, ...added]);
   });
   // POST /api/activity/credit/GEMINI_API_KEY/antigravity|without: what happens to the timelines waiting on the Gemini credit

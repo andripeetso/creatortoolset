@@ -113,7 +113,7 @@ export const workspaceOf = (r: Pick<LocalRecording, "id" | "workspace">, filed: 
 function moveRecording(r: LocalRecording, to: WorkshopProject) {
   const was = (r.workspace === undefined ? readFiled()[r.id] : r.workspace) ?? "";
   const put = (ws: string) => {
-    keepFiled(r.id, ws);
+    if (r.workspace === undefined) keepFiled(r.id, ws); // only an app that keeps none leaves it to the page
     tellRecorder(`workspace:${r.id}:${ws}`);
   };
   put(to.id);

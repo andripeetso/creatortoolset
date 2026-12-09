@@ -11,7 +11,7 @@ import type { ActivityChoice, ActivityRow } from "@contracts/activity";
 import { listEdits } from "@/lib/editor";
 import { byProject } from "@/lib/by-project";
 import { openInWorkspace } from "@/lib/page-workspace";
-import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
+import { PROJECT_COLORS, projectColor, useReadAgainOnWorkspaces, useWorkspace } from "@/lib/workspace";
 import { assetTitle, listReviewAssets, reviewApi, waitsOnYou, type ReviewAsset } from "@/lib/review";
 import { undoable } from "@/lib/undo";
 import { useEverySessionSummary, useSessionSummaries, type SessionSummary } from "@/lib/workshop-summary";
@@ -94,6 +94,7 @@ export function useTodoLists(me: Me | null, every = false) {
   // the edits list is every workspace's, each saying its own (EditorPage keeps them apart the same way)
   const ws = useWorkspace((s) => s.currentProjectId);
   const many = useWorkspace((s) => s.projects.length > 1);
+  useReadAgainOnWorkspaces(assets.refresh, every);
   return {
     edits: every ? (edits.data ?? []).map((e) => (many && e.projectId ? { ...e, workspace: e.projectId } : e)) : byProject(edits.data ?? [], ws).here,
     assets: assets.data ?? [],
@@ -135,7 +136,8 @@ export function useActivityRows(me: Me | null, every = false) {
   return useCachedLoad<Array<ActivityRow & Ws>>(me ? "/api/activity" : null, every ? loadEveryActivity : loadActivity, { topic: WORK_TOPICS, own: true, ...(every ? { workspace: "*" } : {}) });
 }
 
-const loadEveryActivity = () => everyWorkspace(useWorkspace.getState().projects.map((p) => p.id), readIn<ActivityRow>("/api/activity"), (r) => r.id);
+// the server reads every workspace's work in one answer (api/activity.ts ?every=1)
+const loadEveryActivity = () => readIn<ActivityRow & Ws>("/api/activity?every=1")(null);
 
 /** A row's action button: server POST, link, or a local action (stopping an in-window screen export, downloading a finished export). */
 export type LineChoice = ActivityChoice & {

@@ -3,7 +3,7 @@ import { useAuth } from "@/lib/auth";
 import { everyWorkspace } from "@/lib/every-workspace";
 import { putCached, readCached, useCachedLoad, warmCached } from "@/lib/local-cache";
 import type { PieceKind, SessionStatus } from "@/lib/workshop";
-import { useWorkspace } from "@/lib/workspace";
+import { useReadAgainOnWorkspaces, useWorkspace } from "@/lib/workspace";
 
 /**
  * Every Workshop session at a glance (GET /api/workshop/sessions/summary), shared by the sidebar, the tab title, Home
@@ -64,7 +64,8 @@ const loadEvery = async () => {
 
 /** Every workspace's sessions, each naming its own (the Activity list: lib/every-workspace.ts). */
 export function useEverySessionSummary(): Array<SessionSummary & { workspace?: string }> | null {
-  const { data } = useCachedLoad(EVERY, loadEvery, { workspace: "*" });
+  const { data, refresh } = useCachedLoad(EVERY, loadEvery, { workspace: "*" });
+  useReadAgainOnWorkspaces(refresh);
   const live = fetched.has(EVERY);
   return useMemo(() => shown(data, live), [data, live]);
 }

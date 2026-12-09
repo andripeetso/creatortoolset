@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import type { WorkshopProject } from "./workshop";
 import { setOffHere, useAuth } from "./auth";
@@ -266,4 +266,22 @@ export function useRootTint(on: boolean, own = "violet"): void {
       /* private mode: the colour holds for this visit */
     }
   }, [color]);
+}
+
+/**
+ * Reads an every-workspace list (lib/every-workspace.ts) again when the account's workspaces change: a first launch
+ * knows them only after its first read, which then read the window's alone. Twice: the first may join a read already
+ * going, started with the old workspaces.
+ */
+export function useReadAgainOnWorkspaces(refresh: () => Promise<unknown>, on = true) {
+  const ids = useWorkspace((s) => s.projects.map((p) => p.id).join(" "));
+  const was = useRef(ids);
+  useEffect(() => {
+    if (!on || was.current === ids) return;
+    was.current = ids;
+    void refresh()
+      .catch(() => {})
+      .then(refresh)
+      .catch(() => {});
+  }, [on, ids, refresh]);
 }
