@@ -747,6 +747,9 @@ export async function checkRender(file: string, want: RenderWant): Promise<Rende
   if (want.width && want.height && (v.width !== want.width || v.height !== want.height)) {
     return { ok: false, why: `Video is ${v.width}×${v.height}, not ${want.width}×${want.height}` };
   }
+  // every render is drawn upright, so a turn tag on one is wrong: its size reads right while every player turns it
+  const turn = parseProbe(j).rotation;
+  if (turn) return { ok: false, why: `Video is turned ${turn === 180 ? "upside down" : "on its side"}` };
   if (want.fps) {
     const need = Math.ceil(want.duration * want.fps);
     const has = num(v.nb_read_packets) ?? 0;

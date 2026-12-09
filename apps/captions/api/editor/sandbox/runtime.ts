@@ -14,6 +14,7 @@ import { runScrubbedMediaTool } from "../../library/media/run";
 import { MASTER_LIMITER_FILTER, VOICE_TARGET_LUFS, voiceBusGainDb } from "../audio-bus";
 import { parseEbur128Output } from "../audio-qc";
 import { renderHtmlFramesToVideo } from "../generate";
+import { keepUpright } from "../preview";
 import { sfxNormalizationDb } from "../sfx";
 import type { MountedSandboxContext } from "./context";
 
@@ -772,6 +773,8 @@ export async function executeSandboxRecipe(opts: {
   if (!existsSync(masterPath)) {
     throw new Error("Sandbox finished without producing master.mp4.");
   }
+  // a clip filmed upright under a layer can leave its turn tag on the render (preview.ts NO_TURN_TAG), however it was drawn
+  await keepUpright(masterPath);
   const bytes = statSync(masterPath).size;
   if (bytes > SANDBOX_MAX_OUTPUT_BYTES) {
     throw new Error(`Sandbox output exceeded ${Math.round(SANDBOX_MAX_OUTPUT_BYTES / (1024 * 1024))} MB limit.`);

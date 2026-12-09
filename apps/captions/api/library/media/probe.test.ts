@@ -30,6 +30,17 @@ describe("checkRender", () => {
     expect(await checkRender(clip("short.mp4", 0.5, true), { duration: 1, sound: true })).toEqual({ ok: false, why: "Video is 0.5 s short" });
   });
 
+  it("fails a file tagged to play turned, though its size reads right", async () => {
+    const turned = (deg: number) => {
+      const out = path.join(dir, `turned-${deg}.mp4`);
+      execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", "-display_rotation", String(deg), "-i", clip("upright.mp4", 1, true), "-c", "copy", out]);
+      return out;
+    };
+    const want = { duration: 1, sound: true, width: 64, height: 64 };
+    expect(await checkRender(turned(90), want)).toEqual({ ok: false, why: "Video is turned on its side" });
+    expect(await checkRender(turned(180), want)).toEqual({ ok: false, why: "Video is turned upside down" });
+  });
+
   it("fails a silent file when sound is wanted", async () => {
     expect(await checkRender(clip("silent.mp4", 1, false), { duration: 1, sound: true })).toEqual({ ok: false, why: "No sound" });
   });
