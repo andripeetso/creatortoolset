@@ -386,6 +386,16 @@ describe("learning from the person's tags (learn.ts)", () => {
   const tagsOn = (id: string) =>
     libraryDb().prepare("SELECT tag, source FROM asset_tags WHERE asset_id = ? ORDER BY tag").all(id) as { tag: string; source: string }[];
 
+  it("a clip brought in with tags of its own keeps them when it is described; a description written again takes back only its own", async () => {
+    const v = await seed("ast-brought-1", "local", "x");
+    // as an archive brings a clip in: its line as the person's, its tags as the AI's
+    await call("local", "/api/library/lib_a/assets/ast-brought-1", "PATCH", { description: "A coach walks in a park.", tags: ["coach", "mira", "outdoor"], aiTags: ["coach", "mira", "outdoor"] });
+    saveDescribed(libraryDb(), v, { description: "Someone walks on a gravel path.", tags: ["outdoor", "gravel path", "walking"] }, "test");
+    expect(tagsOn("ast-brought-1").map((t) => t.tag)).toEqual(["coach", "gravel path", "mira", "outdoor", "walking"]);
+    saveDescribed(libraryDb(), v, { description: "Someone runs on a gravel path.", tags: ["outdoor", "running"] }, "test");
+    expect(tagsOn("ast-brought-1").map((t) => t.tag)).toEqual(["coach", "mira", "outdoor", "running"]);
+  });
+
   it("an AI tag taken off is never given to that clip again; put back, it may be", async () => {
     const v = await seed("ast-reject-1", "local", "x");
     saveDescribed(libraryDb(), v, { description: "A town square.", tags: ["lorencia", "fountain"] }, "test");

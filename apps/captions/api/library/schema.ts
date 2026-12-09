@@ -914,4 +914,7 @@ export const MIGRATIONS: string[] = [
       ON CONFLICT (space, version_id) DO UPDATE SET gen = gen + 1;
   END;
   `,
+  // 45: the tags a description gave its clip (a JSON list), so the next description takes back those and no others: a
+  // clip brought in with tags of its own (an archive's, kept as the AI's) keeps them. NULL: written before this
+  `ALTER TABLE descriptions ADD COLUMN tags TEXT;`,
 ];

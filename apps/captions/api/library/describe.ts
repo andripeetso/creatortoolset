@@ -327,7 +327,23 @@ export function saveDescribed(db: DatabaseSync, versionId: string, d: Described,
   const { asset_id } = db.prepare("SELECT asset_id FROM asset_versions WHERE id = ?").get(versionId) as { asset_id: string };
   db.exec("BEGIN");
   try {
-    db.prepare("INSERT OR REPLACE INTO descriptions (version_id, source, text, provider, created_at, roll, kind, stamp) VALUES (?, 'ai', ?, ?, ?, ?, ?, ?)").run(
+    // the clip's description before this one (this version's, else its newest), with the tags it gave
+    const was = db
+      .prepare(
+        "SELECT d.tags FROM descriptions d JOIN asset_versions v ON v.id = d.version_id WHERE v.asset_id = ? AND d.source = 'ai' ORDER BY d.version_id = ? DESC, d.created_at DESC LIMIT 1",
+      )
+      .get(asset_id, versionId) as { tags: string | null } | undefined;
+    // the tags that description gave go with it. A clip never described here keeps every tag it has: the ones it was
+    // brought in with (an archive's own, kept as the AI's) say who and what is in it, and no description of ours made them
+    if (was?.tags) db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND source = 'ai' AND tag IN (SELECT value FROM json_each(?))").run(asset_id, was.tags);
+    else if (was) db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND source = 'ai'").run(asset_id); // written before its tags were kept with it
+    const add = db.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')");
+    // never one the person took off this clip, nor the person's own in other letters
+    const no = new Set(
+      (db.prepare("SELECT lower(tag) AS t FROM tag_rejections WHERE asset_id = ? UNION SELECT lower(tag) FROM asset_tags WHERE asset_id = ?").all(asset_id, asset_id) as { t: string }[]).map((r) => r.t),
+    );
+    const given = d.tags.filter((t) => !no.has(t.toLowerCase()) && add.run(asset_id, t).changes > 0);
+    db.prepare("INSERT OR REPLACE INTO descriptions (version_id, source, text, provider, created_at, roll, kind, stamp, tags) VALUES (?, 'ai', ?, ?, ?, ?, ?, ?, ?)").run(
       versionId,
       d.description,
       provider,
@@ -335,14 +351,8 @@ export function saveDescribed(db: DatabaseSync, versionId: string, d: Described,
       d.roll ?? null,
       d.kind ?? null,
       stamp ?? null,
+      JSON.stringify(given),
     );
-    db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND source = 'ai'").run(asset_id);
-    const add = db.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')");
-    // never one the person took off this clip, nor the person's own in other letters
-    const no = new Set(
-      (db.prepare("SELECT lower(tag) AS t FROM tag_rejections WHERE asset_id = ? UNION SELECT lower(tag) FROM asset_tags WHERE asset_id = ?").all(asset_id, asset_id) as { t: string }[]).map((r) => r.t),
-    );
-    for (const t of d.tags) if (!no.has(t.toLowerCase())) add.run(asset_id, t);
     indexAsset(db, asset_id);
     db.exec("COMMIT");
   } catch (e) {
