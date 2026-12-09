@@ -138,7 +138,7 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 
 /**
  * When a usage limit opens again (ms), from the words it was refused with; null when they don't say. A gateway's
- * cooldown: "(reset after 37m41s)". Antigravity's quota: "reset in 3 days, 18 hours". Claude's plan: "resets 2pm (Europe/Tallinn)", "resets Nov 15, 5:30pm (…)". A time
+ * cooldown: "(reset after 37m41s)". Antigravity's quota: "reset in 3 days, 18 hours" (limitMessage's "resets in …"). Claude's plan: "resets 2pm (Europe/Tallinn)", "resets Nov 15, 5:30pm (…)". A time
  * without its zone (Codex's "Try again at 5:00 PM.", the Mac's own clock) is null: this server's clock may be elsewhere.
  */
 export function limitResetAt(raw: string, now = Date.now()): number | null {
@@ -147,7 +147,7 @@ export function limitResetAt(raw: string, now = Date.now()): number | null {
     const s = Number(after[1] ?? 0) * 3600 + Number(after[2] ?? 0) * 60 + Number(after[3] ?? 0);
     return s > 0 ? now + s * 1000 : null;
   }
-  const span = /reset in ((?:\d+ (?:day|hour|minute)s?(?:,? (?:and )?)?)+)/i.exec(raw)?.[1];
+  const span = /resets? in ((?:\d+ (?:day|hour|minute)s?(?:,? (?:and )?)?)+)/i.exec(raw)?.[1];
   if (span) {
     const unit = { day: 86_400, hour: 3600, minute: 60 };
     const s = [...span.matchAll(/(\d+) (day|hour|minute)/gi)].reduce((sum, m) => sum + Number(m[1]) * unit[m[2]!.toLowerCase() as keyof typeof unit], 0);

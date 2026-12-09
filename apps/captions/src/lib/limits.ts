@@ -1,4 +1,5 @@
 import { DRIVERS, type LimitWindow, type LimitsIdentity, type ProvidersView } from "@contracts/providers";
+import { limitResetAt } from "@contracts/plans";
 
 /**
  * The plan-limit numbers behind Settings → Usage → Plan limits. Pure: every figure comes from the latest readings and `now`,
@@ -124,9 +125,13 @@ export function planAlert(view: ProvidersView, now: number): { text: string; ful
   if (low?.left === 0) return low;
   for (const [key, c] of Object.entries(view.checks ?? {})) {
     if (!c.note || isDisabled(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
-    // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"
+    // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"; a reset
+    // said as a span ("in 3 days, 18 hours") counts down from the check, and once it has passed the plan is back
+    const until = limitResetAt(c.note, c.at);
+    if (until !== null && until <= now) continue;
     const m = /^Your (.+?) plan's (.+?) is reached(?:; it resets (.+?))?\.$/.exec(c.note);
-    return { text: m ? `${m[1]} ${m[2]} reached${m[3] ? ` · resets ${m[3]}` : ""}` : c.note, full: c.note };
+    const reset = until !== null ? (until - now < MINUTE ? "resets in under a minute" : `resets in ${formatDuration(until - now)}`) : m?.[3] && `resets ${m[3]}`;
+    return { text: m ? `${m[1]} ${m[2]} reached${reset ? ` · ${reset}` : ""}` : c.note, full: c.note };
   }
   return low;
 }

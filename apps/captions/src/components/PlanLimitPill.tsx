@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Gauge } from "lucide-react";
 import { Link } from "react-router";
 import { planAlert } from "@/lib/limits";
 import { useProviders } from "@/lib/providers";
@@ -8,7 +9,7 @@ import { useProviders } from "@/lib/providers";
  * planAlert), opening the Usage page's Limits. Nothing while every plan has room. On a phone it is an amber dot on the account
  * button's corner, taking no room in the bar, so the bar keeps its one row (AppBar puts the two in one box).
  */
-export function PlanLimitPill() {
+export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
   const view = useProviders().data;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -17,6 +18,24 @@ export function PlanLimitPill() {
   }, []);
   const alert = view ? planAlert(view, now) : null;
   if (!alert) return null;
+  // the chat list's foot is narrow: what is used up on one line, when it resets under it ("Resets in 3d 17h")
+  if (stacked) {
+    const [what, reset] = alert.text.split(/ · (?=resets )/);
+    return (
+      <Link
+        data-plan-pill
+        to="/usage?view=limits"
+        title={alert.full}
+        className="flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 transition-colors hover:bg-amber-500/15"
+      >
+        <Gauge className="size-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />
+        <span className="min-w-0 leading-tight">
+          <span className="block truncate text-xs font-medium">{what}</span>
+          {reset && <span className="block truncate text-[11px] text-muted-foreground">{reset[0]!.toUpperCase() + reset.slice(1)}</span>}
+        </span>
+      </Link>
+    );
+  }
   return (
     <Link
       data-plan-pill

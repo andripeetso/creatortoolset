@@ -89,6 +89,8 @@ describe("limitResetAt", () => {
     expect(limitResetAt(notice, now)).toBe(now + (3 * 24 + 18) * 3600_000);
     expect(limitResetAt("Your limit will reset in 1 hour, 5 minutes.", now)).toBe(now + 65 * 60_000);
     expect(limitMessage(notice, "Antigravity")).toBe("Your Antigravity plan's limit is reached; it resets in 3 days, 18 hours.");
+    // the sentence it is kept as reads the same time again (the plan warning counts down from it)
+    expect(limitResetAt(limitMessage(notice, "Antigravity"), now)).toBe(now + (3 * 24 + 18) * 3600_000);
     // an answer that talks about a limit is an answer
     expect(isLimitNotice('{"description":"A sign reads Usage Limit Reached"}')).toBe(false);
     expect(isLimitNotice("Usage limit reached means your plan's quota for the period is used up. It will reset later.")).toBe(false);

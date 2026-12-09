@@ -139,7 +139,7 @@ export function ChatsAside({
             name is in its menu) and Activity. No workspace picker: chats of every workspace are in the list, each with
             its mark, and the open chat says which one the page shows (owner, 11-14). The plan warning has the line above */}
         <footer className="flex shrink-0 flex-col gap-1.5 border-t px-3 py-2">
-          <PlanLimitPill />
+          <PlanLimitPill stacked />
           <div className="flex h-8 items-center gap-1.5">
             <UserMenu compact />
             <span className="flex-1" />

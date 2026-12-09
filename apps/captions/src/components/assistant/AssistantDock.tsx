@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ArrowUpRight, ChevronDown, Clapperboard, CornerDownLeft, FileText, Film, Folder, GitFork, KeyRound, Loader2, MessageCircle, PanelRight, PanelRightClose, RotateCcw, SquarePen, VolumeX, X } from "lucide-react";
 import type { AssistantImage, AssistantMessage, AssistantRef, AssistantView, AssistantWork } from "@contracts/assistant";
-import { isLimitLine } from "@contracts/plans";
+import { isLimitLine, isLimitNotice, limitResetAt } from "@contracts/plans";
 import type { Selection } from "@contracts/providers";
 import { LinkedText, ReplyText } from "@/components/ReplyText";
 import { Button } from "@/components/ui/button";
@@ -64,7 +64,7 @@ import { CiteButton, SelectionPill, citeAt } from "@/components/workshop/Selecti
 import { CopyButton } from "@/components/workshop/CopyButton";
 import { VideoCards } from "./VideoCard";
 import { ApprovalCards } from "./ApprovalCards";
-import { LimitBanner } from "./LimitBanner";
+import { LimitBanner, LimitNotice } from "./LimitBanner";
 import { FeedbackBar, FeedbackSlot } from "./FeedbackBar";
 import { useFeedback } from "@/lib/review-feedback";
 import { ActionCard } from "./ActionCard";
@@ -122,16 +122,8 @@ function suggestionsFor(path: string): string[] {
   return ["Where did I leave off?", "What can I finish right away?", "Find my next content idea"];
 }
 
-/**
- * A reply a usage limit stopped is said by the bar over the message box alone, unless the reply before it was stopped
- * by the limit too: the person sent again into it, and then the chat says so as well.
- */
-export function quietLimit(all: AssistantMessage[], i: number): boolean {
-  const m = all[i]!;
-  if (m.status !== "error" || !m.limit) return false;
-  const before = all.slice(0, Math.max(i - 1, 0)).reverse().find((x) => x.role === "assistant");
-  return !(before?.status === "error" && before.limit);
-}
+/** The chat's newest reply, when a usage limit stopped it, is said by the bar over the message box alone; older ones by a card in the chat. */
+export const quietLimit = (all: AssistantMessage[], i: number): boolean => i === all.length - 1 && all[i]!.status === "error" && !!all[i]!.limit;
 
 /** Show `id` in this window when it is one of the person's workspaces (without changing the account default). */
 function followWorkspace(id: string | null | undefined) {
@@ -1526,9 +1518,8 @@ export function AssistantDock() {
         {chatting && !empty && (
           <div className="flex flex-col gap-3">
             {view.messages.map((m, i, all) => {
-              // a reply a usage limit stopped is said by the bar over the message box, not in the chat; only when the
-              // person sends again into the limit is it said here too, in grey (owner, 11-14: "the inside the chat error
-              // makes it feel broken")
+              // the newest reply a usage limit stopped is said by the bar over the message box, older ones by a card in
+              // the chat, never as an error (owner, 11-14: "the inside the chat error makes it feel broken")
               const quiet = quietLimit(all, i);
               // the last reply failed or was cut off (a restart, the Mac gone): send the question again in place
               let askAt = i - 1;
@@ -1626,7 +1617,7 @@ export function AssistantDock() {
           )}
           {/* the newest reply was stopped by a usage limit: when it resets, and what happens then */}
           {!activeDraft && view && last?.status === "error" && last.limit && !busy && (
-            <LimitBanner chat={view.id} limit={last.limit} snoozed={view.snoozed} />
+            <LimitBanner chat={view.id} limit={last.limit} snoozed={view.snoozed} said={last.error ?? last.text} />
           )}
           {/* a Review video beside the chats: the box can be its comment box instead (lib/review-feedback) */}
           <FeedbackBar messages={activeDraft ? undefined : view?.messages} />
@@ -1977,7 +1968,7 @@ export function Message({
       <Steps steps={steps.map((label) => ({ label }))} working={working && !!steps.length} took={m.took} />
       <WorkCards work={m.work} hidden={served} />
       <VideoCards media={m.media} />
-      {/* a used-up plan is a wait, said in grey (the first one only in the bar over the message box: quiet); a real failure in red */}
+      {/* a used-up plan is a wait, said by a card (the newest only in the bar over the message box: quiet); a real failure in red */}
       {m.status === "error" ? (
         <>
           {m.error && m.text.trim() && (
@@ -1987,17 +1978,26 @@ export function Message({
           )}
           <ApprovalCards approvals={answered(m.approvals)} />
           <ConfirmCards confirms={answered(m.confirms)} onView={onView} />
-          {quiet ? null : (
-            <p className={cn("whitespace-pre-line", m.error && m.text.trim() && "mt-2", m.limit || isLimitLine(errLine) ? "text-muted-foreground" : "text-destructive")}>
+          {quiet ? null : m.limit || isLimitLine(errLine) ? (
+            <div className={cn(m.error && m.text.trim() && "mt-2")}>
+              <LimitNotice said={errLine} until={m.limit?.until} />
+            </div>
+          ) : (
+            <p className={cn("whitespace-pre-line", m.error && m.text.trim() && "mt-2", "text-destructive")}>
               <LinkedText text={errLine} />
             </p>
           )}
         </>
       ) : (
         <>
-          <div data-cite>
-            <ReplyText text={m.text} />
-          </div>
+          {/* a provider's limit notice kept as a reply, from before such notices became limits */}
+          {isLimitNotice(m.text) ? (
+            <LimitNotice said={m.text} until={limitResetAt(m.text, m.at)} />
+          ) : (
+            <div data-cite>
+              <ReplyText text={m.text} />
+            </div>
+          )}
           {/* the questions waiting for a press come under the words, as the reply says ("the card below"): the words
               written meanwhile go above them, and the list keeps to its end, so a card stays where it is pressed */}
           <ApprovalCards approvals={answered(m.approvals)} />

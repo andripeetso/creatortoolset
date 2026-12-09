@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Gauge } from "lucide-react";
 import type { AssistantMessage } from "@contracts/assistant";
 import { limitChat, snoozeChat } from "@/lib/assistant";
+import { cn } from "@/lib/utils";
 
 /** "17:30", "tomorrow at 17:30", "15 Nov 17:30": when a limit resets, as the banner says it. */
 export function upcoming(at: number, now = Date.now()): string {
@@ -23,12 +24,42 @@ export function limitLineOf(limit: NonNullable<AssistantMessage["limit"]>, snooz
   return `${limit.resume ? "Resumes" : "Resets"} ${upcoming(at, now)}`;
 }
 
+/** limitMessage's sentence (contracts/plans.ts): whose plan, which window, and when it resets as the AI said it. */
+const SAID = /^Your (.+?) plan's (.+?) is reached(?:; it resets (.+?))?\.$/;
+
+/** "Antigravity limit reached", "Claude weekly limit reached"; "Usage limit reached" when the words don't say whose. */
+const limitTitle = (said: string): string => {
+  const m = SAID.exec(said.trim());
+  return m ? `${m[1]} ${m[2]} reached` : "Usage limit reached";
+};
+
+/**
+ * A reply a usage limit stopped, as the chat shows it: a card saying whose plan is used up and when it resets. `said` is
+ * the limit sentence ("Your Antigravity plan's weekly limit is reached; it resets …"), or a provider's own notice kept
+ * as a reply before such notices became limits (contracts/plans.ts isLimitNotice).
+ */
+export function LimitNotice({ said, until }: { said: string; until?: number | null }) {
+  const m = SAID.exec(said.trim());
+  const when = until ? `${until > Date.now() ? "Resets" : "Reset"} ${upcoming(until)}` : m?.[3] ? `Resets ${m[3]}` : null;
+  return (
+    <div role="status" className="flex w-fit max-w-full items-center gap-3 rounded-xl border bg-muted/40 py-2 pr-4 pl-2">
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">
+        <Gauge className="size-4" aria-hidden />
+      </span>
+      <span className="min-w-0 leading-snug">
+        <span className="block truncate text-sm font-medium">{limitTitle(said)}</span>
+        {when && <span className="block truncate text-xs text-muted-foreground">{when}</span>}
+      </span>
+    </div>
+  );
+}
+
 /**
  * Over the message box while the chat's newest reply is one a usage limit stopped: when the limit resets, and whether the
  * chat carries on by itself then ("Resume at reset" / "Cancel auto-resume", api/assistant.ts) or is put away till then
  * ("Snooze until reset" / "Wake now"). The server says it again on every change (sync), so nothing here is kept.
  */
-export function LimitBanner({ chat, limit, snoozed }: { chat: string; limit: NonNullable<AssistantMessage["limit"]>; snoozed?: number }) {
+export function LimitBanner({ chat, limit, snoozed, said = "" }: { chat: string; limit: NonNullable<AssistantMessage["limit"]>; snoozed?: number; said?: string }) {
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [, tick] = useState(0);
@@ -46,15 +77,22 @@ export function LimitBanner({ chat, limit, snoozed }: { chat: string; limit: Non
     setPending(false);
     if (!r.ok) setFailed(`${what}: ${r.error ?? "not saved"}`);
   };
-  const button = "shrink-0 rounded px-1 py-0.5 text-xs font-medium text-foreground hover:bg-foreground/5 disabled:pointer-events-none disabled:opacity-50";
+  const button = "shrink-0 rounded-md px-2 py-1 text-xs font-medium text-foreground hover:bg-amber-500/15 disabled:pointer-events-none disabled:opacity-50";
+  // the buttons go under the words when the chat is too narrow for both on one line, so neither is cut short
   return (
-    <div role="alert" className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-amber-300/70 bg-amber-50 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in dark:border-amber-400/25 dark:bg-amber-400/10">
-      <div className="flex min-h-6 items-center gap-2">
-        <Gauge className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="shrink-0 font-medium">Usage limit reached</span>
-        <span className="min-w-0 flex-1 truncate text-muted-foreground">{failed ?? limitLineOf(limit, snoozed)}</span>
+    <div role="alert" className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-amber-300/70 bg-amber-50 px-3 pt-2 pb-6 motion-safe:animate-in motion-safe:fade-in dark:border-amber-400/25 dark:bg-amber-400/10">
+      <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+        <span className="flex min-w-40 flex-1 items-center gap-2.5">
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">
+            <Gauge className="size-3.5" aria-hidden />
+          </span>
+          <span className="min-w-0 leading-tight">
+            <span className="block truncate text-xs font-medium">{limitTitle(said)}</span>
+            <span className={cn("block truncate text-[11px]", failed ? "text-destructive" : "text-muted-foreground")}>{failed ?? limitLineOf(limit, snoozed)}</span>
+          </span>
+        </span>
         {limit.until && (
-          <span className="flex shrink-0 flex-wrap items-center gap-x-3">
+          <span className="flex shrink-0 items-center gap-1">
             <button type="button" className={button} disabled={pending} onClick={() => void act(() => limitChat(chat, !limit.resume), "Could not change auto-resume")}>
               {pending ? "Saving…" : limit.resume ? "Cancel auto-resume" : "Resume at reset"}
             </button>
