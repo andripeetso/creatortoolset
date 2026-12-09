@@ -295,18 +295,21 @@ export function JobAiPicker({
 }
 
 /**
- * Self-contained inline AI switcher for a specific job (e.g. Caption Studio's `jobs.captions`).
+ * Self-contained inline AI switcher for a specific job (e.g. Caption Studio's `jobs.captions`), or for the Default
+ * every job without a pick uses when no job is given (the plan warning's menu, PlanLimitPill).
  * Updates the active editable provider set directly without reloading the page or disturbing ongoing work.
  */
 export function JobAiSwitcher({
   job,
   label,
   align = "end",
+  compact = true,
   onSwitched,
 }: {
-  job: JobId;
+  job?: JobId;
   label: string;
   align?: "start" | "end";
+  compact?: boolean;
   onSwitched?: () => void;
 }) {
   const me = useAuth((s) => s.me);
@@ -321,17 +324,19 @@ export function JobAiSwitcher({
   const editing: ProviderSettings | null = toOwn ? view.own : (view.workspace?.settings ?? null);
   if (!editing) return null;
 
-  const curInstance = (editing.jobs[job] ?? editing.default).instance;
+  const curInstance = ((job && editing.jobs[job]) ?? editing.default).instance;
   if (!editing.instances.some((i) => i.enabled || i.id === curInstance)) return null;
 
   const scope: Scope = toOwn ? me.username : "workspace";
   const apply = async (nextSel: Selection | undefined) => {
-    if (me.viewOnly) return;
+    if (me.viewOnly || (!job && !nextSel)) return;
     const jobs = { ...editing.jobs };
-    if (nextSel) jobs[job] = nextSel;
-    else delete jobs[job];
+    if (job && nextSel) jobs[job] = nextSel;
+    else if (job) delete jobs[job];
     // a pick here takes the job off the person's own key (Settings → Providers → AI by job), which answers ahead of it
-    const nextSettings: ProviderSettings = { ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== job) };
+    const nextSettings: ProviderSettings = job
+      ? { ...editing, jobs, keyJobs: (editing.keyJobs ?? []).filter((k) => k !== job) }
+      : { ...editing, default: nextSel! };
     const optimistic: ProvidersView = toOwn
       ? { ...view, own: nextSettings, using: nextSettings.instances.length ? "own" : view.using }
       : { ...view, workspace: view.workspace ? { ...view.workspace, settings: nextSettings } : view.workspace };
@@ -359,19 +364,19 @@ export function JobAiSwitcher({
 
   return (
     <JobAiPicker
-      compact
+      compact={compact}
       onlyEnabled
       align={align}
       label={label}
-      sel={editing.jobs[job]}
-      fallback={editing.default}
+      sel={job ? editing.jobs[job] : editing.default}
+      fallback={job ? editing.default : undefined}
       set={editing}
       disabled={saving || !!me.viewOnly}
       listModels={(i) => modelsOf(view, i)}
       checkOf={(i) => view.checks[`${scope}:${i.id}`]}
       deviceNameOf={(i) => view.devices.find((d) => d.id === i.device)?.name}
       // the job on their own key shows as that: it answers ahead of the pick below until another AI is picked here
-      ownKey={toOwn && editing.keyJobs?.includes(job) && ownKeySet(myKeys, "ANTHROPIC_API_KEY") ? { on: true, pick: () => {} } : undefined}
+      ownKey={job && toOwn && editing.keyJobs?.includes(job) && ownKeySet(myKeys, "ANTHROPIC_API_KEY") ? { on: true, pick: () => {} } : undefined}
       onChange={(next) => void apply(next)}
     />
   );

@@ -99,8 +99,18 @@ export function noticeOf(i: LimitsIdentity, customEndpoint = false): string | nu
  * The one plan line the bar on top of every page shows (PlanLimitPill), or null while every plan has room. A used-up plan
  * first, then the window with the least left at or under LOW. A call that met the limit (the AI's check note, mac-claude.ts)
  * counts until a newer reading of that login says otherwise, so it shows even while Plan limits are off on the Mac.
+ * `dismissed` is what the person put away (PlanLimitPill's Dismiss), each by its key till the time kept with it: the next
+ * line shows in its place, and a plan put away while low comes back once it is used up.
  */
-export function planAlert(view: ProvidersView, now: number): { text: string; full: string } | null {
+export interface PlanAlert {
+  text: string;
+  full: string;
+  /** which plan and how far gone, the same from one reading to the next */
+  key: string;
+  /** when it resets (ms), where that is known */
+  until?: number;
+}
+export function planAlert(view: ProvidersView, now: number, dismissed: Record<string, number> = {}): PlanAlert | null {
   const name = (d: string) => DRIVERS.find((x) => x.id === d)?.label ?? d;
   const isDisabled = (key: string) => {
     const at = key.indexOf(":");
@@ -110,29 +120,31 @@ export function planAlert(view: ProvidersView, now: number): { text: string; ful
     const inst = set?.instances.find((x) => x.id === id);
     return !!inst && !inst.enabled;
   };
-  let low: { text: string; full: string; left: number } | null = null;
+  const put = (key: string) => (dismissed[key] ?? 0) > now;
+  let low: (PlanAlert & { left: number }) | null = null;
   for (const i of view.limits) {
     if (i.state !== "ok") continue;
     if (i.instances.length && i.instances.every(isDisabled)) continue;
     for (const raw of i.windows) {
       const w = countedWindow(i, raw, now);
       const left = leftOf(w.usedPercent);
-      if (left > LOW || (low && low.left <= left)) continue;
+      const key = `${identityKey(i)}\n${w.id}\n${left === 0 ? "out" : "low"}`;
+      if (left > LOW || (low && low.left <= left) || put(key)) continue;
       const reset = resetsIn(w, now);
       const text = left === 0 ? `${name(i.driver)} · ${w.label} used up${reset ? ` · ${reset}` : ""}` : `${name(i.driver)} · ${w.label}: ${left}% left`;
-      low = { text, full: `${text}${left && reset ? ` · ${reset}` : ""}`, left };
+      low = { text, full: `${text}${left && reset ? ` · ${reset}` : ""}`, key, until: w.resetsAt, left };
     }
   }
   if (low?.left === 0) return low;
   for (const [key, c] of Object.entries(view.checks ?? {})) {
-    if (!c.note || isDisabled(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
+    if (!c.note || isDisabled(key) || put(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
     // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"; a reset
     // said as a span ("in 3 days, 18 hours") counts down from the check, and once it has passed the plan is back
     const until = limitResetAt(c.note, c.at);
     if (until !== null && until <= now) continue;
     const m = /^Your (.+?) plan's (.+?) is reached(?:; it resets (.+?))?\.$/.exec(c.note);
     const reset = until !== null ? (until - now < MINUTE ? "resets in under a minute" : `resets in ${formatDuration(until - now)}`) : m?.[3] && `resets ${m[3]}`;
-    return { text: m ? `${m[1]} ${m[2]} reached${reset ? ` · ${reset}` : ""}` : c.note, full: c.note };
+    return { text: m ? `${m[1]} ${m[2]} reached${reset ? ` · ${reset}` : ""}` : c.note, full: c.note, key, until: until ?? undefined };
   }
   return low;
 }

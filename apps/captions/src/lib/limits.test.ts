@@ -15,6 +15,11 @@ describe("planAlert", () => {
   it("is gone once that reset has passed", () => {
     expect(planAlert(viewWith(note, at), at + 91 * H)).toBeNull();
   });
+  it("leaves out a plan put away till its reset, and shows it again after", () => {
+    const alert = planAlert(viewWith(note, at), at + H)!;
+    expect(planAlert(viewWith(note, at), at + H, { [alert.key]: alert.until! })).toBeNull();
+    expect(planAlert(viewWith(note, at), at + H, { [alert.key]: at })?.key).toBe(alert.key);
+  });
   it("keeps a clock time as the AI said it", () => {
     expect(planAlert(viewWith("Your Codex plan's weekly limit is reached; it resets 5:00 PM.", at), at + H)?.text).toBe("Codex weekly limit reached · resets 5:00 PM");
   });

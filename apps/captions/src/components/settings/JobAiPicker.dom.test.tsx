@@ -213,6 +213,20 @@ describe("JobAiSwitcher", () => {
     expect(document.body.textContent).not.toContain("Codex Off");
   });
 
+  it("with no job, changes the Default and leaves every job's own pick alone", async () => {
+    const jobs = { captions: { instance: "claude-1", model: "claude-sonnet-4-6", effort: "high" as const } };
+    providersMock.data = mkView(mkSettings({ jobs }), true);
+    useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
+    saveWorkspaceMock.mockImplementationOnce((next: ProviderSettings) => Promise.resolve(next));
+
+    const host = await render(<JobAiSwitcher label="Default AI" compact={false} />);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!.click());
+    expect(document.body.textContent).not.toContain("Use default");
+    const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) => el.textContent?.includes("Claude Opus 4.6"))!;
+    await act(async () => item.click());
+    expect(saveWorkspaceMock).toHaveBeenCalledWith(expect.objectContaining({ jobs, default: expect.objectContaining({ instance: "claude-1", model: "claude-opus-4-6" }) }));
+  });
+
   it("reverts, toasts, and does not call onSwitched when saving fails; calls onSwitched on success", async () => {
     const settings = mkSettings();
     const view = mkView(settings, true);
