@@ -225,7 +225,7 @@ export default function ReviewAssetPage() {
       pickVersion={(n) => setPicked({ n, search: params.toString() })}
       reload={load}
       text={typed.base === base ? typed.text : ""}
-      setText={(text) => setTyped({ base, text })}
+      setText={(text, onlyOver) => setTyped((t) => (onlyOver === undefined || (t.base === base && t.text === onlyOver) ? { base, text } : t))}
     />
   );
 }
@@ -256,7 +256,8 @@ function Review({
   reload: () => Promise<void>;
   /** The comment being typed, kept by the page. */
   text: string;
-  setText: (text: string) => void;
+  /** With `onlyOver`, the words change only while they are still those: a comment that lands after a switch of version does not clear what was typed since. */
+  setText: (text: string, onlyOver?: string) => void;
 }) {
   const { asset, manage } = view;
   const navigate = useNavigate();
@@ -1036,7 +1037,7 @@ function Review({
       });
       patchComments((l) => [...l, c]);
       setAnchor(null);
-      setText("");
+      setText("", text);
       setRefs([]);
       setDraft([]);
       setDrawMode(false);

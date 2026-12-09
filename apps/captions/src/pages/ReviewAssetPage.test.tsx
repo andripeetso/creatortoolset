@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReviewView } from "@/lib/review";
 import { useAuth, type Me } from "@/lib/auth";
@@ -191,6 +191,43 @@ describe("the voice choices under the player", () => {
     await render({ ...view, asset: { ...view.asset, versions: [{ ...version, stems: older }] } });
     expect(host!.querySelector(off)).not.toBeNull();
     expect(host!.querySelector('button[title="Enhanced voice"]')).not.toBeNull();
+  });
+});
+
+describe("the comment being typed", () => {
+  it("stays through a switch of version, and does not follow to another video", async () => {
+    useAuth.setState({ me: { username: "owner", role: "admin", cloud: false, off: [] } as Me });
+    h.view = { ...view, asset: { ...view.asset, versions: [version, { ...version, n: 2 }] } };
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({})))));
+    let go!: (to: string) => void;
+    function Go() {
+      go = useNavigate();
+      return null;
+    }
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <MemoryRouter initialEntries={["/review/a1?v=1"]}>
+          <Go />
+          <Routes>
+            <Route path="/review/:assetId" element={<ReviewAssetPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+    const box = () => host!.querySelector<HTMLTextAreaElement>('textarea[placeholder="Write a comment"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), "the jump cut at 0:04");
+      box().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const first = box();
+    await act(async () => go("/review/a1?v=2"));
+    expect(box()).not.toBe(first); // the screen was made again for the other version
+    expect(box().value).toBe("the jump cut at 0:04");
+    await act(async () => go("/review/a2"));
+    expect(box().value).toBe("");
   });
 });
 

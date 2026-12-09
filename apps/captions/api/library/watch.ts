@@ -1101,7 +1101,7 @@ export async function copyInto(root: string, copyTo: string, file: string, size:
   const { dir, name, ext } = path.parse(want);
   const nth = (n: number) => (n === 1 ? want : path.join(dir, `${name} ${n}${ext}`));
   // the copy folder was made when it was picked: gone means its disk is out, and making it again would put the copy on the startup disk
-  if (!(await isDir(copyTo))) throw new Error(`The folder to copy into isn't connected: ${copyTo}`);
+  if (!(await isDir(copyTo))) throw new Error(`The folder to copy into can't be found (its disk isn't connected, or the folder was moved): ${copyTo}`);
   const src = await stat(file);
   await mkdir(dir, { recursive: true });
   for (let n = 1; ; n++) {

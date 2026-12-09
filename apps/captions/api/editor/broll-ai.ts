@@ -465,7 +465,7 @@ function shortlistClips(
   topic?: string,
   quality?: ReadonlyMap<string, ClipQuality>,
   extraQueries: string[] = [],
-): { chosen: TimelineSource[]; hints: Map<number, string[]> } {
+): { chosen: TimelineSource[]; hints: Map<number, string[]>; inAll: number } {
   const { clips, byId } = uniqueClips(pool);
   const isClean = (id: string) => quality?.get(id)?.clean ?? true;
   const sameSide = (s: TimelineSource) => (tl.width >= tl.height) === (s.w >= s.h);
@@ -514,7 +514,7 @@ function shortlistClips(
     const tags = ids.map((id) => tagById.get(id)).filter((t): t is string => !!t);
     if (tags.length) hints.set(wIdx, tags);
   }
-  return { chosen, hints };
+  return { chosen, hints, inAll: clips.length };
 }
 
 /** Places sparse AI-chosen cutaways onto a cloned timeline while preserving V1 and drawn `.file` cards. Always returns a BrollResult (never triggers carpet-bombing fallback). */
@@ -720,7 +720,7 @@ export async function directBroll(args: {
     if (timelineDurS <= 0) return { timeline: clearBroll(tl).timeline, notes: [] };
     const timelineBeats = sparseTimelineBeats(tl, said);
     const v1Shots = loadV1ShotContext(tl);
-    const { chosen, hints } = shortlistClips(
+    const { chosen, hints, inAll } = shortlistClips(
       tl,
       pool,
       collected?.windows ?? [],
@@ -744,7 +744,7 @@ export async function directBroll(args: {
       notes: edit.feedback,
       windows: collected?.windows ?? [],
       clips: cards,
-      inAll: uniqueClips(pool).clips.length,
+      inAll,
       hints,
       policy,
       v1Shots,
@@ -774,7 +774,7 @@ export async function directBroll(args: {
   const { windows, keptAways } = collected ?? collectWindows(tl, aways, cover, said, opts.spoken, policy);
   if (!windows.length) return null;
 
-  const { chosen, hints } = shortlistClips(tl, pool, windows, rank, opts.topic, opts.quality);
+  const { chosen, hints, inAll } = shortlistClips(tl, pool, windows, rank, opts.topic, opts.quality);
   if (!chosen.length) return null;
 
   const cards = loadClipCards(chosen, opts.quality);
@@ -790,7 +790,7 @@ export async function directBroll(args: {
     notes: edit.feedback,
     windows,
     clips: cards,
-    inAll: uniqueClips(pool).clips.length,
+    inAll,
     hints,
     policy,
   });
