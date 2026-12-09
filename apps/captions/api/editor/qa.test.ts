@@ -37,6 +37,26 @@ describe("AI Editor QA", () => {
     expect(qaOf(tl([["A", 0, 40], ["A", 100, 13]]))).toEqual({ ok: true, notes: [], shared: [] });
   });
 
+  it("finds the few frames of the speaker left showing beside a cutaway, which no clip's own length gives away", () => {
+    const cut = (v2: [number, number][], more: Partial<Item> = {}) => {
+      const t = tl([["A", 0, 90], ["A", 200, 90]]);
+      t.sources.C = { versionId: "C", name: "Cutaway", fps: 30, tc: 0, dur: 9000, w: 1080, h: 1920 };
+      for (const [rec, len] of v2) t.tracks.V2.items.push({ src: "C", in: 0, len, rec, ...more });
+      return t;
+    };
+    // a cutaway that ends 2 frames before the cut, and one that starts 1 frame after it
+    expect(qaOf(cut([[40, 48], [91, 40]])).notes).toEqual([
+      "V1: only 2 frames of the speaker show at 88, beside a cutaway (under 13)",
+      "V1: only 1 frame of the speaker show at 90, beside a cutaway (under 13)",
+    ]);
+    // one that runs over the cut, and one that leaves a readable shot each side, are fine
+    expect(qaOf(cut([[40, 70]])).notes).toEqual([]);
+    expect(qaOf(cut([[20, 40]])).notes).toEqual([]);
+    // a picture-in-picture or a clip switched off leaves the speaker showing
+    expect(qaOf(cut([[40, 48]], { zoom: 0.4 })).notes).toEqual([]);
+    expect(qaOf(cut([[40, 48]], { enabled: false })).notes).toEqual([]);
+  });
+
   it("measures the voice two versions share exactly, in each source's own frames", () => {
     // v1: A 0-100 and A 100-150 (one run of 150 source frames), B 0-60 (30 timeline frames at 60 fps = 60 source frames)
     const v1 = tl([["A", 0, 100], ["A", 100, 50], ["B", 0, 30]]);
@@ -54,11 +74,12 @@ describe("AI Editor QA", () => {
 
   it("flags a B-roll shot under 1.2 s, the same at 25, 30 and 60 fps", () => {
     for (const [fps, min] of [[25, 30], [30, 36], [60, 72]] as const) {
-      const short = tl([["A", 0, 40]]);
+      // a speaker shot long enough that what shows of it after the cutaway is a shot of its own
+      const short = tl([["A", 0, 200]]);
       short.fps = fps;
       short.tracks.V2.items.push({ src: "A", in: 0, len: min - 1, rec: 0 });
       expect(qaOf(short).notes).toEqual([`V2: a ${min - 1}-frame B-roll shot at 0 (under ${min} frames, 1.2 s)`]);
-      const ok = tl([["A", 0, 40]]);
+      const ok = tl([["A", 0, 200]]);
       ok.fps = fps;
       ok.tracks.V2.items.push({ src: "A", in: 0, len: min, rec: 0 });
       expect(qaOf(ok)).toEqual({ ok: true, notes: [], shared: [] });

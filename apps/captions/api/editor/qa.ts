@@ -89,6 +89,22 @@ export function qaOf(tl: Timeline, others: Record<string, Timeline> = {}, policy
   const notes = [...breaks(tl, "V1"), ...(tl.plan ? [] : breaks(tl, "A1", allowAudioGaps))];
   const minSpeakerFrames = policy ? Math.max(1, Math.round(policy.qaRules.minClipS * tl.fps)) : QA.minSpeakerFrames;
   for (const i of tl.plan ? [] : tl.tracks.V1.items) if (i.len < minSpeakerFrames) notes.push(`V1: a ${i.len}-frame speaker shot at ${i.rec} (under ${minSpeakerFrames})`);
+  // what the viewer sees of a speaker shot once the pictures laid over it are taken off: a few frames of the speaker
+  // left beside a cutaway flash like a short shot does, though no clip on the timeline is that short
+  if (!tl.plan) {
+    const covers = trackIdsOf(tl.tracks, "V", true).flatMap((t) => {
+      const tr = tl.tracks[t];
+      if (!tr || tr.hidden || tr.mute) return [];
+      // a see-through source, a faded one and a picture-in-picture leave the speaker showing
+      return tr.items.filter((i) => i.enabled !== false && !tl.sources[i.src]?.alpha && ((i as { opacity?: number }).opacity ?? 1) >= 1 && (i.zoom ?? 1) >= 1).map((i): [number, number] => [i.rec, end(i)]);
+    });
+    for (const i of tl.tracks.V1.items) {
+      if (i.len < minSpeakerFrames) continue;
+      let shown: [number, number][] = [[i.rec, end(i)]];
+      for (const [c, d] of covers) shown = shown.flatMap(([a, b]): [number, number][] => (d <= a || c >= b ? [[a, b]] : [...(a < c ? [[a, c] as [number, number]] : []), ...(d < b ? [[d, b] as [number, number]] : [])]));
+      for (const [a, b] of shown) if (b - a < minSpeakerFrames && b - a < i.len) notes.push(`V1: only ${b - a} frame${b - a === 1 ? "" : "s"} of the speaker show at ${a}, beside a cutaway (under ${minSpeakerFrames})`);
+    }
+  }
   const minOverlayS = policy?.qaRules.minOverlayS ?? QA.minBrollS;
   const minB = brollMinFrames(tl.fps, policy);
   const vTracks = trackIdsOf(tl.tracks, "V");
