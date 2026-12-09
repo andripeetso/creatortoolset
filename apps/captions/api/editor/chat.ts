@@ -121,7 +121,7 @@ export function directorPrompt(name: string, variant: string, rhythm?: string, c
     `Director's pass on "${name}", ${variant}: its first cut is in Review.${formatLine ? ` ${formatLine}` : ""} Check it against the brief as a checklist, one line per thing the brief asks for:`,
     directorChecklistFor(policy),
     "Read the cut with editor_view, then fix only what is actually missing or broken for this brief and format using the 3-tier workflow: (1) for bespoke motion/hybrid cuts or Closed-First symbolic drafts, use render_sandbox (stage_only: true to inspect frames and Audio QC, then file_to_review: true) or timeline_map_emit when updating a symbolic Review map; (2) for structured footage edits on materialized cuts, prefer timeline_reframe, timeline_audio_mix, and timeline_arrange for reframing, audio mix/ducking, or section reordering; (3) reserve editor_patch, media_search, sfx_add, and card_make for targeted surgical tweaks (pass render: false when chaining several edits, then finish with editor_render). Whenever editor_patch, timeline_reframe, timeline_audio_mix, timeline_arrange, card_make, sfx_add, or editor_render queues a render on the Mac, end your reply immediately — the chat resumes automatically once the new version is filed in Review, and you inspect with editor_look in that resumed turn rather than waiting or polling.",
-    "At most two fix rounds. Then report every line as Done or Not done, and why. Never say Done without seeing it.",
+    "Then report every line as Done or Not done, and why. Never say Done without seeing it.",
     houseRulesFor(policy),
     ...(rhythm ? ["\n" + rhythm] : []),
     ...(cardsNote ? ["\n" + cardsNote] : []),

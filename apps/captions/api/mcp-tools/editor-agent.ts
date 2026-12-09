@@ -748,7 +748,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_critique",
       description:
-        "The verdict on a version's cut (what the look found wrong, with times), or it queues one when there is none for the cut as it is. Fix what it finds with editor_patch, card_make, sfx_add, or timeline_audio_mix (at most two rounds). Do not dismiss a flagged issue without verifying its exact timestamps in editor_look; if inspecting it shows it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to.",
+        "The verdict on a version's cut (what the look found wrong, with times), or it queues one when there is none for the cut as it is. Fix what it finds with editor_patch, card_make, sfx_add, or timeline_audio_mix. Do not dismiss a flagged issue without verifying its exact timestamps in editor_look; if inspecting it shows it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to.",
       inputSchema: { type: "object", properties: { edit, version }, required: ["edit", "version"] },
     },
     {
@@ -1765,7 +1765,7 @@ export const editorAgentTools: ToolModule = {
       // a cut's card ends when its version is filed, fails or stops (ended.ts), so it names the version it makes
       return {
         card: { ...card("cut", detail), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        ...withResume(`The new cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch (at most two fix rounds), and report what changed.`),
+        ...withResume(`The new cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch, and report what changed.`),
       };
     }
     if (name === "card_make" && r.cards && r.staged !== true && r.draft) {
@@ -1786,7 +1786,7 @@ export const editorAgentTools: ToolModule = {
       const draft = String(r.draft);
       return {
         card: { ...card("cut", "Rendering the version with staged changes"), id: `cut:${id}:${draft}${jobSuffix}`, href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        ...withResume(`The rendered cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch (at most two fix rounds), and report what changed.`),
+        ...withResume(`The rendered cut of ${draft} is filed in Review. Inspect it with editor_look (and editor_critique if needed), fix any remaining issues with editor_patch, and report what changed.`),
       };
     }
     if (name === "editor_restore" && r.queued === true && r.staged !== true && r.draft) {
@@ -1800,7 +1800,7 @@ export const editorAgentTools: ToolModule = {
       const draft = String(r.draft);
       return {
         card: { ...card(`${draft}:critique${jobSuffix}`, "Looking at the cut"), href: String(r.link ?? "").replace(/^https?:\/\/[^/]+/, "") || `/editor/${id}` },
-        resume: `The look at ${draft} is done. Read its verdict with editor_critique. Address every flagged issue with editor_patch, card_make, sfx_add, or timeline_audio_mix (at most two fix rounds). Never dismiss a flagged issue without verifying its exact timestamps with editor_look; if inspecting it reveals it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to. Report what you fixed or verified.`,
+        resume: `The look at ${draft} is done. Read its verdict with editor_critique. Address every flagged issue with editor_patch, card_make, sfx_add, or timeline_audio_mix. Never dismiss a flagged issue without verifying its exact timestamps with editor_look; if inspecting it reveals it is blank, tiny, too brief, off-beat, or weak, fix it now instead of only offering to. Report what you fixed or verified.`,
       };
     }
     if (name === "editor_step_use" && r.queued === true) {
