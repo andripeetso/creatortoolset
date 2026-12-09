@@ -3,7 +3,7 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-vi.setConfig({ testTimeout: 30_000 }); // scrypt and the deliberate delay after each wrong try, beside the whole suite
+vi.setConfig({ testTimeout: 30_000 }); // scrypt, beside the whole suite
 
 // The sign-in code on a server on this Mac (CT_LOCAL=1, what the Mac app runs), through the real routes: switching it
 // on, the code step after a password, recovery codes, the Mac window's own sign-in (never asked, never locked) against
@@ -16,6 +16,9 @@ delete process.env.CT_MODE;
 const { base32, codeAt, stepOf, waitFor, wrongTry } = await import("./lib/sign-in-code");
 const { createUser, findUser } = await import("./users");
 const app = (await import("./boot")).default;
+// the delay after a wrong try is read here, not sat out: `waits` holds each one the server asked for
+const waits: number[] = [];
+(await import("./auth")).wrongTryPause.wait = async (ms) => void waits.push(ms);
 
 // a clock the test moves: each code is good for 30 s and a step that signed in never works again
 let clock = Date.UTC(2026, 10, 11, 12, 0, 0);
@@ -223,9 +226,9 @@ describe("the lock on wrong tries", { timeout: 60_000 }, () => {
   beforeAll(() => void createUser(TINA.username, TINA.password));
   const wrong = (username: string, o: Opts) => login(username, "wrong-guess", o);
   const timed = async <T,>(work: () => Promise<T>) => {
-    const t = performance.now();
+    const before = waits.length;
     const value = await work();
-    return { value, ms: performance.now() - t };
+    return { value, ms: waits.slice(before).reduce((a, b) => a + b, 0) };
   };
 
   it("five wrong passwords from one address lock that address out of the account, a right one included; the wait grows", async () => {
@@ -237,7 +240,7 @@ describe("the lock on wrong tries", { timeout: 60_000 }, () => {
     // the person on their own address is not held: signed in at once
     const own = await timed(() => login(TINA.username, TINA.password, { address: LAN }));
     expect(own.value.status).toBe(200);
-    expect(own.ms).toBeLessThan(1000);
+    expect(own.ms).toBe(0);
     later(61_000);
     expect((await wrong(TINA.username, { address: STRANGER })).status).toBe(401);
     expect(await (await login(TINA.username, TINA.password, { address: STRANGER })).json()).toMatchObject({ error: "Too many wrong tries. Try again in 2 minutes." });
@@ -283,12 +286,11 @@ describe("the lock on wrong tries", { timeout: 60_000 }, () => {
     for (let i = 1; i <= 8; i++) await wrong("otto", { address: `198.51.100.${100 + i}` });
     const ninth = await timed(() => wrong("otto", { address: "198.51.100.109" }));
     expect(ninth.value.status).toBe(401);
-    expect(ninth.ms).toBeGreaterThanOrEqual(1950);
-    expect(ninth.ms).toBeLessThan(2900);
+    expect(ninth.ms).toBe(2000);
     for (const address of ["198.51.100.101", LAN]) {
       const ok = await timed(() => login("otto", "otto-password-1", { address }));
       expect(ok.value.status).toBe(200);
-      expect(ok.ms).toBeLessThan(1000);
+      expect(ok.ms).toBe(0);
     }
   });
 

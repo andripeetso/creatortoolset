@@ -21,7 +21,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 /** A synthetic clip: `size` is the test pattern's size, `kbps` the video rate it is encoded at (a phone clip is low). */
 function clip(name: string, size: string, codec: string, kbps: number, seconds = 2): string {
   const file = path.join(dir, name);
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `testsrc2=size=${size}:rate=25`, "-t", String(seconds), "-c:v", codec, "-b:v", `${kbps}k`, "-pix_fmt", "yuv420p", file]);
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `testsrc2=size=${size}:rate=25`, "-t", String(seconds), "-c:v", codec, "-preset", "ultrafast", "-b:v", `${kbps}k`, "-pix_fmt", "yuv420p", file]);
   return file;
 }
 

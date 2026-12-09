@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-vi.setConfig({ testTimeout: 30_000 }); // scrypt and the deliberate delay after each wrong try, beside the whole suite
+vi.setConfig({ testTimeout: 30_000 }); // scrypt, beside the whole suite
 
 // The sign-in code on a hosted server (CT_MODE=hosted), through the real routes: an admin asks everyone for one (a new
 // sign-in sets one up before anything opens; an invite's new account too), lifts a lock, switches off a person's code
@@ -15,7 +15,8 @@ process.env.CT_MODE = "hosted";
 delete process.env.CT_LOCAL;
 
 const { codeAt } = await import("./lib/sign-in-code");
-const { mintAppCode } = await import("./auth");
+const { mintAppCode, wrongTryPause } = await import("./auth");
+wrongTryPause.wait = async () => {}; // the delay after a wrong try is sign-in-code.test.ts's to read; here it is not sat out
 const { createUser, findUser } = await import("./users");
 const app = (await import("./boot")).default;
 

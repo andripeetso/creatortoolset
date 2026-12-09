@@ -274,7 +274,8 @@ authApp.get("/check", (c) => {
 });
 
 // each wrong try also buys a delay; the lock (lib/sign-in-code.ts) stops a guesser
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** The wait after a wrong try. Its tests swap `wait` to read the delay asked for, where they sat each one out. */
+export const wrongTryPause = { wait: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)) };
 
 /**
  * No passwords on a hosted server where every account signs in with Google, Apple or GitHub: a password there is only
@@ -308,7 +309,7 @@ authApp.post("/login", async (c) => {
   const from = clientAddress(c);
   if (!mac && waitFor(key, from)) return locked(c, key, from);
   if (!user || !password || !verifyPassword(user, password)) {
-    await sleep(Math.min((mac ? 1 : wrongTry(key, from)) * 250, 2000));
+    await wrongTryPause.wait(Math.min((mac ? 1 : wrongTry(key, from)) * 250, 2000));
     return c.json({ error: "Wrong username or password" }, 401);
   }
   // after the password: a wrong guess from the LAN costs its delay and says nothing about the account
@@ -714,7 +715,7 @@ authApp.post("/code", async (c) => {
   const made = hit.setup && !user.code ? confirmSecret(user.username, text(b.code)) : null;
   const next = made?.code ?? (!hit.setup && user.code ? checkCode(user.code, text(b.code)) : null);
   if (!next) {
-    await sleep(Math.min(wrongTry(user.username, from) * 250, 2000));
+    await wrongTryPause.wait(Math.min(wrongTry(user.username, from) * 250, 2000));
     return c.json({ error: "Wrong code" }, 401);
   }
   setSignInCode(user, next, !!made);

@@ -15,7 +15,7 @@ const { pairDevice } = await import("../lib/devices");
 const { saveSettings } = await import("../lib/providers");
 const { DEFAULT_SETTINGS } = await import("../../contracts/providers");
 const { serverPlugins } = await import("../plugins.gen");
-const { timelineOf } = await import("./nle-bridge");
+const { timelineOf, NLE_WAIT_MS_BY_KIND } = await import("./nle-bridge");
 
 const ana = createUser("nle-ana", "password1");
 const mac = pairDevice("nle-ana", "Ana's Mac");
@@ -114,8 +114,10 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
     expect(refused.error).toBe(true);
     expect(refused.text).toContain("Command 1 (nudgeOn): nothing to do it on");
 
-    // nobody answers in 8 s: the editor is not open there
-    const quiet = await call(editor, "nle_state");
+    // nobody answers in time (8 s, cut short here): the editor is not open there
+    const wait = NLE_WAIT_MS_BY_KIND as { state: number };
+    wait.state = 150;
+    const quiet = await call(editor, "nle_state").finally(() => (wait.state = 8_000));
     expect(JSON.parse(quiet.text)).toMatchObject({ status: "not_open" });
     expect(quiet.text).toContain("navigate");
 
