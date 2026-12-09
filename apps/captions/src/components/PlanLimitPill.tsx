@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Gauge } from "lucide-react";
 import { Link } from "react-router";
-import { planAlert, type PlanAlert } from "@/lib/limits";
+import { planAlert, putAwayTill, type PlanAlert } from "@/lib/limits";
 import { useProviders } from "@/lib/providers";
 import { undoable } from "@/lib/undo";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { JobAiSwitcher } from "@/components/settings/JobAiPicker";
 
 /** The plan lines put away on this device, each by its key (lib/limits.ts PlanAlert) till the time kept with it. */
 const KEY = "plan-limit.dismissed";
@@ -38,9 +37,9 @@ const watch = (cb: () => void) => {
 
 /**
  * In the bar on top of every page, beside the account: an amber line while an AI plan is used up or nearly (lib/limits.ts
- * planAlert). Nothing while every plan has room. It opens a small menu: the Default AI, to move work to another one right
- * there; the Usage page's Limits; and Dismiss, which puts the line away till that plan resets (a day where the reset time
- * is not known). On a phone it is an amber dot on the account button's corner, taking no room in the bar, so the bar keeps
+ * planAlert). Nothing while every plan has room. It opens a small menu: the Usage page's Limits, and Dismiss, which puts
+ * the line away till that plan resets (lib/limits.ts putAwayTill). The AI to move work to is the button beside it
+ * (DefaultAiButton). On a phone it is an amber dot on the account button's corner, taking no room in the bar, so the bar keeps
  * its one row (AppBar puts the two in one box).
  */
 export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
@@ -64,8 +63,7 @@ export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
   const dismiss = (a: PlanAlert) => {
     const at = Date.now();
     const kept = Object.fromEntries(Object.entries(dismissed).filter(([, till]) => till > at));
-    // a line still shown past its reset time (a reading not read again yet) goes for a day, as one with no reset time does
-    store({ ...kept, [a.key]: a.until && a.until > at ? a.until : at + 24 * 3600_000 });
+    store({ ...kept, [a.key]: putAwayTill(a, at) });
     setOpen(false);
     undoable("dismissed", () => store(kept));
   };
@@ -109,11 +107,6 @@ export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
             <span className="block font-medium">{what}</span>
             {resets && <span className="block text-xs text-muted-foreground">{resets}</span>}
           </p>
-        </div>
-        {/* the picker draws nothing for an account with no AI of its own to change: its heading goes with it */}
-        <div className="hidden space-y-1 has-[button]:block">
-          <p className="text-xs text-muted-foreground">Default AI</p>
-          <JobAiSwitcher label="Default AI" compact={false} align={stacked ? "start" : "end"} />
         </div>
         <div className="flex justify-end gap-1.5">
           <Button asChild size="xs" variant="ghost">

@@ -14,7 +14,6 @@ const shown = vi.hoisted(() => ({ view: null as unknown }));
 const viewOf = (more: object) => ({ workspace: null, own: null, limits: [], checks: {}, devices: [], ...more }) as unknown as ProvidersView;
 
 vi.mock("@/lib/providers", async (orig) => ({ ...(await orig<typeof import("@/lib/providers")>()), useProviders: () => ({ data: shown.view }) }));
-vi.mock("@/components/settings/MyKeysSection", async (orig) => ({ ...(await orig<typeof import("@/components/settings/MyKeysSection")>()), useMyKeys: () => ({ data: [] }) }));
 
 let root: Root | undefined;
 let host: HTMLElement;
@@ -49,11 +48,8 @@ it("opens a menu, and Dismiss puts the line away till Undo", async () => {
   expect(pill()).not.toBeNull();
 });
 
-it("puts away a line that is still shown past its reset time", async () => {
+it("shows no line for a reading whose reset has passed", async () => {
   const week = { id: "seven_day", label: "Weekly", kind: "weekly", usedPercent: 100, resetsAt: Date.now() - 60_000 };
   await mount(viewOf({ limits: [{ driver: "claude", label: "default", state: "ok", windows: [week], at: Date.now() - 3600_000, device: "mac-a", online: false, instances: [] }] }));
-  expect(pill()!.textContent).toContain("used up");
-  await act(async () => pill()!.click());
-  await press("Dismiss");
   expect(pill()).toBeNull();
 });

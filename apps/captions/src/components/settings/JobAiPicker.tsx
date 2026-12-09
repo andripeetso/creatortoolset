@@ -299,21 +299,19 @@ export function JobAiPicker({
 
 /**
  * Self-contained inline AI switcher for a specific job (e.g. Caption Studio's `jobs.captions`), or for the Default
- * every job without a pick uses when no job is given (the plan warning's menu, PlanLimitPill).
+ * every job without a pick uses when no job is given (DefaultAiButton).
  * Updates the active editable provider set directly without reloading the page or disturbing ongoing work.
  */
 export function JobAiSwitcher({
   job,
   label,
   align = "end",
-  compact = true,
   className,
   onSwitched,
 }: {
   job?: JobId;
   label: string;
   align?: "start" | "end";
-  compact?: boolean;
   className?: string;
   onSwitched?: () => void;
 }) {
@@ -369,7 +367,7 @@ export function JobAiSwitcher({
 
   return (
     <JobAiPicker
-      compact={compact}
+      compact
       className={className}
       onlyEnabled
       align={align}
@@ -390,8 +388,8 @@ export function JobAiSwitcher({
 
 /**
  * The Default AI as a button that is always there: in the bar on top of every page (AppBar), and under the chats in chat
- * mode, where index.css hides the page's own. Nothing on a phone (the bar keeps its one row; the plan warning's menu has
- * it there), for an account with no AI of its own to change, or in a plain browser that only views.
+ * mode, where index.css hides the page's own. Nothing on a phone (the bar keeps its one row; Settings → Providers has it
+ * there), for an account with no AI of its own to change, or in a plain browser that only views.
  */
 export function DefaultAiButton({ align }: { align?: "start" | "end" }) {
   const me = useAuth((s) => s.me);

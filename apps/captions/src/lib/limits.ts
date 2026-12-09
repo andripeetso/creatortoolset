@@ -110,6 +110,16 @@ export interface PlanAlert {
   /** when it resets (ms), where that is known */
   until?: number;
 }
+/**
+ * Till when Dismiss puts a line away: its reset, or a day where none is known. An hour over for a reset more than a day
+ * off: that one is said in whole hours ("in 3 days, 18 hours") and worked out again from each refused call, so it may
+ * then land that much later, and the line would come back for its last hour.
+ */
+export const putAwayTill = (a: PlanAlert, now: number): number => {
+  const till = a.until ?? now + DAY;
+  return till - now > DAY ? till + HOUR : till;
+};
+
 export function planAlert(view: ProvidersView, now: number, dismissed: Record<string, number> = {}): PlanAlert | null {
   const name = (d: string) => DRIVERS.find((x) => x.id === d)?.label ?? d;
   const isDisabled = (key: string) => {
@@ -120,12 +130,14 @@ export function planAlert(view: ProvidersView, now: number, dismissed: Record<st
     const inst = set?.instances.find((x) => x.id === id);
     return !!inst && !inst.enabled;
   };
-  const put = (key: string, slack = 0) => (dismissed[key] ?? 0) + slack > now;
+  const put = (key: string) => (dismissed[key] ?? 0) > now;
   let low: (PlanAlert & { left: number }) | null = null;
   for (const i of view.limits) {
     if (i.state !== "ok") continue;
     if (i.instances.length && i.instances.every(isDisabled)) continue;
     for (const raw of i.windows) {
+      // its reset has passed and the Mac has not read it again yet (every five minutes, or not while it sleeps): the plan is back
+      if (raw.resetsAt !== undefined && raw.resetsAt <= now) continue;
       const w = countedWindow(i, raw, now);
       const left = leftOf(w.usedPercent);
       const key = `${identityKey(i)}\n${w.id}\n${left === 0 ? "out" : "low"}`;
@@ -137,8 +149,7 @@ export function planAlert(view: ProvidersView, now: number, dismissed: Record<st
   }
   if (low?.left === 0) return low;
   for (const [key, c] of Object.entries(view.checks ?? {})) {
-    // an hour over: a reset said in whole hours ("in 3 days, 18 hours") is worked out again from each refused call, and may then land that much later
-    if (!c.note || isDisabled(key) || put(key, HOUR) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
+    if (!c.note || isDisabled(key) || put(key) || view.limits.some((i) => i.instances.includes(key) && i.at > c.at)) continue;
     // "Your Claude plan's weekly limit is reached; it resets 5pm." → "Claude weekly limit reached · resets 5pm"; a reset
     // said as a span ("in 3 days, 18 hours") counts down from the check, and once it has passed the plan is back
     const until = limitResetAt(c.note, c.at);

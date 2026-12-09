@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProvidersView } from "@contracts/providers";
 import type { LimitsIdentity } from "@contracts/providers";
-import { noticeOf, planAlert } from "./limits";
+import { noticeOf, planAlert, putAwayTill } from "./limits";
 
 const H = 3600_000;
 const viewWith = (note: string, at: number) => ({ workspace: null, own: null, limits: [], checks: { mac1: { ok: true, ms: 1, note, at } } }) as unknown as ProvidersView;
@@ -21,8 +21,18 @@ describe("planAlert", () => {
     expect(planAlert(viewWith(note, at), at + H, { [alert.key]: at - H })?.key).toBe(alert.key);
   });
   it("stays put away when a later call puts the same reset a little later", () => {
-    const put = { mac1: at + 90 * H };
+    const alert = planAlert(viewWith(note, at), at)!;
+    const put = { [alert.key]: putAwayTill(alert, at) };
     expect(planAlert(viewWith("Your Antigravity plan's limit is reached; it resets in 1 hour.", at + 89.5 * H), at + 90.2 * H, put)).toBeNull();
+  });
+  it("puts a short cooldown away till it ends and no longer, so the next one shows", () => {
+    const short = planAlert(viewWith("rate_limit_error (reset after 30m0s).", at), at)!;
+    expect(putAwayTill(short, at)).toBe(at + H / 2);
+    expect(putAwayTill({ ...short, until: undefined }, at)).toBe(at + 24 * H);
+  });
+  it("leaves out a reading whose reset has passed: the plan is back", () => {
+    const stale = { driver: "claude", label: "default", state: "ok", windows: [{ id: "five_hour", label: "Session", kind: "session", usedPercent: 100, resetsAt: at - 1 }], at: at - H, device: "mac-a", online: false, instances: [] };
+    expect(planAlert({ workspace: null, own: null, checks: {}, limits: [stale] } as unknown as ProvidersView, at)).toBeNull();
   });
   it("warns again once a plan put away while low is used up, and shows the next plan meanwhile", () => {
     const week = (usedPercent: number) => ({ id: "seven_day", label: "Weekly", kind: "weekly", usedPercent, resetsAt: at + 48 * H });

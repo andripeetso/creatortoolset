@@ -219,7 +219,7 @@ describe("JobAiSwitcher", () => {
     useAuth.setState({ required: true, me: { username: "sam", role: "admin", cloud: false, off: [] } });
     saveWorkspaceMock.mockImplementationOnce((next: ProviderSettings) => Promise.resolve(next));
 
-    const host = await render(<JobAiSwitcher label="Default AI" compact={false} />);
+    const host = await render(<JobAiSwitcher label="Default AI" />);
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Default AI"]')!.click());
     expect(document.body.textContent).not.toContain("Use default");
     const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) => el.textContent?.includes("Claude Opus 4.6"))!;
