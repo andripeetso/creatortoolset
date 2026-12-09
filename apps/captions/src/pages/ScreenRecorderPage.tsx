@@ -80,15 +80,44 @@ const NAMED_BY_TIME = /^Screen recording \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}$/
 const when = (r: LocalRecording) => new Date(r.createdAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 const title = (r: LocalRecording) => (NAMED_BY_TIME.test(r.name) ? when(r) : r.name);
 
-/** Whether a recording lists in this workspace: its own, and one filed under no workspace (or under one since deleted) in every one. */
-export const inWorkspace = (r: Pick<LocalRecording, "workspace">, current: string | null, known: ReadonlySet<string>) =>
-  !current || !r.workspace || r.workspace === current || !known.has(r.workspace);
+// shortcut: an app from before recordings carry a workspace cannot keep one, so the page keeps it for this Mac in
+// localStorage; drop this once every app in use lists `workspace`
+const FILED = "recorder:workspace";
+const readFiled = (): Record<string, string> => {
+  try {
+    return JSON.parse(localStorage.getItem(FILED) ?? "{}") as Record<string, string>;
+  } catch {
+    return {};
+  }
+};
+function keepFiled(id: string, ws: string) {
+  const all = readFiled();
+  if (ws) all[id] = ws;
+  else delete all[id];
+  try {
+    localStorage.setItem(FILED, JSON.stringify(all));
+  } catch {
+    // no storage: the move lasts until the page is left
+  }
+  window.dispatchEvent(new Event(FILED));
+}
 
-/** Files a recording under another workspace (the Mac app writes it in the recording's folder), with Undo. */
+/** The one workspace a recording is in: its own (the app's, or for an older app the page's), and one with none, or
+ *  with one since deleted, is the first workspace's. Each workspace has its own recordings; none is in two. */
+export const workspaceOf = (r: Pick<LocalRecording, "id" | "workspace">, filed: Record<string, string>, known: ReadonlySet<string>, first: string | null) => {
+  const ws = r.workspace === undefined ? filed[r.id] : r.workspace;
+  return ws && known.has(ws) ? ws : first;
+};
+
+/** Moves a recording to another workspace (the Mac app writes it in the recording's folder; an older app leaves it to the page), with Undo. */
 function moveRecording(r: LocalRecording, to: WorkshopProject) {
-  const was = r.workspace ?? "";
-  tellRecorder(`workspace:${r.id}:${to.id}`);
-  undoable(`moved to ${to.name}`, () => tellRecorder(`workspace:${r.id}:${was}`));
+  const was = (r.workspace === undefined ? readFiled()[r.id] : r.workspace) ?? "";
+  const put = (ws: string) => {
+    keepFiled(r.id, ws);
+    tellRecorder(`workspace:${r.id}:${ws}`);
+  };
+  put(to.id);
+  undoable(`moved to ${to.name}`, () => put(was));
 }
 
 /** What a dragged recording carries: without data some engines start no drag of a plain element. */
@@ -184,11 +213,17 @@ export default function ScreenRecorderPage() {
   const current = useWorkspace((s) => s.currentProjectId);
   const projects = useWorkspace((s) => s.projects);
   const known = new Set(projects.map((p) => p.id));
-  const here = (recordings ?? []).filter((r) => inWorkspace(r, current, known));
-  // an app that lists a recording's workspace (null for none) also moves one: an older one lists them all, unmoved
-  // every workspace but its own, this one too: one filed under none is filed here so it leaves the others
-  const moves = !!recordings?.some((r) => r.workspace !== undefined);
-  const moveTo = (r: LocalRecording) => (moves ? projects.filter((p) => p.id !== r.workspace) : []);
+  const [filed, setFiled] = useState(readFiled);
+  useEffect(() => {
+    const on = () => setFiled(readFiled());
+    window.addEventListener(FILED, on);
+    return () => window.removeEventListener(FILED, on);
+  }, []);
+  // a recording with no workspace is the first (oldest) workspace's, as an old edit is
+  const first = projects.length ? projects.reduce((a, b) => (b.createdAt < a.createdAt ? b : a)).id : null;
+  const wsOf = (r: LocalRecording) => workspaceOf(r, filed, known, first);
+  const here = (recordings ?? []).filter((r) => !current || wsOf(r) === current);
+  const moveTo = (r: LocalRecording) => projects.filter((p) => p.id !== wsOf(r));
   const [dragging, setDragging] = useState<LocalRecording | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const dropOn = (e: DragEvent, p: WorkshopProject) => {

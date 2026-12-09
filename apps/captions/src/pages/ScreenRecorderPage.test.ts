@@ -1,21 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { inWorkspace } from "./ScreenRecorderPage";
+import { workspaceOf } from "./ScreenRecorderPage";
 
-describe("inWorkspace", () => {
+describe("workspaceOf", () => {
   const known = new Set(["ba", "game"]);
 
-  it("lists a recording only in its own workspace", () => {
-    expect(inWorkspace({ workspace: "game" }, "game", known)).toBe(true);
-    expect(inWorkspace({ workspace: "game" }, "ba", known)).toBe(false);
+  it("is the recording's own workspace", () => {
+    expect(workspaceOf({ id: "r1", workspace: "game" }, {}, known, "ba")).toBe("game");
   });
 
-  it("lists one with no workspace, or a deleted one, everywhere", () => {
-    expect(inWorkspace({ workspace: null }, "ba", known)).toBe(true);
-    expect(inWorkspace({}, "ba", known)).toBe(true);
-    expect(inWorkspace({ workspace: "deleted" }, "ba", known)).toBe(true);
+  it("is the first workspace for one with none, or with a deleted one", () => {
+    expect(workspaceOf({ id: "r1", workspace: null }, {}, known, "ba")).toBe("ba");
+    expect(workspaceOf({ id: "r1", workspace: "deleted" }, {}, known, "ba")).toBe("ba");
   });
 
-  it("lists them all with no workspace picked", () => {
-    expect(inWorkspace({ workspace: "game" }, null, known)).toBe(true);
+  it("is where the page moved it, for an app that keeps no workspace", () => {
+    expect(workspaceOf({ id: "r1" }, { r1: "game" }, known, "ba")).toBe("game");
+    expect(workspaceOf({ id: "r1" }, {}, known, "ba")).toBe("ba");
+    // an app that keeps one wins over the page's older note
+    expect(workspaceOf({ id: "r1", workspace: "ba" }, { r1: "game" }, known, "ba")).toBe("ba");
   });
 });
