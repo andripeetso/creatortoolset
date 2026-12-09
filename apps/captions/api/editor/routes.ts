@@ -243,7 +243,7 @@ function repairComposeTimeline(nle: NleTimeline, sources: NleTimeline["sources"]
       // in_s: the start in the file in seconds, for a caller that can't know the file's own frame rate (a sound file's is made up)
       const { in_s: inS } = it as { in_s?: unknown };
       delete (it as { in_s?: unknown }).in_s;
-      if (typeof inS === "number" && Number.isFinite(inS) && src && src.fps > 0) it.in = inS * src.fps;
+      if (typeof inS === "number" && Number.isFinite(inS) && src?.fps && src.fps > 0) it.in = inS * src.fps;
       let srcIn = typeof it.in === "number" && Number.isFinite(it.in) ? Math.max(0, Math.round(it.in)) : 0;
       let len = typeof it.len === "number" && Number.isFinite(it.len) ? Math.max(1, Math.round(it.len)) : 0;
       if (src) {
