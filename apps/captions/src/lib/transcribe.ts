@@ -22,8 +22,12 @@ export interface CloudStatus {
   why?: string; // when not available: the key to add
   /** the server's engine is a model on the person's own computers (Settings → AI → Voice): its name */
   computers?: string;
+  /** the server's engine as `engine/model` ("openai/whisper-1", "local/<a model>"); missing from an older server */
+  engine?: string;
   /** the other engines that can write this account's captions now, as `engine/model`: each key, each model on their computers */
   engines: string[];
+  /** the languages spoken in this workspace's videos (its own, else the person's): the page's own models choose among them */
+  languages: string[];
 }
 
 let cloudCache: CloudStatus | null = null;
@@ -48,18 +52,24 @@ async function askCloud(): Promise<CloudStatus> {
       allowed: d.allowed === true,
       ...(typeof d.why === "string" ? { why: d.why } : {}),
       ...(typeof d.computers === "string" ? { computers: d.computers } : {}),
+      ...(typeof d.engine === "string" ? { engine: d.engine } : {}),
       engines: Array.isArray(d.engines) ? d.engines.filter((e: unknown) => typeof e === "string") : [],
+      languages: Array.isArray(d.languages) ? d.languages.filter((e: unknown) => typeof e === "string") : [],
     };
   } catch {
-    got = { available: false, allowed: false, engines: [] };
+    got = { available: false, allowed: false, engines: [], languages: [] };
   }
   stale = false;
   return (cloudCache = got);
 }
 
-/** A server engine's name in the pickers: a picked one's own; the Settings one's is the person's computers' model once cloudStatus said so. */
+/** The languages spoken in this workspace's videos, once cloudStatus has answered; none before, and the page's model detects. Asks nothing itself: a first job needs no network. */
+export const spokenHere = (): string[] => cloudCache?.languages ?? [];
+
+/** A server engine's name in the pickers: a picked one's own; the Settings one's is what cloudStatus said it resolves to (a key's service, or a model on the person's computers). */
 export const cloudLabel = (model: string = CLOUD_MODEL_ID): string => {
-  const m = STT_MODELS.find((x) => pickOf(model) === `${x.engine}/${x.id}`);
+  const named = pickOf(model) || cloudCache?.engine;
+  const m = STT_MODELS.find((x) => named === `${x.engine}/${x.id}`);
   if (m) return m.engine === "local" ? `Your computers · ${m.name}` : m.name;
   return cloudCache?.computers ? `Your computers · ${cloudCache.computers}` : CLOUD_MODEL.label;
 };
@@ -234,7 +244,8 @@ export const newTranscribeWorker = () =>
 export function transcribeAudio(
   pcm: Float32Array,
   model: string,
-  language: string | null,
+  /** one language, or the ones the person speaks for the model to choose among; null: it detects */
+  language: string | string[] | null,
   device: "webgpu" | "wasm",
   cb: TranscribeCallbacks,
   /** A worker the caller keeps for several runs (it keeps its model loaded); the caller ends it. Cancel still ends it. */

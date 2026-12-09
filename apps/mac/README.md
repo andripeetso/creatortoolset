@@ -508,8 +508,13 @@ ML compiles it, then about 2 s).
   model ready" instead of counting seconds.
 - Speech becomes text on this Mac with Whisper (WhisperKit, Core ML); the default model is Whisper Large v3 Turbo
   (1.6 GB) in `~/Library/Application Support/Creator Toolset/dictation/models`. A complete copy in the earlier
-  dictation app's models folder is loaded where it is, never downloaded again or removed. Whisper is told the languages from the server's Voice settings (`GET /api/voice-prefs`) when it has
-  them, else it chooses among the Mac's own languages.
+  dictation app's models folder is loaded where it is, never downloaded again or removed. Whisper is told the
+  languages picked on the setup page or in Settings → Dictation (`dictation:languages:en,et`), else the ones from the
+  server's Voice settings (`GET /api/voice-prefs`) when it has them, else it chooses among the Mac's own languages.
+- The server's engine (Settings → Dictation → Engine) writes with the key's service picked there
+  (`dictation:service:deepgram/nova-3`, none: the one the server's Voice settings give talking to the assistant); the
+  service and the languages go along with the recording (`POST /api/transcribe/mic?engine=…&languages=…`). A speech
+  server of the person's own is sent the recording alone and hears what its own model hears.
 - The text is pasted with ⌘V through the clipboard, which is put back once the app has read it; a password field
   gets nothing. Recordings and transcripts are kept in `dictation/recordings` (the last 10 by default).
 - Settings → AI → Voice → Dictation on the site shows and sets it (`thismac-dictation:<what>:<value>`,

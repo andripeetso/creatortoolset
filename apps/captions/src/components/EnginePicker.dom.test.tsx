@@ -43,6 +43,13 @@ describe("the engine picker", () => {
     expect(select.querySelectorAll("optgroup option")).toHaveLength(MODELS.length);
   });
 
+  it("names the Settings engine by what it resolves to: OpenAI for an account with that key alone", async () => {
+    useStudio.setState({ model: CLOUD_MODEL_ID });
+    const select = await shown({ available: true, allowed: true, engine: "openai/whisper-1" });
+    expect(select.options[0]!.textContent).toBe("OpenAI Whisper");
+    expect(select.options[0]!.disabled).toBe(false);
+  });
+
   it("a picked engine the account no longer has goes back to the Settings one", async () => {
     useStudio.setState({ model: "cloud/local/parakeet-tdt-0.6b-v3" });
     await shown({ available: true, allowed: true, engines: ["openai/whisper-1"] });

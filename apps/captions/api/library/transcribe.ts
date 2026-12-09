@@ -13,7 +13,7 @@ import { DEVICE_AUDIO, transcribeOnDevice } from "../lib/device-transcribe";
 import { MIC_LIMITS, needComputerOn, transcribeOnComputer, type OwnSound } from "../lib/computer-transcribe";
 import { isThisMachine } from "../lib/devices";
 import { videoLanguages } from "../lib/video-languages";
-import type { SpeechUse } from "../../contracts/voice";
+import type { SpeechUse, SttChoice } from "../../contracts/voice";
 import { isAdminActor, keyFor } from "../my-keys";
 import { findUser } from "../users";
 import { accountOf } from "./access";
@@ -63,8 +63,8 @@ export type Route = { provider: "deepgram" | "openai"; key: string } | { provide
  * What transcribes `use` for `actor` (lib/speech.ts speechFor): their key, this computer when the server is on it, or a
  * model on one of their own computers. Throws NeedsKey when there is none.
  */
-export function transcribeRoute(actor: string | null, use: SpeechUse = "transcripts", languages?: string[]): Route {
-  const s = speechFor(actor, use, languages);
+export function transcribeRoute(actor: string | null, use: SpeechUse = "transcripts", languages?: string[], pick?: SttChoice): Route {
+  const s = speechFor(actor, use, languages, pick);
   if ("needs" in s) throw new NeedsKey(s.needs);
   if (s.engine !== "local") return { provider: s.engine, key: s.key };
   return s.on === "server" ? { provider: "device" } : { provider: "computer", model: s.model, languages: s.languages };

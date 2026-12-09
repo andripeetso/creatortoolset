@@ -7,6 +7,7 @@ import { canSpeak, useReadAloud } from "@/lib/read-aloud";
 import { LANGUAGES, SAME, engineOptions, languageName, modelOf, needWords, putModel, putVoice, useVoice, withLanguage, writeDown, type WrittenDown } from "@/lib/voice";
 import { Card, EmptyRow, ErrorRow, ListRow, LoadingRow, Row, Section, SettingsSelect, Status, markSave, saveFailed } from "./ui";
 import { msg } from "./helpers";
+import type { SearchRowId } from "./search";
 
 type Body = Parameters<typeof putVoice>[0];
 /** Saves a change at once; resolves false when it failed (the form keeps what was typed). */
@@ -61,34 +62,10 @@ export function VoiceBody({ view, save, want = () => {} }: { view: VoiceView; sa
     else per[use] = { engine: value as SttEngine };
     save({ stt: { per: { [use]: value === SAME ? null : { engine: value } } } }, { ...view, stt: { ...view.stt, per } });
   };
-  const unused = LANGUAGES.filter((c) => !view.languages.includes(c));
 
   return (
     <div className="space-y-8">
-      <Section title="Languages">
-        <Card>
-          <Row
-            id="voice-languages"
-            title="Spoken languages"
-            description="Used for dictation, talking to the assistant, and videos in a workspace with no language set."
-            control={
-              <SettingsSelect
-                label="Add language"
-                value="add"
-                onValueChange={(c) => c !== "add" && setLanguages(withLanguage(view, c, true))}
-                options={[{ value: "add", label: "Add language" }, ...unused.map((c) => ({ value: c, label: languageName(c) }))]}
-              />
-            }
-          />
-          {view.languages.map((c) => (
-            <ListRow
-              key={c}
-              title={languageName(c)}
-              actions={<Button size="sm" variant="outline" aria-label={`Remove ${languageName(c)}`} onClick={() => setLanguages(withLanguage(view, c, false))}>Remove</Button>}
-            />
-          ))}
-        </Card>
-      </Section>
+      <SpokenLanguages id="voice-languages" description="Used for dictation, talking to the assistant, and videos in a workspace with no language set." languages={view.languages} set={(codes) => void setLanguages(codes)} />
 
       <Section title="Speech to text">
         <Card>
@@ -128,6 +105,36 @@ export function VoiceBody({ view, save, want = () => {} }: { view: VoiceView; sa
 
       <TextToSpeech />
     </div>
+  );
+}
+
+/** The languages a person speaks, one or several: Add language, and each one with Remove (here, and Settings → Dictation for one Mac). */
+export function SpokenLanguages({ id, description, languages, set }: { id: SearchRowId; description: string; languages: string[]; set: (codes: string[]) => void }) {
+  return (
+    <Section title="Languages">
+      <Card>
+        <Row
+          id={id}
+          title="Spoken languages"
+          description={description}
+          control={
+            <SettingsSelect
+              label="Add language"
+              value="add"
+              onValueChange={(c) => c !== "add" && set(withLanguage({ languages }, c, true))}
+              options={[{ value: "add", label: "Add language" }, ...LANGUAGES.filter((c) => !languages.includes(c)).map((c) => ({ value: c, label: languageName(c) }))]}
+            />
+          }
+        />
+        {languages.map((c) => (
+          <ListRow
+            key={c}
+            title={languageName(c)}
+            actions={<Button size="sm" variant="outline" aria-label={`Remove ${languageName(c)}`} onClick={() => set(withLanguage({ languages }, c, false))}>Remove</Button>}
+          />
+        ))}
+      </Card>
+    </Section>
   );
 }
 

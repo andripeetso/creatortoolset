@@ -1,6 +1,7 @@
 // Dictation written down by the person's server (Settings → AI → Voice → Dictation → Engine): the recording goes to
 // POST /api/transcribe/mic with the window's session, and the server's engine for talking to the assistant (their own
 // Deepgram or OpenAI key, Settings → API keys) answers { text, language }. This Mac's model (the default) needs no server.
+// Settings → Dictation may pick which key's service writes it and the languages; both go along with the recording.
 import Foundation
 import os
 
@@ -14,9 +15,22 @@ struct ServerTranscriber: Transcriber {
     let modelID = "server"
     /// The site with the window's session; nil while the app has no server open.
     let site: @Sendable () async -> Site?
+    /// The key's service picked in Settings ("deepgram/nova-3"); "" = the server's own choice.
+    var service = ""
+
+    /// The server's mic route with what this Mac picked for it: the key's service, and the languages dictation
+    /// listens for (none of either: the server's own). Pure, so it is tested.
+    static func path(service: String, languages: [String]) -> String {
+        var parts = URLComponents()
+        parts.path = "/api/transcribe/mic"
+        let items = [service.isEmpty ? nil : URLQueryItem(name: "engine", value: service),
+                     languages.isEmpty ? nil : URLQueryItem(name: "languages", value: languages.joined(separator: ","))].compactMap { $0 }
+        parts.queryItems = items.isEmpty ? nil : items
+        return parts.string ?? "/api/transcribe/mic"
+    }
 
     func transcribe(_ audio: [Float], context: TranscriptionContext) async throws -> Transcript {
-        guard let site = await site(), let url = URL(string: "/api/transcribe/mic", relativeTo: site.base) else {
+        guard let site = await site(), let url = URL(string: Self.path(service: service, languages: context.spokenLanguages), relativeTo: site.base) else {
             throw ServerDictationError(userMessage: "Open a server in Creator Toolset to dictate with it")
         }
         let seconds = Double(audio.count) / AudioCapture.targetSampleRate

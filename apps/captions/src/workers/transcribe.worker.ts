@@ -37,7 +37,8 @@ type InMsg = {
   type: "transcribe";
   pcm: Float32Array;
   model: string;
-  language: string | null;
+  /** one language to write in; several: the only ones the model chooses among (spokenLanguage); null: it detects */
+  language: string | string[] | null;
   device: "webgpu" | "wasm";
 };
 
@@ -101,7 +102,7 @@ self.onmessage = async (ev: MessageEvent<InMsg>) => {
     // every word it writes is a sign of life: the page gives up on a graphics run that goes quiet (lib/transcribe.ts)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const alive: any = { put: () => post({ type: "alive" }), end: () => {} };
-    const spoken = language ?? (await spokenLanguage(transcriber, pcm));
+    const spoken = typeof language === "string" ? language : await spokenLanguage(transcriber, pcm, language ?? []);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const out: any = await transcriber(pcm, {
       chunk_length_s: 30,

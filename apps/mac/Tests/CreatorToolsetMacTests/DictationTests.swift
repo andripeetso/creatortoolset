@@ -723,9 +723,16 @@ final class EarlierAppTests: XCTestCase {
 final class DictationBridgeStateTests: XCTestCase {
     func testTheSettingsAnswerBuildsWithEveryField() {
         let state = Dictation.shared.bridgeState()
-        for key in ["on", "keys", "picking", "paused", "setUp", "engine", "model", "models", "keep", "sounds", "server", "serverAnswers", "cancel", "needs"] {
+        for key in ["on", "keys", "picking", "paused", "setUp", "engine", "model", "models", "keep", "sounds", "server", "serverAnswers", "service", "languages", "cancel", "needs"] {
             XCTAssertNotNil(state[key], "missing \(key)")
         }
+    }
+
+    /// The server's engine is sent what Settings picked: the key's service and the languages; with neither, the plain route.
+    func testTheServersMicRouteCarriesTheServiceAndTheLanguages() {
+        XCTAssertEqual(ServerTranscriber.path(service: "", languages: []), "/api/transcribe/mic")
+        XCTAssertEqual(ServerTranscriber.path(service: "deepgram/nova-3", languages: ["en", "et"]), "/api/transcribe/mic?engine=deepgram/nova-3&languages=en,et")
+        XCTAssertEqual(ServerTranscriber.path(service: "", languages: ["et"]), "/api/transcribe/mic?languages=et")
     }
 }
 

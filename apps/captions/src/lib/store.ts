@@ -47,6 +47,7 @@ import {
 } from "./caption-layout";
 import type { PosSegment, TextOverlay } from "./types";
 import {
+  spokenHere,
   transcribeAudio,
   transcribeCloud,
   UseBrowser,
@@ -1162,11 +1163,13 @@ function probeVideoDims(
  */
 /**
  * The page's own model on 16 kHz `pcm`: on the graphics card when there is one, and again on the processor when the
- * card fails mid-way. English-only models reject an explicit language; the others detect it (language null).
+ * card fails mid-way. English-only models reject an explicit language; the others detect it, among the languages
+ * spoken in this workspace's videos once the server has said them (spokenHere), as its own engines are told.
  */
 async function inBrowser(pcm: Float32Array, model: string, setStatus: (s: TranscribeStatus) => void): Promise<Word[]> {
+  const languages = spokenHere();
   const attempt = (device: "webgpu" | "wasm") =>
-    transcribeAudio(pcm, model, null, device, {
+    transcribeAudio(pcm, model, languages.length ? languages : null, device, {
       onLoadProgress: (progress) => setStatus({ phase: "loading", progress, detail: "" }),
       onTranscribeStart: () => setStatus({ phase: "transcribing", progress: 0 }),
     }).promise;

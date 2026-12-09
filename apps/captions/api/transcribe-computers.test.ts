@@ -175,7 +175,7 @@ describe("captions on the person's own computers", () => {
     expect(got.note).toBeUndefined();
     expect(asked).toHaveLength(1);
     // the model on their computer is still there to pick for a run
-    expect(await (await app.request("/api/transcribe/available")).json()).toEqual({ available: true, allowed: true, engines: ["local/whisper-large-v3-turbo"] });
+    expect(await (await app.request("/api/transcribe/available")).json()).toEqual({ available: true, allowed: true, engine: "deepgram/nova-3", engines: ["local/whisper-large-v3-turbo"] });
     const answer = transcribe("local/whisper-large-v3-turbo");
     const job = await claimJob();
     await app.request(`/api/devices/relay/transcribe/${job.id}`, json({ words: fromComputer, language: "et" }, pc.token));
@@ -195,6 +195,10 @@ describe("captions on the person's own computers", () => {
     });
     await claim();
     expect(await (await app.request("/api/transcribe/available")).json()).toMatchObject({ computers: "Whisper large-v3 turbo", engines: ["deepgram/nova-3", "openai/whisper-1"] });
+    // the languages the person speaks go to the page, for its own models to choose among
+    writeVoicePrefs(me, { languages: ["et", "en"] });
+    expect(await (await app.request("/api/transcribe/available")).json()).toMatchObject({ languages: ["et", "en"] });
+    writeVoicePrefs(me, { languages: [] });
     const dg = (await (await transcribe("deepgram/nova-3")).json()) as { words: { text: string }[]; note?: string };
     expect(dg.words.map((w) => w.text)).toEqual(["Hello."]);
     expect(dg.note).toBeUndefined();
@@ -292,6 +296,22 @@ describe("talking to the assistant on the person's own computers", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("a caller picks the key's service and the languages for one recording (the Mac app's dictation)", async () => {
+    keys("dg-test", "oa-test");
+    const asked = keyEngines();
+    await claim(); // their computer is on, and would be asked first
+    const pick = (q: string) => app.request(`/api/transcribe/mic?${q}`, { method: "POST", headers: { "content-type": "audio/mp4" }, body: readFileSync(m4a) });
+    expect(await (await pick("engine=openai/whisper-1&languages=et")).json()).toMatchObject({ text: "From OpenAI.", engine: "openai" });
+    expect(await (await pick("engine=deepgram/nova-3&languages=en,et")).json()).toMatchObject({ text: "Hello.", engine: "deepgram" });
+    expect(asked.map((u) => new URL(u).host)).toEqual(["api.openai.com", "api.deepgram.com"]);
+    // Deepgram was told the languages spoken
+    expect(asked[1]).toMatch(/language=multi|language=en|language=et|detect_language/);
+    expect((await claim()).job).toBeNull(); // nothing went to the computer
+    expect((await pick("engine=deepgram/nothing")).status).toBe(400);
+    vi.stubEnv("OPENAI_API_KEY", "");
+    expect(await (await pick("engine=openai/whisper-1")).json()).toMatchObject({ code: "SPEECH", reason: "missing-key" });
   });
 
   it("a mic set to Deepgram never goes to a computer", async () => {

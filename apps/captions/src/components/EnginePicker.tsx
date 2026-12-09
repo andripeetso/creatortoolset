@@ -28,7 +28,7 @@ export function EnginePicker({ className }: { className?: string }) {
   const allowedByView = canUseCloud(me);
   const navigate = useNavigate();
   const inSettings = useLocation().pathname.startsWith("/settings");
-  const [cloud, setCloud] = useState<CloudStatus>({ available: false, allowed: false, engines: [] });
+  const [cloud, setCloud] = useState<CloudStatus>({ available: false, allowed: false, engines: [], languages: [] });
 
   useEffect(() => {
     // Settings opens over this page: a key or a speech model added there is offered once it closes

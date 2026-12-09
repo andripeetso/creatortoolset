@@ -18,6 +18,20 @@ describe("spokenLanguage", () => {
     expect(await spokenLanguage(pipe(multilingual, 50262), pcm)).toBe("es");
   });
 
+  it("chooses only among the languages the person speaks; one of them is the answer without listening", async () => {
+    const asked: { suppress_tokens?: number[] }[] = [];
+    const t = pipe({ ...multilingual, suppress_tokens: [1, 2] }, 50261);
+    const generate = t.model.generate;
+    t.model.generate = async (o) => (asked.push(o as object), generate(o));
+    expect(await spokenLanguage(t, pcm, ["en", "de"])).toBe("de");
+    // Spanish, which they don't speak, is ruled out beside what the model rules out itself
+    expect(asked[0]!.suppress_tokens).toEqual([1, 2, 50262]);
+    expect(await spokenLanguage(t, pcm, ["es"])).toBe("es");
+    expect(await spokenLanguage(t, pcm, ["xx"])).toBe("de"); // a language the model doesn't know rules nothing out
+    expect(asked.map((o) => o.suppress_tokens)).toEqual([[1, 2, 50262], undefined]);
+    expect(await spokenLanguage(pipe({ is_multilingual: false }), pcm, ["et"])).toBeNull();
+  });
+
   it("is null for an English-only model, which refuses a language", async () => {
     expect(await spokenLanguage(pipe({ is_multilingual: false }), pcm)).toBeNull();
     expect(await spokenLanguage(pipe(undefined), pcm)).toBeNull();

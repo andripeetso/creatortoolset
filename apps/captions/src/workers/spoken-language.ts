@@ -17,12 +17,16 @@ function rmsEnergy(slice: Float32Array): number {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function detectWindow(t: any, config: any, ids: Record<string, number>, slice: Float32Array): Promise<string | null> {
+async function detectWindow(t: any, config: any, ids: Record<string, number>, slice: Float32Array, among: string[]): Promise<string | null> {
   const { input_features } = await t.processor(slice);
   const out = await t.model.generate({
     inputs: input_features,
     decoder_input_ids: [[config.decoder_start_token_id]],
     max_new_tokens: 1,
+    // only the languages this person speaks are in the running: every other language's token is ruled out
+    ...(among.length
+      ? { suppress_tokens: [...(config.suppress_tokens ?? []), ...Object.keys(ids).filter((k) => !among.includes(k.slice(2, -2))).map((k) => ids[k]!)] }
+      : {}),
   });
   const token = Number(out.data[out.data.length - 1]);
   const tag = Object.keys(ids).find((k) => ids[k] === token); // "<|de|>"
@@ -33,14 +37,18 @@ async function detectWindow(t: any, config: any, ids: Record<string, number>, sl
  * The language a multilingual model hears: on short clips (<= 30 s) it samples the clip directly; on longer recordings
  * it samples start, middle, and late 30 s windows (skipping silent intro/outro windows when active speech windows exist)
  * and picks the majority vote. Left alone the library assumes English, so another language comes out as English-sounding
- * nonsense. Null for an English-only model.
+ * nonsense. Null for an English-only model. `spoken`: the languages the person speaks (the workspace's videos', else
+ * their own): one is the answer without listening, several are the only ones it chooses among, so a short clip in
+ * Estonian is never heard as Greek.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function spokenLanguage(t: any, pcm: Float32Array): Promise<string | null> {
+export async function spokenLanguage(t: any, pcm: Float32Array, spoken: string[] = []): Promise<string | null> {
   const config = t.model.generation_config;
   const ids: Record<string, number> | undefined = config?.lang_to_id;
   if (!config?.is_multilingual || !ids) return null;
-  if (pcm.length <= WINDOW_SAMPLES) return detectWindow(t, config, ids, pcm.subarray(0, WINDOW_SAMPLES));
+  const among = spoken.filter((c) => `<|${c}|>` in ids);
+  if (among.length === 1) return among[0]!;
+  if (pcm.length <= WINDOW_SAMPLES) return detectWindow(t, config, ids, pcm.subarray(0, WINDOW_SAMPLES), among);
 
   const offsets =
     pcm.length <= WINDOW_SAMPLES * 2
@@ -58,7 +66,7 @@ export async function spokenLanguage(t: any, pcm: Float32Array): Promise<string 
   const votes = new Map<string, { count: number; energy: number; first: number }>();
   for (let i = 0; i < selected.length; i++) {
     const c = selected[i]!;
-    const lang = await detectWindow(t, config, ids, c.slice);
+    const lang = await detectWindow(t, config, ids, c.slice, among);
     if (!lang) continue;
     const prev = votes.get(lang);
     if (prev) {

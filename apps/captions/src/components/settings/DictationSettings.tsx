@@ -3,8 +3,10 @@ import { Keyboard } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { STT_MODELS } from "@contracts/voice";
 import { cn } from "@/lib/utils";
 import { useVoice } from "@/lib/voice";
+import { SpokenLanguages } from "./VoiceSection";
 import { Card, InUse, ListRow, LoadingRow, markSave, Row, RowMenu, Section, SettingsSelect, Status } from "./ui";
 import { hasThisMac, tell, useThisMac, type DictationAction, type ThisMacState } from "./ThisMacSection";
 
@@ -13,6 +15,9 @@ export function DictationSection() {
   const mac = useThisMac(hasThisMac());
   const { data } = useVoice();
   const mic = data?.resolved.find((r) => r.use === "mic");
+  // a picked key's service needs that key; with none picked, whatever the server's engine for the mic needs
+  const service = SERVICES.find((m) => mac?.dictation?.service === `${m.engine}/${m.id}`);
+  const needs = service ? (data && !data.available.includes(service.engine) ? `Needs ${service.engine === "openai" ? "an" : "a"} ${service.by} key` : undefined) : mic && "needs" in mic ? mic.needs : undefined;
   if (!mac?.dictation)
     return (
       <Card>
@@ -21,11 +26,13 @@ export function DictationSection() {
     );
   return (
     <div className="space-y-8">
-      <Dictation mac={mac} serverNeeds={mic && "needs" in mic ? mic.needs : undefined} />
+      <Dictation mac={mac} serverNeeds={needs} />
     </div>
   );
 }
 
+/** The key services the server's engine can write dictation with, each its own choice of Engine. */
+const SERVICES = STT_MODELS.filter((m) => m.engine !== "local");
 const KEEP = [5, 10, 25, 50, 100];
 const METER_SEGMENTS = Array.from({ length: 16 }, (_, i) => i);
 /** Each key's row: its title, and what the key does in one sentence. */
@@ -354,6 +361,7 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
               />
             </Card>
           </Section>
+          {d.languages && <SpokenLanguages id="dictation-languages" description="What dictation listens for." languages={d.languages} set={(codes) => pref("languages", codes.join(","))} />}
           {(d.engine || d.server !== undefined) && (
             <Section title="Transcription">
               <Card>
@@ -365,9 +373,18 @@ export function Dictation({ mac, serverNeeds }: { mac: ThisMacState | null; serv
                     control={
                       <SettingsSelect
                         label="Dictation engine"
-                        value={d.engine}
-                        onValueChange={(v) => pref("engine", v)}
-                        options={[{ value: "mac", label: d.server ? "Your server, then this Mac" : "This Mac" }, { value: "server", label: "Deepgram or OpenAI (your key)" }]}
+                        value={d.engine === "server" && d.service ? `server:${d.service}` : d.engine}
+                        onValueChange={(v) => {
+                          const [engine, picked = ""] = v.split(":");
+                          if (d.service !== undefined) set("service", picked);
+                          pref("engine", engine);
+                        }}
+                        options={[
+                          { value: "mac", label: d.server ? "Your server, then this Mac" : "This Mac" },
+                          // an older Mac app, or no service picked yet: the one the server's Voice settings give talking to the assistant
+                          ...(d.service === undefined || (d.engine === "server" && !d.service) ? [{ value: "server", label: "Deepgram or OpenAI (your key)" }] : []),
+                          ...(d.service !== undefined ? SERVICES.map((m) => ({ value: `server:${m.engine}/${m.id}`, label: `${m.by} (your key)` })) : []),
+                        ]}
                       />
                     }
                   />

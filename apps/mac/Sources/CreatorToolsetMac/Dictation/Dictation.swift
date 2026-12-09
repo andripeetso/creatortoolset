@@ -88,11 +88,14 @@ struct DictationPrefs: Equatable {
     var sounds = true
     /// The person's own speech server, tried before this Mac's model (SpeechServerTranscriber); "" = none.
     var server = ""
-    /// The languages ticked on the setup page; nil = the server's Voice languages, else the Mac's.
+    /// The languages ticked on the setup page or picked in Settings; nil = the server's Voice languages, else the Mac's.
     var languages: [String]?
+    /// The key's service the server's engine writes with ("deepgram/nova-3", "openai/whisper-1": POST
+    /// /api/transcribe/mic `engine`); "" = the one the server's Voice settings give talking to the assistant.
+    var service = ""
 
     static let keys = (on: "dictation.on", engine: "dictation.engine", model: "dictation.model", keep: "dictation.keep",
-                       sounds: "dictation.sounds", imported: "dictation.imported",
+                       sounds: "dictation.sounds", imported: "dictation.imported", service: "dictation.service",
                        guided: "dictation.guided", server: "dictation.server", languages: "dictation.languages",
                        importedServer: "dictation.importedServer")
 
@@ -106,6 +109,7 @@ struct DictationPrefs: Equatable {
         if let sounds = d.object(forKey: keys.sounds) as? Bool { p.sounds = sounds }
         if let server = d.string(forKey: keys.server) { p.server = server }
         p.languages = d.stringArray(forKey: keys.languages)
+        if let service = d.string(forKey: keys.service) { p.service = service }
         return p
     }
 
@@ -118,6 +122,7 @@ struct DictationPrefs: Equatable {
         d.set(sounds, forKey: Self.keys.sounds)
         d.set(server, forKey: Self.keys.server)
         if let languages { d.set(languages, forKey: Self.keys.languages) } else { d.removeObject(forKey: Self.keys.languages) }
+        d.set(service, forKey: Self.keys.service)
     }
 
     /// The earlier dictation app's choices on this Mac, taken over once: its keys (F13–F16, with its hold key, if it
@@ -457,7 +462,7 @@ final class Dictation: ObservableObject {
         Self.recordings.prune()
         sounds.enabled = prefs.sounds
         modelChanged()
-        if prefs.engine != old.engine { controllerStore?.replaceTranscriber(engineTranscriber()) }
+        if prefs.engine != old.engine || prefs.service != old.service { controllerStore?.replaceTranscriber(engineTranscriber()) }
         if prefs.server != old.server || prefs.engine != old.engine {
             controllerStore?.remote = prefs.engine == .thisMac ? speechServer : nil
             warm()
@@ -701,7 +706,7 @@ final class Dictation: ObservableObject {
 
     /// What the next dictation, History and a dropped file use: the server's engine, or this Mac's model.
     private func engineTranscriber() -> Transcriber {
-        prefs.engine == .server ? ServerTranscriber(site: { await Dictation.shared.site?() }) : currentTranscriber()
+        prefs.engine == .server ? ServerTranscriber(site: { await Dictation.shared.site?() }, service: prefs.service) : currentTranscriber()
     }
 
     /// The model dictation has loaded now, if any (`SpeechModels.claim`'s ready).
@@ -1071,6 +1076,10 @@ final class Dictation: ObservableObject {
             "mics": InputDevice.inputs().map { ["id": $0.id, "name": $0.name] },
             "server": prefs.server,
             "serverAnswers": serverAnswers() ?? NSNull(),
+            // the key's service the server's engine writes with ("" = the server's own choice); Settings may pick one
+            "service": prefs.service,
+            // what dictation listens for: the picked ones, else the server's Voice languages, else the Mac's
+            "languages": prefs.languages ?? (spoken.isEmpty ? SpokenLanguage.preferredCodes().filter(SpokenLanguage.whisperLanguages.contains) : spoken),
             // Settings may offer Cancel on a running download (`cancel` below)
             "cancel": true,
             // Settings may test the microphone (`dictation:test:1|0`, ThisMacBridge.swift MicTest)
@@ -1099,6 +1108,13 @@ final class Dictation: ObservableObject {
         case "server":
             let text = value.trimmingCharacters(in: .whitespaces)
             if text.isEmpty || SpeechServerTranscriber.url(text) != nil { update { $0.server = text } }
+        // a key's service for the server's engine ("deepgram/nova-3"), or "" for the server's own choice
+        case "service":
+            if value.isEmpty || value.range(of: #"^[a-z]+/[A-Za-z0-9.\-]+$"#, options: .regularExpression) != nil { update { $0.service = value } }
+        // the languages dictation listens for, as codes ("en,et"); none = the server's Voice languages, else the Mac's
+        case "languages":
+            let codes = value.split(separator: ",").map(String.init).filter(SpokenLanguage.whisperLanguages.contains)
+            update { $0.languages = codes.isEmpty ? nil : codes }
         case "history": DictationHistory.show()
         case "file": TranscribeFile.show()
         case "setup": setUp()

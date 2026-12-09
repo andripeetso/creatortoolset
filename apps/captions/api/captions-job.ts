@@ -9,7 +9,7 @@ import { checkWork } from "./lib/work-checks";
 import { inCurrentWorkspace } from "./lib/workspace-scope";
 import { deviceTranscribes, transcribeOnDevice } from "./lib/device-transcribe";
 import { captioning, clipReadyToEdit, clipSourceFile, projectsApp } from "./projects";
-import { captionsComputer, cloudTranscribeBlock, transcribeApp, userMayCloudTranscribe } from "./transcribe";
+import { captionsComputer, captionsKeyService, cloudTranscribeBlock, transcribeApp, userMayCloudTranscribe } from "./transcribe";
 import { LOCAL_USER, findUser, type SessionUser } from "./users";
 import { dropTask, startTask, taskFor } from "./work/tasks";
 import type { Sound, SoundInput } from "./work/tasks/caption-studio";
@@ -37,12 +37,13 @@ type Engine = keyof typeof MODEL;
 
 /**
  * What transcribes for this person, as the page picks it for someone who never chose an engine: the cloud route
- * when it serves them (their key, or their own computers: api/transcribe.ts captionsComputer), else this computer's own
+ * when it serves them (the key Settings → AI → Voice resolves captions to, Deepgram's or OpenAI's, or their own
+ * computers: api/transcribe.ts captionsKeyService, captionsComputer), else this computer's own
  * model when the server is on it (a locked account stays locked, as in Video Notes); or the route's own words for why
  * nothing can.
  */
 export function captionEngine(user: SessionUser): { engine: Engine } | { refused: string } {
-  const refused = cloudTranscribeBlock(user);
+  const refused = cloudTranscribeBlock(user, captionsKeyService(user) === "openai" ? "OPENAI_API_KEY" : "DEEPGRAM_API_KEY");
   if (!refused || captionsComputer(user)) return { engine: "cloud" };
   return userMayCloudTranscribe(user) && deviceTranscribes() ? { engine: "device" } : { refused };
 }
