@@ -189,6 +189,7 @@ app.use("/api/*", cookieSiteWrites);
 const MAX_BODY = 50 * 1024 * 1024;
 export const LIBRARY_FILE = /^\/api\/devices\/relay\/work\/lib\/[^/]+\/file$/;
 export const WORK_FILE = /^\/api\/devices\/relay\/work\/\d+\/file$/;
+export const LIBRARY_SOUND = /^\/api\/devices\/relay\/work\/lib\/[^/]+\/hear$/;
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
 app.use(async (c, next) => {
   if (
@@ -206,6 +207,8 @@ app.use(async (c, next) => {
     /^\/api\/devices\/relay\/work\/task\/\d+\/(?:file|call\/[\w-]+)$/.test(c.req.path) ||
     // a library job's made file (a proxy can pass 50 MB; work/library-package.ts caps each kind): the device token is checked first
     (c.req.method === "PUT" && LIBRARY_FILE.test(c.req.path)) ||
+    // a transcribe job's sound, cut on the computer (27 minutes of it pass 50 MB as WAV; work/library-package.ts caps it): the device token is checked first
+    (c.req.method === "POST" && LIBRARY_SOUND.test(c.req.path)) ||
     // an editor step's made file (a rendered preview can pass 50 MB; work/routes.ts and result.ts cap each kind): the device token is checked first
     (c.req.method === "PUT" && WORK_FILE.test(c.req.path)) ||
     (c.req.method === "POST" && /^\/api\/workshop-share\/[^/]+\/deliveries$/.test(c.req.path)) ||

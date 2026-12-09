@@ -575,6 +575,15 @@ export const importThumb = (path: string, max = 480) =>
     (r) => (r.thumb ? { thumb: r.thumb, width: r.width ?? 0, height: r.height ?? 0 } : null),
     () => null,
   );
+/**
+ * What the server lists a video or a sound by, read by the Mac app itself (Import.swift index): the page's own decode
+ * stops while the window is behind other apps. null: a Mac app without it, or a file it may not or cannot read.
+ */
+export const importIndex = (path: string) =>
+  importAsk<{ duration?: number; width?: number; height?: number; thumb?: string; sprite?: string; frames?: string[] }>(`import:index:${JSON.stringify({ path })}`).then(
+    (r) => (r.duration || r.thumb ? { ...r, frames: r.frames ?? [] } : null),
+    () => null,
+  );
 export const importPrint = (paths: string[]) =>
   importAsk<{ prints?: Record<string, string> }>(`import:print:${JSON.stringify({ paths })}`).then((r) => r.prints ?? {});
 /** The whole files' SHA-256 (Import.swift hash), by path; a file this app may not read or that can't be read has none. */

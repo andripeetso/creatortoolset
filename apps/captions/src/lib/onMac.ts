@@ -1,5 +1,5 @@
 import { hostsOriginals, hostsProxies, kindOf, RAW_FILE, SPRITE_FRAMES, SPRITE_SIDE, type LibraryUpload } from "@contracts/library";
-import { importHash, importThumb, macMediaUrl, pathOnMac, thisMacBridge } from "@/lib/thisMac";
+import { importHash, importIndex, importThumb, macMediaUrl, pathOnMac, thisMacBridge } from "@/lib/thisMac";
 
 /**
  * A file indexed where it is on this Mac, for a server that is not on it (api/library/on-mac.ts). The Mac app's window
@@ -259,6 +259,13 @@ export async function readIndex(
       const pic = (await pictureIndex(file, url, path)) ?? { frames: [] };
       onProgress?.(0.7, pic.thumb ? `data:image/jpeg;base64,${pic.thumb}` : undefined);
       return pic;
+    }
+    // the Mac app reads a file it knows the place of itself: the decode below stops while the window is behind other apps
+    const own = path ? await importIndex(path) : null;
+    signal?.throwIfAborted();
+    if (own) {
+      onProgress?.(0.7, own.thumb ? `data:image/jpeg;base64,${own.thumb}` : undefined);
+      return own;
     }
     const audio = type.startsWith("audio/") || kind === "audio";
     const el = document.createElement(audio ? "audio" : "video") as HTMLVideoElement;

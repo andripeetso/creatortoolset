@@ -50,6 +50,8 @@ enum ImportAsk: Equatable {
     case locate(folder: String?, files: [LocateFile])
     case make(in: String, names: [String])
     case thumb(path: String, max: Int)
+    /// what the server lists a file by (MacIndex.read), made by this app instead of the page
+    case index(String)
     case chosen(workspace: String, paths: [String])
 }
 
@@ -89,6 +91,7 @@ func importAsk(_ ask: String) -> ImportAsk? {
         guard let path = json["path"] as? String else { return nil }
         let max = (json["max"] as? NSNumber)?.intValue ?? 480
         return .thumb(path: path, max: Swift.min(Swift.max(max, 64), 2048))
+    case "index": return (json["path"] as? String).map(ImportAsk.index)
     case "locate":
         guard let list = json["files"] as? [[String: Any]] else { return nil }
         let files = list.compactMap { f in
@@ -193,6 +196,11 @@ final class Imports: @unchecked Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 let allowed = MediaFiles.granted(server: server, workspace: nil) + (Self.isAssistantMedia(path, assistant) ? assistant : []) + Self.destinations + sources
                 main(Self.thumb(path, max: max, allowed: allowed))
+            }
+        case .index(let path)?:
+            DispatchQueue.global(qos: .userInitiated).async {
+                let allowed = MediaFiles.granted(server: server, workspace: nil) + (Self.isAssistantMedia(path, assistant) ? assistant : []) + Self.destinations + sources
+                main(Self.index(path, allowed: allowed))
             }
         case .chosen(let workspace, let paths)?:
             let kept = paths.map { URL(fileURLWithPath: $0).path }.filter(sources.contains)   // the window's drops are kept as URL paths
@@ -380,6 +388,16 @@ final class Imports: @unchecked Sendable {
             if there == size { return (p, true) }
         }
         return (to, false)
+    }
+
+    /// "import:index": what the server lists a video or a sound by (MacIndex.read: length, size, card picture, strip,
+    /// stills, when and where it was filmed), read by this app: the page's own decode stops while its window is behind
+    /// other apps, and a file added from a chat then waited for the window to come back. Only a file inside a folder
+    /// this app may read (`allowed`); { error } otherwise.
+    static func index(_ path: String, allowed: [String]) -> [String: Any] {
+        guard inside(path, allowed) != nil else { return ["error": "Not a file this app may read"] }
+        guard Places.shared.reachable(path) else { return ["error": "Its disk isn't answering"] }
+        return MacIndex.read(path)
     }
 
     /// "import:thumb": a picture's thumbnail made here, for a file the page's own decode can't read (HEIC it can't

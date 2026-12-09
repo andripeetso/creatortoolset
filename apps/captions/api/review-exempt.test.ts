@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LIBRARY_FILE, PUBLIC_REVIEW, REVIEW_UPLOAD, UPLOAD_RELAY, WORK_FILE } from "./boot";
+import { LIBRARY_FILE, LIBRARY_SOUND, PUBLIC_REVIEW, REVIEW_UPLOAD, UPLOAD_RELAY, WORK_FILE } from "./boot";
 
 // Golden: which Review paths skip the login. Changing these regexes must change this list on purpose.
 const U = "3f2b9c1e-8a7d-4c6b-9e10-2d4f5a6b7c8d";
@@ -52,6 +52,12 @@ describe("Body limit exemptions", () => {
     expect(LIBRARY_FILE.test("/api/devices/relay/work/lib/42/file")).toBe(true);
     expect(LIBRARY_FILE.test("/api/devices/relay/work/lib/42/done")).toBe(false);
     expect(LIBRARY_FILE.test("/api/devices/relay/work/lib/42/file/x")).toBe(false);
+  });
+
+  it("a transcribe job's sound (a long recording's WAV is over 50 MB) skips the 50 MB cap; its other calls do not", () => {
+    expect(LIBRARY_SOUND.test("/api/devices/relay/work/lib/42/hear")).toBe(true);
+    expect(LIBRARY_SOUND.test("/api/devices/relay/work/lib/42/done")).toBe(false);
+    expect(LIBRARY_SOUND.test("/api/devices/relay/work/lib/42/hear/x")).toBe(false);
   });
 
   it("an editor step's made file (a preview over 50 MB) skips the 50 MB cap; its other calls do not", () => {

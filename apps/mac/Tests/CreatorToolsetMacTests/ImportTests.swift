@@ -367,6 +367,14 @@ final class ImportTests: XCTestCase {
         XCTAssertNotNil(Imports.thumb(at("lib/not-a-picture.heic"), max: 480, allowed: [at("lib")])["error"])
     }
 
+    func testIndexAskParsedAndAnsweredOnlyInsideAllowedFolders() throws {
+        XCTAssertEqual(importAsk(#"import:index:{"path":"/Volumes/Tiny/a.mp4"}"#), .index("/Volumes/Tiny/a.mp4"))
+        XCTAssertNil(importAsk(#"import:index:{}"#))
+        try picture(at("lib/a.png"), type: .png)
+        XCTAssertEqual(Imports.index(at("lib/a.png"), allowed: [at("lib")])["width"] as? Int, 40)
+        XCTAssertNotNil(Imports.index(at("lib/a.png"), allowed: [at("other")])["error"])
+    }
+
     func testCopyOneReportsIncrementalOneMegabyteChunks() throws {
         let size = (2 << 20) + (512 << 10)
         let src = try write("Drop/clip.mp4", Data(repeating: 7, count: size))

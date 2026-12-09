@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // 11-19: photos indexed in place under Upload none came in grey: a picture the window couldn't decode (HEIC) was listed
 // with no thumbnail, silently. Now the Mac makes it (importThumb), and photos already in get theirs (repairPictures).
-const h = vi.hoisted(() => ({ thumb: vi.fn(), decodes: true }));
+const h = vi.hoisted(() => ({ thumb: vi.fn(), index: vi.fn(), decodes: true }));
 vi.mock("@/lib/thisMac", async (orig) => ({
   ...(await orig<typeof import("@/lib/thisMac")>()),
   importThumb: h.thumb,
+  importIndex: h.index,
   thisMacBridge: () => ({ postMessage: async () => ({ device: "dev_tiny" }) }),
 }));
 const { readIndex, repairPictures, thumbOf } = await import("./onMac");
@@ -21,6 +22,7 @@ class FakeImage {
 }
 beforeEach(() => {
   h.thumb.mockReset();
+  h.index.mockReset().mockResolvedValue(null);
   h.decodes = true;
   vi.stubGlobal("Image", FakeImage);
   vi.stubGlobal("createImageBitmap", undefined);
@@ -47,6 +49,20 @@ describe("a photo's picture, indexed in place", () => {
     expect(await readIndex(heic, undefined, "/Volumes/Tiny/IMG_0001.HEIC")).toEqual({ width: 3024, height: 4032, thumb: "/9j/4A==", frames: [] });
     expect(h.thumb).toHaveBeenCalledWith("/Volumes/Tiny/IMG_0001.HEIC");
     expect(await readIndex(heic)).toEqual({ frames: [] });
+  });
+});
+
+// 12-08: two 37-minute recordings sent from a chat to the Media Library waited 48 and 104 minutes: the page's video
+// decode stood still while the window was behind other apps, and each went on only once the window came back.
+describe("a video's index, read in place", () => {
+  it("is read by the Mac app where the file's place is known, with no decode in the page", async () => {
+    const made = { duration: 2249, width: 1920, height: 1080, thumb: "/9j/4A==", sprite: "/9j/4A==", frames: ["/9j/4A=="] };
+    h.index.mockResolvedValue(made);
+    const el = vi.spyOn(document, "createElement");
+    expect(await readIndex({ url: "ctlocal://media/x", name: "review.mp4", size: 9, quick: "" }, undefined, "/Volumes/Tiny/review.mp4")).toEqual(made);
+    expect(h.index).toHaveBeenCalledWith("/Volumes/Tiny/review.mp4");
+    expect(el).not.toHaveBeenCalled();
+    el.mockRestore();
   });
 });
 
