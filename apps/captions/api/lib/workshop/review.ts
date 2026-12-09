@@ -11,7 +11,7 @@ import { jsonObject } from "./plans";
  * the chat as one message, where the writer sees them next turn.
  */
 
-export const DEFAULT_REVIEW_MODEL = "claude-fable-5-1";
+export const DEFAULT_REVIEW_MODEL = "claude-fable-5-2";
 
 /** Model used for "Read as a follower": configurable via override or WORKSHOP_REVIEW_MODEL env var. */
 export function reviewModel(override?: string): string {

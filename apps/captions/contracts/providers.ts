@@ -389,7 +389,7 @@ export interface LimitsIdentity {
 
 /** Fallback models per driver when a Mac's live list has not been read yet (Antigravity and other ACP agents report their own live models). */
 export const DRIVER_MODELS: Partial<Record<Driver, string[]>> = {
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
+  claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
   // the current GA flash and lite models, and the pro one that is still preview-only
   gemini: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"],
   // fallback for Codex: the models a ChatGPT login listed in codex-cli 0.39. On the owner's Mac the server reads the

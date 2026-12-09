@@ -599,3 +599,26 @@ describe("effort ceilings, large-prompt step-down, and single-shot timeout failo
   });
 });
 
+
+describe("an Anthropic answer that did not finish", () => {
+  it("names a declined request and a cut-off answer, and asks for neither again", async () => {
+    const { contentFromAnthropic, AiProviderError } = await import("./ai-complete");
+    const body = (o: object) => JSON.stringify(o);
+    const fails = (b: string) => {
+      try {
+        contentFromAnthropic(b);
+      } catch (e) {
+        return e as InstanceType<typeof AiProviderError>;
+      }
+      throw new Error("it answered");
+    };
+    const declined = fails(body({ stop_reason: "refusal", stop_details: { category: "bio" }, content: [] }));
+    expect(declined.message).toBe("The model declined this request (bio)");
+    expect(declined.retryable).toBe(false);
+    // half an answer is none: the text that came before the cut is not passed on as the answer
+    const cut = fails(body({ stop_reason: "max_tokens", content: [{ type: "text", text: '{"a": [1, 2' }] }));
+    expect(cut.message).toBe("The model's answer was cut off before it finished");
+    expect(cut.retryable).toBe(false);
+    expect(contentFromAnthropic(body({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] }))).toBe("ok");
+  });
+});

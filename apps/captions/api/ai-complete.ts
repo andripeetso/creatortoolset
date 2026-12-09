@@ -703,11 +703,22 @@ async function completeAnthropic(
   }
 }
 
+/**
+ * An Anthropic answer that ended some other way than finished: declined, or cut at max_tokens (thinking counts toward
+ * it). Neither is asked again: the same request ends the same way and is billed again.
+ */
+export function stoppedShort(stopReason?: string, category?: string | null): void {
+  if (stopReason === "refusal") throw new AiProviderError(`The model declined this request${category ? ` (${category})` : ""}`, "FAILED", false);
+  if (stopReason === "max_tokens") throw new AiProviderError("The model's answer was cut off before it finished", "FAILED", false);
+}
+
 export function contentFromAnthropic(body: string, onUsage?: (u: AnthropicUsage) => void): string {
   let data: {
     content?: { type?: string; text?: string }[];
     error?: { message?: string };
     usage?: AnthropicUsage;
+    stop_reason?: string;
+    stop_details?: { category?: string | null };
   };
   try {
     data = JSON.parse(body) as typeof data;
@@ -718,6 +729,7 @@ export function contentFromAnthropic(body: string, onUsage?: (u: AnthropicUsage)
   if (data.error) {
     throw classifyHttpError(400, data.error.message || "unknown error", "Anthropic");
   }
+  stoppedShort(data.stop_reason, data.stop_details?.category);
   const text = (data.content ?? [])
     .filter((b) => b.type === "text" && b.text)
     .map((b) => b.text as string)
@@ -1096,17 +1108,21 @@ async function streamAnthropic(system: string, user: string, cancelSignal: Abort
     if (!resp.ok) throw classifyHttpError(resp.status, await readBody(resp), "Anthropic", opts.apiKey);
     creditBack("ANTHROPIC_API_KEY", opts.apiKey ?? "");
     let text = "";
+    let stopped: { stop_reason?: string; stop_details?: { category?: string | null } } = {};
     const usage: AnthropicUsage = {};
     try {
       await readSse(resp, ctrl, async (payload) => {
-        let data: { type?: string; message?: { usage?: AnthropicUsage }; usage?: AnthropicUsage; delta?: { type?: string; text?: string }; error?: { message?: string } };
+        let data: { type?: string; message?: { usage?: AnthropicUsage }; usage?: AnthropicUsage; delta?: { type?: string; text?: string; stop_reason?: string; stop_details?: { category?: string | null } }; error?: { message?: string } };
         try {
           data = JSON.parse(payload) as typeof data;
         } catch {
           return;
         }
         if (data.type === "message_start") Object.assign(usage, data.message?.usage);
-        if (data.type === "message_delta") Object.assign(usage, data.usage);
+        if (data.type === "message_delta") {
+          Object.assign(usage, data.usage);
+          stopped = data.delta ?? stopped;
+        }
         if (data.type === "error" || data.error) throw classifyHttpError(400, data.error?.message || "unknown error", "Anthropic");
         if (data.type === "message_stop") return false;
         if (data.type === "content_block_delta" && data.delta?.type === "text_delta" && data.delta.text) {
@@ -1121,6 +1137,7 @@ async function streamAnthropic(system: string, user: string, cancelSignal: Abort
         reportApi(opts.mac?.label, apiUsage(usage, params.model), onUsage, opts.bill, opts.apiKey, opts.workspaceId, reservation);
       }
     }
+    stoppedShort(stopped.stop_reason, stopped.stop_details?.category);
     if (!text.trim()) throw new AiProviderError("The model returned an empty answer", "FAILED", true);
     return text;
   } finally {
