@@ -180,7 +180,7 @@ async function look(d: DatabaseSync, who: Who, ws: string, c: Clip, rules: Rule[
       return o.in as unknown[];
     },
     who,
-    { label: LABEL, background: true, preferKey: true },
+    { label: LABEL, background: true },
   ).then((r) => r.value, () => null);
   return picked ? rules.filter((_, i) => picked.includes(i + 1)).map((r) => r.id) : null;
 }
