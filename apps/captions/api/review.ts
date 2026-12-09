@@ -883,6 +883,8 @@ export function browserPlayable(p: Probe): boolean {
 const children = new Map<string, ChildProcess>();
 
 function ffmpeg(key: string, args: string[], duration = 0, onProgress?: (f: number) => void) {
+  // a Stop that landed between two steps found no process to kill: the next one is not started
+  if (stopped.has(key)) return Promise.reject(new Error(STOPPED));
   return new Promise<void>((resolve, reject) => {
     const p = spawn(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", ...args]);
     children.set(key, p);

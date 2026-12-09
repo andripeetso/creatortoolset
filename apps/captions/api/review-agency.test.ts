@@ -832,8 +832,12 @@ describe("WS-16: Workspace-scoped SSE live sync fan-out", () => {
 
       await new Promise((r) => setTimeout(r, 60));
 
+      // a review write an earlier test left finishing in the background is announced late: only this test's own (tab-a) counts
       const changes = (s: { events: { event: string; data: string }[] }) =>
-        s.events.filter((e) => e.event === "change").map((e) => JSON.parse(e.data) as { topic: string; origin: string | null });
+        s.events
+          .filter((e) => e.event === "change")
+          .map((e) => JSON.parse(e.data) as { topic: string; origin: string | null })
+          .filter((c) => c.topic !== "review" || c.origin === "tab-a");
 
       // agency_owner hears teammate_a's BRAND_A review write AND their own assistant write
       expect(changes(sOwner).map((c) => c.topic)).toEqual(["review", "assistant"]);

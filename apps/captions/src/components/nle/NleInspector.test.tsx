@@ -101,7 +101,7 @@ describe("Inspector keyframes", () => {
     // halfway between the keys: valueAt
     await p.seek(1);
     // a second seek in a row is a scrub: the Inspector follows once the playhead rests
-    await act(() => new Promise<void>((r) => setTimeout(r, 150)));
+    await act(() => new Promise<void>((r) => setTimeout(r, 400))); // well past the player's 150 ms rest timer
     expect(byLabel<HTMLInputElement>("Zoom X").value).toBe("1.250");
     // ▶ goes to the next key, where the value moves the key and ◆ is filled
     await click(byLabel("Zoom: next keyframe"));
