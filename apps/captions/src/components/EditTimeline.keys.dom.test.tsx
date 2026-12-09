@@ -202,14 +202,23 @@ it("fits a 34-minute timeline at 1x, collapses dense markers, virtualizes off-sc
       firstClip.dispatchEvent(new PointerEvent("pointerdown", { clientX: 200, button: 0, bubbles: true }));
     });
     expect(onSeek).toHaveBeenLastCalledWith(expect.any(Number), true);
+    // the playhead goes with the hand at once, before `time` says so (it stays 0 here: the picture answers late)
+    const head = host.querySelector<HTMLElement>("[data-playhead]")!;
+    const pressed = Number.parseFloat(head.style.left);
+    expect(pressed).toBeGreaterThan(0);
     await act(async () => {
       firstClip.dispatchEvent(new PointerEvent("pointermove", { clientX: 260, bubbles: true }));
     });
     expect(onSeek).toHaveBeenLastCalledWith(expect.any(Number), true);
+    expect(Number.parseFloat(head.style.left) - pressed).toBeCloseTo(60, 0);
     await act(async () => {
       firstClip.dispatchEvent(new PointerEvent("pointerup", { clientX: 260, bubbles: true }));
     });
     expect(onSeek).toHaveBeenLastCalledWith(expect.any(Number), false);
+    // let go, it is where `time` is again
+    expect(Number.parseFloat(head.style.left)).toBe(0);
+    // Review's timeline wears the page's theme: no `dark` of its own
+    expect(host.querySelector(".dark")).toBeNull();
 
     // Zooming way in virtualizes off-screen clips instead of mounting all 300 clip nodes
     for (let i = 0; i < 12; i++) {

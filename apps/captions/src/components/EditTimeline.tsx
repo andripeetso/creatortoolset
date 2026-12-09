@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Crop, Eye, EyeOff, Lock, LockOpen, Magnet, Minus, MousePointer2, MoveHorizontal, Palette, Pencil, Plus, Redo2, RotateCcw, Scissors, Smile, SquareDashed, Trash2, Undo2, Volume2, VolumeX, X } from "lucide-react";
+import { Check, Crop, Eye, EyeOff, Lock, LockOpen, Magnet, Minus, MousePointer2, MoveHorizontal, Palette, Pencil, Plus, Redo2, RotateCcw, Scissors, Smile, SquareDashed, Trash2, Undo2, Volume2, VolumeX, X } from "lucide-react";
 import { SNAP_PX, settle, snapDelta } from "@/lib/clip-drag";
 import { TL_BADGE, TL_BED, TL_CLIP, TL_HEAD, TL_LANE, TL_RULER, TL_STRIPE } from "@/components/timeline/look";
 import { TimelineFrame } from "@/components/timeline/TimelineFrame";
@@ -361,12 +361,23 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   }, [menu, layerMenu]);
 
   const lastScrubFrame = useRef<number | null>(null);
+  // a dragged playhead stands where the hand is, drawn at once: `time` comes late and by way of the picture, which
+  // skims keyframes behind a drag and would pull the playhead back to them
+  const hand = useRef<number | null>(null);
+  const headRuler = useRef<HTMLDivElement>(null);
+  const headLanes = useRef<HTMLDivElement>(null);
   const frameAt = (clientX: number) =>
     Math.round(((clientX - inner.current!.getBoundingClientRect().left - LW) / pps) * fps);
   const seekFrame = (f: number, scrub = false) => {
     if (scrub && lastScrubFrame.current === f) return;
     lastScrubFrame.current = scrub ? f : null;
-    onSeek(Math.max(0, Math.min(seconds, f / fps)), scrub);
+    const t = Math.max(0, Math.min(seconds, f / fps));
+    hand.current = scrub ? t : null;
+    if (scrub) {
+      if (headRuler.current) headRuler.current.style.left = `${t * pps}px`;
+      if (headLanes.current) headLanes.current.style.left = `${LW + t * pps}px`;
+    }
+    onSeek(t, scrub);
   };
   const editable = (it: TimelineItem, mode: Mode) =>
     // the talent never moves; the voice moves sideways, never slips
@@ -721,6 +732,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
     const d = dragRef.current;
     const flushF = lastScrubFrame.current;
     lastScrubFrame.current = null;
+    hand.current = null;
     setDrag(null);
     if (d?.kind === "item" && d.mode && d.mode !== "move") onLive?.(null);
     if (!d || d.kind === "pan") return;
@@ -830,8 +842,8 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   };
 
   const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-  const btn = "rounded p-1 hover:bg-zinc-900 disabled:opacity-30";
-  const tbtn = "flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-900";
+  const btn = "rounded p-1.5 hover:bg-zinc-900 disabled:opacity-30";
+  const tbtn = "flex items-center gap-1.5 rounded px-2 py-1 text-zinc-300 hover:bg-zinc-900";
   const holes = [...(placeholders ?? [])].filter((p) => !(badge?.lane && p.id === "new"));
   if (badge?.lane) holes.push({ id: "new", track: badge.lane, rec: badge.rec, len: DROP_LEN, look: "card", text: "Placeholder · 5 s" });
   if (drag?.kind === "hole" && drag.ph.id === "new" && !holes.some((p) => p.id === "new")) holes.push(drag.ph);
@@ -839,13 +851,14 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
   /** an edge handle's width: 6 px, never more than a quarter of the clip */
   const grip = (len: number) => Math.max(2, Math.min(6, (x(len) - 1) / 4));
   const zoomPos = maxZoom > 1 ? Math.round((Math.log(zoom) / Math.log(maxZoom)) * 1000) : 0;
+  const headT = hand.current ?? time;
 
   return (
-    // the editor's look, dark in both themes (data-nle: its scroll bars too, index.css); the page's own colour is
-    // handed on, since `dark` alone would start again from violet
-    <div data-nle data-tint={document.documentElement.dataset.tint}
-      className={`dark select-none rounded-lg border bg-zinc-950 text-[11px] [color-scheme:dark] [&_button]:outline-none ${edit ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-900"}`}>
-      <div className="relative flex flex-wrap items-center gap-2 border-b border-zinc-800 px-2 py-1 text-zinc-500"
+    // Review's timeline wears the page's theme; in the editor it is dark in both (data-nle: its scroll bars too,
+    // index.css), and the page's own colour is handed on, since `dark` alone would start again from violet
+    <div data-nle={nle ? "" : undefined} data-tint={document.documentElement.dataset.tint}
+      className={`${nle ? "dark [color-scheme:dark]" : ""} select-none rounded-lg border bg-zinc-950 text-[11px] [&_button]:outline-none ${edit ? "border-violet-500 ring-2 ring-violet-500/40" : "border-zinc-800 dark:border-zinc-900"}`}>
+      <div className="relative flex flex-wrap items-center gap-2 border-b border-zinc-800 px-2 py-1.5 text-[13px] text-zinc-500"
         // buttons here don't keep the focus (no ring left on them; Space and Delete stay the timeline's)
         onMouseDown={(e) => {
           if ((e.target as HTMLElement).tagName === "INPUT") return;
@@ -866,17 +879,25 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
           onPointerUp={() => (grow.current = null)}
           onPointerCancel={() => (grow.current = null)}
           className="absolute inset-x-0 -top-1 z-10 h-2 touch-none cursor-row-resize rounded-t-lg hover:bg-violet-500/50" />
-        <span className="font-mono text-zinc-300">{clock(time)}.{String(Math.floor((time % 1) * fps)).padStart(2, "0")}</span>
+        {onEdit && !nle && (
+          // the way into editing: the bar's first and only filled button (pressed in = editing, with the ring around the timeline)
+          <button onClick={() => { setEditing(!editing); setTool("select"); setHolePicked(false); }} aria-pressed={editing}
+            title="Edit mode: drag items to move them (up or down for another layer), their edges to trim or extend; ⌘Z undoes"
+            className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1 font-semibold text-white shadow-sm ${editing ? "bg-violet-700 ring-2 ring-violet-400" : "bg-violet-600 hover:bg-violet-500"}`}>
+            {editing ? <Check className="h-4 w-4" /> : <Pencil className="h-4 w-4" />} {editing ? "Done" : "Edit"}
+          </button>
+        )}
+        <span className="font-mono text-zinc-300">{clock(headT)}.{String(Math.floor((headT % 1) * fps)).padStart(2, "0")}</span>
         <span className="truncate">{view.name}</span>
         {edit && history && (
           <div className="flex shrink-0 items-center gap-0.5">
             <button onClick={history.undo} disabled={!history.back} title="Undo (⌘Z)"
-              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-900 disabled:opacity-30">
-              <Undo2 className="h-3 w-3" /> {history.back}
+              className="flex items-center gap-1 rounded px-2 py-1 text-zinc-300 hover:bg-zinc-900 disabled:opacity-30">
+              <Undo2 className="h-4 w-4" /> {history.back}
             </button>
             <button onClick={history.redo} disabled={!history.ahead} title="Redo (⇧⌘Z)"
-              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-900 disabled:opacity-30">
-              <Redo2 className="h-3 w-3" /> {history.ahead}
+              className="flex items-center gap-1 rounded px-2 py-1 text-zinc-300 hover:bg-zinc-900 disabled:opacity-30">
+              <Redo2 className="h-4 w-4" /> {history.ahead}
             </button>
           </div>
         )}
@@ -885,28 +906,28 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
             <>
               {edit && holePicked && hole && (
                 <button onClick={() => { onPlaceholder?.(null); setHolePicked(false); }} title="Remove this placeholder (Delete)" className={tbtn}>
-                  <Trash2 className="h-3 w-3" /> Remove
+                  <Trash2 className="h-4 w-4" /> Remove
                 </button>
               )}
               {edit && !holePicked && sel && (
                 <>
                   {sel.track === "V1" && onReframe && (rules?.reframe?.(sel) ?? true) && (
                     <button onClick={() => onReframe(sel)} title="Reframe: zoom and move the picture of this shot (or every shot framed like it)" className={tbtn}>
-                      <Crop className="h-3 w-3" /> Reframe
+                      <Crop className="h-4 w-4" /> Reframe
                     </button>
                   )}
                   {sel.track === "V1" && onColor && (
                     <button onClick={() => onColor(sel)} title="Colour: grade this shot (or its take, or match the others to it)" className={tbtn}>
-                      <Palette className="h-3 w-3" /> Colour
+                      <Palette className="h-4 w-4" /> Colour
                     </button>
                   )}
                   {sel.track === "V1" && onFace && (
                     <button onClick={() => onFace(sel)} title="Face: how strong the face refinement is, on this frame" className={tbtn}>
-                      <Smile className="h-3 w-3" /> Face
+                      <Smile className="h-4 w-4" /> Face
                     </button>
                   )}
                   <button onClick={() => removeToggle(group.length ? group : [sel])} title={editOf[sel.key]?.remove ? "Restore" : "Remove (Delete)"} className={tbtn}>
-                    {editOf[sel.key]?.remove ? <Undo2 className="h-3 w-3" /> : <Trash2 className="h-3 w-3" />}
+                    {editOf[sel.key]?.remove ? <Undo2 className="h-4 w-4" /> : <Trash2 className="h-4 w-4" />}
                     {editOf[sel.key]?.remove ? "Restore" : group.length > 1 ? `Remove ${group.length}` : "Remove"}
                   </button>
                 </>
@@ -914,17 +935,17 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
               {edit && (
                 <div className="flex rounded border border-zinc-800 p-px">
                   <button onClick={() => setTool("select")} title="Select (A): drag to move, edges to trim"
-                    className={`rounded p-1 ${tool !== "blade" && tool !== "slip" ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
-                    <MousePointer2 className="h-3 w-3" />
+                    className={`rounded p-1.5 ${tool !== "blade" && tool !== "slip" ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
+                    <MousePointer2 className="h-4 w-4" />
                   </button>
                   <button onClick={() => setTool(tool === "slip" ? "select" : "slip")}
                     title="Slip (Y): drag a B-roll clip or graphic sideways to play another part of it in the same spot"
-                    className={`rounded p-1 ${tool === "slip" ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
-                    <MoveHorizontal className="h-3 w-3" />
+                    className={`rounded p-1.5 ${tool === "slip" ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
+                    <MoveHorizontal className="h-4 w-4" />
                   </button>
                   <button onClick={() => setTool(tool === "blade" ? "select" : "blade")} title="Blade (B): click a clip to cut it there · W, C or ⌘B cuts at the playhead"
-                    className={`rounded p-1 ${tool === "blade" ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
-                    <Scissors className="h-3 w-3" />
+                    className={`rounded p-1.5 ${tool === "blade" ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
+                    <Scissors className="h-4 w-4" />
                   </button>
                 </div>
               )}
@@ -933,7 +954,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   {([["Overwrite", false, "Overwrite: a clip dragged or trimmed onto another cuts back what it lies over"],
                     ["Ripple", true, "Ripple: a clip made longer or shorter moves what follows it on its lane"]] as const).map(([label, on, tip]) => (
                     <button key={label} onClick={() => setRipple(on)} title={tip}
-                      className={`rounded px-1.5 py-0.5 ${ripple === on ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
+                      className={`rounded px-2 py-1 ${ripple === on ? "bg-zinc-800 text-zinc-50" : "text-zinc-400 hover:text-zinc-200"}`}>
                       {label}
                     </button>
                   ))}
@@ -941,8 +962,8 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
               )}
               {edit && (
                 <button onClick={() => setSnapOn((v) => !v)} title={`Snapping ${snapOn ? "on" : "off"} (N)`}
-                  className={`rounded p-1 ${snapOn ? "text-violet-300" : "text-zinc-600"} hover:bg-zinc-900`}>
-                  <Magnet className="h-3 w-3" />
+                  className={`rounded p-1.5 ${snapOn ? "text-violet-300" : "text-zinc-600"} hover:bg-zinc-900`}>
+                  <Magnet className="h-4 w-4" />
                 </button>
               )}
               {edit && onPlaceholder && (
@@ -950,25 +971,18 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                   onPointerCancel={() => { badgeFrom.current = null; setBadge(null); }}
                   onClick={(ev) => ev.detail === 0 && setTool(tool === "placeholder" ? "select" : "placeholder")}
                   title="Drag onto a B-roll, graphics or sound lane for a 5 s placeholder (or click, then draw one); then say what goes there"
-                  className={`flex touch-none cursor-grab items-center gap-1 rounded px-1.5 py-0.5 ${tool === "placeholder" ? "bg-amber-400 text-black" : "text-zinc-300 hover:bg-zinc-900"}`}>
-                  <SquareDashed className="h-3 w-3" /> Placeholder
+                  className={`flex touch-none cursor-grab items-center gap-1 rounded px-2 py-1 ${tool === "placeholder" ? "bg-amber-400 text-black" : "text-zinc-300 hover:bg-zinc-900"}`}>
+                  <SquareDashed className="h-4 w-4" /> Placeholder
                 </button>
               )}
-              {!nle && (
-                <button onClick={() => { setEditing(!editing); setTool("select"); setHolePicked(false); }}
-                  title="Edit mode: drag items to move them (up or down for another layer), their edges to trim or extend; ⌘Z undoes"
-                  className={`flex items-center gap-1 rounded px-1.5 py-0.5 ${editing ? "bg-violet-600 text-white" : "text-zinc-300 hover:bg-zinc-900"}`}>
-                  <Pencil className="h-3 w-3" /> Edit
-                </button>
-              )}
-              <span className="mx-1 h-3 w-px bg-zinc-800" />
+              <span className="mx-1 h-4 w-px bg-zinc-800" />
             </>
           )}
           <button aria-label="Reset the view" title="Reset the view: the whole version, layers back to their height" onClick={resetView} className={btn}>
-            <RotateCcw className="h-3 w-3" />
+            <RotateCcw className="h-4 w-4" />
           </button>
           <button aria-label="Zoom out (-)" disabled={zoom <= 1} onClick={() => zoomBy(1 / 1.5)} className={btn}>
-            <Minus className="h-3 w-3" />
+            <Minus className="h-4 w-4" />
           </button>
           <input type="range" aria-label="Zoom" min={0} max={1000} value={zoomPos} disabled={maxZoom <= 1}
             onChange={(e) => zoomTo(Math.exp((Number(e.target.value) / 1000) * Math.log(maxZoom)))}
@@ -976,18 +990,18 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
             onPointerUp={(e) => e.currentTarget.blur()}
             className="hidden h-1 w-24 cursor-pointer accent-violet-500 outline-none sm:block" />
           <button aria-label="Zoom in (=)" disabled={zoom >= maxZoom} onClick={() => zoomBy(1.5)} className={btn}>
-            <Plus className="h-3 w-3" />
+            <Plus className="h-4 w-4" />
           </button>
           <button onClick={() => zoomTo(1)} title="Fit the whole version (\)"
-            className="w-8 rounded text-center tabular-nums hover:bg-zinc-900">{zoom < 10 ? zoom.toFixed(1).replace(/\.0$/, "") : Math.round(zoom)}×</button>
+            className="w-10 rounded py-1 text-center tabular-nums hover:bg-zinc-900">{zoom < 10 ? zoom.toFixed(1).replace(/\.0$/, "") : Math.round(zoom)}×</button>
         </div>
       </div>
       {/* the frame the app's timelines share: the scroller, the content at the axis's width, the ruler's marks.
           On the ruler here: the Layer button, line markers, QA flags */}
-      <TimelineFrame scroller={scroller} inner={inner} seconds={seconds} pps={pps} labelWidth={LW} right={RIGHT} rulerHeight={28} className={`rounded-b-[7px] [contain:inline-size] ${TL_BED}`} stickyRuler={TL_RULER}
+      <TimelineFrame scroller={scroller} inner={inner} seconds={seconds} pps={pps} labelWidth={LW} right={RIGHT} rulerHeight={28} className={`rounded-b-[7px] [contain:inline-size] [&::-webkit-scrollbar-thumb]:!bg-zinc-600 ${TL_BED}`} stickyRuler={TL_RULER}
         content={{
           className: tool === "placeholder" && edit ? "cursor-crosshair" : drag?.kind === "pan" ? "cursor-grabbing" : "",
-          onPointerDown: down, onPointerMove: move, onPointerUp: up, onPointerCancel: () => setDrag(null), onContextMenu: onContext,
+          onPointerDown: down, onPointerMove: move, onPointerUp: up, onPointerCancel: () => { hand.current = null; setDrag(null); }, onContextMenu: onContext,
           ...(onDropMedia ? {
             onDragOver: (e: React.DragEvent<HTMLDivElement>) => {
               e.preventDefault();
@@ -1052,8 +1066,8 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
                 <span key={i} title={`${f.check}: ${f.what}`} className="absolute top-2 h-2 rounded-full bg-red-500"
                   style={{ left: x(f.rec), width: Math.max(4, x(f.len ?? 1)) }} />
               ))}
-              <div className="pointer-events-none absolute inset-y-0 w-px bg-red-500" style={{ left: time * pps }}>
-                <div className="absolute -left-[5px] top-0 h-0 w-0 border-x-[5px] border-t-[7px] border-x-transparent border-t-red-500" />
+              <div ref={headRuler} data-playhead className="pointer-events-none absolute inset-y-0 w-px bg-red-500" style={{ left: headT * pps }}>
+                <div className="absolute -left-[7px] top-0 h-0 w-0 border-x-[7px] border-t-[10px] border-x-transparent border-t-red-500" />
               </div>
             </>
         )}>
@@ -1277,7 +1291,7 @@ export function EditTimeline({ view, time, onSeek, selected, onSelect, pins, sho
               </div>
             </div>
           )}
-          <div className="pointer-events-none absolute bottom-0 top-7 z-30 w-px bg-red-500" style={{ left: LW + time * pps }} />
+          <div ref={headLanes} className="pointer-events-none absolute bottom-0 top-7 z-30 w-px bg-red-500" style={{ left: LW + headT * pps }} />
       </TimelineFrame>
       {speedOf && (
         <SpeedBox speed={editOf[speedOf.key]?.speed ?? 1} min={50} max={200} hint="50 to 200: the shot and its voice together, what follows moves up."
