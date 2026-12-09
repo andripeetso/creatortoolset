@@ -14,7 +14,8 @@ import { openInWorkspace } from "@/lib/page-workspace";
 import { PROJECT_COLORS, projectColor, useWorkspace } from "@/lib/workspace";
 import { assetTitle, listReviewAssets, reviewApi, waitsOnYou, type ReviewAsset } from "@/lib/review";
 import { undoable } from "@/lib/undo";
-import { useSessionSummaries, type SessionSummary } from "@/lib/workshop-summary";
+import { useEverySessionSummary, useSessionSummaries, type SessionSummary } from "@/lib/workshop-summary";
+import { everyWorkspace, readIn } from "@/lib/every-workspace";
 import { ownMacLine } from "@/lib/wording";
 import { hasThisMac, useThisMac } from "@/components/settings/ThisMacSection";
 import { stopScreenExport, useScreenExport, type ScreenExportJob } from "@/lib/screen-export-jobs";
@@ -42,17 +43,23 @@ export interface TodoRow {
   asset?: string;
   /** what can be done about it (a failed edit: Retry) */
   choices?: ActivityChoice[];
+  /** the workspace it is in, when the list is every workspace's (lib/every-workspace.ts) */
+  workspace?: string;
 }
+
+/** A row of a list read in every workspace: the one workspace it is in, if just one (lib/every-workspace.ts). */
+type Ws = { workspace?: string };
+const wsOf = (x: Ws) => (x.workspace ? { workspace: x.workspace } : {});
 
 /** An edit whose last step failed (not one the person stopped), needs a key, or waits for your go: it waits on you. */
 export const editWaits = (e: EditSummary) => (e.last?.state === "failed" && !e.last.stopped) || e.last?.state === "needs_key" || e.waits === "go";
 
 /** What waits on you, from the lists the Home page already reads: videos to review, and edits whose last step failed
  *  or needs a key. Pure, so the rows can be tested without a server. */
-export function todoRows(edits: EditSummary[], assets: ReviewAsset[], canRetryEdit = true): TodoRow[] {
+export function todoRows(edits: Array<EditSummary & Ws>, assets: Array<ReviewAsset & Ws>, canRetryEdit = true): TodoRow[] {
   const review = assets
     .filter(waitsOnYou)
-    .map((a): TodoRow => ({ key: `r:${a.id}`, to: `/review/${a.id}`, text: `${assetTitle(a.name)}: needs review`, icon: "review", asset: a.id }));
+    .map((a): TodoRow => ({ key: `r:${a.id}`, to: `/review/${a.id}`, text: `${assetTitle(a.name)}: needs review`, icon: "review", asset: a.id, ...wsOf(a) }));
   const edit = edits
     .filter(editWaits)
     .map((e): TodoRow => {
@@ -65,6 +72,7 @@ export function todoRows(edits: EditSummary[], assets: ReviewAsset[], canRetryEd
         text: needsKey ? `${e.name}: needs a key` : go ? `${e.name}: waits for your go` : `${e.name}: the last step failed`,
         icon: needsKey ? "key" : go ? "review" : "failed",
         ...(retry ? { choices: retry } : {}),
+        ...wsOf(e),
       };
     });
   return [...review, ...edit];
@@ -76,14 +84,18 @@ export function withStatus(assets: ReviewAsset[], ids: string[], status: "none" 
   return assets.map((a) => (these.has(a.id) ? { ...a, approval: { status } } : a));
 }
 
-/** The two lists the Activity list and Home's badges count, from their saved copies (the same keys as Review's page), live. */
-export function useTodoLists(me: Me | null) {
+const everyReview = () => everyWorkspace(useWorkspace.getState().projects.map((p) => p.id), readIn<ReviewAsset>("/api/review"), (a) => a.id);
+
+/** The two lists the Activity list and Home's badges count, from their saved copies (the same keys as Review's page), live.
+ *  `every`: every workspace's (the Activity list), each row naming the one it is in; else the window's (Home's badges). */
+export function useTodoLists(me: Me | null, every = false) {
   const edits = useCachedLoad<EditSummary[]>(canUse(me, "editor") ? "/api/editor" : null, listEdits, { own: true });
-  const assets = useCachedLoad<ReviewAsset[]>(canUse(me, "review") ? "/api/review" : null, listReviewAssets);
+  const assets = useCachedLoad<Array<ReviewAsset & Ws>>(canUse(me, "review") ? "/api/review" : null, every ? everyReview : listReviewAssets, every ? { workspace: "*" } : undefined);
   // the edits list is every workspace's, each saying its own (EditorPage keeps them apart the same way)
   const ws = useWorkspace((s) => s.currentProjectId);
+  const many = useWorkspace((s) => s.projects.length > 1);
   return {
-    edits: byProject(edits.data ?? [], ws).here,
+    edits: every ? (edits.data ?? []).map((e) => (many && e.projectId ? { ...e, workspace: e.projectId } : e)) : byProject(edits.data ?? [], ws).here,
     assets: assets.data ?? [],
     refresh: () => void Promise.all([edits.refresh(), assets.refresh()]).catch(() => {}),
     /**
@@ -118,14 +130,18 @@ const WORK_TOPICS = ["library", "editor", "exports", "instagram", "clips", "enha
 
 /** GET /api/activity: the app's own background work and the plug-ins' rows, live: read again when a tool with running
  *  work changes (lib/sync.ts), never on a timer, this window's own writes included (a stop pressed here ends a row).
- *  An upload's progress is read again when the list opens. */
-export function useActivityRows(me: Me | null) {
-  return useCachedLoad<ActivityRow[]>(me ? "/api/activity" : null, loadActivity, { topic: WORK_TOPICS, own: true });
+ *  An upload's progress is read again when the list opens. `every`: every workspace's (the Activity list). */
+export function useActivityRows(me: Me | null, every = false) {
+  return useCachedLoad<Array<ActivityRow & Ws>>(me ? "/api/activity" : null, every ? loadEveryActivity : loadActivity, { topic: WORK_TOPICS, own: true, ...(every ? { workspace: "*" } : {}) });
 }
+
+const loadEveryActivity = () => everyWorkspace(useWorkspace.getState().projects.map((p) => p.id), readIn<ActivityRow>("/api/activity"), (r) => r.id);
 
 /** A row's action button: server POST, link, or a local action (stopping an in-window screen export, downloading a finished export). */
 export type LineChoice = ActivityChoice & {
   run?: () => void;
+  /** the workspace its row is in: the POST is made there */
+  workspace?: string;
   disabled?: boolean;
   icon?: "download" | "library";
   primary?: boolean;
@@ -171,8 +187,8 @@ const exportFmt = (j: ExportJob) => FORMAT_LABELS[j.format] ?? j.format;
  * among them, is then the person's to switch on (wording.ts ownMacLine). Pure.
  */
 export function activityLines(
-  server: ActivityRow[],
-  sessions: SessionSummary[],
+  server: Array<ActivityRow & Ws>,
+  sessions: Array<SessionSummary & Ws>,
   todo: TodoRow[],
   bridge?: Parameters<typeof ownMacLine>[1],
   screenExport?: ScreenExportJob | null,
@@ -187,7 +203,9 @@ export function activityLines(
       const own = r.mark === "waits" && r.devices ? ownMacLine({ wait: "offline", devices: r.devices }, bridge) : null;
       return own ? { ...r, state: "ready" as const, mark: "computer" as const, reason: own.reason, href: own.href } : r;
     });
-  const line = (r: ActivityRow, icon: Line["icon"]): Line => ({
+  // a row in another workspace than the window's opens there, and its buttons work there
+  const choicesIn = (choices: LineChoice[] | undefined, x: Ws) => (choices?.length ? { choices: choices.map((c) => ({ ...c, ...wsOf(x) })) } : {});
+  const line = (r: ActivityRow & Ws, icon: Line["icon"]): Line => ({
     key: r.id,
     to: r.href,
     title: r.title,
@@ -196,9 +214,10 @@ export function activityLines(
     ...(r.mark ? { mark: r.mark } : {}),
     ...(r.progress !== undefined ? { progress: r.progress } : {}),
     ...(r.reason ? { reason: r.reason } : {}),
-    ...(r.choices?.length ? { choices: r.choices } : {}),
+    ...choicesIn(r.choices, r),
+    ...wsOf(r),
   });
-  const session = (s: SessionSummary, detail: string, icon: Line["icon"]): Line => ({ key: `s:${s.id}`, to: `/workshop/sessions/${s.id}`, title: s.title, detail, icon });
+  const session = (s: SessionSummary & Ws, detail: string, icon: Line["icon"]): Line => ({ key: `s:${s.id}`, to: `/workshop/sessions/${s.id}`, title: s.title, detail, icon, ...wsOf(s) });
   const screenLine: Line[] = screenExport
     ? [{
         key: `screen-export:${screenExport.href}`,
@@ -271,7 +290,7 @@ export function activityLines(
       ...sessions.filter((s) => s.working).map((s) => session(s, "Content Workshop · writing a reply", "running")),
     ],
     waiting: [
-      ...todo.map((t): Line => ({ key: t.key, to: t.to, title: t.text, detail: "", icon: t.icon, ...(t.asset ? { asset: t.asset } : {}), ...(t.choices?.length ? { choices: t.choices } : {}) })),
+      ...todo.map((t): Line => ({ key: t.key, to: t.to, title: t.text, detail: "", icon: t.icon, ...(t.asset ? { asset: t.asset } : {}), ...choicesIn(t.choices, t), ...wsOf(t) })),
       ...failedExportLines,
       ...sessions.filter((s) => s.ready && !s.working).map((s) => session(s, "Content Workshop · new reply", "reply")),
       ...rows.filter((r) => r.state === "ready").map((r) => line(r, "key")),
@@ -380,10 +399,11 @@ const TONE: Record<Line["icon"], string> = {
 const REASON_TONE = (mark?: Line["mark"], icon?: Line["icon"]) =>
   mark === "stuck" || icon === "failed" ? "text-red-600 dark:text-red-400" : mark === "waits" ? "text-muted-foreground" : "text-amber-700 dark:text-amber-300";
 
+/** The list is every workspace's: each row names the one it is in and opens there (lib/every-workspace.ts). */
 function ActivityButton({ me, compact }: { me: Me; compact: boolean }) {
-  const { edits, assets, refresh, clear } = useTodoLists(me);
-  const server = useActivityRows(me);
-  const sessions = useSessionSummaries() ?? [];
+  const { edits, assets, refresh, clear } = useTodoLists(me, true);
+  const server = useActivityRows(me, true);
+  const sessions = useEverySessionSummary() ?? [];
   const screenExport = useScreenExport((s) => s.job);
   const { pathname } = useLocation();
   const onPhone = isPhoneHub() || isPhonePath(pathname);
@@ -698,8 +718,8 @@ function Choices({ choices, onChoice }: { choices: LineChoice[]; onChoice: (c: L
 }
 
 /** POSTs a row's choice; says so when the server refuses it. */
-export async function choose(c: ActivityChoice): Promise<void> {
+export async function choose(c: LineChoice): Promise<void> {
   if (!c.post) return;
-  const r = await fetch(c.post, { method: "POST" }).catch(() => null);
+  const r = await fetch(c.post, { method: "POST", ...(c.workspace ? { headers: { "X-CT-Workspace": c.workspace } } : {}) }).catch(() => null);
   if (!r?.ok) toast.error(((await r?.json().catch(() => null)) as { error?: string } | null)?.error ?? (c.label === "Stop" ? "Could not stop" : c.label === "Retry" ? "Could not retry" : "Could not be saved"));
 }

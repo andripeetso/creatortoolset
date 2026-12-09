@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useAuth } from "@/lib/auth";
+import { everyWorkspace } from "@/lib/every-workspace";
 import { putCached, readCached, useCachedLoad, warmCached } from "@/lib/local-cache";
 import type { PieceKind, SessionStatus } from "@/lib/workshop";
 import { useWorkspace } from "@/lib/workspace";
@@ -44,14 +45,28 @@ export function refreshSummaries(): Promise<void> {
   return warmCached(keyFor(pid), load(pid)).catch(() => {});
 }
 
+const shown = <T extends SessionSummary>(data: T[] | null, live: boolean): T[] | null =>
+  data?.map((x) => (x.ready && seenHere.has(x.id) ? { ...x, ready: false } : !live && x.working ? { ...x, working: false } : x)) ?? null;
+
 export function useSessionSummaries(): SessionSummary[] | null {
   const pid = useWorkspace((s) => s.currentProjectId);
   const { data } = useCachedLoad<SessionSummary[]>(keyFor(pid), load(pid));
   const live = fetched.has(keyFor(pid));
-  return useMemo(
-    () => data?.map((x) => (x.ready && seenHere.has(x.id) ? { ...x, ready: false } : !live && x.working ? { ...x, working: false } : x)) ?? null,
-    [data, live],
-  );
+  return useMemo(() => shown(data, live), [data, live]);
+}
+
+const EVERY = keyFor("*");
+const loadEvery = async () => {
+  const got = await everyWorkspace(useWorkspace.getState().projects.map((p) => p.id), (ws) => load(ws)(), (x) => x.id);
+  fetched.add(EVERY);
+  return got;
+};
+
+/** Every workspace's sessions, each naming its own (the Activity list: lib/every-workspace.ts). */
+export function useEverySessionSummary(): Array<SessionSummary & { workspace?: string }> | null {
+  const { data } = useCachedLoad(EVERY, loadEvery, { workspace: "*" });
+  const live = fetched.has(EVERY);
+  return useMemo(() => shown(data, live), [data, live]);
 }
 
 /** A change to the saved rows of the project you're in (they repaint everywhere at once). */
