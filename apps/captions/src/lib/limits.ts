@@ -84,7 +84,8 @@ export function claudeLimitReset(limits: LimitsIdentity[], now: number): string 
  */
 export function noticeOf(i: LimitsIdentity, customEndpoint = false): string | null {
   if (i.state === "no_login") {
-    if (i.driver !== "claude") return "No ChatGPT sign-in in this account folder.";
+    if (i.driver === "codex") return "No ChatGPT sign-in in this account folder.";
+    if (i.driver === "antigravity") return "No Antigravity sign-in on this Mac.";
     return customEndpoint
       ? "This account folder sends its requests to another address than Claude's, so it has no plan limits."
       : "No Claude sign-in in this account folder.";

@@ -175,7 +175,8 @@ function WindowBar({ w, now, driver }: { w: LimitWindow; now: number; driver: Dr
   const left = leftOf(w.usedPercent);
   const low = left <= LOW;
   const length = w.windowMs ?? KIND_MS[w.kind];
-  const pace = w.resetsAt !== undefined && length ? Math.min(100, Math.max(0, ((w.resetsAt - now) / length) * 100)) : null;
+  // a reading older than its reset says nothing about the window running now: no mark, no arrow
+  const pace = w.resetsAt !== undefined && w.resetsAt > now && length ? Math.min(100, ((w.resetsAt - now) / length) * 100) : null;
   const Trend = pace === null || left === 100 ? null : left < pace ? TrendingUp : TrendingDown;
   const tint = TINT[driver] ?? "hsl(var(--foreground))";
   const mix = (n: number) => `color-mix(in srgb, ${tint} ${n}%, transparent)`;

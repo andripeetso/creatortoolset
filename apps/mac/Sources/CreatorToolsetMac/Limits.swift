@@ -7,9 +7,9 @@ import Foundation
 /// The usage pages the CLIs read themselves (undocumented). Each takes that login's own access token; it is never refreshed here.
 let claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
 let codexUsageURL = "https://chatgpt.com/backend-api/wham/usage"
-/// Antigravity's quota summary, which its own app reads (undocumented): the daily host first, as for a Google account's
-/// sign-in (oauth-personal), whose reading it has first; the other when that one gives no answer.
-let antigravityQuotaURLs = ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"].map { $0 + "/v1internal:retrieveUserQuotaSummary" }
+/// Antigravity's quota summary, which its own app reads (undocumented), on the daily host a Google account's sign-in
+/// (oauth-personal) uses. Never the other host: it gave a used-up week as untouched, so a failure here stays an error.
+let antigravityQuotaURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 
 /// The limits at start and then this often (seconds).
 let limitsInterval = 300
@@ -282,9 +282,7 @@ private func antigravityReading(root: URL) -> LimitReading {
     let ask = try? JSONSerialization.data(withJSONObject: (login["project_id"] as? String).map { ["project": $0] } ?? [:])
     let headers = ["Authorization": "Bearer " + token, "Content-Type": "application/json",
                    "User-Agent": "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=963137146)"]
-    var reply = usageGET(antigravityQuotaURLs[0], headers: headers, body: ask)
-    if reply.status != 200 { reply = usageGET(antigravityQuotaURLs[1], headers: headers, body: ask) }
-    return finish(reply, windows: antigravityWindows)
+    return finish(usageGET(antigravityQuotaURL, headers: headers, body: ask), windows: antigravityWindows)
 }
 
 /// The identities for the limits post: each Claude and Codex folder from homeReport, and Antigravity once it is signed
