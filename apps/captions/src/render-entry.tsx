@@ -81,8 +81,9 @@ window.captionRenderer = {
     paint();
     await document.fonts.ready;
     await Promise.all(
+      // a variable font's range ("400 700") is no weight a font string takes: load it by its first
       fontFiles.map(([family, , weight]) =>
-        document.fonts.load(`${weight} 100px "${family}"`)
+        document.fonts.load(`${String(weight).split(" ")[0]} 100px "${family}"`)
       )
     );
     await nextPaint();
