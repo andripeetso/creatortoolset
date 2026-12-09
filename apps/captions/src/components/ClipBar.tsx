@@ -21,7 +21,7 @@ import {
   useStudio,
   type ClipInfo,
 } from "@/lib/store";
-import { flushPendingSave, retryClipUpload } from "@/lib/persist";
+import { flushPendingSave, noteDropped, retryClipUpload } from "@/lib/persist";
 import { fmtClock } from "@/lib/ass";
 import { BUSY_PHASES } from "@/lib/types";
 
@@ -266,7 +266,7 @@ export function ClipBar() {
     setFileDrag(false);
     setDropAt(null);
     const files = Array.from(e.dataTransfer.files ?? []);
-    if (files.length) addClips(files);
+    if (files.length) void noteDropped(files).then(() => addClips(files));
   };
   const fileDropHandlers = {
     onDragEnter: onFileDragEnter,

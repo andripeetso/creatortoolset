@@ -17,6 +17,7 @@ import {
   listDeletedSessions,
   listSessions,
   loadSession,
+  noteDropped,
   permanentlyDeleteSession,
   renameSession,
   restoreDeletedSession,
@@ -436,7 +437,7 @@ export function ImportScreen() {
       setDrag(false);
       const files = Array.from(e.dataTransfer.files ?? []);
       if (files.length)
-        void confirmDiscardUnsavedProject("Start a new project").then((yes) => yes && importFiles(files));
+        void Promise.all([confirmDiscardUnsavedProject("Start a new project"), noteDropped(files)]).then(([yes]) => yes && importFiles(files));
     },
     [importFiles],
   );

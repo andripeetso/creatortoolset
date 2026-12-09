@@ -19,6 +19,7 @@ import { onTopic, whenVisible } from "./sync";
 import { bumpCueIdCounter, type CadenceFit } from "./captions";
 import { storedStyle, storedTexts } from "./export-request";
 import { canChange, useAuth } from "./auth";
+import { droppedOnMac, macPageMarked, pathOnMac } from "./thisMac";
 import {
   deleteLocalRecoveryProject,
   listLocalRecoveryProjects,
@@ -813,6 +814,8 @@ interface UploadResp {
   srcWidth?: number;
   srcHeight?: number;
   srcFps?: number;
+  /** the clip's original is a Media Library clip (keepOnMac): nothing is uploaded for it */
+  linked?: boolean;
   error?: string;
 }
 
@@ -1387,6 +1390,56 @@ async function deleteClipRemote(
   }).catch(() => {});
 }
 
+/** Where a dropped clip's file is on this Mac, as the Mac app told at its drop (noteDropped): read by keepOnMac. */
+const macPaths = new WeakMap<File, string>();
+
+/**
+ * Asked at a drop of files on Caption Studio, before they become clips: the Mac app says where each is on this Mac (once
+ * per drop, within seconds of it), so the clip is read there instead of sent. Nothing in a browser.
+ */
+export async function noteDropped(files: File[]): Promise<void> {
+  if (!files.length || !macPageMarked()) return;
+  try {
+    const [items, { pathsInDrop }] = await Promise.all([droppedOnMac(), import("./onMac")]);
+    for (const [file, at] of pathsInDrop(files, items ?? [])) macPaths.set(file, at);
+  } catch {
+    // not told: the clip is added all the same, and uploads as before
+  }
+}
+
+/**
+ * In the Mac app a clip's file stays where it is: it joins the workspace's Media Library by that library's own rule
+ * (uploadFile: read where it is, or sent by this Mac where the library's Upload says so) and the clip is linked to it, so
+ * the page sends none of it. This Mac makes the editing copy and renders from the file itself. Null: not the Mac app, a
+ * file whose place it doesn't say (an older Mac app's pick), no library to add to, or a server from before the link:
+ * the page uploads as before.
+ */
+async function keepOnMac(projectId: string, clipId: string, file: File): Promise<UploadResp | null> {
+  if (!macPageMarked()) return null;
+  try {
+    const status = await sourceStatus(projectId, clipId);
+    if (status.linked) return status; // linked before this page was loaded again
+    const where = macPaths.get(file) ?? (await pathOnMac(file, "picked"));
+    if (!where) return null;
+    const { getAsset, listLibraries, macIndexOnly, uploadFile } = await import("./library");
+    const lib = (await listLibraries())[0];
+    if (!lib || (lib.readOnly && !lib.canAdd)) return null;
+    // kept as filmed, as a file dropped in a chat is: the captions are for this video as it is (the server decides who may)
+    const up = await uploadFile(lib.id, file, () => {}, undefined, where, { onMac: await macIndexOnly(lib), asFilmed: true });
+    const assetId = up.assetId ?? up.duplicateOf;
+    if (!assetId) return null;
+    const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/library`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ versionId: (await getAsset(lib.id, assetId)).versionId }),
+    });
+    return res.ok ? ((await res.json()) as UploadResp) : null;
+  } catch (error) {
+    console.warn("[cap-upload] not kept on this Mac; uploading:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
 async function uploadClip(clipId: string): Promise<void> {
   const s = useStudio.getState();
   const clip = s.clips.find((c) => c.id === clipId);
@@ -1395,10 +1448,6 @@ async function uploadClip(clipId: string): Promise<void> {
   if (!s.serverProjectReady) return;
   if (clip.uploadState !== "local" && clip.uploadState !== "error") return;
   const file = slot.file;
-  patchClip(clipId, {
-    uploadState: badge(CLIP_UPLOAD_MOVES, clip.uploadState, "uploading", "uploadClip"),
-    uploadError: null,
-  });
   console.log(
     `[cap-upload] clip=${clipId} begin bytes=${file.size} serverProjectReady=${s.serverProjectReady}`,
   );
@@ -1406,16 +1455,24 @@ async function uploadClip(clipId: string): Promise<void> {
     const projectId = s.projectId;
     if (!projectId) throw new Error("Project is still being created");
     await ensureRemoteClip(projectId, clip);
-    let resp: UploadResp | null = null;
-    try {
-      resp = await uploadOriginalToObjectStorage(projectId, clipId, file);
-    } catch (error) {
-      // Keep export functional during rollout or a bucket/CORS outage. The
-      // resumable app-server route is slower, but it never discards the work.
-      console.warn(
-        "[cap-upload] direct object upload unavailable; using app-server fallback:",
-        error instanceof Error ? error.message : error,
-      );
+    // kept on this Mac: the clip never says Uploading
+    let resp = await keepOnMac(projectId, clipId, file);
+    if (clipGone(clipId)) return;
+    if (!resp) {
+      patchClip(clipId, (now) => ({
+        uploadState: badge(CLIP_UPLOAD_MOVES, now.uploadState, "uploading", "uploadClip"),
+        uploadError: null,
+      }));
+      try {
+        resp = await uploadOriginalToObjectStorage(projectId, clipId, file);
+      } catch (error) {
+        // Keep export functional during rollout or a bucket/CORS outage. The
+        // resumable app-server route is slower, but it never discards the work.
+        console.warn(
+          "[cap-upload] direct object upload unavailable; using app-server fallback:",
+          error instanceof Error ? error.message : error,
+        );
+      }
     }
     resp ??= await (async () => {
       try {
@@ -1435,8 +1492,9 @@ async function uploadClip(clipId: string): Promise<void> {
     patchClip(clipId, (now) => ({
       uploadState: badge(CLIP_UPLOAD_MOVES, now.uploadState, "done", "uploadClip: stored"),
       uploadPct: 100,
+      uploadError: null,
       hasOriginal: true,
-      originalBytes: stored.originalBytes ?? file.size,
+      originalBytes: stored.originalBytes || file.size,
     }));
     void waitForProxy(projectId, clipId, clip.videoUrl, file.size);
   } catch (e) {

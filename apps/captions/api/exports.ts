@@ -311,7 +311,7 @@ function pump(): void {
 /** The task's inputs where its kind serves them (work/tasks/export.ts): the clip as a link to its original, the ASS or the frame spec beside the job. */
 const sourceLink = (id: string) => path.join(jobDir(id), "source");
 
-const inputOf = (job: Job, localSource?: { path: string; size: number }): ExportInput => ({
+const inputOf = (job: Job, localSource?: { path: string; size?: number; device?: string }): ExportInput => ({
   id: job.id,
   kind: job.kind,
   engine: job.engine,
@@ -324,7 +324,8 @@ const inputOf = (job: Job, localSource?: { path: string; size: number }): Export
   duration: job.params.duration,
   crf: job.params.crf,
   ...(job.params.coverAt !== undefined ? { coverAt: job.params.coverAt } : {}),
-  ...(localSource ? { paths: { source: localSource.path }, sizes: { source: localSource.size } } : {}),
+  ...(localSource ? { paths: { source: localSource.path }, ...(localSource.size === undefined ? {} : { sizes: { source: localSource.size } }) } : {}),
+  ...(localSource?.device ? { device: localSource.device } : {}),
 });
 
 /** If one of the owner's computers already holds the clip's Media Library original, pass its path so the worker skips downloading it. */
@@ -350,13 +351,20 @@ export async function localSourceOf(projectId: string, clipId: string, owner: st
 async function runJob(job: Job): Promise<void> {
   try {
     const { projectId, clipId } = job.params;
-    let localSource: { path: string; size: number } | undefined;
+    let localSource: { path: string; size?: number; device?: string } | undefined;
     if (job.kind === "burn") {
       const src = await ensureProjectOriginal(projectId!, clipId!, projectOriginal(projectId!, clipId));
-      if (!src) throw new Error("Source video is not on the server");
-      await rm(sourceLink(job.id), { force: true });
-      await symlink(src, sourceLink(job.id));
-      localSource = await localSourceOf(projectId!, clipId!, job.owner, src);
+      if (src) {
+        await rm(sourceLink(job.id), { force: true });
+        await symlink(src, sourceLink(job.id));
+        localSource = await localSourceOf(projectId!, clipId!, job.owner, src);
+      } else {
+        // no copy here (a clip the Mac app keeps where it is): the owner's computer that holds it renders from it there
+        const clip = await readProjectClip(projectId!, clipId!);
+        const who = job.owner ?? clip?.owner;
+        localSource = clip?.libraryVersionId && who ? heldOn(clip.libraryVersionId, who) : undefined;
+        if (!localSource) throw new Error("Source video is not on the server");
+      }
     }
     if (!jobs.has(job.id)) return; // removed while its original was fetched
     const got = await startTask<ExportInput, null>(EXPORT_TASK, job.id, job.owner ?? "", job.params.workspace ?? null, inputOf(job, localSource));

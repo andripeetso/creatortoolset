@@ -4,7 +4,7 @@ import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { waveformPeaks } from "../../../src/lib/waveform-peaks";
 import { DEVICE_AUDIO } from "../../lib/device-transcribe";
-import { env } from "../../lib/env";
+import { env, serverKind } from "../../lib/env";
 import { ffmpeg, withSignal } from "../../library/media/run";
 import { taskKind } from "../tasks";
 
@@ -40,6 +40,8 @@ taskKind<IngestInput, Probe>("caption-ingest", {
   },
   // placeTask asks with no input (tasks.ts): any computer may; the queued task itself names its computer
   can: (d, t) => !t.input?.device || d.id === t.input.device,
+  // an original only on one computer is read there; This Mac is that computer
+  canRunOnServer: (t) => !t.input?.device || serverKind() === "mac",
   async run(input, ctx) {
     let src: string;
     let fromProxy = false;

@@ -370,6 +370,8 @@ final class Shell: NSObject, ObservableObject {
             // Settings → Folders' "This Mac" on a server it isn't on yet (a press): paired, the AI left as it is
             case "pair": Task { if !self.pairedHere { try? await self.pairThisMac() }; self.syncRunners(); done(self.thisMacState()) }
             case "files": done(pickedFilesReply(self.pickedFiles, here: self.runsHere && self.server != nil))
+            // Caption Studio's clips are kept and read on this Mac on any server (src/lib/persist.ts keepOnMac), as a drop's are
+            case "picked": done(pickedFilesReply(self.pickedFiles, here: true))
             // an ask this app does not know answers as off: nothing is started
             default: done(["aiOn": false, "paired": false])
             }

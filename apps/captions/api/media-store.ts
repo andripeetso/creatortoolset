@@ -16,6 +16,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { env } from "./lib/env";
 import { versionSource } from "./library/access";
+import { heldOn } from "./library/places";
 import {
   mediaOwnerProjectId,
   originalProjectIds,
@@ -311,6 +312,7 @@ export async function projectOriginalExists(
   return (
     localPaths.some((localPath) => existsSync(localPath)) ||
     !!objectKey ||
-    (!!library && (await versionSource(library.owner, library.versionId)) !== null)
+    // on this server, or only on the owner's computer, which then renders from it there (exports.ts runJob)
+    (!!library && ((await versionSource(library.owner, library.versionId)) !== null || !!heldOn(library.versionId, library.owner)))
   );
 }

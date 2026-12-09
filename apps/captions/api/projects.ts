@@ -45,6 +45,7 @@ import { type SessionUser, bumpUsage, canSee as canAccess } from "./users";
 import { announceSoon } from "./lib/announce-soon";
 import { currentWorkspaceId, inCurrentWorkspace } from "./lib/workspace-scope";
 import { libraryDb } from "./library/db";
+import { clipsHere, versionSource } from "./library/access";
 import { heldOn } from "./library/places";
 import { mayReceive } from "./library/upload-gate";
 import { keep, startTask, taskFor, taskWaitLine, type Started } from "./work/tasks";
@@ -1319,6 +1320,35 @@ projectsApp.post("/:id/clips/draft", async (c) => {
   });
 });
 
+/*
+ * A clip whose file stays where it is (the Mac app, src/lib/persist.ts keepOnMac): the Media Library version the page
+ * added it as is its original, and no bytes come here. A version this server reads itself goes under the clip's own name
+ * (createProjectFromFile's link); one only on the owner's computer is read there, for the editing copy and for renders.
+ */
+projectsApp.post("/:id/clips/:clipId/library", async (c) => {
+  const id = c.req.param("id");
+  const clipId = c.req.param("clipId");
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => null)) as { versionId?: unknown } | null;
+  const versionId = typeof body?.versionId === "string" ? body.versionId : "";
+  // only a clip of this workspace's libraries that the account may see
+  if (!okId(clipId) || !versionId || !(await clipsHere(user.username, [versionId]))) return c.json({ error: "Not found" }, 404);
+  const clip = await withProjectWrite(id, async () => {
+    const meta = await ownedMeta(id, user);
+    const entry = meta?.clips.find((x) => x.id === clipId);
+    if (!meta || !entry) return null;
+    entry.libraryVersionId = versionId;
+    meta.updatedAt = Date.now();
+    await writeMeta(meta);
+    return entry;
+  });
+  if (!clip) return c.json({ error: "Not found" }, 404);
+  const file = existsSync(clipOriginalPath(id, clipId)) ? null : await versionSource(user.username, versionId);
+  if (file) await linkOrCopy(file, clipOriginalPath(id, clipId));
+  void buildProxyFromOriginal(id, clipId).catch((error) => console.error(`[projects] proxy ${id}/${clipId} failed:`, error));
+  return c.json({ ok: true, complete: true, linked: true, ...clipOriginalInfo(id, clipId, clip) });
+});
+
 /* remove a clip from the pool (its exports stay — they're job-bound) */
 projectsApp.delete("/:id/clips/:clipId", async (c) => {
   const id = c.req.param("id");
@@ -1582,6 +1612,8 @@ projectsApp.get("/:id/clips/:clipId/original/status", async (c) => {
     proxyReady: existsSync(clipProxyPath(id, clipId)),
     ...ingestWait(id, clipId),
     ...original,
+    // its original is a Media Library clip (the route above): nothing is uploaded for it
+    linked: !!clip.libraryVersionId,
     srcWidth: clip.srcWidth ?? 0,
     srcHeight: clip.srcHeight ?? 0,
     srcFps: clip.srcFps ?? 0,

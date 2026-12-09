@@ -154,12 +154,13 @@ async function pathAskOnMac(what: string): Promise<string | null | undefined> {
  * server can add it in place instead of taking an upload. Matched by name and size (and the time it was last changed
  * when two picked files share both). undefined in a browser, in a Mac app from before it could say (it answers every
  * unknown question with its state), on a server that is not this Mac, or when the match is not sure: then the page uploads.
+ * `ask` "picked": told on a server that is not this Mac too, for a clip this Mac keeps and reads itself (lib/persist.ts keepOnMac).
  */
-export async function pathOnMac(file: File): Promise<string | undefined> {
+export async function pathOnMac(file: File, ask: "files" | "picked" = "files"): Promise<string | undefined> {
   const bridge = thisMacBridge();
   if (!bridge) return undefined;
   try {
-    const r = ((await bridge.postMessage("files")) ?? {}) as unknown as { files?: unknown };
+    const r = ((await bridge.postMessage(ask)) ?? {}) as unknown as { files?: unknown };
     const picked = Array.isArray(r.files) ? (r.files as { path?: unknown; name?: unknown; size?: unknown; modified?: unknown }[]) : [];
     // one form of accented letters on both sides: the Mac's file names and the page's may differ (õ, ä)
     const name = file.name.normalize("NFC");

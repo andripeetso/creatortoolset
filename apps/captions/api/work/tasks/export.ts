@@ -6,7 +6,7 @@ import type { CaptionRenderSpec } from "../../../src/lib/types";
 import { createCaptionFrameRenderer } from "../../caption-frames";
 import { filterEscape, requireFontsDir } from "../../export";
 import { ffmpegCommand } from "../../ffmpeg-runtime";
-import { env } from "../../lib/env";
+import { env, serverKind } from "../../lib/env";
 import { checkRender, hasSound, pictureSeconds } from "../../library/media/probe";
 import { keepIn } from "../files";
 import { taskKind } from "../tasks";
@@ -40,6 +40,8 @@ export interface ExportInput {
   paths?: Record<string, string>;
   /** expected byte sizes for `paths` so a computer only reuses a matching local file */
   sizes?: Record<string, number>;
+  /** the one computer that has the source, when the server has no copy of it: only it may take the render */
+  device?: string;
 }
 
 /** The server's copies of a job's inputs, in its export folder: the clip as a link to the original, the ASS, the frame spec. */
@@ -208,7 +210,9 @@ const BURN_OUT = ["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movfla
 taskKind<ExportInput, null>(EXPORT_TASK, {
   serve: (t, name) => (name === "source" || name === "captions" || name === "render" ? exportInputs((t.input as ExportInput).id)[name] : undefined),
   // the browser that draws the frames comes with the Mac app (downloaded on its first export); never another computer
-  can: (d, t) => t.input.engine !== "wysiwyg" || d.report?.machine?.os === "mac",
+  can: (d, t) => (t.input.engine !== "wysiwyg" || d.report?.machine?.os === "mac") && (!t.input.device || d.id === t.input.device),
+  // a source only on one computer (exports.ts runJob) is rendered there; This Mac is that computer
+  canRunOnServer: (t) => !t.input?.device || serverKind() === "mac",
   async run(input, ctx) {
     const ac = new AbortController();
     ctx.signal.addEventListener("abort", () => ac.abort(), { once: true });
