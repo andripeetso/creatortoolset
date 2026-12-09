@@ -29,7 +29,7 @@ import { editDir, ownerOf, readDraft, readEdit, readStep, saveDraft, saveEdit, s
 import { finishedProfile, styleBlock } from "./styles";
 import { ask, onComputer } from "../work/on-computer";
 import { emptyTracks, sourceOf } from "./timeline";
-import { brollOf, hydrateSoundOnsets, librarySounds, placeSfx, sfxMoments, SFX_DB, type SfxSound } from "./sfx";
+import { hydrateSoundOnsets, librarySounds, placeSfx, sfxMoments, SFX_DB, type SfxSound } from "./sfx";
 import { buildPlanClosedManifest, draftManifestPath, writeClosedManifest } from "./symbolic";
 
 /**
@@ -1832,7 +1832,7 @@ export function planTimeline(
   plan: EditPlan,
   sources: Record<string, TimelineSource>,
   name: string,
-  sfx?: { sounds: SfxSound[]; broll: ReadonlySet<string>; style?: EditPolicy["sfxStyle"] } | null,
+  sfx?: { sounds: SfxSound[]; style?: EditPolicy["sfxStyle"] } | null,
 ): Timeline {
   const { fps, w: W, h: H } = plan;
   const tl: Timeline = { name, fps, width: W, height: H, sources: {}, tracks: emptyTracks(), markers: [], plan: { kind: plan.kind, ...(plan.texts?.length ? { texts: plan.texts } : {}) } };
@@ -1892,7 +1892,7 @@ export function planTimeline(
   }
   // sound effects (A3..A9) only when the edit's sound set is the library's and policy allows SFX; `sfx` null places none
   if (sfx && end && sfx.style !== "none") {
-    for (const p of placeSfx(sfxMoments(plan, sfx.broll, end / fps), sfx.sounds, fps, end, sfx.style ? { style: sfx.style } : undefined)) {
+    for (const p of placeSfx(sfxMoments(plan), sfx.sounds, fps, end, sfx.style ? { style: sfx.style } : undefined)) {
       tl.sources[p.sound.versionId] = p.sound;
       const tr = tl.tracks[p.track] ?? (tl.tracks[p.track] = { name: defaultTrackName(p.track), items: [] });
       tr.items.push({ src: p.sound.versionId, in: p.in ?? 0, len: p.len, rec: p.rec, gainDb: p.gainDb });
@@ -2244,7 +2244,6 @@ export async function draftPlan(edit: EditMeta, variant: string, saved: PlannedV
     edit.bundle?.sfxSet === "library" && lib && sfxStyle !== "none"
       ? {
           sounds: await hydrateSoundOnsets(lib),
-          broll: brollOf(plan.shots.flatMap((s) => ("source" in s.src ? [s.src.source] : []))),
           ...(sfxStyle ? { style: sfxStyle } : {}),
         }
       : null;

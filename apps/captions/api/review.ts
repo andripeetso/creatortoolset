@@ -5,7 +5,7 @@ import { createWriteStream, existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { jobTurn, type AuthVars } from "./auth";
+import { innerCall, jobTurn, type AuthVars } from "./auth";
 import type { Expired } from "./retention";
 import { sendFile, servedType } from "./lib/send-file";
 import {
@@ -408,6 +408,8 @@ interface Comment {
   author: string;
   /** Logged-in author. */
   user?: string;
+  /** Written by an AI's tool for `user` (an MCP tool call), not typed by the person: never read back as their instructions. */
+  ai?: true;
   /** Guest author's browser secret; never sent back out. */
   guestKey?: string;
   drawing?: Stroke[];
@@ -4140,6 +4142,7 @@ for (const base of ["/assets/:id", "/s/:token", "/p/:token/a/:id"]) {
       text,
       author,
       ...(v.user ? { user: v.user } : { guestKey: v.guestKey }),
+      ...(innerCall.getStore() ? { ai: true as const } : {}),
       ...(drawing && !parentId ? { drawing } : {}),
       ...(refs.length ? { refs } : {}),
       ...(plugins && !parentId ? { plugins } : {}),

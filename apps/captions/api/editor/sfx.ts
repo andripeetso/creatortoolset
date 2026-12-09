@@ -346,31 +346,18 @@ export async function hydrateSoundOnsets(libraryId: string): Promise<SfxSound[]>
   return librarySounds(libraryId);
 }
 
-/** The version ids among `ids` whose asset is B-roll as the library sorted it. */
-export function brollOf(ids: string[]): Set<string> {
-  if (!ids.length) return new Set();
-  const rows = libraryDb()
-    .prepare(`SELECT v.id FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.roll = 'b' AND v.id IN (${ids.map(() => "?").join(", ")})`)
-    .all(...ids) as Array<{ id: string }>;
-  return new Set(rows.map((r) => r.id));
-}
-
 /**
- * The moments a plan's sound marks: a text's pop-in, a B-roll shot's start and end, and each shot's entry (flash, whip,
- * dissolve, cut). A cut at the very start and B-roll at the start have no entry, as the timeline gives none.
+ * The moments a plan's sound marks: a text's pop-in and the entries the plan designed (flash, whip, dissolve). A plain
+ * cut and a B-roll shot get none (a sound on each made a cut sound like a game), nor does the first shot.
  */
-export function sfxMoments(plan: Pick<EditPlan, "shots" | "texts">, broll: ReadonlySet<string>, endS: number): SfxMoment[] {
+export function sfxMoments(plan: Pick<EditPlan, "shots" | "texts">): SfxMoment[] {
   const out: SfxMoment[] = [];
   for (const t of plan.texts ?? []) out.push({ at: t.at, prio: 3, types: ["pop", "click", "ding"] });
   for (const s of plan.shots) {
-    const isBroll = "source" in s.src && broll.has(s.src.source);
-    if (isBroll && s.at > 0) out.push({ at: s.at, prio: 2, types: ["whoosh", "swipe"] });
-    if (isBroll && s.at + s.dur < endS - 0.01) out.push({ at: s.at + s.dur, prio: 2, types: ["whoosh", "swipe"] });
     if (s.at <= 0) continue;
     if (s.enter === "flash") out.push({ at: s.at, prio: 4, types: ["hit"] });
     else if (s.enter === "whip") out.push({ at: s.at, prio: 3, types: ["whoosh", "swipe"] });
     else if (s.enter === "dissolve") out.push({ at: s.at, prio: 2, types: ["transition"] });
-    else if (s.enter === "cut") out.push({ at: s.at, prio: 1, types: ["transition"] });
   }
   return out;
 }

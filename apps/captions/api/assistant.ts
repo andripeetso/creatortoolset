@@ -2033,7 +2033,7 @@ export function openNotes(username: string, messages: AssistantMessage[]): strin
     const meta = readMetaSync(asset);
     if (!meta || meta.deletedAt || meta.approval?.status === "rejected" || meta.approval?.status === "approved") continue;
     const n = Math.max(0, ...meta.versions.filter((x) => !x.removed).map((x) => x.n));
-    const own = readCommentsSync(asset).filter((c) => c.version === n && !c.parentId && !c.resolved && c.user === username && c.text.trim());
+    const own = readCommentsSync(asset).filter((c) => c.version === n && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim());
     if (!own.length) continue;
     out.push(`- Draft ${n} of ${JSON.stringify(meta.name)} (/review/${asset}?v=${n}):`);
     for (const c of own.slice(0, 20)) {

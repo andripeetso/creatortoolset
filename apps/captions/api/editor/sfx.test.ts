@@ -158,17 +158,11 @@ describe("the moments a plan marks", () => {
     { at: 4, dur: 4, src: { source: "broll", inS: 0 }, enter: "whip" as const },
     { at: 8, dur: 4, src: { source: "speaker", inS: 0 }, enter: "flash" as const },
   ];
-  it("marks text pop-ins, B-roll in and out, and each shot's entry, but not the first shot's", () => {
-    const got = sfxMoments({ shots, texts: [{ at: 1, dur: 1, text: "Hi" }] }, new Set(["broll"]), 12);
-    // the text's pop; B-roll in at 4 and out at 8 (a whoosh each); the whip at 4; the flash at 8. Nothing at 0.
-    expect(got.map((m) => [m.at, m.types[0]]).sort()).toEqual([
-      [1, "pop"],
-      [4, "whoosh"],
-      [4, "whoosh"],
-      [8, "hit"],
-      [8, "whoosh"],
-    ].sort());
-    expect(got.some((m) => m.at === 0)).toBe(false);
+  it("marks text pop-ins and the entries the plan designed, never a plain cut, B-roll as such, or the first shot", () => {
+    const plain = [...shots, { at: 12, dur: 4, src: { source: "broll", inS: 0 }, enter: "cut" as const }];
+    const got = sfxMoments({ shots: plain, texts: [{ at: 1, dur: 1, text: "Hi" }] });
+    // the text's pop; the whip at 4; the flash at 8. Nothing at 0, nothing for the plain cut to B-roll at 12.
+    expect(got.map((m) => [m.at, m.types[0]])).toEqual([[1, "pop"], [4, "whoosh"], [8, "hit"]]);
   });
 });
 
@@ -190,7 +184,7 @@ describe("the timeline's sound effects", () => {
   const sounds = [sound("s_pop", "pop", 0.6), sound("s_hit", "hit", 9), sound("s_whoosh", "whoosh", 1.5)];
 
   it("places text, flash and whip sounds on A3 at their moments, each sound a source the timeline carries", () => {
-    const tl = planTimeline(plan, { game }, "Run v1", { sounds, broll: new Set() });
+    const tl = planTimeline(plan, { game }, "Run v1", { sounds });
     expect(tl.tracks.A3.items.map((i) => [i.rec, i.src, i.len, i.gainDb])).toEqual([
       [30, "s_pop", 18, SFX_DB],
       [120, "s_hit", 60, SFX_DB],
@@ -209,7 +203,7 @@ describe("the timeline's sound effects", () => {
       { ...sound("s_hit_hot", "hit", 2.0), onsetS: 0.1, activeRmsDbfs: -6, peakDbfs: -1 },
       { ...sound("s_whoosh_hot", "whoosh", 1.5), onsetS: 0.2, activeRmsDbfs: -30, peakDbfs: -18 },
     ];
-    const tl = planTimeline(earlyPlan, { game }, "Calibrated v1", { sounds: calibratedSounds, broll: new Set() });
+    const tl = planTimeline(earlyPlan, { game }, "Calibrated v1", { sounds: calibratedSounds });
     const popItem = tl.tracks.A3.items.find((i) => i.src === "s_pop_hot");
     expect(popItem).toBeDefined();
     // Moment at 0.2s with 0.5s onset cannot shift before t=0 -> trimmed via item.in > 0
@@ -227,7 +221,7 @@ describe("the timeline's sound effects", () => {
 
   it("carries A3 into OTIO (Resolve) and FCPXML (Final Cut), which the notice does not list as a gap", async () => {
     const { toFcpxml } = await import("./fcpxml");
-    const tl = planTimeline(plan, { game }, "Run v1", { sounds, broll: new Set() });
+    const tl = planTimeline(plan, { game }, "Run v1", { sounds });
     const files = { game: "/tiny/game.mp4", s_pop: "/tiny/sfx-pop.wav", s_hit: "/tiny/sfx-hit.wav", s_whoosh: "/tiny/sfx-whoosh.wav" };
     expect(JSON.stringify(toOtio(tl, files))).toContain("sfx-whoosh.wav");
     expect(toFcpxml(tl, files)).toContain("sfx-whoosh.wav");

@@ -109,7 +109,11 @@ describe("review", () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     await app.request(`/assets/${asset.id}/v/3`, patch({ captioned: true, madeFrom: 1 }));
-    await app.request(`/assets/${asset.id}/comments`, json({ version: 2, t: 0, text: "Round 2 note" }));
+    const typed = await read(app.request(`/assets/${asset.id}/comments`, json({ version: 2, t: 0, text: "Round 2 note" })));
+    // a comment an AI's tool writes for the account is marked, so it is never read back as the person's own instruction
+    const { innerCall } = await import("./auth");
+    const byTool = await read(innerCall.run({ username: "owner" } as never, () => app.request(`/assets/${asset.id}/comments`, json({ version: 2, text: "AI note" }))));
+    expect([typed.ai, byTool.ai, byTool.mine]).toEqual([undefined, true, true]);
 
     const cleared = await read(app.request(`/assets/${asset.id}/v/3/clear-earlier`, { method: "POST" }));
     expect(cleared.asset.versions.map((v: { removed: boolean }) => v.removed)).toEqual([false, true, false]);
