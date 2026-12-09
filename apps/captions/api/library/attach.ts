@@ -73,7 +73,7 @@ export function transcriptExcerpt(segments: { start: number; text: string }[], m
 
 export interface ClipContext {
   title: string;
-  description?: { text: string; source: "user" | "ai" };
+  description?: { text: string; source: "user" | "ai"; ai?: string };
   transcript?: string;
   /** the thumbnail, base64 JPEG */
   thumb?: string;
@@ -84,16 +84,18 @@ export async function clipContext(username: string, ref: Pick<LibraryRef, "asset
   const row = await readable(username, ref.assetId, ref.versionId);
   if (!row) return null;
   const db = libraryDb();
-  // the author's own description wins over the AI's
+  // the author's own description first, the AI's with it
   const description = db
-    .prepare("SELECT text, source FROM descriptions WHERE version_id = ? ORDER BY source = 'user' DESC LIMIT 1")
-    .get(ref.versionId) as ClipContext["description"] | undefined;
+    .prepare(
+      "SELECT text, source, (SELECT o.text FROM descriptions o WHERE o.version_id = d.version_id AND o.source = 'ai' AND d.source = 'user') AS ai FROM descriptions d WHERE version_id = ? ORDER BY source = 'user' DESC LIMIT 1",
+    )
+    .get(ref.versionId) as (NonNullable<ClipContext["description"]> & { ai: string | null }) | undefined;
   const segments = segmentsOf(db, ref.versionId);
   const key = (db.prepare("SELECT storage_key FROM derivatives WHERE version_id = ? AND kind = 'thumb'").get(ref.versionId) as { storage_key: string | null } | undefined)?.storage_key;
   const thumb = key ? await blobs.localCopy(key).then((f) => readFile(f), () => null) : null;
   return {
     title: row.title,
-    ...(description ? { description: { text: description.text, source: description.source } } : {}),
+    ...(description ? { description: { text: description.text, source: description.source, ...(description.ai ? { ai: description.ai } : {}) } } : {}),
     ...(segments.length ? { transcript: transcriptExcerpt(segments) } : {}),
     ...(thumb ? { thumb: thumb.toString("base64") } : {}),
   };

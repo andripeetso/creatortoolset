@@ -3764,7 +3764,7 @@ async function describeFinalsStandalone(
     if (matchingEdit?.script?.trim()) blockParts.push(`Script:\n${matchingEdit.script.trim()}`);
     if (matchingEdit?.brief?.trim()) blockParts.push(`Brief:\n${matchingEdit.brief.trim()}`);
     if (clip?.transcript?.trim()) blockParts.push(`Transcript:\n${clip.transcript.trim()}`);
-    if (clip?.description?.text?.trim()) blockParts.push(`Video description:\n${clip.description.text.trim()}`);
+    if (clip?.description?.text?.trim()) blockParts.push(`Video description:\n${[clip.description.text, clip.description.ai].filter(Boolean).join("\n").trim()}`);
     const bodyText = blockParts.join("\n\n") || `Final piece "${piece.label}" (${item.label ?? item.title ?? "version"}).`;
     const synthetic = newDocument("finals-temp", "finals-temp", kind, piece.label);
     synthetic.blocks = [{ id: "b1", text: bodyText, author: "user", at: Date.now() }];

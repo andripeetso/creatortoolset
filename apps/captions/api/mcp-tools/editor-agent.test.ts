@@ -256,6 +256,20 @@ describe("the sound effects, the cut's card, the new clips", () => {
     expect(out.hits.map((h) => h.add.key)).toEqual(["V2:new1", "V2:new2"]);
   });
 
+  it("broll_search says what each clip shows, when it was shot, where the phrase matched and its shots, and that search by meaning failed", async () => {
+    const { ctx } = fakeCtx(() => ({
+      hits: [
+        { id: "clip_a", title: "IMG_0001", seconds: 40, size: "1x1", fps, clean: [], shows: "Harbour.\nBoats leave at dawn.", shot: "2026-05-01", at: 12.345, shots: [[0, 8, "A quay"], [8, 65, "Boats leave"]] },
+        { id: "clip_b", title: "IMG_0002", seconds: 5, size: "1x1", fps, clean: [] },
+      ],
+      note: "search by meaning did not run (no credits): clips were matched by their words alone",
+    }));
+    const out = (await handler("broll_search")({ edit: EDIT, query: "harbour" }, ctx)) as { hits: Record<string, unknown>[]; note: string };
+    expect(out.hits[0]).toMatchObject({ shows: "Harbour.\nBoats leave at dawn.", shot: "2026-05-01", match_s: 12.35, shots: ["0:00.00–0:08.00 A quay", "0:08.00–1:05.00 Boats leave"] });
+    expect(Object.keys(out.hits[1]!)).not.toEqual(expect.arrayContaining(["shows", "shot", "match_s", "shots"]));
+    expect(out.note).toMatch(/^Note: search by meaning did not run \(no credits\)/);
+  });
+
   it("clamps sfx_add near the end of the cut and supports render: false staging without a running card", async () => {
     const tl = timeline({ V1: [item("V1", 0, 300, "Hello there")] }, { ver_speaker: { name: "Speaker", fps, dur: 300 } });
     const { ctx, calls } = cutOf((path, method) => {

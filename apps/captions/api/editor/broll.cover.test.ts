@@ -260,6 +260,8 @@ describe("AI Editor: an edit of a voice with no picture", () => {
       });
       expect(fb.rank("blue mat")[0]).toBe("ver_mat");
       expect(fb.startAt("blue mat", "ver_mat")).toBeUndefined();
+      // and says so, with what the service answered: the ranking went by words alone
+      expect(fb.note).toBe("search by meaning did not run (network down): clips were matched by their words alone");
     } finally {
       dropMyKeys("mem-a");
     }

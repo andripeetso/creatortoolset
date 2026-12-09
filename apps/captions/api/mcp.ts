@@ -1369,12 +1369,16 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       // the second they are said at) and, where it is on, clips close in meaning. It answers its best hits, one per matching
       // moment; since and version ids are the list's own, so those still go to the list.
       const moments = new Map<string, Array<{ at: string; text: string }>>();
+      let unmeant = "";
       let page: { items: Args[] };
       if (main) page = { items: [] };
       else if (a.q && !a.since && !versions.length) {
         const ask = new URLSearchParams({ q: String(a.q) });
         for (const k of ["kind", "roll", "collectionId"]) if (q.get(k)) ask.set(k, q.get(k)!);
-        const hits = await json<Array<{ asset: Args; seconds?: number; snippet?: string }>>(`/api/library/${lib}/search?${ask}`);
+        const res = await api(`/api/library/${lib}/search?${ask}`);
+        const hits = (await res.json()) as Array<{ asset: Args; seconds?: number; snippet?: string }>;
+        const why = res.headers.get("X-Search-Meaning-Why");
+        if (why) unmeant = `Search by meaning did not run (${decodeURIComponent(why)}): these are matches by words and by picture only.`;
         const byClip = new Map<string, Args>();
         for (const h of hits) {
           const id = String(h.asset.id);
@@ -1399,7 +1403,8 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
         return {
           ...pick(f, ["id", "versionId", "title", "kind", "roll", "state", "durationS", "tags"]),
           ...(probe ? { probe } : {}),
-          ...(f.description ? { description: String((f.description as Args).text).slice(0, 300) } : {}),
+          // the person's line, then the AI's own where theirs shows over it
+          ...(f.description ? { description: [(f.description as Args).text, (f.description as Args).ai].filter(Boolean).join(" ").slice(0, 600) } : {}),
           ...(f.capturedAt ? { captured: when(f.capturedAt) } : {}),
           ...(moments.has(String(f.id)) ? { said: moments.get(String(f.id)) } : {}),
           ...(source ? { source } : {}),
@@ -1408,7 +1413,7 @@ function tools(call: Call, auth: Headers, origin: string, user: SessionUser, sur
       const files = page.items.map((f) => hit(f, others.length ? "Library" : undefined));
       const named = (label: string) => (main ? undefined : label);
       // a filter a source could not take is said, never dropped in silence
-      const notes: string[] = [];
+      const notes: string[] = unmeant ? [unmeant] : [];
       if (others.length && !asked.length) notes.push(`A folder and version ids are the Library's own: ${others.map((s) => s.label).join(", ")} not searched.`);
       const found = await Promise.all(asked.map((s) => sourceCards(lib, s.id, a.q, by)));
       for (const [i, s] of asked.entries()) {

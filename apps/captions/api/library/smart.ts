@@ -12,7 +12,7 @@ import { parseJsonObject } from "../lib/instagram/vision";
 import { keyFor } from "../my-keys";
 import type { SessionUser } from "../users";
 import { blobs, libraryDb } from "./db";
-import { FINISHED } from "./query";
+import { FINISHED, KNOWN } from "./query";
 import { ancestorRoll, fileRoll, unfileAssetsRoll } from "./roll";
 
 /**
@@ -71,7 +71,7 @@ export const canJudge = (who: Who): boolean => !!keyFor(who, "TYPESAFE_API_KEY")
 
 const CLIP = `SELECT a.id, v.id AS version, a.title, a.kind,
     (SELECT d.kind FROM descriptions d WHERE d.version_id = v.id AND d.source = 'ai') AS what,
-    (SELECT d.text FROM descriptions d WHERE d.version_id = v.id ORDER BY d.source = 'user' DESC LIMIT 1) AS description,
+    ${KNOWN("v.id")} AS description,
     (SELECT group_concat(t.tag, ', ') FROM asset_tags t WHERE t.asset_id = a.id) AS tags,
     json_extract(v.probe, '$.duration') AS duration, json_extract(v.probe, '$.width') AS width, json_extract(v.probe, '$.height') AS height,
     json_extract(v.probe, '$.rotation') AS rotation, json_extract(v.probe, '$.turn') AS turn

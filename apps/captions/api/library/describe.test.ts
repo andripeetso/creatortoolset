@@ -25,7 +25,7 @@ const { searchApp } = await import("./search");
 const { indexAsset, buildAssetQuery, pageOf } = await import("./query");
 const { enqueueJob } = await import("./jobs");
 const { tick } = await import("./worker");
-const { DESCRIBE_VERSION, describePrompt, describeVersion, parseDescribe, refreshDescription, saveDescribed, tagsOf, workspaceOf } = await import("./describe");
+const { cutStills, DESCRIBE_VERSION, describePrompt, describeVersion, parseDescribe, refreshDescription, saveDescribed, tagsOf, workspaceOf } = await import("./describe");
 const { stampOf } = await import("../lib/workshop/context");
 const { storeLines, storeStretches } = await import("./stretches");
 const { saveTranscript } = await import("./transcribe");
@@ -297,6 +297,17 @@ describe("a description written under another workspace context", () => {
   });
 });
 
+describe("the stills a description shows the AI", () => {
+  it("a photo gives its one picture, a clip four", async () => {
+    const photo = path.join(dir, "photo.jpg");
+    execFileSync(ffmpegCommand(), ["-hide_banner", "-loglevel", "error", "-y", "-i", clip, "-frames:v", "1", photo]);
+    const size = (f: string) => execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", f]).toString().trim();
+    const one = await cutStills(photo, 0.04, 0, mkdtempSync(path.join(dir, "stills-")));
+    expect(one.map(size)).toEqual(["512,384"]);
+    expect(await cutStills(clip, 2, 0, mkdtempSync(path.join(dir, "stills-")))).toHaveLength(4);
+  });
+});
+
 describe("a clip filmed on its side", () => {
   it("a phone's own rotation tag gives the card the shape it is watched in", async () => {
     const v = await seed("ast-rot-0001");
@@ -344,7 +355,7 @@ describe("a human description", () => {
     const v = await seed("ast-human-01", "local", "x");
     expect((await call("local", "/api/library/lib_a/assets/ast-human-01", "PATCH", { description: "Our best cartwheel take" })).status).toBe(200);
     saveDescribed(libraryDb(), v, { description: "A person turns sideways.", tags: ["cartwheel"] }, "test");
-    expect(card("ast-human-01").description).toEqual({ source: "user", text: "Our best cartwheel take" });
+    expect(card("ast-human-01").description).toEqual({ source: "user", text: "Our best cartwheel take", ai: "A person turns sideways." });
     const row = libraryDb().prepare("SELECT description FROM search_assets WHERE asset_id = 'ast-human-01'").get() as { description: string };
     expect(row.description).toBe("Our best cartwheel take\nA person turns sideways."); // search reads both; the card shows the person's
     // removed: the AI's shows again

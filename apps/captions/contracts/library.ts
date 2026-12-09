@@ -60,7 +60,8 @@ export interface AssetCard {
   thumbUrl?: string; // /api/library/media/<versionId>/thumb
   tags: string[]; // user and ai, with `aiTags` marking the AI ones
   aiTags: string[];
-  description?: { text: string; source: "user" | "ai" };
+  /** `ai`: the AI's own description, when the person's shows over it (what the assistant and the steps of an edit also read) */
+  description?: { text: string; source: "user" | "ai"; ai?: string };
   state: VersionState;
   capturedAt?: number;
   /** when it came into the library (the list's Date added) */

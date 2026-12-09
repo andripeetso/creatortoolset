@@ -94,6 +94,9 @@ export function embedRoute(actor: string | null): EmbedRoute {
   throw new NeedsKey(k.missing);
 }
 
+/** Why a search by meaning could not run, as its service said it, in one line: said to whoever searched, never dropped in silence. */
+export const whyNoMeaning = (e: unknown): string => (e instanceof Error ? e.message : String(e)).replace(/\s+/g, " ").trim().slice(0, 200);
+
 /** The model `actor`'s vectors are made with now, or null when they have no route. */
 export const modelFor = (actor: string | null): string | null => {
   try {

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { openLibraryDb } from "./db";
-import { buildAssetQuery, ftsQuery, indexAsset, pageOf, parseSearch, type CardRow } from "./query";
+import { buildAssetQuery, ftsQuery, indexAsset, knownOf, pageOf, parseSearch, type CardRow } from "./query";
 
 // Seeded in memory: three assets in one library, one in another, one tagged.
 function seed(): DatabaseSync {
@@ -41,6 +41,20 @@ const ids = (p: { items: { id: string }[] }) => p.items.map((a) => a.id);
 describe("library asset query", () => {
   it("lists only the library's assets, newest first", () => {
     expect(ids(page(seed(), "lib_a"))).toEqual(["a3", "a2", "a1"]);
+  });
+
+  it("a card shows the person's description and carries the AI's with it; the AI's alone shows as the AI's", () => {
+    const db = seed();
+    const say = (v: string, source: string, text: string) => db.prepare("INSERT INTO descriptions (version_id, source, text, provider, created_at) VALUES (?, ?, ?, NULL, 1)").run(v, source, text);
+    say("v_a1", "user", "Warm-up.");
+    say("v_a1", "ai", "A child cartwheels across the mat.");
+    say("v_a2", "ai", "A kitchen, seen from the door.");
+    const cards = Object.fromEntries(page(db, "lib_a").items.map((a) => [a.id, a.description]));
+    expect(cards.a1).toEqual({ source: "user", text: "Warm-up.", ai: "A child cartwheels across the mat." });
+    expect(cards.a2).toEqual({ source: "ai", text: "A kitchen, seen from the door." });
+    expect(cards.a3).toBeUndefined();
+    expect(knownOf(db, "v_a1")).toBe("Warm-up.\nA child cartwheels across the mat.");
+    expect(knownOf(db, "v_a3")).toBe("");
   });
 
   it("narrows to vertical or horizontal clips as shown, after the file's rotation and the library's turn", () => {

@@ -27,7 +27,8 @@ import { emptyTracks, NATURAL_CUT, sourceOf } from "./timeline";
 import { lineTakes } from "./takes";
 import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { ensureLibrary, homeOf } from "../library/access";
-import { buildAssetQuery } from "../library/query";
+import { buildAssetQuery, knownOf } from "../library/query";
+import { stretchesOf } from "../library/stretches";
 import { readerOf } from "../library/reader";
 import { assetRef, canSee } from "../library/sources";
 import { ensureLibraryProxies } from "../library/places";
@@ -2077,16 +2078,35 @@ editorApp.get("/:id/broll/search", async (c) => {
       if (visible.length && rowsWorkspace(ownerOf(r.e), visible) === r.e.workspaceId) rows = visible;
     }
   }
-  const { rank } = await buildBrollRanker(rows, r.user, [q]);
+  const { rank, startAt, note } = await buildBrollRanker(rows, r.user, [q]);
   const quality = kind === "video" ? loadBrollQuality(rows) : new Map<string, { good?: [number, number][] }>();
   const byId = new Map(rows.map((x) => [x.id, x]));
   const hits = rank(q).slice(0, n).flatMap((id) => {
     const row = byId.get(id);
     if (!row) return [];
     const p = row.probe ? (JSON.parse(row.probe) as ProbeSummary) : null;
-    return [{ id, title: row.title, kind, seconds: p ? Number((p.duration || 0).toFixed(2)) : 0, size: p && p.width && p.height ? `${p.width}x${p.height}` : "", fps: p?.fps || 0, clean: quality.get(id)?.good ?? [] }];
+    // what the library knows of the clip, so it is chosen for what it shows, not for its name: its descriptions, the
+    // day it was shot, the second the phrase matched at, and its shots each with its line
+    const shows = knownOf(libraryDb(), id);
+    const at = startAt(q, id);
+    const shots = stretchesOf(libraryDb(), id).filter((s) => s.text).map((s) => [Number(s.a.toFixed(2)), Number(s.b.toFixed(2)), s.text] as const);
+    return [
+      {
+        id,
+        title: row.title,
+        kind,
+        seconds: p ? Number((p.duration || 0).toFixed(2)) : 0,
+        size: p && p.width && p.height ? `${p.width}x${p.height}` : "",
+        fps: p?.fps || 0,
+        clean: quality.get(id)?.good ?? [],
+        ...(shows ? { shows } : {}),
+        ...(p?.capturedAt ? { shot: new Date(p.capturedAt).toISOString().slice(0, 10) } : {}),
+        ...(at !== undefined ? { at } : {}),
+        ...(shots.length ? { shots } : {}),
+      },
+    ];
   });
-  return c.json({ hits });
+  return c.json({ hits, ...(note ? { note } : {}) });
 });
 
 /** The AI's answers to Review's comments on a version (review.ts answerComments; the chat's revise turn). */

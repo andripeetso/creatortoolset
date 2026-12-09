@@ -1139,6 +1139,7 @@ function DescriptionBox({
           {asset.description.text}
         </p>
       )}
+      {asset.description?.ai && <p className="leading-relaxed text-zinc-400">{asset.description.ai}</p>}
       {!readOnly && (
         <div className="-ml-2 flex flex-wrap items-center">
           <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-zinc-500" onClick={() => setText(mine)}>

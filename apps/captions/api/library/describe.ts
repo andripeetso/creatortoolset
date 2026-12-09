@@ -313,7 +313,8 @@ export async function cutStills(src: string, duration: number, turn: number, dir
   for (const t of frameTimes(duration)) {
     const file = path.join(dir, `describe-${randomUUID()}.jpg`);
     into.push(file);
-    await ffmpegTo(file, ["-ss", String(t), "-i", src, "-frames:v", "1", "-vf", turned(turn, "scale=512:-2"), "-q:v", "4"]);
+    // no seek to the start: asked for second 0, FFmpeg hands back none of a photo's one frame
+    await ffmpegTo(file, [...(t > 0 ? ["-ss", String(t)] : []), "-i", src, "-frames:v", "1", "-vf", turned(turn, "scale=512:-2"), "-q:v", "4"]);
   }
   return into;
 }

@@ -4,7 +4,7 @@ import { SFX_TYPES } from "../../contracts/sfx";
 import { serverKind } from "../lib/env";
 import { blobs, libraryDb } from "../library/db";
 import { runMediaBuffer } from "../library/media/run";
-import { FINISHED, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
+import { FINISHED, KNOWN, parseProbeMeta, probeMetaForVersions, type ProbeMeta } from "../library/query";
 import { readerOf } from "../library/reader";
 import { mediaFile, serveGate } from "../library/routes";
 import { FILE_DATE } from "../library/shoots";
@@ -66,7 +66,10 @@ const clip = (ctx: ToolContext, lib: string, id: string, method = "GET", body?: 
         : "This clip is from a source a plug-in adds: it is changed where that source keeps it, not here.",
     );
   });
-const shown = (d: Partial<AssetDetail>) => (d.description?.text ? { description: d.description.text, description_by: d.description.source === "user" ? "the user" : "AI" } : {});
+const shown = (d: Partial<AssetDetail>) =>
+  d.description?.text
+    ? { description: d.description.text, description_by: d.description.source === "user" ? "the user" : "AI", ...(d.description.ai ? { ai_description: d.description.ai } : {}) }
+    : {};
 const appLink = (lib: string, id: string) => `/library?library=${enc(lib)}&asset=${enc(id)}`;
 
 /** Seconds formatted as `mm:ss` (e.g. `00:04`, `65:12`). */
@@ -346,7 +349,7 @@ export const libraryTools: ToolModule = {
           `SELECT v.id AS version_id, a.id AS asset_id, a.library_id, a.title, a.kind,
                   CASE WHEN ${FINISHED} THEN NULL ELSE a.roll END AS roll,
                   v.state, v.probe, v.bytes, ${FILE_DATE} AS filmed_at,
-                  (SELECT text FROM descriptions dd WHERE dd.version_id = v.id ORDER BY dd.source = 'user' DESC LIMIT 1) AS description,
+                  ${KNOWN("v.id")} AS description,
                   (SELECT group_concat(tag, char(31)) FROM asset_tags t WHERE t.asset_id = a.id) AS tags
            FROM asset_versions v
            JOIN assets a ON a.id = v.asset_id

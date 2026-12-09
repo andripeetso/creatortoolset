@@ -54,9 +54,13 @@ export function KNOWN(version: string): string {
   return `(SELECT group_concat(text, char(10)) FROM (SELECT text FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC))`;
 }
 
-/** The description people see: a human's wins over the AI's. `source || char(31) || text`, split by toCard. */
+/** Everything written about one version's picture (KNOWN), read by id. */
+export const knownOf = (db: DatabaseSync, versionId: string): string => (db.prepare(`SELECT ${KNOWN("?")} AS text`).get(versionId) as { text: string | null }).text ?? "";
+
+/** The description people see: a human's wins over the AI's, which then follows it. `source || char(31) || text [|| char(31) || the AI's]`, split by toCard. */
 function SHOWN(version: string): string {
-  return `(SELECT source || char(31) || text FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC LIMIT 1)`;
+  return `(SELECT source || char(31) || text || IFNULL(char(31) || (SELECT o.text FROM descriptions o WHERE o.version_id = dd.version_id AND o.source = 'ai' AND dd.source = 'user'), '')
+    FROM descriptions dd WHERE dd.version_id = ${version} ORDER BY dd.source = 'user' DESC LIMIT 1)`;
 }
 
 /**
@@ -405,8 +409,8 @@ export function toCard(r: CardRow): AssetCard {
 }
 
 const describedAs = (s: string): NonNullable<AssetCard["description"]> => {
-  const i = s.indexOf("\x1f");
-  return { source: s.slice(0, i) === "user" ? "user" : "ai", text: s.slice(i + 1) };
+  const [source, text = "", ai] = s.split("\x1f");
+  return { source: source === "user" ? "user" : "ai", text, ...(ai ? { ai } : {}) };
 };
 
 /**

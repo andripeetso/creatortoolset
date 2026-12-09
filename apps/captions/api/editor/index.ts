@@ -10,6 +10,7 @@ import { ffmpegCommand } from "../ffmpeg-runtime";
 import { deviceStatus } from "../lib/device-transcribe";
 import { env } from "../lib/env";
 import { libraryDb } from "../library/db";
+import { knownOf } from "../library/query";
 import { whoFor } from "../library/describe";
 import { ffmpegSlot, writeJsonAtomic } from "../library/media/run";
 import { stampOf } from "../lib/workshop/context";
@@ -251,10 +252,10 @@ export async function indexSources(edit: IndexEdit, signal: AbortSignal, now = D
     const lookLevel = level ?? "standard";
     // still images are first-class visual sources with unbounded duration (dur: 0) and a neutral static_shot entry
     if (isStill) {
-      const desc = (db.prepare("SELECT text FROM descriptions WHERE version_id = ? ORDER BY source = 'user' DESC LIMIT 1").get(id) as { text: string } | undefined)?.text;
+      const desc = knownOf(db, id);
       const stillShots: IndexShot[] = described
         ? lines.map((l) => lineShot(l, []))
-        : [{ a: 0, b: 0, motion: 0, tags: ["static_shot"], ...(desc ? { desc: desc.slice(0, 200) } : {}) }];
+        : [{ a: 0, b: 0, motion: 0, tags: ["static_shot"], ...(desc ? { desc: desc.slice(0, 600) } : {}) }];
       const capturedAt = typeof probe.capturedAt === "number" && Number.isFinite(probe.capturedAt) ? probe.capturedAt : undefined;
       sources.push({
         id,
@@ -533,8 +534,7 @@ export async function describeShots(
   const route = aiFor(who, "editor", LABEL);
   if (route.off) throw new NeedsKey(route.off);
   const db = libraryDb();
-  const libraryWords = (id: string) =>
-    (db.prepare("SELECT text FROM descriptions WHERE version_id = ? ORDER BY source = 'user' DESC LIMIT 1").get(id) as { text: string } | undefined)?.text;
+  const libraryWords = (id: string) => knownOf(db, id);
   const sources = index.sources.map((s) => ({ ...s, shots: s.shots.map((x) => ({ ...x })) }));
   // every source with a picture has its timeline: the plan reads what happens across the footage there, no story is asked for
   if (sources.filter((s) => s.w > 0 && s.shots.length).every((s) => s.timeline?.length)) ai = { ...ai, story: false };
@@ -572,7 +572,7 @@ export async function describeShots(
     }
     const known = libraryWords(s.id);
     if (s.shots.length === 1 && known) {
-      s.shots[0]!.desc = known.slice(0, 200);
+      s.shots[0]!.desc = known.slice(0, 600);
       await keep(s, stamp);
       continue;
     }
@@ -606,7 +606,7 @@ export async function describeShots(
         for (const t of sh.tiles) t.n = ++n;
         const known = libraryWords(s.id);
         lines.push(
-          `Picture ${k + 1}: from “${s.title}”${known ? ` (the library describes it as: ${known.slice(0, 400)})` : ""}. Its tiles, left to right, top to bottom, are shots ` +
+          `Picture ${k + 1}: from “${s.title}”${known ? ` (the library describes it as: ${known.slice(0, 600)})` : ""}. Its tiles, left to right, top to bottom, are shots ` +
             sh.tiles.map((t) => `${t.n} (${clock(s.shots[t.shot]!.a)}–${clock(s.shots[t.shot]!.b)})`).join(", "),
         );
       }

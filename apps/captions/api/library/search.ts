@@ -19,7 +19,7 @@ import { deviceStatus } from "../lib/device-transcribe";
 import { libraryRole, mayWrite, versionSource } from "./access";
 import { libraryDb, librarySetting } from "./db";
 import { refreshDescription } from "./describe";
-import { canEmbed, hitKey, meaningGettingReady, rrf, semanticHits } from "./embed";
+import { canEmbed, hitKey, meaningGettingReady, rrf, semanticHits, whyNoMeaning } from "./embed";
 import { pictureHits } from "./pictures";
 import { enqueueJob, prepareFirst } from "./jobs";
 import { CARD, FINISHED, ftsQuery, indexAsset, markHere, parseSearch, rollClause, toCard, type CardRow } from "./query";
@@ -29,7 +29,7 @@ import { assetRef, canSee, facetClauses, libraryGatedByPlugin } from "./sources"
 import { segmentsOf } from "./transcribe";
 import { ratedLine } from "./look";
 import { lookable } from "./shots";
-import { originalOf } from "./blur-mirror";
+import { ON_ORIGINAL, originalOf } from "./blur-mirror";
 import { askedWatch, canWatch, timelineOf } from "./timeline";
 import { MAX_SIGNAL_FRAMES, parseSignal, setUserLine, storeLines, stretchesOf, takeSignal, type StretchLine } from "./stretches";
 
@@ -172,16 +172,19 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
   const collections = db()
     .prepare("SELECT c.id, c.name FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE i.asset_id = ? ORDER BY c.name")
     .all(assetId) as { id: string; name: string }[];
-  const jobs = (
-    db().prepare("SELECT kind, state, error FROM jobs WHERE version_id = ? ORDER BY id").all(row.version_id) as {
-      kind: string;
-      state: AssetDetail["jobs"][number]["state"];
-      error: string | null;
-    }[]
-  ).map((j) => {
+  // a blurred copy's analysis runs on its original (blur-mirror.ts): that job is the clip's, with its state and why it failed
+  const original = originalOf(db(), row.version_id);
+  const jobRows = db().prepare("SELECT kind, state, error, version_id FROM jobs WHERE version_id IN (?, ?) ORDER BY id").all(row.version_id, original ?? row.version_id) as {
+    kind: string;
+    state: AssetDetail["jobs"][number]["state"];
+    error: string | null;
+    version_id: string;
+  }[];
+  const onOriginal = new Set(jobRows.filter((j) => j.version_id === original && ON_ORIGINAL.has(j.kind)).map((j) => j.kind));
+  const jobs = jobRows.filter((j) => (onOriginal.has(j.kind) ? j.version_id === original : j.version_id === row.version_id)).map((j) => {
     // a transcript or a search entry being made on this computer says what it is doing (a model's first download, listening)
     const status = j.kind === "transcribe" ? deviceStatus : j.kind === "embed" ? deviceEmbedStatus : null;
-    const error = status && j.state === "running" ? status(row.version_id) : j.error;
+    const error = status && j.state === "running" ? status(j.version_id) : j.error;
     return { kind: j.kind, state: j.state, ...(error ? { error } : {}) };
   });
   const t = db().prepare("SELECT provider FROM transcripts WHERE version_id = ?").get(row.version_id) as { provider: string } | undefined;
@@ -205,7 +208,8 @@ export function assetDetail(libraryId: string, assetId: string, user?: Pick<Sess
 // close in meaning when semantic search is on, and the shots whose picture matches when search by picture is (pictures.ts,
 // each opening at its shot; a search not in English matches pictures by its English line). Hits the viewer may not see
 // are left out. While search by meaning is still getting ready (its model fetched the first time), the hits are by words
-// and X-Search-Meaning says getting-ready; X-Search-Pictures says pending while the English line is being written.
+// and X-Search-Meaning says getting-ready (failed, with X-Search-Meaning-Why, when its service refused the search);
+// X-Search-Pictures says pending while the English line is being written.
 searchApp.get("/:id/search", async (c) => {
   const user = c.get("user");
   const libraryId = c.req.param("id");
@@ -218,13 +222,16 @@ searchApp.get("/:id/search", async (c) => {
   // footage only, by text and by meaning (query.ts FINISHED); narrow roll in SQL so the other roll never crowds out top hits
   const where = [...searchClauses(query), ...(roll ? [rollClause(libraryId, roll)] : [{ sql: `NOT ${FINISHED}`, params: [] }])];
   const text = searchLibrary(libraryId, q, LIMIT, where);
+  let failed: string | undefined;
   const [meaning, pictured] = await Promise.all([
-    semanticHits(libraryId, q, user.username, where).catch(() => null),
+    semanticHits(libraryId, q, user.username, where).catch((e) => ((failed = whyNoMeaning(e)), null)),
     pictureHits(libraryId, q, user.username, where).catch(() => ({ hits: null, pending: undefined })),
   ]);
   const more = [meaning, pictured.hits].filter((h): h is SearchHit[] => !!h);
   const hits = more.length ? rrf([text, ...more], hitKey).slice(0, 2 * LIMIT) : text;
   if (!meaning && meaningGettingReady(libraryId, user.username)) c.header("X-Search-Meaning", "getting-ready");
+  // its service refused or did not answer: the hits are by words and pictures, and the asker is told why (URL-encoded)
+  else if (failed !== undefined) (c.header("X-Search-Meaning", "failed"), c.header("X-Search-Meaning-Why", encodeURIComponent(failed)));
   // a search not in English: its English line for the pictures is being written, so the page asks again soon
   if (pictured.pending) c.header("X-Search-Pictures", "pending");
   const seen = await markHere(db(), await visibleCards(viewer, libraryId, hits.map((h) => h.asset)), query.device);

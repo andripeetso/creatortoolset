@@ -578,7 +578,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "broll_search",
       description:
-        "B-roll (or still images / audio beds via kind) from the Media Library (the edit's folder first) that fits a phrase, best first, with clean stretches, seconds fields (src, in_s, len_s for nle_run placeClip), and a ready add edit for editor_patch.",
+        "B-roll (or still images / audio beds via kind) from the Media Library (the edit's folder first) that fits a phrase, best first: what each clip shows, the day it was shot, the second that matched (match_s), its shots each with its line, clean stretches, seconds fields (src, in_s, len_s for nle_run placeClip), and a ready add edit for editor_patch (its in is the first clean stretch: set it to the moment you want).",
       inputSchema: {
         type: "object",
         properties: {
@@ -922,7 +922,10 @@ export const editorAgentTools: ToolModule = {
       }
       const kind: "video" | "image" | "audio" = rawKind === "image" || rawKind === "audio" ? rawKind : "video";
       const kindQ = rawKind ? `&kind=${encodeURIComponent(kind)}` : "";
-      const r = await ctx.json<{ hits: { id: string; title: string; kind?: string; seconds: number; size: string; fps: number; clean: [number, number][] }[] }>(
+      const r = await ctx.json<{
+        hits: { id: string; title: string; kind?: string; seconds: number; size: string; fps: number; clean: [number, number][]; shows?: string; shot?: string; at?: number; shots?: [number, number, string][] }[];
+        note?: string;
+      }>(
         `${path}/broll/search?q=${encodeURIComponent(query)}&n=${n}${kindQ}`,
       );
       const defaultTrack = kind === "audio" ? "A2" : "V2";
@@ -949,17 +952,23 @@ export const editorAgentTools: ToolModule = {
             src: h.id,
             title: h.title,
             ...(rawKind ? { kind: hitKind } : {}),
+            ...(h.shows ? { shows: h.shows } : {}),
+            ...(h.shot ? { shot: h.shot } : {}),
             seconds: h.seconds,
             size: h.size,
+            ...(h.at !== undefined ? { match_s: round2(h.at) } : {}),
             in_s: inS,
             len_s: lenS,
             clean: h.clean.slice(0, 3).map(([x, y]) => [round2(x), round2(y)]),
+            ...(h.shots?.length ? { shots: h.shots.map(([x, y, text]) => `${clock(x)}–${clock(y)} ${text}`) } : {}),
             ...(len >= 1
               ? { add: { key: `${defaultTrack}:new${i + 1}`, label: h.title, add: { track: defaultTrack, src: h.id, in: inF, rec: "<timeline frame>", len } } }
               : {}),
           };
         }),
-        note: "Put one on the cut with editor_patch (sources [its id] and its add edit with rec set to the timeline frame), or live via nle_run placeClip with {src, in: in_s, len: len_s, at}.",
+        note:
+          (r.note ? `Note: ${r.note}. ` : "") +
+          "Put one on the cut with editor_patch (sources [its id] and its add edit with rec set to the timeline frame), or live via nle_run placeClip with {src, in: in_s, len: len_s, at}.",
       };
     },
 

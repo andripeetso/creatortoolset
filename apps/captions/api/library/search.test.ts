@@ -93,6 +93,28 @@ describe("search", () => {
   });
 });
 
+describe("a blurred copy's steps", () => {
+  it("the clip shows the analysis its original ran, with why it failed, and its own steps beside it", async () => {
+    const d = libraryDb();
+    const v = await seed("ast-blur-0001", "Garden cartwheel");
+    d.prepare("UPDATE asset_versions SET full_sha256 = 'full-blur-1' WHERE id = ?").run(v);
+    d.prepare(
+      "INSERT INTO asset_versions (id, asset_id, n, source_key, bytes, sha256, blurred_of, state, created_by, created_at) VALUES ('ver-blur-copy', 'ast-blur-0001', 2, 'k', 1, 'sha-copy', 'full-blur-1', 'ready', 'local', 2)",
+    ).run();
+    d.prepare("UPDATE assets SET current_version_id = 'ver-blur-copy' WHERE id = 'ast-blur-0001'").run();
+    const job = d.prepare("INSERT INTO jobs (library_id, version_id, kind, state, actor, error) VALUES ('lib_a', ?, ?, ?, 'local', ?)");
+    job.run("ver-blur-copy", "describe", "done", null); // marked done when the copy came in with a description
+    job.run(v, "describe", "failed", "The AI returned no description");
+    job.run("ver-blur-copy", "thumb", "done", null);
+    job.run(v, "thumb", "done", null);
+    const res = await get("local", "/api/library/lib_a/assets/ast-blur-0001");
+    expect(((await res.json()) as { jobs: unknown[] }).jobs).toEqual([
+      { kind: "describe", state: "failed", error: "The AI returned no description" },
+      { kind: "thumb", state: "done" },
+    ]);
+  });
+});
+
 describe("transcribe job", () => {
   const job = (v: string) => libraryDb().prepare("SELECT state, error FROM jobs WHERE version_id = ? AND kind = 'transcribe'").get(v) as { state: string; error: string };
   const versionState = (v: string) => (libraryDb().prepare("SELECT state FROM asset_versions WHERE id = ?").get(v) as { state: string }).state;

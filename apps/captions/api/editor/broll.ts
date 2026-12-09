@@ -7,7 +7,7 @@ import { NeedsKey, wordsOf, type Segment, type TimedWord } from "../library/tran
 import { buildAssetQuery, FINISHED } from "../library/query";
 import { readerOf } from "../library/reader";
 import { assetRef, canSee } from "../library/sources";
-import { cosineTop, embedRoute, embedTexts, floorOf, rrf, type EmbedRoute } from "../library/embed";
+import { cosineTop, embedRoute, embedTexts, floorOf, rrf, whyNoMeaning, type EmbedRoute } from "../library/embed";
 import { deviceEmbedModelKept } from "../lib/device-embed";
 import { mayHaveAudio, type ProbeSummary } from "../library/media/probe";
 import { rollFromSpeech } from "../library/roll";
@@ -873,18 +873,22 @@ export function rankByWords(rows: { id: string }[]): (text: string) => string[] 
   };
 }
 
+/** Search by meaning could not run: what its service said, in one line, and what the matches went by instead. */
+const meaningFailed = (e: unknown): string => `search by meaning did not run (${whyNoMeaning(e)}): clips were matched by their words alone`;
+
 /**
  * Semantic + lexical B-roll ranker over `rows`: embeds every unique spoken window query once on `actor`'s embed route
  * (matching the library's `embeddings` vectors) and fuses cosine hits with `rankByWords` via RRF, also recording the
  * best matching moment (`start_s`) inside long clips. Falls back cleanly to `rankByWords` alone when there is no embed
- * route, the on-device model is not downloaded yet, no vectors exist for `rows`, or embedding fails.
+ * route, the on-device model is not downloaded yet, no vectors exist for `rows`, or embedding fails: a failure is said
+ * (`note`), never taken in silence, so whoever reads the ranking knows it went by words alone and why.
  */
 export async function buildBrollRanker(
   rows: { id: string }[],
   actor: string,
   queries: string[],
   embedOverride?: (texts: string[], route: EmbedRoute) => Promise<Float32Array[]>,
-): Promise<{ rank: (text: string) => string[]; startAt: (text: string, versionId: string) => number | undefined }> {
+): Promise<{ rank: (text: string) => string[]; startAt: (text: string, versionId: string) => number | undefined; note?: string }> {
   const wordRank = rankByWords(rows);
   const lexical = { rank: wordRank, startAt: () => undefined as number | undefined };
   if (!rows.length) return lexical;
@@ -916,8 +920,8 @@ export async function buildBrollRanker(
   const qVecs: Float32Array[] = [];
   try {
     for (let i = 0; i < qs.length; i += 100) qVecs.push(...(await (embedOverride ?? embedTexts)(qs.slice(i, i + 100), route)));
-  } catch {
-    return lexical;
+  } catch (e) {
+    return { ...lexical, note: meaningFailed(e) };
   }
   if (qVecs.length !== qs.length) return lexical;
   const floor = floorOf(route.model);
@@ -1155,7 +1159,7 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
     ...collected.windows.map((w) => w.said),
     ...(sparseMode ? own.markers.map((m) => m.note).filter(Boolean) : []),
   ];
-  const [{ rank, startAt }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
+  const [{ rank, startAt, note: unranked }, quality] = [await buildBrollRanker(rows, job.actor ?? "", queryTexts), loadBrollQuality(rows)];
   if (signal.aborted) return;
   const opts: BrollMatchOpts = { startAt, topic: topic || undefined, spoken, policy, ...(quality.size ? { quality } : {}) };
   const directed = await directBroll({ edit, actor: job.actor ?? "", tl: own, pool, aways: look.spans, cover: fullCover, rank, said, opts, collected, signal });
@@ -1169,7 +1173,7 @@ export async function brollStep({ edit, job, variant, signal }: StepContext): Pr
         ? placeCover(own, pool, rank, said, opts)
         : placeBroll(own, pool, look.spans, rank, said, opts));
   const timeline = introAgain(draft.timeline, placed.timeline);
-  const notes = [...look.notes, ...placed.notes];
+  const notes = [...look.notes, ...placed.notes, ...(unranked ? [`${BROLL_NOTE}${unranked}`] : [])];
   if (cover && !placed.timeline.tracks.V2.items.length) throw new NeedsKey(NO_COVER_IN_FOLDER);
   // a new cut the AI made: looked at again before Review (critique.ts), an earlier look's verdict gone with the old cut
   const ai = `${AI_NOTE} (B-roll)`;

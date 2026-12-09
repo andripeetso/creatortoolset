@@ -191,7 +191,7 @@ export interface TurnPromptInput {
   /** Files with this message (PDFs), after the pictures: a file in the folder on the Mac. */
   files?: Array<{ name: string; file: string }>;
   /** Media Library clips with this message: title, description and a transcript excerpt (their thumbnails are with the pictures). */
-  library?: Array<{ title: string; description?: { text: string; source: "user" | "ai" }; transcript?: string }>;
+  library?: Array<{ title: string; description?: { text: string; source: "user" | "ai"; ai?: string }; transcript?: string }>;
   /** The author's messages right before this one whose reply never came (stopped or failed), oldest first, with their
    * pictures and files as `images`/`files` above (on the API key their pictures ride after this message's). */
   unanswered?: Array<{ text: string; images: Array<{ name: string; file?: string }>; files: Array<{ name: string; file: string }> }>;
@@ -604,6 +604,7 @@ export function buildTurnPrompt(input: TurnPromptInput): { system: string; user:
           [
             `### ${l.title}`,
             l.description && `Description (${l.description.source === "user" ? "written by the author" : "written by an AI, not the author"}): ${l.description.text}`,
+            l.description?.ai && `Description (written by an AI, not the author): ${l.description.ai}`,
             l.transcript ? `What is said in it (a speech-to-text transcript, [m:ss] where each line starts):\n${l.transcript}` : "No transcript.",
           ]
             .filter(Boolean)
