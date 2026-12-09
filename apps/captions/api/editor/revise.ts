@@ -609,7 +609,8 @@ export function reviseComment(x: ReviewComment, all: ReviewComment[]): ReviseCom
     anchors: x.anchors?.length ? x.anchors : x.anchor ? [x.anchor] : [],
     drawn: !!x.drawing?.length,
     refs: x.refs?.length ?? 0,
-    replies: all.filter((r) => r.parentId === x.id).map((r) => r.text.trim()).filter(Boolean),
+    // what an AI's tool wrote under it (review.ts `ai`) is not the person's word
+    replies: all.filter((r) => r.parentId === x.id && !r.ai).map((r) => r.text.trim()).filter(Boolean),
     edits: cleanEdits(payload?.edits),
     ...(hole ? { hole } : {}),
   };
@@ -628,12 +629,14 @@ export async function openComments(
   const filed = at && readFiled(id, at.assetId, at.n);
   if (!at || !filed || filed.variant !== variant) return "File this version in Review first";
   const all = await readComments(at.assetId);
-  const hasReply = new Set(all.filter((r) => r.parentId && r.text.trim()).map((r) => r.parentId!));
+  const hasReply = new Set(all.filter((r) => r.parentId && !r.ai && r.text.trim()).map((r) => r.parentId!));
+  // a note an AI's tool wrote (review.ts `ai`) is never read back as the person's instruction
   const open = all.filter(
     (x) =>
       x.version === at.n &&
       !x.parentId &&
       !x.resolved &&
+      !x.ai &&
       (x.text.trim() ||
         !!x.drawing?.length ||
         !!x.refs?.length ||
@@ -665,7 +668,7 @@ export async function openComments(
 export async function openHandEdits(at: { assetId: string; n: number }): Promise<ReviseComment[]> {
   const all = await readComments(at.assetId);
   return all
-    .filter((x) => x.version === at.n && !x.parentId && !x.resolved)
+    .filter((x) => x.version === at.n && !x.parentId && !x.resolved && !x.ai)
     .sort((a, b) => a.createdAt - b.createdAt)
     .map((x) => reviseComment(x, all))
     .filter((cm) => cm.edits.length);
@@ -1071,7 +1074,7 @@ export async function reviseStep({ edit, job, variant, signal }: StepContext): P
 
     if (at) {
       const all = await readComments(at.assetId).catch(() => []);
-      const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved);
+      const open = all.filter((x) => x.version === at.n && !x.parentId && !x.resolved && !x.ai);
       if (open.length) {
         const sortedOpen = [...open].sort((a, b) => a.createdAt - b.createdAt);
         const comments = sortedOpen.map((x) => reviseComment(x, all));

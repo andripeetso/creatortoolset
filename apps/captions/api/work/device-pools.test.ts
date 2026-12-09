@@ -56,6 +56,8 @@ const {
 } = await import("../lib/providers");
 const { saveMyKey } = await import("../my-keys");
 
+// the system web view the Mac app's window is drawn in: no "Safari/" in what it says of itself (users.ts plainBrowser)
+const MAC_APP_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
 const CHROME_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
@@ -197,7 +199,7 @@ describe("1. Workspace-scoped studio Mac vs personal-scoped Mac claiming", () =>
     addAsset("lib_editora_ed", "editora", "ver_ed_a1", "editora", true);
     const created = await app.request("/api/editor", {
       method: "POST",
-      headers: { cookie: cookies.editora!, "content-type": "application/json", "user-agent": CHROME_UA },
+      headers: { cookie: cookies.editora!, "content-type": "application/json", "user-agent": MAC_APP_UA },
       body: JSON.stringify({ name: "Browser Edit A", sources: ["ver_ed_a1"] }),
     });
     expect(created.status).toBe(200);
@@ -256,7 +258,7 @@ describe("2. Cross-workspace isolation", () => {
     addAsset("lib_editorb_ed", "editorb", "ver_ed_b1", "editorb", true);
     const resB = await app.request("/api/editor", {
       method: "POST",
-      headers: { cookie: cookies.editorb!, "content-type": "application/json", "user-agent": CHROME_UA },
+      headers: { cookie: cookies.editorb!, "content-type": "application/json", "user-agent": MAC_APP_UA },
       body: JSON.stringify({ name: "Workspace B Edit", sources: ["ver_ed_b1"] }),
     });
     expect(resB.status).toBe(200);
@@ -284,33 +286,28 @@ describe("2. Cross-workspace isolation", () => {
   });
 });
 
-describe("3. Browser-first editing without Mac app (boot.ts)", () => {
-  it("plain browser (Chrome UA) is NOT forced view-only and can call write routes", async () => {
-    // /api/auth/check does NOT set viewOnly: true
-    const check = await app.request("/api/auth/check", {
-      method: "GET",
-      headers: { cookie: cookies.editora!, "user-agent": CHROME_UA },
-    });
-    expect(check.status).toBe(200);
-    const checkBody = (await check.json()) as { user: { viewOnly?: boolean } };
-    expect(checkBody.user.viewOnly).toBeUndefined();
+describe("3. The browser is for viewing (boot.ts)", () => {
+  it("a plain browser (Chrome UA) is view-only and its writes are refused, while the Mac app's window writes", async () => {
+    const check = async (ua: string) =>
+      ((await (await app.request("/api/auth/check", { method: "GET", headers: { cookie: cookies.editora!, "user-agent": ua } })).json()) as { user: { viewOnly?: boolean } }).user.viewOnly;
+    expect(await check(CHROME_UA)).toBe(true);
+    expect(await check(MAC_APP_UA)).toBeUndefined();
 
-    // Write routes are NOT rejected with plain-browser READ_ONLY
     for (const url of ["/api/editor", "/api/assistant/chats", "/api/auth/api-key"]) {
-      const res = await app.request(url, {
-        method: "POST",
-        headers: { cookie: cookies.editora!, "user-agent": CHROME_UA, "content-type": "application/json" },
-        body: "{}",
-      });
-      const body = res.status === 403 ? ((await res.json()) as { code?: string; error?: string }) : {};
-      expect([url, res.status, body.code]).not.toEqual([url, 403, "READ_ONLY"]);
+      const post = (ua: string) =>
+        app.request(url, { method: "POST", headers: { cookie: cookies.editora!, "user-agent": ua, "content-type": "application/json" }, body: "{}" });
+      const browser = await post(CHROME_UA);
+      expect([url, browser.status, ((await browser.json()) as { code?: string }).code]).toEqual([url, 403, "READ_ONLY"]);
+      const mac = await post(MAC_APP_UA);
+      const body = mac.status === 403 ? ((await mac.json()) as { code?: string }) : {};
+      expect([url, mac.status, body.code]).not.toEqual([url, 403, "READ_ONLY"]);
     }
   });
 
-  it("per-account WRITE_GATES (read-only tool grants) STILL return 403 READ_ONLY in a plain browser", async () => {
+  it("per-account WRITE_GATES (read-only tool grants) return 403 READ_ONLY in the Mac app's window too", async () => {
     const res = await app.request("/api/editor", {
       method: "POST",
-      headers: { cookie: cookies.readera!, "user-agent": CHROME_UA, "content-type": "application/json" },
+      headers: { cookie: cookies.readera!, "user-agent": MAC_APP_UA, "content-type": "application/json" },
       body: JSON.stringify({ name: "Blocked", sources: [] }),
     });
     expect(res.status).toBe(403);

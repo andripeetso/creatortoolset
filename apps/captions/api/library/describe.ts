@@ -335,8 +335,9 @@ export function saveDescribed(db: DatabaseSync, versionId: string, d: Described,
       .get(asset_id, versionId) as { tags: string | null } | undefined;
     // the tags that description gave go with it. A clip never described here keeps every tag it has: the ones it was
     // brought in with (an archive's own, kept as the AI's) say who and what is in it, and no description of ours made them
+    // one written before its tags were kept with it takes none back: which of the clip's tags it gave is not known, and
+    // taking them all took the ones the clip was brought in with
     if (was?.tags) db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND source = 'ai' AND tag IN (SELECT value FROM json_each(?))").run(asset_id, was.tags);
-    else if (was) db.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND source = 'ai'").run(asset_id); // written before its tags were kept with it
     const add = db.prepare("INSERT OR IGNORE INTO asset_tags (asset_id, tag, source) VALUES (?, ?, 'ai')");
     // never one the person took off this clip, nor the person's own in other letters
     const no = new Set(

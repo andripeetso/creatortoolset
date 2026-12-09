@@ -394,6 +394,10 @@ describe("learning from the person's tags (learn.ts)", () => {
     expect(tagsOn("ast-brought-1").map((t) => t.tag)).toEqual(["coach", "gravel path", "mira", "outdoor", "walking"]);
     saveDescribed(libraryDb(), v, { description: "Someone runs on a gravel path.", tags: ["outdoor", "running"] }, "test");
     expect(tagsOn("ast-brought-1").map((t) => t.tag)).toEqual(["coach", "mira", "outdoor", "running"]);
+    // one written before its tags were kept with it: which tags it gave is not known, so the next one takes none back
+    libraryDb().prepare("UPDATE descriptions SET tags = NULL WHERE version_id = ? AND source = 'ai'").run(v);
+    saveDescribed(libraryDb(), v, { description: "Someone jogs.", tags: ["jogging"] }, "test");
+    expect(tagsOn("ast-brought-1").map((t) => t.tag)).toEqual(["coach", "jogging", "mira", "outdoor", "running"]);
   });
 
   it("an AI tag taken off is never given to that clip again; put back, it may be", async () => {

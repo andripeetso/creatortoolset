@@ -1505,7 +1505,7 @@ editorApp.post("/:id/drafts/:name/revise", async (c) => {
       const openReview =
         targetAsset && targetN !== undefined
           ? allReview
-              .filter((x) => x.version === targetN && !x.parentId && !x.resolved)
+              .filter((x) => x.version === targetN && !x.parentId && !x.resolved && !x.ai)
               .sort((a, b2) => a.createdAt - b2.createdAt)
           : [];
       const parsedComments = openReview.map((x) => reviseComment(x, allReview));

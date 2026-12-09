@@ -197,7 +197,7 @@ describe("the store is written only when something changed", () => {
 });
 
 describe("SQLite migration from legacy clients.json and parity", () => {
-  it("atomically migrates legacy clients.json grants and sessions into WAL SQLite and creates clients.json.bak", async () => {
+  it("atomically migrates legacy clients.json grants and sessions into WAL SQLite and leaves clients.json for a rolled-back build", async () => {
     const { createHash } = await import("node:crypto");
     const { DatabaseSync } = await import("node:sqlite");
     const scratch = mkdtempSync(path.join(process.env.CT_SCRATCH_DIR ?? tmpdir(), "clients-migrate-"));
@@ -274,10 +274,9 @@ describe("SQLite migration from legacy clients.json and parity", () => {
         expect(m.resolveToken(revokedToken, now)).toEqual({ ok: false, code: "SESSION_REVOKED" });
         expect(m.sessionById("cs_legacy_1")?.subject).toBe("tinyacrobatics");
 
-        // Legacy JSON was atomically renamed to .json.bak and SQLite runs in WAL mode with 0600 permissions
-        expect(existsSync(jsonPath)).toBe(false);
-        expect(existsSync(bakPath)).toBe(true);
-        expect(JSON.parse(readFileSync(bakPath, "utf8"))).toEqual(legacyPayload);
+        // Legacy JSON stays as it was (a rolled-back build reads only it) and SQLite runs in WAL mode with 0600 permissions
+        expect(existsSync(bakPath)).toBe(false);
+        expect(JSON.parse(readFileSync(jsonPath, "utf8"))).toEqual(legacyPayload);
         expect(existsSync(dbPath)).toBe(true);
         expect(statSync(dbPath).mode & 0o777).toBe(0o600);
 

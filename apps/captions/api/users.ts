@@ -130,7 +130,7 @@ export interface SessionUser {
   off: (Tool | PluginGateId)[];
   /** apps it may open but not change (UserRecord.read) */
   read?: Tool[];
-  /** explicit view-only session (e.g. admin view-as); plain web browsers are NOT forced view-only */
+  /** a sign-in in a plain browser (viewOnlyIn), or an admin viewing as another account: it reads and changes nothing, an admin's too */
   viewOnly?: true;
 }
 
@@ -140,6 +140,10 @@ export interface SessionUser {
  */
 export const plainBrowser = (userAgent: string | undefined): boolean => /(?:Safari|Firefox)\//.test(userAgent ?? "");
 
+/** The browser is for viewing (AGENTS.md): on a server that asks for a sign-in, an account in a plain browser is view-only. */
+export const viewOnlyIn = <U extends SessionUser | null>(user: U, userAgent: string | undefined): U =>
+  user && env.appSecret && plainBrowser(userAgent) ? { ...user, viewOnly: true as const } : user;
+
 /** An app or a plug-in gate is on unless switched off on the account (non-admin) or workspace membership. */
 export const mayUse = (user: SessionUser, tool: Tool | PluginGateId, ws?: WorkspacePermissions | null): boolean => {
   if (user.role !== "admin" && user.off.includes(tool)) return false;
@@ -147,7 +151,7 @@ export const mayUse = (user: SessionUser, tool: Tool | PluginGateId, ws?: Worksp
   return true;
 };
 
-/** The app is on and writable for this account (and workspace role/permissions when supplied). Explicit `viewOnly` (view-as) stays read-only. */
+/** The app is on and writable for this account (and workspace role/permissions when supplied). A `viewOnly` sign-in (a plain browser, view-as) stays read-only. */
 export const mayChange = (
   user: Pick<SessionUser, "role" | "off" | "read" | "viewOnly">,
   tool: Tool,

@@ -728,10 +728,28 @@ export async function packInstructions(username: string, slot: PackSlot, project
   // on a computer: the server reads the job's account's packs on its own route (work/serve.ts)
   if (onComputer.on) return ask("packInstructions", slot, projectId ?? null, !!run.tools);
   const packs = await listInstalled(username);
+  const build = async (shippedOnly: boolean): Promise<string> => {
+    const text = renderPackInstructions(shippedOnly ? packs.filter((p) => isShippedText(p, slot)) : packs, slot, projectId);
+    if (!isPackSkillSlot(slot) || slot === "editor.script") return text;
+    const skills = await slotSkills(username, slot, projectId, shippedOnly ? [] : packs.filter((p) => packOn(p, projectId)), INSTRUCTIONS_MAX - (text ? text.length + 2 : 0), !shippedOnly);
+    return skills ? [text, skills].filter(Boolean).join("\n\n") : text;
+  };
   const shippedOnly = run.tools || !runsWithoutTools(run.ai);
-  const text = renderPackInstructions(shippedOnly ? packs.filter((p) => isShippedText(p, slot)) : packs, slot, projectId);
-  if (!isPackSkillSlot(slot) || slot === "editor.script") return text;
-  const skills = await slotSkills(username, slot, projectId, shippedOnly ? [] : packs.filter((p) => packOn(p, projectId)), INSTRUCTIONS_MAX - (text ? text.length + 2 : 0), !shippedOnly);
-  return skills ? [text, skills].filter(Boolean).join("\n\n") : text;
+  const out = await build(shippedOnly);
+  // more than a run with tools would get: kept, for a call that moves to another program to ask (holdsOthersPackText)
+  if (!shippedOnly && out && out !== (await build(true))) {
+    othersText.delete(out);
+    othersText.add(out);
+    if (othersText.size > 200) othersText.delete(othersText.values().next().value!);
+  }
+  return out;
 }
+
+// what packInstructions gave runs without tools that a run with tools would not get, the newest last
+const othersText = new Set<string>();
+/**
+ * Whether a prompt holds pack text other people wrote. A call that moves to another AI program at a usage limit or a
+ * timeout keeps its prompt (ai-complete.ts), so it may move only to a program that also answers with no tools.
+ */
+export const holdsOthersPackText = (prompt: string): boolean => [...othersText].some((t) => prompt.includes(t));
 

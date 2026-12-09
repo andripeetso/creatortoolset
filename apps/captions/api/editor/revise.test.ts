@@ -328,6 +328,10 @@ describe("revise from Review comments", () => {
       { id: "c-parent", version: 2, t: 2.0, text: "", author: "Tiny", createdAt: 3 },
       { id: "r-child", version: 2, parentId: "c-parent", text: "trim this bit", author: "Tiny", createdAt: 4 },
       { id: "c-empty", version: 2, t: 2.5, text: "   ", author: "Tiny", createdAt: 5 },
+      // what an AI's tool wrote (review.ts `ai`) is never the person's instruction: not its note, not its reply
+      { id: "c-ai", version: 2, t: 3.0, text: "AI: swapped the clip", author: "Tiny", createdAt: 6, ai: true },
+      { id: "c-bare", version: 2, t: 3.5, text: "", author: "Tiny", createdAt: 7 },
+      { id: "r-ai", version: 2, parentId: "c-bare", text: "AI: done", author: "Tiny", createdAt: 8, ai: true },
     ];
     const res = await openComments("e1", "v1", tl);
     expect(typeof res).toBe("object");

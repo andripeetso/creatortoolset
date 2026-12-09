@@ -14,7 +14,7 @@ const { Hono } = await import("hono");
 const API = { only: ["anthropic" as const] };
 const { packsApp } = await import("./packs");
 const { checkPack, instructionProblems } = await import("../contracts/packs");
-const { packInstructions, installPack, listInstalled, removePack, runsWithoutTools } = await import("./lib/packs");
+const { holdsOthersPackText, packInstructions, installPack, listInstalled, removePack, runsWithoutTools } = await import("./lib/packs");
 const { mountPlugins } = await import("./lib/plugin");
 
 let me: Record<string, unknown> = { username: "tinyacrobatics", role: "user", cloud: true, off: [] };
@@ -93,6 +93,10 @@ describe("checkPack", () => {
     const mac = await packInstructions("tools-run", "workshop.write", null, { ai: API, tools: true });
     expect(mac).toContain(shipped.instructions!["workshop.write"]!);
     expect(mac).not.toContain("Open on the result");
+    // a call that moves to another program at a usage limit keeps its prompt (ai-complete.ts): only the one with
+    // someone else's words is held back from a program with tools
+    expect(holdsOthersPackText(`You write.\n\n${all}`)).toBe(true);
+    expect(holdsOthersPackText(`You write.\n\n${mac}`)).toBe(false);
     // a pack that takes a shipped pack's id with other words is not the app's own
     await installPack("tools-run-2", checkPack({ ...shipped, version: "9.9.9", instructions: { "workshop.write": "Something else." } }).pack!, 0);
     expect(await packInstructions("tools-run-2", "workshop.write", null, { ai: API, tools: true })).toBe("");

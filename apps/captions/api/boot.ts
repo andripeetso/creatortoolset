@@ -373,8 +373,10 @@ async function activeWorkspacePerms(user: SessionUser): Promise<WorkspacePermiss
   }
 }
 
+const BROWSER_VIEWS = "A browser is for viewing: changes are made in the Mac app";
+
 /**
- * What a view-only sign-in still changes: its own sign-in and account (signing
+ * What a view-only sign-in (a plain browser, users.ts viewOnlyIn) still changes: its own sign-in and account (signing
  * out, a password, 2FA, joining a team by invite — never minting API keys or pairing links), and what a reviewer does
  * on a cut, as a share link's guest does: comments with their references, the approval, and its notifications read.
  * Every other write is refused.
@@ -461,6 +463,11 @@ app.use("/api/*", inRequestWorkspace);
 // account gate (active only when APP_SECRET is set — see api/auth.ts)
 app.use("/api/*", async (c, next) => {
   if (c.req.path.startsWith("/api/auth")) {
+    // a plain browser is view-only: still signs in/out and manages its own password/2FA, never mints API keys or pairing links
+    if (c.req.method !== "GET" && c.req.method !== "HEAD" && !VIEW_ONLY_WRITES.test(c.req.path)) {
+      const who = callerOf(c);
+      if (who.kind === "cookie" && who.user.viewOnly) return c.json({ error: BROWSER_VIEWS, code: "READ_ONLY" }, 403);
+    }
     return next();
   }
   // an app Mac's relay (devices.ts): its ctd_ token only, never a cookie
@@ -503,8 +510,7 @@ app.use("/api/*", async (c, next) => {
     c.set("user", signedIn!);
     return c.json({ error: `Viewing as ${viewed.username}: read-only`, code: "VIEW_AS" }, 403);
   }
-  const baseSignedIn: SessionUser | null = signedIn?.viewOnly ? { ...signedIn, viewOnly: undefined } : signedIn;
-  const user: SessionUser | null = viewed ? { ...sessionOf(viewed), viewOnly: true } : baseSignedIn;
+  const user: SessionUser | null = viewed ? { ...sessionOf(viewed), viewOnly: true } : signedIn;
   if (
     c.req.method === "GET" &&
     (PUBLIC_CLIP_GET.test(c.req.path) ||
@@ -562,8 +568,12 @@ app.use("/api/*", async (c, next) => {
   if (gate && !gate[1].some((t) => mayUse(user, t, wsPerms))) {
     return c.json({ error: "This app isn't switched on for your account", code: "TOOL_ACCESS" }, 403);
   }
-  // Account-level and workspace-level Read/RBAC restrictions apply on every client (browser and native apps alike).
-  if (writeGate && !mayChange(user, writeGate[1], wsPerms)) {
+  // a plain browser is for viewing (users.ts viewOnlyIn): its sign-in changes nothing here but what VIEW_ONLY_WRITES names
+  if (user.viewOnly && !isReadRequest(c.req.method, c.req.path) && !VIEW_ONLY_WRITES.test(c.req.path)) {
+    return c.json({ error: BROWSER_VIEWS, code: "READ_ONLY" }, 403);
+  }
+  // what a view-only sign-in may still do passed above: here the account's own Read and its workspace role decide, as in the apps
+  if (writeGate && !mayChange({ ...user, viewOnly: undefined }, writeGate[1], wsPerms)) {
     return c.json({ error: `${TOOL_NAMES[writeGate[1]]} is read-only for your account`, code: "READ_ONLY" }, 403);
   }
   if (!viewed) touchActive(user.username);

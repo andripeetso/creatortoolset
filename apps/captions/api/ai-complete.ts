@@ -10,6 +10,7 @@ import type { WorkAiReq } from "../contracts/work";
 import { MAC_MISS, MacClaudeError, recordUsage, streamMacClaude, type MacErrorKind, type MacOpts, type MacUsage } from "./lib/mac-claude";
 import { recordService } from "./lib/service-usage";
 import { capEffort, hasWorkspaceProviderFor, instanceIn, limitFallbacks, noteCallOutcome, ownSettings, routeFor, runFields, workspaceSpendRefusal } from "./lib/providers";
+import { holdsOthersPackText, TOOLS_OFF_DRIVERS } from "./lib/packs";
 import { completeLocal } from "./lib/local-claude";
 import { hasTeam, isCloud } from "./lib/env";
 import { addSpend, budgetLeft, reserveBudget, workspaceOf, type BudgetReservation } from "./lib/workspaces";
@@ -446,7 +447,10 @@ async function streamMac(system: string, user: string, cancel: AbortSignal | und
 
   const scope = p.scope ?? "workspace";
   const inst = instanceIn(scope, p.instance);
-  const fallbacks = inst ? limitFallbacks(scope, inst, p.model, opts.actor, opts.workspaceId) : [];
+  // the prompt goes with the call as it was written: one holding pack text other people wrote moves only to a program
+  // that also answers with no tools (lib/packs.ts), never to one that could act on it
+  const guarded = holdsOthersPackText(system);
+  const fallbacks = (inst ? limitFallbacks(scope, inst, p.model, opts.actor, opts.workspaceId) : []).filter((f) => !guarded || TOOLS_OFF_DRIVERS.has(f.instance.driver));
   const filesFor = (targetDevice: string | undefined) =>
     prepareWorkshopFilesForMac(mac.files, targetDevice, { actor: opts.actor, sourceDeviceId: p.device });
   const fallbackEffortFor = (nextInst: ProviderInstance): Effort => {

@@ -1,6 +1,6 @@
 import type { ServerKind } from "../../contracts/work";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { env } from "./env";
@@ -209,7 +209,7 @@ export interface RelayConfigInput {
 // ---------------------------------------------------------------------------------------------------------------------
 // The store: one-time grants (pairing links and connect credentials) and the client sessions they turn into. Kept in
 // DATA_DIR/clients.db (SQLite WAL, mode 0600) with only the SHA-256 of each credential and token, so the file opens
-// nothing. Any existing legacy DATA_DIR/clients.json is imported once atomically and moved aside to clients.json.bak.
+// nothing. Any existing legacy DATA_DIR/clients.json is imported once atomically and left where it is.
 
 export const PAIRING_TTL_MS = 5 * 60_000;
 export const CONNECT_TTL_MS = 2 * 60_000;
@@ -506,20 +506,9 @@ function migrateLegacyJsonIfPresent(db: DatabaseSync, jsonPath: string): void {
     }
     throw err;
   }
+  // clients.json stays where it is: a deploy that rolls back starts a build that reads only that file, and with it
+  // gone every account and paired phone was signed out. It is read once (migrated_json_at) and never written again.
   migratedPaths.add(jsonPath);
-  const bakPath = `${jsonPath}.bak`;
-  try {
-    renameSync(jsonPath, bakPath);
-    try {
-      chmodSync(bakPath, 0o600);
-    } catch {
-      /* ignore on filesystems without POSIX permissions */
-    }
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn("clients.db: migrated clients.json but could not rename backup:", (e as Error).message);
-    }
-  }
 }
 
 export function isSqliteBusy(err: unknown): boolean {

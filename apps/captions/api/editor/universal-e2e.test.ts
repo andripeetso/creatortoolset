@@ -959,30 +959,24 @@ describe("Universal 8-Format Certification E2E Suite", () => {
   // Archetype 8: Multi-editor agency workflow
   // ───────────────────────────────────────────────────────────────────────────
   describe("Archetype 8: Multi-editor agency workflow", () => {
-    it("(a) allows authenticated browser User-Agent (Firefox/Chrome) to execute write calls with HTTP 200/201 (not 403 viewOnly)", async () => {
+    it("(a) an editor writes from the Mac app's window; the same sign-in in a plain browser (Firefox/Chrome) is view-only", async () => {
       if (rootReplaced) return;
-      const firefoxUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:135.0) Gecko/20100101 Firefox/135.0";
-      const res = await call(
-        "editor_a",
-        "POST",
-        "/api/editor/empty",
-        { name: "Firefox Write Test", projectId: CLIENT_A },
-        { "user-agent": firefoxUa, "x-ct-workspace": CLIENT_A },
-      );
+      const macApp = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+      const res = await call("editor_a", "POST", "/api/editor/empty", { name: "Mac Write Test", projectId: CLIENT_A }, { "user-agent": macApp, "x-ct-workspace": CLIENT_A });
       expect(res.status).toBe(201);
       const created = (await res.json()) as { id: string };
       expect(created.id).toBeTruthy();
 
-      const chromeUa =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
-      const patchRes = await call(
-        "editor_a",
-        "PATCH",
-        `/api/editor/${created.id}`,
-        { name: "Chrome Rename OK" },
-        { "user-agent": chromeUa, "x-ct-workspace": CLIENT_A },
-      );
-      expect(patchRes.status).toBe(200);
+      for (const ua of [
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:135.0) Gecko/20100101 Firefox/135.0",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+      ]) {
+        const refused = await call("editor_a", "PATCH", `/api/editor/${created.id}`, { name: "Browser Rename" }, { "user-agent": ua, "x-ct-workspace": CLIENT_A });
+        expect(refused.status).toBe(403);
+        expect(await refused.json()).toMatchObject({ code: "READ_ONLY" });
+      }
+      const renamed = await call("editor_a", "PATCH", `/api/editor/${created.id}`, { name: "Mac Rename OK" }, { "user-agent": macApp, "x-ct-workspace": CLIENT_A });
+      expect(renamed.status).toBe(200);
     });
 
     it("(b) allows workspace-scoped Studio Mac to claim teammate's job while isolating Client B and outsiders", () => {
