@@ -33,6 +33,7 @@ import {
   visibleModelsForPicker,
 } from "@/lib/providers";
 import { ProviderLogo } from "./ProviderLogos";
+import { Tip } from "@/components/design/Tip";
 import { ownKeySet, useMyKeys } from "./MyKeysSection";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -81,12 +82,12 @@ export function ProviderRail({
     >
       {hasFavorites && (
         <>
+          <Tip label="Favorites" side="left" delay={0}>
           <button
             type="button"
             role="tab"
             aria-selected={selected === "__favorites__"}
             aria-label="Favorites"
-            title="Favorites"
             onClick={() => onSelect("__favorites__")}
             className={cn(
               "relative flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
@@ -98,6 +99,7 @@ export function ProviderRail({
             )}
             <Star className="size-4 fill-amber-400 text-amber-400" />
           </button>
+          </Tip>
           <div className="my-0.5 w-6 border-b border-border/60" />
         </>
       )}
@@ -107,13 +109,12 @@ export function ProviderRail({
         const check = checkOf?.(i);
         const tip = [i.name, dev, !i.enabled ? "(off)" : ""].filter(Boolean).join(" · ");
         return (
+          <Tip key={i.id} label={tip} side="left" delay={0}>
           <button
-            key={i.id}
             type="button"
             role="tab"
             aria-selected={active}
             aria-label={i.name}
-            title={tip}
             onClick={() => onSelect(i.id)}
             className={cn(
               "relative flex size-8 items-center justify-center rounded-md transition-colors hover:bg-accent",
@@ -129,6 +130,7 @@ export function ProviderRail({
               </span>
             )}
           </button>
+          </Tip>
         );
       })}
     </div>
