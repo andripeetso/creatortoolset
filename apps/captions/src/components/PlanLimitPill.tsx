@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { Gauge } from "lucide-react";
+import { BarChart3, ChevronDown, Gauge, X } from "lucide-react";
 import { Link } from "react-router";
 import { planAlert, putAwayTill, type PlanAlert } from "@/lib/limits";
 import { useProviders } from "@/lib/providers";
 import { undoable } from "@/lib/undo";
-import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 /** The plan lines put away on this device, each by its key (lib/limits.ts PlanAlert) till the time kept with it. */
@@ -36,7 +35,7 @@ const watch = (cb: () => void) => {
 };
 
 /**
- * In the bar on top of every page, beside the account: an amber line while an AI plan is used up or nearly (lib/limits.ts
+ * In the bar on top of every page, beside the account: a compact limit pill while an AI plan is used up or nearly (lib/limits.ts
  * planAlert). Nothing while every plan has room. It opens a small menu: the Usage page's Limits, and Dismiss, which puts
  * the line away till that plan resets (lib/limits.ts putAwayTill). The AI to move work to is the button beside it
  * (DefaultAiButton). On a phone it is an amber dot on the account button's corner, taking no room in the bar, so the bar keeps
@@ -79,11 +78,11 @@ export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
             type="button"
             data-plan-pill
             title={alert.full}
-            className="flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-left transition-colors hover:bg-amber-500/15"
+            className="flex items-center gap-2 rounded-md border border-border bg-transparent px-2.5 py-1.5 text-left outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent"
           >
-            <Gauge className="size-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />
-            <span className="min-w-0 leading-tight">
-              <span className="block truncate text-xs font-medium">{what}</span>
+            <Gauge className="size-3.5 shrink-0 text-amber-500" aria-hidden />
+            <span className="min-w-0 flex-1 leading-tight">
+              <span className="block truncate text-xs font-medium text-foreground">{what}</span>
               {resets && <span className="block truncate text-[11px] text-muted-foreground">{resets}</span>}
             </span>
           </button>
@@ -92,32 +91,48 @@ export function PlanLimitPill({ stacked }: { stacked?: boolean } = {}) {
             type="button"
             data-plan-pill
             title={alert.full}
-            className="flex h-8 max-w-72 items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300 max-sm:absolute max-sm:-right-1.5 max-sm:-top-1.5 max-sm:z-10 max-sm:size-5 max-sm:justify-center max-sm:border-0 max-sm:bg-transparent max-sm:p-0 max-sm:hover:bg-transparent"
+            className="flex h-7 max-w-72 items-center gap-1.5 rounded-md border border-border bg-transparent px-2 text-xs text-foreground outline-none transition-colors hover:bg-accent data-[state=open]:bg-accent max-sm:absolute max-sm:-right-1.5 max-sm:-top-1.5 max-sm:z-10 max-sm:size-5 max-sm:justify-center max-sm:border-0 max-sm:bg-transparent max-sm:p-0 max-sm:hover:bg-transparent"
           >
-            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-amber-500 max-sm:size-2.5 max-sm:ring-2 max-sm:ring-background" />
-            {/* a phone shows the dot alone; the words stay for a screen reader */}
-            <span className="sr-only truncate sm:not-sr-only">{alert.text}</span>
+            <span aria-hidden className="size-2.5 shrink-0 rounded-full bg-amber-500 ring-2 ring-background sm:hidden" />
+            <Gauge aria-hidden className="hidden size-3.5 shrink-0 text-amber-500 sm:block" />
+            {/* a phone shows the dot alone; the words stay for a screen reader; max-sm:sr-only keeps truncate intact on sm+ */}
+            <span className="min-w-0 truncate max-sm:sr-only">{what}</span>
+            <ChevronDown aria-hidden className="hidden size-3 shrink-0 text-muted-foreground sm:block" />
           </button>
         )}
       </PopoverTrigger>
-      <PopoverContent side={stacked ? "top" : "bottom"} align={stacked ? "start" : "end"} className="w-80 space-y-3 p-3">
-        <div className="flex items-start gap-2.5">
-          <Gauge className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />
-          <p className="min-w-0 text-sm leading-snug">
-            <span className="block font-medium">{what}</span>
-            {resets && <span className="block text-xs text-muted-foreground">{resets}</span>}
-          </p>
+      <PopoverContent
+        side={stacked ? "top" : "bottom"}
+        align={stacked ? "start" : "end"}
+        collisionPadding={8}
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className="w-64 p-1"
+      >
+        <div className="flex items-start gap-2 px-2 py-1.5">
+          <Gauge className="mt-0.5 size-3.5 shrink-0 text-amber-500" aria-hidden />
+          <div className="min-w-0 leading-snug">
+            <p className="text-xs font-medium text-foreground">{what}</p>
+            {resets && <p className="mt-0.5 text-[11px] text-muted-foreground">{resets}</p>}
+          </div>
         </div>
-        <div className="flex justify-end gap-1.5">
-          <Button asChild size="xs" variant="ghost">
-            <Link to="/usage?view=limits" onClick={() => setOpen(false)}>
-              See limits
-            </Link>
-          </Button>
-          <Button size="xs" variant="outline" title="Hide this until the plan resets" onClick={() => dismiss(alert)}>
-            Dismiss
-          </Button>
-        </div>
+        <div className="-mx-1 my-1 h-px bg-border" />
+        <Link
+          to="/usage?view=limits"
+          onClick={() => setOpen(false)}
+          className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-xs text-foreground outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
+        >
+          <BarChart3 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span>See limits</span>
+        </Link>
+        <button
+          type="button"
+          title="Hide this until the plan resets"
+          onClick={() => dismiss(alert)}
+          className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-xs text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:bg-accent focus-visible:text-foreground"
+        >
+          <X className="size-3.5 shrink-0" aria-hidden />
+          <span>Dismiss</span>
+        </button>
       </PopoverContent>
     </Popover>
   );

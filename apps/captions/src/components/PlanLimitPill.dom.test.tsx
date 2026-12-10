@@ -39,8 +39,9 @@ afterEach(() => {
 
 it("opens a menu, and Dismiss puts the line away till Undo", async () => {
   await mount(viewOf({ checks: { mac1: { ok: true, ms: 1, note, at: Date.now() } } }));
-  expect(pill()!.textContent).toContain("Antigravity limit reached");
+  expect(pill()!.textContent).toBe("Antigravity limit reached");
   await act(async () => pill()!.click());
+  expect(document.body.textContent).toContain("Resets in");
   expect(document.body.querySelector('a[href="/usage?view=limits"]')).not.toBeNull();
   await press("Dismiss");
   expect(pill()).toBeNull();
