@@ -2210,7 +2210,7 @@ async function saveCutDraft(c: C, r: Loaded, name: string, d: NonNullable<Return
   // an approved video whose cut changes is no longer the cut that was approved: Review says so at once, not when the
   // next draft lands (one stayed Approved for an hour while its next draft was being made)
   const at = readStep(r.e.id, "review")?.[name];
-  if (at) await setApproval(at.assetId, "changes", r.user.username, "approved");
+  if (at) await setApproval(at.assetId, "changes", r.user, "approved");
 }
 
 /**
