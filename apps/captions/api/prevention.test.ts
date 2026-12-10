@@ -34,6 +34,7 @@ const DECODERS: Record<string, string> = {
   // AI Editor steps: placeOf puts a step that reads video or sound on a computer; the server takes it only through
   // serverMayTake (work/place.ts mayRunHere)
   "api/editor/analyze.ts": "mayRunHere (placeOf)",
+  "api/editor/audio-bus.ts": "mayRunHere (placeOf: called only by preview.ts and plan-render.ts)",
   "api/editor/critique.ts": "mayRunHere (placeOf)",
   "api/editor/eyeline.ts": "mayRunHere (placeOf)",
   "api/editor/generate.ts": "mayRunHere (placeOf)",
@@ -78,7 +79,7 @@ const DECODERS: Record<string, string> = {
   "api/boot.ts": "names the runtime; unverified",
 };
 /** The count at the start (local-first plan P0): it may only go down. */
-const DECODERS_AT_START = 57; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts)
+const DECODERS_AT_START = 58; // 68 at P0; P3 moved twelve to computers; +1 the Instagram sign-in's Chrome window (lib/instagram/session.ts); +1 audio-bus.ts helper extracted from preview.ts and plan-render.ts
 const DECODE = /spawn\(|spawnSync|spawnKillable|execFile\(|execFileSync|execSync|ffmpeg|ffprobe|chromium|playwright|onnx/;
 
 /** T8: every remaining deletion by age under api/, with why it stays. Library and export files have none (decision 8). */
