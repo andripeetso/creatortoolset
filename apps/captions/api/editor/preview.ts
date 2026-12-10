@@ -1910,7 +1910,9 @@ export async function fileInReview(edit: EditMeta, variant: string, timeline: Ti
   const title = edit.moments ? readStep(edit.id, "plan")?.plans.find((p) => p.name === variant)?.title.replace(/[/\\]/g, " ") : undefined;
   const local: string | true | undefined = given.local ?? (serverKind() === "mac" ? true : undefined);
   // a new Review video is in the edit's workspace (a step runs outside the window's request)
-  const v = { owner: ownerOf(edit), name: `${edit.name} ${title || variant}.mp4`, mime: "video/mp4", bytes: (await stat(out)).size, draft: { edit: edit.id, name: variant, ...(by ? { by } : {}), ...(fails.length ? { fails } : {}) }, workspace: edit.projectId, ...(pass ? { next: PASS_WORD[pass] } : {}),
+  // an edit with one version is named for the edit alone: its "v1" read as a version number beside "Draft 5"
+  const tag = title || (edit.versions > 1 ? variant : "");
+  const v = { owner: ownerOf(edit), name: `${edit.name}${tag ? ` ${tag}` : ""}.mp4`, mime: "video/mp4", bytes: (await stat(out)).size, draft: { edit: edit.id, name: variant, ...(by ? { by } : {}), ...(fails.length ? { fails } : {}) }, workspace: edit.projectId, ...(pass ? { next: PASS_WORD[pass] } : {}),
     ...(local ? { local } : {}),
     ...(given.localDeviceId ? { localDeviceId: given.localDeviceId } : {}),
     // honest marks (SPEC), computed here, never a computer's word: blurred only when every picture is a blurred render;

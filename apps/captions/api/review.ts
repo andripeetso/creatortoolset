@@ -510,13 +510,13 @@ export function readCommentsSync(id: string): Comment[] {
   }
 }
 
-/** Mutate meta under the lock; `null` when the asset is gone. */
-function updateMeta(id: string, fn: (m: Meta) => void): Promise<Meta | null> {
+/** Mutate meta under the lock; `null` when the asset is gone. `keepTime`: the change is not work on the video (it was filed in a folder), so its last-changed time stays. */
+function updateMeta(id: string, fn: (m: Meta) => void, keepTime = false): Promise<Meta | null> {
   return withLock(id, async () => {
     const meta = await readMeta(id);
     if (!meta) return null;
     fn(meta);
-    meta.updatedAt = Date.now();
+    if (!keepTime) meta.updatedAt = Date.now();
     await writeJson(metaPath(id), meta);
     return meta;
   });
@@ -2835,6 +2835,9 @@ reviewApp.patch("/assets/:id", async (c) => {
   }
   let oldToken: string | undefined;
   const ws = typeof projectId === "string" ? await folderWorkspace(projectId) : undefined;
+  // where a video is kept is not work on it: filed in a folder and nothing else, it keeps its "x ago" and its place
+  // among the recent ones (nine filed at once all read "17 min ago", days after anything was done to them)
+  const onlyFiled = projectId !== undefined && !name && !preparedShare && typeof body?.finished !== "boolean" && typeof body?.lockOnApprove !== "boolean" && !wantsUnlock;
   const meta = await updateMeta(v.meta.id, (m) => {
     if (preparedShare) {
       const patched = applySharePatch(m.share, preparedShare);
@@ -2850,7 +2853,7 @@ reviewApp.patch("/assets/:id", async (c) => {
     if (typeof body?.finished === "boolean") m.done = { finished: body.finished, at: Date.now() };
     if (typeof body?.lockOnApprove === "boolean") m.lockOnApprove = body.lockOnApprove;
     if (wantsUnlock) delete m.lockedAt;
-  });
+  }, onlyFiled);
   if (!meta) return c.json({ error: "Not found" }, 404);
   if (oldToken) await rm(linkPath(oldToken), { force: true });
   if (meta.share) await writeFile(linkPath(meta.share.token), meta.id);

@@ -148,9 +148,9 @@ const byName = (x: { name: string }, y: { name: string }) => x.name.localeCompar
 const activeAt = (a: ReviewAsset) => a.updatedAt ?? a.createdAt;
 
 /** A video turned down: out of In progress and Finished, kept under Rejected. */
-export const isRejected = (a: ReviewAsset) => a.approval.status === "rejected";
+const isRejected = (a: ReviewAsset) => a.approval.status === "rejected";
 /** Nothing left to do on it: finished, or turned down. A project of only such videos is a finished one. */
-export const putAway = (a: ReviewAsset) => isFinished(a) || isRejected(a);
+const putAway = (a: ReviewAsset) => isFinished(a) || isRejected(a);
 
 /**
  * What the folders view lists: the projects (top level only) and the videos, for the tab (`done`: Finished;
@@ -255,6 +255,11 @@ export default function ReviewPage() {
   const doneCount =
     projects.filter(finished).length + (assets?.filter((a) => !folderOf(a) && isFinished(a) && !isRejected(a)).length ?? 0);
   const rejectedCount = assets?.filter(isRejected).length ?? 0;
+  // inside a folder the rejected videos wait in a folded section of their own (nine filed together showed the three
+  // turned down among the six still being worked on)
+  const out = project && shown ? shown.filter(isRejected) : [];
+  const live = (shown ?? []).filter((a) => !out.includes(a));
+  const outGrid = useRef<HTMLDivElement>(null);
 
   // Thumbnails fade in top to bottom: a picture may show once every picture above it has loaded. The page preloads
   // them in list order (the browser's own order is not the list's); the cards get the set that may show now.
@@ -462,6 +467,29 @@ export default function ReviewPage() {
       });
   };
 
+  const card = (a: ReviewAsset) => (
+    <AssetCard
+      key={a.id}
+      row={view === "list"}
+      editable={editable}
+      asset={a}
+      projects={projects}
+      dragId={dragId}
+      dragCount={dragId ? carried(dragId).length : 0}
+      dragged={!!dragId && carried(dragId).includes(a.id)}
+      setDragId={setDragId}
+      picked={picked.has(a.id)}
+      onPick={(range) => pick(a.id, range)}
+      carried={() => carried(a.id)}
+      onMove={(projectId) => moveMany(carried(a.id), projectId)}
+      onTrash={() => trashMany(carried(a.id))}
+      act={act}
+      onDropVersion={(files) => dropped(files, { assetId: a.id })}
+      onCaption={() => caption(a)}
+      onEditStack={() => setStackOf(a.id)}
+      reveal={reveal}
+    />
+  );
   return (
     <div
       className="min-h-dvh bg-zinc-950 text-zinc-200"
@@ -631,30 +659,19 @@ export default function ReviewPage() {
                 reveal={reveal}
               />
             ))}
-            {shown.map((a) => (
-              <AssetCard
-                key={a.id}
-                row={view === "list"}
-                editable={editable}
-                asset={a}
-                projects={projects}
-                dragId={dragId}
-                dragCount={dragId ? carried(dragId).length : 0}
-                dragged={!!dragId && carried(dragId).includes(a.id)}
-                setDragId={setDragId}
-                picked={picked.has(a.id)}
-                onPick={(range) => pick(a.id, range)}
-                carried={() => carried(a.id)}
-                onMove={(projectId) => moveMany(carried(a.id), projectId)}
-                onTrash={() => trashMany(carried(a.id))}
-                act={act}
-                onDropVersion={(files) => dropped(files, { assetId: a.id })}
-                onCaption={() => caption(a)}
-                onEditStack={() => setStackOf(a.id)}
-                reveal={reveal}
-              />
-            ))}
+            {live.map(card)}
           </ListOrGrid>
+        )}
+        {out.length > 0 && (
+          // folded: what was turned down is kept, out of the way of what is being worked on
+          <details className="mt-8">
+            <summary className="mb-3 w-fit cursor-pointer select-none text-sm text-zinc-500 hover:text-zinc-300">
+              Rejected <span className="tabular-nums">{out.length}</span>
+            </summary>
+            <ListOrGrid view={view} grid={outGrid}>
+              {out.map(card)}
+            </ListOrGrid>
+          </details>
         )}
       </main>
 

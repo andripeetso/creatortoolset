@@ -298,7 +298,8 @@ describe("AI Editor preview", () => {
     ]);
     const filed = readStep(e.id, "review")!.v1!;
     const m = (await readMeta(filed.assetId))!;
-    expect(m).toMatchObject({ owner: "mem-a", name: "Hook v1" });
+    // an edit with one version: the video is named for the edit, with no "v1" to read as a version number
+    expect(m).toMatchObject({ owner: "mem-a", name: "Hook" });
     expect(m.versions.map((v) => [v.n, v.status])).toEqual([[1, "ready"]]);
     expect(d.prepare("SELECT source_version_id, note FROM derived_from WHERE version_id = ?").all(m.versions[0]!.versionId!)).toEqual([
       { source_version_id: "ver_a", note: "editor" },

@@ -358,6 +358,20 @@ describe("review", () => {
     20_000,
   );
 
+  it("filing a video in a folder is not work on it: its last-changed time stays; a rename moves it", async () => {
+    const folder = await read(app.request("/projects", json({ name: "Series" })));
+    const made = await up("loose.mp4");
+    // as the list says it: the time its cards and its order go by
+    const listed = async () => (await read(app.request("/"))).find((x: { id: string }) => x.id === made.id) as { projectId?: string; updatedAt: number };
+    const before = (await listed()).updatedAt;
+    expect(before).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 5));
+    await app.request(`/assets/${made.id}`, patch({ projectId: folder.id }));
+    expect(await listed()).toMatchObject({ projectId: folder.id, updatedAt: before });
+    await app.request(`/assets/${made.id}`, patch({ name: "Renamed" }));
+    expect((await listed()).updatedAt).toBeGreaterThan(before);
+  });
+
   it("files videos into projects, stacks them and breaks them apart", async () => {
     const project = await read(app.request("/projects", json({ name: "Launch" })));
     const a = await up("a.mp4", project.id);
