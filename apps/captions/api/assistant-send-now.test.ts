@@ -707,6 +707,9 @@ describe("a video dropped in the Mac app goes as its path", () => {
     const carry = await next;
     expect(carry.user).toContain(`"clip.mov": Add a Media folder in Settings → Folders`);
     expect(carry.user).toContain("copy it into one of them");
+    // the hand-back is saved with the chat, so a restart can't give the same reply a second go
+    const saved = JSON.parse(readFileSync(path.join(process.env.DATA_DIR!, "assistant", "ned.json"), "utf-8")) as { resent?: string[] };
+    expect(saved.resent).toEqual([reply.id]);
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
     // its own send failing again ends it with the error: no going round
     await tool(carry.mcp.token, "use_file", { path: "/Volumes/Work/Media/clip.mov", to: "library" });
