@@ -1958,7 +1958,7 @@ export function Message({
             </span>
             <button
               type="button"
-              onClick={() => void sendAnswer(m.id, { error: "Cancelled by user" }).then((r) => r.ok && onView(r.data))}
+              onClick={onCancelSend}
               className="shrink-0 rounded-md border px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-muted"
             >
               Cancel

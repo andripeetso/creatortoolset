@@ -269,11 +269,11 @@ it("shows inline Mac guidance and a Cancel button for a pending m.send outside t
     pending: null,
     navigate: null,
   };
-  const cancelledView = { ...pendingView, messages: [pendingView.messages[0], { id: "r1", role: "assistant", text: "Cancelled by user", at: 2, status: "error" }] };
+  const cancelledView = { ...pendingView, messages: [pendingView.messages[0], { id: "r1", role: "assistant", text: "*Stopped.*", at: 2, status: "done" }] };
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     if (String(url) === "/api/assistant") return Response.json(pendingView);
     if (String(url) === "/api/assistant/chats") return Response.json({ chats: [] });
-    if (String(url) === "/api/assistant/sends/r1" && init?.method === "POST") {
+    if (String(url) === "/api/assistant/stop" && init?.method === "POST") {
       answers.push({ url: String(url), body: JSON.parse(String(init.body)) });
       return Response.json(cancelledView);
     }
@@ -291,7 +291,8 @@ it("shows inline Mac guidance and a Cancel button for a pending m.send outside t
     cancelBtn!.click();
     await new Promise((r) => setTimeout(r, 15));
   });
-  expect(answers).toEqual([{ url: "/api/assistant/sends/r1", body: { error: "Cancelled by user" } }]);
+  // a cancel stops the reply: a send error would hand the turn back to the AI to send it again
+  expect(answers).toEqual([{ url: "/api/assistant/stop", body: { reply: "r1" } }]);
 });
 
 it("probes ctlocal://media/ in the Mac app when droppedByPath misses and reports honest errors instead of faking { gone: true }", async () => {

@@ -686,7 +686,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     await p.answer(carry.id, "Added to Music.");
   });
 
-  it("a send answered with an error ends the reply cleanly with that reason, including mid-upload after { id }", async () => {
+  it("a send answered with an error hands the turn back to the AI with that reason, once, including mid-upload after { id }", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { ensureLibrary } = await import("./library/access");
     const { libraryDb } = await import("./library/db");
@@ -754,7 +754,7 @@ describe("a video dropped in the Mac app goes as its path", () => {
     expect((await app.request(`/api/assistant/sends/${reply.id}`, { method: "POST", ...json({ gone: true }, { cookie: p.cookie }) })).status).toBe(404);
   });
 
-  it("multiple use_file(path) calls in one turn settle into one resumed reply (or one merged error when all fail)", async () => {
+  it("multiple use_file(path) calls in one turn settle into one resumed reply (or one resumed turn carrying every error when all fail)", async () => {
     const { mkdirSync, writeFileSync } = await import("node:fs");
     const { ensureLibrary } = await import("./library/access");
     const { libraryDb } = await import("./library/db");
