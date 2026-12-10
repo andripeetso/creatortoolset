@@ -113,7 +113,7 @@ export default defineConfig({
     // a Mac running the suite is usually also running the apps people use: leave it half its cores (Linux and CI keep all)
     maxWorkers: process.platform === "darwin" ? "50%" : undefined,
     globalSetup: "./vitest.tmp.ts",
-    setupFiles: ["./vitest.server-work.ts"],
+    setupFiles: ["./vitest.server-work.ts", "./vitest.cleanup.ts"],
     // No free-disk reserve in tests: the test machine's temp disk may be a small one that other runs fill (a /tmp in
     // memory), and the 20 GB default then refused every file saved to the Media Library. The reserve's own tests
     // (api/library/routes.test.ts) set it themselves. No cut model (api/library/cuts.ts): a test machine with a graphics
@@ -136,7 +136,9 @@ export default defineConfig({
       },
       {
         extends: true,
-        test: { name: "ffmpeg", include: ffmpegFiles, maxWorkers: 4, testTimeout: 30_000, hookTimeout: 30_000, sequence: { groupOrder: 1 } }, // hooks too: several make their clips with ffmpeg in beforeAll
+        // hooks too: several make their clips with ffmpeg in beforeAll. In CI a test here gets a second try: on its
+        // small shared machine these were the tests that timed out with nothing wrong (45 of them in 83 red runs)
+        test: { name: "ffmpeg", include: ffmpegFiles, maxWorkers: 4, testTimeout: 30_000, hookTimeout: 30_000, retry: process.env.CI ? 1 : 0, sequence: { groupOrder: 1 } },
       },
     ],
   },

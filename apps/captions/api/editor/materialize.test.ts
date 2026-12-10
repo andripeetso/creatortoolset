@@ -974,11 +974,14 @@ describe("T9: Materializer Service, Lossless Baked Fallback & Pass-2 Worker", ()
       variant: "v1",
       signal: ac.signal,
     });
+    // watched from the start: the step can refuse while the save below is still being awaited, and a refusal nobody
+    // is listening for yet fails the whole run as an unhandled error with every test passed (12-10)
+    const refused = expect(runPromise).rejects.toThrow(/modified concurrently/i);
     // Concurrently save a newer revision while ffmpeg slicing is in flight
     const cur = readDraft(edit.id, "v1")!;
     await saveDraft(edit.id, "v1", { ...cur, notes: [...cur.notes, "Concurrent edit"] });
 
-    await expect(runPromise).rejects.toThrow(/modified concurrently/i);
+    await refused;
     // Concurrent note was preserved (not clobbered)
     expect(readDraft(edit.id, "v1")!.notes).toContain("Concurrent edit");
   });

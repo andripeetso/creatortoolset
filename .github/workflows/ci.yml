@@ -1,9 +1,20 @@
-# On every push and pull request: the type check and the public-repo guard in one job, and the web app's tests in four
-# jobs side by side (each takes a quarter of the test files), so a run ends in about the time of its slowest quarter.
+# On a push to main and on a pull request: the type check and the public-repo guard in one job, and the web app's tests
+# in six jobs side by side. The tests are two groups (vitest.config.ts): the many quick files, and the few that run
+# ffmpeg and take most of the time. Each group is cut in three, so the slow files no longer land in one job by chance
+# and a run ends in about the time of its slowest third. A side branch is not run on push (it was most of the runs, and
+# nobody read them): run one by hand with `gh workflow run ci.yml --ref <branch>`.
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# a newer push to a pull request ends the run of the one before it; every commit on main keeps its own run, which a
+# release asks for by commit (apps/mac/scripts/release.sh)
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -11,7 +22,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -27,13 +38,14 @@ jobs:
       - run: pnpm --filter @creator-toolset/relay test
 
   test:
-    name: test (${{ matrix.part }}/4)
+    name: test (${{ matrix.group }} ${{ matrix.part }}/3)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
-      fail-fast: false # every quarter reports: one red quarter does not hide what another would say
+      fail-fast: false # every job reports: one red job does not hide what another would say
       matrix:
-        part: [1, 2, 3, 4]
+        group: [unit, ffmpeg]
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -41,17 +53,37 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - name: ffmpeg
-        # apt can stall on a mirror and say nothing (one job sat here 14 minutes): the two steps that use the network
-        # are cut short and tried again, and the install itself then runs from what was fetched
+      # ffmpeg's packages are fetched once per runner image and kept: apt's mirrors stall (one job sat 14 minutes in
+      # apt-get update), and fetching them in every job was up to a minute and a half of each. A new image fetches again,
+      # so the kept packages always fit the libraries the image has.
+      - id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-debs
+          key: ffmpeg-debs-${{ runner.os }}-${{ steps.image.outputs.version }}
+      - name: ffmpeg (fetch)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ~/ffmpeg-debs
           for try in 1 2 3; do
-            sudo timeout 120 apt-get update -qq && sudo timeout 240 apt-get install -y -qq --download-only ffmpeg && break
+            sudo timeout 120 apt-get update -qq && sudo timeout 240 apt-get install -y -qq --download-only -o Dir::Cache::archives="$HOME/ffmpeg-debs" ffmpeg && break
             [ "$try" -lt 3 ] || exit 1
           done
-          sudo apt-get install -y -qq ffmpeg
+          sudo rm -rf ~/ffmpeg-debs/partial ~/ffmpeg-debs/lock
+          sudo chown -R "$USER" ~/ffmpeg-debs
+      - name: ffmpeg
+        run: sudo dpkg -i ~/ffmpeg-debs/*.deb > /dev/null && ffmpeg -version | head -1
       - run: pnpm install --frozen-lockfile
+      # the test browser is kept too, until the packages change
+      - id: browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Playwright Chromium
-        timeout-minutes: 5 # it installs system packages too, and a stalled mirror would hold the job to its limit
-        run: pnpm --filter @creator-toolset/captions exec playwright install --with-deps chromium
-      - run: pnpm --filter @creator-toolset/captions run test --shard=${{ matrix.part }}/4
+        if: steps.browser.outputs.cache-hit != 'true'
+        timeout-minutes: 5 # a stalled download would hold the job to its limit
+        run: pnpm --filter @creator-toolset/captions exec playwright install chromium
+      - run: pnpm --filter @creator-toolset/captions run test --project ${{ matrix.group }} --shard=${{ matrix.part }}/3
