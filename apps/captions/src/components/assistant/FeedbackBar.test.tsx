@@ -91,8 +91,15 @@ describe("FeedbackBar multi-video feedback strip", () => {
     const el = renderBar(withReplaced);
     expect(el.textContent).toContain("3 open");
     expect(el.querySelector('[title*="across 2 videos"]')).not.toBeNull();
-    // one plain line until it is unrolled
-    expect(el.textContent).toContain("Video feedback");
+    // one plain line until it is unrolled, led by where the box sends: the chat
+    const sendsTo = () => [...el.querySelectorAll<HTMLButtonElement>('[aria-label="Sends to"] button')];
+    expect(sendsTo().map((b) => [b.textContent, b.getAttribute("aria-checked")])).toEqual([["Chat", "true"], ["Video comments", "false"]]);
+    // picking the other one turns the box into the video's comment box, and back
+    act(() => sendsTo()[1]!.click());
+    expect(useFeedback.getState().on).toBe(true);
+    expect(sendsTo().map((b) => b.getAttribute("aria-checked"))).toEqual(["false", "true"]);
+    act(() => sendsTo()[0]!.click());
+    expect(useFeedback.getState().on).toBe(false);
     expect(el.querySelector('button[aria-label="Switch video"]')).toBeNull();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     // unrolling shows one dropdown instead of a stack of pills
@@ -148,9 +155,8 @@ describe("FeedbackBar multi-video feedback strip", () => {
 
     const el = renderBar(msgWithCuts);
     // Header uses a compact video selector dropdown instead of stacked pills
-    expect(el.textContent).toContain("Feedback");
+    expect(el.querySelector('[aria-label="Sends to"] [aria-checked="true"]')?.textContent).toBe("Video comments");
     expect(el.querySelector('button[aria-label="Switch video"]')?.textContent).toContain("Version A");
-    expect(el.textContent).toContain("Back to chat");
     // Compact drawer header does not repeat the full video title under the dropdown
     expect(el.textContent).not.toContain("Campaign – Video 2 · Draft 2 · Version A");
     // Drawer is visible immediately in feedback mode without an extra click
@@ -198,7 +204,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(el.textContent).not.toContain("Loading feedback");
   });
 
-  it("re-opens and animates a newly added comment even if the list was collapsed, and folds back on Back to chat", async () => {
+  it("re-opens and animates a newly added comment even if the list was collapsed, and folds back on switching to Chat", async () => {
     const base = {
       asset: "a1",
       n: 2,
@@ -247,7 +253,7 @@ describe("FeedbackBar multi-video feedback strip", () => {
       useFeedback.setState({ on: false, added: null });
     });
     expect(el.textContent).not.toContain("Fresh feedback");
-    expect(el.textContent).toContain("Video feedback");
+    expect(el.querySelector('[aria-label="Sends to"] [aria-checked="true"]')?.textContent).toBe("Chat");
     expect(el.querySelector('button[aria-label="Switch video"]')).toBeNull();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     expect(el.querySelector('button[aria-label="Switch video"]')).not.toBeNull();

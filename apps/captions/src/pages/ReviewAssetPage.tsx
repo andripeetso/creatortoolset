@@ -1708,7 +1708,7 @@ function Review({
                 }
               }}
               rows={3}
-              placeholder={dropping ? "Drop to attach it to this comment" : drawMode ? "Draw on the frame, then say what to change" : "Write a comment"}
+              placeholder={dropping ? "Drop to attach it to this comment" : drawMode ? "Draw on the frame, then say what to change" : besideChat ? "Comment on this video" : "Write a comment"}
               className="[field-sizing:content] min-h-20 max-h-[50vh] w-full resize-none rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-[var(--workspace-tint)]"
             />
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -1781,7 +1781,8 @@ function Review({
                 disabled={posting || uploadingRefs || (!text.trim() && !draft.length && !refIds.length && !plugged)}
                 onClick={() => void post()}
               >
-                {posting ? <Loader2 className="animate-spin" /> : <Send />} Send
+                {/* beside the chats the same box place also sends chat messages: name what this one adds */}
+                {posting ? <Loader2 className="animate-spin" /> : <Send />} {besideChat ? "Add comment" : "Send"}
               </Button>
             </div>
             {bridge.pendingLabels().length > 0 && (

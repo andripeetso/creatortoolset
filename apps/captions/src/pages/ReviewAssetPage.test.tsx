@@ -275,7 +275,7 @@ describe("submitting a comment snaps focus back to the timeline", () => {
     });
     await act(async () => {});
 
-    const box = host.querySelector<HTMLTextAreaElement>('textarea[placeholder="Write a comment"]')!;
+    const box = host.querySelector<HTMLTextAreaElement>('textarea[placeholder="Comment on this video"]')!;
     expect(box).not.toBeNull();
     box.focus();
     expect(document.activeElement).toBe(box);

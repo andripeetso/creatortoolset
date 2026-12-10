@@ -3,12 +3,41 @@ import { useNavigate } from "react-router";
 import { Check, ChevronDown, ChevronRight, ChevronsUpDown, MessageSquareText } from "lucide-react";
 import type { AssistantMessage, CutState } from "@contracts/assistant";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useChatMode, washTo } from "@/lib/chat-mode";
 import { useFeedback, type CurrentFeedback } from "@/lib/review-feedback";
 import { FeedbackComments } from "./FeedbackComments";
 
 const setSlot = (el: HTMLElement | null) => useFeedback.setState({ slot: el });
-const toggle = () => useFeedback.setState((s) => ({ on: !s.on }));
+
+/**
+ * Where the message box sends: the chat, or the open Review video's comments. Both stay in sight with the live one
+ * filled in, so the box never leaves it to guessing (owner, 2026-12-10).
+ */
+function SendsTo({ on, onTint }: { on: boolean; onTint?: boolean }) {
+  const item = `h-6 px-2 text-[11px] data-[state=on]:pointer-events-none ${
+    onTint
+      ? "border-white/40 text-white hover:bg-white/15 hover:text-white data-[state=on]:bg-white data-[state=on]:text-black"
+      : "text-muted-foreground data-[state=on]:bg-foreground data-[state=on]:text-background"
+  }`;
+  return (
+    <>
+      <span className={onTint ? "shrink-0 text-white/90" : "shrink-0 text-muted-foreground"}>Sends to</span>
+      <ToggleGroup
+        type="single"
+        variant="outline"
+        size="sm"
+        aria-label="Sends to"
+        className="shrink-0 shadow-none"
+        value={on ? "video" : "chat"}
+        onValueChange={(v) => v && useFeedback.setState({ on: v === "video" })}
+      >
+        <ToggleGroupItem value="chat" className={item}>Chat</ToggleGroupItem>
+        <ToggleGroupItem value="video" className={item}>Video comments</ToggleGroupItem>
+      </ToggleGroup>
+    </>
+  );
+}
 
 function scrollToChatVideo(key: string) {
   let target: HTMLElement | undefined;
@@ -219,8 +248,8 @@ function VideoPicker({
 
 /**
  * Over the message box only while a Review video stands beside the chats (owner, 2026-12-10: plain chatting shows no
- * comments; the cut cards keep theirs): one plain
- * neutral line until unrolled or feedback mode is on. A compact video/version dropdown replaces stacked video pills so
+ * comments; the cut cards keep theirs). It leads with the Sends to switch (chat, or that video's comments), then one
+ * plain neutral line until unrolled or feedback mode is on. A compact video/version dropdown replaces stacked video pills so
  * the bar stays uncluttered while still letting you switch versions and jump/resolve/delete timecoded comments inline.
  *
  * In feedback mode the box writes on the video on the right, so the dropdown shows that video and picking another one
@@ -335,10 +364,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
           }`}
         >
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <MessageSquareText className="size-3.5 shrink-0" aria-hidden />
-            <span className="shrink-0 font-semibold [text-shadow:0_1px_1px_rgb(0_0_0/0.2)]">
-              {videos.length > 1 ? "Feedback" : "Feedback mode"}
-            </span>
+            <SendsTo on onTint />
             {currentItem ? (
               <VideoPicker videos={videos} selected={currentItem} onSelect={selectVideo} onTint />
             ) : (
@@ -347,13 +373,6 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={toggle}
-            className="shrink-0 rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-black hover:bg-white/90"
-          >
-            Back to chat
-          </button>
         </div>
 
         {showDrawer && (
@@ -396,7 +415,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
     ? totalOpen > 0
       ? `${totalOpen} open`
       : `${totalComments} resolved`
-    : "Timecoded notes";
+    : "None yet";
 
   const chatSubtitleTitle = withFeedback.length > 1
     ? `${totalOpen > 0 ? `${totalOpen} open` : `${totalComments} resolved`} across ${withFeedback.length} videos — the chat reads these comments when you ask for changes`
@@ -405,7 +424,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   const chatHead = (
     <>
       <MessageSquareText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-      <span className="shrink-0 font-medium">Video feedback</span>
+      <span className="shrink-0 font-medium">Comments</span>
       <span className="min-w-0 flex-1 truncate text-muted-foreground" title={chatSubtitleTitle}>
         {chatSubtitle}
       </span>
@@ -415,6 +434,7 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
   return (
     <div className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in">
       <div className="flex min-h-6 items-center gap-2">
+        <SendsTo on={false} />
         {canUnroll ? (
           <button
             type="button"
@@ -427,15 +447,6 @@ export function FeedbackBar({ messages }: { messages?: AssistantMessage[] }) {
           </button>
         ) : (
           <div className="flex min-w-0 flex-1 items-center gap-2">{chatHead}</div>
-        )}
-        {count !== null && (
-          <button
-            type="button"
-            onClick={toggle}
-            className="shrink-0 rounded-md border border-border/80 bg-background/70 px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-background"
-          >
-            Feedback mode
-          </button>
         )}
       </div>
       {expanded && (
