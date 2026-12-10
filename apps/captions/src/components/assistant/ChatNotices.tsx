@@ -85,6 +85,7 @@ export function ErrorBox({
       <p className="mt-1 pl-6 text-[13px] leading-relaxed whitespace-pre-line [overflow-wrap:anywhere] text-foreground/85">
         <LinkedText
           text={body}
+          bare
           linkClass="text-[var(--tint)] underline decoration-current/40 underline-offset-2 hover:decoration-current"
         />
       </p>

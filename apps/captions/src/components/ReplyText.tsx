@@ -114,13 +114,22 @@ export function linkParts(text: string): Array<{ text: string; href?: string }> 
 }
 
 /** Plain text (a person's own message, an error) with its addresses as links that open in a new tab. */
-export function LinkedText({ text, linkClass = "underline underline-offset-2" }: { text: string; linkClass?: string }) {
+export function LinkedText({
+  text,
+  linkClass = "underline underline-offset-2",
+  bare = false,
+}: {
+  text: string;
+  linkClass?: string;
+  /** Show links without their https:// so a short address stays on the line. */
+  bare?: boolean;
+}) {
   return (
     <>
       {linkParts(text).map((p, i) =>
         p.href ? (
           <a key={i} href={p.href} target="_blank" rel="noreferrer" className={cn("select-text [overflow-wrap:anywhere]", linkClass)}>
-            {p.text}
+            {bare ? p.text.replace(/^https?:\/\/(?:www\.)?/i, "") : p.text}
           </a>
         ) : (
           p.text

@@ -62,7 +62,7 @@ describe("ErrorBox", () => {
     );
     const alert = document.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Provider error");
-    expect(alert?.textContent).toContain("Pay at https://claude.ai/settings/billing or use a different provider");
+    expect(alert?.textContent).toContain("Pay at claude.ai/settings/billing or use a different provider");
     expect(alert?.textContent).not.toContain("Claude on the Mac:");
     const link = alert?.querySelector("a");
     expect(link?.getAttribute("href")).toBe("https://claude.ai/settings/billing");
