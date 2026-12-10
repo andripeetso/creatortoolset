@@ -195,4 +195,79 @@ describe("pre-mix A1 normalization & anti-pumping real FFmpeg integration (REM-0
     const qc2 = await analyzeAudioQc(round2Out, { durationS: durS, hasAudioClips: true });
     expect(qc2.issues).toEqual([]);
   }, 45_000);
+
+  it("calibrates unlinked A1 voice (separate voice file over screen recording) to -16 LUFS BEFORE mixing music on A3", async () => {
+    const fps = 30;
+    const durS = 5;
+    const frames = durS * fps;
+
+    // 1. Silent screen-capture video on V1 (no link to A1)
+    const screenMp4 = path.join(dir, "screen-silent.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", `color=c=#112233:s=320x180:r=${fps}:d=${durS}`,
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+      screenMp4,
+    ]);
+
+    // 2. Separate quiet -31 LUFS voice recording on A1 (unlinked from V1, no link id)
+    const voiceWav = path.join(dir, "voice-separate-quiet.wav");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", `aevalsrc=sin(2*PI*440*t):s=48000:d=${durS}`,
+      "-af", "volume=-28dB",
+      "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
+      voiceWav,
+    ]);
+
+    // 3. Quietly mixed music bed on A3 (~ -9 LUFS source at -23 dB -> plays at ~ -32 LUFS)
+    const musicWav = path.join(dir, "music-hot-master.wav");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", `aevalsrc=sin(2*PI*220*t):s=48000:d=${durS}`,
+      "-af", "volume=-6dB",
+      "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
+      musicWav,
+    ]);
+
+    // Only voice plays in [0..3s]; voice stops at 3s and music continues alone in [3..5s] so we can measure BOTH stems in the final mix!
+    const tl: Timeline = {
+      name: "Unlinked Voice Bus Test",
+      fps,
+      width: 320,
+      height: 180,
+      sources: {
+        screen: { versionId: "sc1", name: "screen.mp4", fps, tc: 0, dur: frames, w: 320, h: 180 },
+        voice: { versionId: "vo1", name: "voice.wav", fps, tc: 0, dur: frames, w: 0, h: 0 },
+        music: { versionId: "mu1", name: "song.wav", fps, tc: 0, dur: frames, w: 0, h: 0 },
+      },
+      tracks: {
+        V1: { name: "V1", items: [{ src: "screen", in: 0, len: frames, rec: 0 }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Voice", items: [{ src: "voice", in: 0, len: 3 * fps, rec: 0 }] },
+        A2: { name: "Game", items: [] },
+        A3: { name: "Music", items: [{ src: "music", in: 0, len: frames, rec: 0, gainDb: -23 }] },
+      },
+      markers: [],
+    };
+    const files = { screen: screenMp4, voice: voiceWav, music: musicWav };
+
+    for (const [label, renderFn] of [
+      ["preview.ts", (out: string) => renderPreview(tl, files, out)],
+      ["plan-render.ts", (out: string) => renderPlanPreview(tl, files, out)],
+    ] as const) {
+      const out = path.join(dir, `unlinked-${label.replace(/\./g, "-")}.mp4`);
+      await renderFn(out);
+
+      // Voice section [0.5..2.5s] must be calibrated to ~ -16 LUFS
+      const voiceSectionLufs = await measureSliceViaQc(out, 0.5, 2.0);
+      expect(voiceSectionLufs, `${label} voice`).toBeGreaterThanOrEqual(-18);
+      expect(voiceSectionLufs, `${label} voice`).toBeLessThanOrEqual(-14);
+
+      // Music-only tail [3.3..4.8s] must stay ~ -32 LUFS (NOT boosted alongside the voice!)
+      const musicTailLufs = await measureSliceViaQc(out, 3.3, 1.5);
+      expect(musicTailLufs, `${label} music tail`).toBeLessThanOrEqual(-28);
+      expect(voiceSectionLufs - musicTailLufs, `${label} voice-over-music separation`).toBeGreaterThanOrEqual(12);
+    }
+  }, 45_000);
 });

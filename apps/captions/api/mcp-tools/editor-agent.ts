@@ -1,7 +1,9 @@
 import { cleanEdits, diagnoseEditField, isEdgeCrop, type ItemEdit, type TimelineItem, type TimelineView } from "../../contracts/edit-timeline";
-import type { Draft, DraftHistoryEntry, Edit, EditFeedback, LineTakes } from "../../contracts/editor";
+import { trackIdsOf, type Draft, type DraftHistoryEntry, type Edit, type EditFeedback, type Item, type LineTakes, type Timeline } from "../../contracts/editor";
+import { decodeSoundMap, formatAudioClipTag, summarizeTimelineSound } from "../editor/audio-view";
 import { HOUSE_RULES } from "../editor/house";
 import { timelineDiff } from "../editor/edits";
+import type { SourceSound } from "../editor/sound";
 import { describeEdits } from "../../contracts/edit-summary";
 import { clock, pick, str, ToolError, when, type Args, type ToolContext, type ToolModule, type WorkCard } from "./types";
 
@@ -346,10 +348,32 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
   if (last) out.push(`Last change to ${draft}: ${last}`);
   const v = d?.view as TimelineView | undefined;
   const rawSize = d?.size as { w?: number; h?: number } | undefined;
-  const tlDim = d?.timeline as { width?: number; height?: number } | undefined;
-  const stageW = typeof rawSize?.w === "number" && rawSize.w > 0 ? rawSize.w : typeof tlDim?.width === "number" && tlDim.width > 0 ? tlDim.width : undefined;
-  const stageH = typeof rawSize?.h === "number" && rawSize.h > 0 ? rawSize.h : typeof tlDim?.height === "number" && tlDim.height > 0 ? tlDim.height : undefined;
+  const tl = d?.timeline as Timeline | undefined;
+  const stageW = typeof rawSize?.w === "number" && rawSize.w > 0 ? rawSize.w : typeof tl?.width === "number" && tl.width > 0 ? tl.width : undefined;
+  const stageH = typeof rawSize?.h === "number" && rawSize.h > 0 ? rawSize.h : typeof tl?.height === "number" && tl.height > 0 ? tl.height : undefined;
   const sizeTag = stageW && stageH ? `${stageW}×${stageH}, ` : "";
+
+  // Read measured per-source loudness (BS.1770 blocks / short-clip RMS) so the AI sees real LUFS instead of guessing dB offsets.
+  const soundMap: Record<string, SourceSound> = {};
+  const rawAudioByKey = new Map<string, Item>();
+  if (tl?.tracks) {
+    const audioIds = new Set<string>();
+    for (const tid of trackIdsOf(tl.tracks, "A")) {
+      for (const it of tl.tracks[tid]?.items ?? []) {
+        rawAudioByKey.set(`${tid}:${it.rec}`, it);
+        if (it.enabled !== false && it.src && !it.src.startsWith("local_")) audioIds.add(it.src);
+      }
+    }
+    const ids = [...audioIds];
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = await ctx
+        .json<Record<string, SourceSound>>("/api/editor/sound", "POST", { sources: ids.slice(i, i + 50) })
+        .catch(() => null);
+      if (chunk && typeof chunk === "object") Object.assign(soundMap, chunk);
+    }
+  }
+  const decodedSound = decodeSoundMap(soundMap);
+
   if (v) {
     const windowed = fromS !== undefined || toS !== undefined;
     const winFrom = fromS ?? 0;
@@ -360,7 +384,22 @@ async function viewOf(ctx: ToolContext, a: Args): Promise<Args> {
       const items = windowed
         ? t.items.filter((i) => (i.rec + i.len) / v.fps > winFrom && i.rec / v.fps < winTo)
         : t.items;
-      out.push(`${t.id}: ${items.map((i) => `${i.key} ${clock(i.rec / v.fps)} ${i.len}f ${i.detail ? `${i.detail}: ` : ""}"${i.label}"`).join(" | ") || "(empty)"}`);
+      const isAudio = t.id.startsWith("A");
+      out.push(
+        `${t.id}: ${
+          items
+            .map((i) => {
+              const rawItem = isAudio && tl ? rawAudioByKey.get(i.key) : undefined;
+              const audioTag = rawItem && tl ? ` ${formatAudioClipTag(tl, rawItem, decodedSound, soundMap)}` : "";
+              return `${i.key} ${clock(i.rec / v.fps)} ${i.len}f ${i.detail ? `${i.detail}: ` : ""}"${i.label}"${audioTag}`;
+            })
+            .join(" | ") || "(empty)"
+        }`,
+      );
+    }
+    if (tl?.tracks) {
+      const soundLines = summarizeTimelineSound(tl, soundMap, decodedSound, windowed ? { fromS: winFrom, toS: winTo } : undefined);
+      out.push(...soundLines);
     }
     if (v.words.length) {
       if (windowed) {
@@ -552,7 +591,7 @@ export const editorAgentTools: ToolModule = {
     {
       name: "editor_view",
       description:
-        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline (resolution, tracks, keys, times, words, rhythm summary), its cards, open Review comments, critique, post steps (with options) and lines with take counts, and the house defaults. Pass from_s/to_s to window long timelines/words, words_offset/lines_offset/script_offset to read past truncation, include_script: false to skip script text, or card_script (e.g. 'c1') to read a card's JS script on demand.",
+        "Read an edit before changing it: brief, script, every note (the newest marked), the version's timeline (resolution, tracks, keys, times, per-clip audio gains & measured LUFS, sound balance summary, words, rhythm summary), its cards, open Review comments, critique, post steps (with options) and lines with take counts, and the house defaults. Pass from_s/to_s to window long timelines/words, words_offset/lines_offset/script_offset to read past truncation, include_script: false to skip script text, or card_script (e.g. 'c1') to read a card's JS script on demand.",
       inputSchema: {
         type: "object",
         properties: {
@@ -820,7 +859,7 @@ export const editorAgentTools: ToolModule = {
     },
     {
       name: "timeline_audio_mix",
-      description: "Clean A2/A3..A9 track hygiene, normalize SFX/music levels by preset, anti-stack SFX, and duck music under speech in one call.",
+      description: "Clean A2/A3..A9 track hygiene, calibrate SFX and music levels by preset using measured LUFS when available (including music clips placed on A3..A9), anti-stack SFX, and duck music under speech in one call.",
       inputSchema: {
         type: "object",
         properties: {

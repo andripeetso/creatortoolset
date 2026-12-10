@@ -31,7 +31,7 @@ import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { sayFor } from "./progress";
 import { followPicked, HELD_NOTE } from "./subject";
-import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { analyzeAudioQc } from "./audio-qc";
 import { atempo, renderChunkedSfxMix, renderPlanPreview, soundless } from "./plan-render";
 import { cachedSegment, segDir, trimSegments } from "./segcache";
@@ -1331,26 +1331,60 @@ export async function renderPreview(
 
     const listFile = path.join(parts, "list.txt");
     await writeFile(listFile, list.join("\n"));
-    // Calibrate the concatenated A1 voice bus to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice.
-    const voiceLufs = heard ? await measureConcatVoiceLufs(listFile) : null;
+    // Calibrate the full A1 voice bus (both V1-linked clips in listFile and unlinked/L/J-cut A1 clips)
+    // to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice and separate voice tracks
+    // are never left unnormalized against music.
+    const looseA1 = a1.filter((it) => !under.has(it));
+    const nonA1Tracks = trackIdsOf(tl.tracks, "A", true);
+    const hasVoice = heard || looseA1.length > 0;
+    let voiceBusWav: string | null = null;
+    if (looseA1.length > 0) {
+      const a1Mix = await renderChunkedSfxMix(
+        tl,
+        files,
+        1,
+        "[0:a]",
+        ["A1"],
+        (it) => !under.has(it as RenderItem) && !silent.has(it.src),
+        { tempDir: parts, durationS: previewSeconds(tl), signal },
+      );
+      if (a1Mix) {
+        voiceBusWav = path.join(parts, "voice-bus.wav");
+        await ffmpeg([
+          "-f", "concat", "-safe", "0", "-i", listFile,
+          ...a1Mix.inputs,
+          "-filter_complex", a1Mix.filter,
+          "-map", "[sfxm]",
+          "-vn",
+          "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+          voiceBusWav,
+        ]);
+      }
+    }
+    const voiceLufs = voiceBusWav
+      ? await measureAudioFileLufs(voiceBusWav, signal)
+      : heard
+        ? await measureConcatVoiceLufs(listFile, signal)
+        : null;
     const voiceGainDb = voiceBusGainDb(voiceLufs, undefined, { respectAttenuation: hasIntentionalVoiceAttenuation(tl) });
-    const { bed, pre: voicePre } = voiceBusPreFilter(heard, voiceGainDb);
-    const audioTracks = trackIdsOf(tl.tracks, "A");
+    const voiceInput = voiceBusWav ? "[1:a]" : "[0:a]";
+    const { bed, pre: voicePre } = voiceBusPreFilter(hasVoice, voiceGainDb, voiceInput);
     const sfx = await renderChunkedSfxMix(
       tl,
       files,
-      1,
+      voiceBusWav ? 2 : 1,
       bed,
-      audioTracks,
-      (it) => !under.has(it as RenderItem) && !silent.has(it.src),
+      nonA1Tracks,
+      (it) => !silent.has(it.src),
       { tempDir: parts, durationS: previewSeconds(tl), signal },
     );
-    const postMixGainDb = !heard && sfx && hasActiveMusicBed(tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx)) : 0;
-    const master = masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb });
+    const postMixGainDb = !hasVoice && sfx && hasActiveMusicBed(tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx)) : 0;
+    const master = masterAudioChain({ heard: hasVoice, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb, voiceInput });
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
+      ...(voiceBusWav ? ["-i", voiceBusWav] : []),
       ...(sfx?.inputs ?? []),
-      ...(master.afOnly
+      ...(master.afOnly && !voiceBusWav
         ? ["-af", master.afOnly]
         : ["-filter_complex", master.filter, "-map", "0:v", "-map", "[a]"]),
       "-c:v", "copy", "-ar", "48000",

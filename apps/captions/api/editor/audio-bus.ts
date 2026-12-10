@@ -157,14 +157,52 @@ export async function measureMixedLufs(
 }
 
 /**
- * Builds the optional pre-mix voice gain stage feeding `sfxMix`.
- * When A1 is heard and needs >= 0.05 dB correction, outputs `[vbus]`; otherwise feeds `[0:a]` directly.
+ * Measures the integrated loudness (LUFS) of a single audio/media file in one fast
+ * audio-only EBU R128 pass. Returns null when silent or unmeasurable.
  */
-export function voiceBusPreFilter(heard: boolean, gainDb: number): { bed: string; pre: string | null } {
-  if (!heard || !Number.isFinite(gainDb) || Math.abs(gainDb) < 0.05) {
-    return { bed: "[0:a]", pre: null };
+export async function measureAudioFileLufs(filePath: string, signal?: AbortSignal): Promise<number | null> {
+  if (!filePath || signal?.aborted || !existsSync(filePath)) return null;
+  try {
+    let stderr = "";
+    const res = await runMediaTool(
+      [
+        "-nostdin",
+        "-nostats",
+        "-i", filePath,
+        "-vn",
+        "-af", "ebur128=peak=none",
+        "-f", "null",
+        "-",
+      ],
+      {
+        soon: true,
+        timeoutMs: 20_000,
+        signal,
+        maxStderrBytes: 64_000,
+        onStderrChunk: (chunk) => {
+          stderr += chunk;
+          if (stderr.length > 64_000) stderr = stderr.slice(-32_000);
+        },
+      },
+    );
+    if (res.aborted || res.timedOut || res.code !== 0) return null;
+    const report = parseEbur128Output(stderr || res.stderr);
+    if (report.integratedLufs === null || report.integratedLufs <= SILENCE_FLOOR_LUFS) return null;
+    return report.integratedLufs;
+  } catch {
+    return null;
   }
-  return { bed: "[vbus]", pre: `[0:a]volume=${gainDb.toFixed(2)}dB[vbus]` };
+}
+
+/**
+ * Builds the optional pre-mix voice gain stage feeding `sfxMix`.
+ * When A1 is heard and needs >= 0.05 dB correction, outputs `[vbus]`; otherwise feeds `input` directly.
+ */
+export function voiceBusPreFilter(heard: boolean, gainDb: number, input = "[0:a]"): { bed: string; pre: string | null } {
+  if (!heard || !Number.isFinite(gainDb) || Math.abs(gainDb) < 0.05) {
+    return { bed: input, pre: null };
+  }
+  return { bed: "[vbus]", pre: `${input}volume=${gainDb.toFixed(2)}dB[vbus]` };
 }
 
 /**
@@ -177,7 +215,9 @@ export function masterAudioChain(opts: {
   voicePre: string | null;
   sfxFilter: string | null;
   postMixGainDb?: number;
+  voiceInput?: string;
 }): { filter: string; afOnly?: string } {
+  const voiceIn = opts.voiceInput ?? "[0:a]";
   if (opts.sfxFilter) {
     const postGain =
       !opts.heard && typeof opts.postMixGainDb === "number" && Number.isFinite(opts.postMixGainDb) && Math.abs(opts.postMixGainDb) >= 0.05
@@ -193,10 +233,10 @@ export function masterAudioChain(opts: {
   if (opts.heard) {
     const filter = opts.voicePre
       ? `${opts.voicePre};[vbus]${MASTER_LIMITER_FILTER}[a]`
-      : `[0:a]${MASTER_LIMITER_FILTER}[a]`;
+      : `${voiceIn}${MASTER_LIMITER_FILTER}[a]`;
     return { filter };
   }
-  return { filter: "[0:a]anull[a]", afOnly: "anull" };
+  return { filter: `${voiceIn}anull[a]`, afOnly: "anull" };
 }
 
 /**

@@ -1252,6 +1252,63 @@ describe("WS-05 async job/resume scoping, critique skipped handling, and editor_
     expect(hand).toMatch(/h2 at 0:40\.00.*\[their own timeline edits: Cartwheel on V2: /);
   });
 
+  it("editor_view annotates audio clips with gains and measured LUFS from /api/editor/sound and warns on bad voice/music balance", async () => {
+    const blocksAt = (lufs: number) => {
+      const arr = new Float32Array(40);
+      arr.fill(10 ** ((lufs + 0.691) / 10));
+      return Buffer.from(arr.buffer).toString("base64");
+    };
+    const tl = {
+      name: "Sound Check",
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      sources: {
+        ver_voice: { versionId: "ver_voice", name: "voice.wav", fps: 30, tc: 0, dur: 120, w: 0, h: 0 },
+        ver_song: { versionId: "ver_song", name: "song.mp3", fps: 30, tc: 0, dur: 120, w: 0, h: 0 },
+      },
+      tracks: {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Voice", items: [{ src: "ver_voice", in: 0, len: 120, rec: 0, gainDb: 12 }] },
+        A2: { name: "Music", items: [] },
+        A3: { name: "Sound", items: [{ src: "ver_song", in: 0, len: 120, rec: 0, gainDb: -10 }] },
+      },
+      markers: [],
+    };
+    const tv = {
+      name: "Sound Check",
+      fps: 30,
+      duration: 120,
+      width: 1920,
+      height: 1080,
+      tracks: [
+        { id: "A1", name: "Voice", items: [{ key: "A1:0", track: "A1", rec: 0, len: 120, label: "voice.wav", src: "ver_voice" }] },
+        { id: "A3", name: "Sound", items: [{ key: "A3:0", track: "A3", rec: 0, len: 120, label: "song.mp3", src: "ver_song" }] },
+      ],
+      words: [],
+      flags: [],
+    };
+    const { ctx, calls } = fakeCtx((path, method) => {
+      if (path === `/api/editor/${EDIT}`) return { id: EDIT, name: "Sound Check", drafts: ["v1"] };
+      if (path === `/api/editor/${EDIT}/drafts/v1`) return { view: tv, timeline: tl };
+      if (path === "/api/editor/sound" && method === "POST") {
+        return {
+          ver_voice: { blocks: blocksAt(-32) },
+          ver_song: { blocks: blocksAt(-9) },
+        };
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+
+    const { view: text } = (await editorAgentTools.handlers.editor_view!({ edit: EDIT }, ctx)) as { view: string };
+    expect(calls.some((c) => c.path === "/api/editor/sound" && c.method === "POST")).toBe(true);
+    expect(text).toContain('A1: A1:0 0:00.00 120f "voice.wav" [gain +12 dB, src -32.0 → plays -20.0 LUFS]');
+    expect(text).toContain('A3: A3:0 0:00.00 120f "song.mp3" [gain -10 dB, src -9.0 → plays -19.0 LUFS]');
+    expect(text).toContain("Sound mix (measured LUFS");
+    expect(text).toContain('Balance warning: A3 ("Sound") plays at -19.0 LUFS over speech while A1 voice renders at -16.0 LUFS');
+  });
+
   it("visual_generate validates inputs, calls POST /drafts/:variant/visual with from_s/to_s, and exposes step label + work card (WS-11)", async () => {
     expect(editorAgentTools.defs.some((d) => d.name === "visual_generate")).toBe(true);
     expect(editorAgentTools.steps?.visual_generate).toBe("Generating audio-reactive visualizer");

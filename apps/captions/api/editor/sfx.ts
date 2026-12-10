@@ -42,6 +42,7 @@ export function looksLikeSfxOnMusicTrack(
 ): boolean {
   if (src && isStillSource(src)) return false;
   if (src?.soundKind === "effect") return true;
+  if (src?.soundKind === "music") return false;
   const hintText = [...opts.hintParts, src?.name].filter(Boolean).join(" ");
   const words = nameWords(hintText);
   const inMusicFolder = /(?:^|[/\\])music(?:[/\\]|$)/i.test(src?.localPath ?? "");
@@ -51,6 +52,29 @@ export function looksLikeSfxOnMusicTrack(
   if (sfxTypeOf(hintText, 99) !== null || hasExplicitSfxWord) return true;
   if (typeof opts.explicitGain === "number" && Number.isFinite(opts.explicitGain)) return false;
   return opts.durS > 0 && opts.durS <= SFX_AUTO_ROUTE_MAX_S;
+}
+
+const MUSIC_CLIP_MIN_S = 20;
+
+/**
+ * Symmetric classifier for deciding whether a clip placed on `A3..A9` is actually a music bed/song rather than
+ * a punctual SFX cue, so `timeline_audio_mix` applies music targets & speech ducking instead of boosting it to SFX level.
+ */
+export function looksLikeMusicClip(
+  src: TimelineSource | undefined,
+  opts: { hintParts: Array<string | undefined>; durS: number },
+): boolean {
+  if (src && isStillSource(src)) return false;
+  if (src?.soundKind === "effect") return false;
+  if (src?.soundKind === "music") return true;
+  const hintText = [...opts.hintParts, src?.name].filter(Boolean).join(" ");
+  const words = nameWords(hintText);
+  const hasExplicitSfxWord = words.some((w) => SFX_EXTRA_WORDS.has(w)) || /\bsound[\s_-]?effects?\b/i.test(hintText);
+  if (hasExplicitSfxWord || sfxTypeOf(hintText, 99) !== null) return false;
+  const inMusicFolder = /(?:^|[/\\])music(?:[/\\]|$)/i.test(src?.localPath ?? "");
+  if (inMusicFolder || words.some((w) => MUSIC_WORDS.has(w))) return true;
+  const audioOnly = src ? src.mediaKind === "audio" || !(src.w > 0 && src.h > 0) : false;
+  return audioOnly && opts.durS >= MUSIC_CLIP_MIN_S;
 }
 
 const SUSTAINED_TYPES = new Set<SfxType>(["riser"]);

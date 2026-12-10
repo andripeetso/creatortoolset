@@ -622,6 +622,75 @@ describe("arrangeTimelineSections", () => {
     expect(reframed.timeline.tracks.V1.items[0]!.frame).toBe("fit");
     expect(reframed.timeline.reframe).toBeUndefined();
   });
+
+  it("calibrates music and SFX gains from measuredLufs so loud and quiet tracks hit the same target LUFS", () => {
+    const tl = makeTimeline({
+      sources: {
+        voice: { versionId: "voice", name: "voice.wav", fps: 30, tc: 0, dur: 900, w: 0, h: 0 },
+        loudSong: { versionId: "loudSong", name: "Loud Track.mp3", fps: 30, tc: 0, dur: 900, w: 0, h: 0, soundKind: "music" },
+        quietSong: { versionId: "quietSong", name: "Quiet Ambient.mp3", fps: 30, tc: 0, dur: 900, w: 0, h: 0, soundKind: "music" },
+        pop: { versionId: "pop", name: "pop.wav", fps: 30, tc: 0, dur: 30, w: 0, h: 0, soundKind: "effect" },
+      },
+      tracks: {
+        V1: { name: "V1", items: [] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Voice", items: [{ src: "voice", in: 0, len: 300, rec: 0 }] },
+        A2: {
+          name: "Music",
+          items: [
+            { src: "loudSong", in: 0, len: 300, rec: 0 },
+            { src: "quietSong", in: 0, len: 300, rec: 300 },
+          ],
+        },
+        A3: { name: "SFX", items: [{ src: "pop", in: 0, len: 15, rec: 60 }] },
+      },
+    });
+
+    const res = mixTimelineAudio(tl, {
+      preset: "voice_first",
+      duckMusic: false,
+      measuredLufs: { loudSong: -9, quietSong: -24, pop: -10 },
+    });
+
+    // voice_first targets -32 LUFS for music -> loud (-9) gets -23 dB, quiet (-24) gets -8 dB
+    expect(res.timeline.tracks.A2.items[0]!.gainDb).toBe(-23);
+    expect(res.timeline.tracks.A2.items[1]!.gainDb).toBe(-8);
+    // voice_first targets -24 LUFS for SFX -> pop (-10) gets -14 dB
+    expect(res.timeline.tracks.A3.items[0]!.gainDb).toBe(-14);
+    expect(res.lufsCalibrated).toBe(3);
+  });
+
+  it("recognizes music clips placed on A3..A9, calibrating them as music and ducking under A1 speech instead of boosting to SFX level", () => {
+    const tl = makeTimeline({
+      sources: {
+        voice: { versionId: "voice", name: "voice.wav", fps: 30, tc: 0, dur: 900, w: 0, h: 0 },
+        game: { versionId: "game", name: "screen.mp4", fps: 30, tc: 0, dur: 900, w: 1920, h: 1080 },
+        song: { versionId: "song", name: "Theme Song.mp3", fps: 30, tc: 0, dur: 900, w: 0, h: 0, mediaKind: "audio" },
+      },
+      tracks: {
+        V1: { name: "V1", items: [{ src: "game", in: 0, len: 900, rec: 0 }] },
+        V2: { name: "V2", items: [] },
+        A1: { name: "Voice", items: [{ src: "voice", in: 0, len: 300, rec: 150 }] },
+        A2: { name: "Game", items: [{ src: "game", in: 0, len: 900, rec: 0, gainDb: -18 }] },
+        A3: { name: "Sound", items: [{ src: "song", in: 0, len: 900, rec: 0 }] },
+      },
+    });
+
+    const res = mixTimelineAudio(tl, {
+      preset: "voice_first",
+      duckMusic: true,
+      cleanTracks: false,
+      measuredLufs: { song: -9 },
+    });
+
+    const a3Song = res.timeline.tracks.A3.items[0] as Item & { keys?: { gain_db?: [number, number, string?][] } };
+    // Must be calibrated as music (-23 dB ducked / -15 dB open), NOT boosted to SFX (-12 dB)!
+    expect(a3Song.keys?.gain_db?.length).toBeGreaterThan(0);
+    const keyVals = a3Song.keys!.gain_db!.map((k) => k[1]);
+    expect(Math.min(...keyVals)).toBe(-23);
+    expect(Math.max(...keyVals)).toBe(-15);
+    expect(res.duckPoints).toBeGreaterThan(0);
+  });
 });
 
 describe("MCP intent tool registration and work-prefs schema", () => {

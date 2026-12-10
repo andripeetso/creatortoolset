@@ -6,7 +6,7 @@ import { isStillSource, trackIdsOf, type AnyTrackId, type Item, type Timeline } 
 import { filterEscape, requireFontsDir } from "../export";
 import { hasSound } from "../library/media/probe";
 import { ffmpeg, ffmpegTo, withSignal } from "../library/media/run";
-import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { hasActiveMusicBed, hasIntentionalVoiceAttenuation, masterAudioChain, measureAudioFileLufs, measureConcatVoiceLufs, measureMixedLufs, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { frameDuration } from "./fcpxml";
 import { fitted } from "./framing";
 import { cdlFilter, type Cdl } from "./grade";
@@ -488,9 +488,11 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
     const shots = [...tl.tracks.V1.items].sort((a, b) => a.rec - b.rec);
     const silent = await soundless(tl, files);
     const voices = tl.tracks.A1.mute ? [] : tl.tracks.A1.items.filter((x) => x.enabled !== false && !silent.has(x.src));
+    const usedVoices = new Set<Item>();
     let heard = false;
     for (const [j, v] of shots.entries()) {
       const a = voices.find((x) => v.link && x.link === v.link);
+      if (a) usedVoices.add(a);
       heard ||= !!a;
       const src = tl.sources[v.src]!;
       // an inset plays over the shot before it, from where that shot ends (pulled back when its source ends sooner)
@@ -662,27 +664,60 @@ export async function renderPlanPreview(tl: Timeline, files: Record<string, stri
         },
       },
     };
-    // Calibrate the concatenated A1 voice bus to -16 LUFS BEFORE mixing A2 music & A3..A9 SFX so SFX hits never pump voice.
-    const voiceLufs = heard ? await measureConcatVoiceLufs(listFile, signal) : null;
+    // Calibrate the full A1 voice bus (both linked A1 in listFile and any unlinked A1 clips) to -16 LUFS BEFORE mixing A2..A9.
+    const looseA1 = voices.filter((x) => !usedVoices.has(x) && x.len > 0 && x.rec < totalFrames && !!tl.sources[x.src] && !!files[x.src]);
+    const hasVoice = heard || looseA1.length > 0;
+    let voiceBusWav: string | null = null;
+    if (looseA1.length > 0) {
+      const a1Mix = await renderChunkedSfxMix(
+        a2Tl,
+        files,
+        1,
+        "[0:a]",
+        ["A1"],
+        (it) => !usedVoices.has(it) && it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src),
+        { tempDir: parts, durationS: total, signal },
+      );
+      if (a1Mix) {
+        voiceBusWav = path.join(parts, "voice-bus.wav");
+        const voiceArgs = [
+          "-f", "concat", "-safe", "0", "-i", listFile,
+          ...a1Mix.inputs,
+          "-filter_complex", a1Mix.filter,
+          "-map", "[sfxm]",
+          "-vn",
+          "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+          voiceBusWav,
+        ];
+        await (signal ? withSignal(signal, () => ffmpeg(voiceArgs)) : ffmpeg(voiceArgs));
+      }
+    }
+    const voiceLufs = voiceBusWav
+      ? await measureAudioFileLufs(voiceBusWav, signal)
+      : heard
+        ? await measureConcatVoiceLufs(listFile, signal)
+        : null;
     const voiceGainDb = voiceBusGainDb(voiceLufs, undefined, { respectAttenuation: hasIntentionalVoiceAttenuation(tl) });
-    const { bed, pre: voicePre } = voiceBusPreFilter(heard, voiceGainDb);
+    const voiceInput = voiceBusWav ? "[1:a]" : "[0:a]";
+    const { bed, pre: voicePre } = voiceBusPreFilter(hasVoice, voiceGainDb, voiceInput);
     const audioOverlays = trackIdsOf(a2Tl.tracks, "A", true);
     const sfx = await renderChunkedSfxMix(
       a2Tl,
       files,
-      1,
+      voiceBusWav ? 2 : 1,
       bed,
       audioOverlays,
       (it) => it.len > 0 && it.rec < totalFrames && !!tl.sources[it.src] && !!files[it.src] && !silent.has(it.src),
       { tempDir: parts, durationS: total, signal },
     );
-    const postMixGainDb = !heard && sfx && hasActiveMusicBed(a2Tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
-    const mix = `${masterAudioChain({ heard, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb }).filter};[a]asetpts=PTS-STARTPTS,apad=whole_dur=${total.toFixed(6)},atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS[a_out]`;
-    // the B-roll's inputs come after the joined shots (0) and the mixed sound (A2 + A3)
-    const v2First = 1 + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
+    const postMixGainDb = !hasVoice && sfx && hasActiveMusicBed(a2Tl) ? voiceBusGainDb(await measureMixedLufs(listFile, sfx, signal)) : 0;
+    const mix = `${masterAudioChain({ heard: hasVoice, voicePre, sfxFilter: sfx?.filter ?? null, postMixGainDb, voiceInput }).filter};[a]asetpts=PTS-STARTPTS,apad=whole_dur=${total.toFixed(6)},atrim=0:${total.toFixed(6)},asetpts=PTS-STARTPTS[a_out]`;
+    // the B-roll's inputs come after the joined shots (0), optional voiceBusWav, and the mixed sound (A2 + A3)
+    const v2First = (voiceBusWav ? 2 : 1) + (sfx ? sfx.inputs.filter((x) => x === "-i").length : 0);
     const v2 = v2OverlayFilter(tl, files, v2First);
     await ffmpegTo(out, [
       "-f", "concat", "-safe", "0", "-i", listFile,
+      ...(voiceBusWav ? ["-i", voiceBusWav] : []),
       ...(sfx?.inputs ?? []),
       ...(v2?.inputs ?? []),
       "-filter_complex", v2 ? `${mix};${v2.filter}` : mix,

@@ -13,19 +13,30 @@ import type { FramingMode } from "../../contracts/editor-policy";
 import { duckKeyframes, speechSpansOf, type KeyedItem } from "./bed";
 import { clampFades } from "./edits";
 import { fitted, frameForMode, panLimit, pathIn, tiltFor, tiltLimit } from "./framing";
-import { looksLikeSfxOnMusicTrack, SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
+import { looksLikeMusicClip, looksLikeSfxOnMusicTrack, SFX_ANTISTACK_SAME_S, SFX_TRACKS, type SfxTrackId } from "./sfx";
 
 export const FRAMING_MODES = ["fill", "fit", "blur_bg", "letterbox"] as const;
 
 export const AUDIO_MIX_PRESETS = ["voice_first", "cinematic", "subtle", "punchy"] as const;
 export type AudioMixPreset = (typeof AUDIO_MIX_PRESETS)[number];
 
+/** Fallback static gain offsets used when a source has no measured LUFS yet. */
 const AUDIO_PRESET_LEVELS: Record<AudioMixPreset, { sfxDb: number; musicDb: number }> = {
   voice_first: { sfxDb: -12, musicDb: -20 },
   cinematic: { sfxDb: -10, musicDb: -16 },
   subtle: { sfxDb: -16, musicDb: -22 },
   punchy: { sfxDb: -8, musicDb: -18 },
 };
+
+/** Calibrated loudness targets (LUFS) relative to the -16 LUFS voice bus when measured source loudness is available. */
+const AUDIO_PRESET_LUFS: Record<AudioMixPreset, { sfxLufs: number; musicLufs: number; musicSwellLu: number }> = {
+  voice_first: { sfxLufs: -24, musicLufs: -32, musicSwellLu: 8 },
+  cinematic: { sfxLufs: -22, musicLufs: -28, musicSwellLu: 8 },
+  subtle: { sfxLufs: -28, musicLufs: -34, musicSwellLu: 8 },
+  punchy: { sfxLufs: -20, musicLufs: -30, musicSwellLu: 8 },
+};
+
+const round1 = (n: number): number => Math.round(n * 10) / 10;
 
 const AUDIO_GAIN_MIN_DB = -60;
 const AUDIO_GAIN_MAX_DB = 12;
@@ -171,6 +182,8 @@ export interface MixTimelineAudioOptions {
   normalize?: boolean;
   duckMusic?: boolean;
   cleanTracks?: boolean;
+  /** Optional measured source integrated loudness (source key → LUFS) for LUFS-calibrated gain targeting. */
+  measuredLufs?: Readonly<Record<string, number>>;
 }
 
 export interface MixTimelineAudioResult {
@@ -178,6 +191,7 @@ export interface MixTimelineAudioResult {
   sfxNormalized: number;
   sfxRerouted: number;
   duckPoints: number;
+  lufsCalibrated?: number;
   summary: string;
 }
 
@@ -186,6 +200,12 @@ function looksLikeMisplacedSfx(tl: Timeline, item: Item): boolean {
   const durS = tl.fps > 0 ? item.len / tl.fps : 0;
   const explicitGain = (item as Item & { gain_db?: number }).gain_db ?? item.gainDb;
   return looksLikeSfxOnMusicTrack(src, { hintParts: [item.src], durS, explicitGain });
+}
+
+function looksLikeMusicOnSfxTrack(tl: Timeline, item: Item): boolean {
+  const src = tl.sources[item.src];
+  const durS = tl.fps > 0 ? item.len / tl.fps : 0;
+  return looksLikeMusicClip(src, { hintParts: [item.src], durS });
 }
 
 function ensureTrack(tracks: Record<string, Track | undefined>, tid: AnyTrackId): Track {
@@ -205,6 +225,8 @@ function ensureTrack(tracks: Record<string, Track | undefined>, tid: AnyTrackId)
 export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): MixTimelineAudioResult {
   const presetName: AudioMixPreset = opts?.preset && opts.preset in AUDIO_PRESET_LEVELS ? opts.preset : "voice_first";
   const preset = AUDIO_PRESET_LEVELS[presetName];
+  const presetLufs = AUDIO_PRESET_LUFS[presetName];
+  const measuredLufs = opts?.measuredLufs;
   const cleanTracks = opts?.cleanTracks !== false;
   const normalize = opts?.normalize !== false;
   const duckMusic = opts?.duckMusic !== false;
@@ -215,6 +237,12 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
   let sfxRerouted = 0;
   let sfxNormalized = 0;
   let duckPoints = 0;
+  let lufsCalibrated = 0;
+
+  const measuredOf = (srcKey: string): number | undefined => {
+    const v = measuredLufs?.[srcKey];
+    return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  };
 
   const hasOverlap = (items: readonly Item[], rec: number, endRec: number) =>
     items.some((it) => it.rec < endRec && rec < it.rec + it.len);
@@ -268,8 +296,13 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
       const kept: Item[] = [];
       for (let idx = 0; idx < tr.items.length; idx++) {
         const item = tr.items[idx]!;
+        // Music beds placed on A3..A9 are not punctual SFX hits — don't anti-stack nudge or reroute them
+        if (looksLikeMusicOnSfxTrack(tl, item)) {
+          kept.push(item);
+          continue;
+        }
         const prev = kept.at(-1);
-        if (prev && item.rec - prev.rec < minGapFrames) {
+        if (prev && !looksLikeMusicOnSfxTrack(tl, prev) && item.rec - prev.rec < minGapFrames) {
           const alt = pickSfxLane(item, tid);
           if (alt) {
             ensureTrack(tracks, alt).items.push(item);
@@ -317,12 +350,23 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
             ? item.gainDb
             : undefined;
       if (isSfx) {
+        // Music clips sitting on A3..A9 are normalized & ducked as music in step 4, never boosted to SFX level
+        if (looksLikeMusicOnSfxTrack(tl, item)) continue;
         if (normalize) {
-          // Raw unmixed SFX (unset or 0 dB) receive preset.sfxDb; intentionally tiered SFX shift by delta from prior preset (idempotent).
-          const targetDb =
-            curGain === undefined || Math.abs(curGain) < 1e-6
-              ? preset.sfxDb
-              : clampAudioGain(curGain + presetDeltaDb);
+          // Raw unmixed SFX (unset or 0 dB) calibrate to preset LUFS when measured (else preset.sfxDb);
+          // intentionally tiered SFX shift by delta from prior preset (idempotent).
+          const srcLufs = measuredOf(item.src);
+          let targetDb: number;
+          if (curGain === undefined || Math.abs(curGain) < 1e-6) {
+            if (srcLufs !== undefined) {
+              targetDb = clampAudioGain(round1(presetLufs.sfxLufs - srcLufs));
+              lufsCalibrated++;
+            } else {
+              targetDb = preset.sfxDb;
+            }
+          } else {
+            targetDb = clampAudioGain(curGain + presetDeltaDb);
+          }
           if (item.gainDb !== targetDb || item.gain_db !== targetDb) {
             item.gainDb = targetDb;
             item.gain_db = targetDb;
@@ -345,55 +389,69 @@ export function mixTimelineAudio(tl: Timeline, opts?: MixTimelineAudioOptions): 
     tr.items.sort((a, b) => a.rec - b.rec);
   }
 
-  // 4. Music normalization + dynamic ducking on A2
+  // 4. Music normalization + dynamic ducking on A2 AND any music clips placed on A3..A9
   const nextTl: Timeline = { ...tl, tracks: tracks as Timeline["tracks"], ...(normalize ? { audioMixPreset: presetName } : {}) };
   const speechSpans = duckMusic ? speechSpansOf(nextTl) : [];
-  if (tracks.A2?.items.length) {
-    // Base silence level is up to +10 dB above ducked target (capped at -6 dB) so ducked speech level hits preset.musicDb
-    const baseDb = clampAudioGain(Math.min(-6, preset.musicDb + 10));
-    const duckDb = preset.musicDb - baseDb;
+  const mixMusicItem = (raw: Item): KeyedItem & { gain_db?: number } => {
+    const item = raw as KeyedItem & { gain_db?: number };
+    const srcFps = tl.sources[item.src]?.fps || fps;
+    const curGain =
+      typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
+        ? item.gain_db
+        : typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
+          ? item.gainDb
+          : undefined;
+    const srcLufs = measuredOf(item.src);
+    const targetMusicDb =
+      srcLufs !== undefined ? clampAudioGain(round1(presetLufs.musicLufs - srcLufs)) : preset.musicDb;
+    if (normalize && srcLufs !== undefined) lufsCalibrated++;
+    const baseDb =
+      srcLufs !== undefined
+        ? clampAudioGain(Math.min(0, round1(targetMusicDb + presetLufs.musicSwellLu)))
+        : clampAudioGain(Math.min(-6, preset.musicDb + 10));
+    const duckDb = round1(targetMusicDb - baseDb);
 
-    tracks.A2.items = tracks.A2.items.map((raw) => {
-      const item = raw as KeyedItem & { gain_db?: number };
-      const srcFps = tl.sources[item.src]?.fps || fps;
-      const curGain =
-        typeof item.gain_db === "number" && Number.isFinite(item.gain_db)
-          ? item.gain_db
-          : typeof item.gainDb === "number" && Number.isFinite(item.gainDb)
-            ? item.gainDb
-            : undefined;
-      if (duckMusic && speechSpans.length > 0) {
-        const effBase = normalize ? baseDb : clampAudioGain(curGain ?? baseDb);
-        const effDuck = normalize ? duckDb : Math.min(-4, preset.musicDb - effBase);
-        const keys = duckKeyframes(speechSpans, item, fps, srcFps, { baseDb: effBase, duckDb: effDuck });
-        if (keys.length) {
-          duckPoints += keys.length;
-          return {
-            ...item,
-            gainDb: effBase,
-            gain_db: effBase,
-            keys: { ...(item.keys ?? {}), gain_db: keys },
-          };
-        }
+    if (duckMusic && speechSpans.length > 0) {
+      const effBase = normalize ? baseDb : clampAudioGain(curGain ?? baseDb);
+      const effDuck = normalize ? duckDb : Math.min(-4, targetMusicDb - effBase);
+      const keys = duckKeyframes(speechSpans, item, fps, srcFps, { baseDb: effBase, duckDb: effDuck });
+      if (keys.length) {
+        duckPoints += keys.length;
+        return {
+          ...item,
+          gainDb: effBase,
+          gain_db: effBase,
+          keys: { ...(item.keys ?? {}), gain_db: keys },
+        };
       }
-      // Strip stale gain_db ducking keyframes when ducking is disabled or no speech spans cover this clip.
-      const cleanedKeys = item.keys
-        ? (() => {
-            const { gain_db: _g, ...otherKeys } = item.keys;
-            return Object.keys(otherKeys).length ? otherKeys : undefined;
-          })()
-        : undefined;
-      const { keys: _prevKeys, ...withoutKeys } = item;
-      const base = cleanedKeys ? { ...withoutKeys, keys: cleanedKeys } : withoutKeys;
-      if (normalize) {
-        return { ...base, gainDb: preset.musicDb, gain_db: preset.musicDb };
-      }
-      return base;
-    });
+    }
+    // Strip stale gain_db ducking keyframes when ducking is disabled or no speech spans cover this clip.
+    const cleanedKeys = item.keys
+      ? (() => {
+          const { gain_db: _g, ...otherKeys } = item.keys;
+          return Object.keys(otherKeys).length ? otherKeys : undefined;
+        })()
+      : undefined;
+    const { keys: _prevKeys, ...withoutKeys } = item;
+    const base = cleanedKeys ? { ...withoutKeys, keys: cleanedKeys } : withoutKeys;
+    if (normalize) {
+      return { ...base, gainDb: targetMusicDb, gain_db: targetMusicDb };
+    }
+    return base;
+  };
+
+  if (tracks.A2?.items.length) {
+    tracks.A2.items = tracks.A2.items.map(mixMusicItem);
+  }
+  for (const tid of SFX_TRACKS) {
+    const tr = tracks[tid];
+    if (!tr?.items.length) continue;
+    tr.items = tr.items.map((item) => (looksLikeMusicOnSfxTrack(tl, item) ? mixMusicItem(item) : item));
   }
 
-  const summary = `Audio mix (${presetName}): ${sfxNormalized} SFX normalized, ${sfxRerouted} rerouted, ${duckPoints} music ducking keyframe${duckPoints === 1 ? "" : "s"}.`;
-  return { timeline: nextTl, sfxNormalized, sfxRerouted, duckPoints, summary };
+  const lufsNote = lufsCalibrated > 0 ? `, ${lufsCalibrated} LUFS-calibrated` : "";
+  const summary = `Audio mix (${presetName}): ${sfxNormalized} SFX normalized, ${sfxRerouted} rerouted, ${duckPoints} music ducking keyframe${duckPoints === 1 ? "" : "s"}${lufsNote}.`;
+  return { timeline: nextTl, sfxNormalized, sfxRerouted, duckPoints, ...(lufsCalibrated > 0 ? { lufsCalibrated } : {}), summary };
 }
 
 export interface ArrangeTimelineSectionsResult {

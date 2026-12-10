@@ -45,6 +45,7 @@ import type { ClosedGenerator, ClosedSymbol, SymbolicMeta } from "../../contract
 import type { FramingMode } from "../../contracts/editor-policy";
 import type { TimelineSource } from "../../contracts/editor";
 import { applyEdits, clampFades, draftView, EditRefused, sanitizeItemEdits } from "./edits";
+import { readCachedSourceLufs } from "./audio-view";
 import {
   AUDIO_MIX_PRESETS,
   FRAMING_MODES,
@@ -1853,7 +1854,14 @@ editorApp.post("/:id/drafts/:name/render", async (c) => {
 /** Shared transactional runner for high-level intent endpoints (`/intent/reframe`, `/intent/audio-mix`, `/intent/arrange`). */
 async function runIntentDraft(
   c: C,
-  run: (d: NonNullable<ReturnType<typeof readDraft>>, r: Loaded, b: Record<string, unknown>) => { timeline: Timeline; summary: string; extra: Record<string, unknown> } | { error: string },
+  run: (
+    d: NonNullable<ReturnType<typeof readDraft>>,
+    r: Loaded,
+    b: Record<string, unknown>,
+  ) =>
+    | { timeline: Timeline; summary: string; extra: Record<string, unknown> }
+    | { error: string }
+    | Promise<{ timeline: Timeline; summary: string; extra: Record<string, unknown> } | { error: string }>,
 ) {
   const r = await load(c, true);
   const name = c.req.param("name");
@@ -1880,7 +1888,7 @@ async function runIntentDraft(
     }
     let result: { timeline: Timeline; summary: string; extra: Record<string, unknown> } | { error: string };
     try {
-      result = run(d, r, b);
+      result = await run(d, r, b);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err), code: "invalid" }, 400);
     }
@@ -1933,23 +1941,30 @@ editorApp.post("/:id/drafts/:name/intent/reframe", (c) =>
   }),
 );
 
-/** High-level intent: cleans A2/A3..A9 track hygiene, normalizes levels by preset, anti-stacks SFX, and ducks music under speech. */
+/** High-level intent: cleans A2/A3..A9 track hygiene, normalizes levels by preset (using measured LUFS when available), anti-stacks SFX, and ducks music under speech. */
 editorApp.post("/:id/drafts/:name/intent/audio-mix", (c) =>
-  runIntentDraft(c, (d, _r, b) => {
+  runIntentDraft(c, async (d, _r, b) => {
     const presetRaw = b.preset;
     if (presetRaw !== undefined && (typeof presetRaw !== "string" || !(AUDIO_MIX_PRESETS as readonly string[]).includes(presetRaw))) {
       return { error: `preset must be one of ${AUDIO_MIX_PRESETS.join(", ")}` };
     }
+    const measuredLufs = await readCachedSourceLufs(d.timeline);
     const res = mixTimelineAudio(d.timeline, {
       ...(typeof presetRaw === "string" ? { preset: presetRaw as AudioMixPreset } : {}),
       ...(typeof b.normalize === "boolean" ? { normalize: b.normalize } : {}),
       ...(typeof b.duckMusic === "boolean" ? { duckMusic: b.duckMusic } : {}),
       ...(typeof b.cleanTracks === "boolean" ? { cleanTracks: b.cleanTracks } : {}),
+      ...(Object.keys(measuredLufs).length ? { measuredLufs } : {}),
     });
     return {
       timeline: res.timeline,
       summary: res.summary,
-      extra: { sfxNormalized: res.sfxNormalized, sfxRerouted: res.sfxRerouted, duckPoints: res.duckPoints },
+      extra: {
+        sfxNormalized: res.sfxNormalized,
+        sfxRerouted: res.sfxRerouted,
+        duckPoints: res.duckPoints,
+        ...(res.lufsCalibrated ? { lufsCalibrated: res.lufsCalibrated } : {}),
+      },
     };
   }),
 );
