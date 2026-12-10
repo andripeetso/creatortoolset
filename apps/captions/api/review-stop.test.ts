@@ -19,6 +19,18 @@ vi.mock("./ffmpeg-runtime", async (real) => {
   const actual = await real<typeof import("./ffmpeg-runtime")>();
   return { ...actual, ffmpegCommand: () => (hold ? SLEEP : actual.ffmpegCommand()) };
 });
+// a save can be held open while a test does something else: a Stop below lands inside one
+let heldSave: null | ((data: unknown) => Promise<void>) = null;
+vi.mock("./lib/write-json", async (real) => {
+  const actual = await real<typeof import("./lib/write-json")>();
+  return {
+    ...actual,
+    writeJsonAtomic: async (file: string, data: unknown, indent?: number) => {
+      await actual.writeJsonAtomic(file, data, indent);
+      await heldSave?.(data);
+    },
+  };
+});
 const taskHooks = {
   offload: false,
   onStartTask: null as null | ((kind: string, ref: string) => Promise<{ state: "queued"; id: number }>),
@@ -125,6 +137,40 @@ it("a Stop while the upload is still being copied in holds: the run that follows
   await adding;
   await reviewJobsDone();
   expect(((await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { n: number; status: string; error?: string }[] } }).asset.versions[0]).toMatchObject({ status: "error", error: "Stopped" });
+}, 30_000);
+
+it("a Stop that lands while the run saves what it read of the file starts no ffmpeg after it", async () => {
+  // the run's save between reading the file and making its thumbnail is held open, so the Stop lands exactly there,
+  // where it finds no process to kill
+  let reached!: () => void;
+  const saving = new Promise<void>((r) => (reached = r));
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  heldSave = async (data) => {
+    const m = data as { name?: string; versions?: { progress?: number }[] };
+    if (!m?.name?.startsWith("Gap") || m.versions?.[0]?.progress !== 0.1) return;
+    heldSave = null;
+    reached();
+    await released;
+  };
+  taskHooks.dropped.length = 0;
+  try {
+    const added = await addVersion(undefined, { owner: "ana", name: "Gap.avi", mime: "video/x-msvideo", bytes: 1, workspace: WS }, async (dest) => void execFileSync("cp", [clip, dest]));
+    const id = added!.meta.id;
+    await saving;
+    const stop = app.request(`/${id}/stop`, { method: "POST" });
+    // the Stop marks the version stopped, then drops its task: once the drop shows, the mark is in
+    await vi.waitFor(() => expect(taskHooks.dropped).toContainEqual({ kind: "review-transcode", ref: `${id}/1` }), 10_000);
+    release();
+    expect((await stop).status).toBe(200);
+    await reviewJobsDone();
+    expect(existsSync(path.join(reviewVersionDir(id, 1), "thumb.jpg"))).toBe(false);
+    const after = (await (await app.request(`/assets/${id}`)).json()) as { asset: { versions: { status: string; error?: string }[] } };
+    expect(after.asset.versions[0]).toMatchObject({ status: "error", error: "Stopped" });
+  } finally {
+    heldSave = null;
+    release();
+  }
 }, 30_000);
 
 it("a Stop during offload startTask drops the newly created task and leaves Retry unblocked", async () => {

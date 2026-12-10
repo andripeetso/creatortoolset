@@ -116,8 +116,9 @@ describe.skipIf(serverPlugins.length > 0)("editor commands in the chat", () => {
 
     // nobody answers in time (8 s, cut short here): the editor is not open there
     const wait = NLE_WAIT_MS_BY_KIND as { state: number };
+    const was = wait.state;
     wait.state = 150;
-    const quiet = await call(editor, "nle_state").finally(() => (wait.state = 8_000));
+    const quiet = await call(editor, "nle_state").finally(() => (wait.state = was));
     expect(JSON.parse(quiet.text)).toMatchObject({ status: "not_open" });
     expect(quiet.text).toContain("navigate");
 
