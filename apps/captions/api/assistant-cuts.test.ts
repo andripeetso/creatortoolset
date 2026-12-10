@@ -197,6 +197,34 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(promptFor("ana", [cutMsg("m2", live, 2)])).not.toContain("The videos this chat made");
   });
 
+  it("gives a turn the comments on every video of the chat, also one whose card is not in what the turn is sent", () => {
+    const far = seedAsset({ name: "Tiny Acrobatics · Ep 7", editId: "edit_c7" });
+    writeFileSync(path.join(dir, "review", far, "comments.json"), JSON.stringify([{ id: "c7", version: 1, text: "ends too early", author: "ana", user: "ana", createdAt: 1000 }]));
+    const chat: AssistantMessage[] = [
+      cutMsg("m1", far, 1),
+      { id: "r1", role: "assistant", text: "Anything else?", at: 2000, status: "done" },
+      { id: "u1", role: "user", text: "left a note on episode 7", at: 3000, notes: ["c7"] },
+    ];
+    // a kept session's turn is sent only the last message: the card of the video is before it
+    expect(promptFor("ana", chat.slice(-1), undefined, false, { all: chat })).toContain(`- c7, "ends too early"`);
+  });
+
+  it("gives the AI a comment written after a video was approved or rejected, and lets the older ones rest", async () => {
+    const done = seedAsset({ name: "Tiny Acrobatics · Ep 6", editId: "edit_c6" });
+    await setApproval(done, "approved", "ana");
+    const later = Date.now() + 60_000;
+    writeFileSync(
+      path.join(dir, "review", done, "comments.json"),
+      JSON.stringify([
+        { id: "old6", version: 1, text: "from before it was approved", author: "ana", user: "ana", createdAt: 1000 },
+        { id: "new6", version: 1, text: "start it one line earlier", author: "ana", user: "ana", createdAt: later },
+      ]),
+    );
+    const prompt = promptFor("ana", [cutMsg("m1", done, 1), { id: "u1", role: "user", text: "one more thing on 6", at: later + 1, notes: ["old6", "new6"] }]);
+    expect(prompt).toContain(`- new6, "start it one line earlier"`);
+    expect(prompt).not.toContain("from before it was approved");
+  });
+
   it("remembers what a reply left not done under a bare Not done heading, not the heading", () => {
     const chat: Parameters<typeof updateLedgerChecklists>[0] = {};
     updateLedgerChecklists(chat, "**Done:**\n- Ep 2 is in Review\n\n**Not done:**\n- Ep 7: the blur is still running\n- Ep 8: waiting for the new copy\n\nMore soon.");

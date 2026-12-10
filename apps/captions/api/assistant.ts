@@ -2068,11 +2068,14 @@ function ownOpenNotes(username: string, messages: AssistantMessage[]) {
   let lines = 0;
   for (const asset of assets) {
     const meta = readMetaSync(asset);
-    if (!meta || meta.deletedAt || meta.approval?.status === "rejected" || meta.approval?.status === "approved") continue;
+    if (!meta || meta.deletedAt) continue;
+    // an approved or rejected video is settled and its older comments rest; one written after that is a new instruction
+    // (four written on an approved video minutes before a message never reached the AI with it)
+    const settled = meta.approval?.status === "rejected" || meta.approval?.status === "approved" ? (meta.approval.at ?? Infinity) : 0;
     const kept = new Set(meta.versions.filter((x) => !x.removed).map((x) => x.n));
     const n = Math.max(0, ...kept);
     // a note left open on an earlier draft is still one to do: nobody did it
-    const own = readCommentsSync(asset).filter((c) => kept.has(c.version) && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim()).slice(0, 20);
+    const own = readCommentsSync(asset).filter((c) => kept.has(c.version) && !c.parentId && !c.resolved && c.user === username && !c.ai && c.text.trim() && c.createdAt > settled).slice(0, 20);
     if (!own.length) continue;
     out.push({ asset, name: meta.name, n, own });
     if ((lines += 1 + own.length) >= 60) break;
@@ -2199,13 +2202,16 @@ export function promptFor(
   // task's prompt and a wake carry no stamp): that holds for the turns the app sends after it too
   const asked = [...done].reverse().find((m) => m.role === "user" && (m.notes || m.noComments));
   const plain = asked?.noComments;
-  const notes = openNotes(username, done, new Set(plain ? [] : asked?.notes));
+  // every video of the chat, not only the ones whose cards this prompt shows: a kept session's turn shows only what came
+  // after its last reply, and a comment on any other video was dropped without a word
+  const whole = (opts?.all ?? messages).filter((m) => m.status !== "thinking");
+  const notes = openNotes(username, whole, new Set(plain ? [] : asked?.notes));
   const sections = [
     earlier,
     older > 0 ? saidBefore(done.slice(0, -HISTORY)) : "",
     lines.join("\n\n"),
     working,
-    videosNow((opts?.all ?? messages).filter((m) => m.status !== "thinking")),
+    videosNow(whole),
     notes && plain ? "The user sent their last message without their open Review comments: leave those comments for later, unless the message asks for them." : notes,
     facts.length ? facts.join("\n") : "",
     clock ? `${clock}\n\nAnswer the user's last message.` : "Answer the user's last message.",
