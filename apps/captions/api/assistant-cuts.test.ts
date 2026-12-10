@@ -183,6 +183,29 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain(`[cut: Hook 2 · Draft 1 → /review/${a2}?v=1 (awaiting review)]`);
   });
 
+  it("says where each of the chat's videos stands, a rejected one as out, also to a turn that is sent only the newest message", async () => {
+    const out = seedAsset({ name: "Tiny Acrobatics · Ep 1", editId: "edit_b1" });
+    await setApproval(out, "rejected", "ana");
+    const live = seedAsset({ name: "Tiny Acrobatics · Ep 2", editId: "edit_b2", versions: [1, 2] });
+    writeFileSync(path.join(dir, "review", live, "comments.json"), JSON.stringify([{ id: "b1", version: 2, text: "tighter", author: "ana", user: "ana", createdAt: 1000 }]));
+    const chat: AssistantMessage[] = [cutMsg("m1", out, 1), cutMsg("m2", live, 2), { id: "u1", role: "user", text: "where are my videos", at: 2000 }];
+    // a kept session's turn: only what came after its last reply, with the whole chat for the board
+    const prompt = promptFor("ana", chat.slice(-1), undefined, false, { all: chat });
+    expect(prompt).toContain(`The videos this chat made, as they stand now:\n- "Tiny Acrobatics · Ep 1" (/review/${out}): rejected\n- "Tiny Acrobatics · Ep 2" (/review/${live}): Draft 2, waiting for the user's review, 1 open comment`);
+    expect(prompt).toContain("A rejected video is out");
+    // one video needs no board: its own mark says where it stands
+    expect(promptFor("ana", [cutMsg("m2", live, 2)])).not.toContain("The videos this chat made");
+  });
+
+  it("keeps the user's own earlier words in a prompt whose window no longer shows them", () => {
+    const filler: AssistantMessage[] = Array.from({ length: 22 }, (_, i) => ({ id: `f${i}`, role: "assistant" as const, text: `Draft ${i} is in Review.`, at: 2000 + i, status: "done" as const }));
+    const prompt = promptFor("ana", [{ id: "u0", role: "user", text: "every video three minutes\nat most", at: 1000 }, ...filler, { id: "u9", role: "user", text: "where are they", at: 9000 }]);
+    expect(prompt).toContain("What the user wrote earlier in this chat, oldest first");
+    expect(prompt).toContain("- every video three minutes at most");
+    // a chat that fits the window says nothing twice
+    expect(promptFor("ana", [{ id: "u0", role: "user", text: "every video three minutes", at: 1000 }])).not.toContain("What the user wrote earlier");
+  });
+
   it("attaches live top-level comment counts per version in enrichMessages and includes them in promptFor", () => {
     const a1 = seedAsset({ name: "Video A", editId: "edit_c1", versions: [1, 2] });
     const a2 = seedAsset({ name: "Video B", editId: "edit_c2", versions: [1] });

@@ -2118,13 +2118,56 @@ export function openNotes(username: string, messages: AssistantMessage[], only: 
   return [`The user's open comments in Review on the videos this chat made: on the newest draft, or left open on an earlier one and never done. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`, rest].filter(Boolean).join("\n");
 }
 
-/** The prompt: the recent messages, persisted working state, what came with the newest message, and the live clock at the dynamic tail. */
+/** The most a prompt says of what the user wrote before its window. */
+const SAID_BEFORE_MAX = 6000;
+
+/**
+ * What the user wrote in the part of the chat a prompt no longer shows, in their own words, oldest first. The window
+ * (HISTORY) fills with the app's own "Draft N is in Review" lines in a chat that makes several videos: one of eight
+ * showed 6 of the user's 31 messages, and a new session never read the rest with chat_history.
+ */
+function saidBefore(older: AssistantMessage[]): string {
+  const said = older.filter((m) => m.role === "user" && !m.internal && !m.task && m.text.trim()).map((m) => `- ${m.text.trim().replace(/\s+/g, " ").slice(0, 500)}`);
+  let size = 0;
+  const kept = said.reverse().filter((l) => (size += l.length + 1) <= SAID_BEFORE_MAX).reverse();
+  return kept.length ? `What the user wrote earlier in this chat, oldest first (the replies are not shown). Each still stands unless a later message of theirs changed it:\n${kept.join("\n")}` : "";
+}
+
+const STANDS: Record<string, string> = { approved: "approved", changes: "sent back for changes", in_progress: "being made" };
+
+/**
+ * Where each video this chat made stands now, one line each, when it made more than one. The window shows only the
+ * latest few, and a video the user turned down has to stay out: a new session listed all eight episodes again, two of
+ * them rejected days before, and the user rejected one a second time.
+ */
+function videosNow(messages: AssistantMessage[]): string {
+  const assets = [...new Set(messages.flatMap((m) => (m.media ?? []).flatMap((v) => (v.cut && !v.cut.shown ? [v.cut.asset] : []))))].slice(-30);
+  let rejected = false;
+  const lines = assets.flatMap((asset) => {
+    const meta = readMetaSync(asset);
+    if (!meta || meta.deletedAt) return [];
+    const at = `- ${JSON.stringify(meta.name)} (/review/${asset})`;
+    const status = meta.approval?.status ?? "";
+    if (status === "rejected") {
+      rejected = true;
+      return [`${at}: rejected`];
+    }
+    const kept = meta.versions.filter((x) => !x.removed).map((x) => x.n);
+    const open = readCommentsSync(asset).filter((c) => kept.includes(c.version) && !c.parentId && !c.resolved && !c.ai && c.text.trim()).length;
+    return [`${at}: Draft ${Math.max(0, ...kept)}, ${STANDS[status] ?? "waiting for the user's review"}${open ? `, ${open} open comment${open === 1 ? "" : "s"}` : ""}`];
+  });
+  if (lines.length < 2) return "";
+  const out = rejected ? "\nA rejected video is out: the user turned it down. Never make a new draft of it, bring its parts back into another video, or count it among their videos, unless they ask for it by name." : "";
+  return `The videos this chat made, as they stand now:\n${lines.join("\n")}${out}`;
+}
+
+/** The prompt: the recent messages, persisted working state, what came with the newest message, and the live clock at the dynamic tail. `all`: the whole chat, when `messages` is only what came after a kept session's last reply. */
 export function promptFor(
   username: string,
   messages: AssistantMessage[],
   input?: TurnInput,
   folder = false,
-  opts?: { ledger?: ChatLedger; hasReadTool?: boolean; historyTool?: boolean },
+  opts?: { ledger?: ChatLedger; hasReadTool?: boolean; historyTool?: boolean; all?: AssistantMessage[] },
 ): string {
   const newest = input ? [...messages].reverse().find((m) => m.role === "user") : undefined;
   const done = messages.filter((m) => m.status !== "thinking");
@@ -2148,8 +2191,10 @@ export function promptFor(
   const notes = openNotes(username, done, new Set(plain ? [] : asked?.notes));
   const sections = [
     earlier,
+    older > 0 ? saidBefore(done.slice(0, -HISTORY)) : "",
     lines.join("\n\n"),
     working,
+    videosNow((opts?.all ?? messages).filter((m) => m.status !== "thinking")),
     notes && plain ? "The user sent their last message without their open Review comments: leave those comments for later, unless the message asks for them." : notes,
     facts.length ? facts.join("\n") : "",
     clock ? `${clock}\n\nAnswer the user's last message.` : "Answer the user's last message.",
@@ -3092,7 +3137,7 @@ function startHeld(
   const keeping = keepsSession(route);
   const again = keeping ? reopen(ownerChat?.session, route, chat, reply.id) : undefined;
   const session = keeping ? { key: ownerChat?.id ?? reply.id, resume: again?.id, fork: again?.fork, full } : undefined;
-  const prompt = again ? promptFor(username, again.since, input, keeps, { hasReadTool }) : full;
+  const prompt = again ? promptFor(username, again.since, input, keeps, { hasReadTool, all: chat }) : full;
   void runTurn(username, reply.id, route, h.url, prompt, knows, filesFor(username, chat, asked.id, input, keeps), !!asked.internal, session).then(() => {
     // a usage limit stopped it: what it needs to carry on when the limit resets (pump)
     if (!messageOf(username, reply.id)?.limit?.until) return;
@@ -3318,7 +3363,7 @@ export async function runInChat(
   // a run that carries the chat on keeps its session as a dock turn does; a fresh one (its prompt alone) keeps none
   const keeping = !o.fresh && keepsSession(o.route);
   const again = keeping ? reopen(chat.session, o.route, chat.messages, reply.id) : undefined;
-  const prompt = again ? `${o.preface}\n\n${promptFor(username, again.since, undefined, false, { hasReadTool })}` : full;
+  const prompt = again ? `${o.preface}\n\n${promptFor(username, again.since, undefined, false, { hasReadTool, all: chat.messages })}` : full;
   const session = keeping ? { key: chat.id, resume: again?.id, fork: again?.fork, full } : undefined;
   const stop = new AbortController();
   // the task's own Stop (automations.ts) stops it as the dock's Stop does
