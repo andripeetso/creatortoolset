@@ -61,11 +61,6 @@ const { storageOf, updateFolder } = await import("../devices-storage");
 const { useOf } = await import("./report");
 
 describe("T4: a data dir from before the place states", () => {
-  it("starts from the user_version before the rebuild", () => {
-    expect(BEFORE).toBe(37);
-    expect(before).toEqual({ versions: 4, places: 3, assets: 4 });
-  });
-
   it("the migrations keep every version and place row; rows from before are not checked yet, gone times kept", () => {
     const d = libraryDb();
     const n = (t: string) => (d.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;

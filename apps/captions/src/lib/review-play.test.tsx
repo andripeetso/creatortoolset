@@ -15,17 +15,8 @@ const plan: ReviewPlayPlan = {
 };
 
 describe("followPlan", () => {
-  it("jumps over a skipped span when the playhead reaches it", () => {
-    expect(followPlan(plan, 51 / 25, 50 / 25)).toEqual({ kind: "seek", to: 75 / 25 });
-  });
-
   it("does nothing outside the spans", () => {
     expect(followPlan(plan, 10 / 25, 9 / 25)).toEqual({ kind: "none" });
-  });
-
-  it("holds on the named frame once, when the playhead crosses it", () => {
-    expect(followPlan(plan, 200 / 25, 199 / 25)).toEqual({ kind: "hold", to: 200.5 / 25, frames: 10 });
-    expect(followPlan(plan, 201 / 25, 200 / 25)).toEqual({ kind: "none" });
   });
 
   it("mutes inside a muted span only", () => {

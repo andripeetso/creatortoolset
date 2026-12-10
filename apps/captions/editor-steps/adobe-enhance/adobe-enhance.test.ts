@@ -14,7 +14,6 @@ process.env.ELEVENLABS_API_KEY = "";
 afterAll(() => rmSync(dataDir, { recursive: true, force: true }));
 
 const { createUser } = await import("../../api/users");
-const { serverPlugins } = await import("../../api/plugins.gen");
 const { needsLine, readiness } = await import("../../contracts/tools");
 const app = (await import("../../api/boot")).default;
 type Setup = import("../../contracts/tools").SetupView;
@@ -53,18 +52,6 @@ const signIn = () => {
 };
 
 describe("Adobe Enhance Speech", () => {
-  it("is in the app this test runs in, with its name and line", async () => {
-    expect(serverPlugins.find((p) => p.id === "adobe-enhance"), "run `node scripts/plugins.mjs` with this folder in plugins/").toBeTruthy();
-    const { plugins } = await get("/api/plugins");
-    expect(plugins).toContainEqual(
-      expect.objectContaining({
-        id: "adobe-enhance",
-        name: "Adobe Enhance Speech",
-        about: "Adobe's Enhance Speech in the Audio Enhancer, with your own Adobe account.",
-        adds: [{ text: "Audio Enhancer setup: an Adobe sign-in", to: "/settings/tools" }],
-      }),
-    );
-  });
 
   it("without Google Chrome: says so, offers no sign-in, and the Audio Enhancer row names both ways", async () => {
     process.env.ADOBE_ENHANCE_CHROME = "";

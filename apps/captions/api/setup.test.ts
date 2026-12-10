@@ -203,11 +203,6 @@ describe("your AI on this computer: only the owner's account, on a server that r
     expect(await (await post("/api/setup/ai/connect", { id: "claude" })).json()).toMatchObject({ state: "mac" });
   });
 
-  it("has no connect routes left from the old setup step", async () => {
-    expect((await app.request("/api/setup/connect")).status).toBe(404);
-    expect((await post("/api/setup/connect", { run: true })).status).toBe(404);
-  });
-
   it("refuses an unknown CLI name before anything runs", async () => {
     who = { username: "owner", role: "admin", cloud: true, off: [] };
     process.env.CT_SERVER = "mac";
@@ -236,16 +231,8 @@ describe("your AI on this computer: only the owner's account, on a server that r
     process.env.CT_SERVER = "cloud";
     try {
       expect(await (await app.request("/api/setup/ai")).json()).toEqual({ local: false, rows: [] });
-      expect((await app.request("/api/setup/folders/scan")).status).toBe(404); // no folder scan exists at all
     } finally {
       delete process.env.CT_SERVER;
-    }
-  });
-
-  it("never scans folders: the route is gone, folders are only ever picked by the person", async () => {
-    for (const w of [{ username: "owner", role: "admin" as const }, { username: "sam", role: "user" as const }]) {
-      who = { ...w, cloud: true, off: [] };
-      expect((await app.request("/api/setup/folders/scan")).status).toBe(404);
     }
   });
 

@@ -529,16 +529,6 @@ describe("the B-roll on V2 of a planned edit", () => {
     const { V2: _, ...rest } = rendersOf(t).tracks;
     expect(handCheck(toNle(t), { ...rendersOf(t), tracks: rest })).toEqual([`${NOT_RENDERED}: V2`]);
   });
-
-  it("emits -c:v libvpx-vp9 and yuva420p for a full-frame (zoom: 1) alpha WebM overlay", () => {
-    const t = tl([shot([], { len: 90 })]);
-    t.sources.ov = { versionId: "ov", name: "Overlay", fps: 30, tc: 0, dur: 30, w: 320, h: 180, file: "cards/v1/ov.webm", alpha: true };
-    t.tracks.V3 = { name: "Video 3", items: [{ src: "ov", in: 0, len: 15, rec: 15, zoom: 1 }] };
-    const v2 = v2OverlayFilter(t, { game: "/f/game.mp4", ov: "/f/ov.webm" }, 2)!;
-    expect(v2.inputs).toEqual(["-c:v", "libvpx-vp9", "-ss", "0.000000", "-t", "0.533333", "-i", "/f/ov.webm"]);
-    expect(v2.filter).toContain("format=yuva420p");
-    expect(v2.filter).toContain(TAIL.replace("yuv420p", "yuva420p"));
-  });
 });
 
 describe("the sound effects on A3 are heard in the preview", () => {

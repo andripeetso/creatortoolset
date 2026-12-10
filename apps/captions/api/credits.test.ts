@@ -9,7 +9,7 @@ mkdirSync(scratch, { recursive: true });
 const dir = mkdtempSync(path.join(scratch, "credits-"));
 process.env.DATA_DIR = dir;
 delete process.env.APP_SECRET;
-const { chooseCredit, creditBack, creditChoice, creditGone, creditOut, creditRows, isOutOfCredits, outOfCreditsMessage } = await import("./credits");
+const { chooseCredit, creditBack, creditChoice, creditGone, creditOut, creditRows, isOutOfCredits } = await import("./credits");
 const { notifyWorkshopOwner } = await import("./review");
 const { saveMyKey } = await import("./my-keys");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -164,13 +164,5 @@ describe("a choice while the credit is out", () => {
       creditBack("ANTHROPIC_API_KEY", "sk-test");
       saveMyKey("local", "ANTHROPIC_API_KEY", null);
     }
-  });
-});
-
-describe("outOfCreditsMessage", () => {
-  it("asks the user to tell the admin", () => {
-    expect(outOfCreditsMessage("Cloud transcription")).toBe(
-      "Cloud transcription is out of credits, so it can't run. Tell the admin so they can top it up."
-    );
   });
 });

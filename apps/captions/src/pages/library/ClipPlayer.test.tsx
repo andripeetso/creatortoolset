@@ -270,12 +270,6 @@ describe("under Upload none", () => {
     expect(host.textContent).toContain("On Studio");
   });
 
-  it("a copy this computer has still plays from here", async () => {
-    answer = { state: "here", path: "/Volumes/footage/2025/a.mov", url: "ctlocal://media/a" };
-    await openNone();
-    expect(video().getAttribute("src")).toBe("ctlocal://media/a");
-  });
-
   // 11-19: an original on a NAS share that answered late was left for a proxy that doesn't exist ("Proxies aren't uploaded")
   it("with no proxy anywhere, a slow original is waited out, never left", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

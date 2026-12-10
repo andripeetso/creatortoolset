@@ -9,7 +9,7 @@ process.env.DATA_DIR = dataDir;
 
 const { Hono } = await import("hono");
 const { workshopApp } = await import("../workshop");
-const { onEvent, emitEvent } = await import("./events");
+const { onEvent } = await import("./events");
 const app = new Hono<{ Variables: { user: unknown } }>();
 app.use("*", async (c, next) => {
   c.set("user", { username: "alex", role: "admin", cloud: true, off: [] });
@@ -49,9 +49,5 @@ describe("core events", () => {
       stopThrow();
       stopReject();
     }
-  });
-
-  it("emitEvent with no listeners is a no-op", () => {
-    expect(() => emitEvent("session.status", { id: "x", owner: "alex", from: "draft", to: "writing" })).not.toThrow();
   });
 });

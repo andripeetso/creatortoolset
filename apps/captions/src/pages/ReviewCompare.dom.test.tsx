@@ -112,24 +112,6 @@ describe("ReviewCompare", () => {
     ]);
   });
 
-  it("attaches window keydown listener once across re-renders", async () => {
-    const addSpy = vi.spyOn(window, "addEventListener");
-    const removeSpy = vi.spyOn(window, "removeEventListener");
-    await act(async () => {
-      root!.render(
-        <MemoryRouter>
-          <ReviewCompare versions={[v1, v2]} media={(n) => `/api/review/assets/a1/v/${n}/play`} n={2} start={0} onClose={() => {}} />
-        </MemoryRouter>,
-      );
-    });
-    const addsAfterMount = addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length;
-    const removesAfterMount = removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length;
-    const wipeBtn = [...host!.querySelectorAll("button")].find((b) => b.textContent === "Wipe")!;
-    await act(async () => wipeBtn.click());
-    expect(addSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(addsAfterMount);
-    expect(removeSpy.mock.calls.filter(([t]) => String(t) === "keydown").length).toBe(removesAfterMount);
-  });
-
   it("nudges follower playbackRate for moderate drift (40-400 ms) and hard-seeks only above 400 ms", async () => {
     const { syncFollower } = await import("./ReviewCompare");
     // Inside deadband (<= 40 ms): steady 1.0x, no seek

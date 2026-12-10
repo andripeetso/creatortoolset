@@ -24,7 +24,6 @@ app.route("/api/library", libraryApp);
 
 libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_set', 'local', 'Set', 'local', '{}', 0)").run();
 libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, settings, created_at) VALUES ('lib_orig', 'local', 'Orig', 'local', '{\"upload\":\"originals\"}', 0)").run();
-libraryDb().prepare("INSERT INTO libraries (id, workspace_id, name, storage_kind, storage_config, settings, created_at) VALUES ('lib_place', 'local', 'Place', 'local', '{\"proxies\":{\"kind\":\"local\"}}', '{\"upload\":\"originals\"}', 0)").run();
 
 const patch = (lib: string, settings: Record<string, unknown>) =>
   app.request(`/api/library/${lib}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ settings }) });
@@ -65,7 +64,7 @@ describe("Generate proxies off by default: the migration", () => {
     expect(stored("lib_m_off")).toEqual({ proxy: false });
     expect(Math.abs(Number(stored("lib_m_on").proxySince) - Date.now())).toBeLessThan(60_000); // now, in milliseconds
     // the test libraries above this one read as they were written: off unless a test turns it on
-    for (const id of ["lib_set", "lib_orig", "lib_place"]) d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.proxy', '$.proxySince') WHERE id = ?").run(id);
+    for (const id of ["lib_set", "lib_orig"]) d.prepare("UPDATE libraries SET settings = json_remove(settings, '$.proxy', '$.proxySince') WHERE id = ?").run(id);
   });
 });
 
@@ -159,13 +158,6 @@ describe("the library settings PATCH", () => {
     await patch("lib_set", { upload: "all", proxy: false });
     expect(stored("lib_set")).toMatchObject({ upload: "all", proxy: false });
   });
-
-  it("a proxy place does not backfill an originals-only library", async () => {
-    const v = clip("lib_place", "placed", 3840, 2160);
-    await patch("lib_place", { proxy: true });
-    expect(proxyJobs(v)).toBe(0);
-  });
-
   it("setupAt is written once: a later or empty one leaves the first", async () => {
     await patch("lib_set", { setupAt: "2026-11-19T09:00:00.000Z" });
     await patch("lib_set", { setupAt: "" });

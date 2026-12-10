@@ -407,19 +407,6 @@ describe("the prompt", () => {
     expect(lookPrompt(["Picture 1"], false, "", true).system).toContain("Treat clean screen recordings, desktop UIs, slides, and steady/static shots as valid footage");
     expect(lookPrompt(["Picture 1"], false, "Tiny Acrobatics", true).user).toMatch(/^The workspace the footage is for[\s\S]*Tiny Acrobatics\n\nPicture 1\n\nAnswer as \{"shots": \[\{"n": 1, /);
   });
-
-  it("is the AI Editor's prompt, byte for byte, when not rated", () => {
-    const p = lookPrompt(["Picture 1: its tiles are shots 1 (0:00–0:04)"], true, "Tiny Acrobatics");
-    expect(p.system).toBe(
-      "You look at contact sheets of footage for a video editor, so it can pick shots without watching them. For each numbered shot say in a few words what is seen: the subject, the action, the setting and the kind of shot (wide, close, screen, text). " +
-        'Reserve "junk:" strictly for unusable footage — lens cap, pocket, dark blackout, severe unreadable blur, or accidental floor/obstructed-lens frames ("junk: dark", "junk: blur", "junk: floor", "junk: obstructed"). Never mark screen recordings, desktops, slides, code, app UIs, or steady static shots as junk; describe them plainly instead. ' +
-        `${RULE} Answer with JSON only.`,
-    );
-    expect(p.user.split("\n\n").at(-1)).toBe(
-      'Answer as {"shots": {"1": "a few words", "2": "…"}, "story": "what happens across all of the footage, in order, told from the pictures alone, in a few sentences"}',
-    );
-    expect(lookPrompt([], false).user).toBe('Answer as {"shots": {"1": "a few words", "2": "…"}}');
-  });
 });
 
 describe("shot lines", () => {

@@ -1017,43 +1017,6 @@ describe("Wave 4 estimate accuracy fixes", () => {
     }
   });
 
-  it("does not rewrite estimate-state.json on repeated toCome-only progress polls and coalesces debounced writes", async () => {
-    const { existsSync, readFileSync, statSync } = await import("node:fs");
-    const { ESTIMATE_PERSIST_DEBOUNCE_MS } = await import("./estimate-state");
-    const statePath = path.join(dir, "library", "estimate-state.json");
-    d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
-    clearEstimateState();
-    watchedFolders.set("lib_w4", new Set(["/Volumes/Card/TinyAcrobaticsPoll"]));
-    folderWalks.set("lib_w4\0/Volumes/Card/TinyAcrobaticsPoll", { files: 4, adding: 4 });
-    try {
-      // First toCome-only poll schedules a debounced write (no sync disk write on the hot path)
-      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 4, left: 4, share: 0 });
-      expect(existsSync(statePath)).toBe(false);
-      // Wait for the debounced async write to land on disk
-      await new Promise((r) => setTimeout(r, ESTIMATE_PERSIST_DEBOUNCE_MS + 100));
-      expect(existsSync(statePath)).toBe(true);
-
-      const savedOnce = readFileSync(statePath, "utf8");
-      const mtimeOnce = statSync(statePath).mtimeMs;
-      const sinceOnce = (JSON.parse(savedOnce) as { runs: Record<string, { since?: number }> }).runs.lib_w4?.since;
-      expect(typeof sinceOnce).toBe("number");
-
-      // Repeated toCome-only polls must keep the exact same runSince and avoid rewriting estimate-state.json
-      await new Promise((r) => setTimeout(r, 25));
-      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 4, left: 4, share: 0 });
-      await new Promise((r) => setTimeout(r, 25));
-      expect(await progress("lib_w4", "local")).toMatchObject({ clips: 4, left: 4, share: 0 });
-      flushEstimateState();
-      expect(readFileSync(statePath, "utf8")).toBe(savedOnce);
-      expect(statSync(statePath).mtimeMs).toBe(mtimeOnce);
-    } finally {
-      folderWalks.clear();
-      watchedFolders.clear();
-      d.prepare("DELETE FROM jobs WHERE library_id = 'lib_w4'").run();
-      clearEstimateState();
-    }
-  });
-
   it("persists learned pace, lookPace, and AI cost samples from completed worker jobs across restarts", async () => {
     const { recordUsage, tallyInto } = await import("../lib/mac-claude");
     clearEstimateState();

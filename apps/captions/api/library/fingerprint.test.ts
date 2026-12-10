@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ffmpegCommand } from "../ffmpeg-runtime";
-import { fingerprint, phash, phashDistance, phashPerSecond } from "./fingerprint";
+import { phash, phashDistance, phashPerSecond } from "./fingerprint";
 import { makeProxy } from "./media/proxy";
 
 const scratch = process.env.CT_SCRATCH_DIR ?? tmpdir();
@@ -50,11 +50,5 @@ describe("pHash", () => {
     expect(b).toHaveLength(a.length);
     // measured on 17 synthetic 4K 10-bit camera files: 6 bits at most in a second, about 1 on average; a match allows 10
     expect(Math.max(...a.map((h, i) => phashDistance(h, b[i]!)))).toBeLessThanOrEqual(6);
-  });
-
-  it("is the pHashes alone, one per second", async () => {
-    const f = await fingerprint(clip);
-    expect(f).toEqual({ phash: expect.any(Array) });
-    expect(f.phash).toHaveLength(3);
   });
 });

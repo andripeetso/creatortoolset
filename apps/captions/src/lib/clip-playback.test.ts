@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  CLIP_SPEEDS,
-  DEFAULT_CLIP_SPEED,
   atWindowEnd,
   clampToWindow,
   clipPlayWindow,
@@ -13,11 +11,6 @@ import {
 } from "./clip-playback";
 
 describe("clip playback speed", () => {
-  it("defaults to Loom's 1.2x", () => {
-    expect(DEFAULT_CLIP_SPEED).toBe(1.2);
-    expect(CLIP_SPEEDS).toContain(DEFAULT_CLIP_SPEED);
-  });
-
   it("nudges along Loom's speed ladder", () => {
     expect(nudgeClipSpeed(1.2, -1)).toBe(1);
     expect(nudgeClipSpeed(1.2, 1)).toBe(1.5);

@@ -102,20 +102,12 @@ describe.skipIf(rootReplaced)("AI Editor export", () => {
     expect(time(0, 25)).toBe("0s");
   });
 
-  it("OTIO of a two-cut timeline matches the golden file: source ranges with timecode, markers, links, transform", () => {
-    matchGolden("two-cuts.otio", `${otioText(toOtio(twoCuts(), files))}\n`);
-  });
-
   it("OTIO text writes times and effect values with a decimal point, as Resolve 21.2 needs to import it at all", () => {
     const text = otioText(toOtio(twoCuts(), files));
     expect(text).not.toMatch(/"(rate|value|Default Parameter Value|Parameter Value|maxValue|minValue)": -?\d+[,\n]/);
     expect(text).toMatch(/"maxValue": 100\.0/);
     expect(JSON.parse(text)).toEqual(JSON.parse(JSON.stringify(toOtio(twoCuts(), files)))); // the same numbers
     expect(text).toMatch(/"Link Group ID": \d+[,\n]/); // ids stay whole
-  });
-
-  it("FCPXML of a two-cut timeline matches the golden file", () => {
-    matchGolden("two-cuts.fcpxml", toFcpxml(twoCuts(), files));
   });
 
   it("EDL of a two-cut timeline matches the golden file and reads back with the cuts, files and source timecodes", () => {

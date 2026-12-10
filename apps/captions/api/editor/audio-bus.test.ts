@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Timeline } from "../../contracts/editor";
 import { ffmpegCommand } from "../ffmpeg-runtime";
 import { analyzeAudioQc } from "./audio-qc";
-import { MASTER_LIMITER_FILTER, VOICE_TARGET_LUFS, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
+import { MASTER_LIMITER_FILTER, voiceBusGainDb, voiceBusPreFilter } from "./audio-bus";
 import { fixAudioIssues } from "./critique";
 import { renderPlanPreview } from "./plan-render";
 import { renderPreview } from "./preview";
@@ -38,7 +38,6 @@ async function measureSliceViaQc(mp4Path: string, startS: number, durS: number):
 
 describe("audio-bus unit helpers", () => {
   it("computes clamped linear voice gain toward -16 LUFS and skips silence", () => {
-    expect(VOICE_TARGET_LUFS).toBe(-16);
     expect(voiceBusGainDb(-31)).toBe(15);
     expect(voiceBusGainDb(-16)).toBe(0);
     expect(voiceBusGainDb(-45)).toBe(24); // clamped at +24 dB

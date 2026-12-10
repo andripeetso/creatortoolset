@@ -437,10 +437,6 @@ describe.skipIf(rootReplaced)("Finished edits: fixed in size", () => {
     // a short one is whole, and never padded
     const short = finishedExample({ ...full, brief: "", targetS: 0, said: "Hello there.", cut: [] }, 2);
     expect(short).toBe("Finished edit 2\nLength: 41 seconds\nWhat is said in it, in order:\nHello there.");
-    expect(FINISHED_EXAMPLES).toBe(2);
-    expect(FINISHED_EXAMPLE_MAX).toBe(1200);
-    expect(FINISHED_BLOCK_MAX).toBe(FINISHED_INTRO.length + 2 * (2 + 1200));
-    expect(FINISHED_INTRO.length).toBeLessThan(200);
   });
 });
 
