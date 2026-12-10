@@ -574,8 +574,8 @@ describe.skipIf(rootReplaced)("Finished edits: taken off the list for good", () 
 
 describe.skipIf(rootReplaced)("An editing style's skill", () => {
   it("its text reaches the script step only of an edit in a style that names it, after the style's notes; with none, or one that is off or gone, the prompt is what it was", async () => {
-    const skill = await addSkill("maker", { name: "Hooks", when: "Writing the first line of a reel.", body: "SKILL-BODY Open on the question the viewer is asking." });
-    const theirs = await addSkill("other", { name: "Theirs", when: "Never for the maker.", body: "OTHER-SKILL-BODY" });
+    const skill = await addSkill("maker", { name: "Hooks", when: "Writing the first line of a reel.", body: "SKILL-BODY Open on the question the viewer is asking.", place: "editor.script" });
+    const theirs = await addSkill("other", { name: "Theirs", when: "Never for the maker.", body: "OTHER-SKILL-BODY", place: "editor.script" });
     const bare = await style("maker", { name: "No skill", notes: "Short lines." });
     const s = await style("maker", { name: "With a skill", notes: "Short lines.", skill: skill.id });
     expect(s.skill).toBe(skill.id);
@@ -639,7 +639,7 @@ describe.skipIf(rootReplaced)("An editing style's skill", () => {
   });
 
   it("the skill's text is never more than the skills' own cap", async () => {
-    const big = await addSkill("maker", { name: "Long", when: "Always.", body: "w".repeat(20_000) });
+    const big = await addSkill("maker", { name: "Long", when: "Always.", body: "w".repeat(20_000), place: "editor.script" });
     const s = await style("maker", { name: "Long skill", skill: big.id });
     const plain = await sent("maker", { brief: "Any." });
     const got = await sent("maker", { brief: "Any.", style: s.id });

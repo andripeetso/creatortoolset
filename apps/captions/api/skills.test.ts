@@ -403,9 +403,9 @@ describe("what a skill may hold", () => {
 describe("the text for a job with no folder (later lanes)", () => {
   it("is the picked skills under their label, cut at what project instructions hold, and empty when none is picked", async () => {
     await clear();
-    const a = await add({ name: "Long one", when: "When scripting", body: "a".repeat(SKILL_LIMITS.body) });
-    const b = await add({ name: "Second", when: "When scripting", body: "b".repeat(SKILL_LIMITS.body) });
-    const off = await add({ name: "Off", when: "Never", body: "zzz" });
+    const a = await add({ name: "Long one", when: "When scripting", body: "a".repeat(SKILL_LIMITS.body), place: "editor.script" });
+    const b = await add({ name: "Second", when: "When scripting", body: "b".repeat(SKILL_LIMITS.body), place: "editor.script" });
+    const off = await add({ name: "Off", when: "Never", body: "zzz", place: "editor.script" });
     await call(me, `/api/skills/${off.id}`, "PATCH", { on: false });
     expect(await skillText("ana", [])).toBe("");
     expect(await skillText("ana", ["nobody's"])).toBe("");
