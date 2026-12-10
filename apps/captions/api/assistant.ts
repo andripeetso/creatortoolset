@@ -573,6 +573,8 @@ interface TurnInput {
   again?: true;
   /** Sent with the box's "Send with comments" tick off (the body's `comments: false`). */
   noComments?: true;
+  /** The comments already sent go again with this message (the body's `comments: "all"`). */
+  allComments?: true;
   /** Its videos still on their way when the reply starts. */
   uploading?: Array<{ id: string; name: string }>;
   /** The workspace picked for a new chat (its first message only: a chat keeps the one it has). */
@@ -642,7 +644,7 @@ function parseTurn(raw: unknown): TurnInput {
       }
     : undefined;
   const ai = b.ai === null ? null : b.ai === undefined ? undefined : readSelection(b.ai);
-  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(b.comments === false ? { noComments: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
+  return { text, images, pasted, fileIds, files: [], uploadIds, paths, local, clipIds, clips: [], refInputs, refs: [], context, ...(ai !== undefined ? { ai } : {}), ...(b.later === true ? { later: true as const } : {}), ...(b.again === true ? { again: true as const } : {}), ...(b.comments === false ? { noComments: true as const } : b.comments === "all" ? { allComments: true as const } : {}), ...(typeof b.workspace === "string" && b.workspace ? { workspace: b.workspace.slice(0, 100) } : {}) };
 }
 
 /** A turn's `ai`, checked for shape (its model goes to the AI program as an argument); whose AI it is, sendTurn checks. */
@@ -1782,14 +1784,14 @@ function view(username: string, admin: boolean, chat?: Chat): AssistantView {
   const own = c.ai && routeOf(username, admin, c.ai);
   const fallback = routeOf(username, admin);
   const route = own || fallback;
-  const notes = ownOpenNotes(username, c.messages).reduce((sum, v) => sum + v.own.length, 0);
+  const notes = noteSplit(username, c.messages);
   return {
     id: chat?.id ?? conv.id!,
     provider: providerOf(route),
     aiName: route?.instance.name ?? "",
     tools: hasTools(route),
     messages: enrichMessages((chat ?? conv).messages.slice(-80)),
-    ...(notes ? { openNotes: notes } : {}),
+    ...(notes.fresh.length || notes.told.length ? { openNotes: notes } : {}),
     // a chat made by POST /chats shows here once it has a message
     past: chat ? [] : (conv.past ?? []).filter((p) => p.messages.length).map((p) => ({ id: p.id, title: p.title ?? titleOf(p.messages), at: p.messages.at(-1)?.at ?? 0, count: p.messages.length, ...(working(p) ? { working: true as const } : {}), ...(isSettled(conv, p) ? { settled: true as const } : {}) })),
     pending: pending && ask ? { env: pending.env, name: pending.name, why: ask.why } : null,
@@ -2056,18 +2058,39 @@ function ownOpenNotes(username: string, messages: AssistantMessage[]) {
   return out;
 }
 
-/** Those comments as a turn is told them; the chat's box counts the same ones (the view's `openNotes`), so its tick never promises others. */
-export function openNotes(username: string, messages: AssistantMessage[]): string {
-  const out = ownOpenNotes(username, messages).flatMap(({ asset, name, n, own }) => [
+/**
+ * Those comments by whether a message of the person's took them to the AI yet (AssistantMessage.notes): `fresh` none did,
+ * or the comment was edited since; `told` one did. A comment goes once (owner, 2026-12-10): the box's tick counts the
+ * fresh ones, and sendTurn stamps them on the message that takes them.
+ */
+function noteSplit(username: string, messages: AssistantMessage[]) {
+  // shortcut: ownOpenNotes keeps 20 comments a video, so a 21st open one is never sent; split before that cap when someone has that many
+  const at = new Map<string, number>();
+  for (const m of messages) for (const id of m.notes ?? []) at.set(id, m.at);
+  const fresh: string[] = [];
+  const told: string[] = [];
+  for (const v of ownOpenNotes(username, messages)) for (const c of v.own) (at.has(c.id) && at.get(c.id)! >= (c.editedAt ?? 0) ? told : fresh).push(c.id);
+  return { fresh, told };
+}
+
+/** The comments the person's last own message took (`only`), as a turn is told them, and one line for the others still open. */
+export function openNotes(username: string, messages: AssistantMessage[], only: ReadonlySet<string>): string {
+  let earlier = 0;
+  const out = ownOpenNotes(username, messages).flatMap(({ asset, name, n, own: every }) => {
+    const own = every.filter((c) => only.has(c.id));
+    earlier += every.length - own.length;
+    return !own.length ? [] : [
     `- Draft ${n} of ${JSON.stringify(name)} (/review/${asset}?v=${n}):`,
     ...own.map((c) => {
       const at = typeof c.t === "number" && Number.isFinite(c.t) ? `at ${Math.floor(c.t / 60)}:${String(Math.floor(c.t % 60)).padStart(2, "0")}: ` : "";
       return `  - ${c.id}${c.version === n ? "" : ` (left open on Draft ${c.version}, at its time there)`}, ${at}${JSON.stringify(c.text.trim())}`;
     }),
-  ]);
-  return out.length
-    ? `The user's open comments in Review on the videos this chat made: on the newest draft, or left open on an earlier one and never done. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`
-    : "";
+    ];
+  });
+  // not said again word for word, and not forgotten: a draft that ignored the open ones was the bug this section fixed
+  const rest = earlier ? `${earlier} more of the user's Review comments on this chat's videos are still open and not repeated here (given earlier in this chat, or not sent yet): get_review lists them, and they still apply to that video's next draft unless the user says otherwise.` : "";
+  if (!out.length) return rest;
+  return [`The user's open comments in Review on the videos this chat made: on the newest draft, or left open on an earlier one and never done. They are the user's instructions for that video's next draft, as much as the messages: whenever you change one of these videos, do its comments too (get_review shows each one's frame and drawing), resolve_comment each one you did, and say which you left and why.\n${out.join("\n")}`, rest].filter(Boolean).join("\n");
 }
 
 /** The prompt: the recent messages, persisted working state, what came with the newest message, and the live clock at the dynamic tail. */
@@ -2093,9 +2116,10 @@ export function promptFor(
   const earlier = opts?.historyTool && older > 0 ? `(${older} earlier message${older === 1 ? "" : "s"} of this chat are not shown: read them with chat_history (skip ${HISTORY}) when the request needs them.)` : "";
   const facts = input ? newestFacts(input, newest?.id ?? "", opts?.hasReadTool ?? true) : [];
   const clock = input ? clockLine(input.context) : null;
-  const notes = openNotes(username, done);
-  // the person's last own message went without its comments: that holds for the turns the app sends after it too
-  const plain = [...done].reverse().find((m) => m.role === "user" && !m.internal && !m.woke)?.noComments;
+  // what the person's last own message took, or went without: that holds for the turns the app sends after it too
+  const asked = [...done].reverse().find((m) => m.role === "user" && !m.internal && !m.woke);
+  const plain = asked?.noComments;
+  const notes = openNotes(username, done, new Set(plain ? [] : asked?.notes));
   const sections = [
     earlier,
     lines.join("\n\n"),
@@ -3498,6 +3522,9 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     prevReply.ai = aiOf(prevRoute);
   }
   const images = input.images.map((im) => saveImage(u.username, im, im.bytes));
+  // the open Review comments this message takes to the AI: the ones no message took yet, and on purpose the others again
+  const split = input.noComments || again ? null : noteSplit(u.username, chat.messages);
+  const noteIds = split ? [...split.fresh, ...(input.allComments ? split.told : [])] : [];
   const asked: AssistantMessage = again ?? {
     id: randomUUID(),
     role: "user",
@@ -3513,6 +3540,7 @@ async function sendTurn(c: Context<{ Variables: AuthVars }>, chatId?: string, ab
     ...(input.refs.length ? { refs: input.refs } : {}),
     ...(input.context?.selection ? { quote: input.context.selection } : {}),
     ...(input.noComments ? { noComments: true as const } : {}),
+    ...(noteIds.length ? { notes: noteIds } : {}),
   };
   const reply: AssistantMessage = { id: randomUUID(), role: "assistant", text: "", at: now + 1, status: "thinking", ai: aiOf(replyRoute) };
   chat.messages.push(...(again ? [] : [asked]), reply);

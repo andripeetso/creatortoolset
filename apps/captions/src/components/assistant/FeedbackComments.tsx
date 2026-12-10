@@ -20,6 +20,8 @@ export interface FeedbackCommentsProps {
   compactHeader?: boolean;
   /** Close handler for the FeedbackBar drawer. */
   onClose?: () => void;
+  /** Comments a chat message already took to the AI (the view's `openNotes.told`): each says so. */
+  sent?: ReadonlySet<string>;
 }
 
 const sortThreads = (list: ReviewComment[], n: number) =>
@@ -39,7 +41,7 @@ const revealPage = () => {
  * Interactive list of timecoded Review comments for one cut version, shared by FeedbackBar and CutCard.
  * Uses the open Review page's live list when viewing that video (instant seek, zero fetch), else fetches ?quiet.
  */
-export function FeedbackComments({ asset, n, href, countHint, title, statusLabel, compactHeader, onClose }: FeedbackCommentsProps) {
+export function FeedbackComments({ asset, n, href, countHint, title, statusLabel, compactHeader, onClose, sent }: FeedbackCommentsProps) {
   const navigate = useNavigate();
   const current = useFeedback((s) => s.current);
   const rev = useFeedback((s) => s.rev);
@@ -356,6 +358,7 @@ export function FeedbackComments({ asset, n, href, countHint, title, statusLabel
                       <span className="line-clamp-2 break-words">
                         {commentSummary(c)}
                         {c.editedAt && <span className="ml-1 text-[10px] text-muted-foreground">(edited)</span>}
+                        {sent?.has(c.id) && <span className="ml-1 text-[10px] text-muted-foreground" title="Already sent to the assistant with a message">(sent)</span>}
                       </span>
                       {c.anchor && (
                         <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">

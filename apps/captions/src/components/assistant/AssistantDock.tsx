@@ -88,7 +88,7 @@ const ORIGIN: Record<Corner, string> = { tl: "origin-top-left", tr: "origin-top-
 
 const QUEUE_KEY = "ct-assistant:queue";
 /** A message waiting its turn, with what goes with it (an older stored one is only { id, text }). */
-export type Queued = { id: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; plain?: true };
+export type Queued = { id: string; chat?: string; workspace?: string; text: string; images?: AssistantImage[]; pasted?: Draft["pasted"]; files?: Array<{ id: string; name: string }>; local?: string[]; folders?: string[]; clips?: DraggedClip[]; refs?: AssistantRef[]; quote?: string; ai?: Selection | null; comments?: false | "all" };
 const storedQueue = (): Queued[] => {
   try {
     return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as Queued[];
@@ -902,6 +902,8 @@ export function AssistantDock() {
     const keepDraft = Boolean(opts?.keepDraft && rawDraft && hasDraftContent(rawDraft));
     const curDraft = keepDraft ? null : rawDraft;
     const usedQuote = curDraft ? curDraft.quote : keepDraft ? null : quote;
+    const fb = useFeedback.getState();
+    if (fb.resend) useFeedback.setState({ resend: false });
     const it: Queued = {
       id: `${Date.now()}-${queue.length}`,
       ...(!rawDraft && view?.id ? { chat: view.id } : {}),
@@ -913,8 +915,10 @@ export function AssistantDock() {
       ...(clips.length ? { clips } : {}),
       ...(refs.length ? { refs } : {}),
       ...(usedQuote ? { quote: usedQuote } : {}),
-      // "Send with comments" unticked (FeedbackBar): this message goes without the open Review comments
-      ...(useFeedback.getState().withComments ? {} : { plain: true as const }),
+      // the box's comments tick (FeedbackBar): new ones go by default, unticked none do; nothing new, the sent ones go again when asked
+      ...(!rawDraft && view?.openNotes?.fresh.length
+        ? (fb.withComments ? {} : { comments: false as const })
+        : !rawDraft && view?.openNotes?.told.length && fb.resend ? { comments: "all" as const } : {}),
       ...(curDraft ? (curDraft.ai !== undefined ? { ai: curDraft.ai } : {}) : !keepDraft && view?.id && view.id in picks ? { ai: picks[view.id] } : {}),
     };
     // the chat on screen is still the other workspace's one being left (leavesChat): the message waits in the box
@@ -1644,7 +1648,7 @@ export function AssistantDock() {
             <LimitBanner chat={view.id} limit={last.limit} snoozed={view.snoozed} said={last.error ?? last.text} />
           )}
           {/* a Review video beside the chats: the box can be its comment box instead (lib/review-feedback) */}
-          <FeedbackBar messages={activeDraft ? undefined : view?.messages} notes={activeDraft ? 0 : view?.openNotes} />
+          <FeedbackBar messages={activeDraft ? undefined : view?.messages} notes={activeDraft ? undefined : view?.openNotes} />
           <div className="relative">
           {feedbackOn ? <FeedbackSlot /> : <Composer
             draft={draft}
@@ -1725,7 +1729,7 @@ export const turnOf = (it: Omit<Queued, "id">) => ({
   ...(it.folders?.length ? { paths: it.folders } : {}),
   ...(it.clips?.length ? { clips: it.clips.map((k) => k.versionId) } : {}),
   ...(it.refs?.length ? { refs: it.refs.map((r) => ({ kind: r.kind, id: r.id, ...(r.subId ? { subId: r.subId } : {}) })) } : {}),
-  ...(it.plain ? { comments: false as const } : {}),
+  ...(it.comments !== undefined ? { comments: it.comments } : {}),
 });
 
 /** "2 pictures, Pasted text": what a queued message carries besides its words. */
@@ -1896,7 +1900,10 @@ export function Message({
             <LinkedText text={m.text} linkClass="underline decoration-white/50 underline-offset-2 hover:decoration-white" />
           </div>
         )}
-        {m.noComments && <p className="text-[11px] text-muted-foreground">Sent without comments</p>}
+        {/* which messages took Review comments to the AI: each comment goes once */}
+        {(m.notes?.length || m.noComments) && (
+          <p className="text-[11px] text-muted-foreground">{m.notes?.length ? `Sent with ${m.notes.length} comment${m.notes.length === 1 ? "" : "s"}` : "Sent without comments"}</p>
+        )}
         {waiting && (
           <div className="flex items-center gap-1.5">
             <p className="ct-shimmer w-fit text-xs text-muted-foreground">{waiting.text}</p>

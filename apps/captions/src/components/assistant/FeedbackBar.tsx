@@ -220,8 +220,8 @@ function VideoPicker({
 
 /**
  * Over the message box while a Review video stands beside the chats, or while the person's open comments would go to the
- * AI with a chat message (`notes`: the server's own count of them). Closed, the box is the chat's: the line says what
- * goes with a message (the Send with comments tick, per message) and offers Comment on video. Open (feedback mode), the
+ * AI with a chat message (`notes`: the server's own lists of them). Closed, the box is the chat's: the line says what
+ * goes with a message (the comments tick: the new ones once, or the sent ones again) and offers Comment on video. Open (feedback mode), the
  * box writes comments on that video until Back to chat (owner, 2026-12-10: open = comments, closed = chat; a two-way
  * "Sends to" switch read as neither). A compact video/version dropdown replaces stacked video pills so
  * the bar stays uncluttered while still letting you switch versions and jump/resolve/delete timecoded comments inline.
@@ -232,12 +232,19 @@ function VideoPicker({
  * Feedback mode wears the workspace's colour through --workspace-tint (index.css): the chat side turns the violet
  * classes grey (tailwind.config.js), and this mode has to stand out.
  */
-export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessage[]; notes?: number }) {
+export function FeedbackBar({ messages, notes }: { messages?: AssistantMessage[]; notes?: { fresh: string[]; told: string[] } }) {
   const count = useFeedback((s) => s.count);
   const current = useFeedback((s) => s.current);
   const on = useFeedback((s) => s.on);
   const added = useFeedback((s) => s.added);
   const withComments = useFeedback((s) => s.withComments);
+  const resend = useFeedback((s) => s.resend);
+  // a comment goes to the AI once: the tick is for the ones no message took yet; with none new, for sending the rest again
+  const fresh = notes?.fresh.length ?? 0;
+  const told = notes?.told.length ?? 0;
+  const again = !fresh && told > 0;
+  const hasTick = fresh > 0 || again;
+  const sent = new Set(notes?.told);
   const [pickedKey, setPickedKey] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
   const [unrolled, setUnrolled] = useState(false);
@@ -292,7 +299,7 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
     }
   }, [currentKey]);
 
-  if (count === null && !notes) return null;
+  if (count === null && !hasTick) return null;
 
   const canUnroll = videos.length > 0 && (videos.length > 1 || totalComments > 0);
   const currentCount = currentItem?.comments ?? count ?? 0;
@@ -370,6 +377,7 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
                 compactHeader
                 statusLabel={statusText(expanded)}
                 onClose={collapse}
+                sent={sent}
               />
             </div>
           </div>
@@ -417,13 +425,19 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
   return (
     <div className="mx-4 -mb-4 rounded-t-2xl border border-b-0 border-border bg-muted/40 px-3 pt-1.5 pb-5 text-xs motion-safe:animate-in motion-safe:fade-in">
       <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1">
-        {notes > 0 && (
+        {hasTick && (
           <label
             className="flex shrink-0 items-center gap-1.5 font-medium"
-            title="Your open comments on this chat's videos go to the assistant with the message, as things to do on the next draft. Unticked, the message goes without them"
+            title={again
+              ? "These comments already went to the assistant with an earlier message and are still open. Tick to send them again with this message"
+              : "Comments the assistant has not been sent yet go with this message, once. Unticked, they wait for a later message"}
           >
-            <Checkbox className="size-3.5 [&_svg]:size-3" checked={withComments} onCheckedChange={(v) => useFeedback.setState({ withComments: v === true })} />
-            Send with {notes} open comment{notes === 1 ? "" : "s"}
+            <Checkbox
+              className="size-3.5 [&_svg]:size-3"
+              checked={again ? resend : withComments}
+              onCheckedChange={(v) => useFeedback.setState(again ? { resend: v === true } : { withComments: v === true })}
+            />
+            {again ? `Send ${told} comment${told === 1 ? "" : "s"} again` : `Send with ${fresh} new comment${fresh === 1 ? "" : "s"}`}
           </label>
         )}
         {canUnroll ? (
@@ -434,9 +448,9 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
             className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tint)]"
           >
             {unrolled ? <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden /> : <ChevronRight className="size-3 shrink-0 opacity-75" aria-hidden />}
-            {notes > 0 ? <span className="text-muted-foreground">{unrolled ? "Hide" : "Show"}</span> : chatHead}
+            {hasTick ? <span className="text-muted-foreground">{unrolled ? "Hide" : "Show"}</span> : chatHead}
           </button>
-        ) : notes > 0 ? null : (
+        ) : hasTick ? null : (
           <div className="flex min-w-0 flex-1 items-center gap-2">{chatHead}</div>
         )}
         {count !== null && (
@@ -462,6 +476,7 @@ export function FeedbackBar({ messages, notes = 0 }: { messages?: AssistantMessa
             title={<VideoPicker videos={videos} selected={expanded} onSelect={selectVideo} />}
             statusLabel={videos.length <= 1 ? statusText(expanded) : undefined}
             onClose={collapse}
+            sent={sent}
           />
         </div>
       )}

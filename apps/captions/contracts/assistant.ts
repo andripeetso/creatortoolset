@@ -58,6 +58,9 @@ export interface AssistantMessage {
   limit?: { until?: number; resume?: true };
   /** A user message sent with the box's "Send with comments" tick off: its reply is not told the open Review comments. */
   noComments?: true;
+  /** A user message: the open Review comments (ids) it took to the AI. A comment goes once: later messages take only the
+   *  ones written or edited since, unless sent again on purpose (AssistantTurnInput.comments "all"). */
+  notes?: string[];
   /** A user message the app sent for them: work the chat started failed, and the chat answers that by itself (api/assistant.ts wake). */
   woke?: true;
   /** A server-initiated prompt turn (e.g. revisePrompt, directorPass): not typed by the human, so the UI can render it cleanly. */
@@ -246,8 +249,9 @@ export interface AssistantTurnInput {
   later?: true;
   /** Retry: the chat's last question is asked again in place, its failed reply dropped, instead of a new message. */
   again?: true;
-  /** false: this message goes without the user's open Review comments (the box's "Send with comments" tick, `openNotes` on the view). */
-  comments?: false;
+  /** Which of the user's open Review comments this message takes to the AI (the view's `openNotes`): absent = the ones no
+   *  message took yet, false = none (the box's tick off), "all" = those and the ones already sent, again. */
+  comments?: false | "all";
   /**
    * Ids of the caller's own Media Library uploads (POST /api/library/here/uploads, the iPhone app's upload road) for the
    * files sent with the message: each is a Media Library add (AssistantAdd). The message is saved at once and its reply
@@ -414,8 +418,9 @@ export interface AssistantView {
   /** This server takes a message's files as Media Library uploads (the turn's `uploads`) and holds the reply until each
    *  is ready. Absent on older servers: there a client sends them as `files`. */
   adds?: true;
-  /** How many of the user's open Review comments go to the AI with a message of this chat (api/assistant.ts openNotes); absent: none. */
-  openNotes?: number;
+  /** The user's open Review comments on this chat's videos, by id (api/assistant.ts noteSplit): `fresh` no message took
+   *  to the AI yet (the next one does), `told` already sent and still open. Absent: none. */
+  openNotes?: { fresh: string[]; told: string[] };
   /** The chat is put away until this time (ms; POST /chats/:id/snooze), as AssistantChat.snoozed. */
   snoozed?: number;
   /** The workspace the chat works in, once its first message has set it (AssistantChat.workspace). */

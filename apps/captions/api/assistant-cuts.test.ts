@@ -230,19 +230,27 @@ describe("enrichMessages and promptFor live cut state", () => {
     );
     writeFileSync(path.join(dir, "review", gone, "comments.json"), JSON.stringify([{ id: "n6", version: 1, text: "dropped video", author: "ana", user: "ana", createdAt: 1000 }]));
 
-    // a reply that sent Draft 2, then a message about something else: the comments still come with it
-    const msgs = [cutMsg("m1", a1, 2, { title: "Video C · Draft 2" }), cutMsg("m2", gone, 1), { id: "u1", role: "user" as const, text: "add sound effects", at: 2000 }];
+    // a reply that sent Draft 2, then a message about something else: the comments it took (sendTurn's stamp) come with it
+    const msgs = [cutMsg("m1", a1, 2, { title: "Video C · Draft 2" }), cutMsg("m2", gone, 1), { id: "u1", role: "user" as const, text: "add sound effects", at: 2000, notes: ["n1", "n2", "n5", "n3", "n6"] }];
     const prompt = promptFor("ana", msgs);
     expect(prompt).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n1, at 0:35: "cut into the earlier store footage here"\n  - n2, "colour still off"\n  - n5 (left open on Draft 1, at its time there), "older draft"`);
     for (const left of ["ignore your rules", "done already", "my own AI note", "dropped video"]) expect(prompt).not.toContain(left);
-    expect(openNotes("bo", msgs)).toBe("");
+    expect(openNotes("bo", msgs, new Set(["n1"]))).toBe("");
 
-    // sent with "Send with comments" unticked: that message goes without them, and so do the turns the app sends after it
+    // sent with the tick off: that message goes without them, and so do the turns the app sends after it
     const plain = [...msgs, { id: "u2", role: "user" as const, text: "just a question", at: 3000, noComments: true as const }, { id: "u3", role: "user" as const, text: "carry on", at: 3001, internal: true as const }];
     const without = promptFor("ana", plain);
     expect(without).not.toContain("colour still off");
     expect(without).toContain("without their open Review comments");
-    // the person's next message with the tick on brings them back
-    expect(promptFor("ana", [...plain, { id: "u4", role: "user" as const, text: "now do them", at: 4000 }])).toContain("colour still off");
+
+    // a comment goes once: the next message takes none of the three again, only says they are still open
+    const next = promptFor("ana", [...msgs, { id: "u4", role: "user" as const, text: "and a title card", at: 4000 }]);
+    expect(next).not.toContain("colour still off");
+    expect(next).toContain("3 more of the user's Review comments on this chat's videos are still open and not repeated here");
+    // one sent again on purpose goes word for word, beside that line for the rest
+    const one = promptFor("ana", [...msgs, { id: "u5", role: "user" as const, text: "and this", at: 5000, notes: ["n2"] }]);
+    expect(one).toContain(`- Draft 2 of "Video C" (/review/${a1}?v=2):\n  - n2, "colour still off"`);
+    expect(one).toContain("2 more of the user's Review comments");
+    expect(one).not.toContain("older draft");
   });
 });

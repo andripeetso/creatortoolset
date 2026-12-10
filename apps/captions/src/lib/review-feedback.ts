@@ -40,9 +40,12 @@ interface Feedback {
   rev: number;
   /** Briefly set right after posting a comment so the feedback list opens and animates the new item in. */
   added: AddedFeedback | null;
-  /** The box's "Send with comments" tick: a chat message takes the person's open comments to the AI with it (the view's
-   *  `openNotes`). Off, the next messages go without them, until it is ticked again (owner, 2026-12-10). */
+  /** The box's "Send with new comments" tick: a chat message takes the comments no message took yet to the AI with it
+   *  (the view's `openNotes.fresh`). Off, they wait, until it is ticked again (owner, 2026-12-10). */
   withComments: boolean;
+  /** The box's "Send comments again" tick, shown when nothing is new: the next message takes the ones already sent once
+   *  more (`openNotes.told`). Off again once that message is sent: a comment goes twice only on purpose. */
+  resend: boolean;
 }
 
-export const useFeedback = create<Feedback>(() => ({ count: null, current: null, on: false, slot: null, rev: 0, added: null, withComments: true }));
+export const useFeedback = create<Feedback>(() => ({ count: null, current: null, on: false, slot: null, rev: 0, added: null, withComments: true, resend: false }));

@@ -25,7 +25,7 @@ function Where() {
   return <output hidden>{at.pathname + at.search}</output>;
 }
 
-const renderBar = (messages?: AssistantMessage[], notes?: number) => {
+const renderBar = (messages?: AssistantMessage[], notes?: { fresh: string[]; told: string[] }) => {
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   act(() => root!.render(<MemoryRouter><FeedbackBar messages={messages} notes={notes} /><Where /></MemoryRouter>));
@@ -35,7 +35,7 @@ const renderBar = (messages?: AssistantMessage[], notes?: number) => {
 afterEach(() => {
   if (root) act(() => root!.unmount());
   host?.remove();
-  useFeedback.setState({ count: null, current: null, on: false, slot: null, rev: 0, added: null, withComments: true });
+  useFeedback.setState({ count: null, current: null, on: false, slot: null, rev: 0, added: null, withComments: true, resend: false });
   useChatMode.setState({ on: false, page: true, bare: false });
   confirmDialogMock.mockReset().mockResolvedValue(true);
   vi.unstubAllGlobals();
@@ -112,19 +112,31 @@ describe("FeedbackBar multi-video feedback strip", () => {
     expect(options).toEqual(["Version A2", "Version B1", "Version CNeeds review"]);
   });
 
-  it("offers Send with comments wherever open comments would go with a chat message, and an unticked message goes without them", () => {
+  it("offers to send the new comments with a chat message, once, and the sent ones again only on purpose", () => {
     // no Review video open: the chat's own open comments still go to the AI, so the tick shows (and nothing about where it sends)
-    const el = renderBar(msgWithCuts, 2);
+    const el = renderBar(msgWithCuts, { fresh: ["c1", "c2"], told: ["c3"] });
     expect(el.textContent).not.toContain("Comment on video");
-    const tick = el.querySelector<HTMLButtonElement>('label button[role="checkbox"]')!;
-    expect(tick.parentElement!.textContent).toBe("Send with 2 open comments");
-    expect(tick.getAttribute("aria-checked")).toBe("true");
+    const tick = () => el.querySelector<HTMLButtonElement>('label button[role="checkbox"]')!;
+    // only the ones no message took yet: a comment goes to the AI once
+    expect(tick().parentElement!.textContent).toBe("Send with 2 new comments");
+    expect(tick().getAttribute("aria-checked")).toBe("true");
     expect(turnOf({ text: "hi" })).toEqual({ text: "hi" });
-    act(() => tick.click());
-    expect(tick.getAttribute("aria-checked")).toBe("false");
+    act(() => tick().click());
+    expect(tick().getAttribute("aria-checked")).toBe("false");
     expect(useFeedback.getState().withComments).toBe(false);
     // what the box queues while it is off (AssistantDock send) is posted as comments: false
-    expect(turnOf({ text: "hi", plain: true })).toEqual({ text: "hi", comments: false });
+    expect(turnOf({ text: "hi", comments: false })).toEqual({ text: "hi", comments: false });
+
+    // nothing new: the sent ones go again only on purpose (off until ticked)
+    act(() => root!.render(<MemoryRouter><FeedbackBar messages={msgWithCuts} notes={{ fresh: [], told: ["c1", "c2", "c3"] }} /><Where /></MemoryRouter>));
+    expect(tick().parentElement!.textContent).toBe("Send 3 comments again");
+    expect(tick().getAttribute("aria-checked")).toBe("false");
+    act(() => tick().click());
+    expect(useFeedback.getState().resend).toBe(true);
+    expect(turnOf({ text: "hi", comments: "all" })).toEqual({ text: "hi", comments: "all" });
+    // none open at all, no video open: no line
+    act(() => root!.render(<MemoryRouter><FeedbackBar messages={msgWithCuts} /><Where /></MemoryRouter>));
+    expect(el.textContent).toBe("/");
   });
 
   it("skips rejected drafts unless open on the right, and preserves draft numbers on fallback current videos", () => {
