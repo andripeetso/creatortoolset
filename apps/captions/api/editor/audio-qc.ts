@@ -8,7 +8,7 @@ import { runMediaTool } from "../library/media/run";
  * when FFmpeg is unavailable, fails, or times out.
  */
 
-export type AudioQcIssueCode = "CLIPPING" | "TOO_LOUD" | "TOO_QUIET" | "SFX_SPIKE" | "SILENT";
+export type AudioQcIssueCode = "CLIPPING" | "TOO_LOUD" | "TOO_QUIET" | "SFX_SPIKE" | "SILENT" | "DEAD_AIR";
 
 export interface AudioQcIssue {
   code: AudioQcIssueCode;
@@ -49,6 +49,9 @@ export const AUDIO_QC_THRESHOLDS = {
   sfxTransientMomentaryDeltaLu: 6.0,
   sfxLimitedMomentarySpikeDeltaLu: 8.5,
   silentLufs: -60.0,
+  // no sound at all (a muted or missing clip; a quiet room is far louder), for this long in the middle of a video
+  deadAirLufs: -70.0,
+  deadAirMinS: 3.0,
   longVideoThresholdS: 600,
   edgeSampleS: 15,
   interiorSampleS: 30,
@@ -155,6 +158,15 @@ function createEbur128Accumulator(): Ebur128Accumulator {
   let maxFramePeak: number | null = null;
   let maxFramePeakAtS: number | undefined;
 
+  // the longest stretch with no sound at all: a voice clip muted under a running picture went to Review twice unnoticed
+  let quietFrom: number | null = null;
+  let lastT = 0;
+  let deadAir: { atS: number; lenS: number } | null = null;
+  const closeQuiet = (t: number) => {
+    if (quietFrom !== null && t - quietFrom > (deadAir?.lenS ?? 0)) deadAir = { atS: quietFrom, lenS: t - quietFrom };
+    quietFrom = null;
+  };
+
   const feedLine = (line: string) => {
     if (!line) return;
 
@@ -221,9 +233,15 @@ function createEbur128Accumulator(): Ebur128Accumulator {
     const t = Number(tMatch[1]);
     if (!Number.isFinite(t)) return;
 
+    lastT = t;
     const mMatch = /\bM:\s*([+-]?\d+(?:\.\d+)?)\b/.exec(line);
     if (mMatch) {
       const mVal = Number(mMatch[1]);
+      // the first 0.4 s read as digital silence in any file (the window is not filled yet)
+      if (Number.isFinite(mVal) && t >= 0.5) {
+        if (mVal <= AUDIO_QC_THRESHOLDS.deadAirLufs) quietFrom ??= t;
+        else closeQuiet(t);
+      }
       // Ignore FFmpeg's unfilled 400 ms window / digital-silence floor (-120.7 / -172.3)
       if (Number.isFinite(mVal) && mVal > -100) {
         if (maxMomentaryLufs === null || mVal > maxMomentaryLufs) {
@@ -354,7 +372,20 @@ function createEbur128Accumulator(): Ebur128Accumulator {
       }
     }
 
-    if (opts?.hasAudioClips && (integratedLufs === null || integratedLufs <= AUDIO_QC_THRESHOLDS.silentLufs)) {
+    const silent = integratedLufs === null || integratedLufs <= AUDIO_QC_THRESHOLDS.silentLufs;
+    closeQuiet(lastT);
+    const gap = deadAir as { atS: number; lenS: number } | null;
+    // whole-file analysis only: sampled windows of a long video are joined, and a stretch across a join is not one
+    if (opts?.hasAudioClips && !silent && !sampled && gap && gap.lenS >= AUDIO_QC_THRESHOLDS.deadAirMinS) {
+      const at = `${Math.floor(gap.atS / 60)}:${String(Math.floor(gap.atS % 60)).padStart(2, "0")}`;
+      issues.push({
+        code: "DEAD_AIR",
+        detail: `No sound at all for ${gap.lenS.toFixed(1)} s from ${at} while the picture runs — a muted or missing clip: bring its sound back, or cut that stretch out with its picture`,
+        atS: round2(gap.atS),
+      });
+    }
+
+    if (opts?.hasAudioClips && silent) {
       const level = integratedLufs !== null ? `${integratedLufs.toFixed(1)} LUFS` : "no measurable audio";
       issues.push({
         code: "SILENT",

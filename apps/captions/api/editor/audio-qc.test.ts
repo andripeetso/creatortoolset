@@ -252,6 +252,24 @@ describe("analyzeAudioQc integration and graceful degradation", () => {
     expect(Math.abs(spike!.atS! - 4.0)).toBeLessThanOrEqual(0.35);
   }, 30_000);
 
+  it("flags a stretch with no sound at all in the middle of a video, and says where", async () => {
+    // a voice clip muted under its running picture: sound, 4 s of none, sound again
+    const gapMp4 = path.join(dir, "gap.mp4");
+    execFileSync(ffmpegCommand(), [
+      "-v", "error", "-y",
+      "-f", "lavfi", "-i", "color=black:s=160x90:r=10:d=9",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=9",
+      "-af", "volume=0.2,volume=0:enable='between(t,3,7)'",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", gapMp4,
+    ]);
+    const gap = (await analyzeAudioQc(gapMp4, { durationS: 9, hasAudioClips: true })).issues.find((i) => i.code === "DEAD_AIR");
+    expect(gap).toBeDefined();
+    expect(Math.abs(gap!.atS! - 3)).toBeLessThanOrEqual(0.6);
+    expect(gap!.detail).toMatch(/No sound at all for [34]\.\d s from 0:0[23]/);
+    // a video with sound all the way has none
+    expect((await analyzeAudioQc(path.join(dir, "clean.mp4"), { durationS: 4, hasAudioClips: true })).issues).toEqual([]);
+  }, 30_000);
+
   it("reports unchecked: true with error on missing, corrupt, or aborted media instead of silent pass", async () => {
     const missing = await analyzeAudioQc(path.join(dir, "does-not-exist.mp4"), { hasAudioClips: true });
     expect(missing.unchecked).toBe(true);
