@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DRIVERS, EFFORTS, MODE_RE, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
+import { DRIVERS, EFFORTS, MODE_RE, differentProviderAdvice, parseMachine, type AcpCommand, type Driver, type Effort, type MacReport, type ModelInfo, type ModelMode, type Scope } from "../../contracts/providers";
 import type { DeviceHint } from "../../contracts/devices";
 import { isLimitNotice, limitLine, limitMessage, limitResetAt } from "../../contracts/plans";
 import { env, keepsOverRestart } from "./env";
@@ -804,7 +804,7 @@ export function relayRoutes(deviceOf: (c: Context) => string | null, editorWaits
     const usage = usageOf(b.usage, r ? askedModel(r) : "");
     if (usage) void recordUsage(r?.label ?? "Stopped", usage, r?.provider?.instance, r?.provider?.scope, r?.workspace ?? null, r?.sink);
     if (!r) return c.json({ error: "Not found" }, 404);
-    const error = String(b.error ?? "failed").slice(0, 300);
+    const error = differentProviderAdvice(String(b.error ?? "failed").slice(0, 300));
     // the relay says what the CLI said; a closed usage window says when it opens again
     const tool = driverLabel(r.provider?.driver);
     if (b.limit === true) console.warn(`[ai] ${r.label ?? "a call"}: usage limit (${error})`); // the CLI's own words, for the log only

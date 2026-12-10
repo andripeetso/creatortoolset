@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowLeftRight, ArrowRight, X } from "lucide-react";
 import type { AssistantMessage, AssistantMessageAi, AssistantView } from "@contracts/assistant";
-import type { ProvidersView, Selection } from "@contracts/providers";
+import { differentProviderAdvice, type ProvidersView, type Selection } from "@contracts/providers";
 import { LinkedText } from "@/components/ReplyText";
 import { ProviderLogo } from "@/components/settings/ProviderLogos";
 import { activeSet, modelDisplayName, modelInfoOf } from "@/lib/providers";
@@ -28,8 +28,7 @@ export function formatChatError(raw: string, providerReply = false): { title: st
     hasProviderPrefix = true;
     rest = rest.slice(labelMatch[0].length);
   }
-  // The CLI's own advice points at an API key; here the way out is another provider.
-  const body = (rest.trim() || trimmed).replace(/\bor use an? (?:Anthropic )?API key(?: instead)?/gi, "or use a different provider");
+  const body = differentProviderAdvice(rest.trim() || trimmed); // replies saved before the server rewrote it
   const title = hasProviderPrefix || providerReply || PROVIDER_MENTION.test(trimmed) ? "Provider error" : "Error";
   return { title, body };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isDefaultHome, parseMachine } from "./providers";
+import { differentProviderAdvice, isDefaultHome, parseMachine } from "./providers";
 
 describe("parseMachine", () => {
   it("keeps what a computer reports and drops what doesn't fit", () => {
@@ -61,5 +61,14 @@ describe("isDefaultHome", () => {
     expect(isDefaultHome("codex", "/Users/tiny/.codex")).toBe(true);
     expect(isDefaultHome("codex", "/Users/tiny/.claude")).toBe(false);
     expect(isDefaultHome("claude", "/Users/tiny/accounts/work/.claude")).toBe(false); // a second account kept in a folder of that name
+  });
+});
+
+describe("differentProviderAdvice", () => {
+  it("swaps Claude Code's API key advice for another provider and leaves other errors alone", () => {
+    expect(differentProviderAdvice("Pay at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead")).toBe(
+      "Pay at https://claude.ai/settings/billing (if you just paid, try again shortly), or use a different provider",
+    );
+    expect(differentProviderAdvice("Invalid API key")).toBe("Invalid API key");
   });
 });

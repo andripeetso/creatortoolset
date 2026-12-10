@@ -574,3 +574,7 @@ export interface DriverCatalog {
  */
 export const isDefaultHome = (driver: Driver, home: string): boolean =>
   (driver === "claude" || driver === "codex") && new RegExp(`^/(?:Users|home)/[^/]+/\\.${driver}/?$`).test(home);
+
+/** Claude Code's errors advise an Anthropic API key; here the way out is another provider. */
+export const differentProviderAdvice = (error: string): string =>
+  error.replace(/\bor use an? (?:Anthropic )?API key(?: instead)?/gi, "or use a different provider");
