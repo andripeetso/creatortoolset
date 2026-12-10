@@ -254,12 +254,23 @@ function bumpFixRound(chat: Chat | undefined, key: string): void {
 }
 
 /** Extract concise checklist state from an assistant reply (keeps open items, clears when all items are reported Done). */
-function updateLedgerChecklists(chat: Chat | undefined, text: string): void {
+export function updateLedgerChecklists(chat: Pick<Chat, "ledger"> | undefined, text: string): void {
   if (!chat || !text) return;
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const openItems: string[] = [];
   let sawChecklist = false;
+  // under a bare "Not done:" heading its bullets are the open items: the heading alone was kept as the item ("*Not done:**")
+  let under = false;
   for (const line of lines) {
+    if (/^[-*\s#_]*Not done[\s:*_—-]*$/i.test(line)) {
+      sawChecklist = under = true;
+      continue;
+    }
+    if (under && /^[-*]\s+\S/.test(line)) {
+      openItems.push(line.replace(/^[-*]\s*/, "").slice(0, 140));
+      continue;
+    }
+    under = false;
     if (/^[-*]\s*\[\s\]\s+/.test(line)) {
       sawChecklist = true;
       openItems.push(line.replace(/^[-*]\s*\[\s\]\s+/, "").slice(0, 140));

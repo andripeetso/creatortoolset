@@ -9,7 +9,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "assistant-cuts-"));
 process.env.DATA_DIR = dir;
 process.env.APP_SECRET = "assistant-cuts-test-secret";
 
-const { enrichMessages, noteStamp, openNotes, promptFor } = await import("./assistant");
+const { enrichMessages, ledgerBlock, noteStamp, openNotes, promptFor, updateLedgerChecklists } = await import("./assistant");
 const { readMetaSync, setApproval } = await import("./review");
 const { libraryDb } = await import("./library/db");
 const { enqueueJob } = await import("./library/jobs");
@@ -195,6 +195,13 @@ describe("enrichMessages and promptFor live cut state", () => {
     expect(prompt).toContain("A rejected video is out");
     // one video needs no board: its own mark says where it stands
     expect(promptFor("ana", [cutMsg("m2", live, 2)])).not.toContain("The videos this chat made");
+  });
+
+  it("remembers what a reply left not done under a bare Not done heading, not the heading", () => {
+    const chat: Parameters<typeof updateLedgerChecklists>[0] = {};
+    updateLedgerChecklists(chat, "**Done:**\n- Ep 2 is in Review\n\n**Not done:**\n- Ep 7: the blur is still running\n- Ep 8: waiting for the new copy\n\nMore soon.");
+    expect(ledgerBlock(chat!.ledger)).toContain("Active checklist:\n- Ep 7: the blur is still running\n- Ep 8: waiting for the new copy");
+    expect(ledgerBlock(chat!.ledger)).not.toContain("Not done");
   });
 
   it("keeps the user's own earlier words in a prompt whose window no longer shows them", () => {
