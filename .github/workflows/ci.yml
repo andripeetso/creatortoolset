@@ -29,7 +29,7 @@ jobs:
   test:
     name: test (${{ matrix.part }}/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     strategy:
       fail-fast: false # every quarter reports: one red quarter does not hide what another would say
       matrix:
@@ -52,5 +52,6 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
       - run: pnpm install --frozen-lockfile
       - name: Playwright Chromium
+        timeout-minutes: 5 # it installs system packages too, and a stalled mirror would hold the job to its limit
         run: pnpm --filter @creator-toolset/captions exec playwright install --with-deps chromium
       - run: pnpm --filter @creator-toolset/captions run test --shard=${{ matrix.part }}/4

@@ -5,8 +5,8 @@
 # who pushes after it.
 # How: the commit's files are written to <clone>/.git/push-check (after the first time only the changed ones, so the
 # check is quick), this checkout's installed packages are linked in, and the check runs there.
-# It holds a push only for that push's own errors: nothing is checked when apps/captions is untouched or the packages
-# are not installed, and a commit goes through with a note when main already fails the same check.
+# It holds a push only for that push's own errors: nothing is checked when neither apps/captions nor the packages
+# changed or the packages are not installed, and a commit goes through with a note when main already fails the same check.
 set -uo pipefail
 zero=0000000000000000000000000000000000000000
 tip="" base=""
@@ -15,7 +15,7 @@ while read -r _ lsha rref rsha || [ -n "${rref:-}" ]; do # the last line may com
 done
 [ -n "$tip" ] || exit 0
 git cat-file -e "$base^{commit}" 2>/dev/null || exit 0 # main moved on: the push is refused by the server anyway
-git diff --quiet "$base" "$tip" -- apps/captions && exit 0
+git diff --quiet "$base" "$tip" -- apps/captions package.json pnpm-lock.yaml && exit 0
 
 git_dir=$(git rev-parse --path-format=absolute --git-common-dir)
 mods=""
@@ -24,17 +24,19 @@ for d in "$(git rev-parse --show-toplevel)" "$(dirname "$git_dir")"; do
 done
 [ -n "$mods" ] || { echo "pre-push: type check skipped, the packages are not installed (pnpm install)" >&2; exit 0; }
 
-# one check at a time in the folder; a lock a dead check left (older than 10 minutes) is taken over
+# One check at a time in the folder. The lock is a link that names the process holding it, so one a killed check
+# left is taken over at once (its process is gone), or after 10 minutes whatever it names.
+# shortcut: two pushes that find a dead lock in the same instant can both take it, name the lock per taker if that shows
 tree="$git_dir/push-check"
 lock="$tree.lock"
 waited=0
-until mkdir "$lock" 2>/dev/null; do
-  if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; continue; fi
-  [ "$waited" -lt 300 ] || { echo "pre-push: type check skipped, another push's check has held the folder for 5 minutes" >&2; exit 0; }
+until ln -s $$ "$lock" 2>/dev/null; do
+  if ! kill -0 "$(readlink "$lock")" 2>/dev/null || [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then rm -rf "$lock"; continue; fi
+  [ "$waited" -lt 90 ] || { echo "pre-push: type check skipped, another push's check has held the folder for 90 seconds" >&2; exit 0; }
   sleep 2
   waited=$((waited + 2))
 done
-trap 'rmdir "$lock" 2>/dev/null' EXIT
+trap 'rm -rf "$lock"' EXIT
 
 # Writes the commit's files to the folder and runs the check there; prints what the check said.
 check() {
